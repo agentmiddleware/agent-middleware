@@ -921,6 +921,7 @@ app.include_router(api_keys.admin_router)
 app.include_router(outcomes.router, include_in_schema=settings.OUTCOMES_ENABLED)
 app.include_router(pilot.router, include_in_schema=pilot.enabled(settings))
 app.include_router(transparency.router, include_in_schema=settings.TRANSPARENCY_ENABLED)
+app.include_router(receipts.admin_router)
 
 # Self-serve dev keys: the route is triple-gated at runtime (while its
 # ENABLE_DEV_KEY_SELF_PROVISION flag is off it does not match, so it answers

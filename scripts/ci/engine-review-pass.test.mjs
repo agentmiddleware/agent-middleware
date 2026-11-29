@@ -36,6 +36,7 @@ async function evaluate({
   reviews = [],
   comments = [],
   commits = [],
+  commitCount = commits.length,
   body = '',
   labels = [],
   createCommitStatus,
@@ -48,7 +49,7 @@ async function evaluate({
   const calls = [];
   const warnings = [];
   const errors = [];
-  const pr = { number: 1, head: { ref: branch, sha: HEAD }, body, labels };
+  const pr = { number: 1, head: { ref: branch, sha: HEAD }, body, labels, commits: commitCount };
   const context = {
     repo: { owner: 'example', repo: 'example' },
     payload: { pull_request: pr },
@@ -337,6 +338,19 @@ test('fix/ accepts a non-author PASS when a commit trailer declares the author e
   });
   expectVerdict(result);
   assert.deepEqual(result.calls.filter((c) => c === 'reviews' || c === 'commits').sort(), ['commits', 'reviews']);
+});
+
+test('fix/ fails closed when the PR commit list is truncated', async () => {
+  const result = await evaluate({
+    branch: 'fix/uniform-404',
+    commits: [commitWithTrailer('claude')],
+    commitCount: 251,
+    reviews: [review('grok')],
+  });
+  assert.equal(result.status.state, 'failure');
+  assert.equal(result.failures.length, 1);
+  assert.match(result.failures[0], /truncated.*retrieved 1 commits.*has 251.*250/);
+  assert.equal(result.calls.includes('reviews'), false);
 });
 
 test('fix/ ignores a PASS from the trailer-declared author engine', async () => {

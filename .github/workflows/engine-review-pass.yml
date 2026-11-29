@@ -233,6 +233,14 @@ jobs:
                   pull_number: pr.number,
                   per_page: 100,
                 });
+                // pulls.listCommits is capped at 250 commits. A partial list
+                // could hide the only Author-Engine trailer, so fail closed.
+                if (commits.length !== prData.commits) {
+                  const msg = `PR commit list was truncated: retrieved ${commits.length} commits but the PR has ${prData.commits}. GitHub caps pulls.listCommits at 250, so the author engine cannot be resolved reliably.`;
+                  await setCommitStatus('failure', msg);
+                  core.setFailed(msg);
+                  return;
+                }
                 const trailerEngines = uniqueEngines(
                   commits.flatMap((commit) => {
                     const parents = commit.parents || [];

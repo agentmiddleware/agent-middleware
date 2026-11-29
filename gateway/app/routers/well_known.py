@@ -336,7 +336,7 @@ def _integration_manifest() -> dict[str, Any]:
     standard_mcp_enabled = get_settings().ENABLE_STANDARD_MCP_ENDPOINT
     integrations: dict[str, Any] = {
         "python_sdk": {
-            "status": "release_artifact_only",
+            "status": "published",
             # The version an editable install of ``sdk/python/`` yields -- this
             # field describes what ``install`` below produces, so it tracks the
             # source, not the newest tag. The two are named separately because
@@ -344,11 +344,14 @@ def _integration_manifest() -> dict[str, Any]:
             "version": "0.5.1",
             "path": "sdk/python/",
             "install": "pip install -e ./sdk/python",
-            "latest_release_tag": "python-sdk-v0.4.0",
+            "pypi_version": "0.5.0",
+            "pypi_install": "pip install amw-sdk==0.5.0",
+            "latest_release_tag": "python-sdk-v0.5.0",
             "note": (
-                "Install from source in sdk/python/ (import package "
-                "b2a_sdk), which yields 0.5.1 pre-release. Latest cut "
-                "release is tag python-sdk-v0.4.0. Not published to PyPI."
+                "amw-sdk 0.5.0 is published on PyPI (pip install amw-sdk). "
+                "The import package is amw; b2a_sdk is a deprecated alias. "
+                "Source in sdk/python/ yields 0.5.1 pre-release. Latest "
+                "release is tag python-sdk-v0.5.0."
             ),
         },
         "typescript_sdk": {

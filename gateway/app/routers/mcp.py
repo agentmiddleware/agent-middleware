@@ -2589,8 +2589,8 @@ async def _execute_registered_tool_inner(
 
     # Past this line a reservation, a prepared attempt, a consumed quote or a
     # charge may exist, so the wrapper may no longer abandon the record for an
-    # arbitrary fault: it could not also hand those back exactly once. Every
-    # fault before it provably held none of them.
+    # arbitrary fault: it could not also hand those back without risking a
+    # second release. Every fault before it provably held none of them.
     if owned_record is not None:
         owned_record["past_precharge_span"] = True
 

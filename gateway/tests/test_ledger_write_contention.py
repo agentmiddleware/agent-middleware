@@ -1029,8 +1029,9 @@ async def test_a_fault_after_the_reserve_does_not_free_the_key_over_a_held_reser
     """Negative: the generic abandon stops at the reserve.
 
     Past the reserve the call holds a permit reservation that this wrapper cannot
-    hand back exactly once, so freeing the key there would let the retry reserve
-    a second time on top of the first. The record stays, as it did before.
+    hand back without risking a second release, so freeing the key there would
+    let the retry reserve a second time on top of the first. The record stays,
+    as it did before.
     """
     from tests.test_permit_reservation_unwind import _calls_made
 

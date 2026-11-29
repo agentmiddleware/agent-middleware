@@ -13,10 +13,10 @@ from __future__ import annotations
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.db.database import get_session_factory
-from app.db.models import PermitModel, ReceiptModel
+from app.db.models import LedgerEntryModel, PermitModel, ReceiptModel
 from app.main import app
 from app.schemas.billing import ServiceCategory
 from app.services.service_registry import get_service_registry
@@ -65,12 +65,52 @@ def _mcp_call(wallet_id: str, permit_id: str, tool_name: str, idem: str) -> dict
     }
 
 
+async def _ledger_row_counts() -> tuple[int, int]:
+    """Count every ledger row, and every platform_fee row, on any wallet.
+
+    A denial must not post a charge to the caller wallet or a platform fee
+    to a separate fee wallet. The agent wallet HTTP ledger cannot see the
+    second write.
+    """
+    factory = get_session_factory()
+    async with factory() as session:
+        total = await session.scalar(select(func.count()).select_from(LedgerEntryModel))
+        platform_fee = await session.scalar(
+            select(func.count())
+            .select_from(LedgerEntryModel)
+            .where(
+                LedgerEntryModel.service_category == ServiceCategory.PLATFORM_FEE.value
+            )
+        )
+    return int(total or 0), int(platform_fee or 0)
+
+
+async def _assert_no_ledger_charge(before: tuple[int, int]) -> None:
+    """Assert the denied call created no ledger row on any wallet.
+
+    ``before`` is ``(total_rows, platform_fee_rows)`` from
+    ``_ledger_row_counts``. Total equality covers every wallet. The
+    platform_fee count must stay equal, so a fee-wallet write fails too.
+    """
+    before_total, before_platform_fee = before
+    after_total, after_platform_fee = await _ledger_row_counts()
+    assert after_total == before_total, (
+        "Ledger row count changed across all wallets: "
+        f"{before_total} -> {after_total} "
+        f"(platform_fee {before_platform_fee} -> {after_platform_fee})"
+    )
+    assert after_platform_fee == before_platform_fee, (
+        "platform_fee ledger rows were created by the call: "
+        f"{before_platform_fee} -> {after_platform_fee}"
+    )
+
+
 @pytest.mark.anyio
 async def test_revoked_permit_denied_without_budget_movement(client, clean_database):
     """A revoked permit is denied without reserving or charging credits.
 
-    G1: Verifies wallet balance unchanged and total ledger count unchanged across all categories,
-    not just agent_comms entries with the tool name.
+    G1: The wallet balance is unchanged. The ledger row count across every
+    wallet is unchanged, and the call creates no platform_fee row.
     """
     from unittest.mock import patch
 
@@ -79,20 +119,14 @@ async def test_revoked_permit_denied_without_budget_movement(client, clean_datab
     _register_test_tool(tool_name)
 
     try:
-        # Get initial wallet balance and ledger count
+        # Get initial wallet balance and a count of every ledger row.
         wallet_resp = await client.get(
             f"/v1/billing/wallets/{provisioned['agent_wallet_id']}",
             headers=provisioned["agent_headers"],
         )
         assert wallet_resp.status_code == 200
         initial_balance = wallet_resp.json()["balance"]
-
-        ledger_resp = await client.get(
-            f"/v1/billing/ledger/{provisioned['agent_wallet_id']}",
-            headers=provisioned["agent_headers"],
-        )
-        assert ledger_resp.status_code == 200
-        initial_ledger_count = len(ledger_resp.json()["entries"])
+        ledger_before = await _ledger_row_counts()
 
         # Create and then revoke a permit
         permit = await create_tool_permit(
@@ -162,16 +196,8 @@ async def test_revoked_permit_denied_without_budget_movement(client, clean_datab
             f"Wallet balance changed: {initial_balance} -> {final_balance}"
         )
 
-        # G1: Verify total ledger count is unchanged (no PLATFORM_FEE or other charges)
-        ledger_resp = await client.get(
-            f"/v1/billing/ledger/{provisioned['agent_wallet_id']}",
-            headers=provisioned["agent_headers"],
-        )
-        assert ledger_resp.status_code == 200
-        final_ledger_count = len(ledger_resp.json()["entries"])
-        assert final_ledger_count == initial_ledger_count, (
-            f"Ledger entry count changed: {initial_ledger_count} -> {final_ledger_count}"
-        )
+        # Every wallet, including a fee wallet: no new row and no platform_fee.
+        await _assert_no_ledger_charge(ledger_before)
     finally:
         get_service_registry().unregister_local(tool_name)
 
@@ -369,7 +395,10 @@ async def test_revoked_permit_produces_receipt(client, clean_database):
         receipt = error["data"]["receipt"]
         assert receipt["outcome"] == "denied"
         assert receipt["reason_code"] == "permit_revoked"
-        # Note: inline receipt may not have signing_input, see t:297 xfail
+        # The inline copy may omit signing_input, so it is not the
+        # tamper-evident bundle. Offline checks use the portable bundle
+        # for this receipt ID. See
+        # test_revoked_permit_inline_receipt_lacks_signing_input.
         receipt_id = receipt["receipt_id"]
 
         # QA gap 1: Fetch portable bundle and verify SIGNED claims
@@ -752,20 +781,14 @@ async def test_revoked_permit_via_rest_invoke(client, clean_database):
             model = result.scalar_one()
             assert model.status == "revoked", f"Permit not revoked: {model.status}"
 
-        # Get starting balance and ledger count
+        # Get starting balance and a count of every ledger row.
         balance_resp = await client.get(
             f"/v1/billing/wallets/{provisioned['agent_wallet_id']}",
             headers=provisioned["agent_headers"],
         )
         assert balance_resp.status_code == 200
         starting_balance = balance_resp.json()["balance"]
-
-        ledger_resp = await client.get(
-            f"/v1/billing/ledger/{provisioned['agent_wallet_id']}",
-            headers=provisioned["agent_headers"],
-        )
-        assert ledger_resp.status_code == 200
-        starting_ledger_count = len(ledger_resp.json()["entries"])
+        ledger_before = await _ledger_row_counts()
 
         # Try to invoke via REST endpoint
         call_resp = await client.post(
@@ -796,14 +819,8 @@ async def test_revoked_permit_via_rest_invoke(client, clean_database):
         final_balance = balance_resp.json()["balance"]
         assert final_balance == starting_balance, "Balance changed despite denial"
 
-        # Verify ledger unchanged
-        ledger_resp = await client.get(
-            f"/v1/billing/ledger/{provisioned['agent_wallet_id']}",
-            headers=provisioned["agent_headers"],
-        )
-        assert ledger_resp.status_code == 200
-        final_ledger_count = len(ledger_resp.json()["entries"])
-        assert final_ledger_count == starting_ledger_count, "Unexpected ledger change"
+        # Every wallet, including a fee wallet: no new row and no platform_fee.
+        await _assert_no_ledger_charge(ledger_before)
 
         # Verify permit spent_credits unchanged
         factory = get_session_factory()
@@ -849,20 +866,14 @@ async def test_revoked_permit_via_standard_mcp_endpoint(client, clean_database):
             model = result.scalar_one()
             assert model.status == "revoked", f"Permit not revoked: {model.status}"
 
-        # Get starting balance and ledger count
+        # Get starting balance and a count of every ledger row.
         balance_resp = await client.get(
             f"/v1/billing/wallets/{provisioned['agent_wallet_id']}",
             headers=provisioned["agent_headers"],
         )
         assert balance_resp.status_code == 200
         starting_balance = balance_resp.json()["balance"]
-
-        ledger_resp = await client.get(
-            f"/v1/billing/ledger/{provisioned['agent_wallet_id']}",
-            headers=provisioned["agent_headers"],
-        )
-        assert ledger_resp.status_code == 200
-        starting_ledger_count = len(ledger_resp.json()["entries"])
+        ledger_before = await _ledger_row_counts()
 
         # Try to invoke via standard /mcp endpoint
         call_resp = await client.post(
@@ -898,14 +909,8 @@ async def test_revoked_permit_via_standard_mcp_endpoint(client, clean_database):
         final_balance = balance_resp.json()["balance"]
         assert final_balance == starting_balance, "Balance changed despite denial"
 
-        # Verify ledger unchanged
-        ledger_resp = await client.get(
-            f"/v1/billing/ledger/{provisioned['agent_wallet_id']}",
-            headers=provisioned["agent_headers"],
-        )
-        assert ledger_resp.status_code == 200
-        final_ledger_count = len(ledger_resp.json()["entries"])
-        assert final_ledger_count == starting_ledger_count, "Unexpected ledger change"
+        # Every wallet, including a fee wallet: no new row and no platform_fee.
+        await _assert_no_ledger_charge(ledger_before)
 
         # Verify permit spent_credits unchanged
         factory = get_session_factory()
@@ -1014,20 +1019,14 @@ async def test_permit_revoked_during_reserve_is_denied(
     _register_test_tool(tool_name)
 
     try:
-        # Get starting balance and ledger count
+        # Get starting balance and a count of every ledger row.
         balance_resp = await client.get(
             f"/v1/billing/wallets/{provisioned['agent_wallet_id']}",
             headers=provisioned["agent_headers"],
         )
         assert balance_resp.status_code == 200
         starting_balance = balance_resp.json()["balance"]
-
-        ledger_resp = await client.get(
-            f"/v1/billing/ledger/{provisioned['agent_wallet_id']}",
-            headers=provisioned["agent_headers"],
-        )
-        assert ledger_resp.status_code == 200
-        starting_ledger_count = len(ledger_resp.json()["entries"])
+        ledger_before = await _ledger_row_counts()
 
         permit = await create_tool_permit(
             client,
@@ -1093,14 +1092,8 @@ async def test_permit_revoked_during_reserve_is_denied(
         final_balance = balance_resp.json()["balance"]
         assert final_balance == starting_balance, "Balance changed despite denial"
 
-        # Verify ledger unchanged beyond initial credit
-        ledger_resp = await client.get(
-            f"/v1/billing/ledger/{provisioned['agent_wallet_id']}",
-            headers=provisioned["agent_headers"],
-        )
-        assert ledger_resp.status_code == 200
-        final_ledger_count = len(ledger_resp.json()["entries"])
-        assert final_ledger_count == starting_ledger_count, "Unexpected ledger change"
+        # Every wallet, including a fee wallet: no new row and no platform_fee.
+        await _assert_no_ledger_charge(ledger_before)
 
         # Verify permit spent_credits unchanged (except for exhausted which starts at max)
         factory = get_session_factory()
@@ -1142,20 +1135,14 @@ async def test_revoked_permit_denied_before_upstream_dispatch(client, clean_data
     _register_upstream(tool_name, executor)
 
     try:
-        # Get starting balance and ledger count
+        # Get starting balance and a count of every ledger row.
         balance_resp = await client.get(
             f"/v1/billing/wallets/{provisioned['agent_wallet_id']}",
             headers=provisioned["agent_headers"],
         )
         assert balance_resp.status_code == 200
         starting_balance = balance_resp.json()["balance"]
-
-        ledger_resp = await client.get(
-            f"/v1/billing/ledger/{provisioned['agent_wallet_id']}",
-            headers=provisioned["agent_headers"],
-        )
-        assert ledger_resp.status_code == 200
-        starting_ledger_count = len(ledger_resp.json()["entries"])
+        ledger_before = await _ledger_row_counts()
 
         permit = await create_tool_permit(
             client,
@@ -1245,14 +1232,8 @@ async def test_revoked_permit_denied_before_upstream_dispatch(client, clean_data
         final_balance = balance_resp.json()["balance"]
         assert final_balance == starting_balance, "Balance changed despite denial"
 
-        # Verify ledger unchanged
-        ledger_resp = await client.get(
-            f"/v1/billing/ledger/{provisioned['agent_wallet_id']}",
-            headers=provisioned["agent_headers"],
-        )
-        assert ledger_resp.status_code == 200
-        final_ledger_count = len(ledger_resp.json()["entries"])
-        assert final_ledger_count == starting_ledger_count, "Unexpected ledger change"
+        # Every wallet, including a fee wallet: no new row and no platform_fee.
+        await _assert_no_ledger_charge(ledger_before)
 
         # Verify permit spent_credits unchanged
         factory = get_session_factory()

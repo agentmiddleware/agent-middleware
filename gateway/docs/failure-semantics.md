@@ -384,12 +384,18 @@ replica that cannot sign leaves it for the next pass. Each pass visits every
 unsigned item once, oldest first, and moves past an item it refuses, so an
 item that can never be signed does not keep newer ones waiting. Until it is signed the
 item does not appear in the operator list
-(`tests/test_refund_reconciliation_unsigned.py`). The unsigned item is the
-only owner of that debt: the dispatch reconciler skips an upstream attempt
-whose record carries it, as it skips one with a signed `failed_unrefunded`
-receipt, so the money is refunded once, through the operator retry, and a
-retry of the pending item refuses while the signing key that signed the
-call's permit is `disabled`. If a
+(`tests/test_refund_reconciliation_unsigned.py`). The unsigned item then
+owns that debt: the dispatch reconciler skips an upstream attempt whose
+record carries it, as it skips one with a signed `failed_unrefunded`
+receipt, so no reconcile that picks up the attempt after the item is
+recorded refunds that charge. A refund still owed then is left to the
+operator retry, unless a reconcile that picked up the attempt before then
+makes it first, and the money is refunded at most once. A retry of the
+pending item that finds the signing key that signed the call's permit
+`disabled` refuses, also in the case described next: it refunds nothing,
+releases no reservation and leaves the item pending. Unless such an
+earlier reconcile settles the charge and replaces the item, that item has
+no automatic resolution and needs an operator. If a
 refund for the charge is already in the ledger and its permit reservation is
 still held (the live path refunded, then failed to record the refund on the
 dispatch attempt), the signer signs as usual and logs

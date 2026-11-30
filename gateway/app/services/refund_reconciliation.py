@@ -528,8 +528,8 @@ class RefundReconciliationService:
         of the response payload as it was handed in, so signing later can
         refuse a payload the JSON round trip changed instead of signing a
         different hash. The record is completed with status 500, so a replay
-        of the same key returns the same pending answer and never runs the
-        tool again.
+        of the same key never runs the tool again; it is refused or given
+        the stored answer (docs/failure-semantics.md).
         """
         factory = get_session_factory()
 

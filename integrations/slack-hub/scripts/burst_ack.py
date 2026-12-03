@@ -55,10 +55,11 @@ def make_event(event_id: str, team_id: str = "T123456") -> tuple[bytes, dict[str
 
 
 async def single_request(
-    client: httpx.AsyncClient, event_id: str, url: str
+    client: httpx.AsyncClient, event_id: str, url: str, barrier: asyncio.Event
 ) -> tuple[float, int, str]:
     """Fire one request and return (latency_seconds, status_code, error_msg)."""
     body, headers = make_event(event_id)
+    await barrier.wait()
     start = time.perf_counter()
     try:
         resp = await client.post(url, content=body, headers=headers, timeout=10.0)
@@ -71,8 +72,11 @@ async def single_request(
 
 async def burst_test(n: int, url: str) -> dict[str, Any]:
     """Fire N concurrent requests and collect latency stats."""
-    async with httpx.AsyncClient() as client:
-        tasks = [single_request(client, f"evt_{i:08d}", url) for i in range(n)]
+    limits = httpx.Limits(max_connections=n, max_keepalive_connections=n)
+    barrier = asyncio.Event()
+    async with httpx.AsyncClient(limits=limits) as client:
+        tasks = [single_request(client, f"evt_{i:08d}", url, barrier) for i in range(n)]
+        barrier.set()
         results = await asyncio.gather(*tasks)
 
     latencies = [r[0] for r in results]

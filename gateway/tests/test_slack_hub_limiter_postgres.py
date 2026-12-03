@@ -35,6 +35,10 @@ _PG_REASON = (
 )
 
 pytestmark = [
+    # Same loop as the session-scoped engine in tests/conftest.py. A
+    # function-scoped loop checks out asyncpg connections created during
+    # setup_database and fails with "Future attached to a different loop".
+    pytest.mark.asyncio(loop_scope="session"),
     collection_mark(flag="RUN_POSTGRES_CONCURRENCY_TESTS", reason=_PG_REASON),
 ]
 
@@ -90,7 +94,7 @@ async def _ensure_tables(session: AsyncSession) -> None:
     await session.commit()
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope="session")
 async def test_postgres_budget_not_overspent_under_concurrency() -> None:
     _require_opted_in_postgres()
     factory = get_session_factory()
@@ -161,7 +165,7 @@ async def test_postgres_budget_not_overspent_under_concurrency() -> None:
     assert Decimal(str(spent[1])) == Decimal("5")
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope="session")
 async def test_postgres_integration_single_consume() -> None:
     _require_opted_in_postgres()
     factory = get_session_factory()

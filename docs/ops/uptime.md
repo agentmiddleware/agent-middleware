@@ -10,10 +10,12 @@ The uptime check performs the following validations:
 
 1. **Health Endpoint** (`https://api.agentmiddleware.dev/health`)
    - HTTP 200 response
+   - Body is exactly one JSON object
    - JSON `status` field equals `"healthy"`
 
 2. **Dependencies Endpoint** (`https://api.agentmiddleware.dev/health/dependencies`)
    - HTTP 200 response
+   - Body is exactly one JSON object
    - JSON `status` field equals `"healthy"`
    - JSON `runtime_degradation.degraded` field is `false`
 
@@ -25,7 +27,8 @@ The uptime check performs the following validations:
 Each HTTP request is configured with:
 - 10-second timeout per attempt
 - 1 retry after 20 seconds when an attempt fails (2 attempts total)
-- an attempt passes only when curl exits 0, the HTTP status is 200, the body parses as JSON, and the JSON field checks pass
+- an attempt passes only when curl exits 0, the HTTP status is 200, the body is exactly one JSON object, and the JSON field checks pass
+- multi-value bodies, arrays, scalars, empty input, and truncated or invalid JSON fail the attempt
 - each attempt checked on its own response, so a failed body is discarded before the retry
 
 ## Service Level Objective (SLO)
@@ -36,7 +39,7 @@ This translates to an **error budget** of approximately **3 hours 36 minutes** p
 
 Availability is measured by this uptime check:
 - **Success:** All checks pass (both endpoints return healthy, non-degraded responses, and TLS is valid)
-- **Failure:** Any check fails (curl error, non-200 HTTP status, invalid JSON, unhealthy status, degraded runtime, or TLS issues)
+- **Failure:** Any check fails (curl error, non-200 HTTP status, invalid JSON, a body that is not exactly one JSON object, unhealthy status, degraded runtime, or TLS issues)
 
 ## Limitations
 

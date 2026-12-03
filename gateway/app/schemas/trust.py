@@ -337,6 +337,9 @@ class ReceiptResponse(ActionPermitFields):
     sequence: int | None = None
     # Prior receipt signing_input digest under the same permit; omitted at 0.
     prev_receipt_digest: str | None = None
+    # SHA-256 of the exact forwarded upstream idempotency key string; set only
+    # when a key was placed in _meta for a dispatched call.
+    forwarded_idempotency_key_hash: str | None = None
     # Permit schema v2: snapshot of constraints evaluated at invoke time
     constraints_evaluated: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime

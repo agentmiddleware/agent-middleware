@@ -949,6 +949,11 @@ class ReceiptModel(SQLModel, table=True):
     # SHA-256 of the previous receipt's exact signing_input UTF-8 bytes under
     # the same permit. Omitted when sequence is 0 or unset.
     prev_receipt_digest: Optional[str] = Field(default=None, max_length=64)
+    # SHA-256 of the UTF-8 bytes of the exact string placed in
+    # _meta["io.agentmiddleware/idempotency_key"] for a dispatched call.
+    # Signed only when set so pre-058 receipts keep verifying. The raw caller
+    # key and the forwarded key itself are never stored here.
+    forwarded_idempotency_key_hash: Optional[str] = Field(default=None, max_length=64)
     # Permit schema v2: snapshot of constraints that were evaluated at invoke time
     constraints_evaluated_json: Optional[str] = Field(default=None)
     created_at: datetime = Field(

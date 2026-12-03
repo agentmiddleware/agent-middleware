@@ -192,7 +192,16 @@ async def test_provider_done_resolves_to_success_once_and_keeps_charge(
     assert query.attempt_id == seed.attempt_id
     assert query.invocation_id == attempt.idempotency_record_id
     assert query.idempotency_key == seed.idempotency_key
-    assert query.forwarded_idempotency_key == seed.idempotency_key
+    from app.services.forwarded_idempotency_key import derive_forwarded_idempotency_key
+
+    context = await get_mcp_dispatch_attempt_service().get_context(seed.attempt_id)
+    assert context is not None
+    assert query.forwarded_idempotency_key == derive_forwarded_idempotency_key(
+        wallet_id=attempt.wallet_id,
+        endpoint=context.endpoint,
+        idempotency_key=seed.idempotency_key,
+        request_hash=attempt.request_hash,
+    )
     assert query.upstream_origin == ORIGIN
     assert query.upstream_tool_name == "partner_lookup"
     assert query.request_hash == attempt.request_hash
@@ -470,8 +479,16 @@ async def test_action_call_does_not_claim_a_forwarded_key(
     lookup = RecordingLookup(None)
     reconciler = _reconciler(lookup)
 
+    from app.services.forwarded_idempotency_key import derive_forwarded_idempotency_key
+
     assert await reconciler._lookup_status(context) is None
-    assert lookup.queries[-1].forwarded_idempotency_key == seed.idempotency_key
+    expected_fwd = derive_forwarded_idempotency_key(
+        wallet_id=context.attempt.wallet_id,
+        endpoint=context.endpoint,
+        idempotency_key=context.idempotency_key,
+        request_hash=context.attempt.request_hash,
+    )
+    assert lookup.queries[-1].forwarded_idempotency_key == expected_fwd
 
     action_context = dataclasses.replace(
         context, endpoint=ACTION_MCP_IDEMPOTENCY_ENDPOINT

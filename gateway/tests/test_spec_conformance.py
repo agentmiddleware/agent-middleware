@@ -110,6 +110,7 @@ RECEIPT_ADDITIVE = {
     "counterparty",
     "sequence",
     "prev_receipt_digest",
+    "forwarded_idempotency_key_hash",
     "constraints_evaluated",
     "action_contract_version",
     "action_payload_hash",

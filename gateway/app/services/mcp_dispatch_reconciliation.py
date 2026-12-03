@@ -33,6 +33,10 @@ from app.schemas.trust import ReceiptResponse
 from app.services.agent_money import AgentMoney, get_agent_money
 from app.services.audit_log import AuditEvent, record_audit_event
 from app.services.jev_guard_metadata import jev_audit_id, load_jev_guard_metadata
+from app.services.forwarded_idempotency_key import (
+    derive_forwarded_idempotency_key,
+    forwarded_idempotency_key_hash,
+)
 from app.services.idempotency import (
     ACTION_MCP_IDEMPOTENCY_ENDPOINT,
     IdempotencyService,
@@ -88,9 +92,11 @@ class UpstreamDispatchStatusQuery:
     ``invocation_id`` is the value the gateway forwarded upstream as
     ``io.agentmiddleware/invocation_id``. ``idempotency_key`` is the key stored
     on the gateway's idempotency record. ``forwarded_idempotency_key`` is the
-    value actually sent as ``io.agentmiddleware/idempotency_key``. It is None
-    for action-permit calls: those forward a derived native key that the
-    attempt row does not record, so match on ``invocation_id`` instead.
+    value actually sent as ``io.agentmiddleware/idempotency_key``. For
+    non-action calls that is the derived wallet-scoped ``fwd1-`` key. It is
+    None for action-permit calls: those forward a derived native ``act1-``
+    key that the attempt row does not record, so match on ``invocation_id``
+    instead.
     """
 
     attempt_id: str
@@ -542,13 +548,26 @@ class McpDispatchReconciliationService:
         lookup = lookups.get(attempt.upstream_origin)
         if lookup is None or attempt.state != DISPATCH_CLAIMED:
             return None
-        # Non-action calls forward the stored key unchanged. Action calls
-        # forward a derived native key that is not persisted on the attempt.
-        forwarded_key = (
-            None
-            if context.endpoint == ACTION_MCP_IDEMPOTENCY_ENDPOINT
-            else context.idempotency_key
-        )
+        # Non-action calls forward a derived wallet-scoped fwd1- key. Action
+        # calls forward a derived native act1- key that is not persisted on
+        # the attempt, so status lookup matches on invocation_id instead.
+        if context.endpoint == ACTION_MCP_IDEMPOTENCY_ENDPOINT:
+            forwarded_key = None
+        else:
+            request_hash = attempt.request_hash
+            record = await self._idempotency.get_record(
+                wallet_id=attempt.wallet_id,
+                endpoint=context.endpoint,
+                idempotency_key=context.idempotency_key,
+            )
+            if record is not None and record.request_hash != attempt.request_hash:
+                request_hash = record.request_hash
+            forwarded_key = derive_forwarded_idempotency_key(
+                wallet_id=attempt.wallet_id,
+                endpoint=context.endpoint,
+                idempotency_key=context.idempotency_key,
+                request_hash=request_hash,
+            )
         query = UpstreamDispatchStatusQuery(
             attempt_id=attempt.attempt_id,
             invocation_id=attempt.idempotency_record_id,
@@ -717,6 +736,8 @@ class McpDispatchReconciliationService:
             outcome=outcome,
             audit_event_id=audit.event_id,
             constraints_evaluated=constraints_evaluated,
+            endpoint=context.endpoint,
+            idempotency_key=context.idempotency_key,
         )
         response, status_code = self._replay_response(
             attempt=attempt,
@@ -1042,6 +1063,66 @@ class McpDispatchReconciliationService:
             )
         return None
 
+    async def _forwarded_key_hash_for_attempt(
+        self,
+        attempt: McpDispatchAttemptModel,
+        *,
+        endpoint: str | None,
+        idempotency_key: str | None,
+    ) -> str | None:
+        """Hash of the key placed in upstream _meta, when a send happened.
+
+        Pre-dispatch failures never forward a key, so prepared attempts omit
+        the member. Action permits rebuild the act1- native key; non-action
+        calls recompute the same fwd1- value the live path sent.
+        """
+        if attempt.dispatched_at is None:
+            return None
+        if endpoint is None or idempotency_key is None:
+            return None
+        if endpoint == ACTION_MCP_IDEMPOTENCY_ENDPOINT:
+            forwarded = await self._action_native_forwarded_key(attempt)
+            if forwarded is None:
+                return None
+            return forwarded_idempotency_key_hash(forwarded)
+        request_hash = attempt.request_hash
+        record = await self._idempotency.get_record(
+            wallet_id=attempt.wallet_id,
+            endpoint=endpoint,
+            idempotency_key=idempotency_key,
+        )
+        if record is not None and record.request_hash != attempt.request_hash:
+            request_hash = record.request_hash
+        forwarded = derive_forwarded_idempotency_key(
+            wallet_id=attempt.wallet_id,
+            endpoint=endpoint,
+            idempotency_key=idempotency_key,
+            request_hash=request_hash,
+        )
+        return forwarded_idempotency_key_hash(forwarded)
+
+    async def _action_native_forwarded_key(
+        self,
+        attempt: McpDispatchAttemptModel,
+    ) -> str | None:
+        """Rebuild the act1- native key forwarded for an action-permit call."""
+        from app.services.action_permits import action_execution_identity
+
+        factory = get_session_factory()
+        async with factory() as session:
+            permit = await session.get(PermitModel, attempt.permit_id)
+        if permit is None:
+            return None
+        registry = get_service_registry()
+        service = await registry.get(attempt.public_tool_id)
+        binding = registry.get_action_binding(service) if service else None
+        if binding is None:
+            return None
+        try:
+            return action_execution_identity(permit, binding).native_idempotency_key
+        except ValueError:
+            return None
+
     async def _get_or_create_receipt(
         self,
         *,
@@ -1050,6 +1131,8 @@ class McpDispatchReconciliationService:
         outcome: str,
         audit_event_id: str,
         constraints_evaluated: dict[str, Any] | None = None,
+        endpoint: str | None = None,
+        idempotency_key: str | None = None,
     ) -> ReceiptResponse:
         async def adopt_existing(existing: ReceiptResponse) -> ReceiptResponse:
             valid, _, _ = await self._receipts.verify_receipt(existing.receipt_id)
@@ -1084,6 +1167,11 @@ class McpDispatchReconciliationService:
         reason_code = (
             None if attempt.state == "succeeded" else self._public_error(attempt)
         )
+        forwarded_hash = await self._forwarded_key_hash_for_attempt(
+            attempt,
+            endpoint=endpoint,
+            idempotency_key=idempotency_key,
+        )
         try:
             return await self._receipts.create_receipt(
                 idempotency_record_id=attempt.idempotency_record_id,
@@ -1104,6 +1192,7 @@ class McpDispatchReconciliationService:
                 reason_code=reason_code,
                 approval_id=attempt.approval_id,
                 constraints_evaluated=constraints_evaluated,
+                forwarded_idempotency_key_hash=forwarded_hash,
             )
         except ReceiptError:
             # Another process may have finalized the same attempt after our

@@ -32,6 +32,10 @@ from app.main import app
 from app.routers.mcp import ToolCallRequest
 from app.schemas.billing import ServiceCategory
 from app.services.agent_money import get_agent_money
+from app.services.forwarded_idempotency_key import (
+    derive_forwarded_idempotency_key,
+    forwarded_idempotency_key_hash,
+)
 from app.services.idempotency import (
     GOVERNED_MCP_IDEMPOTENCY_ENDPOINT,
     get_idempotency_service,
@@ -608,7 +612,16 @@ async def test_governed_upstream_success_replays_without_second_debit_or_dispatc
             refunded=False,
         )
         assert executor.calls[0]["invocation_id"] == persisted.record.record_id
-        assert executor.calls[0]["idempotency_key"] == idempotency_key
+        expected_forwarded = derive_forwarded_idempotency_key(
+            wallet_id=provisioned["agent_wallet_id"],
+            endpoint=persisted.record.endpoint,
+            idempotency_key=idempotency_key,
+            request_hash=persisted.record.request_hash,
+        )
+        assert executor.calls[0]["idempotency_key"] == expected_forwarded
+        assert result["receipt"]["forwarded_idempotency_key_hash"] == (
+            forwarded_idempotency_key_hash(expected_forwarded)
+        )
         assert result["receipt"]["receipt_id"] == persisted.receipt.receipt_id
         assert result["receipt"]["dispatch_attempt_id"] == (
             persisted.attempt.attempt_id

@@ -363,3 +363,23 @@ async def test_v1_rejects_org_id_in_body(hub) -> None:
     assert response.status_code == 422
     data = response.json()
     assert data["error"]["code"] == "validation_error"
+
+
+def test_task_command_parse_no_redos() -> None:
+    """Test that adversarial input parses or rejects quickly (no ReDoS)."""
+    import time
+
+    from slack_hub.slack.events import _parse_task_command
+
+    # 50k-char adversarial string with many repetitions
+    adversarial = "task\t@-\t" + "\t\t" * 25000
+
+    start_time = time.time()
+    result = _parse_task_command(adversarial)
+    elapsed = time.time() - start_time
+
+    # Should parse or reject in under 100ms
+    assert elapsed < 0.1, f"Parsing took {elapsed}s, expected <100ms"
+
+    # Also verify it's rejected due to length cap (>4000 chars)
+    assert result is None, "Adversarial string should be rejected"

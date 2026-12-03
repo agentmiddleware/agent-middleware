@@ -35,10 +35,45 @@ log = structlog.get_logger(__name__)
 
 _LEADING_MENTION = re.compile(r"^(?:<@[A-Z0-9]+>\s*)+", re.IGNORECASE)
 # Avoid ReDoS: use possessive quantifiers and anchor the pattern tightly
-_TASK = re.compile(
-    r"^task[ \t]+(?:<@([A-Z0-9]+)>|@([\w.-]+))[ \t]+(.+)$",
-    re.IGNORECASE | re.DOTALL,
-)
+# Max length to prevent ReDoS on adversarial inputs
+_MAX_TASK_COMMAND_LENGTH = 4000
+
+
+def _parse_task_command(text: str) -> tuple[str, str] | None:
+    """Parse 'task @bot body' or 'task <@BOTID> body' command.
+
+    Returns (bot_identifier, body_text) or None if not a valid task command.
+    Uses plain string parsing to avoid regex ReDoS (py/polynomial-redos).
+    """
+    # Cap length before parsing
+    if len(text) > _MAX_TASK_COMMAND_LENGTH:
+        return None
+
+    stripped = text.strip()
+    if not stripped.lower().startswith("task"):
+        return None
+
+    # Split on whitespace
+    parts = stripped.split(None, 3)  # ['task', bot_ref, ...body_parts]
+    if len(parts) < 3:
+        return None
+
+    # parts[0] is 'task', parts[1] is the bot reference
+    bot_ref = parts[1]
+    body_text = stripped[len(parts[0]) :].lstrip()  # Everything after 'task'
+    body_text = body_text[len(bot_ref) :].lstrip()  # Everything after bot reference
+
+    # Extract bot identifier from <@BOTID> or @name
+    if bot_ref.startswith("<@") and bot_ref.endswith(">"):
+        bot_id = bot_ref[2:-1]
+        return (bot_id, body_text)
+    elif bot_ref.startswith("@"):
+        bot_name = bot_ref[1:]
+        return (bot_name, body_text)
+    else:
+        return None
+
+
 _COMMAND = re.compile(r"^(approve|deny|cancel|status)(?:\s+(\S+))?\s*$", re.IGNORECASE)
 
 
@@ -173,11 +208,10 @@ async def handle_event_callback(
         await _deny_audit(session, clock, None, "not_allowlisted", user_id)
         return {"ok": True, "ignored": "not_allowlisted"}
 
-    task_match = _TASK.match(text)
-    if task_match and not in_thread:
-        slack_or_key = task_match.group(1) or task_match.group(2) or ""
+    task_parsed = _parse_task_command(text)
+    if task_parsed and not in_thread:
+        slack_or_key, body_text = task_parsed
         bot_key = settings.bot_id_for_slack(slack_or_key) or slack_or_key
-        body_text = (task_match.group(3) or "").strip()
         if bot_key not in settings.hub_worker_bots:
             row.outcome = "ignored"
             await _deny_audit(session, clock, None, "not_allowlisted", user_id or "unknown")

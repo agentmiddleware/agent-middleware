@@ -103,7 +103,7 @@ Branches whose first path segment is an engine name, `ci`, or `dependabot` (for 
 - a standalone PR body line
 - an `author-engine:<engine>` label
 
-All present sources must name the same engine or the check fails. No declaration on such a branch also fails. Allowed engines: `claude`, `codex`, `cursor`, `gemini`, `grok`, `muse`, `kimi`, `pi`, `deepseek`, `hermes`, `antigravity`, `visual-designer`, `product-designer`. Prefer the trailer: changing it changes the head SHA and invalidates old PASS markers. Editing the body or labels re-runs the check.
+If more than one Author-Engine source is present, they must name the same set of author engines or the check fails. That set may contain more than one engine (for example two different trailers on non-merge commits), and a REVIEW: PASS from any engine in the set is ignored. No declaration on such a branch also fails. Allowed engines: `claude`, `codex`, `cursor`, `gemini`, `grok`, `muse`, `kimi`, `pi`, `deepseek`, `hermes`, `antigravity`, `visual-designer`, `product-designer`. Prefer the trailer: changing it changes the head SHA and invalidates old PASS markers. Editing the body or labels re-runs the check.
 
 Example commit message:
 

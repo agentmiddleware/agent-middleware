@@ -1,0 +1,128 @@
+name: AMW API Uptime Check
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: uptime-api
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check /health endpoint
+        id: health
+        run: |
+          echo "Checking https://api.agentmiddleware.dev/health"
+          
+          START_MS=$(date +%s%3N)
+          RESPONSE=$(curl -s -w "\n%{http_code}" --max-time 10 --retry 1 --retry-delay 20 https://api.agentmiddleware.dev/health)
+          END_MS=$(date +%s%3N)
+          
+          HTTP_CODE=$(echo "$RESPONSE" | tail -n1)
+          BODY=$(echo "$RESPONSE" | head -n-1)
+          LATENCY_MS=$((END_MS - START_MS))
+          
+          echo "latency_ms=$LATENCY_MS" >> $GITHUB_OUTPUT
+          echo "http_code=$HTTP_CODE" >> $GITHUB_OUTPUT
+          
+          echo "### /health" >> $GITHUB_STEP_SUMMARY
+          echo "- Status: $HTTP_CODE" >> $GITHUB_STEP_SUMMARY
+          echo "- Latency: ${LATENCY_MS}ms" >> $GITHUB_STEP_SUMMARY
+          echo '```json' >> $GITHUB_STEP_SUMMARY
+          echo "$BODY" | jq . >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          
+          if [ "$HTTP_CODE" != "200" ]; then
+            echo "::error::Health endpoint returned HTTP $HTTP_CODE (latency: ${LATENCY_MS}ms)"
+            echo "Response body: $BODY"
+            exit 1
+          fi
+          
+          STATUS=$(echo "$BODY" | jq -r '.status // empty')
+          if [ "$STATUS" != "healthy" ]; then
+            echo "::error::Health endpoint status is '$STATUS', expected 'healthy' (latency: ${LATENCY_MS}ms)"
+            echo "Response body: $BODY"
+            exit 1
+          fi
+          
+          echo "✅ Health endpoint OK (${LATENCY_MS}ms)"
+
+      - name: Check /health/dependencies endpoint
+        id: dependencies
+        run: |
+          echo "Checking https://api.agentmiddleware.dev/health/dependencies"
+          
+          START_MS=$(date +%s%3N)
+          RESPONSE=$(curl -s -w "\n%{http_code}" --max-time 10 --retry 1 --retry-delay 20 https://api.agentmiddleware.dev/health/dependencies)
+          END_MS=$(date +%s%3N)
+          
+          HTTP_CODE=$(echo "$RESPONSE" | tail -n1)
+          BODY=$(echo "$RESPONSE" | head -n-1)
+          LATENCY_MS=$((END_MS - START_MS))
+          
+          echo "latency_ms=$LATENCY_MS" >> $GITHUB_OUTPUT
+          echo "http_code=$HTTP_CODE" >> $GITHUB_OUTPUT
+          
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### /health/dependencies" >> $GITHUB_STEP_SUMMARY
+          echo "- Status: $HTTP_CODE" >> $GITHUB_STEP_SUMMARY
+          echo "- Latency: ${LATENCY_MS}ms" >> $GITHUB_STEP_SUMMARY
+          echo '```json' >> $GITHUB_STEP_SUMMARY
+          echo "$BODY" | jq . >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          
+          if [ "$HTTP_CODE" != "200" ]; then
+            echo "::error::Dependencies endpoint returned HTTP $HTTP_CODE (latency: ${LATENCY_MS}ms)"
+            echo "Response body: $BODY"
+            exit 1
+          fi
+          
+          STATUS=$(echo "$BODY" | jq -r '.status // empty')
+          if [ "$STATUS" != "healthy" ]; then
+            echo "::error::Dependencies endpoint status is '$STATUS', expected 'healthy' (latency: ${LATENCY_MS}ms)"
+            echo "Response body: $BODY"
+            exit 1
+          fi
+          
+          DEGRADED=$(echo "$BODY" | jq -r '.runtime_degradation.degraded // false')
+          if [ "$DEGRADED" = "true" ]; then
+            REASONS=$(echo "$BODY" | jq -r '.runtime_degradation.reasons | join(", ")')
+            echo "::error::Dependencies endpoint reports degraded runtime: $REASONS (latency: ${LATENCY_MS}ms)"
+            echo "Response body: $BODY"
+            exit 1
+          fi
+          
+          echo "✅ Dependencies endpoint OK (${LATENCY_MS}ms)"
+
+      - name: Check TLS certificate expiry
+        run: |
+          echo "Checking TLS certificate for api.agentmiddleware.dev"
+          
+          CERT_INFO=$(echo | openssl s_client -servername api.agentmiddleware.dev -connect api.agentmiddleware.dev:443 2>/dev/null | openssl x509 -noout -dates)
+          
+          EXPIRY_DATE=$(echo "$CERT_INFO" | grep "notAfter=" | cut -d= -f2)
+          EXPIRY_EPOCH=$(date -d "$EXPIRY_DATE" +%s)
+          NOW_EPOCH=$(date +%s)
+          DAYS_UNTIL_EXPIRY=$(( (EXPIRY_EPOCH - NOW_EPOCH) / 86400 ))
+          
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### TLS Certificate" >> $GITHUB_STEP_SUMMARY
+          echo "- Expires: $EXPIRY_DATE" >> $GITHUB_STEP_SUMMARY
+          echo "- Days until expiry: $DAYS_UNTIL_EXPIRY" >> $GITHUB_STEP_SUMMARY
+          
+          if [ $DAYS_UNTIL_EXPIRY -lt 7 ]; then
+            echo "::error::TLS certificate expires in $DAYS_UNTIL_EXPIRY days (less than 7 days)"
+            exit 1
+          elif [ $DAYS_UNTIL_EXPIRY -lt 21 ]; then
+            echo "::warning::TLS certificate expires in $DAYS_UNTIL_EXPIRY days (less than 21 days)"
+          fi
+          
+          echo "✅ TLS certificate valid for $DAYS_UNTIL_EXPIRY more days"

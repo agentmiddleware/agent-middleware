@@ -1,0 +1,26 @@
+{
+  "text": "Approval requested for weather.get by agent-principal-1",
+  "blocks": [
+    { "type": "header", "text": { "type": "plain_text", "text": "Approval requested", "emoji": false } },
+    { "type": "context", "elements": [ { "type": "mrkdwn", "text": "Preview" } ] },
+    {
+      "type": "section",
+      "fields": [
+        { "type": "mrkdwn", "text": "*Requested by*\nagent-principal-1" },
+        { "type": "mrkdwn", "text": "*Action*\nweather.get" },
+        { "type": "mrkdwn", "text": "*Permit ID*\nperm_01fixture0001" },
+        { "type": "mrkdwn", "text": "*Scope*\nread:weather" },
+        { "type": "mrkdwn", "text": "*Expires at*\n2026-12-03T20:00:00Z" },
+        { "type": "mrkdwn", "text": "*Approval nonce*\nnc_01fixture0001" }
+      ]
+    },
+    {
+      "type": "actions",
+      "block_id": "amw_hub_approval_actions",
+      "elements": [
+        { "type": "button", "text": { "type": "plain_text", "text": "Approve", "emoji": false }, "style": "primary", "action_id": "amw_hub_approve", "value": "{\"nonce\":\"nc_01fixture0001\"}" },
+        { "type": "button", "text": { "type": "plain_text", "text": "Deny", "emoji": false }, "style": "danger", "action_id": "amw_hub_deny", "value": "{\"nonce\":\"nc_01fixture0001\"}" }
+      ]
+    }
+  ]
+}

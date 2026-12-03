@@ -1,0 +1,17 @@
+{
+  "text": "Task task_01fixture0001 update, status running, turn 2, receipt ID rcpt_01fixture0001",
+  "blocks": [
+    { "type": "header", "text": { "type": "plain_text", "text": "Task update", "emoji": false } },
+    { "type": "context", "elements": [ { "type": "mrkdwn", "text": "Preview" } ] },
+    {
+      "type": "section",
+      "fields": [
+        { "type": "mrkdwn", "text": "*Task ID*\ntask_01fixture0001" },
+        { "type": "mrkdwn", "text": "*Status*\nrunning" },
+        { "type": "mrkdwn", "text": "*Turn*\n2" },
+        { "type": "mrkdwn", "text": "*Approver*\nU0123456789" },
+        { "type": "mrkdwn", "text": "*Receipt ID*\nrcpt_01fixture0001" }
+      ]
+    }
+  ]
+}

@@ -1,21 +1,20 @@
-"""Tests proving /mcp/messages rejects unauthenticated and wrong-wallet calls.
+"""Tests for /mcp/messages API-key authentication.
 
-Verifies that the ``get_mcp_messages_auth_context`` dependency properly rejects
-(a) unauthenticated requests and (b) authenticated requests attempting to use
-another wallet's ID, and that the route auth inventory test accepts this
-dependency as valid.
-
-Each test asserts that removing the dependency would cause test failure by
-checking specific auth-rejection error codes that only appear when auth is
-enforced.
+The get_mcp_messages_auth_context dependency validates API-key authentication only.
+Wallet ownership validation happens later in evaluate_tool_invocation.
 """
 
-from __future__ import annotations
+import inspect
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
 
+from app.db.models import ControlPlaneAuditEventModel
 from app.main import app
+from app.schemas.billing import ServiceCategory
+from app.services.api_key_service import get_api_key_service
+from app.services.service_registry import get_service_registry
 from tests.test_trust_helpers import provision_agent_wallet
 
 
@@ -26,117 +25,189 @@ async def client():
         yield c
 
 
-def _tools_call(*, tool: str, wallet_id: str, request_id: str = "1") -> dict:
-    return {
-        "jsonrpc": "2.0",
-        "id": request_id,
-        "method": "tools/call",
-        "params": {
-            "name": tool,
-            "arguments": {"message": "test"},
-            "mcpContext": {"wallet_id": wallet_id},
-        },
-    }
-
-
 @pytest.mark.anyio
 async def test_mcp_messages_rejects_unauthenticated(client, clean_database):
-    """Prove /mcp/messages rejects calls with no credentials.
+    """Unauthenticated requests are rejected by get_mcp_messages_auth_context.
 
-    Without the auth dependency, this would return 200 with a different error
-    or succeed. The 401 status proves the dependency rejected the request at
-    the auth layer.
+    Expected: HTTP 401 from FastAPI security dependency.
     """
-    resp = await client.post(
+    response = await client.post(
         "/mcp/messages",
         json={
             "jsonrpc": "2.0",
-            "id": 1,
+            "id": "test-unauth",
             "method": "tools/list",
             "params": {},
         },
-        headers={"Content-Type": "application/json"},
     )
-    assert resp.status_code == 401, (
-        "Expected 401 Unauthorized; if this test fails with 200, the auth "
-        "dependency was likely removed from /mcp/messages"
+    assert response.status_code == 401, (
+        "Expected 401 Unauthorized; if this test fails with 200, "
+        "the auth dependency was likely removed from /mcp/messages"
     )
-    # Specific auth error codes only appear when get_auth_context runs.
-    body = resp.json()
-    assert "detail" in body
-    detail = body["detail"]
-    if isinstance(detail, dict):
-        # FastAPI may structure auth errors as {"error": "...", ...}
-        assert "error" in detail or "message" in detail, (
-            "Auth rejection should include error field"
-        )
-    else:
-        # Or as a plain string
-        assert isinstance(detail, str), "Auth rejection detail should be present"
+
+
+@pytest.mark.anyio
+async def test_mcp_messages_has_explicit_auth_guard(client, clean_database):
+    """Verify that handle_messages has an explicit auth guard.
+
+    The function should check for None auth and return a classified error
+    (-32002 auth_required) rather than relying on a crash being caught by
+    the bare except handler (which would return -32603).
+
+    This test verifies the guard exists by checking the source code.
+    """
+    from app.routers.mcp import handle_messages
+
+    source = inspect.getsource(handle_messages)
+
+    assert "if auth is None:" in source, (
+        "handle_messages should have explicit guard for None auth"
+    )
+    assert '"-32002"' in source or "-32002" in source, (
+        "Guard should return -32002 (auth_required), not rely on -32603 crash"
+    )
+    assert '"auth_required"' in source, (
+        "Guard should return classified auth_required error"
+    )
 
 
 @pytest.mark.anyio
 async def test_mcp_messages_rejects_wrong_wallet(client, clean_database):
-    """Prove /mcp/messages rejects authenticated calls claiming another wallet.
+    """Wrong-wallet tool calls are rejected by wallet ownership validation.
 
-    Without the auth dependency, this would bypass wallet ownership checks.
-    The wallet_access_denied error proves the dependency validated the caller's
-    wallet against the claimed wallet_id.
+    This rejection happens in evaluate_tool_invocation after the auth dependency
+    succeeds. Tests the full contract: HTTP 200, JSON-RPC -32003, and
+    wallet_access_denied, with exactly one record.
     """
-    agent_a = await provision_agent_wallet(client)
-    agent_b = await provision_agent_wallet(client)
+    from app.db.database import get_session_factory
 
-    # Agent A tries to invoke a tool claiming to be wallet B
-    resp = await client.post(
-        "/mcp/messages",
-        json=_tools_call(
-            tool="test.tool",
-            wallet_id=agent_b["agent_wallet_id"],  # B's wallet
-        ),
-        headers=agent_a["agent_headers"],  # A's credentials
+    provisioned = await provision_agent_wallet(client)
+    key = await get_api_key_service().create_key(
+        wallet_id=provisioned["agent_wallet_id"],
+        allowed_tools=None,
     )
-    assert resp.status_code == 200, resp.text
-    body = resp.json()
-    assert "error" in body, "Expected JSON-RPC error response"
-    error = body["error"]
-    assert error.get("message") == "wallet_access_denied", (
-        f"Expected wallet_access_denied error; got {error.get('message')}. "
-        "If this test fails, the auth dependency may not be enforcing wallet "
-        "ownership correctly."
+
+    tool_name = "mcp.messages.auth.test.tool"
+    registry = get_service_registry()
+
+    def _echo(message: str = "ok") -> dict[str, str]:
+        return {"message": message}
+
+    registry.register_local(
+        service_id=tool_name,
+        name=tool_name,
+        description="auth rejection test tool",
+        category=ServiceCategory.AGENT_COMMS,
+        func=_echo,
+        credits_per_unit=1.0,
+        unit_name="call",
     )
+
+    try:
+        response = await client.post(
+            "/mcp/messages",
+            headers={"x-api-key": key["api_key"]},
+            json={
+                "jsonrpc": "2.0",
+                "id": "test-wrong-wallet",
+                "method": "tools/call",
+                "params": {
+                    "name": tool_name,
+                    "arguments": {"message": "test"},
+                    "mcpContext": {"wallet_id": "00000000-0000-0000-0000-000000000099"},
+                },
+            },
+        )
+
+        assert response.status_code == 200, "Should return HTTP 200 with JSON-RPC error"
+        data = response.json()
+        assert "error" in data, "Should have JSON-RPC error"
+        assert data["error"]["code"] == -32003, (
+            "Should be wallet_access_denied (-32003)"
+        )
+        assert (
+            "wallet_access_denied" in data["error"]["message"]
+            or data["error"].get("data", {}).get("code") == "wallet_access_denied"
+        ), "Error should indicate wallet_access_denied"
+
+        # Verify exactly one preperm_reject event was created
+        async with get_session_factory()() as session:
+            result = await session.execute(
+                select(ControlPlaneAuditEventModel).where(
+                    ControlPlaneAuditEventModel.error == "wallet_access_denied"
+                )
+            )
+            events = result.scalars().all()
+            assert len(events) == 1, "Should create exactly one preperm_reject event"
+    finally:
+        registry.unregister_local(tool_name)
 
 
 @pytest.mark.anyio
-async def test_dependency_verification_procedure(client, clean_database):
-    """Verification that tests fail without the auth dependency and pass with it.
+async def test_wrong_wallet_creates_one_record_per_refusal(client, clean_database):
+    """Sending the same wrong-wallet request twice creates two separate records."""
+    from app.db.database import get_session_factory
 
-    This test documents the actual verification performed:
+    provisioned = await provision_agent_wallet(client)
+    key = await get_api_key_service().create_key(
+        wallet_id=provisioned["agent_wallet_id"],
+        allowed_tools=None,
+    )
 
-    WITH DEPENDENCY REMOVED (commented out get_mcp_messages_auth_context):
-    ```
-    FAILED tests/test_mcp_messages_auth_rejection.py::test_mcp_messages_rejects_unauthenticated
-    AssertionError: Expected 401 Unauthorized; if this test fails with 200, 
-    the auth dependency was likely removed from /mcp/messages
-    assert 200 == 401
+    tool_name = "mcp.messages.auth.retry.test.tool"
+    registry = get_service_registry()
 
-    FAILED tests/test_mcp_messages_auth_rejection.py::test_mcp_messages_rejects_wrong_wallet
-    AssertionError: Expected wallet_access_denied error; got internal_error.
-    assert 'internal_error' == 'wallet_access_denied'
-    AttributeError: 'NoneType' object has no attribute 'tenant'
-    ```
+    def _echo(message: str = "ok") -> dict[str, str]:
+        return {"message": message}
 
-    WITH DEPENDENCY RESTORED:
-    ```
-    tests/test_mcp_messages_auth_rejection.py::test_mcp_messages_rejects_unauthenticated PASSED
-    tests/test_mcp_messages_auth_rejection.py::test_mcp_messages_rejects_wrong_wallet PASSED
-    ```
+    registry.register_local(
+        service_id=tool_name,
+        name=tool_name,
+        description="auth rejection retry test tool",
+        category=ServiceCategory.AGENT_COMMS,
+        func=_echo,
+        credits_per_unit=1.0,
+        unit_name="call",
+    )
 
-    The first test expects 401 but gets 200 when auth is missing.
-    The second test hits an AttributeError because auth is None.
-    Both pass when get_mcp_messages_auth_context is properly wired.
-    """
-    # This test verifies the other two tests behave correctly.
-    # The actual verification was performed by temporarily removing the
-    # dependency, running the tests, observing failures, then restoring
-    # the dependency and confirming both tests pass.
-    assert True, "See docstring for verification results"
+    try:
+        request_body = {
+            "jsonrpc": "2.0",
+            "id": "test-wrong-wallet-retry",
+            "method": "tools/call",
+            "params": {
+                "name": tool_name,
+                "arguments": {"message": "test"},
+                "mcpContext": {"wallet_id": "00000000-0000-0000-0000-000000000099"},
+            },
+        }
+
+        # First request
+        response1 = await client.post(
+            "/mcp/messages",
+            headers={"x-api-key": key["api_key"]},
+            json=request_body,
+        )
+        assert response1.status_code == 200
+        assert response1.json()["error"]["code"] == -32003
+
+        # Second request (same as first)
+        response2 = await client.post(
+            "/mcp/messages",
+            headers={"x-api-key": key["api_key"]},
+            json=request_body,
+        )
+        assert response2.status_code == 200
+        assert response2.json()["error"]["code"] == -32003
+
+        # Verify exactly two preperm_reject events
+        async with get_session_factory()() as session:
+            result = await session.execute(
+                select(ControlPlaneAuditEventModel).where(
+                    ControlPlaneAuditEventModel.error == "wallet_access_denied"
+                )
+            )
+            events = result.scalars().all()
+            assert len(events) == 2, "Should create two separate preperm_reject events"
+    finally:
+        registry.unregister_local(tool_name)

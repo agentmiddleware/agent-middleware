@@ -782,6 +782,20 @@ async def handle_messages(
 
     The request body is a JSON-RPC 2.0 request.
     """
+    if auth is None:
+        return JSONResponse(
+            status_code=200,
+            content={
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {
+                    "code": -32002,
+                    "message": "Authentication required",
+                    "data": {"reason": "auth_required"},
+                },
+            },
+        )
+
     raw_body = await request.body()
 
     async def _shape_reject(

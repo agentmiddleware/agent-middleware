@@ -138,7 +138,7 @@ async def factory() -> Any:
                 [
                     Installation(
                         slack_team_id="T123",
-                        amw_tenant_id="tenant-123",
+                        amw_tenant_id="tenant-default",
                         installed_at=now,
                         revoked_at=None,
                     ),
@@ -863,7 +863,7 @@ async def test_cross_tenant_isolation(
                 "pending_approval",
                 clock=fixed_clock,
                 slack_team_id="T_TEAM_A",
-                amw_tenant_id="tenant-default",
+                amw_tenant_id="tenant-a",
             )
             task_b = make_task(
                 "task-team-b",
@@ -872,7 +872,7 @@ async def test_cross_tenant_isolation(
                 "pending_approval",
                 clock=fixed_clock,
                 slack_team_id="T_TEAM_B",
-                amw_tenant_id="tenant-default",
+                amw_tenant_id="tenant-b",
             )
             session.add(task_a)
             session.add(task_b)

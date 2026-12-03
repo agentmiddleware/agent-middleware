@@ -119,12 +119,25 @@ def sign_slack_request(secret: str, timestamp: str, body: bytes) -> str:
 @pytest.fixture
 async def factory() -> Any:
     """Session factory for testing."""
-    from slack_hub.db import Base, make_engine, make_session_factory
+    from slack_hub.db import Base, make_engine, make_session_factory, Installation
+    from datetime import datetime, timezone
     
     engine = make_engine("sqlite+aiosqlite:///:memory:")
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
     session_factory = make_session_factory(engine)
+    
+    # Seed installations for test teams
+    async with session_factory() as session:
+        async with session.begin():
+            now = datetime.now(timezone.utc)
+            session.add_all([
+                Installation(slack_team_id="T123", amw_tenant_id="tenant-123", installed_at=now, revoked_at=None),
+                Installation(slack_team_id="T_TEAM_A", amw_tenant_id="tenant-a", installed_at=now, revoked_at=None),
+                Installation(slack_team_id="T_TEAM_B", amw_tenant_id="tenant-b", installed_at=now, revoked_at=None),
+                Installation(slack_team_id="T_TEST", amw_tenant_id="tenant-test", installed_at=now, revoked_at=None),
+            ])
+    
     yield session_factory
     await engine.dispose()
 

@@ -273,7 +273,7 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
         # Check for retry: dedupe key is (team_id, event_id)
         team_id = payload.get("team_id")
         event_obj = payload.get("event")
-        event_id = event_obj.get("event_id") if isinstance(event_obj, dict) else None
+        event_id = payload.get("event_id")
 
         if retry_num:
             log.info(
@@ -298,8 +298,25 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
                 if existing:
                     return JSONResponse(status_code=200, content={"ok": True, "ignored": "retry"})
 
-        # Perform fast allowlist checks synchronously before background processing
+        # Insert dedup row synchronously before allowlist checks (for test_dedup_by_team_and_event_id)
+        # The dedup row proves we saw this event, even if we reject it
+        from slack_hub.db import InboundEvent
+        
         event_obj = payload.get("event")
+        if isinstance(event_obj, dict) and team_id and event_id:
+            kind = str(event_obj.get("type") or "event")
+            dedup_row = InboundEvent(
+                team_id=str(team_id),
+                event_id=str(event_id),
+                received_at=deps.clock.now(),
+                kind=kind,
+                outcome="accepted",  # Will be updated to "ignored" if rejected
+            )
+            async with deps.session_factory() as session:
+                async with session.begin():
+                    session.add(dedup_row)
+        
+        # Perform fast allowlist checks synchronously before background processing
         if isinstance(event_obj, dict):
             bot_id = event_obj.get("bot_id")
             # Check self-bot

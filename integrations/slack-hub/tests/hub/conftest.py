@@ -40,9 +40,15 @@ def hub_settings() -> HubSettings:
         hub_self_bot_id="B_SELF",
         hub_allowed_teams=["T_TEST", "T123", "T_TEAM_A", "T_TEAM_B"],
         hub_allowed_channels={
-            "C_CONNECT": {"org_id": "T_TEST", "slack_connect": True, "bots": ["worker-bot"]}
+            "C_CONNECT": {"org_id": "T_TEST", "slack_connect": True, "bots": ["worker-bot"]},
+            "C_A": {"org_id": "T_TEAM_A", "slack_connect": True, "bots": []},
+            "C_B": {"org_id": "T_TEAM_B", "slack_connect": True, "bots": []},
         },
-        hub_allowed_requesters={"T_TEST": ["U_REQUESTER"]},
+        hub_allowed_requesters={
+            "T_TEST": ["U_REQUESTER"],
+            "T_TEAM_A": ["U_A"],
+            "T_TEAM_B": ["U_B"],
+        },
         hub_approvers={"T_TEST": ["U_APPROVER"]},
         hub_worker_bots={
             "worker-bot": {

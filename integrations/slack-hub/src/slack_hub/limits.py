@@ -186,6 +186,11 @@ class PerfLimiterAdapter:
 
     The performance module is imported lazily so this branch imports cleanly
     when that file is not present.
+    
+    # TODO(consolidate after #454)
+    This adapter reaches Performance's limiter through lazy import with a
+    fixture fallback when the module is not present. After PR #454 merges,
+    this adapter and FixtureLimiter can be consolidated.
     """
 
     def __init__(self, settings: HubSettings) -> None:

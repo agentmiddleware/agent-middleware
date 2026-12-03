@@ -1,7 +1,7 @@
 """Initial host hub tables.
 
-Revision ID: 0001_hub_initial
-Revises:
+Revision ID: 058_hub_initial
+Revises: 057_receipt_permit_seq_unique
 Create Date: 2026-12-03
 """
 
@@ -10,8 +10,8 @@ from __future__ import annotations
 import sqlalchemy as sa
 from alembic import op
 
-revision = "0001_hub_initial"
-down_revision = None
+revision = "058_hub_initial"
+down_revision = "057_receipt_permit_seq_unique"
 branch_labels = None
 depends_on = None
 

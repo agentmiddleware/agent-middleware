@@ -114,6 +114,7 @@ class HubSettings(BaseSettings):
         validation_alias="HUB_FALLBACK_KEYS",
     )
     hub_fallback_base_url: str = Field(default="", validation_alias="HUB_FALLBACK_BASE_URL")
+    slack_hub_base_url: str = Field(default="", validation_alias="SLACK_HUB_BASE_URL")
     hub_slack_replay_window_seconds: int = Field(
         default=300,
         validation_alias="HUB_SLACK_REPLAY_WINDOW_SECONDS",

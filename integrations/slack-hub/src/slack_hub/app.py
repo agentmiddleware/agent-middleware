@@ -178,6 +178,44 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
             return JSONResponse(status_code=503, content=err.body())
         return JSONResponse(status_code=200, content={"ok": True})
 
+    @app.post("/slack/interactions")
+    async def slack_interactions(request: Request) -> JSONResponse:
+        """Handle Slack interactive components (buttons, etc).
+        
+        Block action values carry only the task_id. The base URL comes from
+        SLACK_HUB_BASE_URL in the environment.
+        """
+        raw = await request.body()
+        timestamp = request.headers.get("x-slack-request-timestamp")
+        signature = request.headers.get("x-slack-signature")
+        try:
+            verify_slack_signature(
+                raw_body=raw,
+                timestamp=timestamp,
+                signature=signature,
+                secret=deps.settings.slack_signing_secret,
+                now_unix=int(deps.clock.now().timestamp()),
+                window_seconds=deps.settings.hub_slack_replay_window_seconds,
+            )
+        except HubError as exc:
+            await _audit_signature(deps, exc)
+            raise
+        # Slack sends interactions as form-urlencoded with a 'payload' field
+        from urllib.parse import parse_qs
+        body = await request.body()
+        parsed = parse_qs(body.decode("utf-8"))
+        payload_str = parsed.get("payload", [""])[0]
+        if not payload_str:
+            raise HubError("validation_error", detail="payload field is required")
+        import json
+        payload = json.loads(payload_str)
+        if not isinstance(payload, dict):
+            raise HubError("validation_error", detail="payload must be a JSON object")
+        
+        # For now, acknowledge all interactions
+        # Block action values should contain only task_id for future implementation
+        return JSONResponse(status_code=200, content={"ok": True})
+
     @app.post("/slack/events")
     async def slack_events(request: Request) -> JSONResponse:
         raw = await request.body()

@@ -20,6 +20,7 @@ ERROR_STATUS: dict[str, int] = {
     "fallback_key_unknown": 401,
     "unauthorized": 401,
     "not_allowlisted": 403,
+    "installation_not_found": 403,
     "org_not_allowed": 403,
     "channel_not_allowed": 403,
     "requester_not_allowed": 403,

@@ -67,11 +67,28 @@ async def handle_interaction(
 
     # Load task scoped to (team_id, tenant_id)
     # Tenancy key is (slack_team_id, amw_tenant_id)
-    # In full implementation, amw_tenant_id comes from the verified installation/workspace record
-    # Load task with tenancy filtering on slack_team_id
-    # TODO: When installation table exists, also verify amw_tenant_id from verified installation
+    from slack_hub.db import get_tenant_id
+    
+    # Look up tenant from verified installation
     try:
-        task = await load_task(session, task_id, slack_team_id=team_id)
+        amw_tenant_id = await get_tenant_id(session, team_id)
+    except HubError as exc:
+        if exc.code == "installation_not_found":
+            log.warning(
+                "interaction_no_installation",
+                task_id=task_id,
+                team_id=team_id,
+            )
+            # Return ephemeral refusal
+            return {
+                "response_type": "ephemeral",
+                "text": "This workspace is not installed. Please reinstall the app.",
+            }
+        raise
+    
+    # Load task with tenancy filtering
+    try:
+        task = await load_task(session, task_id, slack_team_id=team_id, amw_tenant_id=amw_tenant_id)
     except HubError as e:
         if e.code == "task_not_found":
             # Silently reject cross-tenant access attempts (return 200 ack with no action)

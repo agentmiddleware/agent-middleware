@@ -64,6 +64,20 @@ def _in_clause(column: str, values: tuple[str, ...]) -> str:
     return f"{column} IN ({quoted})"
 
 
+class Installation(Base):
+    """Verified Slack workspace installations.
+    
+    Maps slack_team_id to amw_tenant_id for tenancy isolation.
+    Only active installations (revoked_at IS NULL) are valid.
+    """
+    __tablename__ = "installations"
+
+    slack_team_id: Mapped[str] = mapped_column(String, primary_key=True)
+    amw_tenant_id: Mapped[str] = mapped_column(String, nullable=False)
+    installed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 class Task(Base):
     __tablename__ = "tasks"
     __table_args__ = (
@@ -301,3 +315,25 @@ def make_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSession
 
 def money(value: Decimal | int | str | float) -> Decimal:
     return Decimal(str(value))
+
+
+async def get_tenant_id(session: AsyncSession, slack_team_id: str) -> str:
+    """Look up amw_tenant_id for a verified slack_team_id.
+    
+    Raises HubError('installation_not_found') when no active installation exists.
+    """
+    from sqlalchemy import select
+    from slack_hub.hub_errors import HubError
+    
+    stmt = select(Installation.amw_tenant_id).where(
+        Installation.slack_team_id == slack_team_id,
+        Installation.revoked_at.is_(None),
+    )
+    result = await session.scalar(stmt)
+    if result is None:
+        raise HubError(
+            "installation_not_found",
+            detail="no active installation for this workspace",
+            details={"slack_team_id": slack_team_id},
+        )
+    return result

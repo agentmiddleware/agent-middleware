@@ -36,6 +36,14 @@ def _in(column: str, values: tuple[str, ...]) -> str:
 
 def upgrade() -> None:
     op.create_table(
+        "installations",
+        sa.Column("slack_team_id", sa.String(), primary_key=True),
+        sa.Column("amw_tenant_id", sa.String(), nullable=False),
+        sa.Column("installed_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("revoked_at", sa.DateTime(timezone=True), nullable=True),
+    )
+    
+    op.create_table(
         "tasks",
         sa.Column("task_id", sa.String(), primary_key=True),
         sa.Column("slack_team_id", sa.String(), nullable=False),
@@ -239,3 +247,4 @@ def downgrade() -> None:
     op.drop_index("ix_tasks_org_created", table_name="tasks")
     op.drop_index("ix_tasks_state", table_name="tasks")
     op.drop_table("tasks")
+    op.drop_table("installations")

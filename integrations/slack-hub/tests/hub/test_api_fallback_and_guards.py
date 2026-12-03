@@ -104,8 +104,6 @@ def test_fallback_sign_and_tamper() -> None:
 
 async def test_api_idempotency_and_worker_cannot_dispatch(hub) -> None:
     body = {
-        "slack_team_id": "T_TEST",
-        "amw_tenant_id": "T_TEST",
         "org_id": "T_TEST",
         "channel_id": "C_CONNECT",
         "requester_user_id": "U_REQUESTER",
@@ -145,6 +143,39 @@ async def test_api_idempotency_and_worker_cannot_dispatch(hub) -> None:
     assert live.status_code == 200
     ready = await hub.client.get("/health/ready")
     assert ready.status_code == 503
+
+
+async def test_api_rejects_body_supplied_tenant(hub) -> None:
+    """Prove that supplying slack_team_id or amw_tenant_id in body is rejected."""
+    body_with_team = {
+        "slack_team_id": "T_EVIL",
+        "org_id": "T_TEST",
+        "channel_id": "C_CONNECT",
+        "requester_user_id": "U_REQUESTER",
+        "bot_id": "worker-bot",
+        "title": "hack",
+        "input_text": "cross tenant",
+        "budget_credits": "10",
+    }
+    headers = {**auth_headers(), "Idempotency-Key": "idem-evil-1"}
+    response = await hub.client.post("/v1/tasks", headers=headers, json=body_with_team)
+    assert response.status_code == 422
+    assert "cannot be supplied" in response.json()["error"]["message"]
+    
+    body_with_tenant = {
+        "amw_tenant_id": "tenant-evil",
+        "org_id": "T_TEST",
+        "channel_id": "C_CONNECT",
+        "requester_user_id": "U_REQUESTER",
+        "bot_id": "worker-bot",
+        "title": "hack2",
+        "input_text": "cross tenant",
+        "budget_credits": "10",
+    }
+    headers2 = {**auth_headers(), "Idempotency-Key": "idem-evil-2"}
+    response2 = await hub.client.post("/v1/tasks", headers=headers2, json=body_with_tenant)
+    assert response2.status_code == 422
+    assert "cannot be supplied" in response2.json()["error"]["message"]
 
 
 async def test_worker_event_cannot_create_task(hub) -> None:

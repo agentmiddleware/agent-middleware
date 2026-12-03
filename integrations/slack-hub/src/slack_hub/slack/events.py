@@ -166,6 +166,23 @@ async def handle_event_callback(
             row.outcome = "ignored"
             await _deny_audit(session, clock, None, "not_allowlisted", user_id or "unknown")
             return {"ok": True, "ignored": "not_allowlisted"}
+        
+        from slack_hub.db import get_tenant_id
+        
+        try:
+            amw_tenant_id = await get_tenant_id(session, team_id)
+        except HubError as exc:
+            if exc.code == "installation_not_found":
+                row.outcome = "ignored"
+                import structlog
+                structlog.get_logger().warning(
+                    "event_no_installation",
+                    team_id=team_id,
+                    event_id=event_id,
+                )
+                return {"ok": True, "ignored": "installation_not_found"}
+            raise
+        
         outcome = await create_task(
             session,
             settings=settings,
@@ -174,7 +191,7 @@ async def handle_event_callback(
             clock=clock,
             idempotency_key=event_id,
             slack_team_id=team_id,
-            amw_tenant_id=team_id,  # TODO: Look up from verified installation
+            amw_tenant_id=amw_tenant_id,
             org_id=team_id,
             channel_id=channel_id,
             requester_user_id=user_id,

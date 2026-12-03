@@ -317,9 +317,15 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
         raw = await request.json()
         if not isinstance(raw, dict):
             raise HubError("validation_error", detail="JSON object required")
+        
+        # Reject any attempt to supply tenant fields - they must be derived from auth
+        if "slack_team_id" in raw or "amw_tenant_id" in raw:
+            raise HubError(
+                "validation_error",
+                detail="slack_team_id and amw_tenant_id cannot be supplied in request body",
+            )
+        
         required = [
-            "slack_team_id",
-            "amw_tenant_id",
             "org_id",
             "channel_id",
             "requester_user_id",
@@ -333,8 +339,17 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
             raise HubError(
                 "validation_error", detail="missing fields", details={"missing": missing}
             )
+        
+        # Derive tenant from authenticated caller's verified installation
+        # org_id maps to slack_team_id (they're the same for now)
+        org_id = str(raw["org_id"])
+        slack_team_id = org_id
+        
         async with deps.session_factory() as session:
             async with session.begin():
+                from slack_hub.db import get_tenant_id
+                amw_tenant_id = await get_tenant_id(session, slack_team_id)
+                
                 outcome = await create_task(
                     session,
                     settings=deps.settings,
@@ -342,9 +357,9 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
                     permits=deps.permits,
                     clock=deps.clock,
                     idempotency_key=key,
-                    slack_team_id=str(raw["slack_team_id"]),
-                    amw_tenant_id=str(raw["amw_tenant_id"]),
-                    org_id=str(raw["org_id"]),
+                    slack_team_id=slack_team_id,
+                    amw_tenant_id=amw_tenant_id,
+                    org_id=org_id,
                     channel_id=str(raw["channel_id"]),
                     requester_user_id=str(raw["requester_user_id"]),
                     bot_id=str(raw["bot_id"]),

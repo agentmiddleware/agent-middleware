@@ -11,10 +11,20 @@ from pathlib import Path
 
 import pytest
 import pytest_asyncio
+from hypothesis import settings as hypothesis_settings
 from sqlalchemy import DateTime, event, inspect as sa_inspect, text
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.exc import ArgumentError
 from sqlalchemy.orm import Session
+
+# Increase locally with AMW_HYPOTHESIS_MAX_EXAMPLES=2000. No optional import:
+# CI must exercise the properties instead of silently skipping them.
+hypothesis_settings.register_profile(
+    "amw",
+    max_examples=int(os.getenv("AMW_HYPOTHESIS_MAX_EXAMPLES", "200")),
+    deadline=None,
+)
+hypothesis_settings.load_profile("amw")
 
 # --- Proof-surface test classification -------------------------------------
 # The product is the trust plane (app/trust + the core trust routers). Everything

@@ -45,4 +45,5 @@ aiosqlite>=0.22.1      # Async SQLite driver for testing
 pytest>=9.2.0
 pytest-asyncio>=1.5.0
 pytest-cov>=7.1.0
+hypothesis>=6.100.0    # Property/fuzz tests; required by the CI gateway suite
 mypy==2.4.1            # Type checking. Must match requirements-dev.txt and MYPY_VERSION

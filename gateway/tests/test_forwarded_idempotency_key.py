@@ -9,6 +9,7 @@ import subprocess
 import sys
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -434,6 +435,113 @@ def test_migration_058_up_down(tmp_path, monkeypatch: pytest.MonkeyPatch) -> Non
     engine.dispose()
     with pytest.raises(RuntimeError, match="058 downgrade refused"):
         command.downgrade(config, "057_receipt_permit_seq_unique")
+
+
+def _load_migration_058():
+    import importlib.util
+
+    path = (
+        ROOT
+        / "gateway"
+        / "migrations"
+        / "versions"
+        / "058_receipt_forwarded_key_hash.py"
+    )
+    spec = importlib.util.spec_from_file_location("migration_058_lock_order", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _capture_058_downgrade(
+    monkeypatch: pytest.MonkeyPatch, dialect_name: str
+) -> list[str]:
+    """Run 058 downgrade against a fake connection and record statement order."""
+    module = _load_migration_058()
+    statements: list[str] = []
+
+    class _Result:
+        def scalar_one(self) -> int:
+            return 0
+
+    class _Connection:
+        def __init__(self) -> None:
+            self.dialect = SimpleNamespace(name=dialect_name)
+
+        def execute(self, statement, *args, **kwargs):
+            text = getattr(statement, "text", None)
+            statements.append(text if isinstance(text, str) else str(statement))
+            return _Result()
+
+    class _Batch:
+        def __init__(self, table: str) -> None:
+            self.table = table
+
+        def __enter__(self) -> _Batch:
+            return self
+
+        def __exit__(self, *exc: object) -> bool:
+            return False
+
+        def drop_column(self, column: str) -> None:
+            statements.append(f"DROP COLUMN {self.table}.{column}")
+
+    monkeypatch.setattr(module.op, "get_bind", lambda: _Connection())
+    monkeypatch.setattr(module.op, "batch_alter_table", lambda table: _Batch(table))
+    monkeypatch.setattr(
+        module,
+        "_columns",
+        lambda table: {
+            "receipts": {module.RECEIPT_COLUMN},
+            "mcp_dispatch_attempts": {module.ATTEMPT_COLUMN},
+        }[table],
+    )
+    module.downgrade()
+    return statements
+
+
+def test_058_postgres_downgrade_locks_before_populated_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _load_migration_058()
+    statements = _capture_058_downgrade(monkeypatch, "postgresql")
+    lock_at = statements.index(
+        "LOCK TABLE receipts, mcp_dispatch_attempts IN SHARE ROW EXCLUSIVE MODE"
+    )
+    receipt_check = (
+        f"SELECT COUNT(*) FROM receipts WHERE {module.RECEIPT_COLUMN} IS NOT NULL"
+    )
+    attempt_check = (
+        "SELECT COUNT(*) FROM mcp_dispatch_attempts "
+        f"WHERE {module.ATTEMPT_COLUMN} IS NOT NULL"
+    )
+    assert statements == [
+        "LOCK TABLE receipts, mcp_dispatch_attempts IN SHARE ROW EXCLUSIVE MODE",
+        receipt_check,
+        attempt_check,
+        f"DROP COLUMN receipts.{module.RECEIPT_COLUMN}",
+        f"DROP COLUMN mcp_dispatch_attempts.{module.ATTEMPT_COLUMN}",
+    ]
+    assert lock_at < statements.index(receipt_check)
+    assert lock_at < statements.index(attempt_check)
+
+
+def test_058_sqlite_downgrade_does_not_take_postgres_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _load_migration_058()
+    statements = _capture_058_downgrade(monkeypatch, "sqlite")
+    assert all("LOCK" not in statement for statement in statements)
+    assert statements == [
+        (f"SELECT COUNT(*) FROM receipts WHERE {module.RECEIPT_COLUMN} IS NOT NULL"),
+        (
+            "SELECT COUNT(*) FROM mcp_dispatch_attempts "
+            f"WHERE {module.ATTEMPT_COLUMN} IS NOT NULL"
+        ),
+        f"DROP COLUMN receipts.{module.RECEIPT_COLUMN}",
+        f"DROP COLUMN mcp_dispatch_attempts.{module.ATTEMPT_COLUMN}",
+    ]
 
 
 @pytest.mark.anyio

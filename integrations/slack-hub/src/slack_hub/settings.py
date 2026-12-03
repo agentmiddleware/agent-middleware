@@ -1,0 +1,227 @@
+"""Environment contract for the host hub.
+
+URL normalization follows ``gateway/app/core/db_urls.py`` (postgres scheme to
+the SQLAlchemy asyncpg driver). The gateway package is not imported.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from decimal import Decimal
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_TEST_PREFIX = "TEST-ONLY-"
+
+
+def as_sqlalchemy_url(url: str) -> str:
+    """Return a URL suitable for SQLAlchemy ``create_async_engine``.
+
+    Railway often sets ``postgres://`` or ``postgresql://``. Async SQLAlchemy
+    needs ``postgresql+asyncpg://``. Same mapping as gateway ``as_sqlalchemy_url``.
+    """
+    trimmed = (url or "").strip()
+    if not trimmed:
+        return trimmed
+    marker = "://"
+    index = trimmed.find(marker)
+    if index == -1:
+        return trimmed
+    scheme = trimmed[: index + len(marker)].lower()
+    rest = trimmed[index + len(marker) :]
+    if scheme == "postgresql+asyncpg://":
+        return scheme + rest
+    if scheme in ("postgres://", "postgresql://"):
+        return "postgresql+asyncpg://" + rest
+    return trimmed
+
+
+def _parse_jsonish(value: Any) -> Any:
+    if not isinstance(value, str):
+        return value
+    stripped = value.strip()
+    if not stripped:
+        return stripped
+    if stripped[0] in "[{":
+        return json.loads(stripped)
+    return value
+
+
+class ChannelRule(BaseModel):
+    org_id: str
+    slack_connect: bool
+    bots: list[str] = Field(default_factory=list)
+
+
+class WorkerBot(BaseModel):
+    slack_bot_id: str
+    requires_approval: bool = False
+    token_env: str
+
+
+class OrgRule(BaseModel):
+    auto_approve_max_credits: Decimal = Decimal("1000000")
+
+
+class HubSettings(BaseSettings):
+    """Process environment for one hub instance.
+
+    ``HUB_ENV=production`` refuses secrets that start with ``TEST-ONLY-``,
+    the fake provider, and a fallback base URL that is not HTTPS.
+    """
+
+    model_config = SettingsConfigDict(env_file=None, extra="ignore", populate_by_name=True)
+
+    database_url: str = Field(
+        default="sqlite+aiosqlite:///:memory:",
+        validation_alias="DATABASE_URL",
+    )
+    port: int = Field(default=8000, validation_alias="PORT")
+    hub_env: Literal["development", "test", "production"] = Field(
+        default="development",
+        validation_alias="HUB_ENV",
+    )
+    slack_signing_secret: str = Field(default="", validation_alias="SLACK_SIGNING_SECRET")
+    slack_bot_token: str = Field(default="", validation_alias="SLACK_BOT_TOKEN")
+    hub_self_bot_id: str = Field(default="", validation_alias="HUB_SELF_BOT_ID")
+    hub_allowed_teams: list[str] = Field(default_factory=list, validation_alias="HUB_ALLOWED_TEAMS")
+    hub_allowed_channels: dict[str, ChannelRule] = Field(
+        default_factory=dict,
+        validation_alias="HUB_ALLOWED_CHANNELS",
+    )
+    hub_allowed_requesters: dict[str, list[str]] = Field(
+        default_factory=dict,
+        validation_alias="HUB_ALLOWED_REQUESTERS",
+    )
+    hub_approvers: dict[str, list[str]] = Field(
+        default_factory=dict, validation_alias="HUB_APPROVERS"
+    )
+    hub_worker_bots: dict[str, WorkerBot] = Field(
+        default_factory=dict,
+        validation_alias="HUB_WORKER_BOTS",
+    )
+    hub_org_settings: dict[str, OrgRule] = Field(
+        default_factory=dict,
+        validation_alias="HUB_ORG_SETTINGS",
+    )
+    hub_admin_token: str = Field(default="", validation_alias="HUB_ADMIN_TOKEN")
+    hub_fallback_keys: dict[str, str] = Field(
+        default_factory=dict,
+        validation_alias="HUB_FALLBACK_KEYS",
+    )
+    hub_fallback_base_url: str = Field(default="", validation_alias="HUB_FALLBACK_BASE_URL")
+    hub_slack_replay_window_seconds: int = Field(
+        default=300,
+        validation_alias="HUB_SLACK_REPLAY_WINDOW_SECONDS",
+    )
+    hub_approval_ttl_seconds: int = Field(default=3600, validation_alias="HUB_APPROVAL_TTL_SECONDS")
+    hub_default_max_turns: int = Field(default=20, validation_alias="HUB_DEFAULT_MAX_TURNS")
+    hub_default_deadline_seconds: int = Field(
+        default=3600,
+        validation_alias="HUB_DEFAULT_DEADLINE_SECONDS",
+    )
+    hub_default_budget_credits: Decimal = Field(
+        default=Decimal("25"),
+        validation_alias="HUB_DEFAULT_BUDGET_CREDITS",
+    )
+    hub_rate_per_minute: int = Field(default=30, validation_alias="HUB_RATE_PER_MINUTE")
+    hub_limiter: str = Field(default="perf", validation_alias="HUB_LIMITER")
+    hub_provider: Literal["fake", "grok"] = Field(default="fake", validation_alias="HUB_PROVIDER")
+    grok_api_base: str = Field(default="", validation_alias="GROK_API_BASE")
+    grok_model: str = Field(default="", validation_alias="GROK_MODEL")
+    grok_api_key: str = Field(default="", validation_alias="GROK_API_KEY")
+    amw_gateway_url: str = Field(default="", validation_alias="AMW_GATEWAY_URL")
+    amw_api_key: str = Field(default="", validation_alias="AMW_API_KEY")
+    amw_issuer_wallet_id: str = Field(default="", validation_alias="AMW_ISSUER_WALLET_ID")
+    amw_subject_wallet_id: str = Field(default="", validation_alias="AMW_SUBJECT_WALLET_ID")
+    hub_run_dispatcher: bool = Field(default=True, validation_alias="HUB_RUN_DISPATCHER")
+
+    @field_validator("database_url", mode="after")
+    @classmethod
+    def _normalize_database_url(cls, value: str) -> str:
+        return as_sqlalchemy_url(value)
+
+    @field_validator(
+        "hub_allowed_teams",
+        "hub_allowed_channels",
+        "hub_allowed_requesters",
+        "hub_approvers",
+        "hub_worker_bots",
+        "hub_org_settings",
+        "hub_fallback_keys",
+        mode="before",
+    )
+    @classmethod
+    def _parse_json_fields(cls, value: Any) -> Any:
+        parsed = _parse_jsonish(value)
+        if isinstance(parsed, str) and parsed:
+            return [part.strip() for part in parsed.split(",") if part.strip()]
+        return parsed
+
+    @model_validator(mode="after")
+    def _production_guard(self) -> HubSettings:
+        if self.hub_env != "production":
+            return self
+        secrets = [
+            self.slack_signing_secret,
+            self.slack_bot_token,
+            self.hub_admin_token,
+            self.grok_api_key,
+            self.amw_api_key,
+        ]
+        for env_name in self.hub_fallback_keys.values():
+            secrets.append(os.environ.get(env_name, ""))
+        for bot in self.hub_worker_bots.values():
+            secrets.append(os.environ.get(bot.token_env, ""))
+        for value in secrets:
+            if value.startswith(_TEST_PREFIX):
+                raise ValueError("production rejects secrets that start with TEST-ONLY-")
+        if self.hub_provider == "fake":
+            raise ValueError("production rejects HUB_PROVIDER=fake")
+        if self.hub_fallback_base_url and not self.hub_fallback_base_url.lower().startswith(
+            "https://"
+        ):
+            raise ValueError("production fallback base URL must use https")
+        if self.amw_gateway_url and not self.amw_gateway_url.lower().startswith("https://"):
+            raise ValueError("production AMW gateway URL must use https")
+        return self
+
+    def fallback_secret(self, key_id: str) -> str:
+        env_name = self.hub_fallback_keys.get(key_id)
+        if not env_name:
+            return ""
+        return os.environ.get(env_name, "")
+
+    def worker_token(self, bot_id: str) -> str:
+        bot = self.hub_worker_bots.get(bot_id)
+        if bot is None:
+            return ""
+        return os.environ.get(bot.token_env, "")
+
+    def bot_id_for_slack(self, slack_bot_id: str) -> str | None:
+        for bot_id, bot in self.hub_worker_bots.items():
+            if bot.slack_bot_id == slack_bot_id:
+                return bot_id
+        return None
+
+    def auto_approve_max(self, org_id: str) -> Decimal:
+        rule = self.hub_org_settings.get(org_id)
+        if rule is None:
+            return Decimal("1000000")
+        return rule.auto_approve_max_credits
+
+
+def assert_idempotency_key(value: str | None) -> str:
+    """Idempotency keys are 8 to 128 printable ASCII characters."""
+    if value is None or re.fullmatch(r"[\x21-\x7e]{8,128}", value) is None:
+        from slack_hub.hub_errors import HubError
+
+        raise HubError(
+            "validation_error",
+            detail="Idempotency-Key must be 8 to 128 printable ASCII characters",
+        )
+    return value

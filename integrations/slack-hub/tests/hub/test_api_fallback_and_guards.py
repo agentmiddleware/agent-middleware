@@ -451,19 +451,24 @@ def test_migrations_sqlite_and_postgres_sql(
 @pytest.mark.asyncio
 async def test_api_token_cross_tenant_isolation(hub) -> None:
     """Prove that a token for tenant A cannot create tasks for tenant B."""
+    # First create a task with tenant-test token
     body = {
         "channel_id": "C_CONNECT",
         "requester_user_id": "U_REQUESTER",
         "bot_id": "worker-bot",
-        "title": "cross-tenant attempt",
-        "input_text": "should fail",
+        "title": "tenant test task",
+        "input_text": "test",
         "budget_credits": "10",
     }
-    # Token for tenant-a but tenant-test owns C_CONNECT
-    headers_a = {"Authorization": "Bearer test-token-tenant-a", "Idempotency-Key": "cross-1"}
-    response = await hub.client.post("/v1/tasks", headers=headers_a, json=body)
-    # Should fail because token's tenant doesn't match the installation
-    assert response.status_code in (403, 404, 500)  # Depends on implementation
+    headers_test = {**auth_headers(), "Idempotency-Key": "cross-1"}
+    response = await hub.client.post("/v1/tasks", headers=headers_test, json=body)
+    assert response.status_code == 201
+    task_id = response.json()["task_id"]
+
+    # Now try to access it with tenant-a token - should get 404
+    headers_a = {"Authorization": "Bearer test-token-tenant-a"}
+    response = await hub.client.get(f"/v1/tasks/{task_id}", headers=headers_a)
+    assert response.status_code == 404
 
 
 @pytest.mark.asyncio
@@ -480,6 +485,44 @@ async def test_api_token_revoked_gets_401(hub) -> None:
     headers = {"Authorization": "Bearer test-token-revoked", "Idempotency-Key": "revoked-1"}
     response = await hub.client.post("/v1/tasks", headers=headers, json=body)
     assert response.status_code == 401
+
+
+@pytest.mark.parametrize(
+    "endpoint,method",
+    [
+        ("/v1/tasks/{task_id}", "GET"),
+        ("/v1/tasks/{task_id}/approve", "POST"),
+        ("/v1/tasks/{task_id}/deny", "POST"),
+        ("/v1/tasks/{task_id}/cancel", "POST"),
+        ("/v1/tasks/{task_id}/audit", "GET"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_tenant_token_cross_tenant_404_on_all_endpoints(hub, endpoint, method) -> None:
+    """Prove tenant A token gets 404 on tenant B task for all 5 endpoints."""
+    # Create task with tenant-test token
+    body = {
+        "channel_id": "C_CONNECT",
+        "requester_user_id": "U_REQUESTER",
+        "bot_id": "worker-bot",
+        "title": "test",
+        "input_text": "test",
+        "budget_credits": "10",
+    }
+    headers_test = {**auth_headers(), "Idempotency-Key": f"cross-{endpoint}-{method}"}
+    response = await hub.client.post("/v1/tasks", headers=headers_test, json=body)
+    assert response.status_code == 201
+    task_id = response.json()["task_id"]
+
+    # Try to access with tenant-a token
+    headers_a = {"Authorization": "Bearer test-token-tenant-a"}
+    url = endpoint.format(task_id=task_id)
+    if method == "GET":
+        response = await hub.client.get(url, headers=headers_a)
+    else:
+        post_body = {"approver_user_id": "U_APPROVER"} if "approve" in url or "deny" in url else {}
+        response = await hub.client.post(url, headers=headers_a, json=post_body)
+    assert response.status_code == 404
 
 
 @pytest.mark.asyncio

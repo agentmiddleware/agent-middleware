@@ -108,7 +108,6 @@ class HubSettings(BaseSettings):
         default_factory=dict,
         validation_alias="HUB_ORG_SETTINGS",
     )
-    hub_admin_token: str = Field(default="", validation_alias="HUB_ADMIN_TOKEN")
     hub_fallback_keys: dict[str, str] = Field(
         default_factory=dict,
         validation_alias="HUB_FALLBACK_KEYS",
@@ -170,7 +169,6 @@ class HubSettings(BaseSettings):
         secrets = [
             self.slack_signing_secret,
             self.slack_bot_token,
-            self.hub_admin_token,
             self.grok_api_key,
             self.amw_api_key,
         ]

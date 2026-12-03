@@ -418,9 +418,11 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
 
     @app.get("/v1/tasks/{task_id}")
     async def get_task(task_id: str, request: Request) -> JSONResponse:
-        _require_admin(request, deps.settings.hub_admin_token)
+        amw_tenant_id = await _require_tenant_token(request, deps.session_factory)
         async with deps.session_factory() as session:
             task = await load_task(session, task_id)
+            if task.amw_tenant_id != amw_tenant_id:
+                raise HubError("not_found", detail="task not found")
             return JSONResponse(status_code=200, content=task_dict(task))
 
     @app.post("/v1/tasks/{task_id}/turns")
@@ -459,7 +461,7 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
 
     @app.post("/v1/tasks/{task_id}/approve")
     async def post_approve(task_id: str, request: Request) -> JSONResponse:
-        _require_admin(request, deps.settings.hub_admin_token)
+        amw_tenant_id = await _require_tenant_token(request, deps.session_factory)
         raw = await request.json()
         approver = raw.get("approver_user_id") if isinstance(raw, dict) else None
         if not isinstance(approver, str) or not approver:
@@ -467,6 +469,8 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
         async with deps.session_factory() as session:
             async with session.begin():
                 task = await load_task(session, task_id)
+                if task.amw_tenant_id != amw_tenant_id:
+                    raise HubError("not_found", detail="task not found")
                 await approve_task(
                     session,
                     task,
@@ -482,7 +486,7 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
 
     @app.post("/v1/tasks/{task_id}/deny")
     async def post_deny(task_id: str, request: Request) -> JSONResponse:
-        _require_admin(request, deps.settings.hub_admin_token)
+        amw_tenant_id = await _require_tenant_token(request, deps.session_factory)
         raw = await request.json()
         approver = raw.get("approver_user_id") if isinstance(raw, dict) else None
         if not isinstance(approver, str) or not approver:
@@ -490,6 +494,8 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
         async with deps.session_factory() as session:
             async with session.begin():
                 task = await load_task(session, task_id)
+                if task.amw_tenant_id != amw_tenant_id:
+                    raise HubError("not_found", detail="task not found")
                 await deny_task(
                     session,
                     task,
@@ -503,10 +509,12 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
 
     @app.post("/v1/tasks/{task_id}/cancel")
     async def post_cancel(task_id: str, request: Request) -> JSONResponse:
-        _require_admin(request, deps.settings.hub_admin_token)
+        amw_tenant_id = await _require_tenant_token(request, deps.session_factory)
         async with deps.session_factory() as session:
             async with session.begin():
                 task = await load_task(session, task_id)
+                if task.amw_tenant_id != amw_tenant_id:
+                    raise HubError("not_found", detail="task not found")
                 await cancel_task(
                     session,
                     task,
@@ -520,9 +528,11 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
 
     @app.get("/v1/tasks/{task_id}/audit")
     async def get_audit(task_id: str, request: Request) -> JSONResponse:
-        _require_admin(request, deps.settings.hub_admin_token)
+        amw_tenant_id = await _require_tenant_token(request, deps.session_factory)
         async with deps.session_factory() as session:
-            await load_task(session, task_id)
+            task = await load_task(session, task_id)
+            if task.amw_tenant_id != amw_tenant_id:
+                raise HubError("not_found", detail="task not found")
             from sqlalchemy import select
 
             rows = (
@@ -562,11 +572,37 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
     return app
 
 
-def _require_admin(request: Request, expected: str) -> None:
+async def _require_tenant_token(
+    request: Request, session_factory: async_sessionmaker[AsyncSession]
+) -> str:
+    """Authenticate via API token and return the tenant's amw_tenant_id.
+    
+    Raises HubError with 401 if token is missing, invalid, or revoked.
+    """
+    import hashlib
+
+    from slack_hub.db import ApiToken
+
     header = request.headers.get("authorization") or ""
     token = header[7:].strip() if header.lower().startswith("bearer ") else ""
-    if not token or not expected or not secure_compare(token, expected):
-        raise HubError("unauthorized", detail="admin token is missing or invalid")
+    if not token:
+        raise HubError("unauthorized", detail="bearer token required")
+
+    token_sha256 = hashlib.sha256(token.encode()).hexdigest()
+
+    async with session_factory() as session:
+        from sqlalchemy import select
+
+        api_token_row = await session.scalar(
+            select(ApiToken).where(
+                ApiToken.token_sha256 == token_sha256,
+                ApiToken.revoked_at.is_(None),
+            )
+        )
+        if api_token_row is None:
+            raise HubError("unauthorized", detail="invalid or revoked token")
+
+        return api_token_row.amw_tenant_id
 
 
 def _bot_from_token(request: Request, settings: HubSettings) -> str:

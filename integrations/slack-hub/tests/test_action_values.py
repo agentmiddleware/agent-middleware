@@ -123,3 +123,70 @@ def test_no_block_contains_a_url_or_host(payload: dict) -> None:
     rendered = json.dumps(blocks)
     assert "://" not in rendered
     assert "/slack/interactions" not in rendered
+
+
+def _assert_blocks_have_no_url_or_host(payload: dict) -> None:
+    for key, value in _walk(payload["blocks"]):
+        assert key != "url"
+        if isinstance(value, str):
+            assert _URL_OR_HOST.search(value) is None, value
+    assert _URL_OR_HOST.search(payload["text"]) is None, payload["text"]
+
+
+@pytest.mark.parametrize(
+    ("requester", "shown"),
+    [
+        ("https://192.0.2.1", "[link removed]"),
+        ("192.0.2.1", "[link removed]"),
+        ("see https://192.0.2.1 now", "see [link removed] now"),
+        ("localhost", "[link removed]"),
+        ("files.example", "[link removed]"),
+        ("api.internal:443", "[link removed]"),
+        ("[2001:db8::1]", "[link removed]"),
+    ],
+)
+def test_requester_url_or_host_is_redacted(requester: str, shown: str) -> None:
+    payload = build_approval_request(
+        ApprovalRequestMessage(
+            requester=requester,
+            action=FIXTURE_ACTION,
+            scopes=FIXTURE_SCOPES,
+            permit_id=FIXTURE_PERMIT_ID,
+            request_id=FIXTURE_REQUEST_ID,
+            nonce=FIXTURE_NONCE,
+            expires_at=FIXTURE_EXPIRES_AT,
+            task_id=FIXTURE_TASK_ID,
+        )
+    )
+    field_texts = [
+        field["text"]
+        for block in payload["blocks"]
+        if block["type"] == "section"
+        for field in block.get("fields", [])
+    ]
+    assert f"*Requested by*\n{shown}" in field_texts
+    assert "weather.get" in payload["text"]
+    actions = next(block for block in payload["blocks"] if block["type"] == "actions")
+    assert {element["value"] for element in actions["elements"]} == {FIXTURE_TASK_ID}
+    _assert_blocks_have_no_url_or_host(payload)
+
+
+def test_receipt_url_is_redacted() -> None:
+    payload = build_task_thread_update(
+        TaskThreadUpdate(
+            task_id=FIXTURE_TASK_ID,
+            status="running",
+            turn=2,
+            approver=FIXTURE_APPROVER,
+            receipt_ids=["https://192.0.2.1"],
+        )
+    )
+    field_texts = [
+        field["text"]
+        for block in payload["blocks"]
+        if block["type"] == "section"
+        for field in block.get("fields", [])
+    ]
+    assert "*Receipt ID*\n[link removed]" in field_texts
+    assert "192.0.2.1" not in payload["text"]
+    _assert_blocks_have_no_url_or_host(payload)

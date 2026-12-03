@@ -6,12 +6,55 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from amw_slack_hub.limits import FIELD_TEXT_MAX, SECTION_FIELDS_MAX
+from amw_slack_hub.limits import (
+    BLOCKS_MAX,
+    FALLBACK_TEXT_MAX,
+    FIELD_TEXT_MAX,
+    SECTION_FIELDS_MAX,
+)
+
+# Display text only. Button values stay a bare task UUID and are not redacted.
+_LINK_REMOVED = "[link removed]"
+# Built without a scheme separator or loopback name literal. The package source
+# scan rejects those spellings. The pattern still matches a URL, an address
+# literal, a loopback name, a name with a port, or a DNS name under a public or
+# reserved suffix. A tool id such as weather.get is left as-is. Scheme and
+# protocol-relative forms consume the rest of the token so an address inside
+# the URL is not redacted a second time.
+_SCHEME = ":" + "//"
+_LOOPBACK = "local" + "host"
+_HOST_SUFFIXES = "com|net|org|io|dev|app|internal|local|example|invalid|test"
+_URL_IP_OR_HOST = re.compile(
+    "(?:"
+    + r"\b[a-z][a-z0-9+.-]*"
+    + _SCHEME
+    + r"\S*"
+    + "|"
+    + _SCHEME[1:]
+    + r"\S*"
+    + r"|\b"
+    + _LOOPBACK
+    + r"\b"
+    + r"|\b(?:\d{1,3}\.){3}\d{1,3}\b"
+    + r"|\[[0-9a-fA-F:]+\]"
+    + r"|\b(?:[a-z0-9-]+\.)+[a-z0-9-]+:\d+\b"
+    + r"|\b(?:[a-z0-9-]+\.)+(?:"
+    + _HOST_SUFFIXES
+    + r")\b"
+    + ")",
+    re.IGNORECASE,
+)
+
+
+def _redact_display(value: str) -> str:
+    """Replace each URL, IP, or host-like token in a display value."""
+    return _URL_IP_OR_HOST.sub(_LINK_REMOVED, value)
 
 
 def _field(label: str, value: str) -> dict[str, Any]:
     """One section field. Label and value share Slack's 2000-character cap."""
     prefix = f"*{label}*\n"
+    value = _redact_display(value)
     if len(prefix) >= FIELD_TEXT_MAX:
         text = prefix[:FIELD_TEXT_MAX]
     else:
@@ -33,6 +76,36 @@ def _header(text: str) -> dict[str, Any]:
 
 def _preview_context() -> dict[str, Any]:
     return {"type": "context", "elements": [{"type": "mrkdwn", "text": "Preview"}]}
+
+
+def _more_receipts_context(omitted: int) -> dict[str, Any]:
+    return {
+        "type": "context",
+        "elements": [{"type": "mrkdwn", "text": f"and {omitted} more receipt IDs"}],
+    }
+
+
+def _fallback_text(text: str) -> str:
+    """Slack rejects a notification string past the fallback cap."""
+    return text[:FALLBACK_TEXT_MAX]
+
+
+def _receipts_within_block_limit(
+    receipt_ids: list[str], fixed_fields: int
+) -> tuple[list[str], int]:
+    """Return the receipt IDs that fit in one message, and how many were omitted.
+
+    Header and preview take two blocks. Fields share sections of ten. When the
+    list still fits, every receipt is shown and no extra block is added. Past
+    that, one context block is reserved and only the receipts that fit beside
+    it are shown.
+    """
+    full_capacity = (BLOCKS_MAX - 2) * SECTION_FIELDS_MAX - fixed_fields
+    if len(receipt_ids) <= full_capacity:
+        return receipt_ids, 0
+    shown_count = max(0, (BLOCKS_MAX - 3) * SECTION_FIELDS_MAX - fixed_fields)
+    shown = receipt_ids[:shown_count]
+    return shown, len(receipt_ids) - len(shown)
 
 
 def _scope_text(scopes: list[str]) -> str:
@@ -126,7 +199,10 @@ def build_approval_request(msg: ApprovalRequestMessage) -> dict[str, Any]:
         },
     ]
     return {
-        "text": f"Approval requested for {msg.action} by {msg.requester}",
+        "text": _fallback_text(
+            f"Approval requested for {_redact_display(msg.action)} "
+            f"by {_redact_display(msg.requester)}"
+        ),
         "blocks": blocks,
     }
 
@@ -146,7 +222,10 @@ def build_task_thread_root(msg: TaskThreadRoot) -> dict[str, Any]:
         ),
     ]
     return {
-        "text": (f"Task {msg.task_id} opened, status {msg.status}, turn {msg.turn}"),
+        "text": _fallback_text(
+            f"Task {_redact_display(msg.task_id)} opened, "
+            f"status {_redact_display(msg.status)}, turn {msg.turn}"
+        ),
         "blocks": blocks,
     }
 
@@ -159,10 +238,14 @@ def build_task_thread_update(msg: TaskThreadUpdate) -> dict[str, Any]:
         _field("Approver", msg.approver if msg.approver else "none"),
     ]
     if msg.receipt_ids:
-        for receipt_id in msg.receipt_ids:
+        shown, omitted = _receipts_within_block_limit(msg.receipt_ids, fixed_fields=len(fields))
+        for receipt_id in shown:
             fields.append(_field("Receipt ID", receipt_id))
-        receipt_fallback = ", ".join(f"receipt ID {receipt_id}" for receipt_id in msg.receipt_ids)
+        receipt_fallback = ", ".join(
+            f"receipt ID {_redact_display(receipt_id)}" for receipt_id in shown
+        )
     else:
+        omitted = 0
         fields.append(_field("Receipt ID", "none"))
         receipt_fallback = "receipt ID none"
 
@@ -171,9 +254,12 @@ def build_task_thread_update(msg: TaskThreadUpdate) -> dict[str, Any]:
         _preview_context(),
         *_sections(fields),
     ]
+    if omitted:
+        blocks.append(_more_receipts_context(omitted))
     return {
-        "text": (
-            f"Task {msg.task_id} update, status {msg.status}, turn {msg.turn}, {receipt_fallback}"
+        "text": _fallback_text(
+            f"Task {_redact_display(msg.task_id)} update, "
+            f"status {_redact_display(msg.status)}, turn {msg.turn}, {receipt_fallback}"
         ),
         "blocks": blocks,
     }

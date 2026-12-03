@@ -228,6 +228,75 @@ def test_receipt_list_splits_before_section_field_cap(receipt_count: int) -> Non
             assert len(field["text"]) <= FIELD_TEXT_MAX
 
 
+def _receipt_field_values(payload: dict) -> list[str]:
+    return [
+        field["text"].split("\n", 1)[1]
+        for block in payload["blocks"]
+        if block["type"] == "section"
+        for field in block["fields"]
+        if field["text"].startswith("*Receipt ID*\n")
+    ]
+
+
+def test_task_update_shows_every_receipt_at_block_limit() -> None:
+    """4 fixed fields and 48 sections fill the message with no overflow line."""
+    receipt_count = (BLOCKS_MAX - 2) * SECTION_FIELDS_MAX - 4
+    assert receipt_count == 476
+    receipt_ids = _fixture_receipt_ids(receipt_count)
+    payload = build_task_thread_update(
+        TaskThreadUpdate(
+            task_id=FIXTURE_TASK_ID,
+            status="running",
+            turn=2,
+            approver=FIXTURE_APPROVER,
+            receipt_ids=receipt_ids,
+        )
+    )
+    assert len(payload["blocks"]) == BLOCKS_MAX
+    assert len(payload["text"]) <= FALLBACK_TEXT_MAX
+    assert _receipt_field_values(payload) == receipt_ids
+    assert all(
+        "more receipt IDs" not in element["text"]
+        for block in payload["blocks"]
+        if block["type"] == "context"
+        for element in block["elements"]
+    )
+    for text in collect_text_strings(payload):
+        assert lint_copy(text) == [], text
+
+
+def test_task_update_caps_receipts_past_block_limit() -> None:
+    """477 receipts would be 51 blocks. Show the first 466, then the overflow line."""
+    receipt_count = 477
+    shown_count = (BLOCKS_MAX - 3) * SECTION_FIELDS_MAX - 4
+    assert shown_count == 466
+    omitted = receipt_count - shown_count
+    assert omitted == 11
+    receipt_ids = _fixture_receipt_ids(receipt_count)
+    payload = build_task_thread_update(
+        TaskThreadUpdate(
+            task_id=FIXTURE_TASK_ID,
+            status="running",
+            turn=2,
+            approver=FIXTURE_APPROVER,
+            receipt_ids=receipt_ids,
+        )
+    )
+    assert len(payload["blocks"]) == BLOCKS_MAX
+    assert len(payload["text"]) <= FALLBACK_TEXT_MAX
+    assert _receipt_field_values(payload) == receipt_ids[:shown_count]
+    overflow = payload["blocks"][-1]
+    assert overflow == {
+        "type": "context",
+        "elements": [{"type": "mrkdwn", "text": f"and {omitted} more receipt IDs"}],
+    }
+    rendered = json.dumps(payload["blocks"])
+    assert receipt_ids[shown_count] not in rendered
+    assert receipt_ids[-1] not in rendered
+    for text in collect_text_strings(payload):
+        assert lint_copy(text) == [], text
+
+
 def test_field_text_limit_includes_label() -> None:
     prefix = "*Task ID*\n"
     exact_value = "y" * (FIELD_TEXT_MAX - len(prefix))

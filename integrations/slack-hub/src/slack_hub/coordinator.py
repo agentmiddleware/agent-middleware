@@ -1,5 +1,9 @@
 """Slack hub coordinator: every dispatch path enforces the limiter first.
 
+# TODO(consolidate after #454): This module duplicates coordinator dispatch logic
+# that exists in the main coordinator branch. After PR #454 merges, reconcile the
+# dispatch paths with the canonical coordinator implementation.
+
 Dispatch call sites (all must call ``_guarded_dispatch``):
 
 1. ``dispatch_mention``

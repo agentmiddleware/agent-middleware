@@ -245,3 +245,132 @@ async def test_rejected_dispatch_does_not_increment_further(sqlite_limiter) -> N
             )
         ).one()
     assert int(row[0]) == 3
+
+
+async def test_turns_limit_has_retry_after_seconds(session_factory):
+    """TurnsLimitExceeded includes retry_after_seconds for HTTP 429 response."""
+    limiter = __import__("slack_hub.limiter", fromlist=["SlackHubLimiter"]).SlackHubLimiter(
+        config=SlackHubLimiterConfig(max_turns=1),
+        session_factory=session_factory,
+    )
+    now = datetime.now()
+    
+    # First turn succeeds
+    await limiter.check_and_consume(
+        DispatchLimitRequest(
+            workspace_id="W",
+            agent_id="A",
+            thread_id="thread-1",
+            cost_credits=Decimal(0),
+            now=now,
+        )
+    )
+    
+    # Second turn exceeds limit and includes retry_after_seconds
+    with pytest.raises(TurnsLimitExceeded) as exc_info:
+        await limiter.check_and_consume(
+            DispatchLimitRequest(
+                workspace_id="W",
+                agent_id="A",
+                thread_id="thread-1",
+                cost_credits=Decimal(0),
+                now=now + timedelta(seconds=1),
+            )
+        )
+    
+    assert exc_info.value.retry_after_seconds == 300
+    assert exc_info.value.limit == "turns"
+
+
+async def test_rate_limit_has_retry_after_seconds(session_factory):
+    """RateLimitExceeded includes retry_after_seconds for HTTP 429 response."""
+    limiter = __import__("slack_hub.limiter", fromlist=["SlackHubLimiter"]).SlackHubLimiter(
+        config=SlackHubLimiterConfig(rate_limit=1, rate_window_seconds=60),
+        session_factory=session_factory,
+    )
+    now = datetime.now()
+    
+    # First request succeeds
+    await limiter.check_and_consume(
+        DispatchLimitRequest(
+            workspace_id="W",
+            agent_id="A",
+            thread_id="thread-1",
+            cost_credits=Decimal(0),
+            now=now,
+        )
+    )
+    
+    # Second request exceeds rate limit and includes retry_after_seconds
+    with pytest.raises(RateLimitExceeded) as exc_info:
+        await limiter.check_and_consume(
+            DispatchLimitRequest(
+                workspace_id="W",
+                agent_id="A",
+                thread_id="thread-2",
+                cost_credits=Decimal(0),
+                now=now + timedelta(seconds=1),
+            )
+        )
+    
+    assert exc_info.value.retry_after_seconds == 60
+    assert exc_info.value.limit == "rate"
+
+
+async def test_budget_limit_has_retry_after_seconds(session_factory):
+    """BudgetLimitExceeded includes retry_after_seconds for HTTP 429 response."""
+    limiter = __import__("slack_hub.limiter", fromlist=["SlackHubLimiter"]).SlackHubLimiter(
+        config=SlackHubLimiterConfig(default_budget_credits=100.0),
+        session_factory=session_factory,
+    )
+    now = datetime.now()
+    
+    # Request that would exceed budget includes retry_after_seconds
+    with pytest.raises(BudgetLimitExceeded) as exc_info:
+        await limiter.check_and_consume(
+            DispatchLimitRequest(
+                workspace_id="W",
+                agent_id="A",
+                thread_id="thread-1",
+                cost_credits=Decimal(101),
+                now=now,
+            )
+        )
+    
+    assert exc_info.value.retry_after_seconds == 300
+    assert exc_info.value.limit == "budget"
+
+
+async def test_wall_time_limit_has_retry_after_seconds(session_factory):
+    """WallTimeLimitExceeded includes retry_after_seconds for HTTP 429 response."""
+    limiter = __import__("slack_hub.limiter", fromlist=["SlackHubLimiter"]).SlackHubLimiter(
+        config=SlackHubLimiterConfig(max_wall_seconds=10),
+        session_factory=session_factory,
+    )
+    now = datetime.now()
+    
+    # First request starts the timer
+    await limiter.check_and_consume(
+        DispatchLimitRequest(
+            workspace_id="W",
+            agent_id="A",
+            thread_id="thread-1",
+            cost_credits=Decimal(0),
+            now=now,
+        )
+    )
+    
+    # Request after wall time limit includes retry_after_seconds
+    with pytest.raises(WallTimeLimitExceeded) as exc_info:
+        await limiter.check_and_consume(
+            DispatchLimitRequest(
+                workspace_id="W",
+                agent_id="A",
+                thread_id="thread-1",
+                cost_credits=Decimal(0),
+                now=now + timedelta(seconds=11),
+            )
+        )
+    
+    assert exc_info.value.retry_after_seconds == 300
+    assert exc_info.value.limit == "wall_time"

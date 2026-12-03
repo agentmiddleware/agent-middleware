@@ -3,20 +3,34 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "slack-hub"
+name = "slack-hub-agent-middleware"
 version = "0.1.0"
-description = "Slack hub coordinator with Postgres-backed per-dispatch limits"
+description = "Host-side Slack hub that coordinates tasks for company agents. Receipt IDs come from the AMW gateway; this package does not verify agent origin."
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11"
 dependencies = [
     "amw-sdk>=0.4.0",
-    "sqlalchemy[asyncio]>=2.0.0",
+    "fastapi",
+    "uvicorn[standard]",
+    "pydantic>=2.14.1,<2.15",
+    "pydantic-settings",
+    "sqlalchemy[asyncio]>=2",
     "greenlet>=3.0.0",
+    "asyncpg",
+    "alembic",
+    "httpx>=0.28.1,<0.29",
+    "structlog",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest", "pytest-asyncio", "ruff", "aiosqlite"]
+dev = [
+    "pytest",
+    "pytest-asyncio",
+    "aiosqlite",
+    "respx",
+    "ruff",
+]
 
 [project.scripts]
 slack-hub-micro-bench = "slack_hub.bench:main"
@@ -26,10 +40,16 @@ packages = ["src/slack_hub"]
 
 [tool.ruff]
 line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP"]
 
 [tool.pytest.ini_options]
-asyncio_mode = "auto"
 pythonpath = ["src", "../../sdk/python/src"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
 
 [tool.uv.sources]
 amw-sdk = { path = "../../sdk/python", editable = true }

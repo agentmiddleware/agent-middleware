@@ -105,7 +105,13 @@ wires one. There is no environment setting. A deployment calls
 `app.services.mcp_dispatch_reconciliation` in its own startup code. The
 production cleanup singleton reads that registry on every sweep, so
 registering before or after the singleton exists both work. Tests and custom
-callers can pass `status_lookups` to the constructor instead.
+callers can pass `status_lookups` to the constructor instead. A reference
+read-only client, `register_reference_status_lookup` in
+`app.services.reference_status_lookup`, is opt-in (importing it registers
+nothing) and issues `GET {origin}/amw/dispatch-status/{invocation_id}` with
+`Accept: application/json` and an optional bearer token: `completed` supplies
+the MCP result, HTTP 404 or `not_found` stays `delivery_uncertain` with no
+refund, and the partner must honor the forwarded idempotency key.
 
 For a stale `dispatch_claimed` attempt, the reconciler asks the lookup before it
 writes the terminal state. The lookup gets an immutable query: attempt id,

@@ -112,6 +112,14 @@ If the upstream exposes a status endpoint, a deployment can register an optional
 
 The gateway never re-sends the call on this path. Your lookup is your own code, so keep it read-only. The lookup must be an `async def` function, an object with an `async def __call__`, or a `functools.partial` of either. A plain function raises `TypeError` at registration, because the timeout cannot interrupt synchronous code. A non-error (`isError` false) result whose `structuredContent` is missing or does not match the tool's `outputSchema` stays `delivery_uncertain`, as on the live path. `isError` results skip the `outputSchema` check. A lookup that returns something other than an awaitable, such as a sync function marked with `inspect.markcoroutinefunction`, also stays `delivery_uncertain`. The gateway never touches an attempt that already has a signed `delivery_uncertain` receipt, so those still need manual reconciliation. For action-permit calls, the query's `forwarded_idempotency_key` is `None` because the native key sent upstream is not recorded, so match on `invocation_id`. The cleanup log field `dispatch_status_resolved` counts the attempts the lookup resolved.
 
+#### Reference status lookup
+
+`app.services.reference_status_lookup` is one opt-in read-only client for that hook. Importing the module registers nothing, and there is no environment setting. Call `register_reference_status_lookup(origin)` from your own startup code.
+
+The wire contract is a single `GET {origin}/amw/dispatch-status/{invocation_id}`. `invocation_id` is URL-path-quoted. The request sends `Accept: application/json`, an optional `Authorization: Bearer <token>`, and no body. It never uses POST, PUT, or DELETE, and it does not follow redirects.
+
+A `200` JSON object must include string `invocation_id` and `status` (`completed`, `not_found`, `in_progress`, or `unknown`). Optional `tool` and `idempotency_key` echoes must match the query when they are present. `idempotency_key` is checked only when the query's `forwarded_idempotency_key` is set. `completed` must include an object `result` (the MCP `CallToolResult`), which then goes through the same checks as a live response. HTTP `404` or status `not_found` maps to not delivered, which still stays `delivery_uncertain` with no refund. `in_progress`, `unknown`, a mismatched echo, any other status, a non-200 other than 404, a redirect, a timeout, or a bad body returns no answer, so the attempt stays `delivery_uncertain`. The partner must honor the forwarded idempotency key. The client timeout is 4 seconds, under the reconciler's 5 second bound.
+
 ---
 
 ## Examples fail

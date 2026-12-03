@@ -8,7 +8,7 @@ class SlackHubLimitExceeded(Exception):
 
     Raised before the dispatch body runs. Callers must not execute the
     agent turn after catching this (or any subclass).
-    
+
     HTTP responses should return 429 with Retry-After header set to
     retry_after_seconds.
     """

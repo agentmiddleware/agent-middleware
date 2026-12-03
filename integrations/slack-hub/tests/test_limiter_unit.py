@@ -251,13 +251,13 @@ async def test_turns_limit_has_retry_after_seconds(sqlite_limiter):
     """TurnsLimitExceeded includes retry_after_seconds for HTTP 429 response."""
     _existing_limiter, session_factory, _engine = sqlite_limiter
     from slack_hub.limiter import SlackHubLimiter
-    
+
     limiter = SlackHubLimiter(
         session_factory=session_factory,
         config=SlackHubLimiterConfig(max_turns=1),
     )
     now = datetime.now()
-    
+
     # First turn succeeds
     await limiter.check_and_consume(
         DispatchLimitRequest(
@@ -268,7 +268,7 @@ async def test_turns_limit_has_retry_after_seconds(sqlite_limiter):
             now=now,
         )
     )
-    
+
     # Second turn exceeds limit and includes retry_after_seconds
     with pytest.raises(TurnsLimitExceeded) as exc_info:
         await limiter.check_and_consume(
@@ -280,7 +280,7 @@ async def test_turns_limit_has_retry_after_seconds(sqlite_limiter):
                 now=now + timedelta(seconds=1),
             )
         )
-    
+
     assert exc_info.value.retry_after_seconds == 300
     assert exc_info.value.limit == "turns"
 
@@ -289,13 +289,13 @@ async def test_rate_limit_has_retry_after_seconds(sqlite_limiter):
     """RateLimitExceeded includes retry_after_seconds for HTTP 429 response."""
     _existing_limiter, session_factory, _engine = sqlite_limiter
     from slack_hub.limiter import SlackHubLimiter
-    
+
     limiter = SlackHubLimiter(
         session_factory=session_factory,
         config=SlackHubLimiterConfig(rate_limit=1, rate_window_seconds=60),
     )
     now = datetime.now()
-    
+
     # First request succeeds
     await limiter.check_and_consume(
         DispatchLimitRequest(
@@ -306,7 +306,7 @@ async def test_rate_limit_has_retry_after_seconds(sqlite_limiter):
             now=now,
         )
     )
-    
+
     # Second request exceeds rate limit and includes retry_after_seconds
     with pytest.raises(RateLimitExceeded) as exc_info:
         await limiter.check_and_consume(
@@ -318,7 +318,7 @@ async def test_rate_limit_has_retry_after_seconds(sqlite_limiter):
                 now=now + timedelta(seconds=1),
             )
         )
-    
+
     assert exc_info.value.retry_after_seconds == 60
     assert exc_info.value.limit == "rate"
 
@@ -327,13 +327,13 @@ async def test_budget_limit_has_retry_after_seconds(sqlite_limiter):
     """BudgetLimitExceeded includes retry_after_seconds for HTTP 429 response."""
     _existing_limiter, session_factory, _engine = sqlite_limiter
     from slack_hub.limiter import SlackHubLimiter
-    
+
     limiter = SlackHubLimiter(
         session_factory=session_factory,
         config=SlackHubLimiterConfig(default_budget_credits=100.0),
     )
     now = datetime.now()
-    
+
     # Request that would exceed budget includes retry_after_seconds
     with pytest.raises(BudgetLimitExceeded) as exc_info:
         await limiter.check_and_consume(
@@ -345,7 +345,7 @@ async def test_budget_limit_has_retry_after_seconds(sqlite_limiter):
                 now=now,
             )
         )
-    
+
     assert exc_info.value.retry_after_seconds == 300
     assert exc_info.value.limit == "budget"
 
@@ -354,13 +354,13 @@ async def test_wall_time_limit_has_retry_after_seconds(sqlite_limiter):
     """WallTimeLimitExceeded includes retry_after_seconds for HTTP 429 response."""
     _existing_limiter, session_factory, _engine = sqlite_limiter
     from slack_hub.limiter import SlackHubLimiter
-    
+
     limiter = SlackHubLimiter(
         session_factory=session_factory,
         config=SlackHubLimiterConfig(max_wall_seconds=10),
     )
     now = datetime.now()
-    
+
     # First request starts the timer
     await limiter.check_and_consume(
         DispatchLimitRequest(
@@ -371,7 +371,7 @@ async def test_wall_time_limit_has_retry_after_seconds(sqlite_limiter):
             now=now,
         )
     )
-    
+
     # Request after wall time limit includes retry_after_seconds
     with pytest.raises(WallTimeLimitExceeded) as exc_info:
         await limiter.check_and_consume(
@@ -383,6 +383,6 @@ async def test_wall_time_limit_has_retry_after_seconds(sqlite_limiter):
                 now=now + timedelta(seconds=11),
             )
         )
-    
+
     assert exc_info.value.retry_after_seconds == 300
     assert exc_info.value.limit == "wall_time"

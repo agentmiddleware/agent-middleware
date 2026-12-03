@@ -44,12 +44,14 @@ jobs:
               HTTP_CODE="000"
             fi
             LATENCY_MS=$((END_MS - START_MS))
-            STATUS=$(jq -r '.status // empty' "$BODY_FILE" 2>/dev/null || true)
-
-            if [ "$HTTP_CODE" = "200" ] && [ "$STATUS" = "healthy" ]; then
+            
+            # Use jq -e to require field exists; exit code 1 if missing or not "healthy"
+            if [ "$HTTP_CODE" = "200" ] && jq -e '.status == "healthy"' "$BODY_FILE" > /dev/null 2>&1; then
               PASS=1
               break
             fi
+            
+            STATUS=$(jq -r '.status // "missing"' "$BODY_FILE" 2>/dev/null || echo "parse-error")
 
             if [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ]; then
               echo "Attempt ${ATTEMPT} failed (HTTP ${HTTP_CODE}, status '${STATUS:-empty}'); retrying in 20 seconds"
@@ -79,7 +81,7 @@ jobs:
               exit 1
             fi
 
-            echo "::error::Health endpoint status is '$STATUS', expected 'healthy' (latency: ${LATENCY_MS}ms)"
+            echo "::error::Health endpoint missing .status field or status is not 'healthy' (actual: '$STATUS') (latency: ${LATENCY_MS}ms)"
             echo "Response body: $BODY"
             exit 1
           fi
@@ -113,13 +115,17 @@ jobs:
               HTTP_CODE="000"
             fi
             LATENCY_MS=$((END_MS - START_MS))
-            STATUS=$(jq -r '.status // empty' "$BODY_FILE" 2>/dev/null || true)
-            DEGRADED=$(jq -r '.runtime_degradation.degraded // false' "$BODY_FILE" 2>/dev/null || true)
-
-            if [ "$HTTP_CODE" = "200" ] && [ "$STATUS" = "healthy" ] && [ "$DEGRADED" != "true" ]; then
+            
+            # Use jq -e to require fields exist
+            if [ "$HTTP_CODE" = "200" ] && \
+               jq -e '.status == "healthy"' "$BODY_FILE" > /dev/null 2>&1 && \
+               jq -e '.runtime_degradation.degraded == false' "$BODY_FILE" > /dev/null 2>&1; then
               PASS=1
               break
             fi
+            
+            STATUS=$(jq -r '.status // "missing"' "$BODY_FILE" 2>/dev/null || echo "parse-error")
+            DEGRADED=$(jq -r '.runtime_degradation.degraded // "missing"' "$BODY_FILE" 2>/dev/null || echo "parse-error")
 
             if [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ]; then
               echo "Attempt ${ATTEMPT} failed (HTTP ${HTTP_CODE}, status '${STATUS:-empty}', degraded '${DEGRADED:-empty}'); retrying in 20 seconds"
@@ -151,13 +157,17 @@ jobs:
             fi
 
             if [ "$STATUS" != "healthy" ]; then
-              echo "::error::Dependencies endpoint status is '$STATUS', expected 'healthy' (latency: ${LATENCY_MS}ms)"
+              echo "::error::Dependencies endpoint missing .status field or status is not 'healthy' (actual: '$STATUS') (latency: ${LATENCY_MS}ms)"
               echo "Response body: $BODY"
               exit 1
             fi
 
-            REASONS=$(jq -r '.runtime_degradation.reasons | join(", ")' "$BODY_FILE" 2>/dev/null || true)
-            echo "::error::Dependencies endpoint reports degraded runtime: $REASONS (latency: ${LATENCY_MS}ms)"
+            # If we reach here, .status was healthy but .runtime_degradation.degraded check failed
+            REASONS=$(jq -r '.runtime_degradation.reasons // [] | join(", ")' "$BODY_FILE" 2>/dev/null || echo "")
+            echo "::error::Dependencies endpoint missing .runtime_degradation.degraded field or degraded is not false (actual: '$DEGRADED') (latency: ${LATENCY_MS}ms)"
+            if [ -n "$REASONS" ]; then
+              echo "Degradation reasons: $REASONS"
+            fi
             echo "Response body: $BODY"
             exit 1
           fi

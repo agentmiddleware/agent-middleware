@@ -576,7 +576,7 @@ async def _require_tenant_token(
     request: Request, session_factory: async_sessionmaker[AsyncSession]
 ) -> str:
     """Authenticate via API token and return the tenant's amw_tenant_id.
-    
+
     Raises HubError with 401 if token is missing, invalid, or revoked.
     """
     import hashlib

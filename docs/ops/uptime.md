@@ -24,7 +24,8 @@ The uptime check performs the following validations:
 
 Each HTTP request is configured with:
 - 10-second timeout per attempt
-- 1 retry after 20 seconds when an attempt fails its checks (2 attempts total)
+- 1 retry after 20 seconds when an attempt fails (2 attempts total)
+- an attempt passes only when curl exits 0, the HTTP status is 200, the body parses as JSON, and the JSON field checks pass
 - each attempt checked on its own response, so a failed body is discarded before the retry
 
 ## Service Level Objective (SLO)
@@ -35,7 +36,7 @@ This translates to an **error budget** of approximately **3 hours 36 minutes** p
 
 Availability is measured by this uptime check:
 - **Success:** All checks pass (both endpoints return healthy, non-degraded responses, and TLS is valid)
-- **Failure:** Any check fails (non-200 HTTP status, unhealthy status, degraded runtime, or TLS issues)
+- **Failure:** Any check fails (curl error, non-200 HTTP status, invalid JSON, unhealthy status, degraded runtime, or TLS issues)
 
 ## Limitations
 

@@ -13,7 +13,9 @@ secret:
 - ``ENABLE_DOGFOOD_TOOL=true`` so exactly one invokable governed tool
   (``partner.notes.write``, 2 credits/call) is discoverable and executable;
 - ``ENABLE_STANDARD_MCP_ENDPOINT=true`` so off-the-shelf MCP clients can
-  connect to ``POST /mcp``.
+  connect to ``POST /mcp``;
+- ``MCP_AUTO_MINT_SELF_ISSUED_PERMIT=true`` so those clients still receive a
+  self-issued single-tool permit. The product default is off.
 
 The server binds 127.0.0.1 only, on purpose: self-provision mints keys and
 synthetic credits for anyone who can reach the port. Never expose this
@@ -125,6 +127,9 @@ def build_server_env(state_dir: Path, seed: str) -> dict[str, str]:
             "ENABLE_DOGFOOD_TOOL": "true",
             "ENABLE_DEV_KEY_SELF_PROVISION": "true",
             "ENABLE_STANDARD_MCP_ENDPOINT": "true",
+            # Local walkthrough keeps the historical self-issued mint.
+            # Hosted gateways leave this false unless an operator opts in.
+            "MCP_AUTO_MINT_SELF_ISSUED_PERMIT": "true",
             # Exactly one governed tool: a stray upstream config would add a
             # second tool or fail boot on unreachable-upstream readiness.
             "MCP_UPSTREAM_ENABLED": "false",

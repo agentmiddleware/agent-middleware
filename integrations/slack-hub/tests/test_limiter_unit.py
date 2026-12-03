@@ -247,11 +247,14 @@ async def test_rejected_dispatch_does_not_increment_further(sqlite_limiter) -> N
     assert int(row[0]) == 3
 
 
-async def test_turns_limit_has_retry_after_seconds(session_factory):
+async def test_turns_limit_has_retry_after_seconds(sqlite_limiter):
     """TurnsLimitExceeded includes retry_after_seconds for HTTP 429 response."""
-    limiter = __import__("slack_hub.limiter", fromlist=["SlackHubLimiter"]).SlackHubLimiter(
-        config=SlackHubLimiterConfig(max_turns=1),
+    _existing_limiter, session_factory, _engine = sqlite_limiter
+    from slack_hub.limiter import SlackHubLimiter
+    
+    limiter = SlackHubLimiter(
         session_factory=session_factory,
+        config=SlackHubLimiterConfig(max_turns=1),
     )
     now = datetime.now()
     
@@ -282,11 +285,14 @@ async def test_turns_limit_has_retry_after_seconds(session_factory):
     assert exc_info.value.limit == "turns"
 
 
-async def test_rate_limit_has_retry_after_seconds(session_factory):
+async def test_rate_limit_has_retry_after_seconds(sqlite_limiter):
     """RateLimitExceeded includes retry_after_seconds for HTTP 429 response."""
-    limiter = __import__("slack_hub.limiter", fromlist=["SlackHubLimiter"]).SlackHubLimiter(
-        config=SlackHubLimiterConfig(rate_limit=1, rate_window_seconds=60),
+    _existing_limiter, session_factory, _engine = sqlite_limiter
+    from slack_hub.limiter import SlackHubLimiter
+    
+    limiter = SlackHubLimiter(
         session_factory=session_factory,
+        config=SlackHubLimiterConfig(rate_limit=1, rate_window_seconds=60),
     )
     now = datetime.now()
     
@@ -317,11 +323,14 @@ async def test_rate_limit_has_retry_after_seconds(session_factory):
     assert exc_info.value.limit == "rate"
 
 
-async def test_budget_limit_has_retry_after_seconds(session_factory):
+async def test_budget_limit_has_retry_after_seconds(sqlite_limiter):
     """BudgetLimitExceeded includes retry_after_seconds for HTTP 429 response."""
-    limiter = __import__("slack_hub.limiter", fromlist=["SlackHubLimiter"]).SlackHubLimiter(
-        config=SlackHubLimiterConfig(default_budget_credits=100.0),
+    _existing_limiter, session_factory, _engine = sqlite_limiter
+    from slack_hub.limiter import SlackHubLimiter
+    
+    limiter = SlackHubLimiter(
         session_factory=session_factory,
+        config=SlackHubLimiterConfig(default_budget_credits=100.0),
     )
     now = datetime.now()
     
@@ -341,11 +350,14 @@ async def test_budget_limit_has_retry_after_seconds(session_factory):
     assert exc_info.value.limit == "budget"
 
 
-async def test_wall_time_limit_has_retry_after_seconds(session_factory):
+async def test_wall_time_limit_has_retry_after_seconds(sqlite_limiter):
     """WallTimeLimitExceeded includes retry_after_seconds for HTTP 429 response."""
-    limiter = __import__("slack_hub.limiter", fromlist=["SlackHubLimiter"]).SlackHubLimiter(
-        config=SlackHubLimiterConfig(max_wall_seconds=10),
+    _existing_limiter, session_factory, _engine = sqlite_limiter
+    from slack_hub.limiter import SlackHubLimiter
+    
+    limiter = SlackHubLimiter(
         session_factory=session_factory,
+        config=SlackHubLimiterConfig(max_wall_seconds=10),
     )
     now = datetime.now()
     

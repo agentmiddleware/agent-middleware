@@ -4,6 +4,14 @@ This repository starts with a fresh history. Releases are listed here once tagge
 
 ## [Unreleased]
 
+- Docs: `spec/permit-v0.1.md` no longer says an agent cannot mint its own
+  permit. `POST /mcp` auto-mints a single-tool permit for a wallet-scoped key
+  with no permit id; the gateway signs it, and the signed `issuer_wallet_id`
+  is that caller's wallet. The gateway does not verify a signed agent origin
+  before permit evaluation. The same note records what a refusal before
+  permit validation logs and that no portable receipt exists unless a receipt
+  row was stored. Branch `amw/security-automint-optin` is described as a
+  planned opt-in for non-demo tenants, not as shipped behavior.
 - Receipts: additive signed fields `permit_digest`, `approval_digest`,
   `counterparty`, `sequence` (per-permit, from 0 when a caller opts in; left
   unset otherwise), and `prev_receipt_digest` (omitted at sequence 0). Digests

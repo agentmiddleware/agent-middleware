@@ -24,7 +24,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from slack_hub.app import create_app
+from slack_hub.app import AppDeps, create_app
 from slack_hub.clock import Clock
 from slack_hub.db import InboundEvent, Task
 from slack_hub.limits import Limiter
@@ -190,14 +190,17 @@ async def test_3_second_ack_events(
     fake_permit = FakePermit()
     fake_queue = FakeQueue()
 
-    app = create_app(
-        session_factory=factory,
+    deps = AppDeps(
         settings=settings,
-        limiter=slow_limiter,
-        permits=fake_permit,
+        session_factory=factory,
         queue=fake_queue,
+        limiter=slow_limiter,
+        provider=AsyncMock(),
+        transcript=AsyncMock(),
+        permits=fake_permit,
         clock=fixed_clock,
     )
+    app = create_app(settings=settings, deps=deps)
     client = TestClient(app)
 
     # Event payload
@@ -271,14 +274,17 @@ async def test_3_second_ack_interactions(
             )
             session.add(task)
     
-    app = create_app(
-        session_factory=factory,
+    deps = AppDeps(
         settings=settings,
-        limiter=AsyncMock(),
-        permits=AsyncMock(),
+        session_factory=factory,
         queue=FakeQueue(),
+        limiter=AsyncMock(),
+        provider=AsyncMock(),
+        transcript=AsyncMock(),
+        permits=AsyncMock(),
         clock=fixed_clock,
     )
+    app = create_app(settings=settings, deps=deps)
     client = TestClient(app)
 
     # Interaction payload (URL-encoded form)
@@ -327,31 +333,28 @@ async def test_approve_deny_end_to_end(
     Blocker #2: Block values carry only task_id, look up task server-side.
     """
     # Create a task
-    async with test_session_factory() as session:
+    async with factory() as session:
         async with session.begin():
-            task = Task(
-                task_id="task-456",
-                org_id="T123",
-                channel_id="C123",
-                requester_user_id="U123",
-                assigned_bot_id="worker-1",
-                title="test task",
-                input_text="test",
-                state="pending_approval",
-                requires_approval=True,
-                budget_credits=100,
-                created_at=fixed_clock.now(),
+            task = make_task(
+                "task-456",
+                "T123",
+                "C123",
+                "pending_approval",
+                clock=fixed_clock,
             )
             session.add(task)
     
-    app = create_app(
-        session_factory=factory,
+    deps = AppDeps(
         settings=settings,
-        limiter=AsyncMock(),
-        permits=AsyncMock(),
+        session_factory=factory,
         queue=FakeQueue(),
+        limiter=AsyncMock(),
+        provider=AsyncMock(),
+        transcript=AsyncMock(),
+        permits=AsyncMock(),
         clock=fixed_clock,
     )
+    app = create_app(settings=settings, deps=deps)
     client = TestClient(app)
 
     # Test approve
@@ -448,14 +451,17 @@ async def test_dedup_by_team_and_event_id(
     Blocker #3: Same event_id from different teams should both be processed.
     Read X-Slack-Retry-Num and X-Slack-Retry-Reason, ack retries without reprocessing.
     """
-    app = create_app(
-        session_factory=factory,
+    deps = AppDeps(
         settings=settings,
-        limiter=AsyncMock(),
-        permits=AsyncMock(),
+        session_factory=factory,
         queue=FakeQueue(),
+        limiter=AsyncMock(),
+        provider=AsyncMock(),
+        transcript=AsyncMock(),
+        permits=AsyncMock(),
         clock=fixed_clock,
     )
+    app = create_app(settings=settings, deps=deps)
     client = TestClient(app)
 
     # Send event from team A
@@ -578,30 +584,27 @@ async def test_interaction_safety(
     # Create a task for team A
     async with factory() as session:
         async with session.begin():
-            task = Task(
-                task_id="task-secret",
-                org_id="T_TEAM_A",
-                channel_id="C_A",
-                requester_user_id="U_A",
-                assigned_bot_id="worker-1",
-                title="secret task",
-                input_text="secret",
-                state="pending_approval",
-                requires_approval=True,
-                budget_credits=100,
-                created_at=fixed_clock.now(),
+            task = make_task(
+                "task-secret",
+                "T_TEAM_A",
+                "C_A",
+                "pending_approval",
+                clock=fixed_clock,
             )
             session.add(task)
     
     mock_limiter = AsyncMock()
-    app = create_app(
-        session_factory=factory,
+    deps = AppDeps(
         settings=settings,
-        limiter=mock_limiter,
-        permits=AsyncMock(),
+        session_factory=factory,
         queue=FakeQueue(),
+        limiter=mock_limiter,
+        provider=AsyncMock(),
+        transcript=AsyncMock(),
+        permits=AsyncMock(),
         clock=fixed_clock,
     )
+    app = create_app(settings=settings, deps=deps)
     client = TestClient(app)
 
     # Test 1: Forged task_id from team B trying to access team A's task
@@ -689,43 +692,35 @@ async def test_cross_tenant_isolation(
     # Create tasks for both teams
     async with factory() as session:
         async with session.begin():
-            task_a = Task(
-                task_id="task-team-a",
-                org_id="T_TEAM_A",
-                channel_id="C_A",
-                requester_user_id="U_A",
-                assigned_bot_id="worker-1",
-                title="team A task",
-                input_text="team A",
-                state="pending_approval",
-                requires_approval=True,
-                budget_credits=100,
-                created_at=fixed_clock.now(),
+            task_a = make_task(
+                "task-team-a",
+                "T_TEAM_A",
+                "C_A",
+                "pending_approval",
+                clock=fixed_clock,
             )
-            task_b = Task(
-                task_id="task-team-b",
-                org_id="T_TEAM_B",
-                channel_id="C_B",
-                requester_user_id="U_B",
+            task_b = make_task(
+                "task-team-b",
+                "T_TEAM_B",
+                "C_B",
+                "pending_approval",
+                clock=fixed_clock,
                 assigned_bot_id="worker-2",
-                title="team B task",
-                input_text="team B",
-                state="pending_approval",
-                requires_approval=True,
-                budget_credits=100,
-                created_at=fixed_clock.now(),
             )
             session.add(task_a)
             session.add(task_b)
     
-    app = create_app(
-        session_factory=factory,
+    deps = AppDeps(
         settings=settings,
-        limiter=AsyncMock(),
-        permits=AsyncMock(),
+        session_factory=factory,
         queue=FakeQueue(),
+        limiter=AsyncMock(),
+        provider=AsyncMock(),
+        transcript=AsyncMock(),
+        permits=AsyncMock(),
         clock=fixed_clock,
     )
+    app = create_app(settings=settings, deps=deps)
     client = TestClient(app)
 
     # Team A tries to approve team B's task

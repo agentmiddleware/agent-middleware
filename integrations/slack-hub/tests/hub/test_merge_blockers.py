@@ -230,9 +230,9 @@ async def test_3_second_ack_events(
     payload = {
         "type": "event_callback",
         "team_id": "T123",
+        "event_id": "Ev123",
         "event": {
             "type": "app_mention",
-            "event_id": "Ev123",
             "user": "U123",
             "text": "<@B123> task hello",
             "channel": "C123",
@@ -524,9 +524,9 @@ async def test_dedup_by_team_and_event_id(
     payload_a = {
         "type": "event_callback",
         "team_id": "T_TEAM_A",
+        "event_id": "Ev_SAME_ID",
         "event": {
             "type": "app_mention",
-            "event_id": "Ev_SAME_ID",
             "user": "U_A",
             "text": "<@B123> task from A",
             "channel": "C_A",
@@ -555,9 +555,9 @@ async def test_dedup_by_team_and_event_id(
     payload_b = {
         "type": "event_callback",
         "team_id": "T_TEAM_B",
+        "event_id": "Ev_SAME_ID",  # Same event_id!
         "event": {
             "type": "app_mention",
-            "event_id": "Ev_SAME_ID",  # Same event_id!
             "user": "U_B",
             "text": "<@B123> task from B",
             "channel": "C_B",

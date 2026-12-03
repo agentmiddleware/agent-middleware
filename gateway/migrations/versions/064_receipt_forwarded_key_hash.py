@@ -79,7 +79,7 @@ def downgrade() -> None:
             )
     if reasons:
         raise RuntimeError(
-            "058 downgrade refused: "
+            "064 downgrade refused: "
             + "; ".join(reasons)
             + " values that 057 cannot store"
         )

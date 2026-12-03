@@ -29,4 +29,4 @@ Downgrade drops both columns only when every receipt hash and every attempt
 forwarded key is still NULL. If any receipt signed the new member, or any
 attempt stored the digest it forwarded, downgrade refuses so that evidence is
 not destroyed. Clear or retain those rows before rolling back the schema, then
-re-apply 058 to restore the columns.
+re-apply 064 to restore the columns.

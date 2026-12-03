@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import dataclasses
 import hashlib
 import json
@@ -351,18 +353,53 @@ async def test_backcompat_37618e04_verifies_without_forwarded_hash(
     assert fixture == (json.dumps(doc["golden"], indent=2) + "\n").encode()
 
 
+@contextlib.contextmanager
+def _point_app_at_database(monkeypatch: pytest.MonkeyPatch, async_url: str):
+    """Point Alembic and the product services at one disposable SQLite file.
+
+    The suite engine stays open on pytest's event loop. This swaps the
+    process-wide engine pointer so the test can open a second engine on
+    ``async_url`` without disposing the suite engine from another loop.
+    Close that temporary engine with ``close_db`` on the loop that created
+    it before leaving this context.
+    """
+    from app.core.config import get_settings
+    from app.db import database as database_module
+
+    settings = get_settings()
+    previous_url = settings.DATABASE_URL
+    previous_engine = database_module._engine
+    previous_factory = database_module._session_factory
+    monkeypatch.setenv("DATABASE_URL", async_url)
+    settings.DATABASE_URL = async_url
+    database_module._engine = None
+    database_module._session_factory = None
+    try:
+        yield
+    finally:
+        settings.DATABASE_URL = previous_url
+        database_module._engine = previous_engine
+        database_module._session_factory = previous_factory
+
+
+def _alembic_config():
+    from alembic.config import Config
+
+    config = Config(str(ROOT / "gateway" / "alembic.ini"))
+    config.set_main_option("script_location", str(ROOT / "gateway" / "migrations"))
+    return config
+
+
 def test_migration_058_up_down(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
     from alembic import command
-    from alembic.config import Config
     from alembic.script import ScriptDirectory
-    from sqlalchemy import create_engine, inspect, text
+    from sqlalchemy import create_engine, inspect
 
     db_path = tmp_path / "fwd-key-migration.db"
     async_url = f"sqlite+aiosqlite:///{db_path}"
     sync_url = f"sqlite:///{db_path}"
     monkeypatch.setenv("DATABASE_URL", async_url)
-    config = Config(str(ROOT / "gateway" / "alembic.ini"))
-    config.set_main_option("script_location", str(ROOT / "gateway" / "migrations"))
+    config = _alembic_config()
 
     command.upgrade(config, "057_receipt_permit_seq_unique")
     command.upgrade(config, "058_receipt_forwarded_key_hash")
@@ -388,53 +425,100 @@ def test_migration_058_up_down(tmp_path, monkeypatch: pytest.MonkeyPatch) -> Non
     script = ScriptDirectory.from_config(config)
     assert script.get_current_head() == "058_receipt_forwarded_key_hash"
 
-    # Populated receipt hash and attempt key both refuse downgrade.
-    command.upgrade(config, "058_receipt_forwarded_key_hash")
-    engine = create_engine(sync_url)
-    with engine.begin() as connection:
-        connection.execute(text("PRAGMA foreign_keys=OFF"))
-        connection.execute(
-            text(
-                """
-                INSERT INTO receipts (
-                    receipt_id, permit_id, wallet_id, tool, request_hash,
-                    credits_authorized, credits_charged, outcome, created_at,
-                    signature, signature_key_id, forwarded_idempotency_key_hash
-                ) VALUES (
-                    'rcpt-058-downgrade', 'pmt-058', 'wal-058', 'tool-058',
-                    :request_hash, 1, 0, 'success', CURRENT_TIMESTAMP,
-                    'sig', 'kid', :receipt_hash
-                )
-                """
-            ),
-            {"request_hash": "ab" * 32, "receipt_hash": "a" * 64},
-        )
-        connection.execute(
-            text(
-                """
-                INSERT INTO mcp_dispatch_attempts (
-                    attempt_id, idempotency_record_id, wallet_id, permit_id,
-                    public_tool_id, upstream_tool_name, upstream_origin,
-                    request_hash, credits_authorized, credits_charged, state,
-                    call_slot_reserved, created_at, updated_at,
-                    reconcile_probe_count, forwarded_idempotency_key
-                ) VALUES (
-                    'att-058-downgrade', 'idem-058', 'wal-058', 'pmt-058',
-                    'tool-058', 'upstream-058', 'https://partner.example',
-                    :request_hash, 1, 0, 'dispatch_claimed',
-                    0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP,
-                    0, :forwarded_key
-                )
-                """
-            ),
-            {
-                "request_hash": "ab" * 32,
-                "forwarded_key": "fwd1-" + ("c" * 64),
-            },
-        )
-    engine.dispose()
-    with pytest.raises(RuntimeError, match="058 downgrade refused"):
-        command.downgrade(config, "057_receipt_permit_seq_unique")
+
+def test_migration_058_populated_columns_refuse_downgrade(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Downgrade refuses once product services have stored provenance."""
+    from alembic import command
+    from sqlalchemy import create_engine, inspect
+
+    from app.db.database import close_db
+    from tests.test_mcp_dispatch_reconciliation import _seed_attempt
+
+    db_path = tmp_path / "fwd-key-populated-downgrade.db"
+    async_url = f"sqlite+aiosqlite:///{db_path}"
+    sync_url = f"sqlite:///{db_path}"
+    config = _alembic_config()
+
+    async def _store_provenance() -> None:
+        try:
+            await _store_provenance_rows()
+        finally:
+            await close_db()
+
+    async def _store_provenance_rows() -> None:
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            provisioned = await provision_agent_wallet(client)
+            permit = await create_tool_permit(
+                client,
+                wallet_id=provisioned["agent_wallet_id"],
+                key_id=provisioned["key_id"],
+                tool_name="fwd-058-downgrade",
+                idem_key="permit-058-downgrade",
+            )
+            forwarded = derive_forwarded_idempotency_key(
+                wallet_id=provisioned["agent_wallet_id"],
+                endpoint="/mcp/messages",
+                idempotency_key="caller-058-downgrade",
+                request_hash="ab" * 32,
+            )
+            digest = forwarded_idempotency_key_hash(forwarded)
+            receipt = await get_receipt_service().create_receipt(
+                permit_id=permit["permit_id"],
+                wallet_id=provisioned["agent_wallet_id"],
+                key_id=provisioned["key_id"],
+                tool="fwd-058-downgrade",
+                request_payload={"v": 1},
+                response_payload={"ok": True},
+                ledger_entry_id=None,
+                credits_authorized=Decimal("1"),
+                credits_charged=Decimal("1"),
+                outcome="success",
+                audit_event_id=None,
+                forwarded_idempotency_key_hash=digest,
+            )
+            assert receipt.forwarded_idempotency_key_hash == digest
+            assert receipt.signature
+            assert receipt.receipt_id
+
+            seed = await _seed_attempt(
+                client, suffix="058-populated-downgrade", state="prepared"
+            )
+            context = await get_mcp_dispatch_attempt_service().get_context(
+                seed.attempt_id
+            )
+            assert context is not None
+            claimed_key = derive_forwarded_idempotency_key(
+                wallet_id=context.attempt.wallet_id,
+                endpoint=context.endpoint,
+                idempotency_key=context.idempotency_key,
+                request_hash=context.attempt.request_hash,
+            )
+            claimed = await get_mcp_dispatch_attempt_service().claim_dispatch(
+                seed.attempt_id,
+                forwarded_idempotency_key=claimed_key,
+            )
+            assert claimed.forwarded_idempotency_key == claimed_key
+
+    with _point_app_at_database(monkeypatch, async_url):
+        command.upgrade(config, "058_receipt_forwarded_key_hash")
+        asyncio.run(_store_provenance())
+        with pytest.raises(RuntimeError, match="058 downgrade refused") as exc:
+            command.downgrade(config, "057_receipt_permit_seq_unique")
+        message = str(exc.value)
+        assert "receipt(s) carry signed forwarded_idempotency_key_hash" in message
+        assert "dispatch attempt(s) store forwarded_idempotency_key" in message
+        engine = create_engine(sync_url)
+        cols = {column["name"] for column in inspect(engine).get_columns("receipts")}
+        attempt_cols = {
+            column["name"]
+            for column in inspect(engine).get_columns("mcp_dispatch_attempts")
+        }
+        assert "forwarded_idempotency_key_hash" in cols
+        assert "forwarded_idempotency_key" in attempt_cols
+        engine.dispose()
 
 
 def _load_migration_058():
@@ -567,94 +651,110 @@ def test_058_sqlite_downgrade_blocks_provenance_write_between_check_and_drop(
     import threading
 
     from alembic import command
-    from alembic.config import Config
-    from sqlalchemy import create_engine, event, inspect, text
+    from sqlalchemy import create_engine, event, inspect
     from sqlalchemy.engine import Engine
 
+    from app.db.database import close_db
+
     db_path = tmp_path / "fwd-key-sqlite-race.db"
-    monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{db_path}")
-    config = Config(str(ROOT / "gateway" / "alembic.ini"))
-    config.set_main_option("script_location", str(ROOT / "gateway" / "migrations"))
-    command.upgrade(config, "058_receipt_forwarded_key_hash")
+    async_url = f"sqlite+aiosqlite:///{db_path}"
+    config = _alembic_config()
 
-    engine = create_engine(f"sqlite:///{db_path}")
-    with engine.begin() as connection:
-        connection.execute(text("PRAGMA foreign_keys=OFF"))
-        connection.execute(
-            text(
-                """
-                INSERT INTO receipts (
-                    receipt_id, permit_id, wallet_id, tool, request_hash,
-                    credits_authorized, credits_charged, outcome, created_at,
-                    signature, signature_key_id
-                ) VALUES (
-                    'rcpt-058-race', 'pmt-058', 'wal-058', 'tool-058',
-                    :request_hash, 1, 0, 'success', CURRENT_TIMESTAMP,
-                    'sig', 'kid'
+    async def _seed_receipt() -> str:
+        try:
+            transport = ASGITransport(app=app)
+            async with AsyncClient(
+                transport=transport, base_url="http://test"
+            ) as client:
+                provisioned = await provision_agent_wallet(client)
+                permit = await create_tool_permit(
+                    client,
+                    wallet_id=provisioned["agent_wallet_id"],
+                    key_id=provisioned["key_id"],
+                    tool_name="fwd-058-race",
+                    idem_key="permit-058-race",
                 )
-                """
-            ),
-            {"request_hash": "ab" * 32},
-        )
-    engine.dispose()
-
-    outcome: dict[str, object] = {"attempted": False, "immediate": False}
-
-    def _after_cursor_execute(
-        conn, cursor, statement, parameters, context, executemany
-    ) -> None:
-        normalized = " ".join(str(statement).split())
-        if normalized == "BEGIN IMMEDIATE":
-            outcome["immediate"] = True
-        if outcome["attempted"]:
-            return
-        if (
-            not normalized.startswith("SELECT COUNT(*) FROM mcp_dispatch_attempts")
-            or "forwarded_idempotency_key IS NOT NULL" not in normalized
-        ):
-            return
-        outcome["attempted"] = True
-
-        def _write() -> None:
-            race = sqlite3.connect(db_path, timeout=0)
-            try:
-                race.execute("BEGIN IMMEDIATE")
-                race.execute(
-                    """
-                    UPDATE receipts
-                    SET forwarded_idempotency_key_hash = ?
-                    WHERE receipt_id = 'rcpt-058-race'
-                    """,
-                    ("a" * 64,),
+                receipt = await get_receipt_service().create_receipt(
+                    permit_id=permit["permit_id"],
+                    wallet_id=provisioned["agent_wallet_id"],
+                    key_id=provisioned["key_id"],
+                    tool="fwd-058-race",
+                    request_payload={"v": 1},
+                    response_payload={"ok": True},
+                    ledger_entry_id=None,
+                    credits_authorized=Decimal("1"),
+                    credits_charged=Decimal("0"),
+                    outcome="denied",
+                    reason_code="permit_denied",
+                    audit_event_id=None,
                 )
-                race.commit()
-                outcome["result"] = "committed"
-            except sqlite3.OperationalError as exc:
-                outcome["result"] = str(exc)
-            finally:
-                race.close()
+            assert receipt.forwarded_idempotency_key_hash is None
+            assert receipt.receipt_id
+            return receipt.receipt_id
+        finally:
+            await close_db()
 
-        writer = threading.Thread(target=_write)
-        writer.start()
-        writer.join(timeout=5)
-        outcome["writer_finished"] = not writer.is_alive()
+    with _point_app_at_database(monkeypatch, async_url):
+        command.upgrade(config, "058_receipt_forwarded_key_hash")
+        receipt_id = asyncio.run(_seed_receipt())
 
-    event.listen(Engine, "after_cursor_execute", _after_cursor_execute)
-    try:
-        command.downgrade(config, "057_receipt_permit_seq_unique")
-    finally:
-        event.remove(Engine, "after_cursor_execute", _after_cursor_execute)
+        outcome: dict[str, object] = {"attempted": False, "immediate": False}
 
-    assert outcome["immediate"] is True
-    assert outcome["attempted"] is True
-    assert outcome["writer_finished"] is True
-    assert outcome["result"] != "committed"
-    assert "locked" in str(outcome["result"]).lower()
+        def _after_cursor_execute(
+            conn, cursor, statement, parameters, context, executemany
+        ) -> None:
+            normalized = " ".join(str(statement).split())
+            if normalized == "BEGIN IMMEDIATE":
+                outcome["immediate"] = True
+            if outcome["attempted"]:
+                return
+            if (
+                not normalized.startswith("SELECT COUNT(*) FROM mcp_dispatch_attempts")
+                or "forwarded_idempotency_key IS NOT NULL" not in normalized
+            ):
+                return
+            outcome["attempted"] = True
 
-    engine = create_engine(f"sqlite:///{db_path}")
-    cols = {column["name"] for column in inspect(engine).get_columns("receipts")}
-    assert "forwarded_idempotency_key_hash" not in cols
-    engine.dispose()
+            def _write() -> None:
+                race = sqlite3.connect(db_path, timeout=0)
+                try:
+                    race.execute("BEGIN IMMEDIATE")
+                    race.execute(
+                        """
+                        UPDATE receipts
+                        SET forwarded_idempotency_key_hash = ?
+                        WHERE receipt_id = ?
+                        """,
+                        ("a" * 64, receipt_id),
+                    )
+                    race.commit()
+                    outcome["result"] = "committed"
+                except sqlite3.OperationalError as exc:
+                    outcome["result"] = str(exc)
+                finally:
+                    race.close()
+
+            writer = threading.Thread(target=_write)
+            writer.start()
+            writer.join(timeout=5)
+            outcome["writer_finished"] = not writer.is_alive()
+
+        event.listen(Engine, "after_cursor_execute", _after_cursor_execute)
+        try:
+            command.downgrade(config, "057_receipt_permit_seq_unique")
+        finally:
+            event.remove(Engine, "after_cursor_execute", _after_cursor_execute)
+
+        assert outcome["immediate"] is True
+        assert outcome["attempted"] is True
+        assert outcome["writer_finished"] is True
+        assert outcome["result"] != "committed"
+        assert "locked" in str(outcome["result"]).lower()
+
+        engine = create_engine(f"sqlite:///{db_path}")
+        cols = {column["name"] for column in inspect(engine).get_columns("receipts")}
+        assert "forwarded_idempotency_key_hash" not in cols
+        engine.dispose()
 
 
 @pytest.mark.anyio

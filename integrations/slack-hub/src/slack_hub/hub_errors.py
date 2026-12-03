@@ -27,6 +27,7 @@ ERROR_STATUS: dict[str, int] = {
     "worker_dispatch_forbidden": 403,
     "approver_not_allowed": 403,
     "approver_is_requester": 403,
+    "not_found": 404,
     "task_not_found": 404,
     "invalid_transition": 409,
     "state_conflict": 409,

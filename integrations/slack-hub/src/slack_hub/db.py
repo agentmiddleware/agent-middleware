@@ -79,6 +79,23 @@ class Installation(Base):
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
+class ApiToken(Base):
+    """API tokens for /v1/tasks endpoint.
+
+    Each token is scoped to one amw_tenant_id. The token_sha256 is unique
+    and used for constant-time lookup. Only active tokens (revoked_at IS NULL)
+    are valid.
+    """
+
+    __tablename__ = "api_tokens"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    token_sha256: Mapped[str] = mapped_column(String, nullable=False, unique=True)
+    amw_tenant_id: Mapped[str] = mapped_column(String, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 class Task(Base):
     __tablename__ = "tasks"
     __table_args__ = (

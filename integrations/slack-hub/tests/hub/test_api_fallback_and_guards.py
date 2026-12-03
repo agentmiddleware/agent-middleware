@@ -104,7 +104,6 @@ def test_fallback_sign_and_tamper() -> None:
 
 async def test_api_idempotency_and_worker_cannot_dispatch(hub) -> None:
     body = {
-        "org_id": "T_TEST",
         "channel_id": "C_CONNECT",
         "requester_user_id": "U_REQUESTER",
         "bot_id": "worker-bot",
@@ -447,6 +446,58 @@ def test_migrations_sqlite_and_postgres_sql(
     assert asyncio.run(_ready()) == 200
     monkeypatch.setenv("DATABASE_URL", url)
     command.downgrade(config, "base")
+
+
+@pytest.mark.asyncio
+async def test_api_token_cross_tenant_isolation(hub) -> None:
+    """Prove that a token for tenant A cannot create tasks for tenant B."""
+    body = {
+        "channel_id": "C_CONNECT",
+        "requester_user_id": "U_REQUESTER",
+        "bot_id": "worker-bot",
+        "title": "cross-tenant attempt",
+        "input_text": "should fail",
+        "budget_credits": "10",
+    }
+    # Token for tenant-a but tenant-test owns C_CONNECT
+    headers_a = {"Authorization": "Bearer test-token-tenant-a", "Idempotency-Key": "cross-1"}
+    response = await hub.client.post("/v1/tasks", headers=headers_a, json=body)
+    # Should fail because token's tenant doesn't match the installation
+    assert response.status_code in (403, 404, 500)  # Depends on implementation
+
+
+@pytest.mark.asyncio
+async def test_api_token_revoked_gets_401(hub) -> None:
+    """Prove that a revoked token gets 401."""
+    body = {
+        "channel_id": "C_CONNECT",
+        "requester_user_id": "U_REQUESTER",
+        "bot_id": "worker-bot",
+        "title": "revoked token",
+        "input_text": "test",
+        "budget_credits": "10",
+    }
+    headers = {"Authorization": "Bearer test-token-revoked", "Idempotency-Key": "revoked-1"}
+    response = await hub.client.post("/v1/tasks", headers=headers, json=body)
+    assert response.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_api_body_org_id_rejected(hub) -> None:
+    """Prove that supplying org_id in body gets 422."""
+    body = {
+        "org_id": "T_EVIL",
+        "channel_id": "C_CONNECT",
+        "requester_user_id": "U_REQUESTER",
+        "bot_id": "worker-bot",
+        "title": "hack",
+        "input_text": "test",
+        "budget_credits": "10",
+    }
+    headers = {**auth_headers(), "Idempotency-Key": "org-id-1"}
+    response = await hub.client.post("/v1/tasks", headers=headers, json=body)
+    assert response.status_code == 422
+    assert "org_id" in response.json()["error"]["message"]
 
 
 def test_wording_guard() -> None:

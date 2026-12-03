@@ -64,7 +64,7 @@ def hub_settings() -> HubSettings:
 
 
 def auth_headers() -> dict[str, str]:
-    return {"Authorization": "Bearer TEST-ONLY-admin-token"}
+    return {"Authorization": "Bearer test-token-tenant-test"}
 
 
 def signed_slack(body: bytes, timestamp: str = "1700000000") -> dict[str, str]:
@@ -97,7 +97,9 @@ async def hub(monkeypatch: pytest.MonkeyPatch):
     session_factory = make_session_factory(engine)
 
     # Seed installations for test teams
-    from slack_hub.db import Installation
+    import hashlib
+
+    from slack_hub.db import ApiToken, Installation
 
     async with session_factory() as session:
         async with session.begin():
@@ -126,6 +128,27 @@ async def hub(monkeypatch: pytest.MonkeyPatch):
                         amw_tenant_id="tenant-123",
                         installed_at=clock.now(),
                         revoked_at=None,
+                    ),
+                    ApiToken(
+                        id="token-test",
+                        token_sha256=hashlib.sha256(b"test-token-tenant-test").hexdigest(),
+                        amw_tenant_id="tenant-test",
+                        created_at=clock.now(),
+                        revoked_at=None,
+                    ),
+                    ApiToken(
+                        id="token-a",
+                        token_sha256=hashlib.sha256(b"test-token-tenant-a").hexdigest(),
+                        amw_tenant_id="tenant-a",
+                        created_at=clock.now(),
+                        revoked_at=None,
+                    ),
+                    ApiToken(
+                        id="token-revoked",
+                        token_sha256=hashlib.sha256(b"test-token-revoked").hexdigest(),
+                        amw_tenant_id="tenant-test",
+                        created_at=clock.now(),
+                        revoked_at=clock.now(),
                     ),
                 ]
             )

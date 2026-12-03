@@ -313,21 +313,19 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
 
     @app.post("/v1/tasks")
     async def post_task(request: Request) -> JSONResponse:
-        _require_admin(request, deps.settings.hub_admin_token)
         key = assert_idempotency_key(request.headers.get("idempotency-key"))
         raw = await request.json()
         if not isinstance(raw, dict):
             raise HubError("validation_error", detail="JSON object required")
 
         # Reject any attempt to supply tenant fields - they must be derived from auth
-        if "slack_team_id" in raw or "amw_tenant_id" in raw:
+        if "slack_team_id" in raw or "amw_tenant_id" in raw or "org_id" in raw:
             raise HubError(
                 "validation_error",
-                detail="slack_team_id and amw_tenant_id cannot be supplied in request body",
+                detail="slack_team_id, amw_tenant_id, and org_id cannot be supplied in request body",
             )
 
         required = [
-            "org_id",
             "channel_id",
             "requester_user_id",
             "bot_id",
@@ -341,16 +339,50 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
                 "validation_error", detail="missing fields", details={"missing": missing}
             )
 
-        # Derive tenant from authenticated caller's verified installation
-        # org_id maps to slack_team_id (they're the same for now)
-        org_id = str(raw["org_id"])
-        slack_team_id = org_id
+        # Authenticate and derive tenant from API token
+        import hashlib
+
+        from slack_hub.db import ApiToken, get_tenant_id
+
+        header = request.headers.get("authorization") or ""
+        token = header[7:].strip() if header.lower().startswith("bearer ") else ""
+        if not token:
+            raise HubError("unauthorized", detail="bearer token required")
+
+        token_sha256 = hashlib.sha256(token.encode()).hexdigest()
 
         async with deps.session_factory() as session:
             async with session.begin():
-                from slack_hub.db import get_tenant_id
+                from sqlalchemy import select
 
-                amw_tenant_id = await get_tenant_id(session, slack_team_id)
+                api_token_row = await session.scalar(
+                    select(ApiToken).where(
+                        ApiToken.token_sha256 == token_sha256,
+                        ApiToken.revoked_at.is_(None),
+                    )
+                )
+                if api_token_row is None:
+                    raise HubError("unauthorized", detail="invalid or revoked token")
+
+                amw_tenant_id = api_token_row.amw_tenant_id
+
+                # Get slack_team_id from installation for this tenant
+                from slack_hub.db import Installation
+
+                installation = await session.scalar(
+                    select(Installation).where(
+                        Installation.amw_tenant_id == amw_tenant_id,
+                        Installation.revoked_at.is_(None),
+                    )
+                )
+                if installation is None:
+                    raise HubError(
+                        "installation_not_found",
+                        detail="no active installation for this tenant",
+                    )
+
+                slack_team_id = installation.slack_team_id
+                org_id = slack_team_id
 
                 outcome = await create_task(
                     session,

@@ -44,6 +44,15 @@ def upgrade() -> None:
     )
 
     op.create_table(
+        "api_tokens",
+        sa.Column("id", sa.String(), primary_key=True),
+        sa.Column("token_sha256", sa.String(), nullable=False, unique=True),
+        sa.Column("amw_tenant_id", sa.String(), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("revoked_at", sa.DateTime(timezone=True), nullable=True),
+    )
+
+    op.create_table(
         "tasks",
         sa.Column("task_id", sa.String(), primary_key=True),
         sa.Column("slack_team_id", sa.String(), nullable=False),
@@ -247,4 +256,5 @@ def downgrade() -> None:
     op.drop_index("ix_tasks_org_created", table_name="tasks")
     op.drop_index("ix_tasks_state", table_name="tasks")
     op.drop_table("tasks")
+    op.drop_table("api_tokens")
     op.drop_table("installations")

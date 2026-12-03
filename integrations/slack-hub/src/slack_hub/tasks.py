@@ -26,6 +26,7 @@ from slack_hub.audit import append_audit
 from slack_hub.clock import Clock
 from slack_hub.db import TERMINAL_STATES, Task, TranscriptPost, Turn
 from slack_hub.hub_errors import HubError
+from slack_hub.idempotency import compute_idempotency_hmac
 from slack_hub.ids import is_receipt_id, new_id, new_task_id
 from slack_hub.permits import PermitPort
 from slack_hub.policy import PolicyDecision, PolicyInput, check
@@ -303,7 +304,13 @@ async def create_task(
         deadline_seconds=deadline_seconds,
         requires_approval=requires_approval,
     )
-    existing = await session.scalar(select(Task).where(Task.idempotency_key == idempotency_key))
+    # Compute HMAC of the idempotency key, scoped by tenant
+    idempotency_hmac = compute_idempotency_hmac(
+        tenant_id=amw_tenant_id,
+        raw_key=idempotency_key,
+        secret=settings.hub_idempotency_hmac_key,
+    )
+    existing = await session.scalar(select(Task).where(Task.idempotency_key == idempotency_hmac))
     if existing is not None:
         stored = await _stored_fingerprint(session, existing.task_id)
         if stored == fingerprint:
@@ -339,7 +346,7 @@ async def create_task(
         deadline_at=now + timedelta(seconds=seconds),
         permit_id=None,
         last_receipt_id=None,
-        idempotency_key=idempotency_key,
+        idempotency_key=idempotency_hmac,
         version=0,
         created_at=now,
         updated_at=now,

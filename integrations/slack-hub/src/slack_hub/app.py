@@ -478,8 +478,60 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
 
         return JSONResponse(status_code=200, content={"ok": True})
 
+    async def _authenticate_and_get_tenant(request: Request) -> tuple[str, str, str]:
+        """Authenticate API token FIRST, before body parsing.
+
+        Returns (amw_tenant_id, slack_team_id, org_id).
+        Raises HubError with 401 if token is missing, invalid, or revoked.
+        """
+        import hashlib
+
+        from slack_hub.db import ApiToken, Installation
+
+        header = request.headers.get("authorization") or ""
+        token = header[7:].strip() if header.lower().startswith("bearer ") else ""
+        if not token:
+            raise HubError("unauthorized", detail="bearer token required")
+
+        token_sha256 = hashlib.sha256(token.encode()).hexdigest()
+
+        async with deps.session_factory() as session:
+            from sqlalchemy import select
+
+            api_token_row = await session.scalar(
+                select(ApiToken).where(
+                    ApiToken.token_sha256 == token_sha256,
+                    ApiToken.revoked_at.is_(None),
+                )
+            )
+            if api_token_row is None:
+                raise HubError("unauthorized", detail="invalid or revoked token")
+
+            amw_tenant_id = api_token_row.amw_tenant_id
+
+            # Get slack_team_id from installation for this tenant
+            installation = await session.scalar(
+                select(Installation).where(
+                    Installation.amw_tenant_id == amw_tenant_id,
+                    Installation.revoked_at.is_(None),
+                )
+            )
+            if installation is None:
+                raise HubError(
+                    "installation_not_found",
+                    detail="no active installation for this tenant",
+                )
+
+            slack_team_id = installation.slack_team_id
+            org_id = slack_team_id
+            return amw_tenant_id, slack_team_id, org_id
+
     @app.post("/v1/tasks")
     async def post_task(request: Request) -> JSONResponse:
+        # Authenticate FIRST, before reading body
+        amw_tenant_id, slack_team_id, org_id = await _authenticate_and_get_tenant(request)
+
+        # Now parse and validate body (422 errors OK after auth)
         key = assert_idempotency_key(request.headers.get("idempotency-key"))
         raw = await request.json()
         if not isinstance(raw, dict):
@@ -508,51 +560,8 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
                 "validation_error", detail="missing fields", details={"missing": missing}
             )
 
-        # Authenticate and derive tenant from API token
-        import hashlib
-
-        from slack_hub.db import ApiToken
-
-        header = request.headers.get("authorization") or ""
-        token = header[7:].strip() if header.lower().startswith("bearer ") else ""
-        if not token:
-            raise HubError("unauthorized", detail="bearer token required")
-
-        token_sha256 = hashlib.sha256(token.encode()).hexdigest()
-
         async with deps.session_factory() as session:
             async with session.begin():
-                from sqlalchemy import select
-
-                api_token_row = await session.scalar(
-                    select(ApiToken).where(
-                        ApiToken.token_sha256 == token_sha256,
-                        ApiToken.revoked_at.is_(None),
-                    )
-                )
-                if api_token_row is None:
-                    raise HubError("unauthorized", detail="invalid or revoked token")
-
-                amw_tenant_id = api_token_row.amw_tenant_id
-
-                # Get slack_team_id from installation for this tenant
-                from slack_hub.db import Installation
-
-                installation = await session.scalar(
-                    select(Installation).where(
-                        Installation.amw_tenant_id == amw_tenant_id,
-                        Installation.revoked_at.is_(None),
-                    )
-                )
-                if installation is None:
-                    raise HubError(
-                        "installation_not_found",
-                        detail="no active installation for this tenant",
-                    )
-
-                slack_team_id = installation.slack_team_id
-                org_id = slack_team_id
-
                 outcome = await create_task(
                     session,
                     settings=deps.settings,

@@ -17,6 +17,7 @@ from slack_hub.clock import Clock
 from slack_hub.db import FallbackIdempotency, FallbackNonce, Task
 from slack_hub.fallback.signing import body_sha256, verify_fallback_signature
 from slack_hub.hub_errors import HubError
+from slack_hub.idempotency import compute_idempotency_hmac
 from slack_hub.queue import DurableQueue
 from slack_hub.settings import HubSettings
 from slack_hub.tasks import append_worker_turn, turn_dict
@@ -58,7 +59,30 @@ async def handle_fallback(
     assert nonce is not None
     assert idempotency_key is not None
     digest = body_sha256(raw_body)
-    stored = await session.get(FallbackIdempotency, idempotency_key)
+
+    # Extract tenant from task payload to compute scoped HMAC
+    # We need to parse the body to get task_id, then look up its tenant
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except json.JSONDecodeError as exc:
+        raise HubError("validation_error", detail="fallback body is not JSON") from exc
+
+    task_id = payload.get("task_id")
+    if not isinstance(task_id, str):
+        raise HubError("validation_error", detail="task_id is required")
+
+    task = await session.get(Task, task_id)
+    if task is None:
+        raise HubError("task_not_found", detail="task not found", details={"task_id": task_id})
+
+    # Compute HMAC of idempotency key, scoped by tenant
+    idempotency_hmac = compute_idempotency_hmac(
+        tenant_id=task.amw_tenant_id,
+        raw_key=idempotency_key,
+        secret=settings.hub_idempotency_hmac_key,
+    )
+
+    stored = await session.get(FallbackIdempotency, idempotency_hmac)
     if stored is not None:
         if stored.body_hash != digest:
             raise HubError(
@@ -69,10 +93,8 @@ async def handle_fallback(
         return stored.status_code, json.loads(stored.response_json)
 
     await _remember_nonce(session, nonce, now, settings.hub_slack_replay_window_seconds)
-    try:
-        payload = json.loads(raw_body.decode("utf-8"))
-    except json.JSONDecodeError as exc:
-        raise HubError("validation_error", detail="fallback body is not JSON") from exc
+
+    # Payload already parsed above, validate kind
     if not isinstance(payload, dict) or payload.get("kind") != "worker_turn":
         status, body = _error(
             HubError(
@@ -80,27 +102,16 @@ async def handle_fallback(
                 detail="fallback delivery cannot create a task or a dispatch",
             )
         )
-        await _store(session, idempotency_key, digest, status, body, now)
+        await _store(session, idempotency_hmac, digest, status, body, now)
         return status, body
 
-    task_id = payload.get("task_id")
+    # task already looked up above, now validate other fields
     content = payload.get("content")
     actor_id = payload.get("actor_id")
     final = bool(payload.get("final"))
-    if (
-        not isinstance(task_id, str)
-        or not isinstance(content, str)
-        or not isinstance(actor_id, str)
-    ):
+    if not isinstance(content, str) or not isinstance(actor_id, str):
         status, body = _error(HubError("validation_error", detail="worker turn fields are missing"))
-        await _store(session, idempotency_key, digest, status, body, now)
-        return status, body
-    task = await session.get(Task, task_id)
-    if task is None:
-        status, body = _error(
-            HubError("task_not_found", detail="task not found", details={"task_id": task_id})
-        )
-        await _store(session, idempotency_key, digest, status, body, now)
+        await _store(session, idempotency_hmac, digest, status, body, now)
         return status, body
     try:
         turn = await append_worker_turn(
@@ -116,10 +127,10 @@ async def handle_fallback(
         )
     except HubError as exc:
         status, body = _error(exc)
-        await _store(session, idempotency_key, digest, status, body, now)
+        await _store(session, idempotency_hmac, digest, status, body, now)
         return status, body
     body = {"ok": True, "turn": turn_dict(turn), "task_id": task.task_id, "state": task.state}
-    await _store(session, idempotency_key, digest, 201, body, now)
+    await _store(session, idempotency_hmac, digest, 201, body, now)
     return 201, body
 
 

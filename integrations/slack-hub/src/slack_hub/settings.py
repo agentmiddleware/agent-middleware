@@ -139,6 +139,10 @@ class HubSettings(BaseSettings):
     amw_issuer_wallet_id: str = Field(default="", validation_alias="AMW_ISSUER_WALLET_ID")
     amw_subject_wallet_id: str = Field(default="", validation_alias="AMW_SUBJECT_WALLET_ID")
     hub_run_dispatcher: bool = Field(default=True, validation_alias="HUB_RUN_DISPATCHER")
+    hub_idempotency_hmac_key: str = Field(
+        default="TEST-ONLY-default-hmac-key-for-tests",
+        validation_alias="HUB_IDEMPOTENCY_HMAC_KEY",
+    )
 
     @field_validator("database_url", mode="after")
     @classmethod
@@ -171,6 +175,7 @@ class HubSettings(BaseSettings):
             self.slack_bot_token,
             self.grok_api_key,
             self.amw_api_key,
+            self.hub_idempotency_hmac_key,
         ]
         for env_name in self.hub_fallback_keys.values():
             secrets.append(os.environ.get(env_name, ""))

@@ -150,13 +150,8 @@ async def test_dedupe_creates_one_task(hub) -> None:
 
     async with hub.factory() as session:
         count = await session.scalar(select(func.count()).select_from(Task))
-        duplicate = await session.scalar(
-            select(func.count())
-            .select_from(AuditEvent)
-            .where(AuditEvent.action == "event.duplicate")
-        )
+    # Deduplication is now atomic - no event.duplicate audit row
     assert count == 1
-    assert duplicate == 1
 
 
 async def _post_event(hub, payload: dict):
@@ -218,3 +213,153 @@ async def test_allowlist_and_self_bot(hub) -> None:
         )
     assert count == 0
     assert denies == 4
+
+
+async def test_allowlist_deny_idempotent_retry(hub) -> None:
+    """Allowlist denial must return 200 on first try and retry, with exactly 1 audit row."""
+    from slack_hub.db import InboundEvent
+
+    base = load_json("slack_event_app_mention.json")
+    unknown_team = json.loads(json.dumps(base))
+    unknown_team["team_id"] = "T_DENIED"
+    unknown_team["event_id"] = "Ev_DENIED_RETRY"
+
+    # First attempt
+    first = await _post_event(hub, unknown_team)
+    while hub.deps.background_tasks:
+        await asyncio.gather(*hub.deps.background_tasks, return_exceptions=True)
+    assert first.status_code == 200
+    assert first.json()["ignored"] == "not_allowlisted"
+
+    # Check DB state after first attempt
+    async with hub.factory() as session:
+        inbound_count = await session.scalar(
+            select(func.count())
+            .select_from(InboundEvent)
+            .where(InboundEvent.event_id == "Ev_DENIED_RETRY")
+        )
+        audit_count = await session.scalar(
+            select(func.count())
+            .select_from(AuditEvent)
+            .where(AuditEvent.reason_code == "not_allowlisted")
+        )
+    assert inbound_count == 1
+    assert audit_count == 1
+
+    # Retry with same event_id
+    raw = json.dumps(unknown_team).encode()
+    retry = await hub.client.post(
+        "/slack/events",
+        content=raw,
+        headers={**signed_slack(raw), "X-Slack-Retry-Num": "1"},
+    )
+    while hub.deps.background_tasks:
+        await asyncio.gather(*hub.deps.background_tasks, return_exceptions=True)
+    assert retry.status_code == 200
+    assert retry.json()["ignored"] == "not_allowlisted"
+
+    # Check DB state after retry - still 1 inbound, 1 audit
+    async with hub.factory() as session:
+        inbound_count = await session.scalar(
+            select(func.count())
+            .select_from(InboundEvent)
+            .where(InboundEvent.event_id == "Ev_DENIED_RETRY")
+        )
+        audit_count = await session.scalar(
+            select(func.count())
+            .select_from(AuditEvent)
+            .where(AuditEvent.reason_code == "not_allowlisted")
+        )
+    assert inbound_count == 1
+    assert audit_count == 1
+
+
+async def test_unknown_team_idempotent_retry(hub) -> None:
+    """Unknown team (no installation) must return 200 on first try and retry, with 1 inbound row."""
+    from slack_hub.db import InboundEvent
+
+    base = load_json("slack_event_app_mention.json")
+    unknown_team = json.loads(json.dumps(base))
+    unknown_team["team_id"] = "T_NO_INSTALL"
+    unknown_team["event_id"] = "Ev_NO_INSTALL_RETRY"
+
+    # First attempt
+    first = await _post_event(hub, unknown_team)
+    while hub.deps.background_tasks:
+        await asyncio.gather(*hub.deps.background_tasks, return_exceptions=True)
+    assert first.status_code == 200
+    # The event goes through allowlist checks first, reaches background task, finds no installation
+
+    # Check DB state after first attempt
+    async with hub.factory() as session:
+        inbound_count = await session.scalar(
+            select(func.count())
+            .select_from(InboundEvent)
+            .where(InboundEvent.event_id == "Ev_NO_INSTALL_RETRY")
+        )
+    assert inbound_count == 1
+
+    # Retry with same event_id
+    raw = json.dumps(unknown_team).encode()
+    retry = await hub.client.post(
+        "/slack/events",
+        content=raw,
+        headers={**signed_slack(raw), "X-Slack-Retry-Num": "1"},
+    )
+    while hub.deps.background_tasks:
+        await asyncio.gather(*hub.deps.background_tasks, return_exceptions=True)
+    assert retry.status_code == 200
+
+    # Check DB state after retry - still 1 inbound row
+    async with hub.factory() as session:
+        inbound_count = await session.scalar(
+            select(func.count())
+            .select_from(InboundEvent)
+            .where(InboundEvent.event_id == "Ev_NO_INSTALL_RETRY")
+        )
+    assert inbound_count == 1
+
+
+async def test_v1_rejects_org_id_in_body(hub) -> None:
+    """POST /v1/tasks must reject org_id in request body with 422."""
+    from slack_hub.db import ApiToken, Installation
+
+    # Set up an API token and installation
+    async with hub.factory() as session:
+        async with session.begin():
+            token = ApiToken(
+                id="tok_v1_test",
+                amw_tenant_id="tenant_v1_test",
+                token_sha256="hash_v1_test",
+                created_at=hub.deps.clock.now(),
+                revoked_at=None,
+            )
+            install = Installation(
+                slack_team_id="T_V1_TEST",
+                amw_tenant_id="tenant_v1_test",
+                installed_at=hub.deps.clock.now(),
+                revoked_at=None,
+            )
+            session.add(token)
+            session.add(install)
+
+    # Attempt to POST with org_id in body
+    response = await hub.client.post(
+        "/v1/tasks",
+        json={
+            "channel_id": "C_TEST",
+            "requester_user_id": "U_TEST",
+            "bot_id": "bot-a",
+            "title": "test",
+            "input_text": "test",
+            "budget_credits": 100,
+            "org_id": "should_be_rejected",
+        },
+        headers={
+            "Authorization": "Bearer tok_v1_test",
+            "idempotency-key": "test-org-id-reject",
+        },
+    )
+    assert response.status_code == 422
+    data = response.json()
+    assert data["error"]["code"] == "validation_error"

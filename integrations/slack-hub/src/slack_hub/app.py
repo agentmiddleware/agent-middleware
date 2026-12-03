@@ -233,6 +233,55 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
         # Return 200 immediately (within Slack's 3s window)
         return JSONResponse(status_code=200, content={"ok": True})
 
+    async def _atomic_dedup_insert(
+        session: AsyncSession, team_id: str, event_id: str, kind: str, now: Any
+    ) -> bool:
+        """
+        Atomically insert dedup row with ON CONFLICT DO NOTHING.
+        Returns True if inserted (first time), False if duplicate.
+        """
+        from sqlalchemy import select
+        from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+        from slack_hub.db import InboundEvent as InboundEventModel
+
+        # Try PostgreSQL first
+        try:
+            stmt = (
+                pg_insert(InboundEventModel)
+                .values(
+                    team_id=team_id,
+                    event_id=event_id,
+                    received_at=now,
+                    kind=kind,
+                    outcome="accepted",
+                )
+                .on_conflict_do_nothing(constraint="pk_inbound_events")
+                .returning(InboundEventModel.team_id)
+            )
+            result = await session.scalar(stmt)
+            return result is not None
+        except Exception:
+            # Fallback for SQLite tests: SELECT then INSERT
+            existing = await session.scalar(
+                select(InboundEventModel.team_id).where(
+                    InboundEventModel.team_id == team_id,
+                    InboundEventModel.event_id == event_id,
+                )
+            )
+            if existing is not None:
+                return False
+            session.add(
+                InboundEventModel(
+                    team_id=team_id,
+                    event_id=event_id,
+                    received_at=now,
+                    kind=kind,
+                    outcome="accepted",
+                )
+            )
+            return True
+
     @app.post("/slack/events")
     async def slack_events(request: Request) -> JSONResponse:
         raw = await request.body()
@@ -283,54 +332,12 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
                 team_id=team_id,
                 event_id=event_id,
             )
-            # Check if already processed using (team_id, event_id) key
-            async with deps.session_factory() as session:
-                from sqlalchemy import select
-
-                from slack_hub.db import InboundEvent
-
-                existing = await session.scalar(
-                    select(InboundEvent).where(
-                        InboundEvent.team_id == str(team_id or ""),
-                        InboundEvent.event_id == str(event_id or ""),
-                    )
-                )
-                if existing:
-                    # Log duplicate event audit
-                    from slack_hub.audit import append_audit
-
-                    await append_audit(
-                        session,
-                        at=deps.clock.now(),
-                        actor_type="slack_user",
-                        actor_id="system",
-                        action="event.duplicate",
-                        task_id=None,
-                    )
-                    await session.commit()
-                    return JSONResponse(status_code=200, content={"ok": True, "ignored": "retry"})
-
-        # Insert dedup row synchronously before allowlist checks
-        # (for test_dedup_by_team_and_event_id)
-        # The dedup row proves we saw this event, even if we reject it
-        from slack_hub.db import InboundEvent
 
         event_obj = payload.get("event")
+        # Perform fast allowlist checks synchronously before background processing
+        # Write audit rows in the same transaction as dedup for idempotent retries
         if isinstance(event_obj, dict) and team_id and event_id:
             kind = str(event_obj.get("type") or "event")
-            dedup_row = InboundEvent(
-                team_id=str(team_id),
-                event_id=str(event_id),
-                received_at=deps.clock.now(),
-                kind=kind,
-                outcome="accepted",  # Will be updated to "ignored" if rejected
-            )
-            async with deps.session_factory() as session:
-                async with session.begin():
-                    session.add(dedup_row)
-
-        # Perform fast allowlist checks synchronously before background processing
-        if isinstance(event_obj, dict):
             bot_id = event_obj.get("bot_id")
             # Check self-bot
             if isinstance(bot_id, str) and bot_id == deps.settings.hub_self_bot_id:
@@ -351,9 +358,18 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
             if not team_allowed(deps.settings, team_id_str) or not channel_allowed(
                 deps.settings, channel_id_str, team_id_str
             ):
-                # Create audit event for rejection
+                # Persist dedup + audit in one transaction for idempotent retry
                 async with deps.session_factory() as session:
                     async with session.begin():
+                        inserted = await _atomic_dedup_insert(
+                            session, team_id_str, event_id, kind, deps.clock.now()
+                        )
+                        if not inserted:
+                            # Duplicate retry - already has audit row
+                            return JSONResponse(
+                                status_code=200, content={"ok": True, "ignored": "not_allowlisted"}
+                            )
+                        # Write audit row in same transaction
                         await append_audit(
                             session,
                             at=deps.clock.now(),
@@ -373,9 +389,17 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
             if not bot_id and text.lower().startswith("task ") and user_id_str:
                 # This is a user-initiated task command
                 if not requester_allowed(deps.settings, team_id_str, user_id_str):
-                    # Create audit event for rejection
+                    # Persist dedup + audit in one transaction
                     async with deps.session_factory() as session:
                         async with session.begin():
+                            inserted = await _atomic_dedup_insert(
+                                session, team_id_str, event_id, kind, deps.clock.now()
+                            )
+                            if not inserted:
+                                return JSONResponse(
+                                    status_code=200,
+                                    content={"ok": True, "ignored": "not_allowlisted"},
+                                )
                             await append_audit(
                                 session,
                                 at=deps.clock.now(),
@@ -398,9 +422,17 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
                     channel_config = deps.settings.hub_allowed_channels.get(channel_id_str)
                     if channel_config and channel_config.bots:
                         if mentioned_bot not in channel_config.bots:
-                            # Create audit event for rejection
+                            # Persist dedup + audit in one transaction
                             async with deps.session_factory() as session:
                                 async with session.begin():
+                                    inserted = await _atomic_dedup_insert(
+                                        session, team_id_str, event_id, kind, deps.clock.now()
+                                    )
+                                    if not inserted:
+                                        return JSONResponse(
+                                            status_code=200,
+                                            content={"ok": True, "ignored": "not_allowlisted"},
+                                        )
                                     await append_audit(
                                         session,
                                         at=deps.clock.now(),
@@ -415,8 +447,18 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
                                 status_code=200, content={"ok": True, "ignored": "not_allowlisted"}
                             )
 
+        # Persist dedup row before queueing (handle retries idempotently)
+        if isinstance(event_obj, dict) and team_id and event_id:
+            async with deps.session_factory() as session:
+                async with session.begin():
+                    inserted = await _atomic_dedup_insert(
+                        session, str(team_id), event_id, kind, deps.clock.now()
+                    )
+                    if not inserted:
+                        # Duplicate - already processed
+                        return JSONResponse(status_code=200, content={"ok": True})
+
         # Queue for background processing (return 200 within 3s)
-        # Background handler will persist the InboundEvent row for crash recovery
         task = asyncio.create_task(
             _handle_event_background(
                 deps=deps,

@@ -417,6 +417,21 @@ def test_migrations_sqlite_and_postgres_sql(
     async def _ready() -> int:
         engine = make_engine(url)
         factory = make_session_factory(engine)
+        
+        # Seed installations for allowed teams
+        from slack_hub.db import Installation
+        clock = FrozenClock(NOW)
+        async with factory() as session:
+            async with session.begin():
+                session.add_all([
+                    Installation(
+                        slack_team_id="T_TEST",
+                        amw_tenant_id="tenant-test",
+                        installed_at=clock.now(),
+                        revoked_at=None,
+                    ),
+                ])
+        
         settings = hub_settings()
         settings.database_url = url
         from slack_hub.app import AppDeps
@@ -426,7 +441,6 @@ def test_migrations_sqlite_and_postgres_sql(
         from slack_hub.queue import PostgresQueue
         from slack_hub.slack.transcript import FakeSlackTranscript
 
-        clock = FrozenClock(NOW)
         deps = AppDeps(
             settings=settings,
             session_factory=factory,

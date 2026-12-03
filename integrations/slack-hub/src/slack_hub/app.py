@@ -689,6 +689,10 @@ def _alembic_head() -> str | None:
 
     ini = Path(__file__).resolve().parents[2] / "alembic.ini"
     config = Config(str(ini))
+    # Ensure script_location is absolute
+    script_location = config.get_main_option("script_location")
+    if script_location and not Path(script_location).is_absolute():
+        config.set_main_option("script_location", str(ini.parent / script_location))
     return ScriptDirectory.from_config(config).get_current_head()
 
 

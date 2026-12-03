@@ -322,7 +322,9 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
         if "slack_team_id" in raw or "amw_tenant_id" in raw or "org_id" in raw:
             raise HubError(
                 "validation_error",
-                detail="slack_team_id, amw_tenant_id, and org_id cannot be supplied in request body",
+                detail=(
+                    "slack_team_id, amw_tenant_id, and org_id cannot be supplied in request body"
+                ),
             )
 
         required = [
@@ -342,7 +344,7 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
         # Authenticate and derive tenant from API token
         import hashlib
 
-        from slack_hub.db import ApiToken, get_tenant_id
+        from slack_hub.db import ApiToken
 
         header = request.headers.get("authorization") or ""
         token = header[7:].strip() if header.lower().startswith("bearer ") else ""

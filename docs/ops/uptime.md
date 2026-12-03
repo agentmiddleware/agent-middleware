@@ -63,5 +63,4 @@ The check will execute immediately and results will appear in the workflow run s
 ## Notes
 
 - This check provides a **best-effort** monitoring signal based on GitHub Actions reliability
-- The check does not store signed receipts or provide tamper-proof audit logs
 - For more detailed observability, use the production logging and metrics systems

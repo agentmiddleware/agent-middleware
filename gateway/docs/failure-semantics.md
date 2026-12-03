@@ -353,6 +353,15 @@ over-nested body with `-32602`; a plain syntax error is the SDK's own
 `-32700`. No permit, record, debit, or dispatch exists for any of them
 (`test_mcp_legacy_envelope_validation`, `test_standard_mcp_endpoint`).
 
+Requests refused on `/mcp/messages` before permit evaluation (auth failure when
+`AUDIT_PREPERM_REJECT_UNAUTHENTICATED` is on, request-shape or idempotency-key
+refusals, and credential tool-allowlist denials) leave one durable
+`mcp.preperm_reject` audit record with a reason code and non-secret identifiers.
+That audit record is not a receipt ID, and the gateway does not mint a receipt
+ID for these refusals. Absence of an audit event is not evidence that no request
+arrived. The gateway does not verify agent origin today; origin-stage fields on
+the helper are reserved for a later verifier (`test_preperm_reject_audit`).
+
 ## Refunds are written at most once
 
 `failed_refunded` means the correlated refund is already durable — the receipt

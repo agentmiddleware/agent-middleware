@@ -347,6 +347,14 @@ class Settings(BaseSettings):
     # unbounded read. Callers may ask for less via `limit`, never more.
     AUDIT_VERIFY_MAX_EVENTS: int = Field(default=1000, ge=1, le=10000)
 
+    # Durable ``mcp.preperm_reject`` audit events for requests refused before
+    # permit evaluation on ``/mcp/messages``. False restores today's behavior
+    # (no new events). Does not change existing ``mcp.invoke`` writers.
+    AUDIT_PREPERM_REJECTS: bool = True
+    # Auth failures have no wallet and would append to the shared ``""`` chain.
+    # Off by default; when on, gated also by AUDIT_PREPERM_REJECTS.
+    AUDIT_PREPERM_REJECT_UNAUTHENTICATED: bool = False
+
     # --- Public MCP endpoint (POST /mcp/public) ---
     # Unauthenticated, read-only Streamable HTTP surface for MCP clients
     # that cannot hold an API key (public plugin runtimes such as ChatGPT

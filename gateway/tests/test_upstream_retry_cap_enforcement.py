@@ -135,6 +135,7 @@ def _register_upstream(
     *,
     credits_per_call: float = 2.0,
     category: ServiceCategory = ServiceCategory.AGENT_COMMS,
+    read_only: bool = False,
 ) -> None:
     get_service_registry().register_upstream(
         service_id=tool_name,
@@ -150,6 +151,7 @@ def _register_upstream(
         credits_per_unit=credits_per_call,
         upstream_tool_name=tool_name,
         upstream_origin="https://test.example",
+        read_only=read_only,
     )
 
 
@@ -254,7 +256,7 @@ async def test_remote_cap_1_success_then_new_key_refused(client, clean_database)
                 wallet_id=wallet_id,
                 permit_id=permit_id,
                 idempotency_key="key-2",
-                message="hello",
+                message="hello-again",
             ),
             headers=agent_headers,
         )
@@ -314,6 +316,7 @@ async def test_remote_cap_1_delivery_uncertain_then_refused(client, clean_databa
                 wallet_id=wallet_id,
                 permit_id=permit_id,
                 idempotency_key="uncertain-2",
+                message="different-body",
             ),
             headers=agent_headers,
         )
@@ -919,6 +922,7 @@ async def test_remote_cap_1_post_dispatch_error_keeps_slot(client, clean_databas
                 wallet_id=wallet_id,
                 permit_id=permit_id,
                 idempotency_key="post-error-2",
+                message="different-body",
             ),
             headers=agent_headers,
         )

@@ -4,6 +4,19 @@ This repository starts with a fresh history. Releases are listed here once tagge
 
 ## [Unreleased]
 
+- Upstream duplicate guard (breaking for callers that repeat an identical
+  action under a new idempotency key): `MCP_UPSTREAM_DUPLICATE_GUARD` now
+  defaults to `auto`. A tool the operator registry marks `read_only` is
+  still only logged. Every other tool, including a tool with no registry
+  record or no `read_only` flag, is enforced: the duplicate is refused with
+  `duplicate_request_new_key`, no credit is charged, and the upstream is not
+  called. The refusal still writes the denial receipt and audit event.
+  Same-key replay is unchanged. Set the global mode to `log` or `off` to
+  restore the old blanket behavior, or set
+  `MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES` to a JSON object of public tool
+  id to `log` or `enforce` for one tool. The classification does not use an
+  upstream `readOnlyHint`. A permit with `allow_identical_repeats` still
+  opts out.
 - Receipts: additive signed fields `permit_digest`, `approval_digest`,
   `counterparty`, `sequence` (per-permit, from 0 when a caller opts in; left
   unset otherwise), and `prev_receipt_digest` (omitted at sequence 0). Digests

@@ -155,20 +155,27 @@ permit → MCP invoke → receipt/audit → authoritative external reconciliatio
 Client libraries are optional and not required for the transaction-integrity
 boundary.
 
-### Python SDK (source checkout and release artifacts)
+### Python SDK (PyPI and source checkout)
 
-Install the SDK from source in `sdk/python/`. The agent manifest's
-`integrations.python_sdk` reports both the source version and the available
-release tag; do not infer a package-index install from this document. The SDK
-is **not** published to PyPI. Install from a clone of
-https://github.com/agentmiddleware/agent-middleware (repository root):
+`amw-sdk` 0.5.0 is published on PyPI. Install it with `pip install amw-sdk`,
+or pin the published version:
+
+```bash
+pip install amw-sdk==0.5.0
+```
+
+The latest release tag is `python-sdk-v0.5.0`. Source in `sdk/python/` is
+0.5.1 pre-release. The agent manifest's `integrations.python_sdk` reports the
+source version separately from the PyPI version and release tag. To install
+from source, clone https://github.com/agentmiddleware/agent-middleware and run
+from the repository root:
 
 ```bash
 pip install -e ./sdk/python
 ```
 
 ```python
-from b2a_sdk import AgentMiddlewareClient
+from amw import AgentMiddlewareClient
 
 async with AgentMiddlewareClient(api_key="...", base_url="...") as client:
     tools = await client.discover_tools()

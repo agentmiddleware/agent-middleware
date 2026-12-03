@@ -67,22 +67,15 @@ async def handle_interaction(
 
     # Load task scoped to (team_id, tenant_id)
     # Tenancy key is (slack_team_id, amw_tenant_id)
-    # Currently org_id represents the Slack team_id; in full implementation
-    # there would be a mapping from team_id -> amw_tenant_id to check both
-    task = await load_task(session, task_id)
-    if task is None:
-        raise HubError("not_found", detail="task not found")
-
-    # Cross-tenant protection: task.org_id must match team_id
-    # This enforces the slack_team_id part of the (slack_team_id, amw_tenant_id) key
-    if task.org_id != team_id:
-        log.warning(
-            "interaction_cross_tenant_blocked",
-            task_id=task_id,
-            task_org=task.org_id,
-            request_team=team_id,
-        )
-        raise HubError("not_found", detail="task not found")
+    # In full implementation, amw_tenant_id comes from the verified installation/workspace record
+    # For now, derive from org_id mapping
+    # TODO: Get amw_tenant_id from installation verification
+    amw_tenant_id = "tenant-default"  # Placeholder until installation stores tenant mapping
+    
+    task = await load_task(session, task_id, slack_team_id=team_id, amw_tenant_id=amw_tenant_id)
+    
+    # load_task with tenancy filters already enforces isolation
+    # If we reach here, the task exists and belongs to this (slack_team_id, amw_tenant_id)
 
     # Handle approve/deny
     if action_id == "approve":

@@ -114,10 +114,25 @@ async def record_policy(
     )
 
 
-async def load_task(session: AsyncSession, task_id: str) -> Task:
-    task = await session.scalar(
-        select(Task).where(Task.task_id == task_id).options(selectinload(Task.turns))
-    )
+async def load_task(
+    session: AsyncSession,
+    task_id: str,
+    *,
+    slack_team_id: str | None = None,
+    amw_tenant_id: str | None = None,
+) -> Task:
+    """Load task with optional tenancy filtering.
+    
+    When slack_team_id and amw_tenant_id are provided, enforces tenancy isolation.
+    """
+    query = select(Task).where(Task.task_id == task_id)
+    if slack_team_id is not None:
+        query = query.where(Task.slack_team_id == slack_team_id)
+    if amw_tenant_id is not None:
+        query = query.where(Task.amw_tenant_id == amw_tenant_id)
+    query = query.options(selectinload(Task.turns))
+    
+    task = await session.scalar(query)
     if task is None:
         raise HubError("task_not_found", detail="task not found", details={"task_id": task_id})
     return task
@@ -481,6 +496,7 @@ async def approve_task(
         settings=settings,
         actor_type=actor_type,
     )
+    task.approved_by_user_id = approver_user_id
     if task.state == "expired":
         return task
     await ensure_permit(task, permits)

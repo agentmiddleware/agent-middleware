@@ -47,6 +47,7 @@ async def _execute(
         transport="jsonrpc",
         idempotency_key="idem-1",
         idempotency_record_id="record-1",
+        request_hash="a" * 64,
         tool_name="partner.write",
         request_payload={"method": "tools/call"},
         arguments={"message": "hello"},
@@ -68,6 +69,15 @@ async def test_claim_is_durable_before_the_upstream_send() -> None:
             assert attempt_id == "attempt-1"
             events.append("claim")
 
+    from app.services.forwarded_idempotency_key import derive_forwarded_idempotency_key
+
+    expected_forwarded = derive_forwarded_idempotency_key(
+        wallet_id="wallet-1",
+        endpoint="/mcp/governed-invocations",
+        idempotency_key="idem-1",
+        request_hash="a" * 64,
+    )
+
     class Executor:
         async def call_tool(
             self,
@@ -78,7 +88,7 @@ async def test_claim_is_durable_before_the_upstream_send() -> None:
             before_dispatch: Callable[[], Awaitable[None]],
         ) -> None:
             assert invocation_id == "record-1"
-            assert idempotency_key == "idem-1"
+            assert idempotency_key == expected_forwarded
             await before_dispatch()
             events.append("send")
             raise _StopAfterSend

@@ -163,7 +163,7 @@ def test_gateway_preserves_ambiguity_and_never_redispatches(
 
 
 def test_forwarded_key_reaches_the_downstream(lab_run: dict[str, Any]) -> None:
-    """The gateway forwards the caller's key in MCP request metadata."""
+    """The gateway forwards a wallet-scoped fwd1- key in MCP request metadata."""
     item = _scenario(lab_run, "gateway_native.lost_response.downstream_hop")
     key = item["attempts"][0]["idempotency_key"]
     effects = [
@@ -173,8 +173,11 @@ def test_forwarded_key_reaches_the_downstream(lab_run: dict[str, Any]) -> None:
         and event["scenario"] == item["scenario"]
     ]
     assert len(effects) == 1
+    # Tool-argument key (when present) still echoes the caller-chosen value.
     assert effects[0]["idempotency_key"] == key
-    assert effects[0]["forwarded_meta"]["io.agentmiddleware/idempotency_key"] == key
+    forwarded = effects[0]["forwarded_meta"]["io.agentmiddleware/idempotency_key"]
+    assert isinstance(forwarded, str) and forwarded.startswith("fwd1-")
+    assert forwarded != key
     assert (
         item["downstream_stored_response"]["confirmation"] == effects[0]["confirmation"]
     )

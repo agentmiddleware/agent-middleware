@@ -4,6 +4,13 @@ This repository starts with a fresh history. Releases are listed here once tagge
 
 ## [Unreleased]
 
+- Upstream MCP: non-action calls forward a derived wallet-scoped
+  `fwd1-` idempotency key in `_meta["io.agentmiddleware/idempotency_key"]`
+  instead of the caller's raw key (or `mcp-retry-` key). Action-permit
+  calls still forward their `act1-` native key unchanged. Receipts for
+  dispatched calls sign additive `forwarded_idempotency_key_hash` (SHA-256
+  of the exact forwarded string); the raw and forwarded keys are never
+  stored on the receipt. Spec: `spec/forwarded-key-v1/`. Migration 064.
 - Upstream MCP: optional reference status lookup (`register_reference_status_lookup`)
   performs a read-only `GET {origin}/amw/dispatch-status/{invocation_id}`. It is
   opt-in and registers nothing on import. The request sends `Accept-Encoding:
@@ -33,7 +40,7 @@ This repository starts with a fresh history. Releases are listed here once tagge
   a chain made only of pre-seq (`seq = 0`) events was excused, so deleting every
   later event and the head row of such a wallet verified clean. Migration 058
   gives each existing pre-seq chain a head row (`last_seq = 0`) so real chains
-  keep verifying and appending. See `gateway/docs/schema-058-rollout.md` for the
+  keep verifying and appending. See `gateway/docs/schema-064-rollout.md` for the
   compatibility release and for what this still does not detect.
 - MCP errors: when a local tool fails and its refund also fails, the audit
   event now stores the stable `refund_failed` code. The refund store's and the

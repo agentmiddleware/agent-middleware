@@ -38,6 +38,7 @@ RECEIPT_PROVENANCE_FIELDS = (
     "counterparty",
     "sequence",
     "prev_receipt_digest",
+    "forwarded_idempotency_key_hash",
 )
 ACTION_REVISION = "042_permit_action_binding"
 SCRUB_REVISION = "041_scrub_content_owner_keys"

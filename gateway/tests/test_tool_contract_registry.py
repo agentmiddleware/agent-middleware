@@ -8,7 +8,11 @@ status_endpoint when no upstream status lookup is registered.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import FrozenInstanceError
+from functools import partial
+from typing import Any
+
 import pytest
 
 from app.schemas.billing import ServiceCategory
@@ -594,3 +598,187 @@ def test_conflicting_tool_contract_arguments_rejected() -> None:
             status_endpoint="/status/a",
             tool_contract={"status_endpoint": "/status/b"},
         )
+
+
+@pytest.fixture(params=["local", "upstream"])
+def register_contract_tool(
+    request: pytest.FixtureRequest,
+) -> Callable[..., dict[str, Any]]:
+    registry = ServiceRegistry()
+    common_args: dict[str, Any] = {
+        "service_id": "contract.validation",
+        "name": "Contract Validation",
+        "description": "Tool contract validation",
+        "category": ServiceCategory.AGENT_COMMS,
+    }
+    if request.param == "local":
+        return partial(
+            registry.register_local,
+            **common_args,
+            func=_dummy_local_func,
+        )
+    return partial(
+        registry.register_upstream,
+        **common_args,
+        executor=object(),
+        input_schema={"type": "object"},
+        output_schema=None,
+        credits_per_unit=1.0,
+        upstream_tool_name="contract.validation",
+        upstream_origin="https://fixture.invalid",
+    )
+
+
+@pytest.mark.parametrize(
+    ("tool_contract", "contract"),
+    [
+        ({"honors_idempotency_key": True}, {"honors_idempotency_key": False}),
+        ({"honors_idempotency_key": False}, {"honors_idempotency_key": True}),
+        (ToolContract(True), ToolContract(False)),
+        ({"status_endpoint": "/status/a"}, ToolContract(status_endpoint="/status/b")),
+        (ToolContract(status_endpoint="/status/a"), {"status_endpoint": "/status/b"}),
+        ({}, {"honors_idempotency_key": True}),
+    ],
+)
+def test_conflicting_contract_aliases_rejected(
+    register_contract_tool: Callable[..., dict[str, Any]],
+    tool_contract: ToolContract | dict[str, Any],
+    contract: ToolContract | dict[str, Any],
+) -> None:
+    with pytest.raises(
+        ValueError, match="^conflicting tool_contract aliases provided$"
+    ):
+        register_contract_tool(tool_contract=tool_contract, contract=contract)
+
+
+@pytest.mark.parametrize("alias", ["tool_contract", "contract"])
+@pytest.mark.parametrize(
+    ("invalid_contract", "message"),
+    [
+        ({"unexpected": True}, "unknown tool contract field: unexpected"),
+        ({"honors_idempotency_key": 1}, "honors_idempotency_key must be bool or None"),
+        ({"status_endpoint": False}, "status_endpoint must be a non-empty str or None"),
+        ([], "tool_contract must be a ToolContract or Mapping"),
+    ],
+)
+def test_both_contract_aliases_are_validated(
+    register_contract_tool: Callable[..., dict[str, Any]],
+    alias: str,
+    invalid_contract: object,
+    message: str,
+) -> None:
+    aliases: dict[str, Any] = {"tool_contract": {}, "contract": {}}
+    aliases[alias] = invalid_contract
+    with pytest.raises(ValueError, match=f"^{message}$"):
+        register_contract_tool(**aliases)
+
+
+@pytest.mark.parametrize("alias", ["tool_contract", "contract"])
+@pytest.mark.parametrize(
+    ("explicit_value", "mapping_value"),
+    [
+        (True, 1),
+        (True, 1.0),
+        (False, 0),
+        (False, 0.0),
+        (1, True),
+        (1.0, True),
+        (0, False),
+        (0.0, False),
+    ],
+)
+def test_boolean_numeric_equality_does_not_bypass_validation(
+    register_contract_tool: Callable[..., dict[str, Any]],
+    alias: str,
+    explicit_value: object,
+    mapping_value: object,
+) -> None:
+    with pytest.raises(
+        ValueError, match="^honors_idempotency_key must be bool or None$"
+    ):
+        register_contract_tool(
+            honors_idempotency_key=explicit_value,
+            **{alias: {"honors_idempotency_key": mapping_value}},
+        )
+
+
+@pytest.mark.parametrize("alias", ["tool_contract", "contract"])
+@pytest.mark.parametrize("invalid_source", ["explicit", "mapping"])
+@pytest.mark.parametrize(
+    ("explicit_args", "mapping", "message"),
+    [
+        (
+            {"honors_idempotency_key": "true"},
+            {"honors_idempotency_key": True},
+            "honors_idempotency_key must be bool or None",
+        ),
+        (
+            {"status_endpoint": 1},
+            {"status_endpoint": "/status"},
+            "status_endpoint must be a non-empty str or None",
+        ),
+    ],
+)
+def test_contract_fields_are_validated_before_comparison(
+    register_contract_tool: Callable[..., dict[str, Any]],
+    alias: str,
+    invalid_source: str,
+    explicit_args: dict[str, Any],
+    mapping: dict[str, Any],
+    message: str,
+) -> None:
+    if invalid_source == "mapping":
+        explicit_args, mapping = mapping, explicit_args
+    with pytest.raises(ValueError, match=f"^{message}$"):
+        register_contract_tool(**explicit_args, **{alias: mapping})
+
+
+@pytest.mark.parametrize(
+    ("tool_contract", "contract", "expected"),
+    [
+        ({}, {}, ToolContract()),
+        (
+            {"honors_idempotency_key": False},
+            {"honors_idempotency_key": False},
+            ToolContract(False),
+        ),
+        (
+            ToolContract(True, "/status"),
+            {"honors_idempotency_key": True, "status_endpoint": "/status"},
+            ToolContract(True, "/status"),
+        ),
+        (
+            {"honors_idempotency_key": True, "status_endpoint": "/status"},
+            ToolContract(True, "/status"),
+            ToolContract(True, "/status"),
+        ),
+    ],
+)
+def test_matching_contract_aliases_accepted(
+    register_contract_tool: Callable[..., dict[str, Any]],
+    tool_contract: ToolContract | dict[str, Any],
+    contract: ToolContract | dict[str, Any],
+    expected: ToolContract,
+) -> None:
+    record = register_contract_tool(tool_contract=tool_contract, contract=contract)
+    assert record["honors_idempotency_key"] is expected.honors_idempotency_key
+    assert record["status_endpoint"] == expected.status_endpoint
+
+
+@pytest.mark.parametrize("alias", ["tool_contract", "contract"])
+@pytest.mark.parametrize(
+    ("explicit_args", "mapping"),
+    [
+        ({"honors_idempotency_key": False}, {"status_endpoint": "/status"}),
+        ({"status_endpoint": "/status"}, {"honors_idempotency_key": False}),
+    ],
+)
+def test_partial_contract_mapping_preserves_explicit_fields(
+    register_contract_tool: Callable[..., dict[str, Any]],
+    alias: str,
+    explicit_args: dict[str, Any],
+    mapping: dict[str, Any],
+) -> None:
+    record = register_contract_tool(**explicit_args, **{alias: mapping})
+    assert record["honors_idempotency_key"] is False
+    assert record["status_endpoint"] == "/status"

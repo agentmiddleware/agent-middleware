@@ -259,51 +259,33 @@ def _resolve_tool_contract(
     contract: ToolContract | Mapping[str, Any] | None = None,
 ) -> ToolContract:
     """Resolve and validate tool contract from parameters or mapping."""
-    if tool_contract is None and contract is not None:
-        tool_contract = contract
-
-    if tool_contract is not None:
-        if isinstance(tool_contract, ToolContract):
-            if honors_idempotency_key is None:
-                honors_idempotency_key = tool_contract.honors_idempotency_key
-            elif honors_idempotency_key != tool_contract.honors_idempotency_key:
-                raise ValueError("conflicting honors_idempotency_key provided")
-
-            if status_endpoint is None:
-                status_endpoint = tool_contract.status_endpoint
-            elif status_endpoint != tool_contract.status_endpoint:
-                raise ValueError("conflicting status_endpoint provided")
-        elif isinstance(tool_contract, Mapping):
-            unknown_keys = set(tool_contract.keys()) - {
-                "honors_idempotency_key",
-                "status_endpoint",
-            }
-            if unknown_keys:
-                sorted_unknown = sorted(unknown_keys)
-                raise ValueError(f"unknown tool contract field: {sorted_unknown[0]}")
-            if "honors_idempotency_key" in tool_contract:
-                mapping_hik = tool_contract["honors_idempotency_key"]
-                if (
-                    honors_idempotency_key is not None
-                    and honors_idempotency_key != mapping_hik
-                ):
-                    raise ValueError("conflicting honors_idempotency_key provided")
-                if honors_idempotency_key is None:
-                    honors_idempotency_key = mapping_hik
-
-            if "status_endpoint" in tool_contract:
-                mapping_se = tool_contract["status_endpoint"]
-                if status_endpoint is not None and status_endpoint != mapping_se:
-                    raise ValueError("conflicting status_endpoint provided")
-                if status_endpoint is None:
-                    status_endpoint = mapping_se
-        else:
-            raise ValueError("tool_contract must be a ToolContract or Mapping")
-
-    return ToolContract(
+    values = ToolContract(
         honors_idempotency_key=honors_idempotency_key,
         status_endpoint=status_endpoint,
-    )
+    ).to_dict()
+    aliases: list[tuple[ToolContract, dict[str, Any]]] = []
+    for alias in (tool_contract, contract):
+        if alias is None:
+            continue
+        if isinstance(alias, ToolContract):
+            supplied = alias.to_dict()
+        elif isinstance(alias, Mapping):
+            supplied = dict(alias)
+        else:
+            raise ValueError("tool_contract must be a ToolContract or Mapping")
+        aliases.append((ToolContract.from_dict(supplied), supplied))
+
+    if len(aliases) == 2 and aliases[0][0] != aliases[1][0]:
+        raise ValueError("conflicting tool_contract aliases provided")
+
+    for _, supplied in aliases:
+        for field, value in supplied.items():
+            if values[field] is not None and values[field] != value:
+                raise ValueError(f"conflicting {field} provided")
+            if values[field] is None:
+                values[field] = value
+
+    return ToolContract(**values)
 
 
 def _service_to_mcp_tool(service: dict) -> dict:

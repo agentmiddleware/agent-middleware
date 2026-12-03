@@ -183,14 +183,14 @@ async def test_agent_json_documentation_urls_resolve(client, proof_surfaces_off)
 
 @pytest.mark.anyio
 async def test_agent_json_sdk_integrations_are_honest(client):
-    """Discovery must not advertise unpublished PyPI/npm package installs."""
+    """Discovery distinguishes the published Python SDK from unreleased source."""
     resp = await client.get("/.well-known/agent.json")
     assert resp.status_code == 200
     integrations = resp.json()["integrations"]
 
     python_sdk = integrations["python_sdk"]
     assert isinstance(python_sdk, dict)
-    assert python_sdk["status"] == "release_artifact_only"
+    assert python_sdk["status"] == "published"
     # The advertised version must be the one an editable install actually
     # yields. Read it from the SDK's own pyproject rather than restating a
     # literal: a hand-copied number is exactly what drifts, and this endpoint
@@ -202,16 +202,18 @@ async def test_agent_json_sdk_integrations_are_honest(client):
     assert source_version is not None, "sdk/python/pyproject.toml has no version"
     assert python_sdk["version"] == source_version.group(1)
     assert python_sdk["install"] == "pip install -e ./sdk/python"
-    assert "pip install amw-sdk" not in json.dumps(python_sdk)
-    assert "not published" in python_sdk["note"].lower()
-    # 0.4.0 was cut as tag python-sdk-v0.4.0 (see sdk/python/CHANGELOG.md);
-    # the source tree has since moved to an unreleased 0.5.1.
-    assert python_sdk["latest_release_tag"] == "python-sdk-v0.4.0"
+    assert python_sdk["pypi_version"] == "0.5.0"
+    assert python_sdk["pypi_install"] == "pip install amw-sdk==0.5.0"
+    assert "amw-sdk 0.5.0 is published on PyPI" in python_sdk["note"]
+    assert "not published" not in json.dumps(python_sdk).lower()
+    assert f"{source_version.group(1)} pre-release" in python_sdk["note"]
+    assert "import package is amw" in python_sdk["note"]
+    assert python_sdk["latest_release_tag"] == "python-sdk-v0.5.0"
 
     typescript_sdk = integrations["typescript_sdk"]
     assert isinstance(typescript_sdk, dict)
     assert typescript_sdk["status"] == "not_published"
-    assert "npm install @b2a/sdk" not in json.dumps(typescript_sdk)
+    assert "npm install" not in json.dumps(integrations)
 
     assert integrations["mcp"] is True
     assert integrations["mcp_json_rpc"] == "/mcp/messages"
@@ -226,12 +228,21 @@ async def test_agent_json_sdk_integrations_are_honest(client):
 
 
 @pytest.mark.anyio
-async def test_llm_txt_does_not_advertise_unpublished_sdk_installs(client):
-    resp = await client.get("/llm.txt")
+@pytest.mark.parametrize("path", ["/llm.txt", "/llms.txt"])
+async def test_llm_txt_does_not_advertise_unpublished_sdk_installs(client, path):
+    resp = await client.get(path)
     assert resp.status_code == 200
     text = resp.text
-    assert "pip install amw-sdk" not in text
-    assert "npm install @b2a/sdk" not in text
+    python_sdk_text = text.split("### Python SDK", 1)[1].split("### TypeScript", 1)[0]
+    assert "`amw-sdk` 0.5.0 is published on PyPI" in python_sdk_text
+    assert "pip install amw-sdk==0.5.0" in python_sdk_text
+    assert "python-sdk-v0.5.0" in python_sdk_text
+    assert "0.5.1 pre-release" in python_sdk_text
+    assert "not published" not in " ".join(
+        python_sdk_text.lower().replace("*", "").split()
+    )
+    assert "from amw import AgentMiddlewareClient" in python_sdk_text
+    assert "npm install" not in text
     assert "pip install -e ./sdk/python" in text
     assert "transaction-integrity boundary" in text
     assert "delivery_uncertain" in text
@@ -245,11 +256,6 @@ async def test_llm_txt_does_not_advertise_unpublished_sdk_installs(client):
     assert "does not implement standard MCP initialization" in " ".join(text.split())
     assert "unless the deployment's discovery manifest lists it" in " ".join(
         text.split()
-    )
-    assert (
-        "not**" in text.lower()
-        or "not\npublished" in text.lower()
-        or "not published" in text.lower()
     )
     assert "No published TypeScript SDK" in text
 

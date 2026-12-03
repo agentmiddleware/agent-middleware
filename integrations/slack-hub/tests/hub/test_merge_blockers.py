@@ -690,7 +690,7 @@ async def test_cross_tenant_isolation(
     
     Blocker #5: HTTP test proving team A request cannot read or act on team B task.
     """
-    # Create tasks for both teams
+    # Create tasks for both teams with different tenants
     async with factory() as session:
         async with session.begin():
             task_a = make_task(
@@ -699,6 +699,8 @@ async def test_cross_tenant_isolation(
                 "C_A",
                 "pending_approval",
                 clock=fixed_clock,
+                slack_team_id="T_TEAM_A",
+                amw_tenant_id="tenant-a",
             )
             task_b = make_task(
                 "task-team-b",
@@ -707,6 +709,8 @@ async def test_cross_tenant_isolation(
                 "pending_approval",
                 clock=fixed_clock,
                 assigned_bot_id="worker-2",
+                slack_team_id="T_TEAM_B",
+                amw_tenant_id="tenant-b",
             )
             session.add(task_a)
             session.add(task_b)
@@ -790,11 +794,55 @@ async def test_cross_tenant_isolation(
     async with factory() as session:
         task_a = await session.scalar(select(Task).where(Task.task_id == "task-team-a"))
         assert task_a is not None
-        assert task_a.status == "approved"
+        assert task_a.state == "approved"
         assert task_a.approved_by_user_id == "U_A"
     
     # Verify team B's task is still unchanged
     async with factory() as session:
         task_b = await session.scalar(select(Task).where(Task.task_id == "task-team-b"))
         assert task_b is not None
-        assert task_b.status == "pending_approval"
+        assert task_b.state == "pending_approval"
+    
+    # Test case: Same slack_team_id but different amw_tenant_id should also be rejected
+    async with factory() as session:
+        async with session.begin():
+            task_same_team_diff_tenant = make_task(
+                "task-same-team-diff-tenant",
+                "T_TEAM_A",
+                "C_X",
+                "pending_approval",
+                clock=fixed_clock,
+                slack_team_id="T_TEAM_A",
+                amw_tenant_id="tenant-other",  # Different tenant!
+            )
+            session.add(task_same_team_diff_tenant)
+    
+    same_team_payload = {
+        "type": "block_actions",
+        "team": {"id": "T_TEAM_A"},
+        "user": {"id": "U_A"},
+        "actions": [{"action_id": "approve", "value": "task-same-team-diff-tenant"}],
+    }
+    same_team_body = f"payload={json.dumps(same_team_payload)}".encode("utf-8")
+    timestamp = str(int(time.time()))
+    signature = sign_slack_request(settings.slack_signing_secret, timestamp, same_team_body)
+    
+    async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(
+            "/slack/interactions",
+            content=same_team_body,
+            headers={
+                "X-Slack-Request-Timestamp": timestamp,
+                "X-Slack-Signature": signature,
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+        )
+        assert response.status_code == 200
+    
+    await asyncio.sleep(0.5)
+    
+    # Verify task was NOT approved (tenant mismatch)
+    async with factory() as session:
+        task = await session.scalar(select(Task).where(Task.task_id == "task-same-team-diff-tenant"))
+        assert task is not None
+        assert task.state == "pending_approval"  # Unchanged

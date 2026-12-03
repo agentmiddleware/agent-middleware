@@ -72,9 +72,19 @@ async def handle_interaction(
     # TODO: Get amw_tenant_id from installation verification
     amw_tenant_id = "tenant-default"  # Placeholder until installation stores tenant mapping
     
-    task = await load_task(session, task_id, slack_team_id=team_id, amw_tenant_id=amw_tenant_id)
+    try:
+        task = await load_task(session, task_id, slack_team_id=team_id, amw_tenant_id=amw_tenant_id)
+    except HubError as e:
+        if e.code == "task_not_found":
+            # Silently reject cross-tenant access attempts (return 200 ack with no action)
+            log.warning(
+                "interaction_cross_tenant_blocked",
+                task_id=task_id,
+                team_id=team_id,
+            )
+            return {"ok": True, "ignored": "task_not_found"}
+        raise
     
-    # load_task with tenancy filters already enforces isolation
     # If we reach here, the task exists and belongs to this (slack_team_id, amw_tenant_id)
 
     # Handle approve/deny

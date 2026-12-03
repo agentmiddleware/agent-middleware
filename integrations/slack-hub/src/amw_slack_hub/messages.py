@@ -6,9 +6,25 @@ import json
 from dataclasses import dataclass
 from typing import Any
 
+from amw_slack_hub.limits import FIELD_TEXT_MAX, SECTION_FIELDS_MAX
+
 
 def _field(label: str, value: str) -> dict[str, Any]:
-    return {"type": "mrkdwn", "text": f"*{label}*\n{value}"}
+    """One section field. Label and value share Slack's 2000-character cap."""
+    prefix = f"*{label}*\n"
+    if len(prefix) >= FIELD_TEXT_MAX:
+        text = prefix[:FIELD_TEXT_MAX]
+    else:
+        text = prefix + value[: FIELD_TEXT_MAX - len(prefix)]
+    return {"type": "mrkdwn", "text": text}
+
+
+def _sections(fields: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Split fields so each section stays within Slack's 10-field cap."""
+    return [
+        {"type": "section", "fields": fields[start : start + SECTION_FIELDS_MAX]}
+        for start in range(0, len(fields), SECTION_FIELDS_MAX)
+    ]
 
 
 def _header(text: str) -> dict[str, Any]:
@@ -84,7 +100,7 @@ def build_approval_request(msg: ApprovalRequestMessage) -> dict[str, Any]:
     blocks: list[dict[str, Any]] = [
         _header("Approval requested"),
         _preview_context(),
-        {"type": "section", "fields": fields},
+        *_sections(fields),
         {
             "type": "actions",
             "block_id": "amw_hub_approval_actions",
@@ -116,16 +132,15 @@ def build_task_thread_root(msg: TaskThreadRoot) -> dict[str, Any]:
     blocks = [
         _header("Task opened"),
         _preview_context(),
-        {
-            "type": "section",
-            "fields": [
+        *_sections(
+            [
                 _field("Task ID", msg.task_id),
                 _field("Status", msg.status),
                 _field("Turn", str(msg.turn)),
                 _field("Action", msg.action),
                 _field("Permit ID", _permit_id_text(msg.permit_id)),
-            ],
-        },
+            ]
+        ),
     ]
     return {
         "text": (f"Task {msg.task_id} opened, status {msg.status}, turn {msg.turn}"),
@@ -151,7 +166,7 @@ def build_task_thread_update(msg: TaskThreadUpdate) -> dict[str, Any]:
     blocks = [
         _header("Task update"),
         _preview_context(),
-        {"type": "section", "fields": fields},
+        *_sections(fields),
     ]
     return {
         "text": (

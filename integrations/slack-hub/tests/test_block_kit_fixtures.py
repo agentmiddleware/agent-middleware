@@ -16,6 +16,7 @@ from amw_slack_hub.limits import (
     BUTTON_VALUE_MAX,
     CONTEXT_TEXT_MAX,
     FALLBACK_TEXT_MAX,
+    FIELD_TEXT_MAX,
     HEADER_TEXT_MAX,
     SECTION_FIELDS_MAX,
     SECTION_TEXT_MAX,
@@ -32,6 +33,17 @@ from amw_slack_hub.messages import (
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
 ALLOWED_BLOCK_TYPES = {"header", "context", "section", "actions"}
 
+# Fixture inputs only. These are not product records; the builders echo them.
+FIXTURE_REQUESTER = "agent-principal-1"
+FIXTURE_ACTION = "weather.get"
+FIXTURE_SCOPES = ["read:weather"]
+FIXTURE_PERMIT_ID = "perm_01fixture0001"
+FIXTURE_NONCE = "nc_01fixture0001"
+FIXTURE_EXPIRES_AT = "2026-12-03T20:00:00Z"
+FIXTURE_TASK_ID = "task_01fixture0001"
+FIXTURE_APPROVER = "U0123456789"
+FIXTURE_RECEIPT_ID = "rcpt_01fixture0001"
+
 
 def _load_fixture(name: str) -> dict:
     return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
@@ -43,13 +55,13 @@ def _fixture_messages() -> list[tuple[str, dict]]:
             "approval_request.json",
             build_approval_request(
                 ApprovalRequestMessage(
-                    requester="agent-principal-1",
-                    action="weather.get",
-                    scopes=["read:weather"],
-                    permit_id="perm_01fixture0001",
+                    requester=FIXTURE_REQUESTER,
+                    action=FIXTURE_ACTION,
+                    scopes=FIXTURE_SCOPES,
+                    permit_id=FIXTURE_PERMIT_ID,
                     request_id=None,
-                    nonce="nc_01fixture0001",
-                    expires_at="2026-12-03T20:00:00Z",
+                    nonce=FIXTURE_NONCE,
+                    expires_at=FIXTURE_EXPIRES_AT,
                 )
             ),
         ),
@@ -57,9 +69,9 @@ def _fixture_messages() -> list[tuple[str, dict]]:
             "task_thread_root.json",
             build_task_thread_root(
                 TaskThreadRoot(
-                    task_id="task_01fixture0001",
-                    action="weather.get",
-                    permit_id="perm_01fixture0001",
+                    task_id=FIXTURE_TASK_ID,
+                    action=FIXTURE_ACTION,
+                    permit_id=FIXTURE_PERMIT_ID,
                     status="pending_approval",
                     turn=1,
                 )
@@ -69,11 +81,11 @@ def _fixture_messages() -> list[tuple[str, dict]]:
             "task_thread_update.json",
             build_task_thread_update(
                 TaskThreadUpdate(
-                    task_id="task_01fixture0001",
+                    task_id=FIXTURE_TASK_ID,
                     status="running",
                     turn=2,
-                    approver="U0123456789",
-                    receipt_ids=["rcpt_01fixture0001"],
+                    approver=FIXTURE_APPROVER,
+                    receipt_ids=[FIXTURE_RECEIPT_ID],
                 )
             ),
         ),
@@ -125,7 +137,7 @@ def test_slack_limits(fixture_name: str, payload: dict) -> None:
             fields = block.get("fields", [])
             assert len(fields) <= SECTION_FIELDS_MAX
             for field in fields:
-                assert len(field["text"]) <= SECTION_TEXT_MAX
+                assert len(field["text"]) <= FIELD_TEXT_MAX
         elif block["type"] == "actions":
             for element in block["elements"]:
                 assert len(element["text"]["text"]) <= BUTTON_TEXT_MAX
@@ -147,13 +159,13 @@ def test_action_ids_unique(fixture_name: str, payload: dict) -> None:
 def test_approval_action_ids_and_preview() -> None:
     payload = build_approval_request(
         ApprovalRequestMessage(
-            requester="agent-principal-1",
-            action="weather.get",
-            scopes=["read:weather"],
-            permit_id="perm_01fixture0001",
+            requester=FIXTURE_REQUESTER,
+            action=FIXTURE_ACTION,
+            scopes=FIXTURE_SCOPES,
+            permit_id=FIXTURE_PERMIT_ID,
             request_id=None,
-            nonce="nc_01fixture0001",
-            expires_at="2026-12-03T20:00:00Z",
+            nonce=FIXTURE_NONCE,
+            expires_at=FIXTURE_EXPIRES_AT,
         )
     )
     texts = collect_text_strings(payload)
@@ -167,11 +179,11 @@ def test_approval_action_ids_and_preview() -> None:
 def test_task_update_receipt_id_copy() -> None:
     payload = build_task_thread_update(
         TaskThreadUpdate(
-            task_id="task_01fixture0001",
+            task_id=FIXTURE_TASK_ID,
             status="running",
             turn=2,
-            approver="U0123456789",
-            receipt_ids=["rcpt_01fixture0001"],
+            approver=FIXTURE_APPROVER,
+            receipt_ids=[FIXTURE_RECEIPT_ID],
         )
     )
     assert "receipt ID" in payload["text"]
@@ -179,6 +191,78 @@ def test_task_update_receipt_id_copy() -> None:
         f["text"] for b in payload["blocks"] if b["type"] == "section" for f in b.get("fields", [])
     ]
     assert any(t.startswith("*Receipt ID*\n") for t in field_texts)
+
+
+def _fixture_receipt_ids(count: int) -> list[str]:
+    return [f"rcpt_01fixture{index:04d}" for index in range(1, count + 1)]
+
+
+@pytest.mark.parametrize("receipt_count", [7, 20])
+def test_receipt_list_splits_before_section_field_cap(receipt_count: int) -> None:
+    """4 fixed fields plus this many receipts overflow one 10-field section."""
+    receipt_ids = _fixture_receipt_ids(receipt_count)
+    payload = build_task_thread_update(
+        TaskThreadUpdate(
+            task_id=FIXTURE_TASK_ID,
+            status="running",
+            turn=2,
+            approver=FIXTURE_APPROVER,
+            receipt_ids=receipt_ids,
+        )
+    )
+    sections = [block for block in payload["blocks"] if block["type"] == "section"]
+    assert len(sections) > 1
+    assert all(len(section["fields"]) <= SECTION_FIELDS_MAX for section in sections)
+    rendered = [
+        field["text"].split("\n", 1)[1]
+        for section in sections
+        for field in section["fields"]
+        if field["text"].startswith("*Receipt ID*\n")
+    ]
+    assert rendered == receipt_ids
+    for section in sections:
+        for field in section["fields"]:
+            assert len(field["text"]) <= FIELD_TEXT_MAX
+
+
+def test_field_text_limit_includes_label() -> None:
+    prefix = "*Task ID*\n"
+    exact_value = "y" * (FIELD_TEXT_MAX - len(prefix))
+    over_value = "x" * FIELD_TEXT_MAX
+    exact = build_task_thread_update(
+        TaskThreadUpdate(
+            task_id=exact_value,
+            status="running",
+            turn=2,
+            approver=None,
+            receipt_ids=[],
+        )
+    )
+    over = build_task_thread_update(
+        TaskThreadUpdate(
+            task_id=over_value,
+            status="running",
+            turn=2,
+            approver=None,
+            receipt_ids=[],
+        )
+    )
+
+    def task_field(payload: dict) -> str:
+        for block in payload["blocks"]:
+            if block["type"] != "section":
+                continue
+            for field in block["fields"]:
+                if field["text"].startswith(prefix):
+                    return field["text"]
+        raise AssertionError("missing Task ID field")
+
+    assert task_field(exact) == prefix + exact_value
+    assert len(task_field(exact)) == FIELD_TEXT_MAX
+    truncated = task_field(over)
+    assert truncated.startswith(prefix)
+    assert len(truncated) == FIELD_TEXT_MAX
+    assert truncated != prefix + over_value
 
 
 @pytest.mark.parametrize("fixture_name,payload", _fixture_messages())

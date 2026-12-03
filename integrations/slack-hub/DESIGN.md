@@ -1,4 +1,4 @@
-# Slack hub read-only task and audit view
+# Slack hub read only task and audit view
 
 Status: **Preview**. Design only. Not implemented in this package. No create, approve, revoke, or retry controls.
 
@@ -50,4 +50,4 @@ Unspecified. Today's only operator HTML is `gateway/static/dashboard.html` ("Pri
 
 ## Copy rules
 
-Same as Slack message copy: say "receipt ID"; never "signed receipt", "exactly once", or "tamper-proof"; never imply agent origin is verified before permit evaluation; no dash characters in user-facing copy.
+Same as Slack message copy: say "receipt ID"; never "signed receipt", "exactly once", or "tamper-proof"; never imply agent origin is verified before permit evaluation; no dash characters in user facing copy.

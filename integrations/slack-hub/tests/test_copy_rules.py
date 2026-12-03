@@ -7,6 +7,8 @@ import pytest
 from amw_slack_hub.copy import lint_copy
 
 
+# Fixture IDs and ISO-8601 timestamps below are fixture inputs, not product records.
+# Hyphens inside those tokens stay allowed.
 @pytest.mark.parametrize(
     "text",
     [
@@ -15,6 +17,10 @@ from amw_slack_hub.copy import lint_copy
         "Task task_01fixture0001 update, status running, turn 2, receipt ID rcpt_01fixture0001",
         "*Requested by*\nagent-principal-1",
         "*Receipt ID*\nrcpt_01fixture0001",
+        "agent-principal-1",
+        "perm_01fixture0001",
+        "2026-12-03T20:00:00Z",
+        "amw_hub_approve",
     ],
 )
 def test_allowed_copy_passes(text: str) -> None:
@@ -33,8 +39,13 @@ def test_allowed_copy_passes(text: str) -> None:
         ("Range\u2013bound", "en dash"),
         ("Range\u2014bound", "em dash"),
         ("Range\u2015bound", "horizontal bar"),
+        ("Read-only view", "unspaced hyphen"),
+        ("Range\u2010bound", "forbidden hyphen"),
+        ("Range\u2011bound", "non-breaking hyphen"),
         ("Verified agent requested this", "verified origin"),
         ("Requester origin was verified", "verified origin"),
+        ("Agent origin is verified before permit evaluation", "verified origin"),
+        ("Origin has been verified before permit evaluation", "verified origin"),
     ],
 )
 def test_banned_copy_fails(text: str, needle: str) -> None:

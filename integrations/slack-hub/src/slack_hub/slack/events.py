@@ -61,21 +61,31 @@ async def handle_event_callback(
     payload: dict[str, Any],
     retry_num: str | None,
 ) -> dict[str, Any]:
-    """Apply one signed event_callback body. Inserts the dedupe row first."""
-    if retry_num:
-        log.info("slack_retry", retry_num=retry_num, event_id=payload.get("event_id"))
-    event_id = str(payload.get("event_id") or "")
-    if not event_id:
-        raise HubError("validation_error", detail="event_id is required")
-    team_id = payload.get("team_id")
-    team = team_id if isinstance(team_id, str) else None
+    """Apply one signed event_callback body. Inserts the dedupe row first.
+    
+    Dedup key is (team_id, event_id) scoped to team.
+    """
+    # Extract event_id from the event object (not from payload root)
     event = payload.get("event")
     if not isinstance(event, dict):
         raise HubError("validation_error", detail="event object is required")
+    
+    event_id = str(event.get("event_id") or "")
+    if not event_id:
+        raise HubError("validation_error", detail="event.event_id is required")
+    
+    team_id_val = payload.get("team_id")
+    team_id = str(team_id_val) if team_id_val else ""
+    if not team_id:
+        raise HubError("validation_error", detail="team_id is required")
+    
+    if retry_num:
+        log.info("slack_retry", retry_num=retry_num, team_id=team_id, event_id=event_id)
+    
     kind = str(event.get("type") or "event")
     row = InboundEvent(
+        team_id=team_id,
         event_id=event_id,
-        team_id=team,
         received_at=clock.now(),
         kind=kind,
         outcome="accepted",
@@ -100,7 +110,7 @@ async def handle_event_callback(
     in_thread = bool(thread_ts and thread_ts != message_ts)
     worker_key = settings.bot_id_for_slack(bot_id) if isinstance(bot_id, str) else None
 
-    if not team_allowed(settings, team) or not channel_allowed(settings, channel_id, team or ""):
+    if not team_allowed(settings, team_id) or not channel_allowed(settings, channel_id, team_id):
         row.outcome = "ignored"
         await _deny_audit(session, clock, None, "not_allowlisted", user_id or "unknown")
         return {"ok": True, "ignored": "not_allowlisted"}
@@ -118,7 +128,7 @@ async def handle_event_callback(
         return {"ok": True, "ignored": "worker_dispatch_forbidden"}
 
     if worker_key and in_thread:
-        if not requester_allowed(settings, team or "", user_id) and user_id:
+        if not requester_allowed(settings, team_id, user_id) and user_id:
             # Worker events often have no Slack user. A present user must be allowlisted
             # only when the command is a human command. Worker turns skip that.
             pass
@@ -142,7 +152,7 @@ async def handle_event_callback(
         row.outcome = "accepted"
         return {"ok": True, "task_id": task.task_id, "turn_id": turn.turn_id}
 
-    if user_id and not requester_allowed(settings, team or "", user_id):
+    if user_id and not requester_allowed(settings, team_id, user_id):
         row.outcome = "ignored"
         await _deny_audit(session, clock, None, "not_allowlisted", user_id)
         return {"ok": True, "ignored": "not_allowlisted"}
@@ -163,7 +173,7 @@ async def handle_event_callback(
             permits=permits,
             clock=clock,
             idempotency_key=event_id,
-            org_id=team or "",
+            org_id=team_id,
             channel_id=channel_id,
             requester_user_id=user_id,
             bot_id=bot_key,

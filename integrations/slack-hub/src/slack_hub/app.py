@@ -185,7 +185,8 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
         """Handle Slack interactive components (buttons, etc).
 
         Block action values carry only the task_id. The base URL comes from
-        SLACK_HUB_BASE_URL in the environment.
+        SLACK_HUB_BASE_URL in the environment. Returns 200 immediately after
+        verification; processing happens in background.
         """
         raw = await request.body()
         timestamp = request.headers.get("x-slack-request-timestamp")
@@ -202,22 +203,34 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
         except HubError as exc:
             await _audit_signature(deps, exc)
             raise
-        # Slack sends interactions as form-urlencoded with a 'payload' field
+
+        # Parse the already-read raw bytes (Slack sends form-urlencoded)
         from urllib.parse import parse_qs
 
-        body = await request.body()
-        parsed = parse_qs(body.decode("utf-8"))
-        payload_str = parsed.get("payload", [""])[0]
+        parsed = parse_qs(raw.decode("utf-8"))
+        payload_str = parsed.get("payload", [b""])[0]
+        if isinstance(payload_str, bytes):
+            payload_str = payload_str.decode("utf-8")
         if not payload_str:
             raise HubError("validation_error", detail="payload field is required")
+
         import json
 
         payload = json.loads(payload_str)
         if not isinstance(payload, dict):
             raise HubError("validation_error", detail="payload must be a JSON object")
 
-        # For now, acknowledge all interactions
-        # Block action values should contain only task_id for future implementation
+        # Queue the interaction for background processing
+        from slack_hub.slack.interactions import handle_interaction
+
+        asyncio.create_task(
+            _handle_interaction_background(
+                deps=deps,
+                payload=payload,
+            )
+        )
+
+        # Return 200 immediately (within Slack's 3s window)
         return JSONResponse(status_code=200, content={"ok": True})
 
     @app.post("/slack/events")
@@ -237,39 +250,63 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
         except HubError as exc:
             await _audit_signature(deps, exc)
             raise
-        payload = await request.json()
+
+        # Parse the already-verified raw bytes
+        import json
+
+        payload = json.loads(raw.decode("utf-8"))
         if not isinstance(payload, dict):
             raise HubError("validation_error", detail="Slack body must be a JSON object")
+
+        # Handle url_verification synchronously (must return challenge)
         if payload.get("type") == "url_verification":
             return JSONResponse(status_code=200, content={"challenge": payload.get("challenge")})
+
         if payload.get("type") != "event_callback":
             return JSONResponse(
                 status_code=200, content={"ok": True, "ignored": "unsupported_type"}
             )
-        retry = request.headers.get("x-slack-retry-num")
-        async with deps.session_factory() as session:
-            try:
-                async with session.begin():
-                    try:
-                        body = await handle_event_callback(
-                            session,
-                            settings=deps.settings,
-                            queue=deps.queue,
-                            permits=deps.permits,
-                            clock=deps.clock,
-                            payload=payload,
-                            retry_num=retry,
-                        )
-                    except HubError as exc:
-                        if exc.code in _ROLLBACK_CODES:
-                            raise
-                        body = {"ok": True, "ignored": exc.code}
-            except Exception as exc:
-                if _is_duplicate(exc):
-                    await _audit_duplicate(deps, str(payload.get("event_id") or ""))
-                    return JSONResponse(status_code=200, content={"ok": True, "duplicate": True})
-                raise
-        return JSONResponse(status_code=200, content=body)
+
+        retry_num = request.headers.get("x-slack-retry-num")
+        retry_reason = request.headers.get("x-slack-retry-reason")
+
+        # Check for retry: dedupe key is (team_id, event_id)
+        team_id = payload.get("team_id")
+        event_obj = payload.get("event")
+        event_id = event_obj.get("event_id") if isinstance(event_obj, dict) else None
+
+        if retry_num:
+            log.info(
+                "slack_retry",
+                retry_num=retry_num,
+                retry_reason=retry_reason,
+                team_id=team_id,
+                event_id=event_id,
+            )
+            # Check if already processed using (team_id, event_id) key
+            async with deps.session_factory() as session:
+                from slack_hub.db import InboundEvent
+                from sqlalchemy import select
+
+                existing = await session.scalar(
+                    select(InboundEvent).where(
+                        InboundEvent.team_id == str(team_id or ""),
+                        InboundEvent.event_id == str(event_id or ""),
+                    )
+                )
+                if existing:
+                    return JSONResponse(status_code=200, content={"ok": True, "ignored": "retry"})
+
+        # Queue for background processing (return 200 within 3s)
+        asyncio.create_task(
+            _handle_event_background(
+                deps=deps,
+                payload=payload,
+                retry_num=retry_num,
+            )
+        )
+
+        return JSONResponse(status_code=200, content={"ok": True})
 
     @app.post("/v1/tasks")
     async def post_task(request: Request) -> JSONResponse:
@@ -498,6 +535,59 @@ def _optional_bool(value: Any) -> bool | None:
     if isinstance(value, bool):
         return value
     raise HubError("validation_error", detail="requires_approval must be a boolean")
+
+
+async def _handle_event_background(
+    deps: AppDeps,
+    payload: dict[str, Any],
+    retry_num: str | None,
+) -> None:
+    """Process event in background after returning 200 to Slack."""
+    try:
+        async with deps.session_factory() as session:
+            async with session.begin():
+                try:
+                    await handle_event_callback(
+                        session,
+                        settings=deps.settings,
+                        queue=deps.queue,
+                        permits=deps.permits,
+                        clock=deps.clock,
+                        payload=payload,
+                        retry_num=retry_num,
+                    )
+                except HubError as exc:
+                    if exc.code not in _ROLLBACK_CODES:
+                        log.info("event_handled_with_code", code=exc.code)
+                    else:
+                        raise
+    except Exception as exc:
+        if _is_duplicate(exc):
+            await _audit_duplicate(deps, str(payload.get("event_id") or ""))
+        else:
+            log.exception("event_background_failed")
+
+
+async def _handle_interaction_background(
+    deps: AppDeps,
+    payload: dict[str, Any],
+) -> None:
+    """Process interaction in background after returning 200 to Slack."""
+    try:
+        from slack_hub.slack.interactions import handle_interaction
+
+        async with deps.session_factory() as session:
+            async with session.begin():
+                await handle_interaction(
+                    session,
+                    settings=deps.settings,
+                    clock=deps.clock,
+                    queue=deps.queue,
+                    permits=deps.permits,
+                    payload=payload,
+                )
+    except Exception:
+        log.exception("interaction_background_failed")
 
 
 def _alembic_head() -> str | None:

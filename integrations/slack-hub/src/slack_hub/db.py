@@ -18,6 +18,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    PrimaryKeyConstraint,
     Numeric,
     String,
     Text,
@@ -192,9 +193,10 @@ class Approval(Base):
 
 class InboundEvent(Base):
     __tablename__ = "inbound_events"
+    __table_args__ = (PrimaryKeyConstraint("team_id", "event_id", name="pk_inbound_events"),)
 
-    event_id: Mapped[str] = mapped_column(String, primary_key=True)
-    team_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    team_id: Mapped[str] = mapped_column(String, nullable=False, primary_key=True)
+    event_id: Mapped[str] = mapped_column(String, nullable=False, primary_key=True)
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     kind: Mapped[str] = mapped_column(String, nullable=False)
     outcome: Mapped[str] = mapped_column(String, nullable=False)

@@ -151,11 +151,12 @@ def upgrade() -> None:
     )
     op.create_table(
         "inbound_events",
-        sa.Column("event_id", sa.String(), primary_key=True),
-        sa.Column("team_id", sa.String(), nullable=True),
+        sa.Column("team_id", sa.String(), nullable=False),
+        sa.Column("event_id", sa.String(), nullable=False),
         sa.Column("received_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("kind", sa.String(), nullable=False),
         sa.Column("outcome", sa.String(), nullable=False),
+        sa.PrimaryKeyConstraint("team_id", "event_id", name="pk_inbound_events"),
     )
     op.create_table(
         "transcript_posts",

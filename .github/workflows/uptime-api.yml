@@ -48,10 +48,10 @@ jobs:
             fi
             LATENCY_MS=$((END_MS - START_MS))
 
-            # Parse the whole document before reading fields. A prefix such as
-            # "healthy" from truncated JSON must not count as a successful parse.
+            # Parse as exactly one JSON document. jq -es slurps into an array; require
+            # length 1 so "{}\\n{\\"status\\":\\"healthy\\"}" fails (would pass with jq -e).
             PARSE_OK=0
-            if [ "$CURL_RC" -eq 0 ] && jq -e . "$BODY_FILE" >/dev/null; then
+            if [ "$CURL_RC" -eq 0 ] && jq -es 'if length == 1 then .[0] else error("expected single document") end' "$BODY_FILE" >/dev/null; then
               PARSE_OK=1
             fi
 
@@ -142,10 +142,10 @@ jobs:
             fi
             LATENCY_MS=$((END_MS - START_MS))
 
-            # Parse the whole document before reading fields. A prefix such as
-            # "healthy" from truncated JSON must not count as a successful parse.
+            # Parse as exactly one JSON document. jq -es slurps into an array; require
+            # length 1 so "{}\\n{\\"status\\":\\"healthy\\"}" fails (would pass with jq -e).
             PARSE_OK=0
-            if [ "$CURL_RC" -eq 0 ] && jq -e . "$BODY_FILE" >/dev/null; then
+            if [ "$CURL_RC" -eq 0 ] && jq -es 'if length == 1 then .[0] else error("expected single document") end' "$BODY_FILE" >/dev/null; then
               PARSE_OK=1
             fi
 

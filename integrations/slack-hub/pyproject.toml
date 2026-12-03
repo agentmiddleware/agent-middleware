@@ -3,21 +3,50 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "amw-slack-hub"
+name = "slack-hub-agent-middleware"
 version = "0.1.0"
-description = "Slack Block Kit message builders and fixtures for the AMW multi-company agent hub (host side)"
+description = "Host-side Slack hub that coordinates tasks for company agents. Receipt IDs come from the AMW gateway; this package does not verify agent origin."
+readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11"
-dependencies = []
+dependencies = [
+    "amw-sdk>=0.4.0",
+    "fastapi",
+    "uvicorn[standard]",
+    "pydantic>=2.14.1,<2.15",
+    "pydantic-settings",
+    "sqlalchemy[asyncio]>=2",
+    "greenlet>=3.0.0",
+    "asyncpg",
+    "alembic",
+    "httpx>=0.28.1,<0.29",
+    "structlog",
+]
 
 [project.optional-dependencies]
-dev = ["pytest", "ruff"]
+dev = [
+    "pytest",
+    "pytest-asyncio",
+    "aiosqlite",
+    "respx",
+    "ruff",
+]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/amw_slack_hub"]
+packages = ["src/slack_hub"]
 
 [tool.ruff]
 line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP"]
 
 [tool.pytest.ini_options]
-pythonpath = ["src"]
+pythonpath = ["src", "../../sdk/python/src"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.uv.sources]
+amw-sdk = { path = "../../sdk/python", editable = true }

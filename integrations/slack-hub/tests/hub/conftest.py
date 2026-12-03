@@ -80,6 +80,26 @@ async def factory() -> async_sessionmaker[AsyncSession]:
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
     session_factory = make_session_factory(engine)
+    
+    # Seed installations for test teams (required for create_task)
+    from datetime import UTC, datetime
+
+    from slack_hub.db import Installation
+
+    clock = FrozenClock(NOW)
+    async with session_factory() as session:
+        async with session.begin():
+            session.add_all(
+                [
+                    Installation(
+                        slack_team_id="T_TEST",
+                        amw_tenant_id="tenant-test",
+                        installed_at=clock.now(),
+                        revoked_at=None,
+                    ),
+                ]
+            )
+    
     yield session_factory
     await engine.dispose()
 

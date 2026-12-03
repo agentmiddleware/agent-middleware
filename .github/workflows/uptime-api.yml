@@ -51,16 +51,18 @@ jobs:
             # Parse the whole document before reading fields. A prefix such as
             # "healthy" from truncated JSON must not count as a successful parse.
             PARSE_OK=0
-            STATUS=""
             if [ "$CURL_RC" -eq 0 ] && jq -e . "$BODY_FILE" >/dev/null; then
               PARSE_OK=1
-              STATUS=$(jq -r '.status // empty' "$BODY_FILE")
             fi
 
-            if [ "$CURL_RC" -eq 0 ] && [ "$PARSE_OK" -eq 1 ] && [ "$HTTP_CODE" = "200" ] && [ "$STATUS" = "healthy" ]; then
+            # jq -e fails closed when .status is missing, null, or not "healthy".
+            if [ "$CURL_RC" -eq 0 ] && [ "$PARSE_OK" -eq 1 ] && [ "$HTTP_CODE" = "200" ] && jq -e '.status == "healthy"' "$BODY_FILE" >/dev/null; then
               PASS=1
               break
             fi
+
+            # Display only. This does not decide pass/fail.
+            STATUS=$(jq -r '.status // "missing"' "$BODY_FILE" 2>/dev/null || echo "parse-error")
 
             if [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ]; then
               echo "Attempt ${ATTEMPT} failed (curl ${CURL_RC}, HTTP ${HTTP_CODE}, json_ok ${PARSE_OK}, status '${STATUS:-empty}'); retrying in 20 seconds"
@@ -102,7 +104,7 @@ jobs:
               exit 1
             fi
 
-            echo "::error::Health endpoint status is '$STATUS', expected 'healthy' (latency: ${LATENCY_MS}ms)"
+            echo "::error::Health endpoint missing .status field or status is not 'healthy' (actual: '${STATUS:-missing}') (latency: ${LATENCY_MS}ms)"
             echo "Response body: $BODY"
             exit 1
           fi
@@ -143,18 +145,19 @@ jobs:
             # Parse the whole document before reading fields. A prefix such as
             # "healthy" from truncated JSON must not count as a successful parse.
             PARSE_OK=0
-            STATUS=""
-            DEGRADED=""
             if [ "$CURL_RC" -eq 0 ] && jq -e . "$BODY_FILE" >/dev/null; then
               PARSE_OK=1
-              STATUS=$(jq -r '.status // empty' "$BODY_FILE")
-              DEGRADED=$(jq -r '.runtime_degradation.degraded // false' "$BODY_FILE")
             fi
 
-            if [ "$CURL_RC" -eq 0 ] && [ "$PARSE_OK" -eq 1 ] && [ "$HTTP_CODE" = "200" ] && [ "$STATUS" = "healthy" ] && [ "$DEGRADED" != "true" ]; then
+            # jq -e fails closed when a required field is missing or has the wrong value.
+            if [ "$CURL_RC" -eq 0 ] && [ "$PARSE_OK" -eq 1 ] && [ "$HTTP_CODE" = "200" ] && jq -e '.status == "healthy"' "$BODY_FILE" >/dev/null && jq -e '.runtime_degradation.degraded == false' "$BODY_FILE" >/dev/null; then
               PASS=1
               break
             fi
+
+            # Display only. This does not decide pass/fail.
+            STATUS=$(jq -r '.status // "missing"' "$BODY_FILE" 2>/dev/null || echo "parse-error")
+            DEGRADED=$(jq -r '.runtime_degradation.degraded // "missing"' "$BODY_FILE" 2>/dev/null || echo "parse-error")
 
             if [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ]; then
               echo "Attempt ${ATTEMPT} failed (curl ${CURL_RC}, HTTP ${HTTP_CODE}, json_ok ${PARSE_OK}, status '${STATUS:-empty}', degraded '${DEGRADED:-empty}'); retrying in 20 seconds"
@@ -198,13 +201,18 @@ jobs:
             fi
 
             if [ "$STATUS" != "healthy" ]; then
-              echo "::error::Dependencies endpoint status is '$STATUS', expected 'healthy' (latency: ${LATENCY_MS}ms)"
+              echo "::error::Dependencies endpoint missing .status field or status is not 'healthy' (actual: '$STATUS') (latency: ${LATENCY_MS}ms)"
               echo "Response body: $BODY"
               exit 1
             fi
 
-            REASONS=$(jq -r '.runtime_degradation.reasons | join(", ")' "$BODY_FILE" 2>/dev/null || true)
-            echo "::error::Dependencies endpoint reports degraded runtime: $REASONS (latency: ${LATENCY_MS}ms)"
+            # If we reach here, .status was healthy but .runtime_degradation.degraded check failed.
+            # REASONS is display only.
+            REASONS=$(jq -r '.runtime_degradation.reasons // [] | join(", ")' "$BODY_FILE" 2>/dev/null || echo "")
+            echo "::error::Dependencies endpoint missing .runtime_degradation.degraded field or degraded is not false (actual: '$DEGRADED') (latency: ${LATENCY_MS}ms)"
+            if [ -n "$REASONS" ]; then
+              echo "Degradation reasons: $REASONS"
+            fi
             echo "Response body: $BODY"
             exit 1
           fi

@@ -226,17 +226,28 @@ that never reached the upstream (attempts with `dispatched_at IS NULL` and state
 `returned_error`). Any older succeeded, delivery-uncertain, or sent attempt
 blocks the new key.
 
-The guard runs in **watch-only mode** by default (`MCP_UPSTREAM_DUPLICATE_GUARD=log`):
-duplicate new-key retries are **allowed** and dispatched, but logged as
-warnings. Operators can enable enforcement (`MCP_UPSTREAM_DUPLICATE_GUARD=enforce`)
-to deny duplicates with `duplicate_request_new_key`, or disable detection
-entirely (`MCP_UPSTREAM_DUPLICATE_GUARD=off`). Invalid mode values (e.g.,
-"enforced") are rejected at startup. Individual permits can opt out with
-`allow_identical_repeats=true` regardless of the global setting. Per-permit
+The configured default is `MCP_UPSTREAM_DUPLICATE_GUARD=auto`. A tool whose
+operator registry record has `read_only` true is **logged** and still
+dispatched. Every other tool is **enforced**: a duplicate new-key retry is
+denied with `duplicate_request_new_key` before any credit reservation or
+upstream call. The denial still writes an audit event and a denial receipt.
+Unknown tools, and tools with no `read_only` flag, are treated as
+non-read-only (fail safe). The flag is the operator declaration already used
+for the unkeyed retry key. An upstream `readOnlyHint` is not consulted,
+because a remote server could set it to avoid this guard.
+
+`log` and `enforce` still apply to every tool that has no override. `off`
+disables detection. Invalid mode values (for example "enforced") are rejected
+at startup. `MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES` is a JSON object of
+public tool id to `log` or `enforce` and wins over the global mode for that
+tool, so a caller that must repeat one identical write under a new key can
+pin that tool to `log`. Individual permits can opt out with
+`allow_identical_repeats=true` regardless of the effective mode. Per-permit
 windows can be configured via `repeat_window_seconds` to override the global
 `MCP_UPSTREAM_DUPLICATE_WINDOW_SECONDS` (default 24 hours).
 
-Observability: `/health/duplicate-guard` reports the current mode, configured
+Observability: `/health/duplicate-guard` reports the configured global mode
+(`auto` is the split default above, not a single blanket mode), the configured
 window, and counters for log-mode detections (`log_mode_blocks`) and enforce-mode
 denials (`enforce_mode_blocks`). Those two counters are process-local and reset
 on restart. `enforce_mode_denials_durable` counts the denied receipts carrying

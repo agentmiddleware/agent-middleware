@@ -3,6 +3,7 @@ Central configuration for Agent Middleware API.
 All settings are loaded from environment variables for zero-GUI deployment.
 """
 
+import json
 from decimal import Decimal
 from enum import Enum
 from pydantic import Field, SecretStr, field_validator
@@ -11,11 +12,84 @@ from functools import lru_cache
 
 
 class DuplicateGuardMode(str, Enum):
-    """Cross-key duplicate detection enforcement mode."""
+    """Cross-key duplicate detection enforcement mode.
+
+    ``auto`` is the configured default: read-only tools are logged, every
+    other tool is enforced. ``off``, ``log``, and ``enforce`` apply to every
+    tool that has no per-tool override.
+    """
 
     OFF = "off"
     LOG = "log"
     ENFORCE = "enforce"
+    AUTO = "auto"
+
+
+def parse_duplicate_guard_overrides(raw: str) -> dict[str, DuplicateGuardMode]:
+    """Parse ``MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES``.
+
+    The value is a JSON object of public tool id to ``log`` or ``enforce``.
+    An empty string means no overrides. ``off`` and ``auto`` are not accepted
+    per tool: those are global modes. A future registry contract can fill
+    this map; this parser does not depend on one.
+    """
+    text = (raw or "").strip()
+    if not text:
+        return {}
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            "MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES is not valid JSON"
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES must be a JSON object")
+    overrides: dict[str, DuplicateGuardMode] = {}
+    for key, value in parsed.items():
+        if not isinstance(key, str) or not key or key != key.strip():
+            raise ValueError(
+                "MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES keys must be non-empty tool ids"
+            )
+        if value not in (
+            DuplicateGuardMode.LOG.value,
+            DuplicateGuardMode.ENFORCE.value,
+        ):
+            raise ValueError(
+                "MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES values must be "
+                "'log' or 'enforce'"
+            )
+        overrides[key] = DuplicateGuardMode(value)
+    return overrides
+
+
+def effective_duplicate_guard_mode(
+    configured: DuplicateGuardMode | str,
+    *,
+    read_only: bool,
+    overrides_raw: str,
+    tool_name: str,
+) -> DuplicateGuardMode:
+    """Mode that applies to one tool.
+
+    A per-tool override wins, including over a global ``off``. Otherwise a
+    configured ``off``, ``log``, or ``enforce`` applies to every tool.
+    ``auto`` (the default) logs a tool the operator registry marks
+    ``read_only`` and enforces every other tool. Callers must pass
+    ``read_only=False`` for an unknown or unannotated tool.
+    """
+    overrides = parse_duplicate_guard_overrides(overrides_raw)
+    if tool_name in overrides:
+        return overrides[tool_name]
+    mode = (
+        configured
+        if isinstance(configured, DuplicateGuardMode)
+        else DuplicateGuardMode(str(configured))
+    )
+    if mode is DuplicateGuardMode.AUTO:
+        if read_only:
+            return DuplicateGuardMode.LOG
+        return DuplicateGuardMode.ENFORCE
+    return mode
 
 
 class Settings(BaseSettings):
@@ -242,10 +316,26 @@ class Settings(BaseSettings):
     MCP_UPSTREAM_MAX_RESPONSE_BYTES: int = 1_048_576
 
     # Cross-key duplicate detection for upstream tools. Modes:
+    # - "auto": default. Enforce for tools that are not operator-declared
+    #   read-only; log for tools whose registry record has read_only true.
+    #   Unknown or unannotated tools are not read-only (fail safe).
     # - "off": disabled (new-key retries with identical request hashes are allowed)
-    # - "log": detect and log duplicates but allow them (observe mode, default)
-    # - "enforce": refuse duplicate requests with duplicate_request_new_key
-    MCP_UPSTREAM_DUPLICATE_GUARD: DuplicateGuardMode = DuplicateGuardMode.LOG
+    # - "log": detect and log duplicates but allow them, for every tool
+    # - "enforce": refuse duplicate requests with duplicate_request_new_key,
+    #   for every tool
+    # Per-tool overrides (JSON object of public tool id -> "log"|"enforce")
+    # win over this mode. The classification uses the operator registry
+    # ``read_only`` flag, the same flag that skips the unkeyed retry key.
+    # An upstream readOnlyHint is not consulted.
+    MCP_UPSTREAM_DUPLICATE_GUARD: DuplicateGuardMode = DuplicateGuardMode.AUTO
+    MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES: str = ""
+
+    @field_validator("MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES")
+    @classmethod
+    def _validate_duplicate_guard_overrides(cls, value: str) -> str:
+        parse_duplicate_guard_overrides(value)
+        return value
+
     # Probabilistic advisory check; enabling it sends redacted state to TypeSafe.
     JEV_RISK_GUARD: DuplicateGuardMode = DuplicateGuardMode.OFF
     JEV_RISK_GUARD_MODEL: str = "jev-1.13.0"

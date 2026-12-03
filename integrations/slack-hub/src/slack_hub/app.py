@@ -318,6 +318,8 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
         if not isinstance(raw, dict):
             raise HubError("validation_error", detail="JSON object required")
         required = [
+            "slack_team_id",
+            "amw_tenant_id",
             "org_id",
             "channel_id",
             "requester_user_id",
@@ -340,6 +342,8 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
                     permits=deps.permits,
                     clock=deps.clock,
                     idempotency_key=key,
+                    slack_team_id=str(raw["slack_team_id"]),
+                    amw_tenant_id=str(raw["amw_tenant_id"]),
                     org_id=str(raw["org_id"]),
                     channel_id=str(raw["channel_id"]),
                     requester_user_id=str(raw["requester_user_id"]),

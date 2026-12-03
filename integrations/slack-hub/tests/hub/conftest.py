@@ -124,4 +124,8 @@ async def hub(monkeypatch: pytest.MonkeyPatch):
             limiter=limiter,
             app=app,
         )
+    # Wait for background tasks before disposing engine
+    import asyncio
+    while deps.background_tasks:
+        await asyncio.gather(*deps.background_tasks, return_exceptions=True)
     await engine.dispose()

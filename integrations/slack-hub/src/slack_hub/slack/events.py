@@ -173,6 +173,8 @@ async def handle_event_callback(
             permits=permits,
             clock=clock,
             idempotency_key=event_id,
+            slack_team_id=team_id,
+            amw_tenant_id=team_id,  # TODO: Look up from verified installation
             org_id=team_id,
             channel_id=channel_id,
             requester_user_id=user_id,

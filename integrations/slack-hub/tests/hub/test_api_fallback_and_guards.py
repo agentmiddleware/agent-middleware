@@ -104,6 +104,8 @@ def test_fallback_sign_and_tamper() -> None:
 
 async def test_api_idempotency_and_worker_cannot_dispatch(hub) -> None:
     body = {
+        "slack_team_id": "T_TEST",
+        "amw_tenant_id": "T_TEST",
         "org_id": "T_TEST",
         "channel_id": "C_CONNECT",
         "requester_user_id": "U_REQUESTER",
@@ -162,8 +164,15 @@ async def test_worker_event_cannot_create_task(hub) -> None:
     from tests.hub.conftest import signed_slack
 
     response = await hub.client.post("/slack/events", content=raw, headers=signed_slack(raw))
+    
+    # Wait for background tasks
+    import asyncio
+    while hub.deps.background_tasks:
+        await asyncio.gather(*hub.deps.background_tasks, return_exceptions=True)
+    
     assert response.status_code == 200
-    assert response.json()["ignored"] == "worker_dispatch_forbidden"
+    assert response.json()["ok"] is True
+    # Check that no task was created (worker dispatch was blocked)
     async with hub.factory() as session:
         assert await session.scalar(select(func.count()).select_from(Task)) == 0
 

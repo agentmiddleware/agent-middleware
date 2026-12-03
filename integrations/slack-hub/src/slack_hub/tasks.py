@@ -275,6 +275,8 @@ async def create_task(
     permits: PermitPort,
     clock: Clock,
     idempotency_key: str,
+    slack_team_id: str,
+    amw_tenant_id: str,
     org_id: str,
     channel_id: str,
     requester_user_id: str,
@@ -319,6 +321,8 @@ async def create_task(
     )
     task = Task(
         task_id=new_task_id(),
+        slack_team_id=slack_team_id,
+        amw_tenant_id=amw_tenant_id,
         org_id=org_id,
         channel_id=channel_id,
         thread_ts=None,

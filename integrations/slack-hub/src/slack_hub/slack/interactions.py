@@ -68,12 +68,10 @@ async def handle_interaction(
     # Load task scoped to (team_id, tenant_id)
     # Tenancy key is (slack_team_id, amw_tenant_id)
     # In full implementation, amw_tenant_id comes from the verified installation/workspace record
-    # For now, derive from org_id mapping
-    # TODO: Get amw_tenant_id from installation verification
-    amw_tenant_id = "tenant-default"  # Placeholder until installation stores tenant mapping
-    
+    # Load task with tenancy filtering on slack_team_id
+    # TODO: When installation table exists, also verify amw_tenant_id from verified installation
     try:
-        task = await load_task(session, task_id, slack_team_id=team_id, amw_tenant_id=amw_tenant_id)
+        task = await load_task(session, task_id, slack_team_id=team_id)
     except HubError as e:
         if e.code == "task_not_found":
             # Silently reject cross-tenant access attempts (return 200 ack with no action)

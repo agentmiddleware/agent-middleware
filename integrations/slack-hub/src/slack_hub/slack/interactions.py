@@ -105,8 +105,6 @@ async def handle_interaction(
             task,
             approver_user_id=user_id,
             settings=settings,
-            queue=queue,
-            permits=permits,
             clock=clock,
         )
         return {"ok": True, "action": "denied"}

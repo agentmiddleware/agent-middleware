@@ -184,6 +184,7 @@ async def hub(monkeypatch: pytest.MonkeyPatch):
     deps = AppDeps(
         settings=settings,
         session_factory=session_factory,
+        ack_session_factory=session_factory,
         queue=PostgresQueue(session_factory, clock),
         limiter=limiter,
         provider=provider,

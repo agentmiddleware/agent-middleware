@@ -257,6 +257,7 @@ async def test_3_second_ack_events(
     fake_queue = FakeQueue()
 
     deps = AppDeps(
+        ack_session_factory=factory,
         settings=settings,
         session_factory=factory,
         queue=fake_queue,
@@ -343,6 +344,7 @@ async def test_3_second_ack_interactions(
             session.add(task)
 
     deps = AppDeps(
+        ack_session_factory=factory,
         settings=settings,
         session_factory=factory,
         queue=FakeQueue(),
@@ -435,6 +437,7 @@ async def test_approve_deny_end_to_end(
     permits_mock.create_for_task.return_value = "permit-123"
 
     deps = AppDeps(
+        ack_session_factory=factory,
         settings=settings,
         session_factory=factory,
         queue=FakeQueue(),
@@ -559,6 +562,7 @@ async def test_dedup_by_team_and_event_id(
     Read X-Slack-Retry-Num and X-Slack-Retry-Reason, ack retries without reprocessing.
     """
     deps = AppDeps(
+        ack_session_factory=factory,
         settings=settings,
         session_factory=factory,
         queue=FakeQueue(),
@@ -731,6 +735,7 @@ async def test_interaction_safety(
     permits_mock.create_for_task.return_value = "permit-123"
 
     deps = AppDeps(
+        ack_session_factory=factory,
         settings=settings,
         session_factory=factory,
         queue=FakeQueue(),
@@ -889,6 +894,7 @@ async def test_cross_tenant_isolation(
     permits_mock.create_for_task.return_value = "permit-123"
 
     deps = AppDeps(
+        ack_session_factory=factory,
         settings=settings,
         session_factory=factory,
         queue=FakeQueue(),

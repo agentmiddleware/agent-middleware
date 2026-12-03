@@ -59,6 +59,7 @@ class AppDeps:
         *,
         settings: HubSettings,
         session_factory: async_sessionmaker[AsyncSession],
+        ack_session_factory: async_sessionmaker[AsyncSession],
         queue: DurableQueue,
         limiter: Limiter,
         provider: Provider,
@@ -69,6 +70,7 @@ class AppDeps:
     ) -> None:
         self.settings = settings
         self.session_factory = session_factory
+        self.ack_session_factory = ack_session_factory
         self.background_tasks: set[asyncio.Task[Any]] = set()
         self.queue = queue
         self.limiter = limiter
@@ -82,6 +84,11 @@ class AppDeps:
 def build_deps(settings: HubSettings, *, clock: Clock | None = None) -> AppDeps:
     engine = make_engine(settings.database_url)
     factory = make_session_factory(engine)
+
+    # Dedicated pool for fast ack-path dedup inserts (larger to handle bursts)
+    ack_engine = make_engine(settings.database_url, ack_pool=True)
+    ack_factory = make_session_factory(ack_engine)
+
     clock = clock or SystemClock()
     if settings.hub_provider == "grok":
         provider: Provider = GrokProvider(
@@ -98,6 +105,7 @@ def build_deps(settings: HubSettings, *, clock: Clock | None = None) -> AppDeps:
     return AppDeps(
         settings=settings,
         session_factory=factory,
+        ack_session_factory=ack_factory,
         queue=PostgresQueue(factory, clock),
         limiter=load_limiter(settings, clock=clock),
         provider=provider,
@@ -359,7 +367,7 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
                 deps.settings, channel_id_str, team_id_str
             ):
                 # Persist dedup + audit in one transaction for idempotent retry
-                async with deps.session_factory() as session:
+                async with deps.ack_session_factory() as session:
                     async with session.begin():
                         inserted = await _atomic_dedup_insert(
                             session, team_id_str, event_id, kind, deps.clock.now()
@@ -390,7 +398,7 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
                 # This is a user-initiated task command
                 if not requester_allowed(deps.settings, team_id_str, user_id_str):
                     # Persist dedup + audit in one transaction
-                    async with deps.session_factory() as session:
+                    async with deps.ack_session_factory() as session:
                         async with session.begin():
                             inserted = await _atomic_dedup_insert(
                                 session, team_id_str, event_id, kind, deps.clock.now()
@@ -423,7 +431,7 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
                     if channel_config and channel_config.bots:
                         if mentioned_bot not in channel_config.bots:
                             # Persist dedup + audit in one transaction
-                            async with deps.session_factory() as session:
+                            async with deps.ack_session_factory() as session:
                                 async with session.begin():
                                     inserted = await _atomic_dedup_insert(
                                         session, team_id_str, event_id, kind, deps.clock.now()
@@ -449,7 +457,7 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
 
         # Persist dedup row before queueing (handle retries idempotently)
         if isinstance(event_obj, dict) and team_id and event_id:
-            async with deps.session_factory() as session:
+            async with deps.ack_session_factory() as session:
                 async with session.begin():
                     inserted = await _atomic_dedup_insert(
                         session, str(team_id), event_id, kind, deps.clock.now()

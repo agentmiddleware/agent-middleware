@@ -447,6 +447,7 @@ def test_migrations_sqlite_and_postgres_sql(
         deps = AppDeps(
             settings=settings,
             session_factory=factory,
+            ack_session_factory=factory,
             queue=PostgresQueue(factory, clock),
             limiter=FixtureLimiter(clock=clock),
             provider=FakeProvider(),

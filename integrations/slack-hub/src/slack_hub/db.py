@@ -309,12 +309,24 @@ class FallbackIdempotency(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
-def make_engine(url: str) -> AsyncEngine:
+def make_engine(url: str, *, ack_pool: bool = False) -> AsyncEngine:
     """Create an async engine. In-memory SQLite uses one shared connection."""
     kwargs: dict[str, Any] = {}
     if url.startswith("sqlite"):
         kwargs["poolclass"] = StaticPool
         kwargs["connect_args"] = {"check_same_thread": False}
+    elif url.startswith("postgresql"):
+        if ack_pool:
+            # Larger pool for ack-path dedup inserts (500 concurrent bursts)
+            kwargs["pool_size"] = 40
+            kwargs["max_overflow"] = 40
+        else:
+            # Smaller pool for background work
+            kwargs["pool_size"] = 10
+            kwargs["max_overflow"] = 10
+        kwargs["pool_timeout"] = 1.0
+        kwargs["pool_pre_ping"] = False  # Skip pre-ping for speed
+        kwargs["pool_recycle"] = 3600
     engine = create_async_engine(url, **kwargs)
 
     @event.listens_for(engine.sync_engine, "connect")

@@ -6,7 +6,6 @@ Each test POSTs a signed request and asserts DB or recorder state.
 import hashlib
 import hmac
 import json
-import time
 from typing import Any
 
 import pytest
@@ -15,6 +14,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from slack_hub.db import Task
 from slack_hub.slack.interactions import handle_interaction
+
+from .conftest import signed_slack
 
 SECRET = "TEST-ONLY-slack-secret"
 NOW = "2024-01-01T00:00:00Z"
@@ -203,16 +204,17 @@ async def test_interaction_cross_tenant_task_refused(hub: Any) -> None:
 
 
 @pytest.mark.asyncio
-async def test_zero_outbound_before_ack(hub: Any) -> None:
+async def test_zero_outbound_before_ack(hub: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     """Test zero outbound calls before 200 ack.
 
-    Test (c): Call handle_interaction directly and verify FakeProvider made no outbound calls.
-    The handler returns synchronously with no blocking I/O before the 200 ack.
+    Test (c): POST to /slack/events and /slack/interactions with signed requests.
+    Wrap all outbound surfaces with recorders, stub background task dispatch,
+    and verify zero outbound calls at the moment the 200 response returns.
     """
     # Create a task to approve
     await _create_task(
         hub.factory,
-        task_id="task-ack-test",
+        task_id="task-outbound-test",
         slack_team_id="T_TEST",
         org_id="T_TEST",
         tenant_id="tenant-test",
@@ -220,35 +222,83 @@ async def test_zero_outbound_before_ack(hub: Any) -> None:
         requester_user_id="U_REQUESTER",
     )
 
-    # Build interaction payload
-    payload = {
+    # Recorders for outbound calls
+    provider_calls: list[str] = []
+    httpx_calls: list[str] = []
+    background_tasks: list[Any] = []
+
+    # Wrap FakeProvider.run to record calls
+    original_provider_run = hub.provider.run
+
+    async def record_provider_run(*args: Any, **kwargs: Any) -> Any:
+        provider_calls.append("provider.run")
+        return await original_provider_run(*args, **kwargs)
+
+    monkeypatch.setattr(hub.provider, "run", record_provider_run)
+
+    # Wrap httpx.AsyncClient.send to record calls (excluding test client's own requests)
+    import httpx
+
+    original_send = httpx.AsyncClient.send
+
+    async def record_httpx_send(self: Any, *args: Any, **kwargs: Any) -> Any:
+        # Only count calls from non-test clients (external outbound calls)
+        if self is not hub.client:
+            httpx_calls.append("httpx.send")
+        return await original_send(self, *args, **kwargs)
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", record_httpx_send)
+
+    # Stub background task tracking to only record, not run
+    from slack_hub import app as app_module
+
+    def record_background_task(deps: Any, task: Any) -> None:
+        background_tasks.append(task)
+        # Cancel immediately so it doesn't run
+        task.cancel()
+
+    monkeypatch.setattr(app_module, "_track_background_task", record_background_task)
+
+    # POST 1: /slack/events - app_mention event
+    event_payload = {
+        "type": "event_callback",
+        "team_id": "T_TEST",
+        "event_id": "Ev_OUTBOUND_TEST",
+        "event": {
+            "type": "app_mention",
+            "user": "U_REQUESTER",
+            "text": "task @worker-bot test task",
+            "channel": "C_CONNECT",
+            "ts": "1700000000.000001",
+        },
+    }
+    event_body = json.dumps(event_payload).encode()
+    event_response = await hub.client.post(
+        "/slack/events", content=event_body, headers=signed_slack(event_body)
+    )
+
+    # Assert: 200 response before any outbound calls
+    assert event_response.status_code == 200
+    assert len(provider_calls) == 0, f"Provider calls before ack: {provider_calls}"
+    assert len(httpx_calls) == 0, f"httpx calls before ack: {httpx_calls}"
+
+    # POST 2: /slack/interactions - approve action
+    interaction_payload = {
         "type": "block_actions",
         "team": {"id": "T_TEST"},
         "user": {"id": "U_APPROVER"},
         "channel": {"id": "C_CONNECT"},
-        "actions": [{"action_id": "approve", "value": "task-ack-test"}],
+        "actions": [{"action_id": "approve", "value": "task-outbound-test"}],
     }
+    interaction_body = f"payload={json.dumps(interaction_payload)}".encode()
+    interaction_response = await hub.client.post(
+        "/slack/interactions", content=interaction_body, headers=signed_slack(interaction_body)
+    )
 
-    # Call handle_interaction directly - this should return immediately
-    # FakeProvider is used, so no real HTTP calls are made
-    start_time = time.time()
-    async with hub.factory() as session:
-        async with session.begin():
-            result = await handle_interaction(
-                session,
-                payload=payload,
-                settings=hub.settings,
-                queue=hub.deps.queue,
-                permits=hub.permits,
-                clock=hub.clock,
-            )
-    elapsed = time.time() - start_time
+    # Assert: 200 response before any outbound calls
+    assert interaction_response.status_code == 200
+    assert len(provider_calls) == 0, f"Provider calls before ack: {provider_calls}"
+    assert len(httpx_calls) == 0, f"httpx calls before ack: {httpx_calls}"
 
-    # Assert: Handler returned immediately (under 1 second, well within 3-second ack window)
-    assert elapsed < 1.0, f"Handler took {elapsed}s, should be immediate"
-    assert result.get("ok") is True
-    assert result.get("action") == "approved"
-
-    # Assert: FakeProvider made no real outbound HTTP calls (it's a stub)
-    # The handler uses FakeProvider which doesn't make network requests
-    assert isinstance(hub.provider, type(hub.provider))  # Just verify provider exists
+    # Assert: Background tasks were deferred (proves work wasn't skipped)
+    assert len(background_tasks) >= 1, "No background tasks recorded - work may have been skipped"

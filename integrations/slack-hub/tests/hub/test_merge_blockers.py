@@ -137,6 +137,7 @@ def settings() -> HubSettings:
         hub_self_bot_id="B123",
         hub_default_budget_credits=100,
         slack_hub_base_url="https://test.example.com",
+        hub_allowed_teams=["T123", "T_TEAM_A", "T_TEAM_B"],
     )
 
 

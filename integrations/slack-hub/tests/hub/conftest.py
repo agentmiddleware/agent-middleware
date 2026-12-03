@@ -39,7 +39,7 @@ def hub_settings() -> HubSettings:
         slack_bot_token="TEST-ONLY-slack-bot-token",
         hub_self_bot_id="B_SELF",
         hub_admin_token="TEST-ONLY-admin-token",
-        hub_allowed_teams=["T_TEST"],
+        hub_allowed_teams=["T_TEST", "T123", "T_TEAM_A", "T_TEAM_B"],
         hub_allowed_channels={
             "C_CONNECT": {"org_id": "T_TEST", "slack_connect": True, "bots": ["worker-bot"]}
         },

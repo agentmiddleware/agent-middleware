@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from amw_slack_hub.config import INTERACTIONS_METHOD, INTERACTIONS_PATH, interactions_url
+from slack_hub.hub_config import INTERACTIONS_METHOD, INTERACTIONS_PATH, interactions_url
 
 # RFC 2606 documentation host. Test input only; product code must not embed it.
 _BASE = "https://slack-hub.example/hub"
@@ -20,7 +20,7 @@ def test_interactions_url_uses_configured_base_and_fixed_path() -> None:
 
 
 def test_interactions_url_reads_slack_hub_base_url(monkeypatch: pytest.MonkeyPatch) -> None:
-    from amw_slack_hub.config import interactions_url_from_env
+    from slack_hub.hub_config import interactions_url_from_env
 
     monkeypatch.setenv("SLACK_HUB_BASE_URL", _BASE)
     assert interactions_url_from_env() == "https://slack-hub.example/hub/slack/interactions"

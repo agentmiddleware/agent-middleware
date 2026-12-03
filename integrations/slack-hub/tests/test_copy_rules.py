@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from amw_slack_hub.copy import lint_copy
+from slack_hub.copy import lint_copy
 
 
 # Fixture IDs and ISO-8601 timestamps below are fixture inputs, not product records.

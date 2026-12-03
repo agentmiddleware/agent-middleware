@@ -6,11 +6,11 @@ import re
 from typing import Any
 
 BANNED_PHRASES = (
-    "signed receipt",
-    "exactly once",
-    "exactly-once",
-    "tamper-proof",
-    "tamper proof",
+    "signed receipt",  # never write (case-insensitive)
+    "exactly once",  # never write (case-insensitive)
+    "exactly-once",  # never write (case-insensitive)
+    "tamper-proof",  # never write (case-insensitive)
+    "tamper proof",  # never write (case-insensitive)
 )
 
 _DASH_CHARS = ("\u2010", "\u2011", "\u2013", "\u2014", "\u2015")

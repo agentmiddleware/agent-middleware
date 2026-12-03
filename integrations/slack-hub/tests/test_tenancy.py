@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from amw_slack_hub.tenancy import HubTask, TeamMismatch, resolve_task_for_action
+from slack_hub.tenancy import HubTask, TeamMismatch, resolve_task_for_action
 
 # Fixture inputs, not product records.
 TASK_ID = "00000000-0000-4000-8000-000000000001"
@@ -33,12 +33,21 @@ def _store() -> MemoryTaskStore:
 
 
 def test_cross_team_approve_is_rejected() -> None:
+    """Different slack_team_id is rejected."""
     with pytest.raises(TeamMismatch):
-        resolve_task_for_action(_store(), TASK_ID, OTHER_TEAM)
+        resolve_task_for_action(_store(), TASK_ID, OTHER_TEAM, TENANT_ID)
 
 
 def test_same_team_resolve_returns_task() -> None:
-    task = resolve_task_for_action(_store(), TASK_ID, OWNER_TEAM)
+    """Matching tenancy key (slack_team_id, amw_tenant_id) succeeds."""
+    task = resolve_task_for_action(_store(), TASK_ID, OWNER_TEAM, TENANT_ID)
     assert task.task_id == TASK_ID
     assert task.slack_team_id == OWNER_TEAM
     assert task.amw_tenant_id == TENANT_ID
+
+
+def test_cross_tenant_approve_is_rejected() -> None:
+    """Same slack_team_id with different amw_tenant_id is rejected."""
+    different_tenant_id = "ten_fixture_9999"
+    with pytest.raises(TeamMismatch):
+        resolve_task_for_action(_store(), TASK_ID, OWNER_TEAM, different_tenant_id)

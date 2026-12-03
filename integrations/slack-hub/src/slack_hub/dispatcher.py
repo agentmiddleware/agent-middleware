@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import random
 from decimal import Decimal
+from typing import TYPE_CHECKING
 
 import structlog
 from sqlalchemy import select
@@ -431,8 +432,6 @@ class Dispatcher:
                     if task.thread_ts is None:
                         task.thread_ts = ts
 
-
-from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import async_sessionmaker

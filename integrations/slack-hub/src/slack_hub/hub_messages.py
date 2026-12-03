@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from amw_slack_hub.limits import (
+from slack_hub.block_limits import (
     BLOCKS_MAX,
     FALLBACK_TEXT_MAX,
     FIELD_TEXT_MAX,

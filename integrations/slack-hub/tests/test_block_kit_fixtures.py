@@ -7,8 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from amw_slack_hub.copy import collect_text_strings, lint_copy
-from amw_slack_hub.limits import (
+from slack_hub.block_limits import (
     ACTION_ID_MAX,
     BLOCK_ID_MAX,
     BLOCKS_MAX,
@@ -21,7 +20,8 @@ from amw_slack_hub.limits import (
     SECTION_FIELDS_MAX,
     SECTION_TEXT_MAX,
 )
-from amw_slack_hub.messages import (
+from slack_hub.copy import collect_text_strings, lint_copy
+from slack_hub.hub_messages import (
     ApprovalRequestMessage,
     TaskThreadRoot,
     TaskThreadUpdate,

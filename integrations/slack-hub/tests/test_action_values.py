@@ -7,7 +7,7 @@ import re
 
 import pytest
 
-from amw_slack_hub.messages import (
+from slack_hub.hub_messages import (
     ApprovalRequestMessage,
     TaskThreadRoot,
     TaskThreadUpdate,

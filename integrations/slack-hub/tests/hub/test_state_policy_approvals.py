@@ -83,6 +83,8 @@ async def _seed(factory, state: str = "received") -> str:
         async with session.begin():
             task = Task(
                 task_id=f"task_{token}",
+                slack_team_id="T_TEST",
+                amw_tenant_id="tenant-test",
                 org_id="T_TEST",
                 channel_id="C_CONNECT",
                 thread_ts=None,

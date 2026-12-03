@@ -115,7 +115,7 @@ async def test_governed_session_opens_server_signed_action_permit():
 
 
 @pytest.mark.anyio
-async def test_sdk_action_digest_matches_gateway(action_runtime):
+async def test_sdk_action_digest_matches_gateway(clean_database, action_runtime):
     """Cross-check normalization and refusals with a product-created wallet."""
     from copy import deepcopy
     from dataclasses import asdict, replace
@@ -193,7 +193,9 @@ async def test_sdk_action_digest_matches_gateway(action_runtime):
 
 
 @pytest.mark.anyio
-async def test_sdk_issued_action_preflight_server_refusal_and_replay(action_runtime):
+async def test_sdk_issued_action_preflight_server_refusal_and_replay(
+    clean_database, action_runtime
+):
     """Product-issued authority binds the digest through invocation and receipt."""
     from dataclasses import asdict
 

@@ -298,6 +298,93 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
                 if existing:
                     return JSONResponse(status_code=200, content={"ok": True, "ignored": "retry"})
 
+        # Perform fast allowlist checks synchronously before background processing
+        event_obj = payload.get("event")
+        if isinstance(event_obj, dict):
+            bot_id = event_obj.get("bot_id")
+            # Check self-bot
+            if isinstance(bot_id, str) and bot_id == deps.settings.hub_self_bot_id:
+                return JSONResponse(status_code=200, content={"ok": True, "ignored": "self"})
+            
+            # Check team and channel allowlist
+            from slack_hub.slack.allowlist import channel_allowed, requester_allowed, team_allowed
+            from slack_hub.slack.events import normalize_command_text
+            from slack_hub.audit import append_audit
+            
+            team_id_str = str(team_id) if team_id else ""
+            channel_id = event_obj.get("channel")
+            channel_id_str = str(channel_id) if isinstance(channel_id, str) else ""
+            user_id = event_obj.get("user")
+            user_id_str = str(user_id) if isinstance(user_id, str) else ""
+            text = normalize_command_text(str(event_obj.get("text") or ""))
+            
+            if not team_allowed(deps.settings, team_id_str) or not channel_allowed(
+                deps.settings, channel_id_str, team_id_str
+            ):
+                # Create audit event for rejection
+                async with deps.session_factory() as session:
+                    async with session.begin():
+                        await append_audit(
+                            session,
+                            at=deps.clock.now(),
+                            actor_type="slack_user",
+                            actor_id=user_id_str or "unknown",
+                            action="policy.decision",
+                            task_id=None,
+                            decision="deny",
+                            reason_code="not_allowlisted",
+                        )
+                return JSONResponse(
+                    status_code=200, content={"ok": True, "ignored": "not_allowlisted"}
+                )
+            
+            # Check requester allowlist for user commands (not worker replies)
+            # Worker messages (bot_id present) and worker replies (in thread) are checked later
+            if not bot_id and text.lower().startswith("task ") and user_id_str:
+                # This is a user-initiated task command
+                if not requester_allowed(deps.settings, team_id_str, user_id_str):
+                    # Create audit event for rejection
+                    async with deps.session_factory() as session:
+                        async with session.begin():
+                            await append_audit(
+                                session,
+                                at=deps.clock.now(),
+                                actor_type="slack_user",
+                                actor_id=user_id_str,
+                                action="policy.decision",
+                                task_id=None,
+                                decision="deny",
+                                reason_code="not_allowlisted",
+                            )
+                    return JSONResponse(
+                        status_code=200, content={"ok": True, "ignored": "not_allowlisted"}
+                    )
+                
+                # Check if mentioned bot is allowed for this channel
+                # Extract bot mention from "task @bot-name ..."
+                words = text.split()
+                if len(words) >= 2 and words[1].startswith("@"):
+                    mentioned_bot = words[1][1:]  # Remove @ prefix
+                    channel_config = deps.settings.hub_allowed_channels.get(channel_id_str)
+                    if channel_config and channel_config.bots:
+                        if mentioned_bot not in channel_config.bots:
+                            # Create audit event for rejection
+                            async with deps.session_factory() as session:
+                                async with session.begin():
+                                    await append_audit(
+                                        session,
+                                        at=deps.clock.now(),
+                                        actor_type="slack_user",
+                                        actor_id=user_id_str,
+                                        action="policy.decision",
+                                        task_id=None,
+                                        decision="deny",
+                                        reason_code="not_allowlisted",
+                                    )
+                            return JSONResponse(
+                                status_code=200, content={"ok": True, "ignored": "not_allowlisted"}
+                            )
+
         # Queue for background processing (return 200 within 3s)
         # Background handler will persist the InboundEvent row for crash recovery
         task = asyncio.create_task(

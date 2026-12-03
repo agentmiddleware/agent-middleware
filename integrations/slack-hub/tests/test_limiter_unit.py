@@ -1,0 +1,247 @@
+"""Unit tests for Slack hub limiter, config, costs, and idempotency."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+from decimal import Decimal
+
+import pytest
+
+from slack_hub.config import SlackHubLimiterConfig, load_limiter_config
+from slack_hub.cost import DISPATCH_REACTION, estimate_dispatch_cost
+from slack_hub.errors import (
+    BudgetLimitExceeded,
+    RateLimitExceeded,
+    TurnsLimitExceeded,
+    WallTimeLimitExceeded,
+)
+from slack_hub.idempotency import derive_slack_hub_idempotency_key
+from slack_hub.limiter import DispatchLimitRequest
+from slack_hub.upstream_status import (
+    SlackHubStatusAnswer,
+    SlackHubStatusQuery,
+    clear_slack_hub_status_lookups,
+    lookup_slack_hub_status,
+    register_slack_hub_status_lookup,
+)
+
+
+def test_load_limiter_config_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in (
+        "SLACK_HUB_MAX_TURNS",
+        "SLACK_HUB_MAX_WALL_SECONDS",
+        "SLACK_HUB_RATE_LIMIT",
+        "SLACK_HUB_RATE_WINDOW_SECONDS",
+        "SLACK_HUB_DEFAULT_BUDGET_CREDITS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    config = load_limiter_config()
+    assert config == SlackHubLimiterConfig(
+        max_turns=20,
+        max_wall_seconds=600,
+        rate_limit=60,
+        rate_window_seconds=60,
+        default_budget_credits=1000.0,
+    )
+
+
+def test_load_limiter_config_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SLACK_HUB_MAX_TURNS", "7")
+    monkeypatch.setenv("SLACK_HUB_MAX_WALL_SECONDS", "120")
+    monkeypatch.setenv("SLACK_HUB_RATE_LIMIT", "9")
+    monkeypatch.setenv("SLACK_HUB_RATE_WINDOW_SECONDS", "30")
+    monkeypatch.setenv("SLACK_HUB_DEFAULT_BUDGET_CREDITS", "50.5")
+    config = load_limiter_config()
+    assert config.max_turns == 7
+    assert config.max_wall_seconds == 120
+    assert config.rate_limit == 9
+    assert config.rate_window_seconds == 30
+    assert config.default_budget_credits == 50.5
+
+
+def test_estimate_dispatch_cost_reaction_cheaper_than_default() -> None:
+    assert estimate_dispatch_cost(DISPATCH_REACTION) == Decimal("0.25")
+    assert estimate_dispatch_cost("mention", token_estimate=2000) == Decimal(3)
+
+
+def test_idempotency_key_stable_for_same_event() -> None:
+    kwargs = {
+        "workspace_id": "T1",
+        "thread_id": "C1.123",
+        "agent_id": "agent-a",
+        "event_id": "Ev123",
+        "kind": "mention",
+        "payload": {"text": "hello", "timestamp": "volatile"},
+    }
+    first = derive_slack_hub_idempotency_key(**kwargs)
+    second = derive_slack_hub_idempotency_key(**kwargs)
+    assert first == second
+    assert first.startswith("amwk1_")
+
+
+@pytest.mark.asyncio
+async def test_upstream_status_lookup_fixture() -> None:
+    clear_slack_hub_status_lookups()
+    store = {
+        "d1": SlackHubStatusAnswer(
+            delivered=True, receipt_id="receipt-1", result_payload={"ok": True}
+        )
+    }
+
+    async def _lookup(query: SlackHubStatusQuery) -> SlackHubStatusAnswer | None:
+        return store.get(query.dispatch_id)
+
+    register_slack_hub_status_lookup("https://example.test", _lookup)
+    answer = await lookup_slack_hub_status(
+        SlackHubStatusQuery(
+            dispatch_id="d1",
+            idempotency_key="k",
+            workspace_id="T",
+            agent_id="A",
+            thread_id="th",
+            upstream_origin="https://example.test",
+        )
+    )
+    assert answer is not None
+    assert answer.receipt_id == "receipt-1"
+    clear_slack_hub_status_lookups()
+
+
+@pytest.mark.asyncio
+async def test_turns_limit_rejects(sqlite_limiter) -> None:
+    limiter, _, _ = sqlite_limiter
+    now = datetime(2026, 1, 1, 12, 0, 0)
+    for i in range(3):
+        await limiter.check_and_consume(
+            DispatchLimitRequest(
+                workspace_id="W",
+                agent_id="A",
+                thread_id="T",
+                cost_credits=Decimal(0),
+                now=now + timedelta(seconds=i),
+            )
+        )
+    with pytest.raises(TurnsLimitExceeded) as exc:
+        await limiter.check_and_consume(
+            DispatchLimitRequest(
+                workspace_id="W",
+                agent_id="A",
+                thread_id="T",
+                cost_credits=Decimal(0),
+                now=now + timedelta(seconds=3),
+            )
+        )
+    assert exc.value.limit == "turns"
+
+
+@pytest.mark.asyncio
+async def test_wall_time_limit_rejects(sqlite_limiter) -> None:
+    limiter, _, _ = sqlite_limiter
+    start = datetime(2026, 1, 1, 12, 0, 0)
+    await limiter.check_and_consume(
+        DispatchLimitRequest(
+            workspace_id="W",
+            agent_id="A",
+            thread_id="wall",
+            cost_credits=Decimal(0),
+            now=start,
+        )
+    )
+    with pytest.raises(WallTimeLimitExceeded) as exc:
+        await limiter.check_and_consume(
+            DispatchLimitRequest(
+                workspace_id="W",
+                agent_id="A",
+                thread_id="wall",
+                cost_credits=Decimal(0),
+                now=start + timedelta(seconds=61),
+            )
+        )
+    assert exc.value.limit == "wall_time"
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_rejects(sqlite_limiter) -> None:
+    limiter, _, _ = sqlite_limiter
+    now = datetime(2026, 1, 1, 12, 0, 0)
+    for i in range(5):
+        await limiter.check_and_consume(
+            DispatchLimitRequest(
+                workspace_id="W",
+                agent_id="rate-agent",
+                thread_id=f"t-{i}",
+                cost_credits=Decimal(0),
+                now=now,
+            )
+        )
+    with pytest.raises(RateLimitExceeded):
+        await limiter.check_and_consume(
+            DispatchLimitRequest(
+                workspace_id="W",
+                agent_id="rate-agent",
+                thread_id="t-overflow",
+                cost_credits=Decimal(0),
+                now=now,
+            )
+        )
+
+
+@pytest.mark.asyncio
+async def test_budget_limit_rejects(sqlite_limiter) -> None:
+    limiter, _, _ = sqlite_limiter
+    now = datetime(2026, 1, 1, 12, 0, 0)
+    await limiter.check_and_consume(
+        DispatchLimitRequest(
+            workspace_id="W",
+            agent_id="budget-agent",
+            thread_id="b1",
+            cost_credits=Decimal(10),
+            now=now,
+        )
+    )
+    with pytest.raises(BudgetLimitExceeded):
+        await limiter.check_and_consume(
+            DispatchLimitRequest(
+                workspace_id="W",
+                agent_id="budget-agent",
+                thread_id="b2",
+                cost_credits=Decimal("0.01"),
+                now=now + timedelta(seconds=1),
+            )
+        )
+
+
+@pytest.mark.asyncio
+async def test_rejected_dispatch_does_not_increment_further(sqlite_limiter) -> None:
+    limiter, session_factory, _ = sqlite_limiter
+    now = datetime(2026, 1, 1, 12, 0, 0)
+    for i in range(3):
+        await limiter.check_and_consume(
+            DispatchLimitRequest(
+                workspace_id="W",
+                agent_id="A",
+                thread_id="stable",
+                cost_credits=Decimal(0),
+                now=now + timedelta(seconds=i),
+            )
+        )
+    with pytest.raises(TurnsLimitExceeded):
+        await limiter.check_and_consume(
+            DispatchLimitRequest(
+                workspace_id="W",
+                agent_id="A",
+                thread_id="stable",
+                cost_credits=Decimal(0),
+                now=now + timedelta(seconds=3),
+            )
+        )
+    async with session_factory() as session:
+        row = (
+            await session.execute(
+                __import__("sqlalchemy").text(
+                    "SELECT turn_count FROM slack_hub_thread_limits "
+                    "WHERE workspace_id='W' AND thread_id='stable'"
+                )
+            )
+        ).one()
+    assert int(row[0]) == 3

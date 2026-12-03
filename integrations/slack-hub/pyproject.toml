@@ -1,0 +1,35 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "slack-hub"
+version = "0.1.0"
+description = "Slack hub coordinator with Postgres-backed per-dispatch limits"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = [
+    "amw-sdk>=0.4.0",
+    "sqlalchemy[asyncio]>=2.0.0",
+    "greenlet>=3.0.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "pytest-asyncio", "ruff", "aiosqlite"]
+
+[project.scripts]
+slack-hub-micro-bench = "slack_hub.bench:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/slack_hub"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+pythonpath = ["src", "../../sdk/python/src"]
+
+[tool.uv.sources]
+amw-sdk = { path = "../../sdk/python", editable = true }

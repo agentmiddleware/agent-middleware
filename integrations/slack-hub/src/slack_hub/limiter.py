@@ -1,0 +1,350 @@
+"""Postgres-backed Slack hub coordinator limiter.
+
+Every check uses atomic SQL (``INSERT ... ON CONFLICT DO UPDATE ... RETURNING``
+or a single guarded ``UPDATE ... RETURNING``) so concurrent dispatches cannot
+overspend turns, rate, or budget. Wall time is evaluated in the same
+statement predicate as the turn increment.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from typing import Any, Protocol
+
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from slack_hub.config import SlackHubLimiterConfig, load_limiter_config
+from slack_hub.errors import (
+    BudgetLimitExceeded,
+    RateLimitExceeded,
+    TurnsLimitExceeded,
+    WallTimeLimitExceeded,
+)
+
+
+class SessionFactory(Protocol):
+    def __call__(self) -> Any:
+        """Return an async context manager yielding an ``AsyncSession``."""
+
+
+@dataclass(frozen=True)
+class DispatchLimitRequest:
+    """Identity and cost of one proposed Slack hub dispatch."""
+
+    workspace_id: str
+    agent_id: str
+    thread_id: str
+    cost_credits: Decimal = Decimal(1)
+    now: datetime | None = None
+
+
+@dataclass(frozen=True)
+class LimitCheckResult:
+    """Snapshot returned after a successful atomic consume."""
+
+    turn_count: int
+    chain_started_at: datetime
+    rate_count: int
+    window_start: datetime
+    spent_credits: Decimal
+    max_credits: Decimal
+
+
+def _as_utc_naive(value: datetime) -> datetime:
+    """Store timestamps as naive UTC to match gateway NaiveUTCDateTime."""
+    if value.tzinfo is None:
+        return value
+    return value.astimezone(UTC).replace(tzinfo=None)
+
+
+def _coerce_datetime(value: datetime | str) -> datetime:
+    """Normalize driver-returned timestamps (SQLite may yield strings)."""
+    if isinstance(value, datetime):
+        return _as_utc_naive(value)
+    # SQLite default adapters often return "YYYY-MM-DD HH:MM:SS[.ffffff]"
+    text_value = value.replace("T", " ")
+    if "." in text_value:
+        return datetime.strptime(text_value, "%Y-%m-%d %H:%M:%S.%f")
+    return datetime.strptime(text_value, "%Y-%m-%d %H:%M:%S")
+
+
+class SlackHubLimiter:
+    """Enforce turns, wall time, rate, and budget before every dispatch."""
+
+    def __init__(
+        self,
+        session_factory: SessionFactory,
+        config: SlackHubLimiterConfig | None = None,
+    ) -> None:
+        self._session_factory = session_factory
+        self._config = config or load_limiter_config()
+
+    @property
+    def config(self) -> SlackHubLimiterConfig:
+        return self._config
+
+    async def check_and_consume(self, request: DispatchLimitRequest) -> LimitCheckResult:
+        """Atomically reserve capacity for one dispatch or raise a typed error.
+
+        On success the counters have already been incremented. On failure no
+        counter for this attempt is left mutated (the transaction rolls back).
+        """
+        if request.cost_credits < 0:
+            raise ValueError("cost_credits must be >= 0")
+        now = _as_utc_naive(request.now or datetime.now(UTC))
+        window_start = self._window_start(now)
+        cost = Decimal(request.cost_credits)
+
+        async with self._session_factory() as session:
+            assert isinstance(session, AsyncSession)
+            async with session.begin():
+                dialect = session.bind.dialect.name if session.bind is not None else ""
+                if dialect == "postgresql":
+                    # Serialize concurrent consumers for the same agent/workspace
+                    # even when the rate row does not exist yet.
+                    await session.execute(
+                        text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
+                        {"lock_key": (f"slack-hub:{request.workspace_id}:{request.agent_id}")},
+                    )
+
+                rate_count = await self._consume_rate(
+                    session,
+                    workspace_id=request.workspace_id,
+                    agent_id=request.agent_id,
+                    thread_id=request.thread_id,
+                    window_start=window_start,
+                )
+                turn_count, chain_started_at = await self._consume_turns_and_wall(
+                    session,
+                    workspace_id=request.workspace_id,
+                    agent_id=request.agent_id,
+                    thread_id=request.thread_id,
+                    now=now,
+                    dialect=dialect,
+                )
+                spent, maximum = await self._consume_budget(
+                    session,
+                    workspace_id=request.workspace_id,
+                    agent_id=request.agent_id,
+                    thread_id=request.thread_id,
+                    cost=cost,
+                )
+
+        return LimitCheckResult(
+            turn_count=turn_count,
+            chain_started_at=chain_started_at,
+            rate_count=rate_count,
+            window_start=window_start,
+            spent_credits=spent,
+            max_credits=maximum,
+        )
+
+    def _window_start(self, now: datetime) -> datetime:
+        epoch = datetime(1970, 1, 1)
+        elapsed = int((now - epoch).total_seconds())
+        aligned = elapsed - (elapsed % self._config.rate_window_seconds)
+        return epoch + timedelta(seconds=aligned)
+
+    async def _consume_rate(
+        self,
+        session: AsyncSession,
+        *,
+        workspace_id: str,
+        agent_id: str,
+        thread_id: str,
+        window_start: datetime,
+    ) -> int:
+        row = (
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO slack_hub_rate_buckets (
+                        workspace_id, agent_id, window_start, request_count, updated_at
+                    )
+                    VALUES (
+                        :workspace_id, :agent_id, :window_start, 1, :window_start
+                    )
+                    ON CONFLICT (workspace_id, agent_id, window_start)
+                    DO UPDATE SET
+                        request_count = slack_hub_rate_buckets.request_count + 1,
+                        updated_at = EXCLUDED.updated_at
+                    WHERE slack_hub_rate_buckets.request_count < :rate_limit
+                    RETURNING request_count
+                    """
+                ),
+                {
+                    "workspace_id": workspace_id,
+                    "agent_id": agent_id,
+                    "window_start": window_start,
+                    "rate_limit": self._config.rate_limit,
+                },
+            )
+        ).one_or_none()
+        if row is None:
+            raise RateLimitExceeded(
+                detail=(
+                    f"rate limit {self._config.rate_limit} per "
+                    f"{self._config.rate_window_seconds}s window"
+                ),
+                workspace_id=workspace_id,
+                agent_id=agent_id,
+                thread_id=thread_id,
+            )
+        return int(row[0])
+
+    async def _consume_turns_and_wall(
+        self,
+        session: AsyncSession,
+        *,
+        workspace_id: str,
+        agent_id: str,
+        thread_id: str,
+        now: datetime,
+        dialect: str,
+    ) -> tuple[int, datetime]:
+        if dialect == "postgresql":
+            wall_predicate = (
+                "(EXCLUDED.updated_at - slack_hub_thread_limits.chain_started_at) "
+                "<= make_interval(secs => :max_wall_seconds)"
+            )
+        else:
+            # SQLite fixture path: compare unix epochs in seconds.
+            wall_predicate = (
+                "(strftime('%s', EXCLUDED.updated_at) - "
+                "strftime('%s', slack_hub_thread_limits.chain_started_at)) "
+                "<= :max_wall_seconds"
+            )
+        row = (
+            await session.execute(
+                text(
+                    f"""
+                    INSERT INTO slack_hub_thread_limits (
+                        workspace_id, thread_id, turn_count, chain_started_at, updated_at
+                    )
+                    VALUES (
+                        :workspace_id, :thread_id, 1, :now, :now
+                    )
+                    ON CONFLICT (workspace_id, thread_id)
+                    DO UPDATE SET
+                        turn_count = slack_hub_thread_limits.turn_count + 1,
+                        updated_at = EXCLUDED.updated_at
+                    WHERE slack_hub_thread_limits.turn_count < :max_turns
+                      AND {wall_predicate}
+                    RETURNING turn_count, chain_started_at
+                    """
+                ),
+                {
+                    "workspace_id": workspace_id,
+                    "thread_id": thread_id,
+                    "now": now,
+                    "max_turns": self._config.max_turns,
+                    "max_wall_seconds": self._config.max_wall_seconds,
+                },
+            )
+        ).one_or_none()
+        if row is not None:
+            return int(row[0]), _coerce_datetime(row[1])
+
+        existing = (
+            await session.execute(
+                text(
+                    """
+                    SELECT turn_count, chain_started_at
+                    FROM slack_hub_thread_limits
+                    WHERE workspace_id = :workspace_id AND thread_id = :thread_id
+                    """
+                ),
+                {"workspace_id": workspace_id, "thread_id": thread_id},
+            )
+        ).one_or_none()
+        if existing is None:
+            # Conflict path with no row should not happen; treat as turns.
+            raise TurnsLimitExceeded(
+                detail=f"max turns {self._config.max_turns}",
+                workspace_id=workspace_id,
+                agent_id=agent_id,
+                thread_id=thread_id,
+            )
+        turn_count = int(existing[0])
+        chain_started_at = _coerce_datetime(existing[1])
+        elapsed = (now - chain_started_at).total_seconds()
+        if elapsed > self._config.max_wall_seconds:
+            raise WallTimeLimitExceeded(
+                detail=(f"wall time {elapsed:.1f}s exceeds {self._config.max_wall_seconds}s"),
+                workspace_id=workspace_id,
+                agent_id=agent_id,
+                thread_id=thread_id,
+            )
+        raise TurnsLimitExceeded(
+            detail=f"turn count {turn_count} at max {self._config.max_turns}",
+            workspace_id=workspace_id,
+            agent_id=agent_id,
+            thread_id=thread_id,
+        )
+
+    async def _consume_budget(
+        self,
+        session: AsyncSession,
+        *,
+        workspace_id: str,
+        agent_id: str,
+        thread_id: str,
+        cost: Decimal,
+    ) -> tuple[Decimal, Decimal]:
+        default_max = Decimal(str(self._config.default_budget_credits))
+        # Ensure the agent budget row exists with the configured ceiling.
+        # Bind numerics as strings so SQLite fixtures and Postgres NUMERIC
+        # both accept the parameter (sqlite3 rejects Decimal directly).
+        await session.execute(
+            text(
+                """
+                INSERT INTO slack_hub_agent_budgets (
+                    agent_id, spent_credits, max_credits, updated_at
+                )
+                VALUES (
+                    :agent_id, 0, :max_credits, CURRENT_TIMESTAMP
+                )
+                ON CONFLICT (agent_id) DO NOTHING
+                """
+            ),
+            {"agent_id": agent_id, "max_credits": format(default_max, "f")},
+        )
+        row = (
+            await session.execute(
+                text(
+                    """
+                    UPDATE slack_hub_agent_budgets
+                    SET
+                        spent_credits = spent_credits + :cost,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE agent_id = :agent_id
+                      AND spent_credits + :cost <= max_credits
+                    RETURNING spent_credits, max_credits
+                    """
+                ),
+                {"agent_id": agent_id, "cost": format(cost, "f")},
+            )
+        ).one_or_none()
+        if row is None:
+            current = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT spent_credits, max_credits
+                        FROM slack_hub_agent_budgets
+                        WHERE agent_id = :agent_id
+                        """
+                    ),
+                    {"agent_id": agent_id},
+                )
+            ).one()
+            raise BudgetLimitExceeded(
+                detail=(f"budget spent={current[0]} max={current[1]} requested={cost}"),
+                workspace_id=workspace_id,
+                agent_id=agent_id,
+                thread_id=thread_id,
+            )
+        return Decimal(str(row[0])), Decimal(str(row[1]))

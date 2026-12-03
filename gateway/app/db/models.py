@@ -1353,3 +1353,48 @@ class PolicyBundleModel(SQLModel, table=True):
     updated_at: datetime = Field(sa_type=NaiveUTCDateTime, default_factory=utc_now)
 
     model_config = {"arbitrary_types_allowed": True}
+
+
+class SlackHubThreadLimitModel(SQLModel, table=True):
+    """Per-thread turn and wall-clock chain state for the Slack hub limiter."""
+
+    __tablename__ = "slack_hub_thread_limits"
+
+    workspace_id: str = Field(primary_key=True, max_length=64)
+    thread_id: str = Field(primary_key=True, max_length=128)
+    turn_count: int = Field(default=0)
+    chain_started_at: datetime = Field(sa_type=NaiveUTCDateTime)
+    updated_at: datetime = Field(
+        sa_type=NaiveUTCDateTime, default_factory=utc_now, index=True
+    )
+
+    model_config = {"arbitrary_types_allowed": True}
+
+
+class SlackHubRateBucketModel(SQLModel, table=True):
+    """Per-agent/workspace rate window counter for the Slack hub limiter."""
+
+    __tablename__ = "slack_hub_rate_buckets"
+
+    workspace_id: str = Field(primary_key=True, max_length=64)
+    agent_id: str = Field(primary_key=True, max_length=128)
+    window_start: datetime = Field(sa_type=NaiveUTCDateTime, primary_key=True)
+    request_count: int = Field(default=0)
+    updated_at: datetime = Field(
+        sa_type=NaiveUTCDateTime, default_factory=utc_now, index=True
+    )
+
+    model_config = {"arbitrary_types_allowed": True}
+
+
+class SlackHubAgentBudgetModel(SQLModel, table=True):
+    """Per-agent credit budget for the Slack hub limiter."""
+
+    __tablename__ = "slack_hub_agent_budgets"
+
+    agent_id: str = Field(primary_key=True, max_length=128)
+    spent_credits: Decimal = Field(default=Decimal("0"), decimal_places=8)
+    max_credits: Decimal = Field(decimal_places=8)
+    updated_at: datetime = Field(sa_type=NaiveUTCDateTime, default_factory=utc_now)
+
+    model_config = {"arbitrary_types_allowed": True}

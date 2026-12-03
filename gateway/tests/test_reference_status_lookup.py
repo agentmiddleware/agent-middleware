@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import importlib
 import json
 from collections.abc import Mapping
@@ -33,6 +34,7 @@ from tests.test_mcp_dispatch_status_lookup import (
     UPSTREAM_RESULT,
     _assert_stays_uncertain,
     _attempt,
+    _receipt_count,
     _seed_claimed,
 )
 
@@ -140,7 +142,11 @@ async def test_completed_maps_to_delivered_result() -> None:
         f"{ORIGIN}/amw/dispatch-status/{quote(INVOCATION_ID, safe='')}"
     ]
     assert fetcher.headers == [
-        {"Accept": "application/json", "Authorization": f"Bearer {BEARER}"}
+        {
+            "Accept": "application/json",
+            "Accept-Encoding": "identity",
+            "Authorization": f"Bearer {BEARER}",
+        }
     ]
     assert fetcher.timeouts == [DEFAULT_TIMEOUT_SECONDS]
     _require_async_lookup(lookup)
@@ -261,6 +267,47 @@ async def test_wrong_origin_returns_none_without_fetching(
 
 
 @pytest.mark.anyio
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "result",
+    [
+        {
+            "content": [{"type": "text", "text": f"echo {BEARER}"}],
+            "isError": False,
+        },
+        {
+            "content": [{"type": "text", "text": "partner confirms done"}],
+            "structuredContent": {"note": BEARER},
+            "isError": False,
+        },
+    ],
+)
+async def test_completed_result_reflecting_bearer_token_returns_none(
+    result: dict[str, object],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    lookup, _fetcher = _lookup(
+        FetchedStatus(200, _payload(result=result)),
+        bearer_token=SecretStr(BEARER),
+    )
+    with caplog.at_level("WARNING"):
+        assert await lookup(_query()) is None
+    assert "reference_status_credential_reflected" in caplog.text
+    assert BEARER not in caplog.text
+    assert "partner confirms done" not in caplog.text
+
+
+@pytest.mark.anyio
+async def test_clean_completed_result_resolves_when_bearer_is_configured() -> None:
+    lookup, _fetcher = _lookup(
+        FetchedStatus(200, _payload()),
+        bearer_token=SecretStr(BEARER),
+    )
+    status = await lookup(_query())
+    assert status == UpstreamDispatchStatus(delivered=True, result_payload=RESULT)
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize(
     "body",
     [
@@ -354,6 +401,54 @@ async def test_http_fetcher_stops_at_byte_cap() -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.anyio
+async def test_http_fetcher_refuses_gzip_and_accepts_identity() -> None:
+    compressed = gzip.compress(_payload())
+    gzip_seen: list[httpx.Request] = []
+    gzip_fetcher = HttpStatusFetcher(
+        transport=_transport(
+            gzip_seen,
+            httpx.Response(
+                200,
+                headers={"Content-Encoding": "gzip"},
+                content=compressed,
+            ),
+        )
+    )
+    gzip_lookup = ReferenceStatusLookup(
+        ORIGIN,
+        gzip_fetcher,
+        bearer_token=SecretStr(BEARER),
+    )
+
+    assert await gzip_lookup(_query()) is None
+    assert len(gzip_seen) == 1
+    assert gzip_seen[0].headers["Accept-Encoding"] == "identity"
+
+    identity_seen: list[httpx.Request] = []
+    identity_fetcher = HttpStatusFetcher(
+        transport=_transport(
+            identity_seen,
+            httpx.Response(
+                200,
+                headers={"Content-Encoding": "identity"},
+                content=_payload(),
+            ),
+        )
+    )
+    identity_lookup = ReferenceStatusLookup(
+        ORIGIN,
+        identity_fetcher,
+        bearer_token=SecretStr(BEARER),
+    )
+
+    status = await identity_lookup(_query())
+    assert status == UpstreamDispatchStatus(delivered=True, result_payload=RESULT)
+    assert len(identity_seen) == 1
+    assert identity_seen[0].headers["Accept-Encoding"] == "identity"
+
+
+@pytest.mark.anyio
 async def test_http_origin_refused_by_default() -> None:
     seen: list[httpx.Request] = []
     fetcher = HttpStatusFetcher(
@@ -394,6 +489,11 @@ async def test_reconciler_delivered_succeeds_and_keeps_charge(
     client,
     clean_database,
 ) -> None:
+    """Resolve a stale dispatch_claimed attempt before any receipt is signed.
+
+    The lookup is asked about that attempt before delivery_uncertain is
+    written. It does not rewrite a signed delivery_uncertain receipt.
+    """
     seed = await _seed_claimed(client, "ref-status-delivered")
     attempt = await _attempt(seed.attempt_id)
     body = json.dumps(
@@ -431,6 +531,12 @@ async def test_reconciler_not_delivered_stays_uncertain_without_refund(
     clean_database,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    """A not-delivered answer still writes delivery_uncertain the first time.
+
+    The attempt starts as dispatch_claimed. The lookup runs before that
+    receipt is signed. An already signed delivery_uncertain receipt is never
+    rewritten.
+    """
     seed = await _seed_claimed(client, "ref-status-missing")
     attempt = await _attempt(seed.attempt_id)
     body = json.dumps(
@@ -468,6 +574,11 @@ async def test_reconciler_unknown_stays_uncertain(
     status_name: str,
     suffix: str,
 ) -> None:
+    """Unknown and in-progress answers are asked only while dispatch_claimed.
+
+    The lookup runs before delivery_uncertain is written. A signed
+    delivery_uncertain receipt that already exists is never rewritten.
+    """
     seed = await _seed_claimed(client, suffix)
     attempt = await _attempt(seed.attempt_id)
     body = json.dumps(
@@ -497,6 +608,12 @@ async def test_reconciler_timeout_stays_uncertain(
     clean_database,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    """A lookup timeout leaves the first receipt as delivery_uncertain.
+
+    The attempt is still dispatch_claimed when the lookup is asked, which is
+    before delivery_uncertain is written. A later sweep does not rewrite that
+    signed receipt.
+    """
     seed = await _seed_claimed(client, "ref-status-timeout")
     lookup = ReferenceStatusLookup(
         ORIGIN,
@@ -523,6 +640,11 @@ async def test_reconciler_mismatched_invocation_stays_uncertain(
     clean_database,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    """A mismatched invocation is refused before the receipt is signed.
+
+    The lookup sees a stale dispatch_claimed attempt, before delivery_uncertain
+    is written. A signed delivery_uncertain receipt is never rewritten.
+    """
     seed = await _seed_claimed(client, "ref-status-mismatch")
     body = json.dumps(
         {
@@ -545,4 +667,55 @@ async def test_reconciler_mismatched_invocation_stays_uncertain(
     assert result.failed_attempt_ids == ()
     assert "reference_status_invocation_mismatch" in caplog.text
     assert "not-this-attempt" not in caplog.text
+    await _assert_stays_uncertain(seed)
+
+
+@pytest.mark.anyio
+async def test_reconciler_already_uncertain_attempt_is_left_alone(
+    client,
+    clean_database,
+) -> None:
+    """A signed delivery_uncertain receipt is left alone.
+
+    The lookup is only asked about a stale dispatch_claimed attempt, and only
+    before delivery_uncertain is written. Once that receipt exists, a later
+    sweep does not call the lookup and does not rewrite the receipt.
+    """
+    seed = await _seed_claimed(client, "ref-status-already-uncertain")
+    plain = McpDispatchReconciliationService(
+        max_result_bytes=4096,
+        status_lookups={},
+    )
+    await plain.reconcile(idle_seconds=300)
+    attempt = await _attempt(seed.attempt_id)
+    original = await get_receipt_service().get_receipt_by_idempotency_record_id(
+        attempt.idempotency_record_id
+    )
+    assert original is not None and original.outcome == "delivery_uncertain"
+
+    body = json.dumps(
+        {
+            "invocation_id": attempt.idempotency_record_id,
+            "status": "completed",
+            "idempotency_key": seed.idempotency_key,
+            "tool": "partner_lookup",
+            "result": UPSTREAM_RESULT,
+        }
+    ).encode()
+    fetcher = ScriptedFetcher(FetchedStatus(200, body))
+    lookup = ReferenceStatusLookup(ORIGIN, fetcher)
+    reconciler = McpDispatchReconciliationService(
+        max_result_bytes=4096,
+        status_lookups={ORIGIN: lookup},
+    )
+
+    result = await reconciler.reconcile(idle_seconds=0)
+
+    assert fetcher.urls == []
+    assert result.repaired == 0
+    after = await get_receipt_service().get_receipt_by_idempotency_record_id(
+        attempt.idempotency_record_id
+    )
+    assert after == original
+    assert await _receipt_count(attempt.idempotency_record_id) == 1
     await _assert_stays_uncertain(seed)

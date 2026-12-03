@@ -6,10 +6,12 @@ contract calls it from its own startup code.
 
 Wire contract, read-only: ``GET {origin}{status_path}`` with no request body.
 The default path is ``/amw/dispatch-status/{invocation_id}`` and
-``invocation_id`` is URL-path-quoted (``safe=""``). The request sends
-``Accept: application/json`` and, when a bearer token is configured,
-``Authorization: Bearer <token>``. The token is a ``SecretStr`` and is never
-logged.
+``invocation_id`` is URL-path-quoted (``safe=""``). The request sends ``Accept: application/json``, ``Accept-Encoding: identity``,
+and, when a bearer token is configured, ``Authorization: Bearer <token>``.
+The token is a ``SecretStr`` and is never logged. A completed ``result`` whose
+serialized JSON contains that token is refused. A response whose
+``Content-Encoding`` is anything other than identity is refused before the
+body is read. The byte cap counts raw bytes from the wire.
 
 A 200 JSON object carries string ``invocation_id`` and ``status``
 (``completed``, ``not_found``, ``in_progress``, or ``unknown``). Optional
@@ -27,7 +29,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote, urlsplit
@@ -52,14 +54,21 @@ _CODE_ORIGIN_MISMATCH = "reference_status_origin_mismatch"
 _CODE_INVOCATION_MISMATCH = "reference_status_invocation_mismatch"
 _CODE_TOOL_MISMATCH = "reference_status_tool_mismatch"
 _CODE_IDEMPOTENCY_MISMATCH = "reference_status_idempotency_mismatch"
+_CODE_CREDENTIAL_REFLECTED = "reference_status_credential_reflected"
+_IDENTITY_ENCODINGS = frozenset({"", "identity"})
 
 
 @dataclass(frozen=True)
 class FetchedStatus:
-    """One status response after the body has been capped."""
+    """One status response after the body has been capped.
+
+    ``content_encoding`` is the raw ``Content-Encoding`` value, lowercased and
+    stripped. Anything other than identity means the body was not read.
+    """
 
     status_code: int
     body: bytes
+    content_encoding: str = "identity"
 
 
 StatusFetcher = Callable[[str, Mapping[str, str], float], Awaitable[FetchedStatus]]
@@ -79,8 +88,53 @@ def _status_url(origin: str, status_path: str, invocation_id: str) -> str:
     return f"{origin}{path}"
 
 
+def _value_contains_secret(value: object, secret: str) -> bool:
+    """True when ``secret`` occurs in a string or object key of ``value``.
+
+    JSON escaping can hide a token from a single ``json.dumps`` substring
+    check (a quote in the token becomes a backslash). Walking the decoded
+    value catches that case. The dumps check still runs, because the token
+    can also sit in the serialized text itself.
+    """
+    if isinstance(value, str):
+        return secret in value
+    if isinstance(value, Mapping):
+        return any(
+            _value_contains_secret(key, secret) or _value_contains_secret(item, secret)
+            for key, item in value.items()
+        )
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+        return any(_value_contains_secret(item, secret) for item in value)
+    return False
+
+
+def _result_reflects_secret(
+    result: Mapping[object, object], secret: str
+) -> bool | None:
+    """Whether serialized ``result`` contains ``secret``.
+
+    ``None`` means the result is not JSON-serializable, so it cannot be
+    scanned and must be refused. ``True`` means the token appears in the
+    serialized JSON or in a decoded string or key.
+    """
+    try:
+        serialized = json.dumps(result, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return None
+    if secret in serialized or _value_contains_secret(result, secret):
+        return True
+    return False
+
+
 async def _read_limited(response: httpx.Response, limit: int) -> bytes:
-    """Read at most ``limit + 1`` bytes so the caller can tell a cutoff happened."""
+    """Read at most ``limit + 1`` raw bytes so the caller can tell a cutoff happened.
+
+    The caller rejects any ``Content-Encoding`` other than identity before
+    this runs, so the iterator is not a decompressor. ``aiter_bytes`` then
+    yields the wire bytes. ``aiter_raw`` cannot be used here: an ``httpx``
+    response built with ``content=`` (the mock transport) has already been
+    read in its constructor and raises ``StreamConsumed`` on ``aiter_raw``.
+    """
     chunks: list[bytes] = []
     total = 0
     cap = limit + 1
@@ -98,6 +152,9 @@ async def _read_limited(response: httpx.Response, limit: int) -> bytes:
 
 class HttpStatusFetcher:
     """GET a status URL with ``httpx``, never following redirects.
+
+    Sends ``Accept-Encoding: identity`` and does not read a body whose
+    ``Content-Encoding`` is anything else. The byte cap applies to raw bytes.
 
     ``transport`` is for tests. Nothing in this class opens a real connection
     until ``__call__``. ``allow_insecure_http`` defaults to False, so an
@@ -126,6 +183,10 @@ class HttpStatusFetcher:
         scheme = urlsplit(url).scheme
         if scheme != "https" and not (scheme == "http" and self._allow_insecure_http):
             raise ValueError("reference_status_lookup_https_required")
+        request_headers = dict(headers)
+        # Force identity even if the caller asked for compression. httpx would
+        # otherwise advertise gzip and decode it before this cap runs.
+        request_headers["Accept-Encoding"] = "identity"
         async with httpx.AsyncClient(
             transport=self._transport,
             follow_redirects=False,
@@ -135,10 +196,23 @@ class HttpStatusFetcher:
             async with client.stream(
                 "GET",
                 url,
-                headers=dict(headers),
+                headers=request_headers,
             ) as response:
+                encoding = response.headers.get("content-encoding", "identity")
+                normalized = encoding.strip().lower()
+                if normalized not in _IDENTITY_ENCODINGS:
+                    # Do not read the body. Reading would decode it.
+                    return FetchedStatus(
+                        status_code=response.status_code,
+                        body=b"",
+                        content_encoding=normalized,
+                    )
                 body = await _read_limited(response, self._max_response_bytes)
-                return FetchedStatus(status_code=response.status_code, body=body)
+                return FetchedStatus(
+                    status_code=response.status_code,
+                    body=body,
+                    content_encoding=normalized or "identity",
+                )
 
 
 class ReferenceStatusLookup:
@@ -167,11 +241,22 @@ class ReferenceStatusLookup:
         self._bearer_token = bearer_token
 
     def _headers(self) -> dict[str, str]:
-        headers = {"Accept": "application/json"}
+        headers = {
+            "Accept": "application/json",
+            "Accept-Encoding": "identity",
+        }
         if self._bearer_token is not None:
             secret = self._bearer_token.get_secret_value()
             headers["Authorization"] = f"Bearer {secret}"
         return headers
+
+    def _bearer_secret(self) -> str | None:
+        if self._bearer_token is None:
+            return None
+        secret = self._bearer_token.get_secret_value()
+        if secret == "":
+            return None
+        return secret
 
     async def __call__(
         self,
@@ -208,6 +293,8 @@ class ReferenceStatusLookup:
             raise TypeError("reference_status_lookup_fetcher_invalid")
         if not isinstance(fetched.body, (bytes, bytearray)):
             raise TypeError("reference_status_lookup_fetcher_invalid")
+        if fetched.content_encoding.strip().lower() not in _IDENTITY_ENCODINGS:
+            return None
         body = bytes(fetched.body)
         if len(body) > self._max_response_bytes:
             return None
@@ -216,12 +303,14 @@ class ReferenceStatusLookup:
         if fetched.status_code != 200:
             return None
         payload = json.loads(body)
-        return _map_payload(query, payload)
+        return _map_payload(query, payload, bearer_secret=self._bearer_secret())
 
 
 def _map_payload(
     query: UpstreamDispatchStatusQuery,
     payload: object,
+    *,
+    bearer_secret: str | None,
 ) -> UpstreamDispatchStatus | None:
     if not isinstance(payload, dict):
         return None
@@ -248,6 +337,12 @@ def _map_payload(
         result = payload.get("result")
         if not isinstance(result, dict):
             return None
+        if bearer_secret is not None:
+            reflected = _result_reflects_secret(result, bearer_secret)
+            if reflected is None or reflected:
+                if reflected:
+                    _log_mismatch(query, _CODE_CREDENTIAL_REFLECTED)
+                return None
         return UpstreamDispatchStatus(
             delivered=True,
             result_payload=_string_key_dict(result),

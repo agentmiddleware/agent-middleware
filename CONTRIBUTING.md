@@ -93,6 +93,34 @@ Small editorial fixes do not need a separate RFC issue, but please label them cl
 
 Please do not claim production guarantees, traction, or exactly-once behavior unless the repository has explicitly documented and tested such a claim.
 
+## Declaring the author engine (Engine Review Pass)
+
+The `PR Guards` / `Engine Review Pass` check requires a pull request review (not a comment) whose body contains `REVIEW: PASS <engine> <40-char head SHA>`. The reviewer must be an OWNER, MEMBER, or COLLABORATOR, and the reviewer engine must differ from the author engine. Markers for older SHAs are ignored after a push, so request a fresh review after each push.
+
+Branches whose first path segment is an engine name, `ci`, or `dependabot` (for example `claude/...` or `ci/...`) identify the author engine from the prefix. Other branches such as `fix/` and `amw/<area>-<slug>` must declare `Author-Engine: <engine>` in one or more of these ways:
+
+- a commit trailer on its own line in the commit message (merge commits are ignored; every non-merge commit trailer counts)
+- a standalone PR body line
+- an `author-engine:<engine>` label
+
+All present sources must name the same engine or the check fails. No declaration on such a branch also fails. Allowed engines: `claude`, `codex`, `cursor`, `gemini`, `grok`, `muse`, `kimi`, `pi`, `deepseek`, `hermes`, `antigravity`, `visual-designer`, `product-designer`. Prefer the trailer: changing it changes the head SHA and invalidates old PASS markers. Editing the body or labels re-runs the check.
+
+Example commit message:
+
+```text
+fix ledger upstream status lookup
+
+Author-Engine: claude
+
+Signed-off-by: Example Contributor <contributor@example.com>
+```
+
+Example review body:
+
+```text
+REVIEW: PASS grok abcdef0123456789abcdef0123456789abcdef01
+```
+
 ## Commit style
 
 Use a short, imperative subject line, preferably no longer than 72 characters. Add a blank line and a concise body when context is useful. Keep commits focused and use conventional prefixes when they improve clarity, for example:

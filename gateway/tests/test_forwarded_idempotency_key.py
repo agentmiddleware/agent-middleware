@@ -533,15 +533,128 @@ def test_058_sqlite_downgrade_does_not_take_postgres_lock(
     module = _load_migration_058()
     statements = _capture_058_downgrade(monkeypatch, "sqlite")
     assert all("LOCK" not in statement for statement in statements)
+    receipt_check = (
+        f"SELECT COUNT(*) FROM receipts WHERE {module.RECEIPT_COLUMN} IS NOT NULL"
+    )
+    attempt_check = (
+        "SELECT COUNT(*) FROM mcp_dispatch_attempts "
+        f"WHERE {module.ATTEMPT_COLUMN} IS NOT NULL"
+    )
     assert statements == [
-        (f"SELECT COUNT(*) FROM receipts WHERE {module.RECEIPT_COLUMN} IS NOT NULL"),
-        (
-            "SELECT COUNT(*) FROM mcp_dispatch_attempts "
-            f"WHERE {module.ATTEMPT_COLUMN} IS NOT NULL"
-        ),
+        "BEGIN IMMEDIATE",
+        receipt_check,
+        attempt_check,
         f"DROP COLUMN receipts.{module.RECEIPT_COLUMN}",
         f"DROP COLUMN mcp_dispatch_attempts.{module.ATTEMPT_COLUMN}",
     ]
+    immediate_at = statements.index("BEGIN IMMEDIATE")
+    assert immediate_at < statements.index(receipt_check)
+    assert immediate_at < statements.index(attempt_check)
+
+
+def test_058_sqlite_downgrade_blocks_provenance_write_between_check_and_drop(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A writer that arrives after the populated-column counts must not commit.
+
+    Codex reproduced a shared-memory SQLite race: the counts ran under a
+    deferred transaction, a second connection committed provenance, and the
+    drops then discarded it. BEGIN IMMEDIATE holds the reserved lock across
+    that gap, so the concurrent write is rejected with database is locked
+    while the counts' transaction is still open.
+    """
+    import sqlite3
+    import threading
+
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import create_engine, event, inspect, text
+    from sqlalchemy.engine import Engine
+
+    db_path = tmp_path / "fwd-key-sqlite-race.db"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{db_path}")
+    config = Config(str(ROOT / "gateway" / "alembic.ini"))
+    config.set_main_option("script_location", str(ROOT / "gateway" / "migrations"))
+    command.upgrade(config, "058_receipt_forwarded_key_hash")
+
+    engine = create_engine(f"sqlite:///{db_path}")
+    with engine.begin() as connection:
+        connection.execute(text("PRAGMA foreign_keys=OFF"))
+        connection.execute(
+            text(
+                """
+                INSERT INTO receipts (
+                    receipt_id, permit_id, wallet_id, tool, request_hash,
+                    credits_authorized, credits_charged, outcome, created_at,
+                    signature, signature_key_id
+                ) VALUES (
+                    'rcpt-058-race', 'pmt-058', 'wal-058', 'tool-058',
+                    :request_hash, 1, 0, 'success', CURRENT_TIMESTAMP,
+                    'sig', 'kid'
+                )
+                """
+            ),
+            {"request_hash": "ab" * 32},
+        )
+    engine.dispose()
+
+    outcome: dict[str, object] = {"attempted": False, "immediate": False}
+
+    def _after_cursor_execute(
+        conn, cursor, statement, parameters, context, executemany
+    ) -> None:
+        normalized = " ".join(str(statement).split())
+        if normalized == "BEGIN IMMEDIATE":
+            outcome["immediate"] = True
+        if outcome["attempted"]:
+            return
+        if (
+            not normalized.startswith("SELECT COUNT(*) FROM mcp_dispatch_attempts")
+            or "forwarded_idempotency_key IS NOT NULL" not in normalized
+        ):
+            return
+        outcome["attempted"] = True
+
+        def _write() -> None:
+            race = sqlite3.connect(db_path, timeout=0)
+            try:
+                race.execute("BEGIN IMMEDIATE")
+                race.execute(
+                    """
+                    UPDATE receipts
+                    SET forwarded_idempotency_key_hash = ?
+                    WHERE receipt_id = 'rcpt-058-race'
+                    """,
+                    ("a" * 64,),
+                )
+                race.commit()
+                outcome["result"] = "committed"
+            except sqlite3.OperationalError as exc:
+                outcome["result"] = str(exc)
+            finally:
+                race.close()
+
+        writer = threading.Thread(target=_write)
+        writer.start()
+        writer.join(timeout=5)
+        outcome["writer_finished"] = not writer.is_alive()
+
+    event.listen(Engine, "after_cursor_execute", _after_cursor_execute)
+    try:
+        command.downgrade(config, "057_receipt_permit_seq_unique")
+    finally:
+        event.remove(Engine, "after_cursor_execute", _after_cursor_execute)
+
+    assert outcome["immediate"] is True
+    assert outcome["attempted"] is True
+    assert outcome["writer_finished"] is True
+    assert outcome["result"] != "committed"
+    assert "locked" in str(outcome["result"]).lower()
+
+    engine = create_engine(f"sqlite:///{db_path}")
+    cols = {column["name"] for column in inspect(engine).get_columns("receipts")}
+    assert "forwarded_idempotency_key_hash" not in cols
+    engine.dispose()
 
 
 @pytest.mark.anyio

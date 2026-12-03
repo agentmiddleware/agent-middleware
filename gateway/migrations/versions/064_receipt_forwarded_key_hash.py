@@ -46,12 +46,17 @@ def downgrade() -> None:
         # populated-column scan so a writer cannot commit provenance between
         # the count and the drop. SHARE ROW EXCLUSIVE is the same class 027
         # and 057 use; it is acquired first, as 042 locks before its evidence
-        # scan. SQLite behavior is unchanged.
+        # scan.
         bind.execute(
             sa.text(
                 "LOCK TABLE receipts, mcp_dispatch_attempts IN SHARE ROW EXCLUSIVE MODE"
             )
         )
+    elif bind.dialect.name == "sqlite":
+        # A deferred transaction holds only a shared lock during the counts, so
+        # another connection can BEGIN IMMEDIATE and commit provenance before
+        # the drops. Take the reserved lock first, matching 042.
+        bind.execute(sa.text("BEGIN IMMEDIATE"))
     reasons: list[str] = []
     if RECEIPT_COLUMN in _columns("receipts"):
         signed = bind.execute(

@@ -1,0 +1,297 @@
+"""Async engine, sessions, and the host hub tables.
+
+SQLite (tests) and Postgres share these models. Postgres-only queue SQL lives
+in ``queue.py`` behind a dialect check. Partial unique indexes enforce one
+task per Slack thread and one pending approval per task.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from decimal import Decimal
+from typing import Any
+
+from sqlalchemy import (
+    JSON,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    Numeric,
+    String,
+    Text,
+    event,
+    text,
+)
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+from sqlalchemy.pool import StaticPool
+
+TASK_STATES = (
+    "received",
+    "pending_approval",
+    "queued",
+    "dispatched",
+    "awaiting_worker",
+    "completed",
+    "failed",
+    "denied",
+    "cancelled",
+    "expired",
+)
+TERMINAL_STATES = frozenset({"completed", "failed", "denied", "cancelled", "expired"})
+TURN_ROLES = ("requester", "coordinator", "worker", "system")
+DISPATCH_STATUSES = ("queued", "leased", "succeeded", "failed", "denied", "dead")
+APPROVAL_STATUSES = ("pending", "granted", "denied", "expired")
+INBOUND_OUTCOMES = ("accepted", "ignored", "denied")
+TRANSCRIPT_STATUSES = ("pending", "posted", "failed")
+ACTOR_TYPES = ("slack_user", "bot", "coordinator", "partner_gateway", "system")
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+def _in_clause(column: str, values: tuple[str, ...]) -> str:
+    quoted = ", ".join(f"'{item}'" for item in values)
+    return f"{column} IN ({quoted})"
+
+
+class Task(Base):
+    __tablename__ = "tasks"
+    __table_args__ = (
+        CheckConstraint(_in_clause("state", TASK_STATES), name="ck_tasks_state"),
+        Index("ix_tasks_state", "state"),
+        Index("ix_tasks_org_created", "org_id", "created_at"),
+        Index(
+            "uq_tasks_channel_thread",
+            "channel_id",
+            "thread_ts",
+            unique=True,
+            sqlite_where=text("thread_ts IS NOT NULL"),
+            postgresql_where=text("thread_ts IS NOT NULL"),
+        ),
+    )
+
+    task_id: Mapped[str] = mapped_column(String, primary_key=True)
+    org_id: Mapped[str] = mapped_column(String, nullable=False)
+    channel_id: Mapped[str] = mapped_column(String, nullable=False)
+    thread_ts: Mapped[str | None] = mapped_column(String, nullable=True)
+    requester_user_id: Mapped[str] = mapped_column(String, nullable=False)
+    assigned_bot_id: Mapped[str] = mapped_column(String, nullable=False)
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    input_text: Mapped[str] = mapped_column(Text, nullable=False)
+    state: Mapped[str] = mapped_column(String, nullable=False)
+    requires_approval: Mapped[bool] = mapped_column(nullable=False, default=False)
+    budget_credits: Mapped[Decimal] = mapped_column(Numeric(18, 6), nullable=False)
+    spent_credits: Mapped[Decimal] = mapped_column(
+        Numeric(18, 6), nullable=False, default=Decimal("0")
+    )
+    max_turns: Mapped[int] = mapped_column(Integer, nullable=False)
+    turn_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    deadline_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    permit_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    last_receipt_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    idempotency_key: Mapped[str] = mapped_column(String, nullable=False, unique=True)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    turns: Mapped[list[Turn]] = relationship(back_populates="task", order_by="Turn.seq")
+    dispatches: Mapped[list[Dispatch]] = relationship(back_populates="task")
+    approval: Mapped[Approval | None] = relationship(back_populates="task")
+
+
+class Turn(Base):
+    __tablename__ = "turns"
+    __table_args__ = (
+        CheckConstraint(_in_clause("role", TURN_ROLES), name="ck_turns_role"),
+        Index("uq_turns_task_seq", "task_id", "seq", unique=True),
+    )
+
+    turn_id: Mapped[str] = mapped_column(String, primary_key=True)
+    task_id: Mapped[str] = mapped_column(
+        ForeignKey("tasks.task_id", ondelete="RESTRICT"), nullable=False
+    )
+    seq: Mapped[int] = mapped_column(Integer, nullable=False)
+    role: Mapped[str] = mapped_column(String, nullable=False)
+    actor_id: Mapped[str] = mapped_column(String, nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    dispatch_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    provider: Mapped[str | None] = mapped_column(String, nullable=True)
+    credits_charged: Mapped[Decimal] = mapped_column(
+        Numeric(18, 6), nullable=False, default=Decimal("0")
+    )
+    receipt_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    slack_ts: Mapped[str | None] = mapped_column(String, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    task: Mapped[Task] = relationship(back_populates="turns")
+
+
+class Dispatch(Base):
+    __tablename__ = "dispatches"
+    __table_args__ = (
+        CheckConstraint("origin IN ('coordinator')", name="ck_dispatches_origin"),
+        CheckConstraint(_in_clause("status", DISPATCH_STATUSES), name="ck_dispatches_status"),
+        Index("uq_dispatches_task_attempt", "task_id", "attempt", unique=True),
+        Index("ix_dispatches_status_available", "status", "available_at"),
+    )
+
+    dispatch_id: Mapped[str] = mapped_column(String, primary_key=True)
+    task_id: Mapped[str] = mapped_column(
+        ForeignKey("tasks.task_id", ondelete="RESTRICT"), nullable=False
+    )
+    attempt: Mapped[int] = mapped_column(Integer, nullable=False)
+    origin: Mapped[str] = mapped_column(String, nullable=False, default="coordinator")
+    status: Mapped[str] = mapped_column(String, nullable=False)
+    lease_owner: Mapped[str | None] = mapped_column(String, nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    available_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    attempts_made: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_error_code: Mapped[str | None] = mapped_column(String, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    task: Mapped[Task] = relationship(back_populates="dispatches")
+
+
+class Approval(Base):
+    __tablename__ = "approvals"
+    __table_args__ = (
+        CheckConstraint(_in_clause("status", APPROVAL_STATUSES), name="ck_approvals_status"),
+        Index(
+            "uq_approvals_one_pending",
+            "task_id",
+            unique=True,
+            sqlite_where=text("status = 'pending'"),
+            postgresql_where=text("status = 'pending'"),
+        ),
+    )
+
+    approval_id: Mapped[str] = mapped_column(String, primary_key=True)
+    task_id: Mapped[str] = mapped_column(
+        ForeignKey("tasks.task_id", ondelete="RESTRICT"), nullable=False
+    )
+    status: Mapped[str] = mapped_column(String, nullable=False)
+    requested_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    approver_user_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    task: Mapped[Task] = relationship(back_populates="approval")
+
+
+class InboundEvent(Base):
+    __tablename__ = "inbound_events"
+
+    event_id: Mapped[str] = mapped_column(String, primary_key=True)
+    team_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    kind: Mapped[str] = mapped_column(String, nullable=False)
+    outcome: Mapped[str] = mapped_column(String, nullable=False)
+
+
+class TranscriptPost(Base):
+    __tablename__ = "transcript_posts"
+    __table_args__ = (
+        CheckConstraint(_in_clause("status", TRANSCRIPT_STATUSES), name="ck_transcript_status"),
+    )
+
+    post_id: Mapped[str] = mapped_column(String, primary_key=True)
+    task_id: Mapped[str] = mapped_column(
+        ForeignKey("tasks.task_id", ondelete="RESTRICT"), nullable=False
+    )
+    turn_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    status: Mapped[str] = mapped_column(String, nullable=False)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    slack_ts: Mapped[str | None] = mapped_column(String, nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class AuditEvent(Base):
+    """Append-only hash-chain row. Application code inserts; it does not update."""
+
+    __tablename__ = "audit_events"
+    __table_args__ = (
+        CheckConstraint(_in_clause("actor_type", ACTOR_TYPES), name="ck_audit_actor"),
+        CheckConstraint(
+            "decision IS NULL OR decision IN ('allow', 'deny')",
+            name="ck_audit_decision",
+        ),
+        Index("ix_audit_task", "task_id"),
+    )
+
+    audit_id: Mapped[str] = mapped_column(String, primary_key=True)
+    task_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    actor_type: Mapped[str] = mapped_column(String, nullable=False)
+    actor_id: Mapped[str] = mapped_column(String, nullable=False)
+    action: Mapped[str] = mapped_column(String, nullable=False)
+    from_state: Mapped[str | None] = mapped_column(String, nullable=True)
+    to_state: Mapped[str | None] = mapped_column(String, nullable=True)
+    decision: Mapped[str | None] = mapped_column(String, nullable=True)
+    reason_code: Mapped[str | None] = mapped_column(String, nullable=True)
+    receipt_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    details: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    prev_hash: Mapped[str | None] = mapped_column(String, nullable=True)
+    row_hash: Mapped[str] = mapped_column(String, nullable=False)
+
+
+class FallbackNonce(Base):
+    __tablename__ = "fallback_nonces"
+
+    nonce: Mapped[str] = mapped_column(String, primary_key=True)
+    seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class FallbackIdempotency(Base):
+    """Stores the first fallback response for an idempotency key.
+
+    Section 5.3 requires same-body replay to return the original response and
+    a different body to conflict. The nonce table does not hold that response.
+    """
+
+    __tablename__ = "fallback_idempotency"
+
+    idempotency_key: Mapped[str] = mapped_column(String, primary_key=True)
+    body_hash: Mapped[str] = mapped_column(String, nullable=False)
+    status_code: Mapped[int] = mapped_column(Integer, nullable=False)
+    response_json: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+def make_engine(url: str) -> AsyncEngine:
+    """Create an async engine. In-memory SQLite uses one shared connection."""
+    kwargs: dict[str, Any] = {}
+    if url.startswith("sqlite"):
+        kwargs["poolclass"] = StaticPool
+        kwargs["connect_args"] = {"check_same_thread": False}
+    engine = create_async_engine(url, **kwargs)
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def _enable_sqlite_fk(dbapi_connection: Any, _connection_record: Any) -> None:
+        if engine.dialect.name == "sqlite":
+            cursor = dbapi_connection.cursor()
+            cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.close()
+
+    return engine
+
+
+def make_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
+    return async_sessionmaker(engine, expire_on_commit=False)
+
+
+def money(value: Decimal | int | str | float) -> Decimal:
+    return Decimal(str(value))

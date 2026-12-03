@@ -14,10 +14,10 @@ import hashlib
 import hmac
 import json
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -78,11 +78,13 @@ class FakeQueue(DurableQueue):
         session: AsyncSession | None = None,
     ) -> str:
         job_id = f"job-{len(self.jobs)}"
-        self.jobs.append({
-            "job_id": job_id,
-            "task_id": task_id,
-            "available_at": available_at,
-        })
+        self.jobs.append(
+            {
+                "job_id": job_id,
+                "task_id": task_id,
+                "available_at": available_at,
+            }
+        )
         return job_id
 
     async def deny(
@@ -99,7 +101,7 @@ class FixedClock(Clock):
     """Clock that returns a fixed time."""
 
     def __init__(self, fixed_time: datetime | None = None) -> None:
-        self._fixed = fixed_time or datetime.now(timezone.utc)
+        self._fixed = fixed_time or datetime.now(UTC)
 
     def now(self) -> datetime:
         return self._fixed
@@ -119,25 +121,48 @@ def sign_slack_request(secret: str, timestamp: str, body: bytes) -> str:
 @pytest.fixture
 async def factory() -> Any:
     """Session factory for testing."""
-    from slack_hub.db import Base, make_engine, make_session_factory, Installation
-    from datetime import datetime, timezone
-    
+    from datetime import datetime
+
+    from slack_hub.db import Base, Installation, make_engine, make_session_factory
+
     engine = make_engine("sqlite+aiosqlite:///:memory:")
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
     session_factory = make_session_factory(engine)
-    
+
     # Seed installations for test teams
     async with session_factory() as session:
         async with session.begin():
-            now = datetime.now(timezone.utc)
-            session.add_all([
-                Installation(slack_team_id="T123", amw_tenant_id="tenant-123", installed_at=now, revoked_at=None),
-                Installation(slack_team_id="T_TEAM_A", amw_tenant_id="tenant-a", installed_at=now, revoked_at=None),
-                Installation(slack_team_id="T_TEAM_B", amw_tenant_id="tenant-b", installed_at=now, revoked_at=None),
-                Installation(slack_team_id="T_TEST", amw_tenant_id="tenant-test", installed_at=now, revoked_at=None),
-            ])
-    
+            now = datetime.now(UTC)
+            session.add_all(
+                [
+                    Installation(
+                        slack_team_id="T123",
+                        amw_tenant_id="tenant-123",
+                        installed_at=now,
+                        revoked_at=None,
+                    ),
+                    Installation(
+                        slack_team_id="T_TEAM_A",
+                        amw_tenant_id="tenant-a",
+                        installed_at=now,
+                        revoked_at=None,
+                    ),
+                    Installation(
+                        slack_team_id="T_TEAM_B",
+                        amw_tenant_id="tenant-b",
+                        installed_at=now,
+                        revoked_at=None,
+                    ),
+                    Installation(
+                        slack_team_id="T_TEST",
+                        amw_tenant_id="tenant-test",
+                        installed_at=now,
+                        revoked_at=None,
+                    ),
+                ]
+            )
+
     yield session_factory
     await engine.dispose()
 
@@ -146,7 +171,7 @@ async def factory() -> Any:
 def settings() -> HubSettings:
     """Hub settings for testing."""
     from slack_hub.settings import ChannelRule, WorkerBot
-    
+
     return HubSettings(
         slack_signing_secret="test-secret",
         hub_self_bot_id="B123",
@@ -159,7 +184,11 @@ def settings() -> HubSettings:
             "C_TEAM_B_1": ChannelRule(org_id="T_TEAM_B", slack_connect=True, bots=["worker-1"]),
         },
         hub_worker_bots={
-            "worker-1": WorkerBot(slack_bot_id="B_WORKER_1", requires_approval=False, token_env="TEST_BOT_TOKEN"),
+            "worker-1": WorkerBot(
+                slack_bot_id="B_WORKER_1",
+                requires_approval=False,
+                token_env="TEST_BOT_TOKEN",
+            ),
         },
         hub_allowed_requesters={
             "T123": ["*"],
@@ -220,7 +249,7 @@ async def test_3_second_ack_events(
     fixed_clock: FixedClock,
 ) -> None:
     """Test that /slack/events returns 200 within 3s even with slow gateway.
-    
+
     Blocker #1: Prove ack goes out before dispatch finishes.
     """
     slow_limiter = SlowGatewayLimiter()
@@ -257,7 +286,9 @@ async def test_3_second_ack_events(
     signature = sign_slack_request(settings.slack_signing_secret, timestamp, body)
 
     # Time the request using async client
-    async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with httpx.AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
         start = time.time()
         response = await client.post(
             "/slack/events",
@@ -273,10 +304,10 @@ async def test_3_second_ack_events(
         # Must return 200 within 3s (should be nearly instant)
         assert response.status_code == 200
         assert elapsed < 3.0, f"Response took {elapsed}s, must be <3s"
-    
+
     # Give background task time to complete (it takes 7s total)
     await asyncio.sleep(8.0)
-    
+
     # Verify event was eventually processed
     async with factory() as session:
         event = await session.scalar(
@@ -295,7 +326,7 @@ async def test_3_second_ack_interactions(
     fixed_clock: FixedClock,
 ) -> None:
     """Test that /slack/interactions returns 200 within 3s.
-    
+
     Blocker #1: Interaction endpoint must also ack fast.
     """
     # Create a task first
@@ -310,7 +341,7 @@ async def test_3_second_ack_interactions(
                 requester_user_id="U123",
             )
             session.add(task)
-    
+
     deps = AppDeps(
         settings=settings,
         session_factory=factory,
@@ -336,12 +367,14 @@ async def test_3_second_ack_interactions(
         ],
     }
     payload_json = json.dumps(payload_dict)
-    body = f"payload={payload_json}".encode("utf-8")
+    body = f"payload={payload_json}".encode()
     timestamp = str(int(time.time()))
     signature = sign_slack_request(settings.slack_signing_secret, timestamp, body)
 
     # Time the request using async client
-    async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with httpx.AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
         start = time.time()
         response = await client.post(
             "/slack/interactions",
@@ -366,14 +399,14 @@ async def test_approve_deny_end_to_end(
     fixed_clock: FixedClock,
 ) -> None:
     """Test approve and deny interaction handlers end-to-end.
-    
+
     Blocker #2: Block values carry only task_id, look up task server-side.
     """
     # Create a task with explicit tenancy
     async with factory() as session:
         async with session.begin():
             from slack_hub.approvals import open_approval
-            
+
             task = make_task(
                 "task-456",
                 "T123",
@@ -385,7 +418,7 @@ async def test_approve_deny_end_to_end(
             )
             session.add(task)
             await session.flush()
-            
+
             # Create a pending approval for the task
             await open_approval(
                 session,
@@ -396,11 +429,11 @@ async def test_approve_deny_end_to_end(
                 actor_type="system",
                 actor_id="test",
             )
-    
+
     # Create mock permits that returns proper permit IDs
     permits_mock = AsyncMock()
     permits_mock.create_for_task.return_value = "permit-123"
-    
+
     deps = AppDeps(
         settings=settings,
         session_factory=factory,
@@ -420,11 +453,13 @@ async def test_approve_deny_end_to_end(
         "user": {"id": "U999"},
         "actions": [{"action_id": "approve", "value": "task-456"}],
     }
-    approve_body = f"payload={json.dumps(approve_payload)}".encode("utf-8")
+    approve_body = f"payload={json.dumps(approve_payload)}".encode()
     timestamp = str(int(time.time()))
     signature = sign_slack_request(settings.slack_signing_secret, timestamp, approve_body)
 
-    async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with httpx.AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
         response = await client.post(
             "/slack/interactions",
             content=approve_body,
@@ -435,11 +470,11 @@ async def test_approve_deny_end_to_end(
             },
         )
         assert response.status_code == 200
-    
+
     # Wait for background tasks to complete
     while deps.background_tasks:
         await asyncio.gather(*deps.background_tasks, return_exceptions=True)
-    
+
     # Verify task was approved (transitions to queued)
     async with factory() as session:
         task = await session.scalar(select(Task).where(Task.task_id == "task-456"))
@@ -451,7 +486,7 @@ async def test_approve_deny_end_to_end(
     async with factory() as session:
         async with session.begin():
             from slack_hub.approvals import open_approval
-            
+
             task2 = make_task(
                 "task-789",
                 "T123",
@@ -463,7 +498,7 @@ async def test_approve_deny_end_to_end(
             )
             session.add(task2)
             await session.flush()
-            
+
             # Create a pending approval for the task
             await open_approval(
                 session,
@@ -482,11 +517,13 @@ async def test_approve_deny_end_to_end(
         "user": {"id": "U888"},
         "actions": [{"action_id": "deny", "value": "task-789"}],
     }
-    deny_body = f"payload={json.dumps(deny_payload)}".encode("utf-8")
+    deny_body = f"payload={json.dumps(deny_payload)}".encode()
     timestamp = str(int(time.time()))
     signature = sign_slack_request(settings.slack_signing_secret, timestamp, deny_body)
 
-    async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with httpx.AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
         response = await client.post(
             "/slack/interactions",
             content=deny_body,
@@ -497,11 +534,11 @@ async def test_approve_deny_end_to_end(
             },
         )
         assert response.status_code == 200
-    
+
     # Wait for background tasks to complete
     while deps.background_tasks:
         await asyncio.gather(*deps.background_tasks, return_exceptions=True)
-    
+
     # Verify task was denied
     async with factory() as session:
         task = await session.scalar(select(Task).where(Task.task_id == "task-789"))
@@ -517,7 +554,7 @@ async def test_dedup_by_team_and_event_id(
     fixed_clock: FixedClock,
 ) -> None:
     """Test dedup key is (team_id, event_id), not global event_id.
-    
+
     Blocker #3: Same event_id from different teams should both be processed.
     Read X-Slack-Retry-Num and X-Slack-Retry-Reason, ack retries without reprocessing.
     """
@@ -550,7 +587,9 @@ async def test_dedup_by_team_and_event_id(
     timestamp = str(int(time.time()))
     signature_a = sign_slack_request(settings.slack_signing_secret, timestamp, body_a)
 
-    async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with httpx.AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
         response_a = await client.post(
             "/slack/events",
             content=body_a,
@@ -561,7 +600,7 @@ async def test_dedup_by_team_and_event_id(
             },
         )
         assert response_a.status_code == 200
-    
+
     await asyncio.sleep(0.5)
 
     # Send event from team B with SAME event_id
@@ -581,7 +620,9 @@ async def test_dedup_by_team_and_event_id(
     timestamp_b = str(int(time.time()))
     signature_b = sign_slack_request(settings.slack_signing_secret, timestamp_b, body_b)
 
-    async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with httpx.AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
         response_b = await client.post(
             "/slack/events",
             content=body_b,
@@ -592,7 +633,7 @@ async def test_dedup_by_team_and_event_id(
             },
         )
         assert response_b.status_code == 200
-    
+
     await asyncio.sleep(0.5)
 
     # Verify both events were processed (different team_ids)
@@ -612,8 +653,10 @@ async def test_dedup_by_team_and_event_id(
         assert event_a is not None
         assert event_b is not None
 
-    # Test retry handling: send same event again with retry headers
-        async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        # Test retry handling: send same event again with retry headers
+        async with httpx.AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as client:
             response_retry = await client.post(
                 "/slack/events",
                 content=body_a,
@@ -630,15 +673,17 @@ async def test_dedup_by_team_and_event_id(
                 },
             )
             assert response_retry.status_code == 200
-    
+
     # Should not create duplicate InboundEvent
     async with factory() as session:
-        events = list(await session.scalars(
-            select(InboundEvent).where(
-                InboundEvent.team_id == "T_TEAM_A",
-                InboundEvent.event_id == "Ev_SAME_ID",
+        events = list(
+            await session.scalars(
+                select(InboundEvent).where(
+                    InboundEvent.team_id == "T_TEAM_A",
+                    InboundEvent.event_id == "Ev_SAME_ID",
+                )
             )
-        ))
+        )
         assert len(events) == 1  # Still only one
 
 
@@ -649,7 +694,7 @@ async def test_interaction_safety(
     fixed_clock: FixedClock,
 ) -> None:
     """Test interaction safety: forged, malformed, other-tenant task_id rejected.
-    
+
     Blocker #4: Verify no state change and no gateway call on bad input.
     Assert private_metadata is never used for authority.
     """
@@ -657,7 +702,7 @@ async def test_interaction_safety(
     async with factory() as session:
         async with session.begin():
             from slack_hub.approvals import open_approval
-            
+
             task = make_task(
                 "task-secret",
                 "T_TEAM_A",
@@ -669,7 +714,7 @@ async def test_interaction_safety(
             )
             session.add(task)
             await session.flush()
-            
+
             # Create a pending approval for the task
             await open_approval(
                 session,
@@ -680,11 +725,11 @@ async def test_interaction_safety(
                 actor_type="system",
                 actor_id="test",
             )
-    
+
     mock_limiter = AsyncMock()
     permits_mock = AsyncMock()
     permits_mock.create_for_task.return_value = "permit-123"
-    
+
     deps = AppDeps(
         settings=settings,
         session_factory=factory,
@@ -704,11 +749,13 @@ async def test_interaction_safety(
         "user": {"id": "U_EVIL"},
         "actions": [{"action_id": "approve", "value": "task-secret"}],
     }
-    forged_body = f"payload={json.dumps(forged_payload)}".encode("utf-8")
+    forged_body = f"payload={json.dumps(forged_payload)}".encode()
     timestamp = str(int(time.time()))
     signature = sign_slack_request(settings.slack_signing_secret, timestamp, forged_body)
 
-    async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with httpx.AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
         response = await client.post(
             "/slack/interactions",
             content=forged_body,
@@ -720,18 +767,18 @@ async def test_interaction_safety(
         )
         # Should return 200 but reject the action
         assert response.status_code == 200
-    
+
     # Wait for background tasks to complete
     while deps.background_tasks:
         await asyncio.gather(*deps.background_tasks, return_exceptions=True)
-    
+
     # Verify task was NOT approved
     async with factory() as session:
         task = await session.scalar(select(Task).where(Task.task_id == "task-secret"))
         assert task is not None
         assert task.state == "pending_approval"  # Unchanged
         assert task.approved_by_user_id is None
-    
+
     # Verify no gateway call was made
     mock_limiter.try_acquire.assert_not_called()
 
@@ -742,11 +789,13 @@ async def test_interaction_safety(
         "user": {"id": "U_A"},
         "actions": [{"action_id": "approve", "value": "not-a-real-task"}],
     }
-    malformed_body = f"payload={json.dumps(malformed_payload)}".encode("utf-8")
+    malformed_body = f"payload={json.dumps(malformed_payload)}".encode()
     timestamp = str(int(time.time()))
     signature = sign_slack_request(settings.slack_signing_secret, timestamp, malformed_body)
 
-    async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with httpx.AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
         response = await client.post(
             "/slack/interactions",
             content=malformed_body,
@@ -757,11 +806,11 @@ async def test_interaction_safety(
             },
         )
         assert response.status_code == 200
-    
+
     # Wait for background tasks to complete
     while deps.background_tasks:
         await asyncio.gather(*deps.background_tasks, return_exceptions=True)
-    
+
     # Verify task was still NOT approved
     async with factory() as session:
         task = await session.scalar(select(Task).where(Task.task_id == "task-secret"))
@@ -769,17 +818,27 @@ async def test_interaction_safety(
         assert task.state == "pending_approval"
 
     # Test 3: Verify private_metadata is never used for authority
-    # (This is a code review check - interactions.py should never read private_metadata)
+    # (This is a code review check - interactions.py should never
+    # read private_metadata)
     import ast
-    with open("/agent/repos/agent-middleware/integrations/slack-hub/src/slack_hub/slack/interactions.py") as f:
+
+    interactions_path = (
+        "/agent/repos/agent-middleware/integrations/slack-hub/src/slack_hub/slack/interactions.py"
+    )
+    with open(interactions_path) as f:
         tree = ast.parse(f.read())
-        # Check that private_metadata is never accessed as a dictionary key or attribute
+        # Check that private_metadata is never accessed as a dictionary
+        # key or attribute
         for node in ast.walk(tree):
             if isinstance(node, ast.Subscript):
                 if isinstance(node.slice, ast.Constant) and node.slice.value == "private_metadata":
-                    raise AssertionError("interactions.py must never use private_metadata for authority")
+                    raise AssertionError(
+                        "interactions.py must never use private_metadata for authority"
+                    )
             elif isinstance(node, ast.Attribute) and node.attr == "private_metadata":
-                raise AssertionError("interactions.py must never use private_metadata for authority")
+                raise AssertionError(
+                    "interactions.py must never use private_metadata for authority"
+                )
 
 
 @pytest.mark.asyncio
@@ -789,14 +848,14 @@ async def test_cross_tenant_isolation(
     fixed_clock: FixedClock,
 ) -> None:
     """Test cross-tenant HTTP isolation: team A cannot access team B task.
-    
+
     Blocker #5: HTTP test proving team A request cannot read or act on team B task.
     """
     # Create tasks for both teams with different tenants
     async with factory() as session:
         async with session.begin():
             from slack_hub.approvals import open_approval
-            
+
             task_a = make_task(
                 "task-team-a",
                 "T_TEAM_A",
@@ -818,7 +877,7 @@ async def test_cross_tenant_isolation(
             session.add(task_a)
             session.add(task_b)
             await session.flush()
-            
+
             # Create pending approvals for both tasks
             await open_approval(
                 session,
@@ -838,10 +897,10 @@ async def test_cross_tenant_isolation(
                 actor_type="system",
                 actor_id="test",
             )
-    
+
     permits_mock = AsyncMock()
     permits_mock.create_for_task.return_value = "permit-123"
-    
+
     deps = AppDeps(
         settings=settings,
         session_factory=factory,
@@ -859,13 +918,16 @@ async def test_cross_tenant_isolation(
         "type": "block_actions",
         "team": {"id": "T_TEAM_A"},  # Request from team A
         "user": {"id": "U_EVIL"},
-        "actions": [{"action_id": "approve", "value": "task-team-b"}],  # But accessing team B's task!
+        # But accessing team B's task!
+        "actions": [{"action_id": "approve", "value": "task-team-b"}],
     }
-    cross_body = f"payload={json.dumps(cross_tenant_payload)}".encode("utf-8")
+    cross_body = f"payload={json.dumps(cross_tenant_payload)}".encode()
     timestamp = str(int(time.time()))
     signature = sign_slack_request(settings.slack_signing_secret, timestamp, cross_body)
 
-    async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with httpx.AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
         response = await client.post(
             "/slack/interactions",
             content=cross_body,
@@ -876,18 +938,18 @@ async def test_cross_tenant_isolation(
             },
         )
         assert response.status_code == 200
-    
+
     # Wait for background tasks to complete
     while deps.background_tasks:
         await asyncio.gather(*deps.background_tasks, return_exceptions=True)
-    
+
     # Verify team B's task was NOT approved
     async with factory() as session:
         task_b = await session.scalar(select(Task).where(Task.task_id == "task-team-b"))
         assert task_b is not None
         assert task_b.state == "pending_approval"  # Unchanged
         # approved_by_user_id doesn't exist in schema yet
-    
+
     # Verify team A's task is also still pending (sanity check)
     async with factory() as session:
         task_a = await session.scalar(select(Task).where(Task.task_id == "task-team-a"))
@@ -901,11 +963,13 @@ async def test_cross_tenant_isolation(
         "user": {"id": "U_A"},
         "actions": [{"action_id": "approve", "value": "task-team-a"}],
     }
-    valid_body = f"payload={json.dumps(valid_payload)}".encode("utf-8")
+    valid_body = f"payload={json.dumps(valid_payload)}".encode()
     timestamp = str(int(time.time()))
     signature = sign_slack_request(settings.slack_signing_secret, timestamp, valid_body)
 
-    async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with httpx.AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
         response = await client.post(
             "/slack/interactions",
             content=valid_body,
@@ -916,24 +980,24 @@ async def test_cross_tenant_isolation(
             },
         )
         assert response.status_code == 200
-    
+
     # Wait for background tasks to complete
     while deps.background_tasks:
         await asyncio.gather(*deps.background_tasks, return_exceptions=True)
-    
+
     # Verify team A's task WAS approved (transitions to queued)
     async with factory() as session:
         task_a = await session.scalar(select(Task).where(Task.task_id == "task-team-a"))
         assert task_a is not None
         assert task_a.state == "queued"
         assert task_a.approved_by_user_id == "U_A"
-    
+
     # Verify team B's task is still unchanged
     async with factory() as session:
         task_b = await session.scalar(select(Task).where(Task.task_id == "task-team-b"))
         assert task_b is not None
         assert task_b.state == "pending_approval"
-    
+
     # Test case: Same slack_team_id but different amw_tenant_id should also be rejected
     async with factory() as session:
         async with session.begin():
@@ -947,18 +1011,20 @@ async def test_cross_tenant_isolation(
                 amw_tenant_id="tenant-other",  # Different tenant!
             )
             session.add(task_same_team_diff_tenant)
-    
+
     same_team_payload = {
         "type": "block_actions",
         "team": {"id": "T_TEAM_A"},
         "user": {"id": "U_A"},
         "actions": [{"action_id": "approve", "value": "task-same-team-diff-tenant"}],
     }
-    same_team_body = f"payload={json.dumps(same_team_payload)}".encode("utf-8")
+    same_team_body = f"payload={json.dumps(same_team_payload)}".encode()
     timestamp = str(int(time.time()))
     signature = sign_slack_request(settings.slack_signing_secret, timestamp, same_team_body)
-    
-    async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+
+    async with httpx.AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
         response = await client.post(
             "/slack/interactions",
             content=same_team_body,
@@ -969,11 +1035,13 @@ async def test_cross_tenant_isolation(
             },
         )
         assert response.status_code == 200
-    
+
     await asyncio.sleep(0.5)
-    
+
     # Verify task was NOT approved (tenant mismatch)
     async with factory() as session:
-        task = await session.scalar(select(Task).where(Task.task_id == "task-same-team-diff-tenant"))
+        task = await session.scalar(
+            select(Task).where(Task.task_id == "task-same-team-diff-tenant")
+        )
         assert task is not None
         assert task.state == "pending_approval"  # Unchanged

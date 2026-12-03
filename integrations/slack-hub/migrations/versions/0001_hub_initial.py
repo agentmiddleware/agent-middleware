@@ -42,7 +42,7 @@ def upgrade() -> None:
         sa.Column("installed_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("revoked_at", sa.DateTime(timezone=True), nullable=True),
     )
-    
+
     op.create_table(
         "tasks",
         sa.Column("task_id", sa.String(), primary_key=True),

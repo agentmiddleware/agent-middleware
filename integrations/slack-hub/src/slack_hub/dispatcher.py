@@ -9,10 +9,17 @@ from __future__ import annotations
 import asyncio
 import random
 from decimal import Decimal
+from typing import TYPE_CHECKING
 
 import structlog
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from slack_hub.limits import Limiter
+    from slack_hub.permits import PermitPort
 
 from slack_hub.approvals import expire_due
 from slack_hub.audit import append_audit
@@ -432,14 +439,7 @@ class Dispatcher:
                         task.thread_ts = ts
 
 
-from typing import TYPE_CHECKING
-
 if TYPE_CHECKING:
-    from sqlalchemy.ext.asyncio import async_sessionmaker
-
-    from slack_hub.limits import Limiter
-    from slack_hub.permits import PermitPort
-
     AnySessionFactory = async_sessionmaker  # type: ignore[misc]
     AnyLimiter = Limiter
     AnyPermit = PermitPort

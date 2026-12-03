@@ -161,7 +161,7 @@ async def test_api_rejects_body_supplied_tenant(hub) -> None:
     response = await hub.client.post("/v1/tasks", headers=headers, json=body_with_team)
     assert response.status_code == 422
     assert "cannot be supplied" in response.json()["error"]["message"]
-    
+
     body_with_tenant = {
         "amw_tenant_id": "tenant-evil",
         "org_id": "T_TEST",
@@ -195,12 +195,13 @@ async def test_worker_event_cannot_create_task(hub) -> None:
     from tests.hub.conftest import signed_slack
 
     response = await hub.client.post("/slack/events", content=raw, headers=signed_slack(raw))
-    
+
     # Wait for background tasks
     import asyncio
+
     while hub.deps.background_tasks:
         await asyncio.gather(*hub.deps.background_tasks, return_exceptions=True)
-    
+
     assert response.status_code == 200
     assert response.json()["ok"] is True
     # Check that no task was created (worker dispatch was blocked)

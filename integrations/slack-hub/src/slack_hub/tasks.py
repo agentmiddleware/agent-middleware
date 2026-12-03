@@ -122,7 +122,7 @@ async def load_task(
     amw_tenant_id: str | None = None,
 ) -> Task:
     """Load task with optional tenancy filtering.
-    
+
     When slack_team_id and amw_tenant_id are provided, enforces tenancy isolation.
     """
     query = select(Task).where(Task.task_id == task_id)
@@ -131,7 +131,7 @@ async def load_task(
     if amw_tenant_id is not None:
         query = query.where(Task.amw_tenant_id == amw_tenant_id)
     query = query.options(selectinload(Task.turns))
-    
+
     task = await session.scalar(query)
     if task is None:
         raise HubError("task_not_found", detail="task not found", details={"task_id": task_id})

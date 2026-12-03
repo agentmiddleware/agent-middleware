@@ -62,26 +62,26 @@ async def handle_event_callback(
     retry_num: str | None,
 ) -> dict[str, Any]:
     """Apply one signed event_callback body. Inserts the dedupe row first.
-    
+
     Dedup key is (team_id, event_id) scoped to team.
     """
     # Extract event_id from payload root (Slack's event_callback format)
     if retry_num:
         log.info("slack_retry", retry_num=retry_num, event_id=payload.get("event_id"))
-    
+
     event_id = str(payload.get("event_id") or "")
     if not event_id:
         raise HubError("validation_error", detail="event_id is required")
-    
+
     team_id_val = payload.get("team_id")
     team_id = str(team_id_val) if team_id_val else ""
     if not team_id:
         raise HubError("validation_error", detail="team_id is required")
-    
+
     event = payload.get("event")
     if not isinstance(event, dict):
         raise HubError("validation_error", detail="event object is required")
-    
+
     kind = str(event.get("type") or "event")
     row = InboundEvent(
         team_id=team_id,
@@ -166,15 +166,16 @@ async def handle_event_callback(
             row.outcome = "ignored"
             await _deny_audit(session, clock, None, "not_allowlisted", user_id or "unknown")
             return {"ok": True, "ignored": "not_allowlisted"}
-        
+
         from slack_hub.db import get_tenant_id
-        
+
         try:
             amw_tenant_id = await get_tenant_id(session, team_id)
         except HubError as exc:
             if exc.code == "installation_not_found":
                 row.outcome = "ignored"
                 import structlog
+
                 structlog.get_logger().warning(
                     "event_no_installation",
                     team_id=team_id,
@@ -182,7 +183,7 @@ async def handle_event_callback(
                 )
                 return {"ok": True, "ignored": "installation_not_found"}
             raise
-        
+
         outcome = await create_task(
             session,
             settings=settings,

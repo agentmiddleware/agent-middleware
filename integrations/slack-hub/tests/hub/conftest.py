@@ -95,38 +95,41 @@ async def hub(monkeypatch: pytest.MonkeyPatch):
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
     session_factory = make_session_factory(engine)
-    
+
     # Seed installations for test teams
     from slack_hub.db import Installation
+
     async with session_factory() as session:
         async with session.begin():
-            session.add_all([
-                Installation(
-                    slack_team_id="T_TEST",
-                    amw_tenant_id="tenant-test",
-                    installed_at=clock.now(),
-                    revoked_at=None,
-                ),
-                Installation(
-                    slack_team_id="T_TEAM_A",
-                    amw_tenant_id="tenant-a",
-                    installed_at=clock.now(),
-                    revoked_at=None,
-                ),
-                Installation(
-                    slack_team_id="T_TEAM_B",
-                    amw_tenant_id="tenant-b",
-                    installed_at=clock.now(),
-                    revoked_at=None,
-                ),
-                Installation(
-                    slack_team_id="T123",
-                    amw_tenant_id="tenant-123",
-                    installed_at=clock.now(),
-                    revoked_at=None,
-                ),
-            ])
-    
+            session.add_all(
+                [
+                    Installation(
+                        slack_team_id="T_TEST",
+                        amw_tenant_id="tenant-test",
+                        installed_at=clock.now(),
+                        revoked_at=None,
+                    ),
+                    Installation(
+                        slack_team_id="T_TEAM_A",
+                        amw_tenant_id="tenant-a",
+                        installed_at=clock.now(),
+                        revoked_at=None,
+                    ),
+                    Installation(
+                        slack_team_id="T_TEAM_B",
+                        amw_tenant_id="tenant-b",
+                        installed_at=clock.now(),
+                        revoked_at=None,
+                    ),
+                    Installation(
+                        slack_team_id="T123",
+                        amw_tenant_id="tenant-123",
+                        installed_at=clock.now(),
+                        revoked_at=None,
+                    ),
+                ]
+            )
+
     provider = FakeProvider()
     transcript = FakeSlackTranscript()
     permits = FakePermitClient()
@@ -158,6 +161,7 @@ async def hub(monkeypatch: pytest.MonkeyPatch):
         )
     # Wait for background tasks before disposing engine
     import asyncio
+
     while deps.background_tasks:
         await asyncio.gather(*deps.background_tasks, return_exceptions=True)
     await engine.dispose()

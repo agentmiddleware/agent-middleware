@@ -113,11 +113,12 @@ async def test_url_verification_and_bad_signature(hub) -> None:
 
 async def test_dedupe_creates_one_task(hub) -> None:
     import asyncio
+
     payload = load_json("slack_event_app_mention.json")
     raw = json.dumps(payload).encode()
     headers = signed_slack(raw)
     first = await hub.client.post("/slack/events", content=raw, headers=headers)
-    
+
     # Wait for background task to complete
     while hub.deps.background_tasks:
         results = await asyncio.gather(*hub.deps.background_tasks, return_exceptions=True)
@@ -125,8 +126,9 @@ async def test_dedupe_creates_one_task(hub) -> None:
             if isinstance(r, Exception):
                 print(f"DEBUG background task exception: {r}")
                 import traceback
+
                 traceback.print_exception(type(r), r, r.__traceback__)
-    
+
     second = await hub.client.post(
         "/slack/events",
         content=raw,
@@ -136,7 +138,7 @@ async def test_dedupe_creates_one_task(hub) -> None:
     assert first.json()["ok"] is True
     assert second.status_code == 200
     assert second.json()["ok"] is True
-    
+
     async with hub.factory() as session:
         count = await session.scalar(select(func.count()).select_from(Task))
         duplicate = await session.scalar(

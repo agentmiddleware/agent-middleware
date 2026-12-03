@@ -285,8 +285,9 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
             )
             # Check if already processed using (team_id, event_id) key
             async with deps.session_factory() as session:
-                from slack_hub.db import InboundEvent
                 from sqlalchemy import select
+
+                from slack_hub.db import InboundEvent
 
                 existing = await session.scalar(
                     select(InboundEvent).where(
@@ -317,14 +318,14 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
         raw = await request.json()
         if not isinstance(raw, dict):
             raise HubError("validation_error", detail="JSON object required")
-        
+
         # Reject any attempt to supply tenant fields - they must be derived from auth
         if "slack_team_id" in raw or "amw_tenant_id" in raw:
             raise HubError(
                 "validation_error",
                 detail="slack_team_id and amw_tenant_id cannot be supplied in request body",
             )
-        
+
         required = [
             "org_id",
             "channel_id",
@@ -339,17 +340,18 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
             raise HubError(
                 "validation_error", detail="missing fields", details={"missing": missing}
             )
-        
+
         # Derive tenant from authenticated caller's verified installation
         # org_id maps to slack_team_id (they're the same for now)
         org_id = str(raw["org_id"])
         slack_team_id = org_id
-        
+
         async with deps.session_factory() as session:
             async with session.begin():
                 from slack_hub.db import get_tenant_id
+
                 amw_tenant_id = await get_tenant_id(session, slack_team_id)
-                
+
                 outcome = await create_task(
                     session,
                     settings=deps.settings,
@@ -623,12 +625,12 @@ def _alembic_head() -> str | None:
 def _track_background_task(deps: AppDeps, task: asyncio.Task[Any]) -> None:
     """Track a background task with strong reference and exception logging."""
     deps.background_tasks.add(task)
-    
+
     def _done_callback(t: asyncio.Task[Any]) -> None:
         deps.background_tasks.discard(t)
         if not t.cancelled() and (exc := t.exception()):
             log.exception("background_task_failed", exc_info=exc)
-    
+
     task.add_done_callback(_done_callback)
 
 

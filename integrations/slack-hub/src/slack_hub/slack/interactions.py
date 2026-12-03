@@ -6,7 +6,7 @@ Never use private_metadata for authority - all state from DB scoped to team.
 
 from __future__ import annotations
 
-from typing import Any, Protocol
+from typing import Any
 
 import structlog
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -39,12 +39,16 @@ async def handle_interaction(
     if action_type != "block_actions":
         return {"ok": True, "ignored": "not_block_actions"}
 
-    team_id_val = payload.get("team", {}).get("id") if isinstance(payload.get("team"), dict) else None
+    team_id_val = (
+        payload.get("team", {}).get("id") if isinstance(payload.get("team"), dict) else None
+    )
     team_id = str(team_id_val) if team_id_val else ""
     if not team_id:
         raise HubError("validation_error", detail="team.id is required")
 
-    user_id_val = payload.get("user", {}).get("id") if isinstance(payload.get("user"), dict) else None
+    user_id_val = (
+        payload.get("user", {}).get("id") if isinstance(payload.get("user"), dict) else None
+    )
     user_id = str(user_id_val) if user_id_val else ""
     if not user_id:
         raise HubError("validation_error", detail="user.id is required")
@@ -68,7 +72,7 @@ async def handle_interaction(
     # Load task scoped to (team_id, tenant_id)
     # Tenancy key is (slack_team_id, amw_tenant_id)
     from slack_hub.db import get_tenant_id
-    
+
     # Look up tenant from verified installation
     try:
         amw_tenant_id = await get_tenant_id(session, team_id)
@@ -85,7 +89,7 @@ async def handle_interaction(
                 "text": "This workspace is not installed. Please reinstall the app.",
             }
         raise
-    
+
     # Load task with tenancy filtering
     try:
         task = await load_task(session, task_id, slack_team_id=team_id, amw_tenant_id=amw_tenant_id)
@@ -99,7 +103,7 @@ async def handle_interaction(
             )
             return {"ok": True, "ignored": "task_not_found"}
         raise
-    
+
     # If we reach here, the task exists and belongs to this (slack_team_id, amw_tenant_id)
 
     # Handle approve/deny

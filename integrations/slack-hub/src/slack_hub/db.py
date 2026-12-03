@@ -18,8 +18,8 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
-    PrimaryKeyConstraint,
     Numeric,
+    PrimaryKeyConstraint,
     String,
     Text,
     event,
@@ -66,10 +66,11 @@ def _in_clause(column: str, values: tuple[str, ...]) -> str:
 
 class Installation(Base):
     """Verified Slack workspace installations.
-    
+
     Maps slack_team_id to amw_tenant_id for tenancy isolation.
     Only active installations (revoked_at IS NULL) are valid.
     """
+
     __tablename__ = "installations"
 
     slack_team_id: Mapped[str] = mapped_column(String, primary_key=True)
@@ -319,12 +320,13 @@ def money(value: Decimal | int | str | float) -> Decimal:
 
 async def get_tenant_id(session: AsyncSession, slack_team_id: str) -> str:
     """Look up amw_tenant_id for a verified slack_team_id.
-    
+
     Raises HubError('installation_not_found') when no active installation exists.
     """
     from sqlalchemy import select
+
     from slack_hub.hub_errors import HubError
-    
+
     stmt = select(Installation.amw_tenant_id).where(
         Installation.slack_team_id == slack_team_id,
         Installation.revoked_at.is_(None),

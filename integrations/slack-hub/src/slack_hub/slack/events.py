@@ -65,22 +65,22 @@ async def handle_event_callback(
     
     Dedup key is (team_id, event_id) scoped to team.
     """
-    # Extract event_id from the event object (not from payload root)
-    event = payload.get("event")
-    if not isinstance(event, dict):
-        raise HubError("validation_error", detail="event object is required")
+    # Extract event_id from payload root (Slack's event_callback format)
+    if retry_num:
+        log.info("slack_retry", retry_num=retry_num, event_id=payload.get("event_id"))
     
-    event_id = str(event.get("event_id") or "")
+    event_id = str(payload.get("event_id") or "")
     if not event_id:
-        raise HubError("validation_error", detail="event.event_id is required")
+        raise HubError("validation_error", detail="event_id is required")
     
     team_id_val = payload.get("team_id")
     team_id = str(team_id_val) if team_id_val else ""
     if not team_id:
         raise HubError("validation_error", detail="team_id is required")
     
-    if retry_num:
-        log.info("slack_retry", retry_num=retry_num, team_id=team_id, event_id=event_id)
+    event = payload.get("event")
+    if not isinstance(event, dict):
+        raise HubError("validation_error", detail="event object is required")
     
     kind = str(event.get("type") or "event")
     row = InboundEvent(

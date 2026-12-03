@@ -54,9 +54,11 @@ def hub_settings() -> HubSettings:
         },
         hub_fallback_keys={"hub-test": "HUB_FALLBACK_SECRET_TEST"},
         hub_fallback_base_url="https://partner.example.com",
+        slack_hub_base_url="https://test.example.com",
         hub_provider="fake",
         hub_limiter="fixture",
         hub_run_dispatcher=False,
+        hub_default_budget_credits=100,
         amw_issuer_wallet_id="wal_test_issuer",
     )
 

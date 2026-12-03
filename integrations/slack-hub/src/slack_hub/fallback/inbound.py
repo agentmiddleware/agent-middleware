@@ -58,15 +58,25 @@ async def handle_fallback(
     )
     assert nonce is not None
     assert idempotency_key is not None
-    digest = body_sha256(raw_body)
 
-    # Extract tenant from task payload to compute scoped HMAC
-    # We need to parse the body to get task_id, then look up its tenant
+    # Parse and validate body FIRST (before nonce or idempotency checks)
     try:
         payload = json.loads(raw_body.decode("utf-8"))
     except json.JSONDecodeError as exc:
         raise HubError("validation_error", detail="fallback body is not JSON") from exc
 
+    # Validate kind early - must be worker_turn (reject before computing HMAC or checking nonce)
+    if not isinstance(payload, dict) or payload.get("kind") != "worker_turn":
+        status, body = _error(
+            HubError(
+                "worker_dispatch_forbidden",
+                detail="fallback delivery cannot create a task or a dispatch",
+            )
+        )
+        return status, body
+
+    # Now that we know kind is valid, extract task_id and compute HMAC
+    digest = body_sha256(raw_body)
     task_id = payload.get("task_id")
     if not isinstance(task_id, str):
         raise HubError("validation_error", detail="task_id is required")
@@ -82,6 +92,7 @@ async def handle_fallback(
         secret=settings.hub_idempotency_hmac_key,
     )
 
+    # Check idempotency
     stored = await session.get(FallbackIdempotency, idempotency_hmac)
     if stored is not None:
         if stored.body_hash != digest:
@@ -89,23 +100,14 @@ async def handle_fallback(
                 "idempotency_conflict",
                 detail="fallback idempotency key was reused with a different body",
             )
+        # Remember nonce to prevent replay
         await _remember_nonce(session, nonce, now, settings.hub_slack_replay_window_seconds)
         return stored.status_code, json.loads(stored.response_json)
 
+    # Remember nonce to prevent replay
     await _remember_nonce(session, nonce, now, settings.hub_slack_replay_window_seconds)
 
-    # Payload already parsed above, validate kind
-    if not isinstance(payload, dict) or payload.get("kind") != "worker_turn":
-        status, body = _error(
-            HubError(
-                "worker_dispatch_forbidden",
-                detail="fallback delivery cannot create a task or a dispatch",
-            )
-        )
-        await _store(session, idempotency_hmac, digest, status, body, now)
-        return status, body
-
-    # task already looked up above, now validate other fields
+    # Validate other fields
     content = payload.get("content")
     actor_id = payload.get("actor_id")
     final = bool(payload.get("final"))

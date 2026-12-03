@@ -322,15 +322,18 @@ async def test_unknown_team_idempotent_retry(hub) -> None:
 
 async def test_v1_rejects_org_id_in_body(hub) -> None:
     """POST /v1/tasks must reject org_id in request body with 422."""
+    import hashlib
+
     from slack_hub.db import ApiToken, Installation
 
     # Set up an API token and installation
+    token_plain = "tok_v1_test"
     async with hub.factory() as session:
         async with session.begin():
             token = ApiToken(
                 id="tok_v1_test",
                 amw_tenant_id="tenant_v1_test",
-                token_sha256="hash_v1_test",
+                token_sha256=hashlib.sha256(token_plain.encode()).hexdigest(),
                 created_at=hub.deps.clock.now(),
                 revoked_at=None,
             )
@@ -356,7 +359,7 @@ async def test_v1_rejects_org_id_in_body(hub) -> None:
             "org_id": "should_be_rejected",
         },
         headers={
-            "Authorization": "Bearer tok_v1_test",
+            "Authorization": f"Bearer {token_plain}",
             "idempotency-key": "test-org-id-reject",
         },
     )

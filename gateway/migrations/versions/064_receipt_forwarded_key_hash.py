@@ -41,6 +41,17 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     bind = op.get_bind()
+    if bind.dialect.name == "postgresql":
+        # INSERT/UPDATE/DELETE take ROW EXCLUSIVE. Lock both tables before the
+        # populated-column scan so a writer cannot commit provenance between
+        # the count and the drop. SHARE ROW EXCLUSIVE is the same class 027
+        # and 057 use; it is acquired first, as 042 locks before its evidence
+        # scan. SQLite behavior is unchanged.
+        bind.execute(
+            sa.text(
+                "LOCK TABLE receipts, mcp_dispatch_attempts IN SHARE ROW EXCLUSIVE MODE"
+            )
+        )
     reasons: list[str] = []
     if RECEIPT_COLUMN in _columns("receipts"):
         signed = bind.execute(

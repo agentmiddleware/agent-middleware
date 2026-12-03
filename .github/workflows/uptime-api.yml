@@ -21,85 +21,147 @@ jobs:
         id: health
         run: |
           echo "Checking https://api.agentmiddleware.dev/health"
-          
-          START_MS=$(date +%s%3N)
-          RESPONSE=$(curl -s -w "\n%{http_code}" --max-time 10 --retry 1 --retry-delay 20 https://api.agentmiddleware.dev/health)
-          END_MS=$(date +%s%3N)
-          
-          HTTP_CODE=$(echo "$RESPONSE" | tail -n1)
-          BODY=$(echo "$RESPONSE" | head -n-1)
-          LATENCY_MS=$((END_MS - START_MS))
-          
-          echo "latency_ms=$LATENCY_MS" >> $GITHUB_OUTPUT
-          echo "http_code=$HTTP_CODE" >> $GITHUB_OUTPUT
-          
-          echo "### /health" >> $GITHUB_STEP_SUMMARY
-          echo "- Status: $HTTP_CODE" >> $GITHUB_STEP_SUMMARY
-          echo "- Latency: ${LATENCY_MS}ms" >> $GITHUB_STEP_SUMMARY
-          echo '```json' >> $GITHUB_STEP_SUMMARY
-          echo "$BODY" | jq . >> $GITHUB_STEP_SUMMARY
-          echo '```' >> $GITHUB_STEP_SUMMARY
-          
-          if [ "$HTTP_CODE" != "200" ]; then
-            echo "::error::Health endpoint returned HTTP $HTTP_CODE (latency: ${LATENCY_MS}ms)"
-            echo "Response body: $BODY"
-            exit 1
+
+          # Curl's built-in retry appends every attempt's body to stdout and cannot reset it.
+          # Judge each attempt from its own file instead (one retry, two attempts).
+          URL="https://api.agentmiddleware.dev/health"
+          WORKDIR=$(mktemp -d)
+          trap 'rm -rf "$WORKDIR"' EXIT
+
+          ATTEMPT=1
+          MAX_ATTEMPTS=2
+          PASS=0
+          while [ "$ATTEMPT" -le "$MAX_ATTEMPTS" ]; do
+            BODY_FILE=$(mktemp "${WORKDIR}/body.XXXXXX")
+            CODE_FILE=$(mktemp "${WORKDIR}/code.XXXXXX")
+
+            START_MS=$(date +%s%3N)
+            curl -sS --max-time 10 -o "$BODY_FILE" -w '%{http_code}' "$URL" > "$CODE_FILE" || true
+            END_MS=$(date +%s%3N)
+
+            HTTP_CODE=$(tr -d '[:space:]' < "$CODE_FILE")
+            if [ -z "$HTTP_CODE" ]; then
+              HTTP_CODE="000"
+            fi
+            LATENCY_MS=$((END_MS - START_MS))
+            STATUS=$(jq -r '.status // empty' "$BODY_FILE" 2>/dev/null || true)
+
+            if [ "$HTTP_CODE" = "200" ] && [ "$STATUS" = "healthy" ]; then
+              PASS=1
+              break
+            fi
+
+            if [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ]; then
+              echo "Attempt ${ATTEMPT} failed (HTTP ${HTTP_CODE}, status '${STATUS:-empty}'); retrying in 20 seconds"
+              sleep 20
+            fi
+            ATTEMPT=$((ATTEMPT + 1))
+          done
+
+          BODY=$(cat "$BODY_FILE")
+
+          echo "latency_ms=$LATENCY_MS" >> "$GITHUB_OUTPUT"
+          echo "http_code=$HTTP_CODE" >> "$GITHUB_OUTPUT"
+
+          echo "### /health" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Status: $HTTP_CODE" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Latency: ${LATENCY_MS}ms" >> "$GITHUB_STEP_SUMMARY"
+          echo '```json' >> "$GITHUB_STEP_SUMMARY"
+          if ! jq . "$BODY_FILE" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null; then
+            cat "$BODY_FILE" >> "$GITHUB_STEP_SUMMARY"
           fi
-          
-          STATUS=$(echo "$BODY" | jq -r '.status // empty')
-          if [ "$STATUS" != "healthy" ]; then
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$PASS" -ne 1 ]; then
+            if [ "$HTTP_CODE" != "200" ]; then
+              echo "::error::Health endpoint returned HTTP $HTTP_CODE (latency: ${LATENCY_MS}ms)"
+              echo "Response body: $BODY"
+              exit 1
+            fi
+
             echo "::error::Health endpoint status is '$STATUS', expected 'healthy' (latency: ${LATENCY_MS}ms)"
             echo "Response body: $BODY"
             exit 1
           fi
-          
+
           echo "✅ Health endpoint OK (${LATENCY_MS}ms)"
 
       - name: Check /health/dependencies endpoint
         id: dependencies
         run: |
           echo "Checking https://api.agentmiddleware.dev/health/dependencies"
-          
-          START_MS=$(date +%s%3N)
-          RESPONSE=$(curl -s -w "\n%{http_code}" --max-time 10 --retry 1 --retry-delay 20 https://api.agentmiddleware.dev/health/dependencies)
-          END_MS=$(date +%s%3N)
-          
-          HTTP_CODE=$(echo "$RESPONSE" | tail -n1)
-          BODY=$(echo "$RESPONSE" | head -n-1)
-          LATENCY_MS=$((END_MS - START_MS))
-          
-          echo "latency_ms=$LATENCY_MS" >> $GITHUB_OUTPUT
-          echo "http_code=$HTTP_CODE" >> $GITHUB_OUTPUT
-          
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "### /health/dependencies" >> $GITHUB_STEP_SUMMARY
-          echo "- Status: $HTTP_CODE" >> $GITHUB_STEP_SUMMARY
-          echo "- Latency: ${LATENCY_MS}ms" >> $GITHUB_STEP_SUMMARY
-          echo '```json' >> $GITHUB_STEP_SUMMARY
-          echo "$BODY" | jq . >> $GITHUB_STEP_SUMMARY
-          echo '```' >> $GITHUB_STEP_SUMMARY
-          
-          if [ "$HTTP_CODE" != "200" ]; then
-            echo "::error::Dependencies endpoint returned HTTP $HTTP_CODE (latency: ${LATENCY_MS}ms)"
-            echo "Response body: $BODY"
-            exit 1
+
+          # Curl's built-in retry appends every attempt's body to stdout and cannot reset it.
+          # Judge each attempt from its own file instead (one retry, two attempts).
+          URL="https://api.agentmiddleware.dev/health/dependencies"
+          WORKDIR=$(mktemp -d)
+          trap 'rm -rf "$WORKDIR"' EXIT
+
+          ATTEMPT=1
+          MAX_ATTEMPTS=2
+          PASS=0
+          while [ "$ATTEMPT" -le "$MAX_ATTEMPTS" ]; do
+            BODY_FILE=$(mktemp "${WORKDIR}/body.XXXXXX")
+            CODE_FILE=$(mktemp "${WORKDIR}/code.XXXXXX")
+
+            START_MS=$(date +%s%3N)
+            curl -sS --max-time 10 -o "$BODY_FILE" -w '%{http_code}' "$URL" > "$CODE_FILE" || true
+            END_MS=$(date +%s%3N)
+
+            HTTP_CODE=$(tr -d '[:space:]' < "$CODE_FILE")
+            if [ -z "$HTTP_CODE" ]; then
+              HTTP_CODE="000"
+            fi
+            LATENCY_MS=$((END_MS - START_MS))
+            STATUS=$(jq -r '.status // empty' "$BODY_FILE" 2>/dev/null || true)
+            DEGRADED=$(jq -r '.runtime_degradation.degraded // false' "$BODY_FILE" 2>/dev/null || true)
+
+            if [ "$HTTP_CODE" = "200" ] && [ "$STATUS" = "healthy" ] && [ "$DEGRADED" != "true" ]; then
+              PASS=1
+              break
+            fi
+
+            if [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ]; then
+              echo "Attempt ${ATTEMPT} failed (HTTP ${HTTP_CODE}, status '${STATUS:-empty}', degraded '${DEGRADED:-empty}'); retrying in 20 seconds"
+              sleep 20
+            fi
+            ATTEMPT=$((ATTEMPT + 1))
+          done
+
+          BODY=$(cat "$BODY_FILE")
+
+          echo "latency_ms=$LATENCY_MS" >> "$GITHUB_OUTPUT"
+          echo "http_code=$HTTP_CODE" >> "$GITHUB_OUTPUT"
+
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "### /health/dependencies" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Status: $HTTP_CODE" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Latency: ${LATENCY_MS}ms" >> "$GITHUB_STEP_SUMMARY"
+          echo '```json' >> "$GITHUB_STEP_SUMMARY"
+          if ! jq . "$BODY_FILE" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null; then
+            cat "$BODY_FILE" >> "$GITHUB_STEP_SUMMARY"
           fi
-          
-          STATUS=$(echo "$BODY" | jq -r '.status // empty')
-          if [ "$STATUS" != "healthy" ]; then
-            echo "::error::Dependencies endpoint status is '$STATUS', expected 'healthy' (latency: ${LATENCY_MS}ms)"
-            echo "Response body: $BODY"
-            exit 1
-          fi
-          
-          DEGRADED=$(echo "$BODY" | jq -r '.runtime_degradation.degraded // false')
-          if [ "$DEGRADED" = "true" ]; then
-            REASONS=$(echo "$BODY" | jq -r '.runtime_degradation.reasons | join(", ")')
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$PASS" -ne 1 ]; then
+            if [ "$HTTP_CODE" != "200" ]; then
+              echo "::error::Dependencies endpoint returned HTTP $HTTP_CODE (latency: ${LATENCY_MS}ms)"
+              echo "Response body: $BODY"
+              exit 1
+            fi
+
+            if [ "$STATUS" != "healthy" ]; then
+              echo "::error::Dependencies endpoint status is '$STATUS', expected 'healthy' (latency: ${LATENCY_MS}ms)"
+              echo "Response body: $BODY"
+              exit 1
+            fi
+
+            REASONS=$(jq -r '.runtime_degradation.reasons | join(", ")' "$BODY_FILE" 2>/dev/null || true)
             echo "::error::Dependencies endpoint reports degraded runtime: $REASONS (latency: ${LATENCY_MS}ms)"
             echo "Response body: $BODY"
             exit 1
           fi
-          
+
           echo "✅ Dependencies endpoint OK (${LATENCY_MS}ms)"
 
       - name: Check TLS certificate expiry

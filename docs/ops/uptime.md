@@ -23,8 +23,9 @@ The uptime check performs the following validations:
    - Warns if expiry is within 21 days
 
 Each HTTP request is configured with:
-- 10-second timeout
-- 1 automatic retry after 20 seconds on failure
+- 10-second timeout per attempt
+- 1 retry after 20 seconds when an attempt fails its checks (2 attempts total)
+- each attempt checked on its own response, so a failed body is discarded before the retry
 
 ## Service Level Objective (SLO)
 
@@ -55,7 +56,7 @@ The check will execute immediately and results will appear in the workflow run s
 
 ## Interpreting Results
 
-- **Latency:** Reported for each endpoint in the step summary
+- **Latency:** Reported for each endpoint in the step summary, for the attempt that decided the check
 - **HTTP Status:** Included in error messages if non-200
 - **Response Body:** A snippet is included in error messages for debugging
 - **TLS Days:** Number of days until certificate expiry

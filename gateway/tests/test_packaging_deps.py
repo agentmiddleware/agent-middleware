@@ -19,7 +19,7 @@ from packaging.utils import canonicalize_name
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 #: Installed only to run the suite; never imported by `app/`.
-DEV_ONLY = {"pytest", "pytest-asyncio", "pytest-cov", "mypy"}
+DEV_ONLY = {"pytest", "pytest-asyncio", "pytest-cov", "hypothesis", "mypy"}
 
 
 def _requirements() -> list[Requirement]:

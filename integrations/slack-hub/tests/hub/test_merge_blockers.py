@@ -159,6 +159,8 @@ def make_task(
     """Helper to create a Task with all required fields."""
     return Task(
         task_id=task_id,
+        slack_team_id=kwargs.get("slack_team_id", org_id),
+        amw_tenant_id=kwargs.get("amw_tenant_id", "tenant-default"),
         org_id=org_id,
         channel_id=channel_id,
         state=state,

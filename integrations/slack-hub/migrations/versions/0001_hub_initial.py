@@ -38,6 +38,8 @@ def upgrade() -> None:
     op.create_table(
         "tasks",
         sa.Column("task_id", sa.String(), primary_key=True),
+        sa.Column("slack_team_id", sa.String(), nullable=False),
+        sa.Column("amw_tenant_id", sa.String(), nullable=False),
         sa.Column("org_id", sa.String(), nullable=False),
         sa.Column("channel_id", sa.String(), nullable=False),
         sa.Column("thread_ts", sa.String(), nullable=True),
@@ -47,6 +49,7 @@ def upgrade() -> None:
         sa.Column("input_text", sa.Text(), nullable=False),
         sa.Column("state", sa.String(), nullable=False),
         sa.Column("requires_approval", sa.Boolean(), nullable=False),
+        sa.Column("approved_by_user_id", sa.String(), nullable=True),
         sa.Column("budget_credits", sa.Numeric(18, 6), nullable=False),
         sa.Column("spent_credits", sa.Numeric(18, 6), nullable=False),
         sa.Column("max_turns", sa.Integer(), nullable=False),
@@ -63,6 +66,7 @@ def upgrade() -> None:
     )
     op.create_index("ix_tasks_state", "tasks", ["state"])
     op.create_index("ix_tasks_org_created", "tasks", ["org_id", "created_at"])
+    op.create_index("ix_tasks_tenancy", "tasks", ["slack_team_id", "amw_tenant_id"])
     op.create_index(
         "uq_tasks_channel_thread",
         "tasks",

@@ -70,6 +70,7 @@ class Task(Base):
         CheckConstraint(_in_clause("state", TASK_STATES), name="ck_tasks_state"),
         Index("ix_tasks_state", "state"),
         Index("ix_tasks_org_created", "org_id", "created_at"),
+        Index("ix_tasks_tenancy", "slack_team_id", "amw_tenant_id"),
         Index(
             "uq_tasks_channel_thread",
             "channel_id",
@@ -81,6 +82,8 @@ class Task(Base):
     )
 
     task_id: Mapped[str] = mapped_column(String, primary_key=True)
+    slack_team_id: Mapped[str] = mapped_column(String, nullable=False)
+    amw_tenant_id: Mapped[str] = mapped_column(String, nullable=False)
     org_id: Mapped[str] = mapped_column(String, nullable=False)
     channel_id: Mapped[str] = mapped_column(String, nullable=False)
     thread_ts: Mapped[str | None] = mapped_column(String, nullable=True)
@@ -90,6 +93,7 @@ class Task(Base):
     input_text: Mapped[str] = mapped_column(Text, nullable=False)
     state: Mapped[str] = mapped_column(String, nullable=False)
     requires_approval: Mapped[bool] = mapped_column(nullable=False, default=False)
+    approved_by_user_id: Mapped[str | None] = mapped_column(String, nullable=True)
     budget_credits: Mapped[Decimal] = mapped_column(Numeric(18, 6), nullable=False)
     spent_credits: Mapped[Decimal] = mapped_column(
         Numeric(18, 6), nullable=False, default=Decimal("0")

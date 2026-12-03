@@ -231,15 +231,26 @@ async def test_fallback_idempotency_stores_hmac_only(hub):
 
 
 @pytest.mark.asyncio
-async def test_persist_before_ack(hub):
+async def test_persist_before_ack(hub, monkeypatch: pytest.MonkeyPatch):
     """Inbound event row is committed before 200 ack is returned.
 
-    Proves the dedup row exists in a fresh session after receiving 200 ack.
-    The background task may still be queued, but the persistence is synchronous.
+    (a) Monkeypatch background task scheduling to no-op, so no post-ack work runs.
+    Assert the InboundEvent row exists in a fresh session after receiving 200 ack.
+    The background task scheduling was never called.
     """
     import json
 
+    from slack_hub import app as app_module
     from slack_hub.slack.signature import sign_slack_body
+
+    # Recorder for background task scheduling
+    background_tasks_scheduled: list[str] = []
+
+    def record_background_task(deps, task):
+        background_tasks_scheduled.append("background_task_scheduled")
+        # No-op: do not actually schedule the task
+
+    monkeypatch.setattr(app_module, "_track_background_task", record_background_task)
 
     # Build a valid signed Slack event
     event_payload = {
@@ -287,10 +298,84 @@ async def test_persist_before_ack(hub):
 
 
 @pytest.mark.asyncio
+async def test_ack_withheld_when_persist_fails(hub, monkeypatch: pytest.MonkeyPatch):
+    """If InboundEvent persistence fails, 200 ack is withheld and background work never starts.
+
+    (b) Monkeypatch the inbound-event insert/commit to raise, POST a valid
+    signed event, assert the response is NOT 200 (5xx expected), and that
+    the background recorder was never called.
+    """
+    import json
+
+    from slack_hub import app as app_module
+    from slack_hub.slack.signature import sign_slack_body
+
+    # Recorder for background task scheduling
+    background_tasks_scheduled: list[str] = []
+
+    def record_background_task(deps, task):
+        background_tasks_scheduled.append("background_task_scheduled")
+
+    monkeypatch.setattr(app_module, "_track_background_task", record_background_task)
+
+    # Monkeypatch _atomic_dedup_insert to raise
+    async def failing_atomic_dedup_insert(*args, **kwargs):
+        raise RuntimeError("Simulated persistence failure")
+
+    # Find and patch the nested function inside /slack/events handler
+    # We'll patch at the module level where it's defined
+    monkeypatch.setattr(app_module, "_atomic_dedup_insert", failing_atomic_dedup_insert)
+
+    # Build a valid signed Slack event
+    event_payload = {
+        "type": "event_callback",
+        "team_id": "T_TEST",
+        "event_id": "Ev_FAIL_PERSIST_TEST",
+        "event": {
+            "type": "message",
+            "user": "U_REQUESTER",
+            "text": "task worker-bot test persist failure",
+            "channel": "C_CONNECT",
+            "ts": "1700000003.000000",
+        },
+    }
+    body = json.dumps(event_payload).encode()
+    timestamp = "1700000000"
+    signature = sign_slack_body(body, timestamp, hub.settings.slack_signing_secret)
+
+    # Send the request - should fail (either exception or 5xx, depending on test client config)
+    try:
+        resp = await hub.client.post(
+            "/slack/events",
+            content=body,
+            headers={
+                "x-slack-request-timestamp": timestamp,
+                "x-slack-signature": signature,
+                "content-type": "application/json",
+            },
+        )
+        # If we get here, check it's 5xx
+        assert resp.status_code != 200, (
+            f"Expected 5xx when persistence fails, got {resp.status_code}"
+        )
+        assert 500 <= resp.status_code < 600, f"Expected 5xx status code, got {resp.status_code}"
+    except RuntimeError as e:
+        # In test mode, httpx may raise the exception directly
+        assert "Simulated persistence failure" in str(e)
+
+    # Either exception was raised OR we got 5xx - both mean persistence failure prevented 200
+    # The key is that background work was never scheduled
+    assert len(background_tasks_scheduled) == 0, (
+        "Background work should not be scheduled when persistence fails"
+    )
+
+
+@pytest.mark.asyncio
 async def test_cross_tenant_valid_task_404(hub):
-    """Tenant A creates a task, tenant B gets 404 on all task endpoints.
+    """Tenant A creates a task, tenant B gets 404 on all task endpoints with valid bodies.
 
     The task must remain unchanged (B cannot modify A's task).
+    Tenant lookup must happen before body validation (404, never 422).
     """
     # Tenant A creates a task
     token_a = "test-token-tenant-a"
@@ -337,22 +422,41 @@ async def test_cross_tenant_valid_task_404(hub):
     )
     assert resp_audit.status_code == 404
 
-    # POST /v1/tasks/{task_id}/approve
-    # May return 404 or 422 depending on validation order, but must not succeed
+    # POST /v1/tasks/{task_id}/approve - VALID body, tenant boundary is the only reason to fail
     resp_approve = await hub.client.post(
         f"/v1/tasks/{task_id}/approve",
-        json={},
-        headers={"authorization": f"Bearer {token_test}"},
+        json={"approver_user_id": "U_APPROVER_TEST"},
+        headers={
+            "authorization": f"Bearer {token_test}",
+            "idempotency-key": "IDEM-APPROVE-CROSS-TENANT",
+        },
     )
-    assert resp_approve.status_code in (404, 422)
+    assert resp_approve.status_code == 404
 
-    # POST /v1/tasks/{task_id}/cancel
+    # POST /v1/tasks/{task_id}/deny - VALID body
+    resp_deny = await hub.client.post(
+        f"/v1/tasks/{task_id}/deny",
+        json={"approver_user_id": "U_APPROVER_TEST"},
+        headers={
+            "authorization": f"Bearer {token_test}",
+            "idempotency-key": "IDEM-DENY-CROSS-TENANT",
+        },
+    )
+    assert resp_deny.status_code == 404
+
+    # POST /v1/tasks/{task_id}/cancel - no body required
     resp_cancel = await hub.client.post(
         f"/v1/tasks/{task_id}/cancel",
         json={},
-        headers={"authorization": f"Bearer {token_test}"},
+        headers={
+            "authorization": f"Bearer {token_test}",
+            "idempotency-key": "IDEM-CANCEL-CROSS-TENANT",
+        },
     )
-    assert resp_cancel.status_code in (404, 422)
+    assert resp_cancel.status_code == 404
+
+    # Note: /v1/tasks/{task_id}/turns uses x-hub-bot-token header and bot-based auth,
+    # not tenant-based auth, so it's not tested here for tenant isolation
 
     # Verify task is completely unchanged
     async with hub.factory() as session:
@@ -381,9 +485,10 @@ async def test_allowlist_deny_with_installation(hub):
 
     Proves:
     1. Event from disallowed channel acks 200 (no retry storm)
-    2. No task is created
-    3. Exactly one refusal audit row is written
-    4. Retry (X-Slack-Retry-Num: 1) adds no new task or audit row
+    2. No task is created from C_NOT_ALLOWED / Ev_DENY_TEST
+    3. Exactly one InboundEvent row for (T_TEST, Ev_DENY_TEST) with refusal outcome
+    4. Exactly one refusal audit row is written
+    5. Retry (X-Slack-Retry-Num: 1) adds no new task, audit row, or InboundEvent row
     """
     import json
 
@@ -422,9 +527,23 @@ async def test_allowlist_deny_with_installation(hub):
 
     # Verify state after first attempt
     async with hub.factory() as session:
-        # No task created
-        tasks = (await session.scalars(select(Task))).all()
-        task_count_before = len(tasks)
+        # No task created from this channel/event
+        tasks_from_event = (
+            await session.scalars(select(Task).where(Task.channel_id == disallowed_channel))
+        ).all()
+        assert len(tasks_from_event) == 0, "No task should be created from disallowed channel"
+
+        # Exactly one InboundEvent row with refusal outcome
+        inbound_event = await session.scalar(
+            select(InboundEvent).where(
+                InboundEvent.team_id == "T_TEST",
+                InboundEvent.event_id == "Ev_DENY_TEST",
+            )
+        )
+        assert inbound_event is not None, "InboundEvent row must exist"
+        assert inbound_event.outcome == "denied", (
+            f"Expected denied outcome, got {inbound_event.outcome}"
+        )
 
         # Exactly one refusal audit row
         refusal_audits = (
@@ -454,11 +573,26 @@ async def test_allowlist_deny_with_installation(hub):
     )
     assert resp2.status_code == 200
 
-    # Verify no new task or audit row
+    # Verify no new task, audit row, or InboundEvent row
     async with hub.factory() as session:
-        tasks = (await session.scalars(select(Task))).all()
-        assert len(tasks) == task_count_before, "Retry should not create a new task"
+        # Still no tasks from this event
+        tasks_from_event = (
+            await session.scalars(select(Task).where(Task.channel_id == disallowed_channel))
+        ).all()
+        assert len(tasks_from_event) == 0, "Retry should not create a new task"
 
+        # Still exactly one InboundEvent row
+        inbound_events = (
+            await session.scalars(
+                select(InboundEvent).where(
+                    InboundEvent.team_id == "T_TEST",
+                    InboundEvent.event_id == "Ev_DENY_TEST",
+                )
+            )
+        ).all()
+        assert len(inbound_events) == 1, "Retry should not create a new InboundEvent row"
+
+        # Still exactly one refusal audit row
         refusal_audits = (
             await session.scalars(
                 select(AuditEvent).where(

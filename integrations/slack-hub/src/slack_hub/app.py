@@ -53,6 +53,61 @@ log = structlog.get_logger(__name__)
 _ROLLBACK_CODES = frozenset({"thread_already_bound", "idempotency_conflict", "state_conflict"})
 
 
+async def _atomic_dedup_insert(
+    session: AsyncSession,
+    team_id: str,
+    event_id: str,
+    kind: str,
+    now: Any,
+    outcome: str = "accepted",
+) -> bool:
+    """
+    Atomically insert dedup row with ON CONFLICT DO NOTHING.
+    Returns True if inserted (first time), False if duplicate.
+    """
+    from sqlalchemy import select
+    from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+    from slack_hub.db import InboundEvent as InboundEventModel
+
+    # Try PostgreSQL first
+    try:
+        stmt = (
+            pg_insert(InboundEventModel)
+            .values(
+                team_id=team_id,
+                event_id=event_id,
+                received_at=now,
+                kind=kind,
+                outcome=outcome,
+            )
+            .on_conflict_do_nothing(constraint="pk_inbound_events")
+            .returning(InboundEventModel.team_id)
+        )
+        result = await session.scalar(stmt)
+        return result is not None
+    except Exception:
+        # Fallback for SQLite tests: SELECT then INSERT
+        existing = await session.scalar(
+            select(InboundEventModel.team_id).where(
+                InboundEventModel.team_id == team_id,
+                InboundEventModel.event_id == event_id,
+            )
+        )
+        if existing is not None:
+            return False
+        session.add(
+            InboundEventModel(
+                team_id=team_id,
+                event_id=event_id,
+                received_at=now,
+                kind=kind,
+                outcome=outcome,
+            )
+        )
+        return True
+
+
 class AppDeps:
     def __init__(
         self,
@@ -241,55 +296,6 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
         # Return 200 immediately (within Slack's 3s window)
         return JSONResponse(status_code=200, content={"ok": True})
 
-    async def _atomic_dedup_insert(
-        session: AsyncSession, team_id: str, event_id: str, kind: str, now: Any
-    ) -> bool:
-        """
-        Atomically insert dedup row with ON CONFLICT DO NOTHING.
-        Returns True if inserted (first time), False if duplicate.
-        """
-        from sqlalchemy import select
-        from sqlalchemy.dialects.postgresql import insert as pg_insert
-
-        from slack_hub.db import InboundEvent as InboundEventModel
-
-        # Try PostgreSQL first
-        try:
-            stmt = (
-                pg_insert(InboundEventModel)
-                .values(
-                    team_id=team_id,
-                    event_id=event_id,
-                    received_at=now,
-                    kind=kind,
-                    outcome="accepted",
-                )
-                .on_conflict_do_nothing(constraint="pk_inbound_events")
-                .returning(InboundEventModel.team_id)
-            )
-            result = await session.scalar(stmt)
-            return result is not None
-        except Exception:
-            # Fallback for SQLite tests: SELECT then INSERT
-            existing = await session.scalar(
-                select(InboundEventModel.team_id).where(
-                    InboundEventModel.team_id == team_id,
-                    InboundEventModel.event_id == event_id,
-                )
-            )
-            if existing is not None:
-                return False
-            session.add(
-                InboundEventModel(
-                    team_id=team_id,
-                    event_id=event_id,
-                    received_at=now,
-                    kind=kind,
-                    outcome="accepted",
-                )
-            )
-            return True
-
     @app.post("/slack/events")
     async def slack_events(request: Request) -> JSONResponse:
         raw = await request.body()
@@ -370,7 +376,7 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
                 async with deps.ack_session_factory() as session:
                     async with session.begin():
                         inserted = await _atomic_dedup_insert(
-                            session, team_id_str, event_id, kind, deps.clock.now()
+                            session, team_id_str, event_id, kind, deps.clock.now(), outcome="denied"
                         )
                         if not inserted:
                             # Duplicate retry - already has audit row
@@ -401,7 +407,12 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
                     async with deps.ack_session_factory() as session:
                         async with session.begin():
                             inserted = await _atomic_dedup_insert(
-                                session, team_id_str, event_id, kind, deps.clock.now()
+                                session,
+                                team_id_str,
+                                event_id,
+                                kind,
+                                deps.clock.now(),
+                                outcome="denied",
                             )
                             if not inserted:
                                 return JSONResponse(
@@ -434,7 +445,12 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
                             async with deps.ack_session_factory() as session:
                                 async with session.begin():
                                     inserted = await _atomic_dedup_insert(
-                                        session, team_id_str, event_id, kind, deps.clock.now()
+                                        session,
+                                        team_id_str,
+                                        event_id,
+                                        kind,
+                                        deps.clock.now(),
+                                        outcome="denied",
                                     )
                                     if not inserted:
                                         return JSONResponse(
@@ -638,6 +654,12 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
     @app.post("/v1/tasks/{task_id}/approve")
     async def post_approve(task_id: str, request: Request) -> JSONResponse:
         amw_tenant_id = await _require_tenant_token(request, deps.session_factory)
+        # Check tenant boundary BEFORE body validation (same as 90d3400)
+        async with deps.session_factory() as session:
+            task = await load_task(session, task_id)
+            if task.amw_tenant_id != amw_tenant_id:
+                raise HubError("not_found", detail="task not found")
+
         raw = await request.json()
         approver = raw.get("approver_user_id") if isinstance(raw, dict) else None
         if not isinstance(approver, str) or not approver:
@@ -645,8 +667,6 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
         async with deps.session_factory() as session:
             async with session.begin():
                 task = await load_task(session, task_id)
-                if task.amw_tenant_id != amw_tenant_id:
-                    raise HubError("not_found", detail="task not found")
                 await approve_task(
                     session,
                     task,
@@ -663,6 +683,12 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
     @app.post("/v1/tasks/{task_id}/deny")
     async def post_deny(task_id: str, request: Request) -> JSONResponse:
         amw_tenant_id = await _require_tenant_token(request, deps.session_factory)
+        # Check tenant boundary BEFORE body validation (same as 90d3400)
+        async with deps.session_factory() as session:
+            task = await load_task(session, task_id)
+            if task.amw_tenant_id != amw_tenant_id:
+                raise HubError("not_found", detail="task not found")
+
         raw = await request.json()
         approver = raw.get("approver_user_id") if isinstance(raw, dict) else None
         if not isinstance(approver, str) or not approver:
@@ -670,8 +696,6 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
         async with deps.session_factory() as session:
             async with session.begin():
                 task = await load_task(session, task_id)
-                if task.amw_tenant_id != amw_tenant_id:
-                    raise HubError("not_found", detail="task not found")
                 await deny_task(
                     session,
                     task,

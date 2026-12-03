@@ -296,6 +296,18 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
                     )
                 )
                 if existing:
+                    # Log duplicate event audit
+                    from slack_hub.audit import append_audit
+                    
+                    await append_audit(
+                        session,
+                        at=deps.clock.now(),
+                        actor_type="slack_user",
+                        actor_id="system",
+                        action="event.duplicate",
+                        task_id=None,
+                    )
+                    await session.commit()
                     return JSONResponse(status_code=200, content={"ok": True, "ignored": "retry"})
 
         # Insert dedup row synchronously before allowlist checks (for test_dedup_by_team_and_event_id)

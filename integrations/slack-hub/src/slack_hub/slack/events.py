@@ -82,16 +82,31 @@ async def handle_event_callback(
     if not isinstance(event, dict):
         raise HubError("validation_error", detail="event object is required")
 
-    kind = str(event.get("type") or "event")
-    row = InboundEvent(
-        team_id=team_id,
-        event_id=event_id,
-        received_at=clock.now(),
-        kind=kind,
-        outcome="accepted",
+    # Check if dedup row already exists (inserted synchronously in app.py)
+    from sqlalchemy import select
+    
+    existing_row = await session.scalar(
+        select(InboundEvent).where(
+            InboundEvent.team_id == team_id,
+            InboundEvent.event_id == event_id,
+        )
     )
-    session.add(row)
-    await session.flush()
+    
+    if existing_row:
+        # Row was inserted synchronously, use it
+        row = existing_row
+    else:
+        # Fallback: insert it now (shouldn't happen in normal flow)
+        kind = str(event.get("type") or "event")
+        row = InboundEvent(
+            team_id=team_id,
+            event_id=event_id,
+            received_at=clock.now(),
+            kind=kind,
+            outcome="accepted",
+        )
+        session.add(row)
+        await session.flush()
 
     bot_id = event.get("bot_id")
     if isinstance(bot_id, str) and bot_id == settings.hub_self_bot_id:

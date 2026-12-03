@@ -15,51 +15,57 @@ from amw_slack_hub.limits import (
 
 # Display text only. Button values stay a bare task UUID and are not redacted.
 _LINK_REMOVED = "[link removed]"
-# Built without a scheme separator or loopback name literal. The package source
-# scan rejects those spellings. The pattern still matches a URL, an address
-# literal, a loopback name, a name with a port, or a DNS name under a public or
-# reserved suffix. A tool id such as weather.get is left as-is. Scheme and
-# protocol-relative forms consume the rest of the token so an address inside
-# the URL is not redacted a second time.
-_SCHEME = ":" + "//"
-_LOOPBACK = "local" + "host"
-_HOST_SUFFIXES = "com|net|org|io|dev|app|internal|local|example|invalid|test"
-_URL_IP_OR_HOST = re.compile(
-    "(?:"
-    + r"\b[a-z][a-z0-9+.-]*"
-    + _SCHEME
-    + r"\S*"
-    + "|"
-    + _SCHEME[1:]
-    + r"\S*"
-    + r"|\b"
-    + _LOOPBACK
-    + r"\b"
-    + r"|\b(?:\d{1,3}\.){3}\d{1,3}\b"
-    + r"|\[[0-9a-fA-F:]+\]"
-    + r"|\b(?:[a-z0-9-]+\.)+[a-z0-9-]+:\d+\b"
-    + r"|\b(?:[a-z0-9-]+\.)+(?:"
-    + _HOST_SUFFIXES
-    + r")\b"
-    + ")",
-    re.IGNORECASE,
-)
+# A token that contains any of these is a URL, a host, an address, or a path.
+# The package source scan rejects a scheme separator and a loopback name, so
+# this set is the check instead of spelling those forms.
+_LINK_CHARS = frozenset(".:/[]\\")
+# Letters, digits, spaces, underscore, and @ stay. Hyphen, apostrophe, plus,
+# and comma are the extra symbols names and short lists need.
+_SAFE_SYMBOLS = frozenset("-+',")
+
+
+def _allowed_char(ch: str) -> bool:
+    return ch.isalnum() or ch == "_" or ch == "@" or ch in _SAFE_SYMBOLS
 
 
 def _redact_display(value: str) -> str:
-    """Replace each URL, IP, or host-like token in a display value."""
-    return _URL_IP_OR_HOST.sub(_LINK_REMOVED, value)
+    """Sanitize free text to the allowlist. Link-like tokens are replaced whole."""
+    parts: list[str] = []
+    token: list[str] = []
+
+    def flush() -> None:
+        if not token:
+            return
+        text = "".join(token)
+        token.clear()
+        if any(ch in _LINK_CHARS for ch in text):
+            parts.append(_LINK_REMOVED)
+            return
+        parts.append("".join(ch for ch in text if _allowed_char(ch)))
+
+    for ch in value:
+        if ch.isspace():
+            flush()
+            parts.append(ch)
+            continue
+        token.append(ch)
+    flush()
+    return "".join(parts)
 
 
-def _field(label: str, value: str) -> dict[str, Any]:
+def _mrkdwn_field(label: str, value: str) -> dict[str, Any]:
     """One section field. Label and value share Slack's 2000-character cap."""
     prefix = f"*{label}*\n"
-    value = _redact_display(value)
     if len(prefix) >= FIELD_TEXT_MAX:
         text = prefix[:FIELD_TEXT_MAX]
     else:
         text = prefix + value[: FIELD_TEXT_MAX - len(prefix)]
     return {"type": "mrkdwn", "text": text}
+
+
+def _field(label: str, value: str) -> dict[str, Any]:
+    """Free-text field. The value is allowlisted before the length cap."""
+    return _mrkdwn_field(label, _redact_display(value))
 
 
 def _sections(fields: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -114,12 +120,31 @@ def _scope_text(scopes: list[str]) -> str:
     return ", ".join(scopes)
 
 
-def _permit_id_text(permit_id: str | None) -> str:
-    return permit_id if permit_id else "none"
-
-
 # Canonical task id. Button values are this UUID and nothing else.
 _TASK_UUID = re.compile(r"\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
+# Display ids. These stay off the free-text allowlist so a later character
+# filter cannot rewrite a matching id into a different one.
+_RECEIPT_ID = re.compile(r"\A(?:rcpt-[0-9a-f]{16}|rcpt_[0-9a-z]{4,64})\Z")
+_PERMIT_ID = re.compile(r"\A(?:permit-[0-9a-f]{16}|perm_[0-9a-z]{4,64}|pmt_[0-9a-z]{4,64})\Z")
+_PREFIXED_TASK_ID = re.compile(r"\Atask_[0-9a-z]{4,64}\Z")
+
+
+def _matching_id(value: str, pattern: re.Pattern[str]) -> str:
+    if pattern.fullmatch(value):
+        return value
+    return _LINK_REMOVED
+
+
+def _task_display(task_id: str) -> str:
+    if _TASK_UUID.fullmatch(task_id) or _PREFIXED_TASK_ID.fullmatch(task_id):
+        return task_id
+    return _LINK_REMOVED
+
+
+def _permit_display(permit_id: str | None) -> str:
+    if not permit_id:
+        return "none"
+    return _matching_id(permit_id, _PERMIT_ID)
 
 
 def _action_value(task_id: str) -> str:
@@ -163,7 +188,7 @@ def build_approval_request(msg: ApprovalRequestMessage) -> dict[str, Any]:
     fields = [
         _field("Requested by", msg.requester),
         _field("Action", msg.action),
-        _field("Permit ID", _permit_id_text(msg.permit_id)),
+        _mrkdwn_field("Permit ID", _permit_display(msg.permit_id)),
         _field("Scope", _scope_text(msg.scopes)),
         _field("Expires at", msg.expires_at),
     ]
@@ -213,17 +238,17 @@ def build_task_thread_root(msg: TaskThreadRoot) -> dict[str, Any]:
         _preview_context(),
         *_sections(
             [
-                _field("Task ID", msg.task_id),
+                _mrkdwn_field("Task ID", _task_display(msg.task_id)),
                 _field("Status", msg.status),
                 _field("Turn", str(msg.turn)),
                 _field("Action", msg.action),
-                _field("Permit ID", _permit_id_text(msg.permit_id)),
+                _mrkdwn_field("Permit ID", _permit_display(msg.permit_id)),
             ]
         ),
     ]
     return {
         "text": _fallback_text(
-            f"Task {_redact_display(msg.task_id)} opened, "
+            f"Task {_task_display(msg.task_id)} opened, "
             f"status {_redact_display(msg.status)}, turn {msg.turn}"
         ),
         "blocks": blocks,
@@ -232,7 +257,7 @@ def build_task_thread_root(msg: TaskThreadRoot) -> dict[str, Any]:
 
 def build_task_thread_update(msg: TaskThreadUpdate) -> dict[str, Any]:
     fields = [
-        _field("Task ID", msg.task_id),
+        _mrkdwn_field("Task ID", _task_display(msg.task_id)),
         _field("Status", msg.status),
         _field("Turn", str(msg.turn)),
         _field("Approver", msg.approver if msg.approver else "none"),
@@ -240,9 +265,9 @@ def build_task_thread_update(msg: TaskThreadUpdate) -> dict[str, Any]:
     if msg.receipt_ids:
         shown, omitted = _receipts_within_block_limit(msg.receipt_ids, fixed_fields=len(fields))
         for receipt_id in shown:
-            fields.append(_field("Receipt ID", receipt_id))
+            fields.append(_mrkdwn_field("Receipt ID", _matching_id(receipt_id, _RECEIPT_ID)))
         receipt_fallback = ", ".join(
-            f"receipt ID {_redact_display(receipt_id)}" for receipt_id in shown
+            f"receipt ID {_matching_id(receipt_id, _RECEIPT_ID)}" for receipt_id in shown
         )
     else:
         omitted = 0
@@ -258,7 +283,7 @@ def build_task_thread_update(msg: TaskThreadUpdate) -> dict[str, Any]:
         blocks.append(_more_receipts_context(omitted))
     return {
         "text": _fallback_text(
-            f"Task {_redact_display(msg.task_id)} update, "
+            f"Task {_task_display(msg.task_id)} update, "
             f"status {_redact_display(msg.status)}, turn {msg.turn}, {receipt_fallback}"
         ),
         "blocks": blocks,

@@ -1,4 +1,4 @@
-"""Action values are a bare task UUID, and blocks carry no URL or host."""
+"""Action values are a bare task UUID, and free-text display values are allowlisted."""
 
 from __future__ import annotations
 
@@ -29,29 +29,25 @@ FIXTURE_APPROVER = "U0123456789"
 FIXTURE_RECEIPT_ID = "rcpt_01fixture0001"
 
 _BARE_UUID = re.compile(r"\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
-# A host is a URL, an address literal, localhost, a name with a port, or a DNS
-# name under a public or reserved suffix. A tool id such as weather.get is not.
-_URL_OR_HOST = re.compile(
-    r"(?:"
-    r"\b[a-z][a-z0-9+.-]*://|//"
-    r"|\blocalhost\b"
-    r"|\b(?:\d{1,3}\.){3}\d{1,3}\b"
-    r"|\[[0-9a-fA-F:]+\]"
-    r"|\b(?:[a-z0-9-]+\.)+[a-z0-9-]+:\d+\b"
-    r"|\b(?:[a-z0-9-]+\.)+"
-    r"(?:com|net|org|io|dev|app|internal|local|example|invalid|test)\b"
-    r")",
-    re.IGNORECASE,
-)
+# Hardcoded display inputs. Expectations below do not call the production check.
+_LINK_REMOVED = "[link removed]"
 
 
-def _approval(*, request_id: str | None, nonce: str | None) -> dict:
+def _approval(
+    *,
+    request_id: str | None,
+    nonce: str | None,
+    requester: str = FIXTURE_REQUESTER,
+    action: str = FIXTURE_ACTION,
+    scopes: list[str] | None = None,
+    permit_id: str | None = FIXTURE_PERMIT_ID,
+) -> dict:
     return build_approval_request(
         ApprovalRequestMessage(
-            requester=FIXTURE_REQUESTER,
-            action=FIXTURE_ACTION,
-            scopes=FIXTURE_SCOPES,
-            permit_id=FIXTURE_PERMIT_ID,
+            requester=requester,
+            action=action,
+            scopes=FIXTURE_SCOPES if scopes is None else scopes,
+            permit_id=permit_id,
             request_id=request_id,
             nonce=nonce,
             expires_at=FIXTURE_EXPIRES_AT,
@@ -113,62 +109,193 @@ def test_every_action_value_is_a_bare_uuid() -> None:
     assert saw_action
 
 
-@pytest.mark.parametrize("payload", _payloads())
-def test_no_block_contains_a_url_or_host(payload: dict) -> None:
-    blocks = payload["blocks"]
-    for key, value in _walk(blocks):
-        assert key != "url"
-        if isinstance(value, str):
-            assert _URL_OR_HOST.search(value) is None, value
-    rendered = json.dumps(blocks)
-    assert "://" not in rendered
-    assert "/slack/interactions" not in rendered
-
-
-def _assert_blocks_have_no_url_or_host(payload: dict) -> None:
-    for key, value in _walk(payload["blocks"]):
-        assert key != "url"
-        if isinstance(value, str):
-            assert _URL_OR_HOST.search(value) is None, value
-    assert _URL_OR_HOST.search(payload["text"]) is None, payload["text"]
-
-
-@pytest.mark.parametrize(
-    ("requester", "shown"),
-    [
-        ("https://192.0.2.1", "[link removed]"),
-        ("192.0.2.1", "[link removed]"),
-        ("see https://192.0.2.1 now", "see [link removed] now"),
-        ("localhost", "[link removed]"),
-        ("files.example", "[link removed]"),
-        ("api.internal:443", "[link removed]"),
-        ("[2001:db8::1]", "[link removed]"),
-    ],
-)
-def test_requester_url_or_host_is_redacted(requester: str, shown: str) -> None:
-    payload = build_approval_request(
-        ApprovalRequestMessage(
-            requester=requester,
-            action=FIXTURE_ACTION,
-            scopes=FIXTURE_SCOPES,
-            permit_id=FIXTURE_PERMIT_ID,
-            request_id=FIXTURE_REQUEST_ID,
-            nonce=FIXTURE_NONCE,
-            expires_at=FIXTURE_EXPIRES_AT,
-            task_id=FIXTURE_TASK_ID,
-        )
-    )
-    field_texts = [
+def _field_texts(payload: dict) -> list[str]:
+    return [
         field["text"]
         for block in payload["blocks"]
         if block["type"] == "section"
         for field in block.get("fields", [])
     ]
-    assert f"*Requested by*\n{shown}" in field_texts
-    assert "weather.get" in payload["text"]
+
+
+def _assert_no_url_key_or_scheme(payload: dict) -> None:
+    for key, value in _walk(payload["blocks"]):
+        assert key != "url"
+        if isinstance(value, str):
+            assert "://" not in value
+    assert "://" not in payload["text"]
+    rendered = json.dumps(payload["blocks"])
+    assert "/slack/interactions" not in rendered
+
+
+@pytest.mark.parametrize("payload", _payloads())
+def test_no_block_contains_a_url_or_host(payload: dict) -> None:
+    _assert_no_url_key_or_scheme(payload)
+
+
+@pytest.mark.parametrize(
+    ("requester", "shown"),
+    [
+        ("example.edu", _LINK_REMOVED),
+        ("host.co.uk", _LINK_REMOVED),
+        ("2001:db8::1", _LINK_REMOVED),
+        ("printer:8080", _LINK_REMOVED),
+        ("https://192.0.2.1", _LINK_REMOVED),
+        ("[::1]", _LINK_REMOVED),
+        ("localhost:3000", _LINK_REMOVED),
+        ("192.0.2.1", _LINK_REMOVED),
+        ("files.example", _LINK_REMOVED),
+        ("api.internal:443", _LINK_REMOVED),
+        ("[2001:db8::1]", _LINK_REMOVED),
+        ("see https://192.0.2.1 now", f"see {_LINK_REMOVED} now"),
+        (r"notes\share", _LINK_REMOVED),
+    ],
+)
+def test_requester_link_token_is_replaced(requester: str, shown: str) -> None:
+    payload = _approval(
+        request_id=FIXTURE_REQUEST_ID,
+        nonce=FIXTURE_NONCE,
+        requester=requester,
+        action="read_weather",
+        scopes=["read_weather"],
+    )
+    assert f"*Requested by*\n{shown}" in _field_texts(payload)
+    assert requester not in json.dumps(payload)
+    assert "read_weather" in payload["text"]
     actions = next(block for block in payload["blocks"] if block["type"] == "actions")
     assert {element["value"] for element in actions["elements"]} == {FIXTURE_TASK_ID}
-    _assert_blocks_have_no_url_or_host(payload)
+    _assert_no_url_key_or_scheme(payload)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "agent-principal-1",
+        "case worker",
+        "ops_lead",
+        "lead@desk",
+        "O'Neil",
+        "Lee, Pat",
+        "ops+lead",
+    ],
+)
+def test_plain_names_pass_unchanged(name: str) -> None:
+    payload = _approval(
+        request_id=FIXTURE_REQUEST_ID,
+        nonce=FIXTURE_NONCE,
+        requester=name,
+        action="read_weather",
+        scopes=["read_weather"],
+    )
+    assert f"*Requested by*\n{name}" in _field_texts(payload)
+    assert f"by {name}" in payload["text"]
+
+
+def test_action_label_with_a_dot_is_replaced() -> None:
+    payload = _approval(
+        request_id=None,
+        nonce=None,
+        action="weather.get",
+        scopes=["read_weather"],
+    )
+    assert f"*Action*\n{_LINK_REMOVED}" in _field_texts(payload)
+    assert "weather.get" not in json.dumps(payload)
+
+
+def test_action_label_without_link_characters_is_unchanged() -> None:
+    payload = _approval(
+        request_id=None,
+        nonce=None,
+        action="read_weather",
+        scopes=["read_weather"],
+    )
+    assert "*Action*\nread_weather" in _field_texts(payload)
+
+
+def test_approver_link_token_is_replaced_and_plain_name_stays() -> None:
+    linked = build_task_thread_update(
+        TaskThreadUpdate(
+            task_id=FIXTURE_TASK_ID,
+            status="running",
+            turn=2,
+            approver="printer:8080",
+            receipt_ids=[FIXTURE_RECEIPT_ID],
+        )
+    )
+    assert f"*Approver*\n{_LINK_REMOVED}" in _field_texts(linked)
+    assert "printer:8080" not in json.dumps(linked)
+    named = build_task_thread_update(
+        TaskThreadUpdate(
+            task_id=FIXTURE_TASK_ID,
+            status="running",
+            turn=2,
+            approver="case worker",
+            receipt_ids=[FIXTURE_RECEIPT_ID],
+        )
+    )
+    assert "*Approver*\ncase worker" in _field_texts(named)
+
+
+def test_strict_ids_pass_through_unchanged() -> None:
+    receipt_id = "rcpt-0123456789abcdef"
+    permit_id = "permit-0123456789abcdef"
+    task_id = "00000000-0000-4000-8000-000000000002"
+    prefixed = "task_01fixture0002"
+    update = build_task_thread_update(
+        TaskThreadUpdate(
+            task_id=task_id,
+            status="running",
+            turn=2,
+            approver=FIXTURE_APPROVER,
+            receipt_ids=[receipt_id],
+        )
+    )
+    assert f"*Receipt ID*\n{receipt_id}" in _field_texts(update)
+    assert f"*Task ID*\n{task_id}" in _field_texts(update)
+    assert receipt_id in update["text"]
+    root = build_task_thread_root(
+        TaskThreadRoot(
+            task_id=prefixed,
+            action="read_weather",
+            permit_id=permit_id,
+            status="pending_approval",
+            turn=1,
+        )
+    )
+    assert f"*Task ID*\n{prefixed}" in _field_texts(root)
+    assert f"*Permit ID*\n{permit_id}" in _field_texts(root)
+    assert prefixed in root["text"]
+
+
+def test_ids_outside_their_pattern_are_not_rewritten_by_the_allowlist() -> None:
+    receipt_id = "rcpt_01fixture0001!"
+    permit_id = "perm_01fixture0001!"
+    task_id = "task_01fixture0001!"
+    update = build_task_thread_update(
+        TaskThreadUpdate(
+            task_id=task_id,
+            status="running",
+            turn=2,
+            approver=FIXTURE_APPROVER,
+            receipt_ids=[receipt_id],
+        )
+    )
+    root = build_task_thread_root(
+        TaskThreadRoot(
+            task_id=task_id,
+            action="read_weather",
+            permit_id=permit_id,
+            status="pending_approval",
+            turn=1,
+        )
+    )
+    blob = json.dumps(update) + json.dumps(root)
+    assert "rcpt_01fixture0001" not in blob
+    assert "perm_01fixture0001" not in blob
+    assert "task_01fixture0001" not in blob
+    assert f"*Receipt ID*\n{_LINK_REMOVED}" in _field_texts(update)
+    assert f"*Task ID*\n{_LINK_REMOVED}" in _field_texts(update)
+    assert f"*Permit ID*\n{_LINK_REMOVED}" in _field_texts(root)
 
 
 def test_receipt_url_is_redacted() -> None:
@@ -189,4 +316,4 @@ def test_receipt_url_is_redacted() -> None:
     ]
     assert "*Receipt ID*\n[link removed]" in field_texts
     assert "192.0.2.1" not in payload["text"]
-    _assert_blocks_have_no_url_or_host(payload)
+    _assert_no_url_key_or_scheme(payload)

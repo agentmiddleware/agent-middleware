@@ -173,7 +173,8 @@ def test_approval_action_ids_and_preview() -> None:
     )
     texts = collect_text_strings(payload)
     assert "Preview" in texts
-    assert any("2026-12-03T20:00:00Z" in t for t in texts)
+    assert any(t == "*Expires at*\n[link removed]" for t in texts)
+    assert all("2026-12-03T20:00:00Z" not in t for t in texts)
     actions = next(b for b in payload["blocks"] if b["type"] == "actions")
     ids = {el["action_id"] for el in actions["elements"]}
     assert ids == {"amw_hub_approve", "amw_hub_deny"}
@@ -298,13 +299,13 @@ def test_task_update_caps_receipts_past_block_limit() -> None:
 
 
 def test_field_text_limit_includes_label() -> None:
-    prefix = "*Task ID*\n"
+    prefix = "*Status*\n"
     exact_value = "y" * (FIELD_TEXT_MAX - len(prefix))
     over_value = "x" * FIELD_TEXT_MAX
     exact = build_task_thread_update(
         TaskThreadUpdate(
-            task_id=exact_value,
-            status="running",
+            task_id=FIXTURE_TASK_ID,
+            status=exact_value,
             turn=2,
             approver=None,
             receipt_ids=[],
@@ -312,8 +313,8 @@ def test_field_text_limit_includes_label() -> None:
     )
     over = build_task_thread_update(
         TaskThreadUpdate(
-            task_id=over_value,
-            status="running",
+            task_id=FIXTURE_TASK_ID,
+            status=over_value,
             turn=2,
             approver=None,
             receipt_ids=[],

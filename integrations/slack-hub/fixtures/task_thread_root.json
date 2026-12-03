@@ -9,7 +9,7 @@
         { "type": "mrkdwn", "text": "*Task ID*\ntask_01fixture0001" },
         { "type": "mrkdwn", "text": "*Status*\npending_approval" },
         { "type": "mrkdwn", "text": "*Turn*\n1" },
-        { "type": "mrkdwn", "text": "*Action*\nweather.get" },
+        { "type": "mrkdwn", "text": "*Action*\n[link removed]" },
         { "type": "mrkdwn", "text": "*Permit ID*\nperm_01fixture0001" }
       ]
     }

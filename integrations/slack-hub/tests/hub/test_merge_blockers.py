@@ -821,10 +821,11 @@ async def test_interaction_safety(
     # (This is a code review check - interactions.py should never
     # read private_metadata)
     import ast
+    from pathlib import Path
 
-    interactions_path = (
-        "/agent/repos/agent-middleware/integrations/slack-hub/src/slack_hub/slack/interactions.py"
-    )
+    # Use relative path from test file location
+    test_dir = Path(__file__).parent
+    interactions_path = test_dir.parent.parent / "src" / "slack_hub" / "slack" / "interactions.py"
     with open(interactions_path) as f:
         tree = ast.parse(f.read())
         # Check that private_metadata is never accessed as a dictionary

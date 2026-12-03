@@ -175,6 +175,7 @@ class RefundReconciliationService:
         response_payload: dict[str, Any] | None = None,
         response_hash_override: str | None = None,
         counterparty: str | None = None,
+        forwarded_idempotency_key_hash: str | None = None,
     ) -> tuple[ReceiptResponse, dict[str, Any]]:
         """Atomically insert the signed receipt and durable pending work item."""
 
@@ -315,6 +316,7 @@ class RefundReconciliationService:
                             approval_id=approval_id,
                             response_hash_override=response_hash_override,
                             counterparty=counterparty,
+                            forwarded_idempotency_key_hash=forwarded_idempotency_key_hash,
                             session=session,
                             prepared_signing_key_id=signing_key.key_id,
                         )

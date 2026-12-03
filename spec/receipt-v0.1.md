@@ -33,7 +33,7 @@ of its own, is a `mismatch`.
 | `permit_id` | The permit the call ran under |
 | `wallet_id`, `key_id` | The agent account and API key that made the call |
 | `tool` | Tool name |
-| `idempotency_record_id` | The gateway's record for the idempotency key (the raw key is not signed). Omitted unless this signature included linkage |
+| `idempotency_record_id` | The gateway's record for the idempotency key (the raw key is not signed; the hash of the forwarded upstream key may be signed as `forwarded_idempotency_key_hash`). Omitted unless this signature included linkage |
 | `dispatch_attempt_id` | The one-shot dispatch claim. Omitted unless this signature included linkage, including older receipts of calls that did dispatch |
 | `request_hash`, `response_hash` | Lowercase hex SHA-256 of the request and response values. `response_hash` is JSON `null` when there is no response |
 | `outcome` | See below |
@@ -67,6 +67,7 @@ keep verifying:
 | `counterparty` | The other party of the call (hostname or domain) so a checker can compare it to the permit's `recipient_domain` |
 | `sequence` | Per-permit sequence number starting at `0` for the first receipt under that permit |
 | `prev_receipt_digest` | Lowercase hex SHA-256 of the previous receipt's exact `signing_input` UTF-8 bytes under the same permit. **Omitted when `sequence` is `0`** (there is no previous receipt). Present if and only if `sequence` is greater than 0 |
+| `forwarded_idempotency_key_hash` | Lowercase hex SHA-256 of the UTF-8 bytes of the exact string placed in `_meta["io.agentmiddleware/idempotency_key"]` for a dispatched call. Signed only when set. The raw caller key and the forwarded key itself are never stored in the receipt. Omitted for denials and pre-dispatch failures that never sent upstream |
 
 A gap in `sequence` values under one permit shows a missing middle receipt.
 `permit_digest` and `approval_digest` never invent values: each is computed

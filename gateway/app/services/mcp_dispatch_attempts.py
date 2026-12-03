@@ -35,6 +35,7 @@ from app.db.models import (
     PermitModel,
     ReceiptModel,
 )
+from app.services.forwarded_idempotency_key import validate_persisted_forwarded_key
 from app.services.permits import (
     PermitService,
     PermitValidation,
@@ -1583,14 +1584,31 @@ class McpDispatchAttemptService:
                 "dispatch_abandon_commit_uncertain"
             ) from exc
 
-    async def claim_dispatch(self, attempt_id: str) -> McpDispatchAttemptModel:
+    async def claim_dispatch(
+        self,
+        attempt_id: str,
+        *,
+        forwarded_idempotency_key: str | None = None,
+    ) -> McpDispatchAttemptModel:
         """Acquire the durable, non-reacquirable right to send exactly once.
 
         Every activation generates a fresh process-local secret and persists
         only its hash. A later activation can never adopt an existing claim.
         If the database commits but its acknowledgement is lost, this still-
         live call may recover only the row carrying its own generated hash.
+
+        ``forwarded_idempotency_key`` is the exact ``fwd1-`` or ``act1-``
+        digest this claim will place in upstream ``_meta``. It is written in
+        this same update, before the send. Omit it only for callers that are
+        not about to forward a key; a raw caller key is rejected.
         """
+        if forwarded_idempotency_key is not None:
+            try:
+                forwarded_idempotency_key = validate_persisted_forwarded_key(
+                    forwarded_idempotency_key
+                )
+            except ValueError as exc:
+                raise DispatchAttemptError("forwarded_idempotency_key_invalid") from exc
         claim_hash = hashlib.sha256(secrets.token_bytes(32)).hexdigest()
         factory = get_session_factory()
         claim_written = False
@@ -1650,6 +1668,7 @@ class McpDispatchAttemptService:
                         .values(
                             state=DISPATCH_CLAIMED,
                             dispatch_claim_hash=claim_hash,
+                            forwarded_idempotency_key=forwarded_idempotency_key,
                             dispatched_at=now,
                             updated_at=now,
                         )

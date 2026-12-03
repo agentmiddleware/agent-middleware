@@ -43,6 +43,7 @@ _ADDITIVE_PROVENANCE_FIELDS = frozenset(
         "counterparty",
         "sequence",
         "prev_receipt_digest",
+        "forwarded_idempotency_key_hash",
     }
 )
 _RECEIPT_OUTCOMES = frozenset(
@@ -184,6 +185,7 @@ def receipt_model_to_response(model: ReceiptModel) -> ReceiptResponse:
         counterparty=model.counterparty,
         sequence=model.sequence,
         prev_receipt_digest=model.prev_receipt_digest,
+        forwarded_idempotency_key_hash=model.forwarded_idempotency_key_hash,
         constraints_evaluated=_loads_dict(model.constraints_evaluated_json),
         created_at=model.created_at,
         signature=model.signature,
@@ -242,6 +244,12 @@ class ReceiptService:
             payload["sequence"] = model.sequence
         if model.prev_receipt_digest is not None:
             payload["prev_receipt_digest"] = model.prev_receipt_digest
+        # Forwarded-key hash (058): signed only when set so pre-058 receipts
+        # keep verifying. Independent of include_linkage (like 056 digests).
+        if model.forwarded_idempotency_key_hash is not None:
+            payload["forwarded_idempotency_key_hash"] = (
+                model.forwarded_idempotency_key_hash
+            )
         # Permit schema v2: constraints_evaluated signed when present
         if model.constraints_evaluated_json is not None:
             try:
@@ -333,6 +341,7 @@ class ReceiptService:
         counterparty: str | None = None,
         sequence: int | None = None,
         prev_receipt_digest: str | None = None,
+        forwarded_idempotency_key_hash: str | None = None,
         constraints_evaluated: dict[str, Any] | None = None,
         action_binding: dict[str, Any] | None = None,
     ) -> None:
@@ -358,6 +367,7 @@ class ReceiptService:
             "counterparty": counterparty,
             "sequence": sequence,
             "prev_receipt_digest": prev_receipt_digest,
+            "forwarded_idempotency_key_hash": forwarded_idempotency_key_hash,
         }
         if _action_binding(model) != (action_binding or {}):
             raise ReceiptError("receipt_action_binding_conflict")
@@ -531,6 +541,7 @@ class ReceiptService:
         counterparty: str | None = None,
         sequence: int | None = None,
         prev_receipt_digest: str | None = None,
+        forwarded_idempotency_key_hash: str | None = None,
         constraints_evaluated: dict[str, Any] | None = None,
         prepared_signing_key_id: str | None = None,
     ) -> ReceiptResponse:
@@ -645,6 +656,11 @@ class ReceiptService:
             if _SHA256_HEX_PATTERN.fullmatch(approval_digest) is None:
                 raise ReceiptError("receipt_approval_digest_invalid")
             approval_digest = approval_digest.lower()
+        effective_forwarded_key_hash = forwarded_idempotency_key_hash
+        if effective_forwarded_key_hash is not None:
+            if _SHA256_HEX_PATTERN.fullmatch(effective_forwarded_key_hash) is None:
+                raise ReceiptError("receipt_forwarded_idempotency_key_hash_invalid")
+            effective_forwarded_key_hash = effective_forwarded_key_hash.lower()
 
         async def existing_response(
             target_session: AsyncSession,
@@ -687,6 +703,7 @@ class ReceiptService:
                 counterparty=counterparty,
                 sequence=effective_sequence,
                 prev_receipt_digest=effective_prev_receipt_digest,
+                forwarded_idempotency_key_hash=effective_forwarded_key_hash,
                 constraints_evaluated=replay_constraints,
                 action_binding=action_binding,
             )
@@ -776,6 +793,8 @@ class ReceiptService:
             payload["sequence"] = effective_sequence
         if effective_prev_receipt_digest is not None:
             payload["prev_receipt_digest"] = effective_prev_receipt_digest
+        if effective_forwarded_key_hash is not None:
+            payload["forwarded_idempotency_key_hash"] = effective_forwarded_key_hash
         if constraints_evaluated:
             payload["constraints_evaluated"] = constraints_evaluated
         payload.update(action_binding)
@@ -835,6 +854,7 @@ class ReceiptService:
                 counterparty=counterparty,
                 sequence=effective_sequence,
                 prev_receipt_digest=effective_prev_receipt_digest,
+                forwarded_idempotency_key_hash=effective_forwarded_key_hash,
                 constraints_evaluated_json=json.dumps(constraints_evaluated)
                 if constraints_evaluated
                 else None,

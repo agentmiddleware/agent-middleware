@@ -376,8 +376,11 @@ and replay (`test_forged_resolved_reconciliation_without_refund_fails_closed`).
    and operator's job.
 2. **Remote exactly-once and downstream-effect proof are not claimed.** The gateway forwards
    `io.agentmiddleware/invocation_id` and `io.agentmiddleware/idempotency_key`
-   in the MCP call metadata; a remote side effect is deduplicated only if the
-   upstream honors them. `dispatch_claimed` proves only that the gateway
+   in the MCP call metadata. Non-action calls put a derived wallet-scoped
+   `fwd1-` key in that metadata (not the caller's raw `Idempotency-Key`).
+   Action-permit calls keep forwarding their existing `act1-` native key.
+   A remote side effect is deduplicated only if the upstream honors the
+   forwarded key. `dispatch_claimed` proves only that the gateway
    committed its one-shot send authority, not that the effect happened.
 3. **Crashed reservations on still-live permits are not reclaimed early.** A
    long-running call and a crashed one are indistinguishable from outside, so

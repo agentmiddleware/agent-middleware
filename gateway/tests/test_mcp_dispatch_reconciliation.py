@@ -29,7 +29,9 @@ from app.schemas.trust import ReceiptResponse
 from app.services.agent_money import get_agent_money
 from app.services.audit_chain import verify_audit_chain
 from app.services.audit_log import record_audit_event
+from app.services.forwarded_idempotency_key import derive_forwarded_idempotency_key
 from app.services.idempotency import (
+    ACTION_MCP_IDEMPOTENCY_ENDPOINT,
     GOVERNED_MCP_IDEMPOTENCY_ENDPOINT,
     get_idempotency_service,
 )
@@ -205,7 +207,18 @@ async def _seed_attempt(
                 credits_charged=CREDITS,
             )
     if state != "prepared" and claim_dispatch:
-        attempt = await dispatch.claim_dispatch(attempt.attempt_id)
+        forwarded = None
+        if idempotency_endpoint != ACTION_MCP_IDEMPOTENCY_ENDPOINT:
+            forwarded = derive_forwarded_idempotency_key(
+                wallet_id=provisioned["agent_wallet_id"],
+                endpoint=idempotency_endpoint,
+                idempotency_key=idempotency_key,
+                request_hash=begun.request_hash,
+            )
+        attempt = await dispatch.claim_dispatch(
+            attempt.attempt_id,
+            forwarded_idempotency_key=forwarded,
+        )
     if state not in {"prepared", "dispatched"}:
         if attempt.state == "prepared":
             attempt = await dispatch.complete_pre_dispatch_failure(

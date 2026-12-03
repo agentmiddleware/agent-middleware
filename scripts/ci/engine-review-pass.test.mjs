@@ -501,7 +501,97 @@ test('ci/ and dependabot/ still do not require an Author-Engine declaration', as
   }));
 });
 
+test('amw/ accepts a non-author PASS when a commit trailer declares the author engine', async () => {
+  const result = await evaluate({
+    branch: 'amw/ledger-upstream-status-lookup',
+    commits: [commitWithTrailer('claude')],
+    reviews: [review('grok')],
+  });
+  expectVerdict(result);
+  assert.deepEqual(result.calls.filter((c) => c === 'reviews' || c === 'commits').sort(), ['commits', 'reviews']);
+});
+
+test('amw/ accepts a non-author PASS from a standalone PR body Author-Engine line', async () => {
+  expectVerdict(await evaluate({
+    branch: 'amw/ledger-upstream-status-lookup',
+    body: 'Summary of the change.\n\nAuthor-Engine: claude\n',
+    reviews: [review('grok')],
+  }));
+});
+
+test('amw/ accepts a non-author PASS from an author-engine label', async () => {
+  expectVerdict(await evaluate({
+    branch: 'amw/ledger-upstream-status-lookup',
+    labels: [{ name: 'author-engine:claude' }],
+    reviews: [review('grok')],
+  }));
+});
+
+test('amw/ ignores a PASS from the trailer-declared author engine', async () => {
+  expectVerdict(await evaluate({
+    branch: 'amw/ledger-upstream-status-lookup',
+    commits: [commitWithTrailer('claude')],
+    reviews: [review('claude')],
+  }), NO_PASS);
+});
+
+test('amw/ without an Author-Engine declaration fails before reading reviews', async () => {
+  const result = await evaluate({
+    branch: 'amw/ledger-upstream-status-lookup',
+    reviews: [review('grok')],
+  });
+  expectVerdict(result, MISSING_AUTHOR_DECLARATION);
+  assert.deepEqual(result.calls, ['commits']);
+  assert.ok(!result.calls.includes('reviews'));
+});
+
+test('amw/ fails when trailer and body declare different engines', async () => {
+  const msg = 'Author-Engine sources disagree (commit trailer=claude; PR body=grok). They must name the same engine set.';
+  expectVerdict(await evaluate({
+    branch: 'amw/ledger-upstream-status-lookup',
+    commits: [commitWithTrailer('claude')],
+    body: 'Author-Engine: grok\n',
+    reviews: [review('cursor')],
+  }), msg);
+});
+
+test('amw/ fails when body and label declare different engines', async () => {
+  const msg = 'Author-Engine sources disagree (PR body=claude; label=grok). They must name the same engine set.';
+  expectVerdict(await evaluate({
+    branch: 'amw/ledger-upstream-status-lookup',
+    body: 'Author-Engine: claude\n',
+    labels: [{ name: 'author-engine:grok' }],
+    reviews: [review('cursor')],
+  }), msg);
+});
+
+test('amw/ rejects a declaration that is not an allowed reviewer engine', async () => {
+  expectVerdict(await evaluate({
+    branch: 'amw/ledger-upstream-status-lookup',
+    commits: [commitWithTrailer('dependabot')],
+    reviews: [review('grok')],
+  }), "Invalid author engine 'dependabot' in the commit trailer declaration. Use an allowed reviewer engine such as claude or grok.");
+});
+
+test('amw/ rejects a stale PASS SHA even when the Author-Engine declaration is valid', async () => {
+  const stale = '0'.repeat(40);
+  expectVerdict(await evaluate({
+    branch: 'amw/ledger-upstream-status-lookup',
+    commits: [commitWithTrailer('claude')],
+    reviews: [review('grok', { body: `REVIEW: PASS grok ${stale}` })],
+  }), NO_PASS);
+});
+
+test('amw/ rejects a PASS from an untrusted association', async () => {
+  expectVerdict(await evaluate({
+    branch: 'amw/ledger-upstream-status-lookup',
+    commits: [commitWithTrailer('claude')],
+    reviews: [review('grok', { author_association: 'NONE' })],
+  }), NO_PASS);
+});
+
 test('pull_request edited, labeled, and unlabeled re-run the gate', () => {
+
   const types = workflow.match(/on:\s*\n  pull_request:\s*\n(?:\s*#[^\n]*\n)*\s*types:\s*\[([^\]]+)\]/);
   assert.ok(types, 'pull_request types must be present');
   const parsed = types[1].split(',').map((item) => item.trim());

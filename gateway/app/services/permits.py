@@ -55,12 +55,12 @@ def register_permit_upstream_status_lookup(
 ) -> None:
     """Register a read-only async action-permit lookup in the MCP registry.
 
-    The origin must exactly match the stored dispatch origin. Action-permit
-    attempts must match on invocation_id: forwarded_idempotency_key is None
-    because the act1- native key is not persisted on the attempt row.
-    Non-action lookups receive the same derived fwd1- value the live path
-    forwarded. Delegated registration validates async callables and replaces
-    prior lookups. This helper does not reconcile budgets or write or update
+    The origin must exactly match the stored dispatch origin. Lookups receive
+    the forwarded key persisted on the attempt at claim time. A pre-058 attempt
+    leaves that column NULL: action calls then match on invocation_id only, and
+    non-action calls still pass the raw idempotency key they forwarded.
+    Delegated registration validates async callables and replaces prior
+    lookups. This helper does not reconcile budgets or write or update
     receipts.
     """
     # Local import avoids the reconciliation service's PermitService import cycle.

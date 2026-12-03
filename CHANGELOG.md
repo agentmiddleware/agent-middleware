@@ -4,6 +4,17 @@ This repository starts with a fresh history. Releases are listed here once tagge
 
 ## [Unreleased]
 
+- Upstream MCP: optional reference status lookup (`register_reference_status_lookup`)
+  performs a read-only `GET {origin}/amw/dispatch-status/{invocation_id}`. It is
+  opt-in and registers nothing on import. The request sends `Accept-Encoding:
+  identity` and refuses any other `Content-Encoding`. The byte cap applies to
+  the raw body. A completed result whose serialized JSON contains the status
+  bearer token is refused. The lookup is asked only about a stale
+  `dispatch_claimed` attempt, before `delivery_uncertain` is written, so a
+  signed `delivery_uncertain` receipt that already exists is never rewritten.
+  `completed` supplies the MCP result; HTTP 404 or `not_found` stays
+  `delivery_uncertain` with no refund. The partner must honor the forwarded
+  idempotency key.
 - Receipts: additive signed fields `permit_digest`, `approval_digest`,
   `counterparty`, `sequence` (per-permit, from 0 when a caller opts in; left
   unset otherwise), and `prev_receipt_digest` (omitted at sequence 0). Digests

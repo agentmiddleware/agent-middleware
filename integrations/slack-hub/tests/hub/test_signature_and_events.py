@@ -135,14 +135,14 @@ async def test_dedupe_creates_one_task(hub) -> None:
         content=raw,
         headers={**headers, "X-Slack-Retry-Num": "1"},
     )
-    
+
     # Wait for second event's background task to complete
     while hub.deps.background_tasks:
         results = await asyncio.gather(*hub.deps.background_tasks, return_exceptions=True)
         for r in results:
             if isinstance(r, Exception):
                 print(f"DEBUG second event exception: {r}")
-    
+
     assert first.status_code == 200
     assert first.json()["ok"] is True
     assert second.status_code == 200
@@ -202,13 +202,13 @@ async def test_allowlist_and_self_bot(hub) -> None:
         response_data = response.json()
         assert "ignored" in response_data, f"Response missing 'ignored': {response_data}"
         assert response_data["ignored"] == "not_allowlisted"
-    
+
     self_response = await _post_event(hub, self_bot)
     assert self_response.json()["ignored"] == "self"
     # Wait for self event background task
     while hub.deps.background_tasks:
         await asyncio.gather(*hub.deps.background_tasks, return_exceptions=True)
-    
+
     async with hub.factory() as session:
         count = await session.scalar(select(func.count()).select_from(Task))
         denies = await session.scalar(

@@ -84,14 +84,14 @@ async def handle_event_callback(
 
     # Check if dedup row already exists (inserted synchronously in app.py)
     from sqlalchemy import select
-    
+
     existing_row = await session.scalar(
         select(InboundEvent).where(
             InboundEvent.team_id == team_id,
             InboundEvent.event_id == event_id,
         )
     )
-    
+
     if existing_row:
         # Row was inserted synchronously, use it
         row = existing_row

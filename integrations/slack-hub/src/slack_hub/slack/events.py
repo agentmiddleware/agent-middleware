@@ -89,10 +89,14 @@ async def handle_event_callback(
         return {"ok": True, "ignored": "self"}
 
     text = normalize_command_text(str(event.get("text") or ""))
-    channel_id = event.get("channel") if isinstance(event.get("channel"), str) else ""
-    user_id = event.get("user") if isinstance(event.get("user"), str) else ""
-    message_ts = event.get("ts") if isinstance(event.get("ts"), str) else ""
-    thread_ts = event.get("thread_ts") if isinstance(event.get("thread_ts"), str) else ""
+    channel_val = event.get("channel")
+    channel_id = channel_val if isinstance(channel_val, str) else ""
+    user_val = event.get("user")
+    user_id = user_val if isinstance(user_val, str) else ""
+    ts_val = event.get("ts")
+    message_ts = ts_val if isinstance(ts_val, str) else ""
+    thread_val = event.get("thread_ts")
+    thread_ts = thread_val if isinstance(thread_val, str) else ""
     in_thread = bool(thread_ts and thread_ts != message_ts)
     worker_key = settings.bot_id_for_slack(bot_id) if isinstance(bot_id, str) else None
 

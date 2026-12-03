@@ -78,7 +78,7 @@ class Dispatcher:
         self.provider = provider
         self.transcript = transcript
         self.permits = permits
-        self.clock = clock or SystemClock()
+        self.clock: Clock = clock or SystemClock()
         self.rng = rng or random.Random()
         self.owner = owner
         self.lease_seconds = lease_seconds
@@ -432,9 +432,21 @@ class Dispatcher:
                         task.thread_ts = ts
 
 
-AnySessionFactory = object
-AnyLimiter = object
-AnyPermit = object
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from slack_hub.limits import Limiter
+    from slack_hub.permits import PermitPort
+
+    AnySessionFactory = async_sessionmaker  # type: ignore[misc]
+    AnyLimiter = Limiter
+    AnyPermit = PermitPort
+else:
+    AnySessionFactory = object
+    AnyLimiter = object
+    AnyPermit = object
 
 
 async def _loop(dispatcher: Dispatcher, stop: asyncio.Event) -> None:

@@ -160,7 +160,9 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
         try:
             async with deps.session_factory() as session:
                 await session.execute(text("SELECT 1"))
-                current = await session.scalar(text("SELECT version_num FROM alembic_version"))
+                current = await session.scalar(
+                    text("SELECT version_num FROM slack_hub_alembic_version")
+                )
             head = _alembic_head()
             if current != head:
                 err = HubError(

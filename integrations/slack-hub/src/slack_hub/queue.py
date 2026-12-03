@@ -64,6 +64,14 @@ class DurableQueue(Protocol):
         session: AsyncSession | None = None,
     ) -> None: ...
 
+    async def deny(
+        self,
+        job: Job,
+        error_code: str,
+        *,
+        session: AsyncSession | None = None,
+    ) -> None: ...
+
 
 def _job_from_row(row: Dispatch) -> Job:
     return Job(
@@ -216,6 +224,7 @@ class PostgresQueue:
             async with self._factory() as owned_session:
                 async with owned_session.begin():
                     return await self._enqueue(owned_session, task_id, available_at)
+        assert session is not None
         return await self._enqueue(session, task_id, available_at)
 
     async def _enqueue(self, session: AsyncSession, task_id: str, available_at: datetime) -> Job:

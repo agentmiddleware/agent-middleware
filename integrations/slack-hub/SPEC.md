@@ -68,7 +68,9 @@ goose). dev: pytest, pytest-asyncio, aiosqlite, respx (or httpx.MockTransport), 
 `[tool.pytest.ini_options] pythonpath = ["src", "../../sdk/python/src"]`, asyncio_mode = "auto".
 Tests use SQLite (aiosqlite) through the same models; Postgres-only SQL (SKIP LOCKED, JSONB) behind a
 dialect switch. A test asserts the Alembic migration upgrades/downgrades on SQLite (offline SQL render
-for Postgres is also generated and snapshot-checked for table/index names).
+for Postgres is also generated and snapshot-checked for table/index names). The hub's Alembic chain is
+independent (down_revision=None) and uses version_table="slack_hub_alembic_version" to avoid collision
+with the gateway's alembic_version table.
 
 ## 2. DB schema (migration 0001_hub_initial; all timestamps `timestamptz` UTC; ids text)
 

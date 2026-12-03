@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import json
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -45,13 +45,15 @@ def _permit_id_text(permit_id: str | None) -> str:
     return permit_id if permit_id else "none"
 
 
-def _button_value(*, nonce: str | None, request_id: str | None) -> str:
-    payload: dict[str, str] = {}
-    if nonce is not None:
-        payload["nonce"] = nonce
-    if request_id is not None:
-        payload["request_id"] = request_id
-    return json.dumps(payload, separators=(",", ":"))
+# Canonical task id. Button values are this UUID and nothing else.
+_TASK_UUID = re.compile(r"\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
+
+
+def _action_value(task_id: str) -> str:
+    """Return the hub task_id. Callers must not put permit data in a value."""
+    if not _TASK_UUID.fullmatch(task_id):
+        raise ValueError("action value must be a bare task_id UUID")
+    return task_id
 
 
 @dataclass(frozen=True)
@@ -63,6 +65,7 @@ class ApprovalRequestMessage:
     request_id: str | None
     nonce: str | None
     expires_at: str
+    task_id: str
 
 
 @dataclass(frozen=True)
@@ -96,7 +99,7 @@ def build_approval_request(msg: ApprovalRequestMessage) -> dict[str, Any]:
     if msg.request_id is not None:
         fields.append(_field("Permit request ID", msg.request_id))
 
-    value = _button_value(nonce=msg.nonce, request_id=msg.request_id)
+    value = _action_value(msg.task_id)
     blocks: list[dict[str, Any]] = [
         _header("Approval requested"),
         _preview_context(),

@@ -18,8 +18,8 @@
       "type": "actions",
       "block_id": "amw_hub_approval_actions",
       "elements": [
-        { "type": "button", "text": { "type": "plain_text", "text": "Approve", "emoji": false }, "style": "primary", "action_id": "amw_hub_approve", "value": "{\"nonce\":\"nc_01fixture0001\"}" },
-        { "type": "button", "text": { "type": "plain_text", "text": "Deny", "emoji": false }, "style": "danger", "action_id": "amw_hub_deny", "value": "{\"nonce\":\"nc_01fixture0001\"}" }
+        { "type": "button", "text": { "type": "plain_text", "text": "Approve", "emoji": false }, "style": "primary", "action_id": "amw_hub_approve", "value": "00000000-0000-4000-8000-000000000001" },
+        { "type": "button", "text": { "type": "plain_text", "text": "Deny", "emoji": false }, "style": "danger", "action_id": "amw_hub_deny", "value": "00000000-0000-4000-8000-000000000001" }
       ]
     }
   ]

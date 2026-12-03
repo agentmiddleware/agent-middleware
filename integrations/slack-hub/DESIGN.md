@@ -1,6 +1,6 @@
 # Slack hub read only task and audit view
 
-Status: **Preview**. Design only. Not implemented in this package. No create, approve, revoke, or retry controls.
+Status: **Preview**. The view lives in this package (`integrations/slack-hub`), outside gateway core and outside the console app. No create, approve, revoke, or retry controls.
 
 Purpose: an operator inspects hub tasks and the gateway audit trail using live gateway data. Empty lists render an empty state. Never invent sample rows.
 
@@ -13,6 +13,18 @@ Live gateway only:
 - Audit pane: `GET /v1/audit/events` and `GET /v1/audit/summary`.
 
 Use unscoped operator list routes, not `/v1/me/*`.
+
+## Interactivity
+
+Slack button actions go to the slack-hub service at `POST /slack/interactions`. Blocks never carry a gateway URL or any host. The service base URL comes from `SLACK_HUB_BASE_URL`. This package does not hardcode a host.
+
+## Action values
+
+A button `value` carries only the hub `task_id`, and that id is a UUID. The value does not carry a payload, permit data, a receipt ID, or a secret. The hub loads the task after the Slack request is verified.
+
+## Tenancy
+
+The tenancy key is `(slack_team_id, amw_tenant_id)`. `resolve_task_for_action(store, task_id, verified_team_id)` loads the task and rejects the action when the stored `slack_team_id` does not match the verified Slack team.
 
 ## Columns / fields
 
@@ -44,9 +56,9 @@ Do not invent a `status` filter on receipts; receipt status is `outcome`.
 - Copy controls named "Copy receipt ID" (or the specific field)
 - No information only in hover
 
-## Host
+## Placement
 
-Unspecified. Today's only operator HTML is `gateway/static/dashboard.html` ("Private experiment", not Preview). Placement is a Gateway decision.
+The view lives in `integrations/slack-hub`. It is outside gateway core and outside the console app.
 
 ## Copy rules
 

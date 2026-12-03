@@ -41,6 +41,7 @@ FIXTURE_PERMIT_ID = "perm_01fixture0001"
 FIXTURE_NONCE = "nc_01fixture0001"
 FIXTURE_EXPIRES_AT = "2026-12-03T20:00:00Z"
 FIXTURE_TASK_ID = "task_01fixture0001"
+FIXTURE_ACTION_TASK_ID = "00000000-0000-4000-8000-000000000001"
 FIXTURE_APPROVER = "U0123456789"
 FIXTURE_RECEIPT_ID = "rcpt_01fixture0001"
 
@@ -62,6 +63,7 @@ def _fixture_messages() -> list[tuple[str, dict]]:
                     request_id=None,
                     nonce=FIXTURE_NONCE,
                     expires_at=FIXTURE_EXPIRES_AT,
+                    task_id=FIXTURE_ACTION_TASK_ID,
                 )
             ),
         ),
@@ -166,6 +168,7 @@ def test_approval_action_ids_and_preview() -> None:
             request_id=None,
             nonce=FIXTURE_NONCE,
             expires_at=FIXTURE_EXPIRES_AT,
+            task_id=FIXTURE_ACTION_TASK_ID,
         )
     )
     texts = collect_text_strings(payload)

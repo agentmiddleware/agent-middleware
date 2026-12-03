@@ -34,8 +34,9 @@ from slack_hub.tasks import (
 log = structlog.get_logger(__name__)
 
 _LEADING_MENTION = re.compile(r"^(?:<@[A-Z0-9]+>\s*)+", re.IGNORECASE)
+# Avoid ReDoS: use possessive quantifiers and anchor the pattern tightly
 _TASK = re.compile(
-    r"^task\s+(?:<@([A-Z0-9]+)>|@([\w.-]+))\s+(.+)$",
+    r"^task[ \t]+(?:<@([A-Z0-9]+)>|@([\w.-]+))[ \t]+(.+)$",
     re.IGNORECASE | re.DOTALL,
 )
 _COMMAND = re.compile(r"^(approve|deny|cancel|status)(?:\s+(\S+))?\s*$", re.IGNORECASE)

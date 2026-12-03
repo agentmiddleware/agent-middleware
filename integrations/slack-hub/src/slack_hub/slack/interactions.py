@@ -66,12 +66,15 @@ async def handle_interaction(
         raise HubError("validation_error", detail="action value (task_id) is required")
 
     # Load task scoped to (team_id, tenant_id)
-    # For now we don't have tenant_id mapping, so just check team_id
+    # Tenancy key is (slack_team_id, amw_tenant_id)
+    # Currently org_id represents the Slack team_id; in full implementation
+    # there would be a mapping from team_id -> amw_tenant_id to check both
     task = await load_task(session, task_id)
     if task is None:
         raise HubError("not_found", detail="task not found")
 
     # Cross-tenant protection: task.org_id must match team_id
+    # This enforces the slack_team_id part of the (slack_team_id, amw_tenant_id) key
     if task.org_id != team_id:
         log.warning(
             "interaction_cross_tenant_blocked",

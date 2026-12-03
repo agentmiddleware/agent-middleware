@@ -69,6 +69,7 @@ class AppDeps:
     ) -> None:
         self.settings = settings
         self.session_factory = session_factory
+        self.background_tasks: set[asyncio.Task[Any]] = set()
         self.queue = queue
         self.limiter = limiter
         self.provider = provider
@@ -220,15 +221,14 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
         if not isinstance(payload, dict):
             raise HubError("validation_error", detail="payload must be a JSON object")
 
-        # Queue the interaction for background processing
-        from slack_hub.slack.interactions import handle_interaction
-
-        asyncio.create_task(
+        # Queue the interaction for background processing with strong reference
+        task = asyncio.create_task(
             _handle_interaction_background(
                 deps=deps,
                 payload=payload,
             )
         )
+        _track_background_task(deps, task)
 
         # Return 200 immediately (within Slack's 3s window)
         return JSONResponse(status_code=200, content={"ok": True})
@@ -298,13 +298,15 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
                     return JSONResponse(status_code=200, content={"ok": True, "ignored": "retry"})
 
         # Queue for background processing (return 200 within 3s)
-        asyncio.create_task(
+        # Background handler will persist the InboundEvent row for crash recovery
+        task = asyncio.create_task(
             _handle_event_background(
                 deps=deps,
                 payload=payload,
                 retry_num=retry_num,
             )
         )
+        _track_background_task(deps, task)
 
         return JSONResponse(status_code=200, content={"ok": True})
 
@@ -597,6 +599,18 @@ def _alembic_head() -> str | None:
     ini = Path(__file__).resolve().parents[2] / "alembic.ini"
     config = Config(str(ini))
     return ScriptDirectory.from_config(config).get_current_head()
+
+
+def _track_background_task(deps: AppDeps, task: asyncio.Task[Any]) -> None:
+    """Track a background task with strong reference and exception logging."""
+    deps.background_tasks.add(task)
+    
+    def _done_callback(t: asyncio.Task[Any]) -> None:
+        deps.background_tasks.discard(t)
+        if not t.cancelled() and (exc := t.exception()):
+            log.exception("background_task_failed", exc_info=exc)
+    
+    task.add_done_callback(_done_callback)
 
 
 def _is_duplicate(exc: Exception) -> bool:

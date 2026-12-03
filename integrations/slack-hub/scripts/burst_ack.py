@@ -16,7 +16,6 @@ from typing import Any
 
 import httpx
 
-# gitleaks:allow
 SIGNING_SECRET = os.environ["SLACK_SIGNING_SECRET"]
 
 

@@ -317,15 +317,16 @@ def make_engine(url: str, *, ack_pool: bool = False) -> AsyncEngine:
         kwargs["connect_args"] = {"check_same_thread": False}
     elif url.startswith("postgresql"):
         if ack_pool:
-            # Larger pool for ack-path dedup inserts (500 concurrent bursts)
-            kwargs["pool_size"] = 40
-            kwargs["max_overflow"] = 40
+            # Small pool for fast ack-path dedup inserts
+            kwargs["pool_size"] = 5
+            kwargs["max_overflow"] = 5
+            kwargs["pool_timeout"] = 2.0
         else:
-            # Smaller pool for background work
+            # Main pool for background work
             kwargs["pool_size"] = 10
             kwargs["max_overflow"] = 10
-        kwargs["pool_timeout"] = 1.0
-        kwargs["pool_pre_ping"] = False  # Skip pre-ping for speed
+            kwargs["pool_timeout"] = 30.0
+        kwargs["pool_pre_ping"] = True
         kwargs["pool_recycle"] = 3600
     engine = create_async_engine(url, **kwargs)
 

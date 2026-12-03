@@ -20,4 +20,4 @@ WORKDIR /app/integrations/slack-hub
 USER hub
 
 EXPOSE 8000
-CMD ["sh", "-c", "alembic upgrade head && uvicorn slack_hub.app:create_app --factory --host 0.0.0.0 --port ${PORT:-8000}"]
+CMD ["sh", "-c", "alembic upgrade head && uvicorn slack_hub.app:create_app --factory --host 0.0.0.0 --port ${PORT:-8000} --workers ${WEB_CONCURRENCY:-2}"]

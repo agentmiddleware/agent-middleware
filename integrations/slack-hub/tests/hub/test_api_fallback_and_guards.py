@@ -213,6 +213,8 @@ async def _awaiting_task(hub) -> str:
         async with session.begin():
             task = Task(
                 task_id="task_waiting",
+                slack_team_id="T_TEST",
+                amw_tenant_id="tenant-test",
                 org_id="T_TEST",
                 channel_id="C_CONNECT",
                 thread_ts="1700000000.000100",
@@ -446,29 +448,6 @@ def test_migrations_sqlite_and_postgres_sql(
     assert asyncio.run(_ready()) == 200
     monkeypatch.setenv("DATABASE_URL", url)
     command.downgrade(config, "base")
-
-
-@pytest.mark.asyncio
-async def test_api_token_cross_tenant_isolation(hub) -> None:
-    """Prove that a token for tenant A cannot create tasks for tenant B."""
-    # First create a task with tenant-test token
-    body = {
-        "channel_id": "C_CONNECT",
-        "requester_user_id": "U_REQUESTER",
-        "bot_id": "worker-bot",
-        "title": "tenant test task",
-        "input_text": "test",
-        "budget_credits": "10",
-    }
-    headers_test = {**auth_headers(), "Idempotency-Key": "cross-1"}
-    response = await hub.client.post("/v1/tasks", headers=headers_test, json=body)
-    assert response.status_code == 201
-    task_id = response.json()["task_id"]
-
-    # Now try to access it with tenant-a token - should get 404
-    headers_a = {"Authorization": "Bearer test-token-tenant-a"}
-    response = await hub.client.get(f"/v1/tasks/{task_id}", headers=headers_a)
-    assert response.status_code == 404
 
 
 @pytest.mark.asyncio

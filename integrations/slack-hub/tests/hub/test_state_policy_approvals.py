@@ -251,6 +251,8 @@ async def test_approvals_grant_deny_requester_and_expiry(factory, monkeypatch) -
                     permits=permits,
                     clock=clock,
                     idempotency_key=key,
+                    slack_team_id="T_TEST",
+                    amw_tenant_id="tenant-test",
                     org_id="T_TEST",
                     channel_id="C_CONNECT",
                     requester_user_id=requester,

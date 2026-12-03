@@ -1266,6 +1266,10 @@ class McpDispatchAttemptModel(SQLModel, table=True):
     # Hash of the process-local dispatch claim. The raw claim is never stored.
     # NULL preserves attempts created before claim fencing was introduced.
     dispatch_claim_hash: Optional[str] = Field(default=None, max_length=64)
+    # Exact fwd1- or act1- digest placed in upstream _meta for this claim.
+    # NULL is a pre-058 attempt: reconciliation must not invent a key for it.
+    # The raw caller key is never stored here.
+    forwarded_idempotency_key: Optional[str] = Field(default=None, max_length=69)
     # Tracks whether this attempt holds a per-tool call slot from the permit's
     # max_calls_per_tool cap. The slot is reserved atomically with budget at
     # preparation and released only when compensated before dispatch.

@@ -1307,12 +1307,13 @@ async def test_losing_dispatch_claim_does_not_compensate_or_send(
     async def force_losing_claim(
         self: McpDispatchAttemptService,
         attempt_id: str,
+        **kwargs: Any,
     ) -> McpDispatchAttemptModel:
         nonlocal winner_claimed
         if not winner_claimed:
             winner_claimed = True
-            await original_claim(self, attempt_id)
-        return await original_claim(self, attempt_id)
+            await original_claim(self, attempt_id, **kwargs)
+        return await original_claim(self, attempt_id, **kwargs)
 
     monkeypatch.setattr(
         McpDispatchAttemptService,

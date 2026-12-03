@@ -10349,6 +10349,17 @@
             ],
             "title": "Prev Receipt Digest"
           },
+          "forwarded_idempotency_key_hash": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Forwarded Idempotency Key Hash"
+          },
           "constraints_evaluated": {
             "additionalProperties": true,
             "type": "object",

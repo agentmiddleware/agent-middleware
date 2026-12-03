@@ -3564,7 +3564,10 @@ async def _execute_upstream_after_charge(
 
     async def claim_dispatch() -> None:
         try:
-            await dispatch_service.claim_dispatch(dispatch_attempt.attempt_id)
+            await dispatch_service.claim_dispatch(
+                dispatch_attempt.attempt_id,
+                forwarded_idempotency_key=forwarded_key,
+            )
         except DispatchClaimUnavailableError as exc:
             raise UpstreamMcpDispatchClaimUnavailableError() from exc
 

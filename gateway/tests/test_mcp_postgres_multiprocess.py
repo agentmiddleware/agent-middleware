@@ -843,6 +843,59 @@ async def _partner_executions(
     return payload["executions"]
 
 
+async def _derived_forwarded_key(seeded: SeededCall) -> str:
+    """fwd1- value the live path derives from the seeded idempotency record."""
+    from app.db.database import get_session_factory
+    from app.services.forwarded_idempotency_key import derive_forwarded_idempotency_key
+
+    factory = get_session_factory()
+    async with factory() as session:
+        request_hash = (
+            await session.execute(
+                text(
+                    """
+                    SELECT request_hash FROM idempotency_records
+                    WHERE wallet_id = :wallet_id
+                      AND endpoint = :endpoint
+                      AND idempotency_key = :idempotency_key
+                    """
+                ),
+                {
+                    "wallet_id": seeded.wallet_id,
+                    "endpoint": GOVERNED_MCP_ENDPOINT,
+                    "idempotency_key": seeded.idempotency_key,
+                },
+            )
+        ).scalar_one()
+    return derive_forwarded_idempotency_key(
+        wallet_id=seeded.wallet_id,
+        endpoint=GOVERNED_MCP_ENDPOINT,
+        idempotency_key=seeded.idempotency_key,
+        request_hash=str(request_hash),
+    )
+
+
+async def _assert_receipt_forwarded_hash(receipt_id: str, forwarded_key: str) -> None:
+    from app.db.database import get_session_factory
+    from app.services.forwarded_idempotency_key import forwarded_idempotency_key_hash
+
+    factory = get_session_factory()
+    async with factory() as session:
+        stored = (
+            await session.execute(
+                text(
+                    """
+                    SELECT forwarded_idempotency_key_hash
+                    FROM receipts
+                    WHERE receipt_id = :receipt_id
+                    """
+                ),
+                {"receipt_id": receipt_id},
+            )
+        ).scalar_one()
+    assert stored == forwarded_idempotency_key_hash(forwarded_key)
+
+
 def _assert_delivery_uncertain(response: httpx.Response) -> dict[str, object]:
     assert response.status_code == 200
     error = response.json()["error"]
@@ -1296,7 +1349,8 @@ async def test_two_gateway_processes_share_one_remote_execution_and_replay(
         )
         assert len(executions) == 1
         assert executions[0]["invocation_id"] == before.idempotency_record_id
-        assert executions[0]["idempotency_key"] == seeded.idempotency_key
+        expected_forwarded = await _derived_forwarded_key(seeded)
+        assert executions[0]["idempotency_key"] == expected_forwarded
         assert executions[0]["worker_pid"] != marker["pid"]
         assert before.debit_count == 1
         assert before.receipt_ids == ()
@@ -1343,6 +1397,7 @@ async def test_two_gateway_processes_share_one_remote_execution_and_replay(
         receipt_id = owner_result["receipt"]["receipt_id"]
         assert after.receipt_ids == (receipt_id,)
         assert replay.json()["result"]["receipt"]["receipt_id"] == receipt_id
+        await _assert_receipt_forwarded_hash(receipt_id, expected_forwarded)
     finally:
         _release_worker(owner_worker)
         _stop_worker(owner_worker)
@@ -1450,7 +1505,8 @@ async def test_remote_ack_before_terminal_commit_crash_becomes_uncertain_without
         assert len(executions) == 1
         execution = executions[0]
         assert execution["invocation_id"] == before.idempotency_record_id
-        assert execution["idempotency_key"] == seeded.idempotency_key
+        expected_forwarded = await _derived_forwarded_key(seeded)
+        assert execution["idempotency_key"] == expected_forwarded
         assert execution["worker_pid"] != marker["pid"]
         assert before.execution_count == 0
         assert before.debit_count == 1
@@ -1486,6 +1542,9 @@ async def test_remote_ack_before_terminal_commit_crash_becomes_uncertain_without
         assert after.debit_refunded is False
         assert after.idempotency_completed is True
         assert after.receipt_ids == (receipt["receipt_id"],)
+        await _assert_receipt_forwarded_hash(
+            str(receipt["receipt_id"]), expected_forwarded
+        )
         assert (
             len(
                 await _partner_executions(

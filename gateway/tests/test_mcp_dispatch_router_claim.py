@@ -65,8 +65,14 @@ async def test_claim_is_durable_before_the_upstream_send() -> None:
     events: list[str] = []
 
     class DispatchService:
-        async def claim_dispatch(self, attempt_id: str) -> None:
+        async def claim_dispatch(
+            self,
+            attempt_id: str,
+            *,
+            forwarded_idempotency_key: str,
+        ) -> None:
             assert attempt_id == "attempt-1"
+            assert forwarded_idempotency_key == expected_forwarded
             events.append("claim")
 
     from app.services.forwarded_idempotency_key import derive_forwarded_idempotency_key
@@ -102,7 +108,7 @@ async def test_claim_is_durable_before_the_upstream_send() -> None:
 @pytest.mark.anyio
 async def test_losing_claim_preserves_contract_without_compensation() -> None:
     class DispatchService:
-        async def claim_dispatch(self, _attempt_id: str) -> None:
+        async def claim_dispatch(self, _attempt_id: str, **_kwargs: Any) -> None:
             raise DispatchClaimUnavailableError("dispatch_claim_unavailable")
 
         def __getattr__(self, name: str) -> Any:
@@ -141,7 +147,7 @@ async def test_pre_dispatch_failure_uses_guarded_completion_before_refund(
     terminal = SimpleNamespace(attempt_id="attempt-1")
 
     class DispatchService:
-        async def claim_dispatch(self, _attempt_id: str) -> None:
+        async def claim_dispatch(self, _attempt_id: str, **_kwargs: Any) -> None:
             raise AssertionError("connection failure must happen before claim")
 
         async def complete_pre_dispatch_failure(self, **kwargs: Any) -> Any:

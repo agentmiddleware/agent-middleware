@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import subprocess
@@ -14,14 +15,25 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from app.db.database import get_session_factory
-from app.db.models import ReceiptModel
+from app.db.models import (
+    IdempotencyRecordModel,
+    McpDispatchAttemptModel,
+    ReceiptModel,
+)
 from app.main import app
 from app.services.forwarded_idempotency_key import (
     FORWARDED_KEY_PREFIX,
     canonical_forwarded_key_json,
     derive_forwarded_idempotency_key,
     forwarded_idempotency_key_hash,
+    validate_persisted_forwarded_key,
 )
+from app.services.idempotency import ACTION_MCP_IDEMPOTENCY_ENDPOINT
+from app.services.mcp_dispatch_attempts import (
+    DispatchAttemptError,
+    get_mcp_dispatch_attempt_service,
+)
+from app.services.mcp_dispatch_reconciliation import McpDispatchReconciliationService
 from app.services.receipts import get_receipt_service
 from app.services.signing_keys import sha256_hex
 from tests.test_mcp_upstream_governed import (
@@ -325,6 +337,17 @@ async def test_backcompat_37618e04_verifies_without_forwarded_hash(
 
     # Offline golden signing_input itself must not name the new member.
     assert "forwarded_idempotency_key_hash" not in doc["golden"]["signing_input"]
+    assert "forwarded_idempotency_key_hash" not in doc["bundle"]["signing_input"]
+
+    from b2a_sdk.receipt_verifier import key_set_from_document, verify_bundle
+
+    keys = key_set_from_document(
+        json.loads((ROOT / "spec" / "test-vectors" / "keys.json").read_text())
+    )
+    verified = verify_bundle(doc["bundle"], keys)
+    assert verified.ok is True
+    fixture = (ROOT / doc["source_path"]).read_bytes()
+    assert fixture == (json.dumps(doc["golden"], indent=2) + "\n").encode()
 
 
 def test_migration_058_up_down(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -344,45 +367,73 @@ def test_migration_058_up_down(tmp_path, monkeypatch: pytest.MonkeyPatch) -> Non
     command.upgrade(config, "058_receipt_forwarded_key_hash")
     engine = create_engine(sync_url)
     cols = {c["name"] for c in inspect(engine).get_columns("receipts")}
+    attempt_cols = {
+        c["name"] for c in inspect(engine).get_columns("mcp_dispatch_attempts")
+    }
     assert "forwarded_idempotency_key_hash" in cols
+    assert "forwarded_idempotency_key" in attempt_cols
     engine.dispose()
 
     command.downgrade(config, "057_receipt_permit_seq_unique")
     engine = create_engine(sync_url)
     cols = {c["name"] for c in inspect(engine).get_columns("receipts")}
+    attempt_cols = {
+        c["name"] for c in inspect(engine).get_columns("mcp_dispatch_attempts")
+    }
     assert "forwarded_idempotency_key_hash" not in cols
+    assert "forwarded_idempotency_key" not in attempt_cols
     engine.dispose()
 
     script = ScriptDirectory.from_config(config)
     assert script.get_current_head() == "058_receipt_forwarded_key_hash"
 
-    # Populated column refuses downgrade.
+    # Populated receipt hash and attempt key both refuse downgrade.
     command.upgrade(config, "058_receipt_forwarded_key_hash")
     engine = create_engine(sync_url)
     with engine.begin() as connection:
-        # Minimal row is not required: set via raw update only if receipts exist.
-        # Insert is heavy; exercise refuse path by inserting a stub receipt id
-        # only when the table allows nulls for other columns — skip if not.
-        try:
-            connection.execute(
-                text(
-                    "UPDATE receipts SET forwarded_idempotency_key_hash = :h "
-                    "WHERE receipt_id = (SELECT receipt_id FROM receipts LIMIT 1)"
-                ),
-                {"h": "a" * 64},
-            )
-            updated = connection.execute(
-                text(
-                    "SELECT COUNT(*) FROM receipts "
-                    "WHERE forwarded_idempotency_key_hash IS NOT NULL"
+        connection.execute(text("PRAGMA foreign_keys=OFF"))
+        connection.execute(
+            text(
+                """
+                INSERT INTO receipts (
+                    receipt_id, permit_id, wallet_id, tool, request_hash,
+                    credits_authorized, credits_charged, outcome, created_at,
+                    signature, signature_key_id, forwarded_idempotency_key_hash
+                ) VALUES (
+                    'rcpt-058-downgrade', 'pmt-058', 'wal-058', 'tool-058',
+                    :request_hash, 1, 0, 'success', CURRENT_TIMESTAMP,
+                    'sig', 'kid', :receipt_hash
                 )
-            ).scalar_one()
-        except Exception:
-            updated = 0
+                """
+            ),
+            {"request_hash": "ab" * 32, "receipt_hash": "a" * 64},
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO mcp_dispatch_attempts (
+                    attempt_id, idempotency_record_id, wallet_id, permit_id,
+                    public_tool_id, upstream_tool_name, upstream_origin,
+                    request_hash, credits_authorized, credits_charged, state,
+                    call_slot_reserved, created_at, updated_at,
+                    reconcile_probe_count, forwarded_idempotency_key
+                ) VALUES (
+                    'att-058-downgrade', 'idem-058', 'wal-058', 'pmt-058',
+                    'tool-058', 'upstream-058', 'https://partner.example',
+                    :request_hash, 1, 0, 'dispatch_claimed',
+                    0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP,
+                    0, :forwarded_key
+                )
+                """
+            ),
+            {
+                "request_hash": "ab" * 32,
+                "forwarded_key": "fwd1-" + ("c" * 64),
+            },
+        )
     engine.dispose()
-    if updated:
-        with pytest.raises(RuntimeError, match="058 downgrade refused"):
-            command.downgrade(config, "057_receipt_permit_seq_unique")
+    with pytest.raises(RuntimeError, match="058 downgrade refused"):
+        command.downgrade(config, "057_receipt_permit_seq_unique")
 
 
 @pytest.mark.anyio
@@ -409,3 +460,115 @@ async def test_reconciliation_status_lookup_uses_fwd1(
         request_hash=context.attempt.request_hash,
     )
     assert lookup.queries[-1].forwarded_idempotency_key == expected
+    assert context.attempt.forwarded_idempotency_key == expected
+
+
+@pytest.mark.anyio
+async def test_claim_rejects_raw_caller_key(
+    client: AsyncClient,
+    clean_database: None,
+) -> None:
+    from tests.test_mcp_dispatch_reconciliation import _seed_attempt
+
+    seed = await _seed_attempt(client, suffix="fwd-raw-claim", state="prepared")
+    with pytest.raises(DispatchAttemptError, match="forwarded_idempotency_key_invalid"):
+        await get_mcp_dispatch_attempt_service().claim_dispatch(
+            seed.attempt_id,
+            forwarded_idempotency_key=seed.idempotency_key,
+        )
+    attempt = await get_mcp_dispatch_attempt_service().get_context(seed.attempt_id)
+    assert attempt is not None
+    assert attempt.attempt.state == "prepared"
+    assert attempt.attempt.forwarded_idempotency_key is None
+    with pytest.raises(ValueError, match="forwarded_idempotency_key_invalid"):
+        validate_persisted_forwarded_key(seed.idempotency_key)
+
+
+@pytest.mark.anyio
+async def test_legacy_null_provenance_keeps_base_lookup_and_omits_hash(
+    client: AsyncClient,
+    clean_database: None,
+) -> None:
+    from tests.test_mcp_dispatch_status_lookup import (
+        RecordingLookup,
+        _reconciler,
+        _seed_claimed,
+    )
+
+    seed = await _seed_claimed(client, "fwd-legacy-null")
+    factory = get_session_factory()
+    async with factory() as session:
+        attempt = await session.get(McpDispatchAttemptModel, seed.attempt_id)
+        assert attempt is not None
+        attempt.forwarded_idempotency_key = None
+        session.add(attempt)
+        await session.commit()
+    context = await get_mcp_dispatch_attempt_service().get_context(seed.attempt_id)
+    assert context is not None
+    assert context.attempt.forwarded_idempotency_key is None
+    lookup = RecordingLookup(None)
+    reconciler = _reconciler(lookup)
+    assert await reconciler._lookup_status(context) is None
+    assert lookup.queries[-1].forwarded_idempotency_key == context.idempotency_key
+
+    action_context = dataclasses.replace(
+        context, endpoint=ACTION_MCP_IDEMPOTENCY_ENDPOINT
+    )
+    assert await reconciler._lookup_status(action_context) is None
+    assert lookup.queries[-1].forwarded_idempotency_key is None
+
+    result = await McpDispatchReconciliationService(
+        max_result_bytes=4096,
+        status_lookups={},
+    ).reconcile(idle_seconds=300)
+    assert result.dispatched_uncertain == 1
+    receipt = await get_receipt_service().get_receipt_by_idempotency_record_id(
+        context.attempt.idempotency_record_id
+    )
+    assert receipt is not None
+    assert receipt.forwarded_idempotency_key_hash is None
+    signing = await get_receipt_service().signing_input(receipt.receipt_id)
+    assert signing is not None
+    assert "forwarded_idempotency_key_hash" not in signing
+    assert seed.idempotency_key not in signing
+
+
+@pytest.mark.anyio
+async def test_recovery_signs_persisted_key_after_binding_removed(
+    client: AsyncClient,
+    clean_database: None,
+) -> None:
+    from app.services.service_registry import get_service_registry
+    from tests.test_mcp_dispatch_status_lookup import _seed_claimed
+
+    seed = await _seed_claimed(client, "fwd-binding-gone")
+    sent = "act1-" + ("ab" * 32)
+    factory = get_session_factory()
+    async with factory() as session:
+        attempt = await session.get(McpDispatchAttemptModel, seed.attempt_id)
+        assert attempt is not None
+        attempt.forwarded_idempotency_key = sent
+        record_id = attempt.idempotency_record_id
+        record = await session.get(IdempotencyRecordModel, record_id)
+        assert record is not None
+        record.endpoint = ACTION_MCP_IDEMPOTENCY_ENDPOINT
+        session.add(attempt)
+        session.add(record)
+        await session.commit()
+    get_service_registry()._executor_registry.pop(seed.tool_name, None)
+    result = await McpDispatchReconciliationService(
+        max_result_bytes=4096,
+        status_lookups={},
+    ).reconcile(idle_seconds=300)
+    assert result.dispatched_uncertain == 1
+    receipt = await get_receipt_service().get_receipt_by_idempotency_record_id(
+        record_id
+    )
+    assert receipt is not None
+    assert receipt.forwarded_idempotency_key_hash == forwarded_idempotency_key_hash(
+        sent
+    )
+    signing = await get_receipt_service().signing_input(receipt.receipt_id)
+    assert signing is not None
+    assert forwarded_idempotency_key_hash(sent) in signing
+    assert sent not in signing

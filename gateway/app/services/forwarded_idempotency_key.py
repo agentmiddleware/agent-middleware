@@ -20,6 +20,9 @@ FORWARDED_KEY_PREFIX = "fwd1-"
 FORWARDED_KEY_NAMESPACE = "io.agentmiddleware/forwarded-idempotency-key"
 
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
+# Both prefixes are 5 characters plus a SHA-256 hex digest. A raw caller key
+# cannot match, so the attempt column never becomes a second copy of it.
+_PERSISTED_FORWARDED_KEY = re.compile(r"^(?:fwd1-|act1-)[0-9a-f]{64}$")
 
 
 def _require_nonblank(name: str, value: str) -> str:
@@ -75,6 +78,13 @@ def derive_forwarded_idempotency_key(
     )
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     return f"{FORWARDED_KEY_PREFIX}{digest}"
+
+
+def validate_persisted_forwarded_key(value: str) -> str:
+    """Accept only the exact ``fwd1-`` or ``act1-`` digest written at claim time."""
+    if type(value) is not str or _PERSISTED_FORWARDED_KEY.fullmatch(value) is None:
+        raise ValueError("forwarded_idempotency_key_invalid")
+    return value
 
 
 def forwarded_idempotency_key_hash(forwarded_key: str) -> str:

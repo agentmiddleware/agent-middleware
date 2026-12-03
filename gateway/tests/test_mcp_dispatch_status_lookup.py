@@ -495,7 +495,9 @@ async def test_action_call_does_not_claim_a_forwarded_key(
     )
     assert await reconciler._lookup_status(action_context) is None
     query = lookup.queries[-1]
-    assert query.forwarded_idempotency_key is None
+    # The claim stored the digest actually forwarded. Relabeling the endpoint
+    # must not drop it or rebuild a key from the current registry.
+    assert query.forwarded_idempotency_key == expected_fwd
     assert query.invocation_id == context.attempt.idempotency_record_id
 
 

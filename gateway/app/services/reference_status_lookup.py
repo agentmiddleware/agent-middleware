@@ -133,7 +133,8 @@ async def _read_limited(response: httpx.Response, limit: int) -> bytes:
     this runs, so the iterator is not a decompressor. ``aiter_bytes`` then
     yields the wire bytes. ``aiter_raw`` cannot be used here: an ``httpx``
     response built with ``content=`` (the mock transport) has already been
-    read in its constructor and raises ``StreamConsumed`` on ``aiter_raw``.
+    read in its constructor, and calling ``aiter_raw`` on it raises the
+    httpx stream-consumed error.
     """
     chunks: list[bytes] = []
     total = 0

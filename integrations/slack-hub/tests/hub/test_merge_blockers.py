@@ -336,7 +336,7 @@ async def test_approve_deny_end_to_end(
     
     Blocker #2: Block values carry only task_id, look up task server-side.
     """
-    # Create a task
+    # Create a task with explicit tenancy
     async with factory() as session:
         async with session.begin():
             task = make_task(
@@ -345,6 +345,8 @@ async def test_approve_deny_end_to_end(
                 "C123",
                 "pending_approval",
                 clock=fixed_clock,
+                slack_team_id="T123",
+                amw_tenant_id="tenant-default",
             )
             session.add(task)
     
@@ -402,6 +404,8 @@ async def test_approve_deny_end_to_end(
                 "C123",
                 "pending_approval",
                 clock=fixed_clock,
+                slack_team_id="T123",
+                amw_tenant_id="tenant-default",
             )
             session.add(task2)
 
@@ -590,6 +594,8 @@ async def test_interaction_safety(
                 "C_A",
                 "pending_approval",
                 clock=fixed_clock,
+                slack_team_id="T_TEAM_A",
+                amw_tenant_id="tenant-default",
             )
             session.add(task)
     

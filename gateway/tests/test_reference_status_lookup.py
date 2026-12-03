@@ -492,7 +492,8 @@ async def test_reconciler_delivered_succeeds_and_keeps_charge(
     """Resolve a stale dispatch_claimed attempt before any receipt is signed.
 
     The lookup is asked about that attempt before delivery_uncertain is
-    written. It does not rewrite a signed delivery_uncertain receipt.
+    written. It does not rewrite a delivery_uncertain receipt that already
+    exists.
     """
     seed = await _seed_claimed(client, "ref-status-delivered")
     attempt = await _attempt(seed.attempt_id)
@@ -534,8 +535,8 @@ async def test_reconciler_not_delivered_stays_uncertain_without_refund(
     """A not-delivered answer still writes delivery_uncertain the first time.
 
     The attempt starts as dispatch_claimed. The lookup runs before that
-    receipt is signed. An already signed delivery_uncertain receipt is never
-    rewritten.
+    receipt is signed. A delivery_uncertain receipt that already exists is
+    never rewritten.
     """
     seed = await _seed_claimed(client, "ref-status-missing")
     attempt = await _attempt(seed.attempt_id)
@@ -576,7 +577,7 @@ async def test_reconciler_unknown_stays_uncertain(
 ) -> None:
     """Unknown and in-progress answers are asked only while dispatch_claimed.
 
-    The lookup runs before delivery_uncertain is written. A signed
+    The lookup runs before delivery_uncertain is written. A
     delivery_uncertain receipt that already exists is never rewritten.
     """
     seed = await _seed_claimed(client, suffix)
@@ -612,7 +613,7 @@ async def test_reconciler_timeout_stays_uncertain(
 
     The attempt is still dispatch_claimed when the lookup is asked, which is
     before delivery_uncertain is written. A later sweep does not rewrite that
-    signed receipt.
+    delivery_uncertain receipt that already exists.
     """
     seed = await _seed_claimed(client, "ref-status-timeout")
     lookup = ReferenceStatusLookup(
@@ -643,7 +644,8 @@ async def test_reconciler_mismatched_invocation_stays_uncertain(
     """A mismatched invocation is refused before the receipt is signed.
 
     The lookup sees a stale dispatch_claimed attempt, before delivery_uncertain
-    is written. A signed delivery_uncertain receipt is never rewritten.
+    is written. A delivery_uncertain receipt that already exists is never
+    rewritten.
     """
     seed = await _seed_claimed(client, "ref-status-mismatch")
     body = json.dumps(
@@ -675,11 +677,12 @@ async def test_reconciler_already_uncertain_attempt_is_left_alone(
     client,
     clean_database,
 ) -> None:
-    """A signed delivery_uncertain receipt is left alone.
+    """A delivery_uncertain receipt that already exists is left alone.
 
     The lookup is only asked about a stale dispatch_claimed attempt, and only
     before delivery_uncertain is written. Once that receipt exists, a later
-    sweep does not call the lookup and does not rewrite the receipt.
+    sweep with a completed lookup does not call the lookup, does not change
+    the receipt ID, outcome, or signed payload, and does not add a receipt.
     """
     seed = await _seed_claimed(client, "ref-status-already-uncertain")
     plain = McpDispatchReconciliationService(
@@ -688,10 +691,14 @@ async def test_reconciler_already_uncertain_attempt_is_left_alone(
     )
     await plain.reconcile(idle_seconds=300)
     attempt = await _attempt(seed.attempt_id)
-    original = await get_receipt_service().get_receipt_by_idempotency_record_id(
+    receipts = get_receipt_service()
+    original = await receipts.get_receipt_by_idempotency_record_id(
         attempt.idempotency_record_id
     )
     assert original is not None and original.outcome == "delivery_uncertain"
+    original_receipt_id = original.receipt_id
+    original_payload = await receipts.signing_input(original_receipt_id)
+    assert original_payload is not None
 
     body = json.dumps(
         {
@@ -713,9 +720,16 @@ async def test_reconciler_already_uncertain_attempt_is_left_alone(
 
     assert fetcher.urls == []
     assert result.repaired == 0
-    after = await get_receipt_service().get_receipt_by_idempotency_record_id(
+    assert result.status_resolved == 0
+    after = await receipts.get_receipt_by_idempotency_record_id(
         attempt.idempotency_record_id
     )
+    assert after is not None
+    assert after.receipt_id == original_receipt_id
+    assert after.outcome == original.outcome
+    assert after.signature == original.signature
+    assert after.signature_key_id == original.signature_key_id
+    assert await receipts.signing_input(after.receipt_id) == original_payload
     assert after == original
     assert await _receipt_count(attempt.idempotency_record_id) == 1
     await _assert_stays_uncertain(seed)

@@ -39,19 +39,45 @@ _LEADING_MENTION = re.compile(r"^(?:<@[A-Z0-9]+>\s*)+", re.IGNORECASE)
 _MAX_TASK_COMMAND_LENGTH = 4000
 
 
+def _is_task_command_prefix(text: str) -> bool:
+    """HIGH 4: Check if text starts with a task command prefix.
+    
+    Returns True only for 'task ' (lowercase, with space).
+    Rejects: 'task\\t', 'task\\n', 'taskx' where x is not a space or @.
+    This shared function is used by both the worker-bot guard and the command parser.
+    """
+    if len(text) > _MAX_TASK_COMMAND_LENGTH:
+        return False
+    
+    stripped = text.strip().lower()
+    # Must start with "task" followed by space or @
+    if len(stripped) < 5:  # "task " is 5 chars
+        return False
+    if not stripped.startswith("task"):
+        return False
+    
+    # The character after "task" must be a space (position 4)
+    # We allow "task @bot" but not "task\t" or "task\n" or "taskx"
+    next_char = stripped[4]
+    return next_char in (" ", "@")
+
+
 def _parse_task_command(text: str) -> tuple[str, str] | None:
     """Parse 'task @bot body' or 'task <@BOTID> body' command.
 
     Returns (bot_identifier, body_text) or None if not a valid task command.
     Uses plain string parsing to avoid regex ReDoS (py/polynomial-redos).
+    HIGH 4: Uses shared _is_task_command_prefix check.
     """
     # Cap length before parsing
     if len(text) > _MAX_TASK_COMMAND_LENGTH:
         return None
 
-    stripped = text.strip()
-    if not stripped.lower().startswith("task"):
+    # HIGH 4: Use shared prefix check
+    if not _is_task_command_prefix(text):
         return None
+
+    stripped = text.strip()
 
     # Split on whitespace
     parts = stripped.split(None, 3)  # ['task', bot_ref, ...body_parts]
@@ -166,7 +192,8 @@ async def handle_event_callback(
         await _deny_audit(session, clock, None, "not_allowlisted", user_id or "unknown")
         return {"ok": True, "ignored": "not_allowlisted"}
 
-    if worker_key and text.lower().startswith("task "):
+    # HIGH 4: Use shared prefix check - workers cannot create tasks
+    if worker_key and _is_task_command_prefix(text):
         row.outcome = "denied"
         await _deny_audit(
             session,

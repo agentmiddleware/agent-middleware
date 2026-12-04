@@ -242,7 +242,8 @@ async def handle_event_callback(
         return {"ok": True, "task_id": task.task_id, "turn_id": turn.turn_id}
 
     if user_id and not requester_allowed(settings, team_id, user_id):
-        row.outcome = "ignored"
+        # MEDIUM 9: Thread-command allowlist denials record outcome="denied"
+        row.outcome = "denied" if in_thread else "ignored"
         await _deny_audit(session, clock, None, "not_allowlisted", user_id)
         return {"ok": True, "ignored": "not_allowlisted"}
 

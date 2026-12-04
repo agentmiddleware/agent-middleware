@@ -207,7 +207,7 @@ raw bytes BEFORE JSON parsing.
   in a task thread: `approve|deny|cancel|status`. Worker bot messages in a task thread → worker turn.
   Response is always 200 JSON `{"ok":true, "task_id"?: ..., "ignored"?: ...}`.
 
-### 5.2 Coordinator API (bearer `HUB_ADMIN_TOKEN` for admin; tests use TEST-ONLY token)
+### 5.2 Coordinator API (bearer API token for auth; tests use TEST-ONLY token)
 - `POST /v1/tasks` header `Idempotency-Key` (required, 8–128 ascii). Body
   `{org_id, channel_id, requester_user_id, bot_id, title, input_text, budget_credits, max_turns?,
   deadline_seconds?, requires_approval?}` → 201 `TaskView`; same key+same body → 200 same TaskView;
@@ -327,7 +327,7 @@ gateway/app/core/db_urls.py), PORT, HUB_ENV (development|test|production), SLACK
 SLACK_BOT_TOKEN (transcript posting; unused in tests), HUB_SELF_BOT_ID, HUB_ALLOWED_TEAMS,
 HUB_ALLOWED_CHANNELS (json: channel_id → {org_id, slack_connect: bool, bots: [...]}),
 HUB_ALLOWED_REQUESTERS (json org → [user|*]), HUB_APPROVERS (json org → [user]), HUB_WORKER_BOTS (json
-bot_id → {slack_bot_id, requires_approval, token_env}), HUB_ADMIN_TOKEN, HUB_FALLBACK_KEYS (json key_id
+bot_id → {slack_bot_id, requires_approval, token_env}), HUB_FALLBACK_KEYS (json key_id
 → secret env name), HUB_SLACK_REPLAY_WINDOW_SECONDS=300, HUB_APPROVAL_TTL_SECONDS=3600,
 HUB_DEFAULT_MAX_TURNS=20, HUB_DEFAULT_DEADLINE_SECONDS=3600, HUB_RATE_PER_MINUTE=30,
 HUB_LIMITER, HUB_PROVIDER (fake|grok), GROK_API_BASE, GROK_MODEL, GROK_API_KEY,

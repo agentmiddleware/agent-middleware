@@ -212,6 +212,8 @@ raw bytes BEFORE JSON parsing.
   `{org_id, channel_id, requester_user_id, bot_id, title, input_text, budget_credits, max_turns?,
   deadline_seconds?, requires_approval?}` → 201 `TaskView`; same key+same body → 200 same TaskView;
   same key different body → 409 `idempotency_conflict`.
+  Note: Idempotency keys are stored as HMAC(tenant_id + raw_key + secret). This design is forward-
+  compatible; existing tasks need no backfill when switching from plaintext to HMAC storage.
 - `GET /v1/tasks/{task_id}` → TaskView `{task_id, state, org_id, channel_id, thread_ts, bot_id,
   budget_credits, spent_credits, turn_count, max_turns, deadline_at, permit_id, last_receipt_id,
   version, turns:[TurnView]}`.

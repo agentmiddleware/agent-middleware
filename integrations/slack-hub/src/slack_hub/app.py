@@ -689,14 +689,9 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
         if not isinstance(raw, dict):
             raise HubError("validation_error", detail="JSON object required")
 
-        # Reject any attempt to supply tenant fields - they must be derived from auth
-        if "slack_team_id" in raw or "amw_tenant_id" in raw or "org_id" in raw:
-            raise HubError(
-                "validation_error",
-                detail=(
-                    "slack_team_id, amw_tenant_id, and org_id cannot be supplied in request body"
-                ),
-            )
+        # MEDIUM 8: Reject tenant aliases
+        if any(k in raw for k in ["tenant_id", "org_id", "amw_tenant_id", "slack_team_id", "team_id"]):
+            raise HubError("validation_error", detail="tenant fields cannot be supplied in request body")
 
         required = [
             "channel_id",

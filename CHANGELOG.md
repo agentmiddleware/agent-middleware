@@ -17,6 +17,13 @@ This repository starts with a fresh history. Releases are listed here once tagge
   `POST /v1/permits`, or set one of the flags above and restart. The key
   `allowed_tools` list is now enforced for every tenant before that mint,
   not only for the demo tenant. An explicit `permit_id` is unchanged.
+
+- Gateway: requests refused on `/mcp/messages` before permit evaluation can
+  leave one durable `mcp.preperm_reject` audit record (reason code and
+  non-secret identifiers only; no receipt ID). Defaults
+  `AUDIT_PREPERM_REJECTS=true` and `AUDIT_PREPERM_REJECT_UNAUTHENTICATED=false`.
+  Origin verification is not implemented. AMW remains a pre-revenue Preview
+  under Fair Source FSL-1.1-ALv2.
 - Receipts: additive signed fields `permit_digest`, `approval_digest`,
   `counterparty`, `sequence` (per-permit, from 0 when a caller opts in; left
   unset otherwise), and `prev_receipt_digest` (omitted at sequence 0). Digests

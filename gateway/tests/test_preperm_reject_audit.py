@@ -498,18 +498,13 @@ async def test_17_key_and_demo_tool_not_allowed(
         )
         assert denied.status_code == 200, denied.text
         assert denied.json()["error"]["message"] == "demo_tool_not_allowed"
+        # The demo key has its sign-up permit, so the refusal is attributable:
+        # it gets a denial receipt and no mcp.preperm_reject event.
         rows = await _load_preperm_rows()
-        assert len(rows) == before + 1
-        latest = rows[-1]
-        assert latest.error == "demo_tool_not_allowed"
-        assert latest.wallet_id == demo_body["wallet_id"]
-        assert latest.key_id == demo_body["key_id"]
-        _assert_no_secrets(
-            await _dump_event_text(latest),
-            demo_body["api_key"],
-            FAKE_ARG_VALUE,
-        )
-        assert await _receipt_count() == before_receipts
+        assert len(rows) == before
+        assert await _receipt_count() == before_receipts + 1
+        data = denied.json()["error"]["data"]
+        assert data["receipt"]["receipt_id"]
     finally:
         get_service_registry().unregister_local(other)
 

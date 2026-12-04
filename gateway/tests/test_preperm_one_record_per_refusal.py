@@ -4,9 +4,10 @@ Verifies the invariant that each refusal writes exactly one durable record:
 - Unattributable refusals (failed/missing auth, malformed requests, origin
   failures) write exactly one mcp.preperm_reject event and NO denial receipt.
 - Attributable refusals (authenticated caller with known wallet, e.g.
-  demo_tool_not_allowed, key_tool_not_allowed) write exactly one denial
-  receipt and NO mcp.preperm_reject event when a permit is present, or exactly
-  one mcp.preperm_reject event and NO receipt when no permit is present.
+  demo_tool_not_allowed, key_tool_not_allowed) write one denial receipt and
+  NO mcp.preperm_reject event when a permit is present, or one
+  mcp.preperm_reject event and NO receipt when no permit is present. A demo key
+  with its sign-up permit is attributable; a demo key with no permit is not.
 
 Each refusal is retried to prove the record is written per refusal, not once
 per request.
@@ -347,12 +348,13 @@ async def test_attributable_key_tool_not_allowed_one_event_per_refusal(
 
 
 @pytest.mark.anyio
-async def test_attributable_demo_tool_not_allowed_one_event_per_refusal(
+async def test_attributable_demo_tool_not_allowed_gets_receipt_not_event(
     client, clean_database, preperm_flags, monkeypatch: pytest.MonkeyPatch
 ):
-    """Attributable refusal (demo_tool_not_allowed): one event per refusal, no receipt.
+    """Attributable refusal (demo_tool_not_allowed) with a sign-up permit.
 
-    Demo tenant with tool not in allowlist creates preperm_reject events.
+    Each refusal writes one denial receipt under the sign-up permit and no
+    mcp.preperm_reject event.
     """
     # Set up demo environment
     settings = get_settings()
@@ -402,18 +404,63 @@ async def test_attributable_demo_tool_not_allowed_one_event_per_refusal(
         assert resp2.status_code == 200, resp2.text
         assert resp2.json()["error"]["message"] == "demo_tool_not_allowed"
 
-        # Exactly 2 events (one per refusal), zero receipts
+        # One denial receipt per refusal, zero preperm events
         events_after = await _count_preperm_reject_events(
             wallet_id=demo_data["wallet_id"]
         )
         receipts_after = await _count_receipts(wallet_id=demo_data["wallet_id"])
 
-        assert events_after == before_events + 2, (
-            f"Expected 2 preperm_reject events (one per refusal), "
-            f"got {events_after - before_events}"
+        assert events_after == before_events, (
+            "An attributable refusal that has a receipt must not also write "
+            f"mcp.preperm_reject, got {events_after - before_events}"
         )
-        assert receipts_after == before_receipts, (
-            "Attributable refusal without permit should not create receipts"
+        assert receipts_after == before_receipts + 2, (
+            f"Expected 2 denial receipts, got {receipts_after - before_receipts}"
         )
+    finally:
+        get_service_registry().unregister_local(tool_name)
+
+
+@pytest.mark.anyio
+async def test_unattributable_demo_tool_not_allowed_gets_event_only(
+    client, clean_database, preperm_flags, monkeypatch: pytest.MonkeyPatch
+):
+    """A demo key with no sign-up permit gets the plain refusal and one event."""
+    settings = get_settings()
+    monkeypatch.setattr(settings, "ENVIRONMENT", "local")
+    monkeypatch.setattr(settings, "ENABLE_DEMO_TENANT", True)
+    # partner.echo is excluded, so issuance mints no sign-up permit.
+    monkeypatch.setattr(settings, "DEMO_ALLOWED_TOOLS", "partner.other")
+    monkeypatch.setattr(settings, "DEMO_WALLET_CREDITS", Decimal("10"))
+    monkeypatch.setattr(settings, "DEMO_ISSUE_PER_IP_PER_DAY", 10)
+
+    demo_resp = await client.post("/v1/demo/keys", json={})
+    assert demo_resp.status_code == 201, demo_resp.text
+    demo_data = demo_resp.json()
+    assert demo_data["permit_id"] is None
+
+    tool_name = "preperm.one.record.demo.nopermit"
+    _register_tool(tool_name)
+    try:
+        headers = {"X-API-Key": demo_data["api_key"]}
+        wallet_id = demo_data["wallet_id"]
+        before_events = await _count_preperm_reject_events(wallet_id=wallet_id)
+        before_receipts = await _count_receipts(wallet_id=wallet_id)
+        for request_id in ("nop1", "nop2"):
+            resp = await client.post(
+                "/mcp/messages",
+                json=_tools_call(
+                    tool=tool_name, wallet_id=wallet_id, request_id=request_id
+                ),
+                headers=headers,
+            )
+            assert resp.status_code == 200, resp.text
+            error = resp.json()["error"]
+            assert error["message"] == "demo_tool_not_allowed"
+            assert "receipt" not in (error.get("data") or {})
+        events_after = await _count_preperm_reject_events(wallet_id=wallet_id)
+        receipts_after = await _count_receipts(wallet_id=wallet_id)
+        assert events_after == before_events + 2
+        assert receipts_after == before_receipts
     finally:
         get_service_registry().unregister_local(tool_name)

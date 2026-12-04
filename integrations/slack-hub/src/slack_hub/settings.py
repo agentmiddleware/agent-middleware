@@ -139,6 +139,12 @@ class HubSettings(BaseSettings):
     amw_issuer_wallet_id: str = Field(default="", validation_alias="AMW_ISSUER_WALLET_ID")
     amw_subject_wallet_id: str = Field(default="", validation_alias="AMW_SUBJECT_WALLET_ID")
     hub_run_dispatcher: bool = Field(default=True, validation_alias="HUB_RUN_DISPATCHER")
+    hub_recovery_threshold_seconds: int = Field(
+        default=30, validation_alias="HUB_RECOVERY_THRESHOLD_SECONDS"
+    )
+    hub_recovery_interval_seconds: int = Field(
+        default=60, validation_alias="HUB_RECOVERY_INTERVAL_SECONDS"
+    )
     hub_idempotency_hmac_key: str = Field(
         default="TEST-ONLY-default-hmac-key-for-tests",
         validation_alias="HUB_IDEMPOTENCY_HMAC_KEY",

@@ -135,7 +135,8 @@ async def load_task(
 
     task = await session.scalar(query)
     if task is None:
-        raise HubError("task_not_found", detail="task not found", details={"task_id": task_id})
+        # MEDIUM 6: Use "not_found" (not "task_not_found") for byte-identical 404 body
+        raise HubError("not_found", detail="task not found")
     return task
 
 

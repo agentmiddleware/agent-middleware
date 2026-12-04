@@ -51,6 +51,8 @@ TURN_ROLES = ("requester", "coordinator", "worker", "system")
 DISPATCH_STATUSES = ("queued", "leased", "succeeded", "failed", "denied", "dead")
 APPROVAL_STATUSES = ("pending", "granted", "denied", "expired")
 INBOUND_OUTCOMES = ("accepted", "ignored", "denied")
+EVENT_PROCESSING_STATUSES = ("received", "processing", "processed", "denied", "failed")
+INTERACTION_PROCESSING_STATUSES = ("received", "processing", "processed", "denied", "failed")
 TRANSCRIPT_STATUSES = ("pending", "posted", "failed")
 ACTOR_TYPES = ("slack_user", "bot", "coordinator", "partner_gateway", "system")
 
@@ -236,6 +238,65 @@ class InboundEvent(Base):
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     kind: Mapped[str] = mapped_column(String, nullable=False)
     outcome: Mapped[str] = mapped_column(String, nullable=False)
+
+
+class PersistentEvent(Base):
+    """Durable storage for Slack events awaiting or undergoing processing.
+    
+    Status flow: received -> processed/denied/failed
+    Recovery picks up events stuck in 'received' status.
+    """
+    __tablename__ = "persistent_events"
+    __table_args__ = (
+        CheckConstraint(
+            _in_clause("status", EVENT_PROCESSING_STATUSES),
+            name="ck_persistent_events_status",
+        ),
+        PrimaryKeyConstraint("team_id", "event_id", name="pk_persistent_events"),
+        Index("ix_persistent_events_recovery", "status", "received_at"),
+    )
+
+    team_id: Mapped[str] = mapped_column(String, nullable=False, primary_key=True)
+    event_id: Mapped[str] = mapped_column(String, nullable=False, primary_key=True)
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    status: Mapped[str] = mapped_column(String, nullable=False)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    task_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class PersistentInteraction(Base):
+    """Durable storage for Slack interactions awaiting or undergoing processing.
+    
+    Status flow: received -> processed/denied/failed
+    Recovery picks up interactions stuck in 'received' status.
+    Dedup key is (team_id, action_ts, user_id, action_value).
+    """
+    __tablename__ = "persistent_interactions"
+    __table_args__ = (
+        CheckConstraint(
+            _in_clause("status", INTERACTION_PROCESSING_STATUSES),
+            name="ck_persistent_interactions_status",
+        ),
+        PrimaryKeyConstraint(
+            "team_id", "action_ts", "user_id", "action_value",
+            name="pk_persistent_interactions"
+        ),
+        Index("ix_persistent_interactions_recovery", "status", "received_at"),
+    )
+
+    team_id: Mapped[str] = mapped_column(String, nullable=False, primary_key=True)
+    action_ts: Mapped[str] = mapped_column(String, nullable=False, primary_key=True)
+    user_id: Mapped[str] = mapped_column(String, nullable=False, primary_key=True)
+    action_value: Mapped[str] = mapped_column(String, nullable=False, primary_key=True)
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    status: Mapped[str] = mapped_column(String, nullable=False)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    task_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    action: Mapped[str | None] = mapped_column(String, nullable=True)
+    processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class TranscriptPost(Base):

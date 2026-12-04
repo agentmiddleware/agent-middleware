@@ -210,6 +210,17 @@ async def handle_event_callback(
             # Worker events often have no Slack user. A present user must be allowlisted
             # only when the command is a human command. Worker turns skip that.
             pass
+        
+        # HIGH 5: Check revoked installation for thread commands
+        from slack_hub.db import get_tenant_id
+        try:
+            await get_tenant_id(session, team_id)
+        except HubError as exc:
+            if exc.code == "installation_not_found":
+                row.outcome = "ignored"
+                return {"ok": True, "ignored": "installation_not_found"}
+            raise
+        
         task = await _task_for_thread(session, channel_id, thread_ts)
         if task is None or task.assigned_bot_id != worker_key:
             row.outcome = "ignored"
@@ -292,6 +303,16 @@ async def handle_event_callback(
 
     command = _COMMAND.match(text)
     if command and in_thread:
+        # HIGH 5: Check revoked installation for thread commands
+        from slack_hub.db import get_tenant_id
+        try:
+            await get_tenant_id(session, team_id)
+        except HubError as exc:
+            if exc.code == "installation_not_found":
+                row.outcome = "ignored"
+                return {"ok": True, "ignored": "installation_not_found"}
+            raise
+        
         name = command.group(1).lower()
         named_id = command.group(2)
         task = await _task_for_thread(session, channel_id, thread_ts)

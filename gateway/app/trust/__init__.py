@@ -151,6 +151,7 @@ from .receipts import (
     ReceiptService,
     ReceiptWriteContendedError,
     get_receipt_service,
+    receipt_digest_for_model,
 )
 from .refund_reconciliation import (
     RefundReconciliationContendedError,
@@ -245,6 +246,7 @@ __all__ = [
     "ReceiptError",
     "ReceiptWriteContendedError",
     "get_receipt_service",
+    "receipt_digest_for_model",
     # failed-refund reconciliation
     "RefundReconciliationContendedError",
     "RefundReconciliationError",

@@ -42,6 +42,7 @@ from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import AliasChoices, BaseModel, Field, model_validator
 from sqlalchemy.exc import IntegrityError
+from sqlmodel import col, select
 
 from ..audit.lightweight import record_audit
 from ..core.config import DuplicateGuardMode, get_settings
@@ -87,7 +88,8 @@ from ..services.action_permits import (
     validate_action_request,
 )
 from ..db.database import get_session_factory
-from ..db.models import PermitModel
+from ..db.models import APIKeyModel, PermitModel, ReceiptModel, WalletModel
+from ..services.demo_tenant import DEMO_TOOL
 from ..services.mcp_generator import get_mcp_generator
 from ..services.dogfood_tool import sync_dogfood_tool_registration
 from ..services.mcp_phase9_tools import sync_proof_surface_mcp_registration
@@ -133,6 +135,7 @@ from ..trust import (
     PermitWriteContendedError,
     PermitError,
     PolicyDecision,
+    ReceiptError,
     ReceiptWriteContendedError,
     evaluate_tool_invocation,
     evaluate_wallet_policy,
@@ -144,6 +147,7 @@ from ..trust import (
     get_permit_service,
     get_quote_service,
     get_receipt_service,
+    receipt_digest_for_model,
     permit_constraints_snapshot,
     recipient_binding_matches,
     record_audit_event,
@@ -1306,7 +1310,12 @@ async def _execute_registered_tool(
             owned_record=owned_record,
         )
     except ToolPermissionDenied as exc:
-        if exc.receipt is None and permit_id and wallet_id:
+        if (
+            exc.receipt is None
+            and str(exc) != "demo_tool_not_allowed"
+            and permit_id
+            and wallet_id
+        ):
             exc.receipt = await _action_request_denial_receipt(
                 permit_id=permit_id,
                 wallet_id=wallet_id,
@@ -1363,6 +1372,83 @@ async def _execute_registered_tool(
         raise
 
 
+async def _demo_tool_denial_receipt(
+    *,
+    wallet_id: str | None,
+    auth: AuthContext,
+    tool_name: str,
+    arguments: dict[str, Any],
+    endpoint: str,
+    transport: str,
+    request_id: str | None,
+    transport_key: str | None,
+) -> dict[str, Any] | None:
+    """Find the calling demo key's sign-up authority, without minting any.
+
+    Anonymous issuance creates its permit before returning the key. Authentication
+    records first_used_at before a caller can mint an auto or self-service permit.
+    That window distinguishes the sign-up permit even for keys issued before this
+    receipt path existed. Never substitute a later permit for missing authority.
+    """
+    if (
+        auth.tenant != "demo"
+        or not auth.key_id
+        or not wallet_id
+        or auth.wallet_id != wallet_id
+    ):
+        return None
+    async with get_session_factory()() as session:
+        key = await session.get(APIKeyModel, auth.key_id)
+        wallet = await session.get(WalletModel, wallet_id)
+        if (
+            key is None
+            or key.wallet_id != wallet_id
+            or key.tenant != "demo"
+            or key.first_used_at is None
+            or wallet is None
+            or wallet.tenant != "demo"
+        ):
+            return None
+        try:
+            metadata = json.loads(key.metadata_json or "{}")
+        except (TypeError, ValueError):
+            return None
+        if (
+            not isinstance(metadata, dict)
+            or metadata.get("name") != "self-provisioned-demo"
+        ):
+            return None
+        permit = (
+            await session.execute(
+                select(PermitModel)
+                .where(
+                    PermitModel.subject_wallet_id == wallet_id,
+                    PermitModel.subject_key_id == auth.key_id,
+                    PermitModel.issuer_wallet_id == wallet_id,
+                    PermitModel.issued_at >= key.created_at,
+                    PermitModel.issued_at <= key.first_used_at,
+                )
+                .order_by(col(PermitModel.issued_at), col(PermitModel.permit_id))
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+    if permit is None:
+        return None
+    return await _action_request_denial_receipt(
+        permit_id=permit.permit_id,
+        wallet_id=wallet_id,
+        auth=auth,
+        tool_name=tool_name,
+        arguments=arguments,
+        reason="demo_tool_not_allowed",
+        endpoint=endpoint,
+        transport=transport,
+        request_id=request_id,
+        transport_key=transport_key,
+        demo_issue_denial=True,
+    )
+
+
 async def _action_request_denial_receipt(
     *,
     permit_id: str,
@@ -1375,11 +1461,13 @@ async def _action_request_denial_receipt(
     transport: str,
     request_id: str | None,
     transport_key: str | None,
+    demo_issue_denial: bool = False,
 ) -> dict[str, Any] | None:
     """Receipt a verified subject's refused request, never its execution owner.
 
-    Expiry/revocation removes execution authority, not eligibility for denial
-    evidence. Foreign or unsigned authority does not establish that eligibility.
+    Expiry/exhaustion removes execution authority, not eligibility for denial
+    evidence. Action permits may also be revoked; the demo sign-up exception
+    requires unrevoked authority. Foreign or unsigned authority is ineligible.
     """
     if not auth.is_bootstrap_admin and auth.wallet_id != wallet_id:
         return None
@@ -1387,9 +1475,21 @@ async def _action_request_denial_receipt(
         model = await session.get(PermitModel, permit_id)
     if (
         model is None
-        or model.action_contract_version != 1
+        or (not demo_issue_denial and model.action_contract_version != 1)
         or model.subject_wallet_id != wallet_id
         or (model.subject_key_id and model.subject_key_id != auth.key_id)
+    ):
+        return None
+    if demo_issue_denial and (
+        reason != "demo_tool_not_allowed"
+        or auth.tenant != "demo"
+        or not auth.key_id
+        or model.subject_key_id != auth.key_id
+        or model.issuer_wallet_id != wallet_id
+        or model.action_contract_version is not None
+        or json.loads(model.allowed_tools_json) != [DEMO_TOOL]
+        or model.status == "revoked"
+        or model.revoked_at is not None
     ):
         return None
     try:
@@ -1397,6 +1497,34 @@ async def _action_request_denial_receipt(
             return None
     except (TypeError, ValueError):
         return None
+    sequence = None
+    prev_receipt_digest = None
+    if demo_issue_denial:
+        # Only demo denials opt into this chain. Existing execution receipts
+        # keep their current optional provenance behavior. The service checks
+        # the predecessor and enforces unique (permit_id, sequence) on insert;
+        # concurrent append conflicts fail closed like other receipt failures.
+        async with get_session_factory()() as session:
+            previous = (
+                await session.execute(
+                    select(ReceiptModel)
+                    .where(
+                        ReceiptModel.permit_id == permit_id,
+                        col(ReceiptModel.sequence).is_not(None),
+                    )
+                    .order_by(col(ReceiptModel.sequence).desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            sequence = 0
+            if previous is not None:
+                assert previous.sequence is not None
+                sequence = previous.sequence + 1
+                prev_receipt_digest = await receipt_digest_for_model(
+                    previous, session=session
+                )
+                if prev_receipt_digest is None:
+                    raise ReceiptError("receipt_prev_unverified")
     # This hashes the refused request. It is intentionally not the authorized
     # action digest and carries no idempotency/dispatch/ledger owner linkage.
     denied_request = {
@@ -1441,6 +1569,8 @@ async def _action_request_denial_receipt(
         reason_code=_stable_receipt_reason(reason),
         audit_event_id=audit.event_id,
         constraints_evaluated={"evidence_scope": "request_denial"},
+        sequence=sequence,
+        prev_receipt_digest=prev_receipt_digest,
     )
     return _receipt_response_payload(receipt)
 
@@ -1656,8 +1786,6 @@ async def _execute_registered_tool_inner(
         raise ToolPermissionDenied("key_tool_not_allowed")
     demo_tools = settings.demo_allowed_tools_list
     if demo_tools:
-        from app.db.models import WalletModel
-
         async with get_session_factory()() as session:
             wallet = await session.get(WalletModel, wallet_id)
         if (
@@ -1665,15 +1793,31 @@ async def _execute_registered_tool_inner(
             and getattr(wallet, "tenant", None) == "demo"
             and tool_name not in demo_tools
         ):
-            await record_preperm_reject(
-                reason_code="demo_tool_not_allowed",
-                reject_stage="tool_allowlist",
+            demo_denial_receipt = await _demo_tool_denial_receipt(
+                wallet_id=wallet_id,
                 auth=auth,
-                transport=transport,
+                tool_name=tool_name,
+                arguments=arguments,
                 endpoint=endpoint,
+                transport=transport,
                 request_id=request_id,
+                transport_key=idempotency_key,
             )
-            raise ToolPermissionDenied("demo_tool_not_allowed")
+            if demo_denial_receipt is None:
+                # One record per refusal: an attributable refusal is recorded
+                # by its denial receipt, so only an unattributable one gets
+                # the pre-permit audit event.
+                await record_preperm_reject(
+                    reason_code="demo_tool_not_allowed",
+                    reject_stage="tool_allowlist",
+                    auth=auth,
+                    transport=transport,
+                    endpoint=endpoint,
+                    request_id=request_id,
+                )
+            raise ToolPermissionDenied(
+                "demo_tool_not_allowed", receipt=demo_denial_receipt
+            )
 
     governed_call = bool(permit_id) or (
         settings.TRUST_MODE_ENABLED and not settings.ALLOW_LEGACY_UNPERMITTED_MCP
@@ -5188,15 +5332,28 @@ async def _maybe_mint_demo_permit(request: GovernedRequest) -> str | None:
             and request.tool_name not in request.auth.allowed_tools
         )
     ):
-        await record_preperm_reject(
-            reason_code="demo_tool_not_allowed",
-            reject_stage="tool_allowlist",
+        receipt = await _demo_tool_denial_receipt(
+            wallet_id=request.wallet_id,
             auth=request.auth,
-            transport=request.transport,
+            tool_name=request.tool_name,
+            arguments=request.arguments,
             endpoint=request.endpoint,
+            transport=request.transport,
             request_id=request.request_id,
+            transport_key=request.idempotency_key,
         )
-        raise ToolPermissionDenied("demo_tool_not_allowed")
+        if receipt is None:
+            # One record per refusal: only an unattributable refusal gets the
+            # pre-permit audit event; an attributable one has its receipt.
+            await record_preperm_reject(
+                reason_code="demo_tool_not_allowed",
+                reject_stage="tool_allowlist",
+                auth=request.auth,
+                transport=request.transport,
+                endpoint=request.endpoint,
+                request_id=request.request_id,
+            )
+        raise ToolPermissionDenied("demo_tool_not_allowed", receipt=receipt)
     _ensure_local_mcp_tools_registered()
     registry = get_service_registry()
     record = registry.get_local(request.tool_name)

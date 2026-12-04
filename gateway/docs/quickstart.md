@@ -456,6 +456,14 @@ limits are bounded by `DEMO_AUTO_PERMIT_MAX_CREDITS` and
 again with the same `Idempotency-Key`:
 a retry with the same key returns the original receipt instead of dispatching again.
 
+Calls refused with `demo_tool_not_allowed` include a signed denial receipt
+under the key's existing sign-up permit when that permit belongs to the same
+wallet and key, has a valid signature, and is not revoked. The receipt ID
+identifies tamper-evident evidence of the refusal with zero authorized and
+charged credits. No tool runs, no new permit is minted, and no ledger entry
+or platform fee is created. A key issued without a sign-up permit receives
+the plain refusal without a receipt.
+
 ## Starting over
 
 State persists across restarts (`make quickstart` resumes where you left

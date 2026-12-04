@@ -109,6 +109,7 @@ from app.routers.mcp import (
     TerminalRecordContendedError,
     ToolExecutionError,
     ToolPermissionDenied,
+    _demo_tool_denial_receipt,
     _ensure_local_mcp_tools_registered,
     _handle_tools_call,
     _handle_tools_list,
@@ -760,6 +761,63 @@ def _delivery_uncertain_tool_result(
 
 
 async def _governed_tools_call(
+    *,
+    auth: AuthContext,
+    tool_name: str,
+    arguments: dict[str, Any],
+    client_idempotency_key: str | None,
+    request_id: str | None,
+    permit_id: str | None = None,
+) -> dict[str, Any]:
+    """Attach sign-up evidence when demo auto-mint refuses a tool."""
+    try:
+        return await _governed_tools_call_inner(
+            auth=auth,
+            tool_name=tool_name,
+            arguments=arguments,
+            client_idempotency_key=client_idempotency_key,
+            request_id=request_id,
+            permit_id=permit_id,
+        )
+    except McpError as exc:
+        if (
+            permit_id is not None
+            or auth.tenant != "demo"
+            or not auth.wallet_id
+            or exc.error.code != -32003
+            or exc.error.message != "demo_tool_not_allowed"
+        ):
+            raise
+        data = dict(exc.error.data or {})
+        if data.get("receipt") is not None:
+            raise
+        # Auto-mint refuses before the governed pipeline's error ladder.
+        # Use that ladder's receipt convention and pre-effect contention
+        # mapping without changing which validation error wins.
+        try:
+            receipt = await _demo_tool_denial_receipt(
+                auth=auth,
+                wallet_id=auth.wallet_id,
+                tool_name=tool_name,
+                arguments=arguments,
+                endpoint="/mcp",
+                transport="jsonrpc",
+                request_id=request_id,
+                transport_key=client_idempotency_key,
+            )
+        except AuditChainContendedError as evidence_error:
+            raise _mcp_error(-32005, "audit_chain_head_contention") from evidence_error
+        except ReceiptWriteContendedError as evidence_error:
+            raise _mcp_error(
+                -32005, ReceiptWriteContendedError.reason
+            ) from evidence_error
+        if receipt is None:
+            raise
+        data["receipt"] = receipt
+        raise _mcp_error(exc.error.code, exc.error.message, data) from exc
+
+
+async def _governed_tools_call_inner(
     *,
     auth: AuthContext,
     tool_name: str,

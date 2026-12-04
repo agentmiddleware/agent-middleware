@@ -44,7 +44,11 @@ async def client():
 
 @pytest.fixture
 def demo_settings(monkeypatch: pytest.MonkeyPatch):
+    # Cache-clearing tests detach the pipeline's import-time settings reference.
+    # Start fresh and bind it to the same settings used by issuance and auto-mint.
+    get_settings.cache_clear()
     settings = get_settings()
+    monkeypatch.setattr(mcp_router, "settings", settings)
     raw_private_key = Ed25519PrivateKey.generate().private_bytes(
         Encoding.Raw, PrivateFormat.Raw, NoEncryption()
     )
@@ -65,19 +69,17 @@ def demo_settings(monkeypatch: pytest.MonkeyPatch):
         "DEMO_ISSUE_GLOBAL_PER_HOUR": 100,
         "DEMO_ISSUE_GLOBAL_PER_DAY": 100,
         "DEMO_MAX_LIVE_KEYS": 100,
+        "TRUST_MODE_ENABLED": True,
+        "ALLOW_LEGACY_UNPERMITTED_MCP": False,
         "TRUST_SIGNING_PRIVATE_KEY_B64": signing_key,
     }.items():
         monkeypatch.setattr(settings, name, value)
-    monkeypatch.setattr(mcp_router.settings, "TRUST_MODE_ENABLED", True)
-    monkeypatch.setattr(mcp_router.settings, "ALLOW_LEGACY_UNPERMITTED_MCP", False)
-    monkeypatch.setattr(
-        mcp_router.settings, "TRUST_SIGNING_PRIVATE_KEY_B64", signing_key
-    )
     monkeypatch.setattr(get_signing_key_service(), "_private_key", None)
     try:
         yield settings
     finally:
         _memory_counters.clear()
+        get_settings.cache_clear()
 
 
 @pytest.fixture

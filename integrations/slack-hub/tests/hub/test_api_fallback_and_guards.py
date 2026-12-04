@@ -361,14 +361,14 @@ def test_production_guard_rejects_test_secrets(monkeypatch: pytest.MonkeyPatch) 
     with pytest.raises(ValueError):
         HubSettings(
             hub_env="production",
-            slack_signing_secret="real-looking-but-not",
+            slack_signing_secret="TEST-ONLY-real-looking-but-not",
             hub_provider="fake",
             hub_fallback_base_url="https://partner.example.com",
         )
     with pytest.raises(ValueError):
         HubSettings(
             hub_env="production",
-            slack_signing_secret="real-looking-but-not",
+            slack_signing_secret="TEST-ONLY-real-looking-but-not",
             hub_provider="grok",
             hub_fallback_base_url="http://partner.example.com",
         )

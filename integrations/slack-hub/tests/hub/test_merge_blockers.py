@@ -173,7 +173,7 @@ def settings() -> HubSettings:
     from slack_hub.settings import ChannelRule, WorkerBot
 
     return HubSettings(
-        slack_signing_secret="test-secret",
+        slack_signing_secret="TEST-ONLY-test-secret",
         hub_self_bot_id="B123",
         hub_default_budget_credits=100,
         slack_hub_base_url="https://test.example.com",

@@ -51,7 +51,18 @@ _PROD_TRUST_ENV = {
     # validate_trust_mode_config refuses SQLite here: SQLAlchemy silently drops
     # SELECT ... FOR UPDATE on SQLite, which the money and permit paths rely on.
     "DATABASE_URL": "postgresql+asyncpg://user:pw@db.internal:5432/trust",
+    # Production-like boots require REDIS_URL for the shared rate limiter
+    # (issue #288). These tests set ALLOW_IN_MEMORY_STORE so they can boot
+    # without a Redis process. The opt-out covers the rate limiter only.
+    # DATABASE_URL above is what supplies durable state. REDIS_URL is cleared
+    # in the fixture so an unreachable host is not part of this posture.
+    "ALLOW_IN_MEMORY_STORE": "true",
 }
+
+# Host shells sometimes export REDIS_URL. These tests must not inherit it:
+# an unreachable host would turn /health into a 503 and stop exercising the
+# opt-out posture.
+_CLEARED_FOR_POSTURE = ("REDIS_URL",)
 
 
 def _bind_settings_aliases(cfg) -> dict:
@@ -83,11 +94,15 @@ def _restore_settings_aliases(previous: dict) -> None:
 @pytest.fixture
 def production_trust_flags():
     """Engage the production trust flag set without flipping the whole suite."""
-    saved_env = {key: os.environ.get(key) for key in _PROD_TRUST_ENV}
+    saved_env = {
+        key: os.environ.get(key) for key in (*_PROD_TRUST_ENV, *_CLEARED_FOR_POSTURE)
+    }
     previous_aliases: dict | None = None
     try:
         for key, value in _PROD_TRUST_ENV.items():
             os.environ[key] = value
+        for key in _CLEARED_FOR_POSTURE:
+            os.environ.pop(key, None)
         get_settings.cache_clear()
         cfg = get_settings()
         assert cfg.TRUST_MODE_ENABLED is True
@@ -137,6 +152,7 @@ def test_production_trust_flags_are_strict(production_trust_flags):
         webauthn_allow_mock=cfg.WEBAUTHN_ALLOW_MOCK,
         enable_proof_surfaces=cfg.ENABLE_PROOF_SURFACES,
         database_url=cfg.DATABASE_URL,
+        allow_in_memory_store=cfg.ALLOW_IN_MEMORY_STORE,
     )
     assert (
         describe_permissive_trust_mode(
@@ -159,6 +175,8 @@ print(json.dumps(paths))
 """
     env = os.environ.copy()
     env.update(_PROD_TRUST_ENV)
+    for key in _CLEARED_FOR_POSTURE:
+        env.pop(key, None)
     result = subprocess.run(
         [sys.executable, "-c", script],
         cwd=REPO_ROOT,
@@ -213,7 +231,6 @@ asyncio.run(probe())
         MCP_UPSTREAM_TOOL_NAME="pay",
         MCP_UPSTREAM_PUBLIC_TOOL_ID="partner.pay",
         MCP_UPSTREAM_BEARER_TOKEN="synthetic-fixture-token",
-        STATE_BACKEND="memory",
         VALID_API_KEYS="test-key",
     )
     result = subprocess.run(
@@ -354,7 +371,12 @@ async def test_receipt_keys_remain_public_in_production(client, production_trust
     assert jwks.status_code != 403
     assert jwks.status_code in {200, 503}
     health = await client.get("/health")
+    # No REDIS_URL, so liveness stays up. The opt-out is on runtime_degradation,
+    # not on the status field a probe restarts on.
     assert health.status_code == 200
+    body = health.json()
+    assert body["status"] == "healthy"
+    assert body["runtime_degradation"]["degraded"] is True
 
 
 @pytest.mark.production_trust

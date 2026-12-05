@@ -469,6 +469,15 @@ class Settings(BaseSettings):
     # Deployment-wide anonymous ceiling, as a multiple of RATE_LIMIT_PER_MINUTE.
     RATE_LIMIT_ANONYMOUS_GLOBAL_MULTIPLIER: int = Field(default=20, ge=1)
 
+    # --- Slack hub coordinator limiter (integrations/slack-hub) ---
+    # Safe defaults: finite ceilings so a missing env file cannot open an
+    # unbounded dispatch path. Env aliases match SLACK_HUB_* in the package.
+    SLACK_HUB_MAX_TURNS: int = Field(default=20, ge=1)
+    SLACK_HUB_MAX_WALL_SECONDS: int = Field(default=600, ge=1)
+    SLACK_HUB_RATE_LIMIT: int = Field(default=60, ge=1)
+    SLACK_HUB_RATE_WINDOW_SECONDS: int = Field(default=60, ge=1)
+    SLACK_HUB_DEFAULT_BUDGET_CREDITS: float = Field(default=1000.0, ge=0)
+
     # --- LLM / AI Agent Intelligence ---
     # Provider: openai, azure, anthropic, ollama
     LLM_PROVIDER: str = "openai"

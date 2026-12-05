@@ -19,6 +19,7 @@ from app.db.models import (
     HumanApprovalModel,
     IdempotencyRecordModel,
     LedgerEntryModel,
+    McpDispatchAttemptModel,
     PermitModel,
     ReceiptModel,
     WalletModel,
@@ -693,6 +694,15 @@ class RefundReconciliationService:
                     item.ledger_entry_id,
                     with_for_update=True,
                 )
+                # Locked before the permit, the order
+                # release_dispatch_budget_once takes them in (attempt, then
+                # permit), so this retry and the sweep cannot deadlock.
+                attempt = await self._dispatch_attempt_for_item(
+                    session,
+                    record=record,
+                    receipt=receipt,
+                    item=item,
+                )
                 permit = await session.get(
                     PermitModel,
                     item.permit_id,
@@ -761,7 +771,19 @@ class RefundReconciliationService:
                     raise RefundReconciliationError(
                         "refund_reconciliation_state_conflict"
                     )
-                if permit.spent_credits < item.credits:
+                # A governed upstream call's reservation is keyed by its
+                # dispatch attempt, and the live path, the dispatch reconciler
+                # and the budget-only sweep all give it back through
+                # release_dispatch_budget_once, which sets budget_released_at.
+                # When one of them already did, this retry must not decrement
+                # again: that second release is what let a permit admit one
+                # call's cost past max_credits (issue #434). It also must not
+                # refuse the item as a budget conflict, or an item whose
+                # reservation is already back would stay pending for good.
+                release_reservation = (
+                    attempt is None or attempt.budget_released_at is None
+                )
+                if release_reservation and permit.spent_credits < item.credits:
                     raise RefundReconciliationError(
                         "refund_reconciliation_budget_conflict"
                     )
@@ -794,27 +816,56 @@ class RefundReconciliationService:
                         correlation_id=item.ledger_entry_id,
                     )
                     session.add(refund)
-                # Release the permit reservation with a clamped relative UPDATE
-                # for the same reason: ``permits.py`` guarantees that every
-                # ``spent_credits`` write is decided by the database, and that
-                # guarantee is only as good as its weakest caller. This one sat
-                # outside that module and wrote back a value read earlier.
-                await session.execute(
-                    sa_update(PermitModel)
-                    .where(
-                        cast(
-                            ColumnElement[bool],
-                            PermitModel.permit_id == permit.permit_id,
+                if attempt is not None and release_reservation:
+                    # The same once-only gate as release_dispatch_budget_once,
+                    # in this transaction: exactly one caller can flip
+                    # budget_released_at from NULL, on every engine (FOR
+                    # UPDATE is a no-op on SQLite). Setting it here is what
+                    # stops a later sweep or reconcile from releasing this
+                    # reservation a second time.
+                    released_at = utc_now()
+                    claimed = await session.execute(
+                        sa_update(McpDispatchAttemptModel)
+                        .where(
+                            cast(
+                                ColumnElement[bool],
+                                McpDispatchAttemptModel.attempt_id
+                                == attempt.attempt_id,
+                            ),
+                            cast(
+                                ColumnElement[bool],
+                                cast(
+                                    Any, McpDispatchAttemptModel.budget_released_at
+                                ).is_(None),
+                            ),
                         )
+                        .values(budget_released_at=released_at, updated_at=released_at)
+                        .execution_options(synchronize_session=False)
                     )
-                    .values(
-                        spent_credits=clamped_decrement(
-                            PermitModel.spent_credits, item.credits
-                        ),
-                        updated_at=utc_now(),
+                    release_reservation = (cast(Any, claimed).rowcount or 0) == 1
+                if release_reservation:
+                    # Release the permit reservation with a clamped relative
+                    # UPDATE for the same reason: ``permits.py`` guarantees
+                    # that every ``spent_credits`` write is decided by the
+                    # database, and that guarantee is only as good as its
+                    # weakest caller. This one sat outside that module and
+                    # wrote back a value read earlier.
+                    await session.execute(
+                        sa_update(PermitModel)
+                        .where(
+                            cast(
+                                ColumnElement[bool],
+                                PermitModel.permit_id == permit.permit_id,
+                            )
+                        )
+                        .values(
+                            spent_credits=clamped_decrement(
+                                PermitModel.spent_credits, item.credits
+                            ),
+                            updated_at=utc_now(),
+                        )
+                        .execution_options(synchronize_session=False)
                     )
-                    .execution_options(synchronize_session=False)
-                )
                 await session.refresh(permit)
                 resolved_at = utc_now().isoformat()
                 state = cast(dict[str, Any], payload["refund_reconciliation"])
@@ -831,6 +882,53 @@ class RefundReconciliationService:
                     payload=payload,
                 )
             return resolved, False
+
+    @staticmethod
+    async def _dispatch_attempt_for_item(
+        session: AsyncSession,
+        *,
+        record: IdempotencyRecordModel,
+        receipt: ReceiptModel,
+        item: RefundReconciliationItem,
+    ) -> McpDispatchAttemptModel | None:
+        """Lock the dispatch attempt that holds this item's reservation, if any.
+
+        A local tool call has no dispatch attempt; its reservation is released
+        only by the operator retry, as before. A governed upstream call has
+        exactly one, bound to the same idempotency record, and the receipt
+        names it. Any disagreement between the two fails closed.
+        """
+        attempt = (
+            await session.execute(
+                select(McpDispatchAttemptModel)
+                .where(
+                    cast(
+                        ColumnElement[bool],
+                        McpDispatchAttemptModel.idempotency_record_id
+                        == record.record_id,
+                    )
+                )
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if attempt is None:
+            if receipt.dispatch_attempt_id is not None:
+                raise RefundReconciliationError("refund_reconciliation_linkage_invalid")
+            return None
+        if (
+            (
+                receipt.dispatch_attempt_id is not None
+                and receipt.dispatch_attempt_id != attempt.attempt_id
+            )
+            or attempt.permit_id != item.permit_id
+            or attempt.wallet_id != item.wallet_id
+            or (
+                attempt.ledger_entry_id is not None
+                and attempt.ledger_entry_id != item.ledger_entry_id
+            )
+        ):
+            raise RefundReconciliationError("refund_reconciliation_linkage_invalid")
+        return attempt
 
     async def _apply_refund(
         self,

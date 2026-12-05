@@ -249,4 +249,7 @@ replay-safe tool calls."
 Do not say: "This is production-grade agent banking," "full autonomous economic
 actor infrastructure," or "complete cross-framework governance." Do not say
 "exactly-once." The gateway is Fair Source (FSL-1.1-ALv2), not open source.
-Receipts and the audit chain are tamper-evident.
+Receipts and the audit chain are tamper-evident, not immutable. The chain
+provides evidence of tampering, but it does not prevent it. An administrator
+who can alter the database and its chain metadata is inside the trust
+boundary. Append-only storage and external anchoring are not implemented.

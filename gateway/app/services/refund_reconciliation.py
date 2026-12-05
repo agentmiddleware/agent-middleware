@@ -865,22 +865,48 @@ class RefundReconciliationService:
                     )
                     release_claimed = (cast(Any, claimed).rowcount or 0) == 1
                 if release_claimed:
-                    await session.execute(
-                        sa_update(PermitModel)
-                        .where(
+                    permit_values: dict[str, Any] = {
+                        "spent_credits": clamped_decrement(
+                            PermitModel.spent_credits, release_credits
+                        ),
+                        "updated_at": utc_now(),
+                    }
+                    permit_guards = [
+                        cast(
+                            ColumnElement[bool],
+                            PermitModel.permit_id == permit.permit_id,
+                        )
+                    ]
+                    # Winning the claim also owns the attempt's call slot. As
+                    # in ``release_dispatch_budget_once``, a slot comes back
+                    # only for a call that never dispatched, in the same
+                    # statement, guarded on the counter this transaction read.
+                    released_counts = self._counts_without_undispatched_slot(
+                        attempt, permit
+                    )
+                    if released_counts is not None:
+                        permit_values["tool_call_counts_json"] = released_counts
+                        permit_guards.append(
                             cast(
                                 ColumnElement[bool],
-                                PermitModel.permit_id == permit.permit_id,
+                                PermitModel.tool_call_counts_json
+                                == permit.tool_call_counts_json,
                             )
                         )
-                        .values(
-                            spent_credits=clamped_decrement(
-                                PermitModel.spent_credits, release_credits
-                            ),
-                            updated_at=utc_now(),
-                        )
+                    released = await session.execute(
+                        sa_update(PermitModel)
+                        .where(*permit_guards)
+                        .values(**permit_values)
                         .execution_options(synchronize_session=False)
                     )
+                    if (cast(Any, released).rowcount or 0) != 1:
+                        # The call counter moved under this transaction, which
+                        # only an engine without row locks allows. Roll back
+                        # the claim with everything else; the item stays
+                        # pending and the retry can simply be sent again.
+                        raise RefundReconciliationError(
+                            "refund_reconciliation_state_conflict"
+                        )
                     await session.refresh(permit)
                 resolved_at = utc_now().isoformat()
                 state = cast(dict[str, Any], payload["refund_reconciliation"])
@@ -897,6 +923,37 @@ class RefundReconciliationService:
                     payload=payload,
                 )
             return resolved, False
+
+    @staticmethod
+    def _counts_without_undispatched_slot(
+        attempt: McpDispatchAttemptModel | None,
+        permit: PermitModel,
+    ) -> str | None:
+        """Return the permit's call counters with this attempt's slot given back.
+
+        ``None`` when there is no slot to return: a local tool, an attempt
+        that reserved none, one that dispatched (a dispatched call used its
+        slot even if it was later refunded), or a counter already at zero.
+        """
+        if (
+            attempt is None
+            or not attempt.call_slot_reserved
+            or attempt.dispatched_at is not None
+            or not permit.tool_call_counts_json
+        ):
+            return None
+        try:
+            counts = json.loads(permit.tool_call_counts_json)
+        except ValueError:
+            return None
+        if not isinstance(counts, dict):
+            return None
+        current = counts.get(attempt.public_tool_id)
+        # type() not isinstance(): bool subclasses int, and a malformed stored
+        # counter of ``true`` must not be treated as a decrementable number.
+        if type(current) is not int or current <= 0:
+            return None
+        return json.dumps({**counts, attempt.public_tool_id: current - 1})
 
     async def _apply_refund(
         self,

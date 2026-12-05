@@ -15,8 +15,9 @@ commit (a lost acknowledgement) or before it (a rollback).
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+import json
 from typing import Any
 
 import pytest
@@ -25,15 +26,23 @@ from sqlalchemy import select
 
 from app.core.time import utc_now
 from app.db.database import get_session_factory
-from app.db.models import LedgerEntryModel, McpDispatchAttemptModel, ReceiptModel
+from app.db.models import (
+    LedgerEntryModel,
+    McpDispatchAttemptModel,
+    PermitModel,
+    ReceiptModel,
+)
 from app.main import app
 from app.services.mcp_dispatch_attempts import McpDispatchAttemptService
 from app.services.mcp_dispatch_reconciliation import (
     get_mcp_dispatch_reconciliation_service,
 )
+from app.services.ownership import CallerIdentity
 from app.services.permits import get_permit_service
 from app.services.service_registry import get_service_registry
+from tests.conftest import interleaving_factory, requires_sqlite_row_lock_noop
 from tests.test_mcp_upstream_governed import (
+    ExecutorMode,
     FakeUpstreamExecutor,
     _call_body,
     _register_upstream,
@@ -90,6 +99,7 @@ class _Scenario:
                 wallet_id=self.wallet_id,
                 permit_id=self.permit_id,
                 idempotency_key=f"{self.tool_name}-call-{self._calls}",
+                message=f"call {self._calls}",
             ),
             headers=self.provisioned["agent_headers"],
         )
@@ -100,6 +110,14 @@ class _Scenario:
         permit = await get_permit_service().get_permit(self.permit_id)
         assert permit is not None
         return permit.spent_credits
+
+    async def calls_counted(self) -> int:
+        """The permit's ``max_calls_per_tool`` counter for this tool."""
+        async with get_session_factory()() as session:
+            permit = await session.get(PermitModel, self.permit_id)
+        assert permit is not None
+        counts = json.loads(permit.tool_call_counts_json or "{}")
+        return int(counts.get(self.tool_name, 0))
 
     async def wallet_paid(self) -> Decimal:
         wallet = await self.client.get(
@@ -169,19 +187,41 @@ async def _failed_call_with_raising_refund_checkpoint(
     suffix: str,
     checkpoint_commits: bool,
     other_spend: bool,
+    failure_mode: ExecutorMode = "returned_error",
+    max_calls: int | None = None,
 ) -> _Scenario:
     provisioned = await provision_agent_wallet(client)
     tool_name = f"partner-upstream-release-once-{suffix}"
     executor = FakeUpstreamExecutor("success")
     _register_upstream(tool_name, executor, credits_per_call=float(CALL_COST))
-    permit = await create_tool_permit(
-        client,
-        wallet_id=provisioned["agent_wallet_id"],
-        key_id=provisioned["key_id"],
-        tool_name=tool_name,
-        max_credits=float(MAX_CREDITS),
-        idem_key=f"{tool_name}-permit",
-    )
+    if max_calls is None:
+        permit = await create_tool_permit(
+            client,
+            wallet_id=provisioned["agent_wallet_id"],
+            key_id=provisioned["key_id"],
+            tool_name=tool_name,
+            max_credits=float(MAX_CREDITS),
+            idem_key=f"{tool_name}-permit",
+        )
+    else:
+        created = await client.post(
+            "/v1/permits",
+            json={
+                "issuer_wallet_id": provisioned["agent_wallet_id"],
+                "subject_wallet_id": provisioned["agent_wallet_id"],
+                "subject_key_id": provisioned["key_id"],
+                "allowed_tools": [tool_name],
+                "scopes": [f"tool:{tool_name}:invoke", "billing:charge"],
+                "max_credits": float(MAX_CREDITS),
+                "max_calls_per_tool": {tool_name: max_calls},
+                "expires_at": (
+                    datetime.now(timezone.utc) + timedelta(minutes=30)
+                ).isoformat(),
+            },
+            headers={**BOOTSTRAP_HEADERS, "Idempotency-Key": f"{tool_name}-permit"},
+        )
+        assert created.status_code == 201, created.text
+        permit = created.json()
     wallet = await client.get(
         f"/v1/billing/wallets/{provisioned['agent_wallet_id']}",
         headers=provisioned["agent_headers"],
@@ -207,7 +247,7 @@ async def _failed_call_with_raising_refund_checkpoint(
             await real_checkpoint(self, **kwargs)
         raise RuntimeError("refund checkpoint acknowledgement lost")
 
-    executor.mode = "returned_error"
+    executor.mode = failure_mode
     with monkeypatch.context() as patched:
         patched.setattr(
             McpDispatchAttemptService, "mark_debit_refunded", raising_checkpoint
@@ -372,5 +412,98 @@ async def test_operator_retry_resolves_an_item_the_sweep_already_released(
         assert await scenario.calls_admitted_until_refused() == 2
         assert await scenario.spent_credits() == MAX_CREDITS
         assert await scenario.wallet_paid() == MAX_CREDITS
+    finally:
+        get_service_registry().unregister_local(scenario.tool_name)
+
+
+@pytest.mark.anyio
+async def test_operator_retry_returns_the_call_slot_of_an_undispatched_call(
+    client, clean_database, monkeypatch
+):
+    """Winning the release also owns the attempt's ``max_calls_per_tool`` slot.
+
+    A call that failed before dispatch never used its slot, and the dispatch
+    reconciler returns it together with the reservation. Once the retry has
+    claimed the release the reconciler does nothing more, so the retry has to
+    return the slot itself or the counter stays one too high.
+    """
+    scenario = await _failed_call_with_raising_refund_checkpoint(
+        client,
+        monkeypatch,
+        suffix="call-slot",
+        checkpoint_commits=True,
+        other_spend=True,
+        failure_mode="pre_dispatch_failure",
+        max_calls=3,
+    )
+    try:
+        attempt = await scenario.attempt()
+        assert attempt.call_slot_reserved is True
+        assert attempt.dispatched_at is None
+        assert await scenario.calls_counted() == 2
+
+        resolved = await scenario.operator_retry()
+        assert resolved.status_code == 200, resolved.text
+        assert await scenario.calls_counted() == 1
+
+        assert await scenario.sweep() == 0
+        assert await scenario.calls_counted() == 1
+        await _assert_released_once(scenario)
+        # The paid call and the one admitted above; the refunded call's slot
+        # was returned once, not twice.
+        assert await scenario.calls_counted() == 2
+    finally:
+        get_service_registry().unregister_local(scenario.tool_name)
+
+
+@requires_sqlite_row_lock_noop
+@pytest.mark.anyio
+async def test_release_landing_inside_the_operator_retry_is_not_repeated(
+    client, clean_database, monkeypatch
+):
+    """The claim, not the earlier read, decides who releases.
+
+    The dispatch release is forced in after the retry has loaded the attempt
+    with ``budget_released_at`` unset, which is the state a retry and a sweep
+    on two workers can both observe. Deciding from that read would subtract a
+    second time; the guarded claim matches no row and the retry subtracts
+    nothing.
+    """
+    import app.services.refund_reconciliation as reconciliation_module
+
+    scenario = await _failed_call_with_raising_refund_checkpoint(
+        client,
+        monkeypatch,
+        suffix="interleaved",
+        checkpoint_commits=True,
+        other_spend=True,
+    )
+    try:
+        state: dict[str, Any] = {}
+
+        async def concurrent_dispatch_release() -> None:
+            state["released"] = await get_permit_service().release_dispatch_budget_once(
+                scenario.attempt_id,
+                caller=CallerIdentity.for_wallet(scenario.wallet_id),
+            )
+
+        with monkeypatch.context() as patched:
+            patched.setattr(
+                reconciliation_module,
+                "get_session_factory",
+                # Statement 3 is the correlated-refund lookup: the attempt and
+                # the permit are already loaded and nothing is written yet.
+                interleaving_factory(
+                    get_session_factory(),
+                    concurrent_dispatch_release,
+                    state,
+                    fire_on=3,
+                ),
+            )
+            resolved = await scenario.operator_retry()
+
+        assert resolved.status_code == 200, resolved.text
+        assert state.get("released") is True, "the interleaved release never ran"
+        await _assert_released_once(scenario)
     finally:
         get_service_registry().unregister_local(scenario.tool_name)

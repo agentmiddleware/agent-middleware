@@ -1287,19 +1287,13 @@ async def health():
     redis_status = await check_redis_liveness()
     degradation = get_runtime_degradation()
 
-    # Redis down is a hard failure (503). The opt-out only covers missing
-    # REDIS_URL, not an unreachable configured Redis.
-    hard_failure = redis_status == "down"
-    status = (
-        "healthy"
-        if (redis_status != "down" and not degradation["degraded"])
-        else "degraded"
-    )
-
+    # Redis down is a hard failure (503). A missing REDIS_URL, including the
+    # ALLOW_IN_MEMORY_STORE opt-out, stays on runtime_degradation. Liveness
+    # status stays healthy so a probe does not restart a process that is up.
     return JSONResponse(
-        status_code=503 if hard_failure else 200,
+        status_code=503 if redis_status == "down" else 200,
         content={
-            "status": status,
+            "status": "healthy" if redis_status != "down" else "degraded",
             "version": settings.APP_VERSION,
             "commit_sha": get_build_commit_sha(),
             # Same field /health/dependencies publishes, so the liveness probe
@@ -1354,23 +1348,13 @@ async def health_ready():
 
     degradation = get_runtime_degradation()
 
-    # Determine status: hard check failures take precedence and return 503.
-    # Otherwise, runtime_degradation makes it degraded (200), and passing
-    # all checks makes it ready (200).
-    if not all_healthy:
-        status = "not_ready"
-        status_code = 503
-    elif degradation["degraded"]:
-        status = "degraded"
-        status_code = 200
-    else:
-        status = "ready"
-        status_code = 200
-
+    # Readiness stays ready or not_ready. runtime_degradation is included so
+    # the opt-out is visible, and /health/dependencies is what reports it as
+    # degraded.
     return JSONResponse(
-        status_code=status_code,
+        status_code=200 if all_healthy else 503,
         content={
-            "status": status,
+            "status": "ready" if all_healthy else "not_ready",
             "version": settings.APP_VERSION,
             "checks": checks,
             "runtime_degradation": degradation,

@@ -63,10 +63,11 @@ def rate_limiter_memory_only_in_production_like() -> bool:
 
 
 def in_memory_store_allowed_in_production_like() -> bool:
-    """True when ALLOW_IN_MEMORY_STORE is set in production-like.
+    """True when the rate limiter opt-out is set in a production-like env.
 
-    This opt-out allows the service to boot with no REDIS_URL but reports it
-    as degraded.
+    ``ALLOW_IN_MEMORY_STORE`` lets the process boot with no ``REDIS_URL``.
+    It covers the rate limiter only and is reported as degraded.
+    ``STATE_BACKEND=memory`` is still refused.
     """
     from .config import get_settings
 

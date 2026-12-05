@@ -63,6 +63,30 @@ async def test_health_endpoint_includes_runtime_degradation_field():
 
 
 @pytest.mark.anyio
+async def test_liveness_stays_healthy_when_a_fallback_is_recorded(monkeypatch):
+    """A recorded fallback does not change the /health status contract.
+
+    Redis configured but not answering is the only degraded liveness
+    verdict. Memory fallbacks stay on runtime_degradation and on
+    /health/dependencies.
+    """
+    settings = get_settings()
+    monkeypatch.setattr(settings, "REDIS_URL", "")
+    mark_rate_limiter_memory_fallback()
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as http:
+        resp = await http.get("/health")
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "healthy"
+    assert body["checks"]["redis"] == "not_configured"
+    assert body["runtime_degradation"]["degraded"] is True
+    assert REASON_RATE_LIMITER_MEMORY_FALLBACK in body["runtime_degradation"]["reasons"]
+
+
+@pytest.mark.anyio
 async def test_production_like_redis_outage_fails_closed(monkeypatch):
     from app.core import rate_limiter as rate_limiter_module
 

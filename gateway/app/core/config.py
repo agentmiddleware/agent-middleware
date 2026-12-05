@@ -62,9 +62,10 @@ class Settings(BaseSettings):
     DATABASE_URL: str = ""
     REDIS_URL: str = ""
     SQLITE_URL: str = ""
-    # Allow in-memory store in production-like environments when REDIS_URL is
-    # not set. When true, the service boots but reports as degraded. Default
-    # false: production-like environments refuse to start without REDIS_URL.
+    # Opt out of the production-like REDIS_URL boot check for the rate limiter
+    # only. When true and REDIS_URL is empty, the process boots and
+    # /health/dependencies reports the per process limiter as degraded.
+    # STATE_BACKEND=memory is still refused. Default false.
     ALLOW_IN_MEMORY_STORE: bool = False
     # PostgreSQL row-level security for wallet-scoped tables (migration
     # 048_tenant_rls), ported from the archived agent-middleware-api Settings

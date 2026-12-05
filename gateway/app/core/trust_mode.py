@@ -223,12 +223,14 @@ def validate_trust_mode_config(
             )
         if not (redis_url or "").strip() and not allow_in_memory_store:
             violations.append(
-                "REDIS_URL is required in production-like environments for "
-                "shared rate limiting and state. The in-memory store is per "
-                "process and multiplies rate limits by the worker count. Set "
-                "REDIS_URL to a shared Redis instance, or set "
-                "ALLOW_IN_MEMORY_STORE=true to use the in-memory store "
-                "(reported as degraded)"
+                "REDIS_URL is required in production-like environments so "
+                "rate limits are shared across workers. Without it, each "
+                "process counts on its own and every limit is multiplied by "
+                "the worker count. This requirement covers the rate limiter "
+                "only. STATE_BACKEND=memory is still refused. Set REDIS_URL "
+                "to a shared Redis instance, or set ALLOW_IN_MEMORY_STORE=true "
+                "to allow a per process rate limiter (reported as degraded "
+                "on /health/dependencies)"
             )
         if enable_public_mcp_endpoint:
             violations.append(

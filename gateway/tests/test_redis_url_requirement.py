@@ -79,7 +79,9 @@ def test_production_like_without_redis_url_refuses_to_boot():
     error_message = str(exc_info.value)
     assert "REDIS_URL is required in production-like environments" in error_message
     assert "ALLOW_IN_MEMORY_STORE=true" in error_message
-    assert "shared rate limiting" in error_message
+    assert "covers the rate limiter only" in error_message
+    assert "STATE_BACKEND=memory is still refused" in error_message
+    assert "shared rate limiting and state" not in error_message
     # No em or en dashes in user facing copy
     assert "\u2014" not in error_message and "\u2013" not in error_message
 
@@ -253,8 +255,8 @@ async def test_health_dependencies_endpoint_shows_opt_out_degradation(monkeypatc
 
 
 @pytest.mark.anyio
-async def test_health_endpoint_reports_opt_out_as_degraded(monkeypatch):
-    """/health returns 200 with status=degraded when opt-out is used."""
+async def test_health_endpoint_keeps_liveness_when_opt_out_is_used(monkeypatch):
+    """/health stays 200 healthy. The opt-out is on runtime_degradation."""
     settings = get_settings()
     monkeypatch.setattr(settings, "ENVIRONMENT", "production")
     monkeypatch.setattr(settings, "REDIS_URL", "")
@@ -268,17 +270,18 @@ async def test_health_endpoint_reports_opt_out_as_degraded(monkeypatch):
 
     assert resp.status_code == 200
     body = resp.json()
-    assert body["status"] == "degraded"
+    assert body["status"] == "healthy"
+    assert body["checks"]["redis"] == "not_configured"
     assert body["runtime_degradation"]["degraded"] is True
     assert REASON_IN_MEMORY_STORE_ALLOWED in body["runtime_degradation"]["reasons"]
 
 
 @pytest.mark.anyio
-async def test_readiness_endpoint_is_degraded_with_opt_out(monkeypatch, request):
-    """/health/ready returns 200 with runtime_degradation when opt-out is used.
+async def test_readiness_stays_ready_when_opt_out_is_used(monkeypatch, request):
+    """/health/ready stays ready. The opt-out is on runtime_degradation.
 
-    This test verifies runtime_degradation appears in /health/ready when the
-    in-memory store opt-out is used in production-like environment.
+    Readiness does not gain a third status for the rate limiter opt-out.
+    /health/dependencies is the surface that reports it as degraded.
     """
     from types import SimpleNamespace
 
@@ -315,11 +318,10 @@ async def test_readiness_endpoint_is_degraded_with_opt_out(monkeypatch, request)
     async with AsyncClient(transport=transport, base_url="http://test") as http:
         resp = await http.get("/health/ready")
 
-    # With degradation present but no hard failures, /health/ready returns 200
-    # with status "degraded" and runtime_degradation listing the opt-out reason.
+    # Checks pass, so readiness stays ready. The opt-out is still listed.
     assert resp.status_code == 200
     body = resp.json()
-    assert body["status"] == "degraded"
+    assert body["status"] == "ready"
     assert body["runtime_degradation"]["degraded"] is True
     assert REASON_IN_MEMORY_STORE_ALLOWED in body["runtime_degradation"]["reasons"]
 

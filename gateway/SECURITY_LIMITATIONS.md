@@ -360,10 +360,12 @@ missing control.
 - With `REDIS_URL` set, a Redis outage in production-like environments fails
   closed (`503`), never silently wider than declared. Production-like
   environments without `REDIS_URL` refuse to boot unless
-  `ALLOW_IN_MEMORY_STORE=true` is explicitly set. When the opt-out is used,
-  each worker or replica enforces the declared limit on its own, so the
-  effective limit is the declared limit times the process count, and the
-  deployment is reported as degraded in health endpoints and startup logs.
+  `ALLOW_IN_MEMORY_STORE=true` is explicitly set. The opt-out covers the rate
+  limiter only. `STATE_BACKEND=memory` stays refused. When the opt-out is
+  used, each worker or replica enforces the declared limit on its own, so the
+  effective limit is the declared limit times the process count, and
+  `/health/dependencies` reports the deployment as degraded. The app also logs
+  one startup warning per process.
 
 `GET /` and `GET /v1/discover` both publish this as `rate_limits`.
 

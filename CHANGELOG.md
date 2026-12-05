@@ -4,6 +4,13 @@ This repository starts with a fresh history. Releases are listed here once tagge
 
 ## [Unreleased]
 
+- Boot (breaking): a production-like environment refuses to start when
+  `REDIS_URL` is unset or blank. The refusal covers the shared rate limiter
+  only. `STATE_BACKEND=memory` stays refused on its own. Set
+  `ALLOW_IN_MEMORY_STORE=true` to boot with a per process rate limiter. That
+  opt-out is reported as degraded on `/health/dependencies`
+  (`runtime_degradation`, reason `in_memory_store_allowed_in_production`).
+  Local, dev, test, and ci environments are unchanged.
 - Receipts: additive signed fields `permit_digest`, `approval_digest`,
   `counterparty`, `sequence` (per-permit, from 0 when a caller opts in; left
   unset otherwise), and `prev_receipt_digest` (omitted at sequence 0). Digests

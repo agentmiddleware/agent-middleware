@@ -42,14 +42,17 @@ release that carries this code. Running this code against a database where the
 backfill has not run would report every pre-sequence chain as
 `audit_chain_head_missing` and refuse appends to it.
 
-Before the upgrade, run audit verification for the wallets you care about. The
-backfill records the end of each pre-sequence chain as it is stored at that
-moment. A tail deleted before the upgrade is not recoverable from the database
-and is not detected afterwards.
+The backfill records the end of each pre-sequence chain as it is stored when
+the upgrade runs. A seq-signed tail and head deleted before the upgrade cannot
+be told from an untouched chain, before or after it. Detection starts with the
+upgrade.
 
-The upgrade has been run on SQLite in the test suite. It has not been run
-against PostgreSQL, staging, or production. Qualify it on a disposable
-PostgreSQL copy first.
+The backfill is covered on SQLite by `tests/test_audit_chain_legacy_head.py`.
+On a disposable local PostgreSQL 17 the full upgrade ran on an empty schema,
+and the backfill ran against chains written by the application. An upgrade of
+a populated 057 database has not been run on PostgreSQL, and nothing has been
+run against staging or production. Qualify it on a disposable PostgreSQL copy
+of real data first.
 
 ## Limits
 

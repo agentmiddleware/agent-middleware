@@ -148,42 +148,31 @@ def extract_schema_from_callable(
         sig = inspect.signature(func)
         type_hints = get_type_hints(func)
 
-        properties = {}
+        properties: dict[str, Any] = {}
         required = []
-        # A handler that takes ``**kwargs`` accepts properties beyond the
-        # declared ones, and an unannotated parameter is accepted without
-        # being listed below. Either way the schema must not close the object.
-        accepts_extra = any(
-            param.kind is inspect.Parameter.VAR_KEYWORD
-            or (
-                param.kind
-                not in (
-                    inspect.Parameter.VAR_POSITIONAL,
-                    inspect.Parameter.VAR_KEYWORD,
-                )
-                and name not in ("self", "cls")
-                and name not in type_hints
-            )
-            for name, param in sig.parameters.items()
-        )
+        # Only a handler that takes ``**kwargs`` accepts properties beyond its
+        # named parameters, so only then does the object stay open.
+        accepts_extra = False
 
         for param_name, param in sig.parameters.items():
             if param_name in ("self", "cls"):
                 continue
             # ``*args`` and ``**kwargs`` are not named properties, even when
             # annotated.
-            if param.kind in (
-                inspect.Parameter.VAR_POSITIONAL,
-                inspect.Parameter.VAR_KEYWORD,
-            ):
+            if param.kind is inspect.Parameter.VAR_KEYWORD:
+                accepts_extra = True
+                continue
+            if param.kind is inspect.Parameter.VAR_POSITIONAL:
                 continue
 
-            if param_name in type_hints:
-                hint = type_hints[param_name]
-                properties[param_name] = _annotation_to_json_schema(hint) or {}
-
-                if param.default is inspect.Parameter.empty:
-                    required.append(param_name)
+            # An unannotated parameter is still a property the handler
+            # accepts. It is declared with an unconstrained schema.
+            hint = type_hints.get(param_name)
+            properties[param_name] = (
+                _annotation_to_json_schema(hint) or {} if hint is not None else {}
+            )
+            if param.default is inspect.Parameter.empty:
+                required.append(param_name)
 
         input_schema = (
             {

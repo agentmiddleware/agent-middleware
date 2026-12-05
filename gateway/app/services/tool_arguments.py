@@ -143,7 +143,9 @@ def argument_violations(
 ) -> list[dict[str, str]]:
     """Violations of ``schema`` in ``arguments``; empty when they match.
 
-    Each entry is ``{"path": ..., "keyword": ...}``. A missing required
+    Each entry is ``{"path": ..., "keyword": ...}``. ``keyword`` is the JSON
+    Schema keyword that failed, or ``false`` where the schema forbids the
+    location with a boolean ``false``. A missing required
     property is named by its own path. An unknown property is reported at its
     parent, without its name. ``arguments`` is never changed.
     """
@@ -153,7 +155,9 @@ def argument_violations(
     found: set[tuple[str, str]] = set()
     try:
         for error in islice(validator.iter_errors(arguments), _MAX_ERRORS_READ):
-            keyword = str(error.validator)
+            # A boolean ``false`` schema forbids the location outright and
+            # has no keyword of its own.
+            keyword = "false" if error.validator is None else str(error.validator)
             base, complete = _path(schema, error.absolute_path)
             if complete and keyword == "required" and isinstance(error.instance, dict):
                 declared = error.validator_value

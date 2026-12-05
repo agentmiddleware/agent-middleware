@@ -14,8 +14,10 @@ This repository starts with a fresh history. Releases are listed here once tagge
   upstream tools are unchanged. Two advertised schemas are corrected so they
   match their handlers: a handler that takes `**kwargs` no longer advertises
   `additionalProperties: false`, and `awi_dom_state` now declares the
-  `session_id` its handler requires. A derived schema with an unannotated
-  parameter also stays open. `partner.notes.write` now declares its 2,000
+  `session_id` its handler requires. A derived schema now declares an
+  unannotated parameter as an unconstrained property, so a handler with no
+  annotations advertises a closed object that lists its parameters where it
+  used to advertise an open one. `partner.notes.write` now declares its 2,000
   character limit as `maxLength`, so an oversized note is refused before the
   debit and without a receipt; `gateway/scripts/stress_test_live.py` accepts
   that refusal as well as the older zero-credit receipt. `jsonschema` is now

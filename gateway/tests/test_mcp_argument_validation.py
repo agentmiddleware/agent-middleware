@@ -500,18 +500,42 @@ def test_a_kwargs_handler_gets_an_open_schema():
     assert extract_schema_from_callable(open_)[0]["additionalProperties"] is True
 
 
-def test_an_unannotated_parameter_keeps_the_schema_open():
-    """An unannotated parameter is not listed, so the object must stay open
-    or a call that passes it would be refused."""
+def test_an_unannotated_parameter_is_an_unconstrained_property():
+    """An unannotated parameter is declared, so a call may pass it with any
+    value, and the object stays closed, so an unknown property is refused."""
 
     def mixed(text: str = "one", extra=None) -> dict:
         return {"text": text}
 
     schema = extract_schema_from_callable(mixed)[0]
 
-    assert schema["properties"] == {"text": {"type": "string"}}
-    assert schema["additionalProperties"] is True
+    assert schema["properties"] == {"text": {"type": "string"}, "extra": {}}
+    assert schema["required"] == []
+    assert schema["additionalProperties"] is False
     assert argument_violations(schema, {"text": "one", "extra": 5}) == []
+    assert argument_violations(schema, {"text": "one", "bogus": 1}) == [
+        {"path": "arguments", "keyword": "additionalProperties"}
+    ]
+
+
+def test_an_unannotated_required_parameter_is_required():
+    def handler(target, note: str = "") -> dict:
+        return {}
+
+    schema = extract_schema_from_callable(handler)[0]
+
+    assert schema["required"] == ["target"]
+    assert argument_violations(schema, {}) == [
+        {"path": "arguments.target", "keyword": "required"}
+    ]
+
+
+def test_a_boolean_false_schema_is_reported_with_a_defined_keyword():
+    schema = {"type": "object", "properties": {"never": False}}
+
+    violations = argument_violations(schema, {"never": 1})
+
+    assert violations == [{"path": "arguments", "keyword": "false"}]
 
 
 def test_an_annotated_kwargs_parameter_is_not_a_property():

@@ -107,6 +107,7 @@ from app.routers.mcp import (
     _header_idempotency_key_sources,
     _internal_error,
     _json_nesting_depth_exceeds,
+    _jsonrpc_public_extra_data,
     _loads_strict_json,
     _terminal_record_contended_data,
     _value_error_jsonrpc_code,
@@ -886,7 +887,7 @@ async def _governed_tools_call(
             # than a JSON-RPC error: an error on that channel reads as
             # retryable, and a retry would risk a second charged dispatch.
             return _delivery_uncertain_tool_result(e, tool_name=tool_name)
-        data = dict(e.extra_data)
+        data = _jsonrpc_public_extra_data(e)
         if e.receipt:
             data["receipt"] = e.receipt
         # The tool's own exception text stays in the server log: a tool

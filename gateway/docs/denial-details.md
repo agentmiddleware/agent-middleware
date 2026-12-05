@@ -221,7 +221,7 @@ or Sentinel recovers.
 |-------------|---------|-------------|
 | `upstream_prepare_failed` | Atomic authorization/dispatch preparation failed before an upstream call could start. | Repair the gateway or database preparation failure, then retry with a new idempotency key. |
 | `upstream_pre_dispatch_failed` | Charging or checkpointing failed before confirmed upstream dispatch; any discovered debit was refunded. | Fix the gateway or upstream configuration, then retry with a new idempotency key. |
-| `upstream_returned_error` | The upstream MCP server returned a tool error and the debit was refunded. | Inspect the adjacent upstream result, fix the request or server, then retry with a new key. |
+| `upstream_returned_error` | The upstream MCP server returned a tool error and the debit was refunded. | The upstream result is not part of the API error on any call route. Use the adjacent dispatch metadata and receipt to find the call, fix the request or server, then retry with a new key. |
 | `response_rejected` | The upstream response was invalid or too large to retain; the dispatch occurred and the charge is retained. | Inspect dispatch/audit context and fix the response contract or size limit; do not retry automatically. |
 | `delivery_uncertain` | Dispatch may have occurred, but the terminal result is unknown; the charge is retained. | Reconcile with the upstream invocation ID before considering any retry. |
 | `tool_execution_failed` | A local registered tool raised and the debit was refunded. | Fix the tool or arguments, then retry with a new idempotency key. |
@@ -232,8 +232,10 @@ For `refund_failed`, the API error names the tool's own error after the
 reason (`refund_failed; tool_error:…` for a local tool,
 `refund_failed; upstream_error:…` for a configured upstream tool) and may
 append `audit_failed`. The refund store's and audit store's own text never
-travels: it is kept in the server log and the linked audit event. The
-portable receipt signs only the stable `refund_failed` reason; refund
+travels: it is kept in the server log. The linked audit event records
+`refund_failed` for a local tool and `refund_failed; upstream_error:…` with
+the upstream reason code for a configured upstream tool, never exception
+text. The portable receipt signs only the stable `refund_failed` reason; refund
 reconciliation state remains adjacent API/audit context.
 
 ### Retryable reservation contention

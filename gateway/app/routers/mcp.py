@@ -621,6 +621,16 @@ def _public_jsonrpc_error(
     )
 
 
+def _jsonrpc_public_extra_data(exc: GovernedToolError) -> dict[str, Any]:
+    """``exc.extra_data`` as the two JSON-RPC routes may send it.
+
+    ``upstream_result`` is the upstream server's raw error payload. It stays
+    server-side, as on the REST invoke route (``_INVOKE_PUBLIC_EXTRA_KEYS``),
+    so the three call routes answer the same failure with the same data.
+    """
+    return {k: v for k, v in exc.extra_data.items() if k != "upstream_result"}
+
+
 class McpContext(BaseModel):
     """MCP execution context passed in tool calls."""
 
@@ -916,7 +926,7 @@ async def handle_messages(
                 data=data or None,
             )
         except GovernedToolError as e:
-            error_data = dict(e.extra_data)
+            error_data = _jsonrpc_public_extra_data(e)
             if e.receipt:
                 error_data["receipt"] = e.receipt
             return _public_jsonrpc_error(
@@ -3112,15 +3122,17 @@ async def _execute_registered_tool_inner(
         except Exception as refund_exc:
             # Two reasons. The diagnostic one carries the refund store's (and,
             # below, the audit store's) own text and goes to the server log
-            # and the audit event. The one that travels — error message,
-            # replayed envelope, receipt reason — names the tool's error but
-            # never infrastructure text, matching the upstream-dispatch shape.
+            # only. The audit event records the stable code alone, because
+            # the wallet's own key can read it. The one that travels — error
+            # message, replayed envelope, receipt reason — names the tool's
+            # error but never infrastructure text, matching the
+            # upstream-dispatch shape.
             diagnostic_error = f"refund_failed:{refund_exc}; tool_error:{exc}"
             error = f"refund_failed; tool_error:{exc}"
             logger.error(
                 "Failed to refund MCP charge %s after tool error: %s",
                 charge_result.entry_id,
-                refund_exc,
+                _sanitize_log_message(diagnostic_error),
             )
             audit_event = None
             try:
@@ -3130,7 +3142,7 @@ async def _execute_registered_tool_inner(
                     endpoint=endpoint,
                     transport=transport,
                     ok=False,
-                    error=diagnostic_error,
+                    error="refund_failed",
                     extra_metadata={
                         **policy_metadata,
                         **_trust_metadata(
@@ -3855,6 +3867,17 @@ async def _raise_refunded_upstream_failure(
         )
     except Exception as refund_exc:
         error = f"refund_failed; upstream_error:{reason}"
+        # Logged before the audit write, which can itself raise: the refund
+        # store's text is kept out of the audit event and the API error, so
+        # this line is its only record.
+        logger.error(
+            "Failed to refund MCP charge %s after upstream error %s "
+            "(dispatch attempt %s): %s",
+            ledger_entry_id,
+            reason,
+            dispatch_attempt.attempt_id,
+            _sanitize_log_message(refund_exc),
+        )
         audit_event = await _audit_mcp_invocation(
             effects_committed=True,
             decision=decision,

@@ -1031,7 +1031,7 @@ class TestMcpInvokeRoute:
             payload = response.json()
             # A failed refund is an infrastructure failure, not a tool
             # outcome: the client gets the fixed internal_error and a
-            # correlation id; the composed reason is kept in the audit log.
+            # correlation id; the composed reason is kept in the server log.
             assert payload["error"]["code"] == -32603
             assert payload["error"]["message"] == "internal_error"
             assert payload["error"]["data"]["correlation_id"]
@@ -1041,8 +1041,11 @@ class TestMcpInvokeRoute:
             audit_events = audit_resp.json()["events"]
             assert len(audit_events) == 1
             assert audit_events[0]["ok"] is False
-            assert "refund_failed:refund down" in audit_events[0]["error"]
-            assert "tool_error:tool exploded" in audit_events[0]["error"]
+            # The wallet's own key can read this event, so it records the
+            # stable code and neither exception's text (#460).
+            assert audit_events[0]["error"] == "refund_failed"
+            assert "refund down" not in audit_resp.text
+            assert "tool exploded" not in audit_resp.text
 
             assert ledger_resp.status_code == 200
             tool_entries = [

@@ -295,6 +295,9 @@ jobs:
           # exit code 5 = no tests collected; don't fail packages that have none yet
           if [ "$rc" -eq 5 ]; then echo "::notice::no tests in ${{ matrix.project }}"; exit 0; fi
           exit $rc
+      - name: Runnable Python examples
+        if: matrix.project == 'gateway' && matrix.python-version == '3.12'
+        run: uv run --no-sync python -m pytest ../examples/tests -q -rs
       - name: Offline verifier vectors
         if: matrix.project == 'sdk/python' && matrix.python-version == '3.12'
         run: uv run --no-sync python ../../verifier/check_vectors.py

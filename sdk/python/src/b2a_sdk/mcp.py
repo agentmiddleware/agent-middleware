@@ -163,14 +163,43 @@ def generate_manifest(
 def _tool_input_schema(tool: dict[str, Any]) -> dict[str, Any]:
     """Return the gateway tool's JSON Schema for its arguments.
 
-    Falls back to an open object when the manifest entry carries none.
+    A supplied schema is returned as is: the gateway permits one that omits
+    the root ``type``. Falls back to an open object only when the manifest
+    entry carries none.
     """
     schema = tool.get("inputSchema")
     if not isinstance(schema, dict):
         schema = tool.get("input_schema")
-    if not isinstance(schema, dict) or schema.get("type") != "object":
+    if not isinstance(schema, dict):
         return {"type": "object", "properties": {}}
     return schema
+
+
+def _legacy_kwargs_content(schema: dict[str, Any], arguments: dict[str, Any]) -> dict | None:
+    """Return the content of a pre issue #360 ``{"kwargs": {...}}`` wrapper.
+
+    Bridges before issue #360 advertised one ``kwargs`` object. The same shape
+    can also be a direct argument the tool's own schema accepts, so it counts
+    as a wrapper only when the schema rejects the arguments as sent and
+    accepts the wrapped object. Returns None in every other case, including a
+    schema that cannot be evaluated, so the arguments are forwarded unchanged.
+    """
+    legacy = arguments.get("kwargs")
+    if len(arguments) != 1 or not isinstance(legacy, dict):
+        return None
+    try:
+        from jsonschema.validators import validator_for
+        from referencing import Registry
+
+        validator_class = validator_for(schema)
+        validator_class.check_schema(schema)
+        # An empty registry keeps a remote ``$ref`` from being fetched.
+        validator = validator_class(schema, registry=Registry())
+        if validator.is_valid(arguments) or not validator.is_valid(legacy):
+            return None
+    except Exception:
+        return None
+    return legacy
 
 
 def generate_standalone_server(
@@ -405,8 +434,6 @@ async def serve_async(
         input_schema = _tool_input_schema(tool)
 
         def create_handler(svc_id: str, schema: dict[str, Any]):
-            accepts_kwargs_argument = "kwargs" in schema.get("properties", {})
-
             async def handler(ctx: Context, arguments: dict[str, Any]) -> Any:
                 meta = ctx.request_context.meta
                 metadata = (
@@ -415,10 +442,8 @@ async def serve_async(
                     else {}
                 )
                 idempotency_key = metadata.get("io.agentmiddleware/idempotency_key")
-                # Bridges before issue #360 advertised one ``kwargs`` object.
-                # Keep unwrapping that shape for clients written against it.
-                legacy = arguments.get("kwargs")
-                if not accepts_kwargs_argument and len(arguments) == 1 and isinstance(legacy, dict):
+                legacy = _legacy_kwargs_content(schema, arguments)
+                if legacy is not None:
                     arguments = legacy
                 return await call_tool(
                     service_id=svc_id,

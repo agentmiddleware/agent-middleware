@@ -757,3 +757,117 @@ def test_bridge_keeps_a_real_kwargs_argument(monkeypatch, tmp_path):
 
     assert listed[0].inputSchema == schema
     assert json.loads(requests[0].content)["params"]["arguments"] == {"kwargs": {"a": 1}}
+
+
+def test_mcp_client_sees_gateway_schema_without_a_root_type(monkeypatch, tmp_path):
+    """The gateway accepts input schemas that omit the root ``type``."""
+    schema = {"properties": {"text": {"type": "string"}}, "required": ["text"]}
+    server, requests = _bridge_with_manifest(
+        monkeypatch,
+        tmp_path,
+        [{"name": "partner.untyped", "description": "Untyped", "inputSchema": schema}],
+    )
+    memory = pytest.importorskip("mcp.shared.memory")
+
+    async def drive():
+        async with memory.create_connected_server_and_client_session(server._mcp_server) as client:
+            listed = await client.list_tools()
+            await client.call_tool("partner.untyped", {"text": "hi"})
+            return listed
+
+    listed = asyncio.run(drive())
+
+    assert [tool.inputSchema for tool in listed.tools] == [schema]
+    assert json.loads(requests[0].content)["params"]["arguments"] == {"text": "hi"}
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        pytest.param(
+            {
+                "type": "object",
+                "allOf": [{"properties": {"kwargs": {"type": "object"}}, "required": ["kwargs"]}],
+            },
+            id="allOf",
+        ),
+        pytest.param(
+            {
+                "type": "object",
+                "$ref": "#/$defs/wrapped",
+                "$defs": {
+                    "wrapped": {
+                        "properties": {"kwargs": {"type": "object"}},
+                        "required": ["kwargs"],
+                    }
+                },
+            },
+            id="ref",
+        ),
+        pytest.param(
+            {
+                "type": "object",
+                "patternProperties": {"^kw": {"type": "object"}},
+                "additionalProperties": False,
+            },
+            id="patternProperties",
+        ),
+        pytest.param(
+            {
+                "type": "object",
+                "properties": {"text": {"type": "string"}},
+                "additionalProperties": {"type": "object"},
+            },
+            id="additionalProperties",
+        ),
+        pytest.param({"type": "object", "properties": {"text": {"type": "string"}}}, id="open"),
+        pytest.param({"properties": {"text": {"type": "string"}}}, id="open-untyped"),
+    ],
+)
+def test_bridge_keeps_kwargs_argument_the_schema_accepts(monkeypatch, tmp_path, schema):
+    """A direct ``kwargs`` argument the tool's schema accepts is not a legacy wrapper."""
+    server, requests = _bridge_with_manifest(
+        monkeypatch,
+        tmp_path,
+        [{"name": "partner.kw", "description": "Kw", "inputSchema": schema}],
+    )
+
+    _client_calls(server, "partner.kw", [{"kwargs": {"a": 1}}])
+
+    assert json.loads(requests[0].content)["params"]["arguments"] == {"kwargs": {"a": 1}}
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        pytest.param(
+            {
+                "type": "object",
+                "properties": {"text": {"type": "string"}},
+                "required": ["text"],
+            },
+            id="unwrapped-also-invalid",
+        ),
+        pytest.param(
+            {"type": "object", "$ref": "#/$defs/absent", "additionalProperties": False},
+            id="unresolvable-ref",
+        ),
+        pytest.param(
+            {"type": "object", "properties": {"text": {"type": "no-such-type"}}},
+            id="invalid-schema",
+        ),
+    ],
+)
+def test_bridge_forwards_kwargs_unchanged_when_unwrapping_is_not_proven(
+    monkeypatch, tmp_path, schema
+):
+    """Unwrap only when the wrapper fails the schema and its content passes."""
+    server, requests = _bridge_with_manifest(
+        monkeypatch,
+        tmp_path,
+        [{"name": "partner.kw", "description": "Kw", "inputSchema": schema}],
+    )
+
+    _client_calls(server, "partner.kw", [{"kwargs": {"a": 1}}])
+
+    assert json.loads(requests[0].content)["params"]["arguments"] == {"kwargs": {"a": 1}}

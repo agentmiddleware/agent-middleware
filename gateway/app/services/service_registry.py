@@ -148,29 +148,34 @@ def extract_schema_from_callable(
         sig = inspect.signature(func)
         type_hints = get_type_hints(func)
 
-        properties: dict[str, Any] = {}
+        properties = {}
         required = []
-        # Only a handler that takes ``**kwargs`` accepts properties beyond its
-        # named parameters, so only then does the object stay open.
-        accepts_extra = False
+        # Only a handler that takes ``**kwargs`` accepts properties beyond
+        # the declared ones. An unannotated parameter is still a named
+        # parameter, so it is declared below with an unconstrained schema
+        # and the object stays closed.
+        accepts_extra = any(
+            param.kind is inspect.Parameter.VAR_KEYWORD
+            for param in sig.parameters.values()
+        )
 
         for param_name, param in sig.parameters.items():
             if param_name in ("self", "cls"):
                 continue
             # ``*args`` and ``**kwargs`` are not named properties, even when
             # annotated.
-            if param.kind is inspect.Parameter.VAR_KEYWORD:
-                accepts_extra = True
-                continue
-            if param.kind is inspect.Parameter.VAR_POSITIONAL:
+            if param.kind in (
+                inspect.Parameter.VAR_POSITIONAL,
+                inspect.Parameter.VAR_KEYWORD,
+            ):
                 continue
 
-            # An unannotated parameter is still a property the handler
-            # accepts. It is declared with an unconstrained schema.
-            hint = type_hints.get(param_name)
-            properties[param_name] = (
-                _annotation_to_json_schema(hint) or {} if hint is not None else {}
-            )
+            if param_name in type_hints:
+                hint = type_hints[param_name]
+                properties[param_name] = _annotation_to_json_schema(hint) or {}
+            else:
+                properties[param_name] = {}
+
             if param.default is inspect.Parameter.empty:
                 required.append(param_name)
 

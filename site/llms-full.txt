@@ -69,9 +69,13 @@ https://www.agentmiddleware.dev/proof/
 
 Two files are published there: the portable receipt and the exact public-key
 snapshot that matches it. `b2a-verify-receipt --bundle receipt.json --keys
-trust-keys.json --expect-issuer https://api.agentmiddleware.dev` checks the
+trust-keys.json --expect-issuer https://api.thisisatest.tech` checks the
 signature with no API credential and no callback to the issuer. Exit 0 verified,
 1 invalid, 2 undetermined.
+
+The gateway signed this receipt while it answered at api.thisisatest.tech, so
+the receipt and the key snapshot name that earlier hostname as the issuer. Keep
+it in --expect-issuer for this sample. Live calls use api.agentmiddleware.dev.
 
 Exit 0 proves the receipt matches the supplied key snapshot. It does not
 independently authenticate who supplied that snapshot; pin the key through a
@@ -83,7 +87,7 @@ The standalone verifier is published next to the receipt, so no repository
 access is needed: download receipt.json, trust-keys.json, verify_receipt.py, and jcs.py
 from https://www.agentmiddleware.dev/proof/, run `python3 -m pip install
 cryptography`, then `python3 verify_receipt.py --bundle receipt.json --keys
-trust-keys.json --expect-issuer https://api.agentmiddleware.dev`. Keyless live
+trust-keys.json --expect-issuer https://api.thisisatest.tech`. Keyless live
 calls: https://api.agentmiddleware.dev/health and
 https://api.agentmiddleware.dev/.well-known/trust-keys.json. Public API contract:
 https://api.agentmiddleware.dev/openapi.json and https://api.agentmiddleware.dev/docs.

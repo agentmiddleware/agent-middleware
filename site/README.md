@@ -176,7 +176,7 @@ builder. When `posthog.js` changes, bump its loader URL in `analytics.js` too.
 The pilot calculator uses its own `?v=pilot-2` token and the default revalidating
 cache policy; bump its token when `pilot-fit.js` changes.
 
-The demo key page's script uses its own `?v=demo-key-5` token; bump it when
+The demo key page's script uses its own `?v=demo-key-6` token; bump it when
 `demo-key/demo-key.js` changes. `utm-capture.js` uses `?v=utm-2`; bump it when
 that file changes. It is loaded on every page, including 404, so a landing URL's
 `utm_*` parameters survive a later click to `/demo-key/`.

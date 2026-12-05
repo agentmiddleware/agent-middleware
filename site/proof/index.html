@@ -293,7 +293,14 @@ python3 -m pip install cryptography
 python3 verify_receipt.py \
   --bundle receipt.json \
   --keys trust-keys.json \
-  --expect-issuer https://api.agentmiddleware.dev</code></pre>
+  --expect-issuer https://api.thisisatest.tech</code></pre>
+          <p>
+            The gateway signed this receipt while it answered at
+            <code>api.thisisatest.tech</code>, so the receipt and the key
+            snapshot name that earlier hostname as the issuer. Keep it in
+            <code>--expect-issuer</code> for this sample. Live calls use
+            <code>api.agentmiddleware.dev</code>.
+          </p>
           <p>
             The verifier is a standalone script published on this page: it
             checks the signature over the receipt's hashes using the supplied

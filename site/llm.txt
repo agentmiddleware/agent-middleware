@@ -88,7 +88,11 @@ Verify the published receipt offline, as on /proof/:
     curl -fsSLO https://www.agentmiddleware.dev/proof/jcs.py
     python3 -m pip install cryptography
     python3 verify_receipt.py --bundle receipt.json --keys trust-keys.json \
-      --expect-issuer https://api.agentmiddleware.dev
+      --expect-issuer https://api.thisisatest.tech
+
+The gateway signed this receipt while it answered at api.thisisatest.tech, so
+the receipt and the key snapshot name that earlier hostname as the issuer. Keep
+it in --expect-issuer for this sample. Live calls use api.agentmiddleware.dev.
 
 Keyless live calls: curl -sS https://api.agentmiddleware.dev/health and
 https://api.agentmiddleware.dev/.well-known/trust-keys.json. Public API contract:

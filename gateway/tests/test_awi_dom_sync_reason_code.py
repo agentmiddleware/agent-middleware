@@ -134,6 +134,45 @@ async def test_no_page_is_a_stable_code_and_refunded(client, dom_case):
     assert len(await _ledger(wallet)) == 2
 
 
+@pytest.mark.parametrize(
+    ("action", "parameters"),
+    [
+        ("search_and_sort", {"query": "laptop", "sort_by": "price"}),
+        ("fill_form", {"data": {"email": "agent@example.invalid"}}),
+    ],
+)
+async def test_no_page_with_zero_commands_is_refunded(
+    client, dom_case, action, parameters
+):
+    # Without a page these actions find no element and translate to an empty
+    # command list. That must not read as a successful, charged dispatch.
+    wallet, permit_id, sid, headers = dom_case
+    headers = {**headers, "Idempotency-Key": f"dom-no-page-{action}"}
+    body = {"session_id": sid, "action": action, "parameters": parameters}
+    first = await client.post(PATH, json=body, headers=headers)
+    assert first.status_code == 200, first.text
+    data = first.json()
+    assert data["commands_generated"] == 0
+    assert data["status"] == "error"
+    assert data["commands_executed"] == 0
+    assert data["effect_status"] == "not_dispatched"
+    assert data["error"].startswith("no_page_available: ")
+    assert data["receipt"]["outcome"] == "failed_refunded"
+
+    receipt = await _receipt(client, headers, data["receipt"]["receipt_id"])
+    assert receipt["reason_code"] == "no_page_available"
+    assert float(receipt["credits_charged"]) == 0
+
+    ledger = await _ledger(wallet)
+    assert len(ledger) == 2 and sum(entry.amount for entry in ledger) == 0
+    async with get_session_factory()() as db:
+        assert (await db.get(PermitModel, permit_id)).spent_credits == 0
+
+    replay = await client.post(PATH, json=body, headers=headers)
+    assert replay.json() == first.json()
+    assert len(await _ledger(wallet)) == 2
+
+
 async def test_failed_command_keeps_charge_with_stable_code(
     client, dom_case, monkeypatch
 ):

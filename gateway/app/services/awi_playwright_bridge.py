@@ -729,9 +729,11 @@ class AWIPlaywrightBridge:
                 dispatched=False,
             )
 
-        if commands and not session._page:
+        if not session._page:
             # _execute_single_command refuses every command without a page
-            # before touching anything, so nothing can have run.
+            # before touching anything, so nothing can have run. An empty
+            # command list is no exception: without a page no element can be
+            # found, so it must not read as a successful dispatch.
             return ExecutionResult(
                 success=False,
                 commands_executed=0,

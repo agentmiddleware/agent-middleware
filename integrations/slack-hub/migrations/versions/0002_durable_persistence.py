@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import sqlalchemy as sa
 from alembic import op
-from sqlalchemy.dialects import postgresql
 
 revision = "0002_durable_persistence"
 down_revision = "0001_hub_initial"
@@ -32,6 +31,7 @@ def upgrade() -> None:
         sa.Column("task_id", sa.String(), nullable=True),
         sa.Column("processed_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("error", sa.Text(), nullable=True),
+        sa.Column("attempts", sa.Integer(), nullable=False, server_default="0"),
         sa.CheckConstraint(
             f"status IN {_EVENT_PROCESSING_STATUSES}",
             name="ck_persistent_events_status",
@@ -58,12 +58,16 @@ def upgrade() -> None:
         sa.Column("action", sa.String(), nullable=True),
         sa.Column("processed_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("error", sa.Text(), nullable=True),
+        sa.Column("attempts", sa.Integer(), nullable=False, server_default="0"),
         sa.CheckConstraint(
             f"status IN {_INTERACTION_PROCESSING_STATUSES}",
             name="ck_persistent_interactions_status",
         ),
         sa.PrimaryKeyConstraint(
-            "team_id", "action_ts", "user_id", "action_value",
+            "team_id",
+            "action_ts",
+            "user_id",
+            "action_value",
             name="pk_persistent_interactions",
         ),
     )

@@ -6,6 +6,7 @@ the SQLAlchemy asyncpg driver). The gateway package is not imported.
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import re
@@ -112,6 +113,10 @@ class HubSettings(BaseSettings):
         default_factory=dict,
         validation_alias="HUB_FALLBACK_KEYS",
     )
+    hub_fallback_key_tenants: dict[str, str] = Field(
+        default_factory=dict,
+        validation_alias="HUB_FALLBACK_KEY_TENANTS",
+    )
     hub_fallback_base_url: str = Field(default="", validation_alias="HUB_FALLBACK_BASE_URL")
     slack_hub_base_url: str = Field(default="", validation_alias="SLACK_HUB_BASE_URL")
     hub_slack_replay_window_seconds: int = Field(
@@ -163,6 +168,7 @@ class HubSettings(BaseSettings):
         "hub_worker_bots",
         "hub_org_settings",
         "hub_fallback_keys",
+        "hub_fallback_key_tenants",
         mode="before",
     )
     @classmethod
@@ -198,6 +204,16 @@ class HubSettings(BaseSettings):
             raise ValueError("production fallback base URL must use https")
         if self.amw_gateway_url and not self.amw_gateway_url.lower().startswith("https://"):
             raise ValueError("production AMW gateway URL must use https")
+        limiter = (self.hub_limiter or "perf").strip()
+        if limiter == "fixture" or (limiter == "perf" and not _perf_limiter_importable()):
+            raise ValueError("production rejects the in-memory fixture limiter")
+        unbound = [
+            key_id
+            for key_id in self.hub_fallback_keys
+            if not self.hub_fallback_key_tenants.get(key_id)
+        ]
+        if unbound:
+            raise ValueError("production fallback keys must be bound to a tenant")
         return self
 
     def fallback_secret(self, key_id: str) -> str:
@@ -205,6 +221,9 @@ class HubSettings(BaseSettings):
         if not env_name:
             return ""
         return os.environ.get(env_name, "")
+
+    def fallback_tenant(self, key_id: str) -> str:
+        return self.hub_fallback_key_tenants.get(key_id, "")
 
     def worker_token(self, bot_id: str) -> str:
         bot = self.hub_worker_bots.get(bot_id)
@@ -223,6 +242,14 @@ class HubSettings(BaseSettings):
         if rule is None:
             return Decimal("1000000")
         return rule.auto_approve_max_credits
+
+
+def _perf_limiter_importable() -> bool:
+    try:
+        importlib.import_module("slack_hub.limiter")
+    except ModuleNotFoundError:
+        return False
+    return True
 
 
 def assert_idempotency_key(value: str | None) -> str:

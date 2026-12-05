@@ -1,4 +1,4 @@
-# integrations/slack-hub — Slack multi-company agent hub (host side) — SPEC v1
+# integrations/slack-hub: Slack multi-company agent hub (host side), SPEC v1
 
 Status: spec for engine implementation. Base: agentmiddleware/agent-middleware origin/main `f6f23deb` (assignment named 37618e04; main moved; see status file).
 Branch: `amw/hub-slack-coordinator`. Owner: AMW Pod Gateway & Backend Engineer. Author engine: Cursor CLI.
@@ -104,11 +104,11 @@ turns
 
 dispatches
 - dispatch_id text PK ; task_id FK ; attempt int NOT NULL ; UNIQUE(task_id, attempt)
-- origin text CHECK in ('coordinator') — only value allowed (I2)
+- origin text CHECK in ('coordinator'). Only value allowed (I2)
 - status text CHECK in ('queued','leased','succeeded','failed','denied','dead')
 - lease_owner text NULL ; lease_expires_at timestamptz NULL ; available_at timestamptz NOT NULL
 - attempts_made int default 0 ; last_error_code text NULL ; created_at, updated_at
-- INDEX(status, available_at)   — queue scan (§4)
+- INDEX(status, available_at): queue scan (§4)
 
 approvals
 - approval_id text PK ; task_id FK ; status CHECK ('pending','granted','denied','expired')
@@ -128,7 +128,7 @@ audit_events  (append-only; no UPDATE/DELETE in code; test asserts repo has no u
   policy.decision, limit.decision, approval.*, dispatch.*, event.duplicate, signature.rejected)
 - from_state NULL ; to_state NULL ; decision ('allow','deny') NULL ; reason_code text NULL
 - receipt_id NULL ; details jsonb (sqlite: JSON text) NOT NULL default '{}'
-- prev_hash text NULL ; row_hash text NOT NULL — sha256 over canonical JSON of the row + prev_hash
+- prev_hash text NULL ; row_hash text NOT NULL. sha256 over canonical JSON of the row plus prev_hash
   (tamper-evidence chain like gateway/app/trust/audit_chain.py; call it a hash chain, not a signature)
 
 ## 3. Task state machine (state_machine.py)
@@ -148,7 +148,7 @@ Transitions (anything else raises HubError `invalid_transition`, 409):
 | pending_approval | expired | approval expires_at passed |
 | queued | dispatched | dispatcher leases job AND policy allow AND limiter allow |
 | queued | denied | dispatch-time policy deny (reason recorded) |
-| queued | queued | limiter says retry_after (rate) — job rescheduled, no state change, audit limit.decision |
+| queued | queued | limiter says retry_after (rate). Job rescheduled, no state change, audit limit.decision |
 | dispatched | awaiting_worker | provider accepted (async) |
 | dispatched | completed | provider returned final output (sync) |
 | dispatched | queued | provider transient error, attempts < max_attempts |
@@ -191,7 +191,7 @@ task; an attempt returns/records `worker_dispatch_forbidden` (403).
 ### 5.1 POST /slack/events  (Slack Events API + slash/interactive optional later)
 Headers `X-Slack-Signature: v0=<hex>`, `X-Slack-Request-Timestamp`. Verify: basestring
 `v0:{ts}:{raw_body}`, HMAC-SHA256 with `SLACK_SIGNING_SECRET`, constant-time compare
-(`hmac.compare_digest`; same pattern as gateway/app/core/webhook_auth.secure_compare — gateway app is not
+(`hmac.compare_digest`; same pattern as gateway/app/core/webhook_auth.secure_compare. The gateway app is not
 a dependency, so a 5-line local helper is acceptable and must cite that function). Reject if
 |now - ts| > 300s (`HUB_SLACK_REPLAY_WINDOW_SECONDS`) → 401 `slack_timestamp_out_of_window`; bad sig →
 401 `slack_signature_invalid`; missing headers → 401 `slack_signature_missing`. Verification happens on
@@ -208,7 +208,7 @@ raw bytes BEFORE JSON parsing.
   Response is always 200 JSON `{"ok":true, "task_id"?: ..., "ignored"?: ...}`.
 
 ### 5.2 Coordinator API (bearer API token for auth; tests use TEST-ONLY token)
-- `POST /v1/tasks` header `Idempotency-Key` (required, 8–128 ascii). Body
+- `POST /v1/tasks` header `Idempotency-Key` (required, 8 to 128 ascii). Body
   `{org_id, channel_id, requester_user_id, bot_id, title, input_text, budget_credits, max_turns?,
   deadline_seconds?, requires_approval?}` → 201 `TaskView`; same key+same body → 200 same TaskView;
   same key different body → 409 `idempotency_conflict`.
@@ -222,7 +222,7 @@ raw bytes BEFORE JSON parsing.
   `worker_dispatch_forbidden`.
 - `POST /v1/tasks/{id}/approve` `{approver_user_id}` ; `POST /v1/tasks/{id}/deny` ; `POST /v1/tasks/{id}/cancel`.
 - `GET /v1/tasks/{id}/audit` → list of audit rows + `chain_ok` bool.
-- `POST /v1/fallback/dispatch` — partner gateway inbound (§5.3 verify). Host side accepts only a
+- `POST /v1/fallback/dispatch`: partner gateway inbound (§5.3 verify). Host side accepts only a
   worker-turn delivery for an existing task (the "bot-authored Slack event wasn't delivered" case); it
   can never create a task or dispatch (I2).
 - `GET /health/live` 200 always; `GET /health/ready` 200 when DB reachable and migrations at head, else 503.
@@ -234,8 +234,10 @@ gateway→gateway over HTTPS.
 Headers: `X-AMW-Hub-Key-Id`, `X-AMW-Hub-Timestamp` (unix s), `X-AMW-Hub-Nonce` (16+ bytes urlsafe b64),
 `Idempotency-Key`, `X-AMW-Hub-Signature: v1=<hex>`. Signature = HMAC-SHA256(secret[key_id],
 `v1\n{method}\n{path}\n{timestamp}\n{nonce}\n{idempotency_key}\n{sha256_hex(body)}`).
-Verify: key_id known; |now-ts| <= 300s; nonce not seen within window (table or TTL cache:
-`fallback_nonces(nonce PK, seen_at)` — add to migration); constant-time compare; idempotency key replay
+Verify the signature on the raw body before parsing JSON or loading a task. Each key id maps to one
+amw_tenant_id, and that tenant must own the task. actor_id must equal the task's assigned bot.
+Then: key_id known; |now-ts| <= 300s; nonce not seen within window (table or TTL cache:
+`fallback_nonces(nonce PK, seen_at)`, add to migration); constant-time compare; idempotency key replay
 with same body hash → original response, different hash → 409.
 Client: `FallbackDispatchClient(base_url, key_id, secret, transport=None, clock, sleep)`;
 `deliver(payload, idempotency_key)`; retries on connect errors/timeouts/429/502/503/504 with exponential
@@ -262,7 +264,7 @@ flag computed (bot.requires_approval or estimated > org.auto_approve_max_credits
 
 ### 6.2 AMW permit / receipt ID reuse (§9)
 
-### 6.3 Limiter interface (limits.py) — integrate Performance's SlackHubLimiter
+### 6.3 Limiter interface (limits.py): integrate Performance's SlackHubLimiter
 Performance's module exists on the Mac as LOCAL branch `amw/perf-slack-hub-limiter` (commit `e880955`,
 worktree ~/amw-work/perf-slack-hub-limiter, not pushed as of Dec 3 ~4:25 AM PT). Its public API:
 `slack_hub.limiter.SlackHubLimiter(...).check_and_consume(DispatchLimitRequest(workspace_id, agent_id,
@@ -314,7 +316,7 @@ thread_already_bound 409 · task_not_dispatchable 409 · budget_exceeded 402 · 
 deadline_exceeded 409 · rate_limited 429 (Retry-After) · validation_error 422 · provider_error 502 ·
 provider_timeout 504 · db_unavailable 503.
 
-## 8. Railway + Postgres env contract (no project creation, no deploy — DevOps provisions)
+## 8. Railway + Postgres env contract (no project creation, no deploy. DevOps provisions)
 railway.toml: builder DOCKERFILE, dockerfilePath `integrations/slack-hub/Dockerfile`, startCommand
 `sh -c "alembic upgrade head && uvicorn slack_hub.app:create_app --factory --host 0.0.0.0 --port $PORT"`,
 healthcheckPath `/health/ready`, restartPolicyType ON_FAILURE. Worker loop runs in-process as a lifespan
@@ -328,12 +330,15 @@ SLACK_BOT_TOKEN (transcript posting; unused in tests), HUB_SELF_BOT_ID, HUB_ALLO
 HUB_ALLOWED_CHANNELS (json: channel_id → {org_id, slack_connect: bool, bots: [...]}),
 HUB_ALLOWED_REQUESTERS (json org → [user|*]), HUB_APPROVERS (json org → [user]), HUB_WORKER_BOTS (json
 bot_id → {slack_bot_id, requires_approval, token_env}), HUB_FALLBACK_KEYS (json key_id
-→ secret env name), HUB_SLACK_REPLAY_WINDOW_SECONDS=300, HUB_APPROVAL_TTL_SECONDS=3600,
+→ secret env name), HUB_FALLBACK_KEY_TENANTS (json key_id to amw_tenant_id),
+HUB_SLACK_REPLAY_WINDOW_SECONDS=300, HUB_APPROVAL_TTL_SECONDS=3600,
 HUB_DEFAULT_MAX_TURNS=20, HUB_DEFAULT_DEADLINE_SECONDS=3600, HUB_RATE_PER_MINUTE=30,
 HUB_LIMITER, HUB_PROVIDER (fake|grok), GROK_API_BASE, GROK_MODEL, GROK_API_KEY,
 AMW_GATEWAY_URL, AMW_API_KEY, AMW_ISSUER_WALLET_ID, HUB_RUN_DISPATCHER.
 Production guard: in HUB_ENV=production, startup fails if any secret starts with `TEST-ONLY-`, if
-HUB_PROVIDER=fake, or if a fallback base URL is not https.
+HUB_PROVIDER=fake, if a fallback base URL is not https, if HUB_LIMITER is the in-memory fixture
+(including the default perf adapter when SlackHubLimiter is not installed), or if a fallback key
+has no tenant binding.
 
 ## 9. AMW reuse
 - Permits: `permits.py` wraps `b2a_sdk.AsyncClient.create_permit(PermitRequest(...),
@@ -383,5 +388,5 @@ Also `ruff check src tests`.
 ## 11. Out of scope
 Partner (Company B) gateway and cross-company dispatch; Slack app manifest/creation (SRE); Railway
 project creation/deploy (DevOps); real Grok calls; Performance's production limiter (adapter only);
-CI workflow changes (integration auto-discovered by existing CI scandir of integrations/ — verify, do
+CI workflow changes (integration auto-discovered by existing CI scandir of integrations/. Verify, do
 not edit workflows unless discovery fails, then note it).

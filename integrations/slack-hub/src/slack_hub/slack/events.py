@@ -41,21 +41,21 @@ _MAX_TASK_COMMAND_LENGTH = 4000
 
 def _is_task_command_prefix(text: str) -> bool:
     """HIGH 4: Check if text starts with a task command prefix.
-    
+
     Returns True only for 'task ' (lowercase, with space).
     Rejects: 'task\\t', 'task\\n', 'taskx' where x is not a space or @.
     This shared function is used by both the worker-bot guard and the command parser.
     """
     if len(text) > _MAX_TASK_COMMAND_LENGTH:
         return False
-    
+
     stripped = text.strip().lower()
     # Must start with "task" followed by space or @
     if len(stripped) < 5:  # "task " is 5 chars
         return False
     if not stripped.startswith("task"):
         return False
-    
+
     # The character after "task" must be a space (position 4)
     # We allow "task @bot" but not "task\t" or "task\n" or "taskx"
     next_char = stripped[4]
@@ -210,9 +210,10 @@ async def handle_event_callback(
             # Worker events often have no Slack user. A present user must be allowlisted
             # only when the command is a human command. Worker turns skip that.
             pass
-        
+
         # HIGH 5: Check revoked installation for thread commands
         from slack_hub.db import get_tenant_id
+
         try:
             await get_tenant_id(session, team_id)
         except HubError as exc:
@@ -220,7 +221,7 @@ async def handle_event_callback(
                 row.outcome = "ignored"
                 return {"ok": True, "ignored": "installation_not_found"}
             raise
-        
+
         task = await _task_for_thread(session, channel_id, thread_ts)
         if task is None or task.assigned_bot_id != worker_key:
             row.outcome = "ignored"
@@ -306,6 +307,7 @@ async def handle_event_callback(
     if command and in_thread:
         # HIGH 5: Check revoked installation for thread commands
         from slack_hub.db import get_tenant_id
+
         try:
             await get_tenant_id(session, team_id)
         except HubError as exc:
@@ -313,7 +315,7 @@ async def handle_event_callback(
                 row.outcome = "ignored"
                 return {"ok": True, "ignored": "installation_not_found"}
             raise
-        
+
         name = command.group(1).lower()
         named_id = command.group(2)
         task = await _task_for_thread(session, channel_id, thread_ts)

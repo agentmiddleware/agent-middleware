@@ -151,7 +151,7 @@ async def test_fallback_idempotency_stores_hmac_only(hub):
     worker_turn_body = {
         "kind": "worker_turn",
         "task_id": task_id,
-        "actor_id": "worker-123",
+        "actor_id": "worker-bot",
         "content": "Fallback worker reply",
         "final": False,
     }

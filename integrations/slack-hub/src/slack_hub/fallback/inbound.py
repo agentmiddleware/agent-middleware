@@ -38,38 +38,16 @@ async def handle_fallback(
     idempotency_key: str | None,
     signature: str | None,
 ) -> tuple[int, dict[str, Any]]:
-    # HIGH 3: Auth BEFORE body parsing
+    # Auth and signature before any body parse or task lookup.
     if not key_id or key_id not in settings.hub_fallback_keys:
         raise HubError("fallback_key_unknown", detail="fallback key id is unknown")
     secret = settings.fallback_secret(key_id)
     if not secret:
         raise HubError("fallback_key_unknown", detail="fallback key is not configured")
-    
-    # Extract task_id from path to validate tenant boundary before body parsing
-    # Path format: /v1/fallback/dispatch or similar - task_id must come from body
-    # But we need to parse just enough to get task_id for tenant check
-    # HIGH 3: We'll do minimal parsing to extract task_id, then full validation
-    try:
-        minimal_payload = json.loads(raw_body.decode("utf-8"))
-        if not isinstance(minimal_payload, dict):
-            raise HubError("validation_error", detail="fallback body must be JSON object")
-        minimal_task_id = minimal_payload.get("task_id")
-        if not isinstance(minimal_task_id, str):
-            raise HubError("validation_error", detail="task_id is required")
-    except json.JSONDecodeError as exc:
-        raise HubError("validation_error", detail="fallback body is not JSON") from exc
-    
-    # Load task to get tenant for signature verification
-    task = await session.get(Task, minimal_task_id)
-    if task is None:
-        # HIGH 3: Return exactly 404 for missing task (before signature verification)
-        raise HubError("not_found", detail="task not found")
-    
-    # Verify tenant matches the key_id (tenant-scoped auth)
-    # The fallback key_id should encode or map to a tenant
-    # For now, we'll verify signature which is tenant-agnostic, 
-    # but tenant boundary is enforced by the task lookup above
-    
+    tenant_id = settings.fallback_tenant(key_id)
+    if not tenant_id:
+        raise HubError("fallback_key_unknown", detail="fallback key is not bound to a tenant")
+
     now = clock.now()
     verify_fallback_signature(
         secret=secret,
@@ -86,11 +64,15 @@ async def handle_fallback(
     assert nonce is not None
     assert idempotency_key is not None
 
-    # Now parse and validate full body
-    payload = minimal_payload
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except json.JSONDecodeError as exc:
+        raise HubError("validation_error", detail="fallback body is not JSON") from exc
+    if not isinstance(payload, dict):
+        raise HubError("validation_error", detail="fallback body must be JSON object")
 
-    # Validate kind early - must be worker_turn (reject before computing HMAC or checking nonce)
-    if not isinstance(payload, dict) or payload.get("kind") != "worker_turn":
+    # Reject create/dispatch before looking up a task.
+    if payload.get("kind") != "worker_turn":
         status, body = _error(
             HubError(
                 "worker_dispatch_forbidden",
@@ -99,9 +81,14 @@ async def handle_fallback(
         )
         return status, body
 
-    # Now that we know kind is valid, compute HMAC (task already loaded above)
+    task_id = payload.get("task_id")
+    if not isinstance(task_id, str) or not task_id:
+        raise HubError("validation_error", detail="task_id is required")
+    task = await session.get(Task, task_id)
+    if task is None or task.amw_tenant_id != tenant_id:
+        raise HubError("not_found", detail="task not found")
+
     digest = body_sha256(raw_body)
-    task_id = minimal_task_id  # Already validated above
 
     # Compute HMAC of idempotency key, scoped by tenant
     idempotency_hmac = compute_idempotency_hmac(
@@ -131,6 +118,12 @@ async def handle_fallback(
     final = bool(payload.get("final"))
     if not isinstance(content, str) or not isinstance(actor_id, str):
         status, body = _error(HubError("validation_error", detail="worker turn fields are missing"))
+        await _store(session, idempotency_hmac, digest, status, body, now)
+        return status, body
+    if actor_id != task.assigned_bot_id:
+        status, body = _error(
+            HubError("bot_not_allowed", detail="fallback actor is not the assigned bot")
+        )
         await _store(session, idempotency_hmac, digest, status, body, now)
         return status, body
     try:

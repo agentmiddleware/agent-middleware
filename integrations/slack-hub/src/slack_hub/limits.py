@@ -278,11 +278,15 @@ def load_limiter(settings: HubSettings, *, clock: Clock | None = None) -> Limite
     """
     choice = (settings.hub_limiter or "perf").strip()
     if choice == "fixture":
+        if settings.hub_env == "production":
+            raise RuntimeError("production rejects the in-memory fixture limiter")
         return _fixture_from_settings(settings, clock)
     if choice == "perf":
         try:
             return PerfLimiterAdapter(settings)
         except ModuleNotFoundError:
+            if settings.hub_env == "production":
+                raise RuntimeError("production rejects the in-memory fixture limiter") from None
             log.warning("limiter_fallback_fixture")
             return _fixture_from_settings(settings, clock)
     return _load_dotted(choice, settings, clock)

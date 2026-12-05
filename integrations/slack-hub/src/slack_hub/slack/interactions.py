@@ -94,14 +94,14 @@ async def handle_interaction(
     try:
         task = await load_task(session, task_id, slack_team_id=team_id, amw_tenant_id=amw_tenant_id)
     except HubError as e:
-        if e.code == "task_not_found":
-            # Silently reject cross-tenant access attempts (return 200 ack with no action)
+        if e.code == "not_found":
+            # Silently reject unknown and cross-tenant task ids (200 ack, no action).
             log.warning(
                 "interaction_cross_tenant_blocked",
                 task_id=task_id,
                 team_id=team_id,
             )
-            return {"ok": True, "ignored": "task_not_found"}
+            return {"ok": True, "ignored": "not_found"}
         raise
 
     # If we reach here, the task exists and belongs to this (slack_team_id, amw_tenant_id)

@@ -2,7 +2,7 @@
 
 Required tests that fail on 0b856c2 and pass after fixes:
 (a) Event acked, background work killed, recovery creates exactly one task
-(b) Interaction acked, processing crashes, recovery applies approve exactly once  
+(b) Interaction acked, processing crashes, recovery applies approve exactly once
 (c) Mismatched worker turn and signed fallback both return 404 with malformed body
 (d) task\t, newline and taskx worker forms create zero tasks
 (e) Revoked installation's thread command does nothing
@@ -15,15 +15,12 @@ Required tests that fail on 0b856c2 and pass after fixes:
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import hmac
-import json
 import time
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import Any
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -34,15 +31,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from slack_hub.app import AppDeps, create_app
 from slack_hub.clock import Clock
 from slack_hub.db import (
-    EVENT_PROCESSING_STATUSES,
-    INTERACTION_PROCESSING_STATUSES,
+    ApiToken,
     InboundEvent,
     Installation,
     PersistentEvent,
     PersistentInteraction,
     Task,
 )
-from slack_hub.hub_errors import HubError
 from slack_hub.permits import PermitPort
 from slack_hub.queue import DurableQueue
 from slack_hub.settings import HubSettings
@@ -239,7 +234,9 @@ async def test_cross_tenant_404_identical(session: AsyncSession, test_settings: 
     app = create_app(deps)
 
     # Try to access task_a with token_b
-    async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with httpx.AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
         response1 = await client.post(
             f"/v1/tasks/{task_a.task_id}/turns",
             headers={"Authorization": "Bearer token_b_secret", "Content-Type": "application/json"},
@@ -247,7 +244,9 @@ async def test_cross_tenant_404_identical(session: AsyncSession, test_settings: 
         )
 
     # Try to get non-existent task
-    async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with httpx.AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
         response2 = await client.post(
             "/v1/tasks/task_nonexistent/turns",
             headers={"Authorization": "Bearer token_b_secret", "Content-Type": "application/json"},
@@ -507,7 +506,9 @@ async def test_bad_interaction_json_422(session: AsyncSession, test_settings: Hu
     timestamp = str(int(time.time()))
     signature = _sign_slack_request(test_settings.slack_signing_secret, timestamp, malformed_body)
 
-    async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with httpx.AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
         response = await client.post(
             "/slack/interactions",
             headers={
@@ -596,17 +597,21 @@ async def test_interaction_recovery_applies_once(
 
     # Check task approved exactly once
     await session.commit()
-    updated_task = await session.get(Task, task.task_id)
     # Task should transition from pending (can't go to queued without actual approval impl)
     # But interaction status should be processed
     updated_int = await session.get(
         PersistentInteraction,
-        {"team_id": "T_TEST", "action_ts": action_ts, "user_id": "U_APPROVER", "action_value": task.task_id},
+        {
+            "team_id": "T_TEST",
+            "action_ts": action_ts,
+            "user_id": "U_APPROVER",
+            "action_value": task.task_id,
+        },
     )
     assert updated_int.status in ("processed", "failed", "denied")
 
 
-# (e) Revoked installation's thread command does nothing  
+# (e) Revoked installation's thread command does nothing
 @pytest.mark.asyncio
 async def test_revoked_installation_thread_command_ignored(
     session: AsyncSession, test_settings: HubSettings, fake_queue, fake_permits

@@ -242,10 +242,11 @@ class InboundEvent(Base):
 
 class PersistentEvent(Base):
     """Durable storage for Slack events awaiting or undergoing processing.
-    
+
     Status flow: received -> processed/denied/failed
     Recovery picks up events stuck in 'received' status.
     """
+
     __tablename__ = "persistent_events"
     __table_args__ = (
         CheckConstraint(
@@ -264,15 +265,17 @@ class PersistentEvent(Base):
     task_id: Mapped[str | None] = mapped_column(String, nullable=True)
     processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
 
 
 class PersistentInteraction(Base):
     """Durable storage for Slack interactions awaiting or undergoing processing.
-    
+
     Status flow: received -> processed/denied/failed
     Recovery picks up interactions stuck in 'received' status.
     Dedup key is (team_id, action_ts, user_id, action_value).
     """
+
     __tablename__ = "persistent_interactions"
     __table_args__ = (
         CheckConstraint(
@@ -280,8 +283,7 @@ class PersistentInteraction(Base):
             name="ck_persistent_interactions_status",
         ),
         PrimaryKeyConstraint(
-            "team_id", "action_ts", "user_id", "action_value",
-            name="pk_persistent_interactions"
+            "team_id", "action_ts", "user_id", "action_value", name="pk_persistent_interactions"
         ),
         Index("ix_persistent_interactions_recovery", "status", "received_at"),
     )
@@ -297,6 +299,7 @@ class PersistentInteraction(Base):
     action: Mapped[str | None] = mapped_column(String, nullable=True)
     processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
 
 
 class TranscriptPost(Base):

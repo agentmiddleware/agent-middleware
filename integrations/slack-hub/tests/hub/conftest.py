@@ -58,6 +58,7 @@ def hub_settings() -> HubSettings:
             }
         },
         hub_fallback_keys={"hub-test": "HUB_FALLBACK_SECRET_TEST"},
+        hub_fallback_key_tenants={"hub-test": "tenant-test"},
         hub_fallback_base_url="https://partner.example.com",
         slack_hub_base_url="https://test.example.com",
         hub_provider="fake",

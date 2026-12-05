@@ -51,6 +51,7 @@ from slack_hub.tasks import (
 log = structlog.get_logger(__name__)
 
 _ROLLBACK_CODES = frozenset({"thread_already_bound", "idempotency_conflict", "state_conflict"})
+_MAX_PROCESSING_ATTEMPTS = 5
 
 
 async def _atomic_dedup_insert(
@@ -179,7 +180,7 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
         stop = asyncio.Event()
         worker: asyncio.Task[None] | None = None
         recovery_task: asyncio.Task[None] | None = None
-        
+
         if app.state.deps.settings.hub_run_dispatcher:
             dispatcher = Dispatcher(
                 settings=app.state.deps.settings,
@@ -193,12 +194,12 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
                 rng=app.state.deps.rng,
             )
             worker = asyncio.create_task(_loop(dispatcher, stop))
-        
+
         # BLOCKER 1 & 2: Start recovery loop for stuck events/interactions
         recovery_task = asyncio.create_task(_recovery_loop(app.state.deps, stop))
-        
+
         yield
-        
+
         if worker is not None:
             stop.set()
             worker.cancel()
@@ -297,7 +298,7 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
         except json.JSONDecodeError:
             # MEDIUM 12: Bad interaction JSON returns 422
             raise HubError("validation_error", detail="invalid JSON in payload field")
-            
+
         if not isinstance(payload, dict):
             raise HubError("validation_error", detail="payload must be a JSON object")
 
@@ -310,77 +311,36 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
             payload.get("user", {}).get("id") if isinstance(payload.get("user"), dict) else None
         )
         user_id = str(user_id_val) if user_id_val else ""
-        
+
         actions = payload.get("actions")
         if isinstance(actions, list) and actions:
             action = actions[0]
             if isinstance(action, dict):
                 action_ts = action.get("action_ts", "")
                 action_value = action.get("value", "")
-                
+
                 if team_id and action_ts and user_id and action_value:
                     async with deps.ack_session_factory() as session:
                         async with session.begin():
-                            from slack_hub.db import PersistentInteraction
-                            from sqlalchemy.dialects.postgresql import insert as pg_insert
-                            
-                            try:
-                                stmt = (
-                                    pg_insert(PersistentInteraction)
-                                    .values(
-                                        team_id=team_id,
-                                        action_ts=action_ts,
-                                        user_id=user_id,
-                                        action_value=action_value,
-                                        received_at=deps.clock.now(),
-                                        status="received",
-                                        payload=payload,
-                                        task_id=action_value,  # Value is task_id
-                                        action=action.get("action_id"),
-                                        processed_at=None,
-                                        error=None,
-                                    )
-                                    .on_conflict_do_nothing(constraint="pk_persistent_interactions")
-                                )
-                                result = await session.execute(stmt)
-                                inserted = result.rowcount > 0 if hasattr(result, 'rowcount') else True
-                            except Exception:
-                                # Fallback for SQLite
-                                from sqlalchemy import select
-                                existing = await session.scalar(
-                                    select(PersistentInteraction).where(
-                                        PersistentInteraction.team_id == team_id,
-                                        PersistentInteraction.action_ts == action_ts,
-                                        PersistentInteraction.user_id == user_id,
-                                        PersistentInteraction.action_value == action_value,
-                                    )
-                                )
-                                if existing:
-                                    # Duplicate
-                                    return JSONResponse(status_code=200, content={"ok": True})
-                                session.add(
-                                    PersistentInteraction(
-                                        team_id=team_id,
-                                        action_ts=action_ts,
-                                        user_id=user_id,
-                                        action_value=action_value,
-                                        received_at=deps.clock.now(),
-                                        status="received",
-                                        payload=payload,
-                                        task_id=action_value,
-                                        action=action.get("action_id"),
-                                        processed_at=None,
-                                        error=None,
-                                    )
-                                )
-                            # If persist succeeded, safe to ack
+                            inserted = await _insert_interaction_once(
+                                session,
+                                team_id=team_id,
+                                action_ts=action_ts,
+                                user_id=user_id,
+                                action_value=action_value,
+                                received_at=deps.clock.now(),
+                                payload=payload,
+                                action=action.get("action_id"),
+                            )
+                            if not inserted:
+                                return JSONResponse(status_code=200, content={"ok": True})
 
         # Return 200 immediately (within Slack's 3s window)
         # Process in background AFTER response (MEDIUM 10)
         return JSONResponse(
             status_code=200,
             content={"ok": True},
-            background=_make_interaction_background(deps, payload)
+            background=_make_interaction_background(deps, payload),
         )
 
     @app.post("/slack/events")
@@ -569,10 +529,12 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
                     if not inserted:
                         # Duplicate - already processed
                         return JSONResponse(status_code=200, content={"ok": True})
-                    
+
                     # Then, persist full verified event payload with status=received
-                    from slack_hub.db import PersistentEvent
                     from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+                    from slack_hub.db import PersistentEvent
+
                     try:
                         stmt = (
                             pg_insert(PersistentEvent)
@@ -592,6 +554,7 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
                     except Exception:
                         # Fallback for SQLite
                         from sqlalchemy import select
+
                         existing = await session.scalar(
                             select(PersistentEvent).where(
                                 PersistentEvent.team_id == str(team_id),
@@ -621,7 +584,7 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
         return JSONResponse(
             status_code=200,
             content={"ok": True},
-            background=_make_event_background(deps, payload, retry_num)
+            background=_make_event_background(deps, payload, retry_num),
         )
 
     async def _authenticate_and_get_tenant(request: Request) -> tuple[str, str, str]:
@@ -654,7 +617,7 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
             )
             if api_token_row is None:
                 raise HubError("unauthorized", detail="invalid or revoked token")
-            
+
             # MEDIUM 7: Constant-time verification
             if not hmac.compare_digest(api_token_row.token_sha256, token_sha256):
                 raise HubError("unauthorized", detail="invalid or revoked token")
@@ -690,8 +653,7 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
             raise HubError("validation_error", detail="JSON object required")
 
         # MEDIUM 8: Reject tenant aliases
-        if any(k in raw for k in ["tenant_id", "org_id", "amw_tenant_id", "slack_team_id", "team_id"]):
-            raise HubError("validation_error", detail="tenant fields cannot be supplied in request body")
+        _reject_tenant_aliases(raw)
 
         required = [
             "channel_id",
@@ -724,7 +686,7 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
                     bot_id=str(raw["bot_id"]),
                     title=str(raw["title"]),
                     input_text=str(raw["input_text"]),
-                    budget_credits=Decimal(str(raw["budget_credits"])),
+                    budget_credits=_budget_credits(raw.get("budget_credits")),
                     max_turns=_optional_int(raw.get("max_turns")),
                     deadline_seconds=_optional_int(raw.get("deadline_seconds")),
                     requires_approval=_optional_bool(raw.get("requires_approval")),
@@ -752,7 +714,7 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
     async def post_turn(task_id: str, request: Request) -> JSONResponse:
         # HIGH 3: Auth and tenant resolution BEFORE body parsing
         bot_id = _bot_from_token(request, deps.settings)
-        
+
         # Load task and check tenant boundary BEFORE parsing body
         async with deps.session_factory() as session:
             task = await load_task(session, task_id)
@@ -760,16 +722,15 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
             if task.assigned_bot_id != bot_id:
                 # HIGH 3: Cross-tenant or wrong-bot returns exactly 404
                 raise HubError("not_found", detail="task not found")
-        
+
         # Now safe to parse body (422 errors OK after auth)
         raw = await request.json()
         if not isinstance(raw, dict):
             raise HubError("validation_error", detail="JSON object required")
-        
+
         # MEDIUM 8: Reject tenant aliases
-        if any(k in raw for k in ["tenant_id", "org_id", "amw_tenant_id", "slack_team_id", "team_id"]):
-            raise HubError("validation_error", detail="tenant fields cannot be supplied in request body")
-        
+        _reject_tenant_aliases(raw)
+
         if "dispatch" in raw or "target_bot" in raw:
             raise HubError(
                 "worker_dispatch_forbidden",
@@ -779,7 +740,7 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
         if "content" not in raw or not isinstance(raw["content"], str):
             raise HubError("validation_error", detail="content is required")
         final = bool(raw.get("final"))
-        
+
         async with deps.session_factory() as session:
             async with session.begin():
                 task = await load_task(session, task_id)
@@ -807,11 +768,10 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
                 raise HubError("not_found", detail="task not found")
 
         raw = await request.json()
-        
+
         # MEDIUM 8: Reject tenant aliases
-        if any(k in raw for k in ["tenant_id", "org_id", "amw_tenant_id", "slack_team_id", "team_id"]):
-            raise HubError("validation_error", detail="tenant fields cannot be supplied in request body")
-        
+        _reject_tenant_aliases(raw)
+
         approver = raw.get("approver_user_id") if isinstance(raw, dict) else None
         if not isinstance(approver, str) or not approver:
             raise HubError("validation_error", detail="approver_user_id is required")
@@ -841,11 +801,10 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
                 raise HubError("not_found", detail="task not found")
 
         raw = await request.json()
-        
+
         # MEDIUM 8: Reject tenant aliases
-        if any(k in raw for k in ["tenant_id", "org_id", "amw_tenant_id", "slack_team_id", "team_id"]):
-            raise HubError("validation_error", detail="tenant fields cannot be supplied in request body")
-        
+        _reject_tenant_aliases(raw)
+
         approver = raw.get("approver_user_id") if isinstance(raw, dict) else None
         if not isinstance(approver, str) or not approver:
             raise HubError("validation_error", detail="approver_user_id is required")
@@ -960,7 +919,7 @@ async def _require_tenant_token(
         )
         if api_token_row is None:
             raise HubError("unauthorized", detail="invalid or revoked token")
-        
+
         # MEDIUM 7: Constant-time verification of the hash
         if not hmac.compare_digest(api_token_row.token_sha256, token_sha256):
             raise HubError("unauthorized", detail="invalid or revoked token")
@@ -979,10 +938,38 @@ def _bot_from_token(request: Request, settings: HubSettings) -> str:
     raise HubError("unauthorized", detail="worker token is invalid")
 
 
+_TENANT_BODY_FIELDS = ("tenant_id", "org_id", "amw_tenant_id", "slack_team_id", "team_id")
+
+
+def _reject_tenant_aliases(raw: dict[str, Any]) -> None:
+    supplied = [name for name in _TENANT_BODY_FIELDS if name in raw]
+    if supplied:
+        joined = ", ".join(supplied)
+        raise HubError(
+            "validation_error",
+            detail=f"tenant fields cannot be supplied in request body: {joined}",
+        )
+
+
+def _budget_credits(value: Any) -> Decimal:
+    try:
+        amount = Decimal(str(value))
+    except (ArithmeticError, ValueError, TypeError) as exc:
+        raise HubError("validation_error", detail="budget_credits must be a number") from exc
+    if not amount.is_finite():
+        raise HubError("validation_error", detail="budget_credits must be a number")
+    return amount
+
+
 def _optional_int(value: Any) -> int | None:
     if value is None:
         return None
-    return int(value)
+    try:
+        if isinstance(value, bool):
+            raise ValueError
+        return int(value)
+    except (TypeError, ValueError) as exc:
+        raise HubError("validation_error", detail="integer field is invalid") from exc
 
 
 def _optional_bool(value: Any) -> bool | None:
@@ -993,24 +980,135 @@ def _optional_bool(value: Any) -> bool | None:
     raise HubError("validation_error", detail="requires_approval must be a boolean")
 
 
-def _make_event_background(deps: AppDeps, payload: dict[str, Any], retry_num: str | None) -> BackgroundTasks:
+def _error_text(exc: BaseException) -> str:
+    if isinstance(exc, HubError):
+        return exc.code
+    return type(exc).__name__
+
+
+def _must_roll_back(exc: BaseException) -> bool:
+    """True when the DB transaction is aborted and cannot commit."""
+    from sqlalchemy.exc import DBAPIError
+
+    current: BaseException | None = exc
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, DBAPIError):
+            return True
+        current = current.__cause__
+    return False
+
+
+async def _insert_interaction_once(
+    session: AsyncSession,
+    *,
+    team_id: str,
+    action_ts: str,
+    user_id: str,
+    action_value: str,
+    received_at: Any,
+    payload: dict[str, Any],
+    action: str | None,
+) -> bool:
+    """Insert one interaction row. False means this click was already stored."""
+    from sqlalchemy import select
+    from sqlalchemy.dialects.postgresql import insert as pg_insert
+    from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+    from slack_hub.db import PersistentInteraction
+
+    values = {
+        "team_id": team_id,
+        "action_ts": action_ts,
+        "user_id": user_id,
+        "action_value": action_value,
+        "received_at": received_at,
+        "status": "received",
+        "payload": payload,
+        "task_id": action_value,
+        "action": action,
+        "processed_at": None,
+        "error": None,
+        "attempts": 0,
+    }
+    try:
+        connection = await session.connection()
+        inserter = pg_insert if connection.dialect.name == "postgresql" else sqlite_insert
+        stmt = (
+            inserter(PersistentInteraction)
+            .values(**values)
+            .on_conflict_do_nothing(
+                index_elements=["team_id", "action_ts", "user_id", "action_value"]
+            )
+            .returning(PersistentInteraction.team_id)
+        )
+        return await session.scalar(stmt) is not None
+    except Exception:
+        existing = await session.scalar(
+            select(PersistentInteraction).where(
+                PersistentInteraction.team_id == team_id,
+                PersistentInteraction.action_ts == action_ts,
+                PersistentInteraction.user_id == user_id,
+                PersistentInteraction.action_value == action_value,
+            )
+        )
+        if existing is not None:
+            return False
+        session.add(PersistentInteraction(**values))
+        return True
+
+
+async def _settle_after_rollback(
+    deps: AppDeps,
+    model: type[Any],
+    pk: dict[str, str],
+    *,
+    mode: str,
+    error: str,
+) -> None:
+    """Record a terminal or retryable failure after the work transaction rolled back."""
+    async with deps.session_factory() as session:
+        async with session.begin():
+            row = await session.get(model, pk)
+            if row is None or row.status not in {"received", "processing"}:
+                return
+            row.attempts = int(row.attempts or 0) + 1
+            row.error = error[:500]
+            if mode == "terminal" or row.attempts >= _MAX_PROCESSING_ATTEMPTS:
+                row.status = "denied" if mode == "terminal" else "failed"
+                row.processed_at = deps.clock.now()
+            else:
+                row.status = "received"
+                row.processed_at = None
+
+
+def _make_event_background(
+    deps: AppDeps, payload: dict[str, Any], retry_num: str | None
+) -> BackgroundTasks:
     """Create BackgroundTasks for event processing after response."""
     tasks = BackgroundTasks()
-    tasks.add_task(_process_event_from_persistence, deps, payload.get("event_id"), payload.get("team_id"))
+    tasks.add_task(
+        _process_event_from_persistence, deps, payload.get("event_id"), payload.get("team_id")
+    )
     return tasks
 
 
-async def _process_event_from_persistence(deps: AppDeps, event_id: str | None, team_id: str | None) -> None:
+async def _process_event_from_persistence(
+    deps: AppDeps, event_id: str | None, team_id: str | None
+) -> None:
     """Process event from persistent storage (BLOCKER 1: recovery-compatible)."""
     if not event_id or not team_id:
         return
-    
+
+    from sqlalchemy import update
+
+    from slack_hub.db import PersistentEvent
+
+    failure: tuple[str, BaseException] | None = None
     try:
         async with deps.session_factory() as session:
             async with session.begin():
-                from sqlalchemy import select, update
-                from slack_hub.db import PersistentEvent
-                
                 # Claim the event for processing with optimistic locking
                 result = await session.execute(
                     update(PersistentEvent)
@@ -1018,17 +1116,20 @@ async def _process_event_from_persistence(deps: AppDeps, event_id: str | None, t
                         PersistentEvent.team_id == str(team_id),
                         PersistentEvent.event_id == str(event_id),
                         PersistentEvent.status == "received",
+                        PersistentEvent.attempts < _MAX_PROCESSING_ATTEMPTS,
                     )
                     .values(status="processing")
-                    .returning(PersistentEvent.payload, PersistentEvent.team_id, PersistentEvent.event_id)
+                    .returning(
+                        PersistentEvent.payload, PersistentEvent.team_id, PersistentEvent.event_id
+                    )
                 )
                 row = result.first()
                 if not row:
                     # Already processed or being processed
                     return
-                
+
                 payload = row[0]
-                
+
                 # Process the event
                 try:
                     await handle_event_callback(
@@ -1050,29 +1151,30 @@ async def _process_event_from_persistence(deps: AppDeps, event_id: str | None, t
                         .values(status="processed", processed_at=deps.clock.now())
                     )
                 except HubError as exc:
-                    if exc.code not in _ROLLBACK_CODES:
-                        # Mark as denied
-                        await session.execute(
-                            update(PersistentEvent)
-                            .where(
-                                PersistentEvent.team_id == str(team_id),
-                                PersistentEvent.event_id == str(event_id),
-                            )
-                            .values(status="denied", processed_at=deps.clock.now(), error=exc.code)
-                        )
-                    else:
-                        # Mark as failed for retry
-                        await session.execute(
-                            update(PersistentEvent)
-                            .where(
-                                PersistentEvent.team_id == str(team_id),
-                                PersistentEvent.event_id == str(event_id),
-                            )
-                            .values(status="failed", processed_at=deps.clock.now(), error=str(exc))
-                        )
+                    if exc.code in _ROLLBACK_CODES or _must_roll_back(exc):
+                        failure = ("terminal", exc)
                         raise
+                    await session.execute(
+                        update(PersistentEvent)
+                        .where(
+                            PersistentEvent.team_id == str(team_id),
+                            PersistentEvent.event_id == str(event_id),
+                        )
+                        .values(status="denied", processed_at=deps.clock.now(), error=exc.code)
+                    )
+                except Exception as exc:
+                    failure = ("retry", exc)
+                    raise
     except Exception:
         log.exception("event_processing_failed", event_id=event_id, team_id=team_id)
+        if failure is not None:
+            await _settle_after_rollback(
+                deps,
+                PersistentEvent,
+                {"team_id": str(team_id), "event_id": str(event_id)},
+                mode=failure[0],
+                error=_error_text(failure[1]),
+            )
 
 
 async def _handle_event_background(
@@ -1109,7 +1211,7 @@ async def _handle_event_background(
 def _make_interaction_background(deps: AppDeps, payload: dict[str, Any]) -> BackgroundTasks:
     """Create BackgroundTasks for interaction processing after response."""
     tasks = BackgroundTasks()
-    
+
     team_id_val = (
         payload.get("team", {}).get("id") if isinstance(payload.get("team"), dict) else None
     )
@@ -1118,15 +1220,22 @@ def _make_interaction_background(deps: AppDeps, payload: dict[str, Any]) -> Back
         payload.get("user", {}).get("id") if isinstance(payload.get("user"), dict) else None
     )
     user_id = str(user_id_val) if user_id_val else ""
-    
+
     actions = payload.get("actions")
     if isinstance(actions, list) and actions:
         action = actions[0]
         if isinstance(action, dict):
             action_ts = action.get("action_ts", "")
             action_value = action.get("value", "")
-            tasks.add_task(_process_interaction_from_persistence, deps, team_id, action_ts, user_id, action_value)
-    
+            tasks.add_task(
+                _process_interaction_from_persistence,
+                deps,
+                team_id,
+                action_ts,
+                user_id,
+                action_value,
+            )
+
     return tasks
 
 
@@ -1136,13 +1245,22 @@ async def _process_interaction_from_persistence(
     """Process interaction from persistent storage (BLOCKER 2: recovery-compatible)."""
     if not (team_id and action_ts and user_id and action_value):
         return
-    
+
+    from sqlalchemy import update
+
+    from slack_hub.db import PersistentInteraction
+    from slack_hub.slack.interactions import handle_interaction
+
+    failure: tuple[str, BaseException] | None = None
+    identity = {
+        "team_id": team_id,
+        "action_ts": action_ts,
+        "user_id": user_id,
+        "action_value": action_value,
+    }
     try:
         async with deps.session_factory() as session:
             async with session.begin():
-                from sqlalchemy import select, update
-                from slack_hub.db import PersistentInteraction
-                
                 # Claim the interaction for processing
                 result = await session.execute(
                     update(PersistentInteraction)
@@ -1152,6 +1270,7 @@ async def _process_interaction_from_persistence(
                         PersistentInteraction.user_id == user_id,
                         PersistentInteraction.action_value == action_value,
                         PersistentInteraction.status == "received",
+                        PersistentInteraction.attempts < _MAX_PROCESSING_ATTEMPTS,
                     )
                     .values(status="processing")
                     .returning(PersistentInteraction.payload)
@@ -1160,11 +1279,9 @@ async def _process_interaction_from_persistence(
                 if not row:
                     # Already processed
                     return
-                
+
                 payload = row[0]
-                
-                # Process the interaction
-                from slack_hub.slack.interactions import handle_interaction
+
                 try:
                     await handle_interaction(
                         session,
@@ -1174,7 +1291,6 @@ async def _process_interaction_from_persistence(
                         permits=deps.permits,
                         payload=payload,
                     )
-                    # Mark as processed
                     await session.execute(
                         update(PersistentInteraction)
                         .where(
@@ -1185,8 +1301,10 @@ async def _process_interaction_from_persistence(
                         )
                         .values(status="processed", processed_at=deps.clock.now())
                     )
-                except Exception as exc:
-                    # Mark as failed
+                except HubError as exc:
+                    if exc.code in _ROLLBACK_CODES or _must_roll_back(exc):
+                        failure = ("terminal", exc)
+                        raise
                     await session.execute(
                         update(PersistentInteraction)
                         .where(
@@ -1195,11 +1313,21 @@ async def _process_interaction_from_persistence(
                             PersistentInteraction.user_id == user_id,
                             PersistentInteraction.action_value == action_value,
                         )
-                        .values(status="failed", processed_at=deps.clock.now(), error=str(exc))
+                        .values(status="denied", processed_at=deps.clock.now(), error=exc.code)
                     )
+                except Exception as exc:
+                    failure = ("retry", exc)
                     raise
     except Exception:
         log.exception("interaction_processing_failed", team_id=team_id, action_ts=action_ts)
+        if failure is not None:
+            await _settle_after_rollback(
+                deps,
+                PersistentInteraction,
+                identity,
+                mode=failure[0],
+                error=_error_text(failure[1]),
+            )
 
 
 async def _handle_interaction_background(
@@ -1292,22 +1420,22 @@ async def _audit_duplicate(deps: AppDeps, event_id: str) -> None:
 
 async def _recovery_loop(deps: AppDeps, stop: asyncio.Event) -> None:
     """BLOCKER 1 & 2: Recovery loop for stuck events and interactions.
-    
+
     Runs on startup and periodically, reprocessing events/interactions
     still in 'received' status older than N seconds. Idempotent via status claim.
     """
     recovery_threshold_seconds = deps.settings.hub_recovery_threshold_seconds
     recovery_interval_seconds = deps.settings.hub_recovery_interval_seconds
-    
+
     # Run once on startup
     await _recover_stuck_items(deps, recovery_threshold_seconds)
-    
+
     # Then run periodically
     while not stop.is_set():
         try:
             await asyncio.wait_for(stop.wait(), timeout=recovery_interval_seconds)
             break  # stop was set
-        except asyncio.TimeoutError:
+        except TimeoutError:
             # Timeout expired, run recovery
             await _recover_stuck_items(deps, recovery_threshold_seconds)
 
@@ -1315,24 +1443,28 @@ async def _recovery_loop(deps: AppDeps, stop: asyncio.Event) -> None:
 async def _recover_stuck_items(deps: AppDeps, threshold_seconds: int) -> None:
     """Recover events and interactions stuck in 'received' status."""
     from datetime import timedelta
+
     from sqlalchemy import select
+
     from slack_hub.db import PersistentEvent, PersistentInteraction
-    
+
     cutoff = deps.clock.now() - timedelta(seconds=threshold_seconds)
-    
+
     # Recover events
     try:
         async with deps.session_factory() as session:
             async with session.begin():
                 stuck_events = (
                     await session.scalars(
-                        select(PersistentEvent).where(
+                        select(PersistentEvent)
+                        .where(
                             PersistentEvent.status == "received",
                             PersistentEvent.received_at < cutoff,
-                        ).limit(100)  # Process in batches
+                        )
+                        .limit(100)  # Process in batches
                     )
                 ).all()
-                
+
                 for event in stuck_events:
                     log.info(
                         "recovering_stuck_event",
@@ -1340,28 +1472,30 @@ async def _recover_stuck_items(deps: AppDeps, threshold_seconds: int) -> None:
                         event_id=event.event_id,
                         age_seconds=(deps.clock.now() - event.received_at).total_seconds(),
                     )
-                    # Process in separate task to avoid blocking
-                    asyncio.create_task(
-                        _process_event_from_persistence(
-                            deps, event.event_id, event.team_id
-                        )
+                    _track_background_task(
+                        deps,
+                        asyncio.create_task(
+                            _process_event_from_persistence(deps, event.event_id, event.team_id)
+                        ),
                     )
     except Exception:
         log.exception("event_recovery_failed")
-    
+
     # Recover interactions
     try:
         async with deps.session_factory() as session:
             async with session.begin():
                 stuck_interactions = (
                     await session.scalars(
-                        select(PersistentInteraction).where(
+                        select(PersistentInteraction)
+                        .where(
                             PersistentInteraction.status == "received",
                             PersistentInteraction.received_at < cutoff,
-                        ).limit(100)  # Process in batches
+                        )
+                        .limit(100)  # Process in batches
                     )
                 ).all()
-                
+
                 for interaction in stuck_interactions:
                     log.info(
                         "recovering_stuck_interaction",
@@ -1369,15 +1503,17 @@ async def _recover_stuck_items(deps: AppDeps, threshold_seconds: int) -> None:
                         action_ts=interaction.action_ts,
                         age_seconds=(deps.clock.now() - interaction.received_at).total_seconds(),
                     )
-                    # Process in separate task
-                    asyncio.create_task(
-                        _process_interaction_from_persistence(
-                            deps,
-                            interaction.team_id,
-                            interaction.action_ts,
-                            interaction.user_id,
-                            interaction.action_value,
-                        )
+                    _track_background_task(
+                        deps,
+                        asyncio.create_task(
+                            _process_interaction_from_persistence(
+                                deps,
+                                interaction.team_id,
+                                interaction.action_ts,
+                                interaction.user_id,
+                                interaction.action_value,
+                            )
+                        ),
                     )
     except Exception:
         log.exception("interaction_recovery_failed")

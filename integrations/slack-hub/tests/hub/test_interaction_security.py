@@ -193,7 +193,7 @@ async def test_interaction_cross_tenant_task_refused(hub: Any) -> None:
 
     # Assert: Silent refusal (200 ack with ignored flag)
     assert result.get("ok") is True
-    assert result.get("ignored") == "task_not_found"
+    assert result.get("ignored") == "not_found"
 
     # Assert: task-a is unchanged
     async with hub.factory() as session:

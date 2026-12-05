@@ -4,6 +4,13 @@ This repository starts with a fresh history. Releases are listed here once tagge
 
 ## [Unreleased]
 
+- Audit chain: a wallet chain with stored events and no head row now reports
+  `audit_chain_head_missing`, and the writer refuses to append to it. Before,
+  a chain made only of pre-seq (`seq = 0`) events was excused, so deleting every
+  later event and the head row of such a wallet verified clean. Migration 058
+  gives each existing pre-seq chain a head row (`last_seq = 0`) so real chains
+  keep verifying and appending. See `gateway/docs/schema-058-rollout.md` for the
+  compatibility release and for what this still does not detect.
 - Tool registry (Preview): operators can declare `honors_idempotency_key` and
   `status_endpoint` via `register_local` / `register_upstream`.
   `honors_idempotency_key` is metadata only for now and does not change

@@ -75,6 +75,7 @@ from ..db.models import PermitModel
 from ..services.mcp_generator import get_mcp_generator
 from ..services.dogfood_tool import sync_dogfood_tool_registration
 from ..services.mcp_phase9_tools import sync_proof_surface_mcp_registration
+from ..services.tool_arguments import argument_violations
 from ..services.mcp_dispatch_attempts import (
     DispatchAttemptConflictError,
     DispatchClaimUnavailableError,
@@ -106,6 +107,7 @@ from ..trust import (
     GOVERNED_MCP_IDEMPOTENCY_ENDPOINT,
     AgentMoney,
     GovernedRequestInvalid,
+    ToolArgumentsInvalid,
     HumanApprovalError,
     HumanApprovalUnavailableError,
     IdempotencyBegin,
@@ -936,6 +938,14 @@ async def handle_messages(
             # a canned message and a request id.
             return _public_jsonrpc_error(
                 e, request=request, rpc_id=request_id, code=TOOL_FAILURE_JSONRPC_CODE
+            )
+        except ToolArgumentsInvalid as e:
+            return _public_jsonrpc_error(
+                e,
+                request=request,
+                rpc_id=request_id,
+                code=-32602,
+                data=e.as_error_data(),
             )
         except ValueError as e:
             code = _value_error_jsonrpc_code(str(e))
@@ -1967,6 +1977,31 @@ async def _execute_registered_tool_inner(
             },
         )
         raise PermissionError("permit_required")
+
+    # Arguments are checked against the advertised inputSchema here: after the
+    # permit and policy gates, so a caller without authority still gets its
+    # denial (and its receipt) and cannot probe the schema, and before the
+    # reservation, the quote and the debit. An action call is skipped because
+    # its arguments were already validated against the action binding above.
+    # An upstream tool is skipped because its schema is third-party text.
+    advertised_schema = service.get("input_schema")
+    if (
+        action_identity is None
+        and execution_backend == "local"
+        and isinstance(advertised_schema, dict)
+    ):
+        violations = argument_violations(advertised_schema, arguments)
+        if violations:
+            # Like "Tool not executable": the refusal depends on the current
+            # registry, so it must not become the key's stored answer.
+            await _release_unresolved_tool_idempotency(
+                idem=idem,
+                idem_begin=idem_begin if idem_started else None,
+                wallet_id=wallet_id,
+                endpoint=idempotency_endpoint,
+                idempotency_key=idempotency_key,
+            )
+            raise ToolArgumentsInvalid(violations)
 
     if action_identity is not None:
         existing = await idem.get_action_record(
@@ -5259,6 +5294,7 @@ _INVOKE_PUBLIC_MESSAGE_BY_TYPE: tuple[tuple[type[BaseException], str], ...] = (
     (ToolPermissionDenied, "Permission denied"),
     (PermissionError, "Permission denied"),
     (ToolExecutionError, "tool_execution_failed"),
+    (ToolArgumentsInvalid, "invalid_arguments"),
     (InvalidIdempotencyKeyError, "invalid_idempotency_key"),
 )
 
@@ -5502,6 +5538,13 @@ async def invoke_tool(
             structuredContent={"error": public},
             isError=True,
         )
+    except ToolArgumentsInvalid as exc:
+        rid = _mcp_request_id(http_request)
+        raise HTTPException(
+            status_code=400,
+            detail={"message": _invoke_log_error(exc, rid), **exc.as_error_data()},
+            headers={"X-Request-ID": rid},
+        ) from exc
     except ValueError as exc:
         message = str(exc)
         if _value_error_jsonrpc_code(message) is None:

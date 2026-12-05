@@ -130,6 +130,7 @@ marked API-only occur before a signed denial receipt can be created.
 | `idempotency_key_control_characters` | API-only: the key contains a control character. | Remove control characters and resend. |
 | `idempotency_key_not_utf8` | API-only: an HTTP header key is not valid UTF-8. | Send a UTF-8 string key. |
 | `idempotency_key_conflict` | API-only: header and body supply different keys. | Send the same key in both places or use one source. |
+| `invalid_arguments` | API-only: the arguments to a local tool do not match its advertised `inputSchema`. Refused before any reservation or debit. `violations` lists each failing path and JSON Schema keyword, never a value. | Send arguments that match the `inputSchema` from `tools/list`. The same request key can be reused. |
 | `idempotency_key_reused` | API-only: the idempotency key was already used for a different request; no signed receipt is created. | Use a new idempotency key. |
 | `action_permit_required` | The tool has an action binding and needs an explicit action permit. | Mint an action permit for the tool and pass its ID. |
 | `action_tool_binding_required` | The permit is an action permit but the tool has no action binding. | Use a tool with an action binding or a standard permit. |
@@ -224,7 +225,7 @@ or Sentinel recovers.
 | `upstream_returned_error` | The upstream MCP server returned a tool error and the debit was refunded. | Inspect the adjacent upstream result, fix the request or server, then retry with a new key. |
 | `response_rejected` | The upstream response was invalid or too large to retain; the dispatch occurred and the charge is retained. | Inspect dispatch/audit context and fix the response contract or size limit; do not retry automatically. |
 | `delivery_uncertain` | Dispatch may have occurred, but the terminal result is unknown; the charge is retained. | Reconcile with the upstream invocation ID before considering any retry. |
-| `tool_execution_failed` | A local registered tool raised and the debit was refunded. | Fix the tool or arguments, then retry with a new idempotency key. |
+| `tool_execution_failed` | A local registered tool raised and the debit was refunded. Arguments that do not match the tool's `inputSchema` are refused earlier as `invalid_arguments`. | Fix the tool or arguments, then retry with a new idempotency key. |
 | `refund_failed` | The tool/dispatch failed and its debit could not be refunded; an operator work item is pending. | Do not retry the action; complete and verify refund reconciliation first. |
 | `failed_refunded` | Reconciliation finalized a stale prepared or otherwise confirmed failure and compensated any debit. | Inspect adjacent dispatch error/audit context for the underlying cause; use a new key only for an intentional retry. |
 

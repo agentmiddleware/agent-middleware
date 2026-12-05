@@ -4,6 +4,18 @@ This repository starts with a fresh history. Releases are listed here once tagge
 
 ## [Unreleased]
 
+- Gateway: arguments to a local tool are checked against its advertised
+  `inputSchema` before any reservation or debit. Arguments that do not match
+  now answer JSON-RPC `-32602` (REST `400`) with `invalid_arguments` and a
+  `violations` list, with no ledger entry and no receipt. They used to reach
+  the tool and answer `tool_execution_failed` (REST `500`) with a debit, a
+  refund and a `failed_refunded` receipt. An explicit `null` for a parameter
+  whose schema type is not nullable is now refused. Action-permit calls and
+  upstream tools are unchanged. Two advertised schemas are corrected so they
+  match their handlers: a handler that takes `**kwargs` no longer advertises
+  `additionalProperties: false`, and `awi_dom_state` now declares the
+  `session_id` its handler requires. `jsonschema` is now a declared
+  dependency (it was already installed through `mcp`).
 - Receipts: additive signed fields `permit_digest`, `approval_digest`,
   `counterparty`, `sequence` (per-permit, from 0 when a caller opts in; left
   unset otherwise), and `prev_receipt_digest` (omitted at sequence 0). Digests

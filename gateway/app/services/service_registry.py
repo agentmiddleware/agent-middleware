@@ -150,9 +150,22 @@ def extract_schema_from_callable(
 
         properties = {}
         required = []
+        # A handler that takes ``**kwargs`` accepts properties beyond the
+        # declared ones, so its schema must not close the object.
+        accepts_extra = any(
+            param.kind is inspect.Parameter.VAR_KEYWORD
+            for param in sig.parameters.values()
+        )
 
         for param_name, param in sig.parameters.items():
             if param_name in ("self", "cls"):
+                continue
+            # ``*args`` and ``**kwargs`` are not named properties, even when
+            # annotated.
+            if param.kind in (
+                inspect.Parameter.VAR_POSITIONAL,
+                inspect.Parameter.VAR_KEYWORD,
+            ):
                 continue
 
             if param_name in type_hints:
@@ -167,7 +180,7 @@ def extract_schema_from_callable(
                 "type": "object",
                 "properties": properties,
                 "required": required,
-                "additionalProperties": False,
+                "additionalProperties": accepts_extra,
             }
             if properties
             else None

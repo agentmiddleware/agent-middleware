@@ -95,6 +95,15 @@ states this limit. What they leave behind differs by reason:
   applies to idempotency records, so a same-key retry answers
   `idempotency_in_progress` until an operator clears the row. Retrying under
   a new key is unaffected.
+- Arguments to a local tool that do not match its advertised `inputSchema`
+  record nothing. The call answers JSON-RPC `-32602` (REST `400`) with
+  `invalid_arguments` and a `violations` list of failing paths and JSON
+  Schema keywords, never values. The check runs after the permit and policy
+  gates and before any reservation, quote consume or debit, so there is no
+  ledger entry and no receipt. The governed idempotency claim is released,
+  like `Tool not executable`, so the same key executes normally once the
+  arguments are corrected. Calls bound to an action permit keep their own
+  `action_argument_*` denials, and upstream tools are not checked.
 - `permit_required` on a resolved tool records nothing. A same-key retry returns
   the same error while nothing has changed, and after minting a permit it
   executes normally

@@ -221,9 +221,12 @@ same permit-constraint snapshot bytes a live receipt would
 A completed or terminalized invocation replays its stored envelope without
 re-execution or a second charge, including the original receipt where one
 exists. An unfinished local manual-review record instead remains
-`idempotency_in_progress` and has no receipt. Replay access re-validates the
-permit↔wallet↔key binding first, so a revoked permit or a different key cannot
-read the stored receipt.
+`idempotency_in_progress` and has no receipt. Replay access first re-checks
+that the permit belongs to the wallet, its key binding and its signature. A key
+of another wallet cannot read the stored receipt, and neither can a second key
+on the same wallet when the permit is bound to a key. Revocation, expiry and the
+remaining budget are not re-checked, so a call made before the permit was
+revoked can still be replayed.
 
 | Stored terminal state | Replay returns |
 |---|---|

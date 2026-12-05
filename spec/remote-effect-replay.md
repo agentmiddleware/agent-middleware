@@ -1,8 +1,8 @@
 # Remote Effect Replay (draft RFC)
 
-**Author:** C.Lee
-**Status:** Draft
-**Created:** 2026-11-18
+- **Author:** C.Lee
+- **Status:** Draft
+- **Created:** 2026-11-18
 
 ## Abstract
 
@@ -17,10 +17,10 @@ This is an R&D design note, not a product roadmap. No claims about future featur
 The gateway computes a SHA-256 hash over `{tool_name, arguments, wallet_id, permit_id}`, not the wire request bytes.
 
 **Code references:**
-- `gateway/app/routers/mcp.py:1590-1599` — constructs `effective_request_payload` from these four fields, then `effective_request_hash = sha256_hex(effective_request_payload)`
-- `gateway/app/services/receipts.py:171` — `receipt_model_to_response` assigns `request_hash=model.request_hash`
-- `gateway/app/services/receipts.py:207` — signed payload includes `"request_hash": model.request_hash`
-- `spec/receipt-v0.1.md:38` — "Lowercase hex SHA-256 of the request and response values"
+- `gateway/app/routers/mcp.py:1590-1599`: constructs `effective_request_payload` from these four fields, then `effective_request_hash = sha256_hex(effective_request_payload)`
+- `gateway/app/services/receipts.py:171`: `receipt_model_to_response` assigns `request_hash=model.request_hash`
+- `gateway/app/services/receipts.py:207`: signed payload includes `"request_hash": model.request_hash`
+- `spec/receipt-v0.1.md:38`: "Lowercase hex SHA-256 of the request and response values"
 
 The `request_hash` is signed into the receipt (line 207) and links the receipt to the logical invocation (tool name, arguments, wallet, permit), not transport framing.
 
@@ -29,10 +29,10 @@ The `request_hash` is signed into the receipt (line 207) and links the receipt t
 Each governed call includes an idempotency key, which the gateway uses for replay protection.
 
 **Code references:**
-- `gateway/app/services/receipts.py:165` — `receipt_model_to_response` assigns `idempotency_record_id=model.idempotency_record_id`
-- `gateway/app/services/receipts.py:225-226` — receipt signing optionally includes `idempotency_record_id` linkage (when `include_linkage` is true)
-- `spec/receipt-v0.1.md:36` — "The gateway's record for the idempotency key (the raw key is not signed). Omitted unless this signature included linkage"
-- `gateway/app/services/upstream_mcp.py:999-1011` — `_call_tool_once` requires `invocation_id` and `idempotency_key` before dispatch
+- `gateway/app/services/receipts.py:165`: `receipt_model_to_response` assigns `idempotency_record_id=model.idempotency_record_id`
+- `gateway/app/services/receipts.py:225-226`: receipt signing optionally includes `idempotency_record_id` linkage (when `include_linkage` is true)
+- `spec/receipt-v0.1.md:36`: "The gateway's record for the idempotency key (the raw key is not signed). Omitted unless this signature included linkage"
+- `gateway/app/services/upstream_mcp.py:999-1011`: `_call_tool_once` requires `invocation_id` and `idempotency_key` before dispatch
 
 The raw idempotency key is never signed (only its record ID is), so a verifier with only the receipt cannot prove the upstream tool received the same key.
 
@@ -41,11 +41,11 @@ The raw idempotency key is never signed (only its record ID is), so a verifier w
 The gateway persists a durable state machine for each upstream dispatch attempt.
 
 **Code references:**
-- `gateway/app/services/mcp_dispatch_attempts.py:165-167` — dispatch states: `"prepared"`, `"dispatched"` (legacy), `"dispatch_claimed"`
-- `gateway/app/services/mcp_dispatch_attempts.py:168-175` — terminal states: `"succeeded"`, `"returned_error"`, `"delivery_uncertain"`, `"response_rejected"`
-- `gateway/app/services/mcp_dispatch_attempts.py:1650-1653` — sets `dispatch_claim_hash` when claiming dispatch (before the send)
-- `gateway/app/services/mcp_dispatch_attempts.py:1998` — stores `response_hash` on terminal result
-- `gateway/app/db/models.py` (line references via grep) — `McpDispatchAttemptModel` includes `dispatch_claim_hash`, `response_hash`, `result_json`, `result_size_bytes`
+- `gateway/app/services/mcp_dispatch_attempts.py:165-167`: dispatch states: `"prepared"`, `"dispatched"` (legacy), `"dispatch_claimed"`
+- `gateway/app/services/mcp_dispatch_attempts.py:168-175`: terminal states: `"succeeded"`, `"returned_error"`, `"delivery_uncertain"`, `"response_rejected"`
+- `gateway/app/services/mcp_dispatch_attempts.py:1650-1653`: sets `dispatch_claim_hash` when claiming dispatch (before the send)
+- `gateway/app/services/mcp_dispatch_attempts.py:1998`: stores `response_hash` on terminal result
+- `gateway/app/db/models.py` (line references via grep): `McpDispatchAttemptModel` includes `dispatch_claim_hash`, `response_hash`, `result_json`, `result_size_bytes`
 
 The `dispatch_claim_hash` is a durable one-shot boundary proving a single dispatch claim (set before the upstream send). The `result_json` field stores the actual response from the upstream tool.
 
@@ -54,10 +54,10 @@ The `dispatch_claim_hash` is a durable one-shot boundary proving a single dispat
 Receipts include several fields that bind the call to its execution:
 
 **Code references:**
-- `gateway/app/services/receipts.py:161-190` — `receipt_model_to_response` shows all fields
-- `gateway/app/services/receipts.py:201-217` — `_verification_payload` constructs the base signed payload
-- `spec/receipt-v0.1.md:30-56` — full signed payload specification
-- `gateway/app/services/receipts.py:208` — `"response_hash": model.response_hash` is signed as JSON `null` when there is no response, present otherwise
+- `gateway/app/services/receipts.py:161-190`: `receipt_model_to_response` shows all fields
+- `gateway/app/services/receipts.py:201-217`: `_verification_payload` constructs the base signed payload
+- `spec/receipt-v0.1.md:30-56`: full signed payload specification
+- `gateway/app/services/receipts.py:208`: `"response_hash": model.response_hash` is signed as JSON `null` when there is no response, present otherwise
 
 Signed fields include:
 - `receipt_id`, `permit_id`, `wallet_id`, `key_id` (identity)
@@ -81,10 +81,10 @@ Additional fields signed only when set:
 The gateway maintains a hash-chained audit log linking each call.
 
 **Code references:**
-- `gateway/app/services/audit_chain.py:27-60` — `audit_payload` constructs signed audit events
-- `gateway/app/services/audit_chain.py:142` — `model.previous_hash = previous_hash` chains each event to its predecessor
-- `gateway/app/services/audit_chain.py:150-151` — `model.chain_hash = sha256_hex(...)` commits the chain link
-- `gateway/app/services/receipts.py:213` — receipts include `"audit_event_id": model.audit_event_id` in the signed payload
+- `gateway/app/services/audit_chain.py:27-60`: `audit_payload` constructs signed audit events
+- `gateway/app/services/audit_chain.py:142`: `model.previous_hash = previous_hash` chains each event to its predecessor
+- `gateway/app/services/audit_chain.py:150-151`: `model.chain_hash = sha256_hex(...)` commits the chain link
+- `gateway/app/services/receipts.py:213`: receipts include `"audit_event_id": model.audit_event_id` in the signed payload
 
 The audit chain proves the temporal order of gateway-side events and provides tamper evidence for the gateway's own records.
 
@@ -93,9 +93,9 @@ The audit chain proves the temporal order of gateway-side events and provides ta
 The gateway stores the upstream tool's response.
 
 **Code references:**
-- `gateway/app/services/mcp_dispatch_attempts.py:1998` — `attempt.response_hash = response_hash` and `attempt.result_json` (stored earlier in the function)
-- `gateway/app/services/upstream_mcp.py:989` — computes `response_hash=hashlib.sha256(encoded).hexdigest()` from the canonical response JSON
-- `gateway/app/services/mcp_dispatch_reconciliation.py:871` — validates `sha256_hex(attempt.result_json) != attempt.response_hash`
+- `gateway/app/services/mcp_dispatch_attempts.py:1998`: `attempt.response_hash = response_hash` and `attempt.result_json` (stored earlier in the function)
+- `gateway/app/services/upstream_mcp.py:989`: computes `response_hash=hashlib.sha256(encoded).hexdigest()` from the canonical response JSON
+- `gateway/app/services/mcp_dispatch_reconciliation.py:871`: validates `sha256_hex(attempt.result_json) != attempt.response_hash`
 
 The `result_json` column holds the tool's actual response. The `response_hash` is signed into the receipt, binding the receipt to a specific response without including the response body in the signature.
 
@@ -135,7 +135,7 @@ The core gap: **the remote tool produces no signed artifact**. The gateway is tr
 **Trade-offs:**
 - **Pro:** Strongest verifiability; shifts trust from the gateway to the tool provider's key management
 - **Pro:** Enables cross-gateway comparison (two gateways calling the same tool can compare signed responses)
-- **Con:** High adoption barrier — most existing MCP tools do not sign responses
+- **Con:** High adoption barrier: most existing MCP tools do not sign responses
 - **Con:** Does not prove side effects for non-idempotent operations
 - **Con:** Requires tool providers to understand signing, canonicalization, and key management
 
@@ -151,7 +151,7 @@ The core gap: **the remote tool produces no signed artifact**. The gateway is tr
 - Lightweight audit: instead of storing full transcripts, store hash commitments and reconstruct on demand
 
 **What it requires from tool providers:**
-- Nothing — this is a gateway-only mechanism
+- Nothing: this is a gateway-only mechanism
 
 **Trade-offs:**
 - **Pro:** No changes needed from tool providers

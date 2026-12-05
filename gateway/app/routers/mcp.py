@@ -3854,6 +3854,14 @@ async def _raise_refunded_upstream_failure(
             ledger_entry_id=ledger_entry_id,
         )
     except Exception as refund_exc:
+        # The text that travels names only the upstream reason. The refund
+        # store's own error is kept in the server log, as it is for a local
+        # tool, so an operator can see why the refund did not complete.
+        logger.error(
+            "Failed to refund upstream MCP charge %s after upstream error: %s",
+            ledger_entry_id,
+            _sanitize_log_message(refund_exc),
+        )
         error = f"refund_failed; upstream_error:{reason}"
         audit_event = await _audit_mcp_invocation(
             effects_committed=True,

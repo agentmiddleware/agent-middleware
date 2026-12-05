@@ -409,8 +409,12 @@ Everything above used raw JSON-RPC so you could see each moving part. The
 same server also speaks standard MCP (Streamable HTTP, official SDK) at
 `POST $API_URL/mcp` — point MCP Inspector or any standards-compliant client
 at it with your `X-API-Key` header. Standard clients cannot send permit
-context, so the server mints a bounded, single-tool, short-lived permit per
-call from your wallet; pass an `Idempotency-Key` header (or the
+context. This quickstart process sets
+`MCP_AUTO_MINT_SELF_ISSUED_PERMIT=true`, so the server mints a bounded,
+single-tool, short-lived permit per call from your wallet. A gateway that
+leaves that flag off (the default) refuses the call with
+`self_issued_permit_auto_mint_disabled` until you pass a `permit_id` or opt
+in. Pass an `Idempotency-Key` header (or the
 `io.agentmiddleware/idempotency_key` entry in `params._meta`) to make retries
 safe. The key must be a non-blank string of at most 128 characters; a key
 that is present but unusable is refused before anything is minted or charged,
@@ -451,6 +455,14 @@ limits are bounded by `DEMO_AUTO_PERMIT_MAX_CREDITS` and
 `DEMO_MAX_PERMIT_TTL_MINUTES` can lower those bounds. Send the same request
 again with the same `Idempotency-Key`:
 a retry with the same key returns the original receipt instead of dispatching again.
+
+Calls refused with `demo_tool_not_allowed` include a signed denial receipt
+under the key's existing sign-up permit when that permit belongs to the same
+wallet and key, has a valid signature, and is not revoked. The receipt ID
+identifies tamper-evident evidence of the refusal with zero authorized and
+charged credits. No tool runs, no new permit is minted, and no ledger entry
+or platform fee is created. A key issued without a sign-up permit receives
+the plain refusal without a receipt.
 
 ## Starting over
 

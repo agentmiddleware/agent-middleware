@@ -26,6 +26,7 @@ omit it. Consumers must therefore treat the field as optional.
 |---------|-------|
 | `POST /mcp/tools/{id}/invoke` | `403 {"detail": {"error": ..., "receipt": {...}, "details": {...}}}` |
 | `POST /mcp/messages` (JSON-RPC) | `error.data.details`, beside `error.data.receipt` |
+| `POST /mcp` (standard MCP) | `error.data.receipt` for receipt-bearing refusals |
 | `POST /v1/permits/verify` | `details` alongside `valid` and `reason` (absent when valid) |
 | Governed AWI actions | `detail.details` |
 | Signed audit metadata | `denial_details` on the denial's audit event |
@@ -119,8 +120,9 @@ marked API-only occur before a signed denial receipt can be created.
 | `permit_credits_invalid` | The call's estimated credit amount cannot be stored or compared against the permit budget. | Fix the tool's pricing or request amount, then retry with a new idempotency key. |
 | `wallet_access_denied` | The authenticated key may not act on the named wallet. | Authenticate with a key scoped to that wallet. |
 | `wallet_scoped_key_required` | The standard `/mcp` surface mints permits from the caller's wallet, so it needs a wallet-scoped key. The message may carry a `: <explanation>` suffix. | Authenticate with a wallet-scoped API key. |
-| `key_tool_not_allowed` | The API key's own tool allowlist excludes the tool. | Use a key that allows the tool. |
-| `demo_tool_not_allowed` | Demo-tenant wallets may call only the demo allowlist. | Use an allowed demo tool or a non-demo wallet. |
+| `key_tool_not_allowed` | The API key's own tool allowlist excludes the tool. Checked for every tenant before a self-issued permit is minted, and again on invoke. | Use a key that allows the tool. |
+| `self_issued_permit_auto_mint_disabled` | API-only: `POST /mcp` did not mint a self-issued permit because this caller is not opted in. The demo tenant is exempt. No signed receipt is created. | Send a `permit_id` for a permit from `POST /v1/permits`, or opt in with `MCP_AUTO_MINT_SELF_ISSUED_PERMIT=true`, `MCP_AUTO_MINT_SELF_ISSUED_PERMIT_TENANTS` (comma-separated tenant labels), or `MCP_AUTO_MINT_SELF_ISSUED_PERMIT_KEY_IDS` (comma-separated key ids). |
+| `demo_tool_not_allowed` | Demo-tenant wallets may call only the demo allowlist. A denial receipt (zero credits, tamper-evident) is issued under the verified, unrevoked sign-up permit for the same wallet and key when one exists, even though the refused tool differs from the permit's tool; it takes the next sequence number in that permit's chain. A key with no sign-up permit gets the plain error with no receipt, and only that case leaves an `mcp.preperm_reject` audit event. | Use an allowed demo tool or a non-demo wallet. Keep the receipt ID when a receipt is returned. |
 | `demo_auto_permit_budget_exceeded` | The tool costs more than the demo auto-permit credit cap. | Use a cheaper tool or a non-demo wallet. |
 | `idempotency_key_required` | An unkeyed MCP `tools/call` got no derived retry key (a `read_only` tool, `MCP_UNKEYED_RETRY_WINDOW_SECONDS=0`, or an enterprise bearer that fails verification). Refused before any permit, dispatch, or charge instead of minting a random key. | Send an `Idempotency-Key` and reuse it when retrying the same call. |
 | `idempotency_key_required_for_human_approval` | The wallet policy requires approval, and without a client idempotency key each retry would page a human again. | Send an `Idempotency-Key` and retry the same call with the same key to poll the decision. |
@@ -152,6 +154,25 @@ marked API-only occur before a signed denial receipt can be created.
 | `action_argument_constraint` | An argument violates a length, count, or numeric bound. | Send a value within the schema bound. |
 | `action_argument_const` | An argument differs from the schema's fixed value. | Send the required fixed value. |
 | `action_argument_enum` | An argument is outside the schema's allowed choices. | Send one of the allowed values. |
+
+For `demo_tool_not_allowed`, the sign-up permit provides the identity for
+tamper-evident refusal evidence; it does not authorize the refused tool. The
+receipt records that tool, `outcome="denied"`, zero authorized credits, zero
+charged credits, and no ledger entry. The refusal never executes the tool,
+mints a replacement permit, calls billing, or creates a platform fee.
+
+An expired or exhausted sign-up permit can still carry this denial evidence,
+as in the existing request-denial receipt path. A revoked permit, an invalid
+signature, or a permit belonging to another wallet or key cannot. Keys issued
+without a sign-up permit keep the plain refusal with no `receipt` field. If
+receipt signing or storage fails, the existing failure handling stops the
+request without executing the tool or minting a permit.
+
+Demo denial receipts opt into the existing per-permit receipt chain: each
+receipt has an increasing `sequence` and, after the first link, the verified
+predecessor's `prev_receipt_digest`. Ordinary successful demo calls retain
+their existing unsequenced receipts. The receipt chain therefore orders the
+opted-in receipts, while the wallet's audit chain also covers successful calls.
 
 ### Enterprise identity and group policy
 

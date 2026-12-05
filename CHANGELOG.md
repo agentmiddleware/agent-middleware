@@ -4,6 +4,33 @@ This repository starts with a fresh history. Releases are listed here once tagge
 
 ## [Unreleased]
 
+- Breaking: `POST /mcp` no longer mints a self-issued single-tool permit for
+  non-demo tenants unless the caller opts in. The default
+  `MCP_AUTO_MINT_SELF_ISSUED_PERMIT` is false. Opt in for the whole gateway
+  with `MCP_AUTO_MINT_SELF_ISSUED_PERMIT=true`, for specific tenants with
+  `MCP_AUTO_MINT_SELF_ISSUED_PERMIT_TENANTS` (comma-separated tenant labels),
+  or for specific keys with `MCP_AUTO_MINT_SELF_ISSUED_PERMIT_KEY_IDS`
+  (comma-separated key ids). The demo tenant still auto-mints. A call that
+  used to auto-mint and now has no permit fails before any permit, dispatch,
+  or charge with JSON-RPC `-32003` and reason
+  `self_issued_permit_auto_mint_disabled`. Migration: send `permit_id` from
+  `POST /v1/permits`, or set one of the flags above and restart. The key
+  `allowed_tools` list is now enforced for every tenant before that mint,
+  not only for the demo tenant. An explicit `permit_id` is unchanged.
+
+- Gateway: a demo key that has its sign-up permit and calls a tool outside the
+  demo allowlist is still refused with `demo_tool_not_allowed`, and the refusal
+  now carries a `receipt` object with a receipt ID. It is a zero-credit,
+  tamper-evident denial receipt filed under the sign-up permit, with no ledger
+  or billing effect. It takes the next sequence number in that permit's chain
+  and does not also write an `mcp.preperm_reject` event. A demo key with no
+  sign-up permit gets the plain error, plus the audit event on `/mcp/messages`.
+- Gateway: requests refused on `/mcp/messages` before permit evaluation can
+  leave one durable `mcp.preperm_reject` audit record (reason code and
+  non-secret identifiers only; no receipt ID). Defaults
+  `AUDIT_PREPERM_REJECTS=true` and `AUDIT_PREPERM_REJECT_UNAUTHENTICATED=false`.
+  Origin verification is not implemented. AMW remains a pre-revenue Preview
+  under Fair Source FSL-1.1-ALv2.
 - Receipts: additive signed fields `permit_digest`, `approval_digest`,
   `counterparty`, `sequence` (per-permit, from 0 when a caller opts in; left
   unset otherwise), and `prev_receipt_digest` (omitted at sequence 0). Digests

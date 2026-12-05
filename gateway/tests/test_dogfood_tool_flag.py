@@ -10,6 +10,7 @@ from httpx import ASGITransport, AsyncClient
 from app.core.config import get_settings
 from app.main import app
 from app.services.dogfood_tool import (
+    DOGFOOD_MAX_TEXT_CHARS,
     DOGFOOD_TOOL_ID,
     sync_dogfood_tool_registration,
 )
@@ -252,3 +253,154 @@ async def test_dogfood_not_invokable_when_flag_off(
     payload = resp.json()
     assert "error" in payload
     assert "Tool not found" in payload["error"]["message"]
+
+
+async def _refusal_snapshot(client, provisioned: dict) -> dict:
+    """Everything an argument refusal must leave untouched."""
+    from sqlalchemy import func, select
+
+    from app.db.database import get_session_factory
+    from app.db.models import IdempotencyRecordModel, PermitModel, ReceiptModel
+
+    ledger = await client.get(
+        f"/v1/billing/ledger/{provisioned['agent_wallet_id']}",
+        headers=provisioned["agent_headers"],
+    )
+    assert ledger.status_code == 200, ledger.text
+    async with get_session_factory()() as session:
+        records = (
+            await session.execute(
+                select(func.count()).select_from(IdempotencyRecordModel)
+            )
+        ).scalar_one()
+        receipts = (
+            await session.execute(select(func.count()).select_from(ReceiptModel))
+        ).scalar_one()
+        spent = (
+            await session.execute(select(func.sum(PermitModel.spent_credits)))
+        ).scalar_one()
+    return {
+        "ledger_entries": len(ledger.json()["entries"]),
+        "idempotency_records": int(records),
+        "receipts": int(receipts),
+        "permit_spent": spent or 0,
+    }
+
+
+TEXT_TOO_LONG = [{"path": "arguments.text", "keyword": "maxLength"}]
+
+
+@pytest.mark.anyio
+async def test_tools_json_advertises_the_dogfood_text_limit(client, dogfood_tool_on):
+    """The handler's limit is in the schema, so it is enforced before the debit."""
+    resp = await client.get("/mcp/tools.json")
+    dogfood = next(t for t in resp.json()["tools"] if t["name"] == DOGFOOD_TOOL_ID)
+    text = dogfood["inputSchema"]["properties"]["text"]
+    assert text["type"] == "string"
+    assert text["maxLength"] == DOGFOOD_MAX_TEXT_CHARS
+    assert dogfood["inputSchema"]["required"] == []
+    assert dogfood["inputSchema"]["additionalProperties"] is False
+
+
+@pytest.mark.anyio
+async def test_dogfood_oversized_text_is_refused_before_any_debit_on_messages(
+    client, dogfood_tool_on, clean_database, tmp_path, monkeypatch
+):
+    """Issue #348 step 4: a 900,000 character text used to be charged and refunded."""
+    import app.services.dogfood_tool as dogfood_mod
+
+    notes_path = tmp_path / "dogfood_partner_notes.jsonl"
+    monkeypatch.setattr(dogfood_mod, "DOGFOOD_NOTES_PATH", notes_path)
+    monkeypatch.setattr(dogfood_mod, "_note_count", None)
+
+    provisioned = await provision_agent_wallet(client)
+    wallet_id = provisioned["agent_wallet_id"]
+    permit = await create_tool_permit(
+        client,
+        wallet_id=wallet_id,
+        key_id=provisioned["key_id"],
+        tool_name=DOGFOOD_TOOL_ID,
+        idem_key="dogfood-oversized-permit-1",
+    )
+    before = await _refusal_snapshot(client, provisioned)
+
+    resp = await client.post(
+        "/mcp/messages",
+        headers=provisioned["agent_headers"],
+        json={
+            "jsonrpc": "2.0",
+            "id": "dogfood-oversized-1",
+            "method": "tools/call",
+            "params": {
+                "name": DOGFOOD_TOOL_ID,
+                "arguments": {"text": "x" * 900_000},
+                "mcpContext": {
+                    "wallet_id": wallet_id,
+                    "permit_id": permit["permit_id"],
+                    "idempotency_key": "dogfood-oversized-invoke-1",
+                },
+            },
+        },
+    )
+
+    assert resp.status_code == 200, resp.text[:500]
+    error = resp.json()["error"]
+    assert error["code"] == -32602
+    assert error["data"]["error"] == "invalid_arguments"
+    assert error["data"]["violations"] == TEXT_TOO_LONG
+    assert "receipt" not in error["data"]
+    assert await _refusal_snapshot(client, provisioned) == before
+    assert not notes_path.exists()
+
+
+@pytest.mark.anyio
+async def test_dogfood_oversized_text_is_refused_before_any_debit_on_invoke(
+    client, dogfood_tool_on, clean_database, tmp_path, monkeypatch
+):
+    """One character over the limit is a 400 on the REST route, not a 500."""
+    import app.services.dogfood_tool as dogfood_mod
+
+    notes_path = tmp_path / "dogfood_partner_notes.jsonl"
+    monkeypatch.setattr(dogfood_mod, "DOGFOOD_NOTES_PATH", notes_path)
+    monkeypatch.setattr(dogfood_mod, "_note_count", None)
+
+    provisioned = await provision_agent_wallet(client)
+    wallet_id = provisioned["agent_wallet_id"]
+    permit = await create_tool_permit(
+        client,
+        wallet_id=wallet_id,
+        key_id=provisioned["key_id"],
+        tool_name=DOGFOOD_TOOL_ID,
+        idem_key="dogfood-oversized-permit-2",
+    )
+    before = await _refusal_snapshot(client, provisioned)
+
+    def call(text: str, key: str):
+        return client.post(
+            f"/mcp/tools/{DOGFOOD_TOOL_ID}/invoke",
+            headers=provisioned["agent_headers"],
+            json={
+                "name": DOGFOOD_TOOL_ID,
+                "arguments": {"text": text},
+                "mcp_context": {
+                    "wallet_id": wallet_id,
+                    "permit_id": permit["permit_id"],
+                    "idempotency_key": key,
+                },
+            },
+        )
+
+    resp = await call("x" * (DOGFOOD_MAX_TEXT_CHARS + 1), "dogfood-oversized-invoke-2")
+
+    assert resp.status_code == 400, resp.text[:500]
+    detail = resp.json()["detail"]
+    assert detail["error"] == "invalid_arguments"
+    assert detail["violations"] == TEXT_TOO_LONG
+    assert "receipt" not in detail
+    assert await _refusal_snapshot(client, provisioned) == before
+    assert not notes_path.exists()
+
+    # The limit itself is still accepted, and the refused key was not burned.
+    at_limit = await call("x" * DOGFOOD_MAX_TEXT_CHARS, "dogfood-oversized-invoke-2")
+    assert at_limit.status_code == 200, at_limit.text[:500]
+    assert len(notes_path.read_text(encoding="utf-8").splitlines()) == 1

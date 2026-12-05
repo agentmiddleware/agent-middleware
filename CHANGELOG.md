@@ -14,8 +14,11 @@ This repository starts with a fresh history. Releases are listed here once tagge
   upstream tools are unchanged. Two advertised schemas are corrected so they
   match their handlers: a handler that takes `**kwargs` no longer advertises
   `additionalProperties: false`, and `awi_dom_state` now declares the
-  `session_id` its handler requires. `jsonschema` is now a declared
-  dependency (it was already installed through `mcp`).
+  `session_id` its handler requires. The dogfood tool `partner.notes.write`
+  now advertises its `text` limit as `maxLength`, so an oversized `text` is
+  refused the same way. A violation path names only properties the schema
+  declares by name and stops at the parent of any other key. `jsonschema` is
+  now a declared dependency (it was already installed through `mcp`).
 - Receipts: additive signed fields `permit_digest`, `approval_digest`,
   `counterparty`, `sequence` (per-permit, from 0 when a caller opts in; left
   unset otherwise), and `prev_receipt_digest` (omitted at sequence 0). Digests

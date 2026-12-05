@@ -83,23 +83,36 @@ def _validator_for(schema: dict[str, Any]) -> Draft202012Validator | None:
     return validator
 
 
-def _path(segments: Any) -> str:
-    """Dotted path rooted at ``arguments``, built from safe segments only.
+def _declared_path(schema: Any, segments: Any) -> tuple[str, bool]:
+    """Dotted path rooted at ``arguments``, and whether it reached the end.
 
-    A segment that is not a plain identifier can be caller text (a key under
-    an open map), so the path stops at its parent.
+    The schema is walked alongside the instance path. A property name is
+    added only when the schema node at that position declares it under
+    ``properties``. Any other key (one admitted by ``additionalProperties``,
+    ``patternProperties`` or ``unevaluatedProperties``, or one reached through
+    a reference or a combinator) may be caller text however it is spelled, so
+    the path stops at its parent. An array index is a position, not text.
     """
     path = "arguments"
+    node = schema
     for segment in segments:
-        if isinstance(segment, bool):
-            break
+        if isinstance(segment, bool) or not isinstance(node, dict):
+            return path, False
         if isinstance(segment, int):
             path += f"[{segment}]"
-        elif isinstance(segment, str) and _SAFE_SEGMENT.fullmatch(segment):
-            path += f".{segment}"
-        else:
-            break
-    return path
+            node = node.get("items")
+            continue
+        declared = node.get("properties")
+        if not (
+            isinstance(segment, str)
+            and isinstance(declared, dict)
+            and segment in declared
+            and _SAFE_SEGMENT.fullmatch(segment)
+        ):
+            return path, False
+        path += f".{segment}"
+        node = declared[segment]
+    return path, True
 
 
 def argument_violations(
@@ -108,8 +121,9 @@ def argument_violations(
     """Violations of ``schema`` in ``arguments``; empty when they match.
 
     Each entry is ``{"path": ..., "keyword": ...}``. A missing required
-    property is named by its own path. An unknown property is reported at its
-    parent, without its name. ``arguments`` is never changed.
+    property is named by its own path. An unknown property, and anything
+    beneath a key the schema does not declare by name, is reported at the
+    nearest declared parent. ``arguments`` is never changed.
     """
     validator = _validator_for(schema)
     if validator is None:
@@ -118,16 +132,21 @@ def argument_violations(
     try:
         for error in islice(validator.iter_errors(arguments), _MAX_ERRORS_READ):
             keyword = str(error.validator)
-            base = _path(error.absolute_path)
-            if keyword == "required" and isinstance(error.instance, dict):
+            base, complete = _declared_path(schema, error.absolute_path)
+            # A missing name comes from the schema's own ``required`` list.
+            # It is attached only to a complete path: after a path that was
+            # cut short it would name the wrong object.
+            if keyword == "required" and complete and isinstance(error.instance, dict):
                 declared = error.validator_value
                 missing = [
                     name
                     for name in (declared if isinstance(declared, list) else [])
-                    if isinstance(name, str) and name not in error.instance
+                    if isinstance(name, str)
+                    and name not in error.instance
+                    and _SAFE_SEGMENT.fullmatch(name)
                 ]
                 for name in missing:
-                    found.add((_path([*error.absolute_path, name]), keyword))
+                    found.add((f"{base}.{name}", keyword))
                 if missing:
                     continue
             found.add((base, keyword))

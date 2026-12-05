@@ -389,11 +389,75 @@ def test_violations_name_paths_and_keywords_only():
     ]
 
 
-def test_a_caller_supplied_key_never_appears_in_a_path():
-    schema = {"type": "object", "additionalProperties": {"type": "integer"}}
+@pytest.mark.parametrize(
+    "key", [pytest.param(SECRET_NAME, id="identifier"), "key with spaces"]
+)
+@pytest.mark.parametrize(
+    "schema",
+    [
+        pytest.param(
+            {"type": "object", "additionalProperties": {"type": "integer"}},
+            id="additionalProperties",
+        ),
+        pytest.param(
+            {"type": "object", "patternProperties": {"": {"type": "integer"}}},
+            id="patternProperties",
+        ),
+    ],
+)
+def test_a_caller_supplied_key_never_appears_in_a_path(schema, key):
+    """A key is caller text unless the schema declares it under ``properties``.
 
-    assert argument_violations(schema, {"key with spaces": "x"}) == [
+    Looking like an identifier does not make it schema text.
+    """
+    assert argument_violations(schema, {key: "x"}) == [
         {"path": "arguments", "keyword": "type"}
+    ]
+
+
+def test_a_path_stops_at_the_declared_parent_of_a_caller_supplied_key():
+    schema = {
+        "type": "object",
+        "properties": {
+            "count": {"type": "integer"},
+            "meta": {
+                "type": "object",
+                "additionalProperties": {
+                    "type": "object",
+                    "properties": {"count": {"type": "integer"}},
+                    "required": ["count"],
+                },
+            },
+        },
+    }
+
+    # The declared open map is named; the caller's key under it is not.
+    assert argument_violations(schema, {"meta": {SECRET_NAME: {"count": "x"}}}) == [
+        {"path": "arguments.meta", "keyword": "type"}
+    ]
+    # A missing required name is not attached to a path that was cut short.
+    assert argument_violations(schema, {"meta": {SECRET_NAME: {}}}) == [
+        {"path": "arguments.meta", "keyword": "required"}
+    ]
+    # A caller key that equals a name declared elsewhere is still caller text
+    # at this position.
+    assert argument_violations(schema, {"meta": {"count": {"count": "x"}}}) == [
+        {"path": "arguments.meta", "keyword": "type"}
+    ]
+
+
+def test_a_property_name_refused_by_the_schema_never_appears_in_a_path():
+    schema = {
+        "type": "object",
+        "propertyNames": {"maxLength": 3},
+        "unevaluatedProperties": False,
+    }
+
+    violations = argument_violations(schema, {SECRET_NAME: 1})
+
+    assert violations == [
+        {"path": "arguments", "keyword": "maxLength"},
+        {"path": "arguments", "keyword": "unevaluatedProperties"},
     ]
 
 

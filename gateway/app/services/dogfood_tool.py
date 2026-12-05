@@ -23,6 +23,8 @@ from pathlib import Path
 from threading import Lock
 from typing import Any
 
+from pydantic import BaseModel, Field
+
 from ..schemas.billing import ServiceCategory
 from .service_registry import get_service_registry
 
@@ -39,6 +41,18 @@ DOGFOOD_NOTES_PATH = Path(
 DOGFOOD_CREDITS_PER_UNIT = 2.0
 DOGFOOD_MAX_TEXT_CHARS = 2_000
 DOGFOOD_MAX_NOTES = 1_000
+
+
+class WriteNoteArguments(BaseModel):
+    """Advertised arguments of ``partner.notes.write``.
+
+    The length limit is part of the ``inputSchema``, so an oversized ``text``
+    is refused as a client error before any debit instead of failing inside
+    the tool after the charge.
+    """
+
+    text: str = Field(default="hello", max_length=DOGFOOD_MAX_TEXT_CHARS)
+
 
 _registered = False
 _second_registered = False
@@ -130,6 +144,7 @@ def register_dogfood_tool() -> None:
             ),
             category=ServiceCategory.AGENT_COMMS,
             func=_write_note,
+            input_model=WriteNoteArguments,
             credits_per_unit=DOGFOOD_CREDITS_PER_UNIT,
             unit_name="call",
             require_permit=True,

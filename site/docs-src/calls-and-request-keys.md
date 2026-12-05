@@ -11,7 +11,7 @@ A Call invokes one governed MCP tool. It carries the Permit identifier and a Req
 
 The caller mints the Request key: the agent or orchestrator chooses one key per logical operation and keeps it across retries. The gateway records a supplied key exactly as sent. A stable operation ID, such as an LLM tool call's `tool_call.id`, is a suitable key when it is stable for that operation, at most 128 characters, and has no control characters.
 
-For a Call to `partner.echo`, the Request key identifies one logical operation. Keep both the key and the payload unchanged when retrying. For a finalized Call, a retry with the same key returns the original receipt instead of dispatching again. A changed payload under that key is rejected with JSON-RPC `-32009` on the governed MCP path.
+For a Call to `partner.echo`, the Request key identifies one logical operation. Keep both the key and the payload unchanged when retrying. For a finalized Call, a retry with the same key returns the original receipt instead of dispatching again. A changed payload under that key is rejected as `idempotency_key_reused` (JSON-RPC `-32603` on `/mcp` and `/mcp/messages`; HTTP 409 on REST invoke).
 
 If the agent regenerates arguments for a retry, a key hashed from those arguments changes with them, and the retry becomes a new request that can dispatch and charge again. A hash of the arguments is therefore a poor identity for a retry. Persist the key from the first attempt and resend the original payload. The [request keys guide](https://github.com/agentmiddleware/agent-middleware/blob/main/gateway/docs/concepts/request-keys.md) covers the optional argument-derived helper and its limits.
 

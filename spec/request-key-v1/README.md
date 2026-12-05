@@ -40,8 +40,9 @@ field path.
 The gateway compares the full arguments sent with a request to its first
 accepted request. Changing an excluded argument while reusing the same key
 causes `idempotency_key_reused`; the first result is not replayed. The billing
-REST and MCP REST invoke routes return HTTP 409 for that code. JSON-RPC
-surfaces report it inside their protocol error envelope. Keep the arguments
+REST and MCP REST invoke routes return HTTP 409 for that code. `/mcp` and
+`/mcp/messages` report the same message with JSON-RPC `-32603`. Match the
+message: that code is also used for other failures. Keep the arguments
 sent on a retry the same as the first try.
 
 If an agent regenerates arguments for a retry, a key derived from those

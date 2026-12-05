@@ -265,8 +265,9 @@ async def test_http_invoke_route_hides_unclassified_failure(
 async def test_governed_refund_failure_keeps_refund_store_text_server_side(
     client, clean_database, monkeypatch
 ):
-    """A failed refund is a classified, receipted outcome; its message still
-    must not carry the refund store's own text, only the tool's error."""
+    """A failed refund is a classified, receipted outcome; its message is the
+    bare ``refund_failed`` code, without the refund store's text or the
+    tool's own exception text."""
     provisioned = await provision_agent_wallet(client)
     registry = get_service_registry()
 
@@ -324,6 +325,114 @@ async def test_governed_refund_failure_keeps_refund_store_text_server_side(
     assert error["data"]["receipt"]["outcome"] == "failed_unrefunded"
     assert "SELECT" not in resp.text
     assert "tool exploded" not in resp.text
+
+
+TOOL_SECRET = "tool exploded at /srv/operator/secrets.py"
+REFUND_PROBE = "leak-refund-route-probe"
+
+
+@pytest.fixture
+def refund_failing_tool(monkeypatch):
+    """A local tool that raises, behind a refund that also raises."""
+    registry = get_service_registry()
+
+    def exploding_tool() -> dict:
+        raise RuntimeError(TOOL_SECRET)
+
+    async def failing_refund(self, **_kwargs):
+        raise RuntimeError(SECRET)
+
+    registry.register_local(
+        service_id=REFUND_PROBE,
+        name="Leak Refund Route Probe",
+        description="Fails, then its refund fails",
+        category=ServiceCategory.AGENT_COMMS,
+        func=exploding_tool,
+        credits_per_unit=2.0,
+        unit_name="call",
+    )
+    monkeypatch.setattr(
+        "app.services.agent_money.AgentMoney.refund_charge", failing_refund
+    )
+    yield REFUND_PROBE
+    registry.unregister_local(REFUND_PROBE)
+
+
+@pytest.mark.anyio
+async def test_standard_route_refund_failure_answers_the_bare_code(
+    client, standard_mcp_enabled, clean_database, refund_failing_tool
+):
+    """``POST /mcp`` answers ``refund_failed`` like the other two routes.
+
+    It used to answer ``refund_failed; tool_error:<the tool's exception
+    text>``, on the first call and on every replay of the stored record.
+    """
+    provisioned = await provision_agent_wallet(client)
+    request = {
+        "json": {
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {"name": refund_failing_tool, "arguments": {}},
+        },
+        "headers": {
+            **provisioned["agent_headers"],
+            **MCP_HEADERS,
+            "Idempotency-Key": "leak-refund-standard-1",
+        },
+    }
+
+    first = await client.post("/mcp", **request)
+    replay = await client.post("/mcp", **request)
+
+    for resp in (first, replay):
+        assert resp.status_code == 200
+        error = resp.json()["error"]
+        assert error["code"] == -32603
+        assert error["message"] == "refund_failed"
+        assert error["data"]["receipt"]["outcome"] == "failed_unrefunded"
+        assert error["data"]["receipt"]["reason_code"] == "refund_failed"
+        assert TOOL_SECRET not in resp.text
+        assert "tool_error" not in resp.text
+        assert "SELECT" not in resp.text
+
+
+@pytest.mark.anyio
+async def test_http_invoke_route_refund_failure_answers_the_bare_code(
+    client, clean_database, refund_failing_tool
+):
+    """The REST invoke route answers the same bare code for the same fault."""
+    provisioned = await provision_agent_wallet(client)
+    permit = await create_tool_permit(
+        client,
+        wallet_id=provisioned["agent_wallet_id"],
+        key_id=provisioned["key_id"],
+        tool_name=refund_failing_tool,
+        idem_key="leak-refund-http-permit-1",
+    )
+    request = {
+        "json": {
+            "name": refund_failing_tool,
+            "arguments": {},
+            "mcp_context": {
+                "wallet_id": provisioned["agent_wallet_id"],
+                "permit_id": permit["permit_id"],
+                "idempotency_key": "leak-refund-http-1",
+            },
+        },
+        "headers": provisioned["agent_headers"],
+    }
+
+    first = await client.post(f"/mcp/tools/{refund_failing_tool}/invoke", **request)
+    replay = await client.post(f"/mcp/tools/{refund_failing_tool}/invoke", **request)
+
+    for resp in (first, replay):
+        detail = resp.json()["detail"]
+        assert detail["error"] == "refund_failed"
+        assert detail["receipt"]["outcome"] == "failed_unrefunded"
+        assert TOOL_SECRET not in resp.text
+        assert "tool_error" not in resp.text
+        assert "SELECT" not in resp.text
 
 
 @pytest.mark.anyio

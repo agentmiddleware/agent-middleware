@@ -289,13 +289,22 @@ def test_fuzz_malformed_payloads_reject_deterministically(
     assert messages[0] == messages[1]
 
 
+@pytest.mark.xfail(
+    strict=True,
+    raises=UnicodeEncodeError,
+    reason=(
+        "app.services.jcs.dump sorts object keys with utf-16be before the "
+        "string validator, so a lone surrogate key raises UnicodeEncodeError. "
+        "Malformed input must raise CanonicalizationError."
+    ),
+)
 @given(surrogate=st.integers(min_value=0xD800, max_value=0xDFFF).map(chr))
 def test_malformed_object_key_rejection_is_deterministic(surrogate: str) -> None:
-    # Existing JCS sorting encodes keys as UTF-16 before its string validator,
-    # so malformed keys currently raise UnicodeEncodeError, unlike values.
-    # Keep this boundary explicit instead of swallowing arbitrary exceptions.
+    messages = []
     for _ in range(2):
-        with pytest.raises(UnicodeEncodeError):
+        with pytest.raises(CanonicalizationError) as error:
             derive_forwarded_key(
                 "fuzz-wallet-input", "fuzz-endpoint", {surrogate: 0}, "key"
             )
+        messages.append(str(error.value))
+    assert messages[0] == messages[1]

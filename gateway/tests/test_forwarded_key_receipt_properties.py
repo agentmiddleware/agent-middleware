@@ -19,7 +19,10 @@ from hypothesis import HealthCheck, given, settings
 from app.db.database import get_session_factory
 from app.db.models import ReceiptModel, SigningKeyModel
 from app.main import app
+from app.services.forwarded_idempotency_key import FORWARDED_KEY_PREFIX
+from app.services.idempotency import MAX_CLIENT_IDEMPOTENCY_KEY_LENGTH
 from app.services.receipts import ReceiptService, get_receipt_service
+from app.services.service_registry import get_service_registry
 from app.services.signing_keys import canonical_json
 from b2a_sdk.receipt_verifier import (
     VerificationStatus,
@@ -31,7 +34,12 @@ from tests.idempotency_key_adapter import (
     hash_forwarded_key,
     receipt_key_hash,
 )
-from tests.idempotency_key_strategies import CALLER_RAW_KEYS, JSON_PAYLOADS
+from tests.idempotency_key_strategies import CALLER_RAW_KEYS, JSON_PAYLOADS, JSON_TEXT
+from tests.test_mcp_upstream_governed import (
+    FakeUpstreamExecutor,
+    _call_body,
+    _register_upstream,
+)
 from tests.test_receipt_signing_input_snapshot import _TEST_SEED
 from tests.test_trust_helpers import create_tool_permit, provision_agent_wallet
 
@@ -59,6 +67,21 @@ async def receipt_context(clean_database):
             idem_key="forwarded-receipt-property-permit",
         )
         yield client, provisioned, permit
+
+
+@pytest.fixture
+async def dispatch_context(receipt_context):
+    """Register the permitted tool so generated keys take the dispatch path."""
+    client, provisioned, permit = receipt_context
+    executor = FakeUpstreamExecutor("success")
+    # One credit per example stays inside the live wallet at the default
+    # profile of 200. A larger AMW_HYPOTHESIS_MAX_EXAMPLES can exhaust it.
+    _register_upstream(_TOOL, executor, credits_per_call=1.0)
+    issued = {"n": 0}
+    try:
+        yield client, provisioned, permit, executor, issued
+    finally:
+        get_service_registry().unregister_local(_TOOL)
 
 
 async def _create_receipt(context, payload, forwarded_hash):
@@ -116,11 +139,6 @@ async def test_receipt_signs_exact_forwarded_key_hash(
     key_set = key_set_from_document(public_keys.json())
     assert verify_bundle(bundle, key_set).status is VerificationStatus.VERIFIED
 
-    for serialized in (receipt.model_dump_json(), signing_input, json.dumps(bundle)):
-        assert caller_raw_key not in serialized
-        assert json.dumps(caller_raw_key)[1:-1] not in serialized
-        assert forwarded not in serialized
-
     # Change only the hash to that of another real derived key, leaving the
     # original signature intact. Re-hash the signing payload as a forger could.
     other_key = derive_forwarded_key(
@@ -152,11 +170,67 @@ async def test_receipt_signs_exact_forwarded_key_hash(
 
 
 @pytest.mark.asyncio
+@settings(suppress_health_check=[HealthCheck.function_scoped_fixture])
+@given(caller_raw_key=CALLER_RAW_KEYS, message=JSON_TEXT)
+async def test_dispatched_receipt_omits_raw_and_forwarded_keys(
+    dispatch_context, caller_raw_key: str, message: str
+) -> None:
+    """The receipt from a real call binds the sent key and keeps both secrets out."""
+    client, provisioned, permit, executor, issued = dispatch_context
+    issued["n"] += 1
+    raw_key = f"{caller_raw_key}-{issued['n']}"
+    assert len(raw_key) <= MAX_CLIENT_IDEMPOTENCY_KEY_LENGTH
+    before = len(executor.calls)
+    response = await client.post(
+        "/mcp/messages",
+        json=_call_body(
+            tool_name=_TOOL,
+            wallet_id=provisioned["agent_wallet_id"],
+            permit_id=permit["permit_id"],
+            idempotency_key=raw_key,
+            message=message,
+        ),
+        headers=provisioned["agent_headers"],
+    )
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert "error" not in payload, payload
+    assert len(executor.calls) == before + 1
+    forwarded = executor.calls[-1]["idempotency_key"]
+    assert forwarded.startswith(FORWARDED_KEY_PREFIX)
+    assert forwarded != raw_key
+    expected_hash = hash_forwarded_key(forwarded)
+    receipt = payload["result"]["receipt"]
+    assert receipt["forwarded_idempotency_key_hash"] == expected_hash
+
+    signing_input = await get_receipt_service().signing_input(receipt["receipt_id"])
+    assert signing_input is not None
+    bundle_response = await client.get(
+        f"/v1/receipts/{receipt['receipt_id']}/portable",
+        headers=provisioned["agent_headers"],
+    )
+    assert bundle_response.status_code == 200, bundle_response.text
+    for serialized in (
+        json.dumps(receipt),
+        signing_input,
+        json.dumps(bundle_response.json()),
+    ):
+        assert raw_key not in serialized
+        assert json.dumps(raw_key)[1:-1] not in serialized
+        assert forwarded not in serialized
+    assert expected_hash in signing_input
+
+
+@pytest.mark.asyncio
 async def test_none_forwarded_hash_is_omitted_from_both_signed_payloads(
     receipt_context,
 ) -> None:
     receipt = await _create_receipt(receipt_context, {}, None)
-    assert receipt_key_hash(receipt.model_dump(mode="json")) is None
+    # Public ReceiptResponse always carries the field. Unset is JSON null.
+    # The signed payloads below omit the member.
+    public = receipt.model_dump(mode="json")
+    assert "forwarded_idempotency_key_hash" in public
+    assert public["forwarded_idempotency_key_hash"] is None
     service = get_receipt_service()
     valid, reason, _ = await service.verify_receipt(receipt.receipt_id)
     assert (valid, reason) == (True, None)

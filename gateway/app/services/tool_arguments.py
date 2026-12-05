@@ -7,8 +7,9 @@ and then refunded.
 Two rules keep it safe to run on the request path:
 
 * The answer never carries caller text. A violation names a path made of
-  schema-declared property names and the JSON Schema keyword that failed. It
-  never names the offending value or an unknown property.
+  property names the schema itself declares and the JSON Schema keyword that
+  failed. It never names the offending value, an unknown property, or a key
+  under an open map.
 * A schema that cannot be used is not the caller's fault. If the stored schema
   is not valid JSON Schema, points outside itself, or makes the validator
   raise, the check is skipped and the call proceeds as it did before.
@@ -18,7 +19,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 from itertools import islice
 from typing import Any
 
@@ -33,7 +33,8 @@ _MAX_ERRORS_READ = 200
 #: Most compiled validators kept. Tools are registered and removed at runtime,
 #: so the cache is keyed by schema content and simply reset when it is full.
 _MAX_CACHED_VALIDATORS = 512
-_SAFE_SEGMENT = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+#: Most ``$ref`` hops followed while building a path.
+_MAX_REFERENCE_HOPS = 8
 _REFERENCE_KEYWORDS = ("$ref", "$dynamicRef")
 
 _validators: dict[str, Draft202012Validator | None] = {}
@@ -83,23 +84,58 @@ def _validator_for(schema: dict[str, Any]) -> Draft202012Validator | None:
     return validator
 
 
-def _path(segments: Any) -> str:
-    """Dotted path rooted at ``arguments``, built from safe segments only.
+def _resolve(root: dict[str, Any], node: Any) -> Any:
+    """Follow local ``$ref`` fragments from ``node``; ``None`` when unresolved."""
+    for _ in range(_MAX_REFERENCE_HOPS):
+        if not isinstance(node, dict):
+            return None
+        target = node.get("$ref")
+        if not isinstance(target, str):
+            return node
+        if not target.startswith("#/"):
+            return None
+        resolved: Any = root
+        for token in target[2:].split("/"):
+            token = token.replace("~1", "/").replace("~0", "~")
+            if not isinstance(resolved, dict) or token not in resolved:
+                return None
+            resolved = resolved[token]
+        node = resolved
+    return None
 
-    A segment that is not a plain identifier can be caller text (a key under
-    an open map), so the path stops at its parent.
+
+def _path(schema: dict[str, Any], segments: Any) -> tuple[str, bool]:
+    """Dotted path rooted at ``arguments``, built from schema-declared names.
+
+    A property name is added only when the schema declares it under
+    ``properties`` at that level. A key under an open map
+    (additional or pattern properties) is caller text, however
+    plain it looks, so the path stops at its parent. An array index is added
+    only under a single ``items`` schema.
+
+    The second value is False when the path stopped short of the failing
+    location; the path then names the last schema-declared parent.
     """
     path = "arguments"
+    node = _resolve(schema, schema)
     for segment in segments:
-        if isinstance(segment, bool):
-            break
-        if isinstance(segment, int):
-            path += f"[{segment}]"
-        elif isinstance(segment, str) and _SAFE_SEGMENT.fullmatch(segment):
+        if node is None:
+            return path, False
+        if isinstance(segment, str):
+            declared = node.get("properties")
+            if not isinstance(declared, dict) or segment not in declared:
+                return path, False
             path += f".{segment}"
+            node = _resolve(schema, declared[segment])
+        elif isinstance(segment, int) and not isinstance(segment, bool):
+            items = node.get("items")
+            if not isinstance(items, dict):
+                return path, False
+            path += f"[{segment}]"
+            node = _resolve(schema, items)
         else:
-            break
-    return path
+            return path, False
+    return path, True
 
 
 def argument_violations(
@@ -118,8 +154,8 @@ def argument_violations(
     try:
         for error in islice(validator.iter_errors(arguments), _MAX_ERRORS_READ):
             keyword = str(error.validator)
-            base = _path(error.absolute_path)
-            if keyword == "required" and isinstance(error.instance, dict):
+            base, complete = _path(schema, error.absolute_path)
+            if complete and keyword == "required" and isinstance(error.instance, dict):
                 declared = error.validator_value
                 missing = [
                     name
@@ -127,7 +163,7 @@ def argument_violations(
                     if isinstance(name, str) and name not in error.instance
                 ]
                 for name in missing:
-                    found.add((_path([*error.absolute_path, name]), keyword))
+                    found.add((f"{base}.{name}", keyword))
                 if missing:
                     continue
             found.add((base, keyword))

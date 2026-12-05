@@ -14,8 +14,12 @@ This repository starts with a fresh history. Releases are listed here once tagge
   upstream tools are unchanged. Two advertised schemas are corrected so they
   match their handlers: a handler that takes `**kwargs` no longer advertises
   `additionalProperties: false`, and `awi_dom_state` now declares the
-  `session_id` its handler requires. `jsonschema` is now a declared
-  dependency (it was already installed through `mcp`).
+  `session_id` its handler requires. A derived schema with an unannotated
+  parameter also stays open. `partner.notes.write` now declares its 2,000
+  character limit as `maxLength`, so an oversized note is refused before the
+  debit and without a receipt; `gateway/scripts/stress_test_live.py` accepts
+  that refusal as well as the older zero-credit receipt. `jsonschema` is now
+  a declared dependency (it was already installed through `mcp`).
 - Receipts: additive signed fields `permit_digest`, `approval_digest`,
   `counterparty`, `sequence` (per-permit, from 0 when a caller opts in; left
   unset otherwise), and `prev_receipt_digest` (omitted at sequence 0). Digests

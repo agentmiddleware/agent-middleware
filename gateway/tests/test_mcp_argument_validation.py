@@ -389,11 +389,68 @@ def test_violations_name_paths_and_keywords_only():
     ]
 
 
-def test_a_caller_supplied_key_never_appears_in_a_path():
-    schema = {"type": "object", "additionalProperties": {"type": "integer"}}
+@pytest.mark.parametrize(
+    "schema",
+    [
+        pytest.param(
+            {"type": "object", "additionalProperties": {"type": "integer"}},
+            id="additional-properties-map",
+        ),
+        pytest.param(
+            {
+                "type": "object",
+                "patternProperties": {"^[a-z_]+$": {"type": "integer"}},
+            },
+            id="pattern-properties-map",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "key", [SECRET_NAME, "key with spaces"], ids=["identifier-shaped", "spaced"]
+)
+def test_a_caller_supplied_key_never_appears_in_a_path(schema, key):
+    """A key under an open map is caller text, however plain it looks."""
+    violations = argument_violations(schema, {key: "x"})
 
-    assert argument_violations(schema, {"key with spaces": "x"}) == [
-        {"path": "arguments", "keyword": "type"}
+    assert violations in (
+        [{"path": "arguments", "keyword": "type"}],
+        # "key with spaces" does not match the pattern, so nothing constrains it.
+        [],
+    )
+    assert key not in str(violations)
+
+
+def test_a_caller_supplied_key_is_dropped_below_a_declared_property():
+    schema = {
+        "type": "object",
+        "properties": {
+            "labels": {"type": "object", "additionalProperties": {"type": "string"}}
+        },
+    }
+
+    assert argument_violations(schema, {"labels": {SECRET_NAME: 5}}) == [
+        {"path": "arguments.labels", "keyword": "type"}
+    ]
+
+
+def test_paths_follow_local_references():
+    schema = {
+        "type": "object",
+        "properties": {"inner": {"$ref": "#/$defs/Inner"}},
+        "$defs": {
+            "Inner": {
+                "type": "object",
+                "properties": {"count": {"type": "integer"}},
+                "required": ["count"],
+            }
+        },
+    }
+
+    assert argument_violations(schema, {"inner": {"count": "x"}}) == [
+        {"path": "arguments.inner.count", "keyword": "type"}
+    ]
+    assert argument_violations(schema, {"inner": {}}) == [
+        {"path": "arguments.inner.count", "keyword": "required"}
     ]
 
 
@@ -443,6 +500,20 @@ def test_a_kwargs_handler_gets_an_open_schema():
     assert extract_schema_from_callable(open_)[0]["additionalProperties"] is True
 
 
+def test_an_unannotated_parameter_keeps_the_schema_open():
+    """An unannotated parameter is not listed, so the object must stay open
+    or a call that passes it would be refused."""
+
+    def mixed(text: str = "one", extra=None) -> dict:
+        return {"text": text}
+
+    schema = extract_schema_from_callable(mixed)[0]
+
+    assert schema["properties"] == {"text": {"type": "string"}}
+    assert schema["additionalProperties"] is True
+    assert argument_violations(schema, {"text": "one", "extra": 5}) == []
+
+
 def test_an_annotated_kwargs_parameter_is_not_a_property():
     """``**kwargs: Any`` used to be advertised as a required ``kwargs`` property."""
 
@@ -457,3 +528,143 @@ def test_an_annotated_kwargs_parameter_is_not_a_property():
     assert schema["required"] == []
     assert schema["additionalProperties"] is True
     assert extract_schema_from_callable(only_kwargs)[0] is None
+
+
+DOGFOOD_TOOL = "partner.notes.write"
+
+
+@pytest.fixture
+def dogfood_tool(tmp_path, monkeypatch):
+    """The real dogfood note tool, writing to a scratch file."""
+    from app.services import dogfood_tool as dogfood
+
+    monkeypatch.setattr(dogfood, "DOGFOOD_NOTES_PATH", tmp_path / "notes.jsonl")
+    monkeypatch.setattr(dogfood, "_note_count", None)
+    monkeypatch.setenv("ENABLE_DOGFOOD_TOOL", "true")
+    get_settings.cache_clear()
+    dogfood.sync_dogfood_tool_registration()
+    try:
+        yield dogfood
+    finally:
+        monkeypatch.setenv("ENABLE_DOGFOOD_TOOL", "false")
+        get_settings.cache_clear()
+        dogfood.sync_dogfood_tool_registration()
+
+
+async def _money_state(client: AsyncClient, provisioned: dict) -> dict[str, Any]:
+    ledger = await client.get(
+        f"/v1/billing/ledger/{provisioned['agent_wallet_id']}",
+        headers=provisioned["agent_headers"],
+    )
+    assert ledger.status_code == 200, ledger.text
+    async with get_session_factory()() as session:
+        receipts = (
+            await session.execute(select(func.count()).select_from(ReceiptModel))
+        ).scalar_one()
+        records = (
+            await session.execute(
+                select(func.count()).select_from(IdempotencyRecordModel)
+            )
+        ).scalar_one()
+    return {
+        "ledger_entries": len(ledger.json()["entries"]),
+        "receipts": int(receipts),
+        "idempotency_records": int(records),
+    }
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("route", ["messages", "invoke"])
+async def test_an_oversized_dogfood_note_is_refused_before_any_debit(
+    client, clean_database, dogfood_tool, route
+):
+    """Issue #348 step 4: the note tool's length limit is in its schema, so an
+    oversized note is a client error and not a charged tool failure."""
+    provisioned = await provision_agent_wallet(client)
+    permit = await create_tool_permit(
+        client,
+        wallet_id=provisioned["agent_wallet_id"],
+        key_id=provisioned["key_id"],
+        tool_name=DOGFOOD_TOOL,
+        idem_key="argcheck-dogfood-permit-1",
+    )
+    oversized = "A" * (dogfood_tool.DOGFOOD_MAX_TEXT_CHARS + 1)
+    context = {
+        "wallet_id": provisioned["agent_wallet_id"],
+        "permit_id": permit["permit_id"],
+        "idempotency_key": "argcheck-dogfood-1",
+    }
+    before = await _money_state(client, provisioned)
+
+    if route == "messages":
+        resp = await client.post(
+            "/mcp/messages",
+            json={
+                "jsonrpc": "2.0",
+                "id": "argcheck-dogfood",
+                "method": "tools/call",
+                "params": {
+                    "name": DOGFOOD_TOOL,
+                    "arguments": {"text": oversized},
+                    "mcpContext": context,
+                },
+            },
+            headers=provisioned["agent_headers"],
+        )
+        assert resp.status_code == 200
+        error = resp.json()["error"]
+        assert error["code"] == -32602
+        data = error["data"]
+    else:
+        resp = await client.post(
+            f"/mcp/tools/{DOGFOOD_TOOL}/invoke",
+            json={
+                "name": DOGFOOD_TOOL,
+                "arguments": {"text": oversized},
+                "mcp_context": context,
+            },
+            headers=provisioned["agent_headers"],
+        )
+        assert resp.status_code == 400
+        data = resp.json()["detail"]
+
+    assert data["error"] == "invalid_arguments"
+    assert data["violations"] == [{"path": "arguments.text", "keyword": "maxLength"}]
+    assert "receipt" not in data
+    assert oversized not in resp.text
+    assert await _money_state(client, provisioned) == before
+    assert not dogfood_tool.DOGFOOD_NOTES_PATH.exists()
+
+
+@pytest.mark.anyio
+async def test_a_note_at_the_limit_is_written(client, clean_database, dogfood_tool):
+    provisioned = await provision_agent_wallet(client)
+    permit = await create_tool_permit(
+        client,
+        wallet_id=provisioned["agent_wallet_id"],
+        key_id=provisioned["key_id"],
+        tool_name=DOGFOOD_TOOL,
+        idem_key="argcheck-dogfood-permit-2",
+    )
+
+    resp = await client.post(
+        "/mcp/messages",
+        json={
+            "jsonrpc": "2.0",
+            "id": "argcheck-dogfood-ok",
+            "method": "tools/call",
+            "params": {
+                "name": DOGFOOD_TOOL,
+                "arguments": {"text": "A" * dogfood_tool.DOGFOOD_MAX_TEXT_CHARS},
+                "mcpContext": {
+                    "wallet_id": provisioned["agent_wallet_id"],
+                    "permit_id": permit["permit_id"],
+                    "idempotency_key": "argcheck-dogfood-2",
+                },
+            },
+        },
+        headers=provisioned["agent_headers"],
+    )
+
+    assert "error" not in resp.json(), resp.text
+    assert dogfood_tool.DOGFOOD_NOTES_PATH.exists()

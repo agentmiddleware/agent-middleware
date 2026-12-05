@@ -495,11 +495,14 @@ async def test_blank_wallet_id_shares_the_wallet_less_chain(clean_database):
 
 
 @pytest.mark.anyio
-async def test_legacy_seq_zero_chain_without_a_head_still_verifies(clean_database):
-    """Rows from before seq existed are all seq 0 and have no head.
+async def test_legacy_seq_zero_chain_verifies_from_its_backfilled_head(
+    clean_database,
+):
+    """Rows from before seq existed are all seq 0, under a head at seq 0.
 
-    Those rows must keep verifying. A modern chain (seq starting at 1)
-    with the head removed must not.
+    Migration 059 writes that head. Those rows must keep verifying, and the
+    next append must continue from them. The same chain with the head removed
+    must not verify: see test_audit_chain_legacy_head.py.
     """
     wallet_id = "wlt-legacy-seq0"
     base = utc_now()
@@ -548,7 +551,8 @@ async def test_legacy_seq_zero_chain_without_a_head_still_verifies(clean_databas
             session.add(row)
         head = await session.get(AuditChainHeadModel, wallet_id)
         assert head is not None
-        await session.delete(head)
+        head.last_seq = 0
+        head.last_chain_hash = previous_hash
         await session.commit()
 
     result = await verify_audit_chain(wallet_id=wallet_id)

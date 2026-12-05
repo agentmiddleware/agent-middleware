@@ -195,7 +195,8 @@ class AuditChainHeadMissingError(RuntimeError):
     """Events are stored for this chain but the head row is gone.
 
     Appending would sign a new genesis (empty previous hash, seq 1) and
-    split the links that are already there. Callers get this instead.
+    split the links that are already there, or write a new head over a
+    deleted tail and hide the deletion. Callers get this instead.
     """
 
     reason = "audit_chain_head_missing"
@@ -327,44 +328,25 @@ async def append_chained_audit_event(
                 if row is None:
                     # No head does not mean an empty chain. A genesis signed
                     # over rows that are already stored splits the hash links.
-                    terminal = (
+                    stored = (
                         await session.execute(
-                            select(
-                                cast(Any, ControlPlaneAuditEventModel.seq),
-                                cast(Any, ControlPlaneAuditEventModel.chain_hash),
-                            )
+                            select(cast(Any, ControlPlaneAuditEventModel.event_id))
                             .where(_chain_wallet_filter(model.wallet_id))
-                            .order_by(
-                                desc(
-                                    cast(
-                                        ColumnElement[Any],
-                                        ControlPlaneAuditEventModel.seq,
-                                    )
-                                ),
-                                desc(
-                                    cast(
-                                        ColumnElement[Any],
-                                        ControlPlaneAuditEventModel.created_at,
-                                    )
-                                ),
-                            )
                             .limit(1)
                         )
                     ).first()
-                    if terminal is not None:
+                    if stored is not None:
                         # A first writer may have committed between the head
                         # and event reads. Only that race warrants a retry.
                         if await session.get(AuditChainHeadModel, wallet_key):
                             raise _HeadConflict()
-                        if terminal[0] != 0:
-                            # A seq-signed row exists, so a head was written
-                            # and has since gone. Refuse rather than guess.
-                            raise AuditChainHeadMissingError("audit_chain_head_missing")
-                        # Every stored row predates seq (migration 017 set
-                        # them to 0) and no head was ever written. Continue
-                        # the legacy chain from its terminal link at seq 1,
-                        # which verification accepts after a legacy run.
-                        previous_hash = terminal[1]
+                        # Every chain with events has a head: the append
+                        # writes one, and migration 059 gave one (last_seq 0)
+                        # to chains whose rows all predate seq. So the head
+                        # has gone. Refuse rather than guess, including when
+                        # only seq=0 rows are left: writing a head there
+                        # would hide a deleted seq-signed tail.
+                        raise AuditChainHeadMissingError("audit_chain_head_missing")
                 model.seq = observed_seq + 1
                 _sign_with_previous(model, previous_hash, signing_key_id=key.key_id)
                 now = utc_now()
@@ -777,9 +759,10 @@ async def _verify_single_chain(
         cursor = (anchor_seq, anchor_created, anchor_id)
         last_walked = (anchor_id, anchor_seq, anchor_hash)
         expected_seq = anchor_seq + 1
-        # The cursor event is evidence for the head-missing check below. Without
-        # it, deleting every later event and the head row would leave nothing to
-        # walk, and a resumed verification would report a clean, complete pass.
+        # The cursor event is evidence for the head-missing check below (it
+        # seeds last_walked). Without it, deleting every later event and the
+        # head row would leave nothing to walk, and a resumed verification
+        # would report a clean, complete pass.
         if anchor_seq != 0:
             first_nonzero_seq = anchor_id
 
@@ -913,8 +896,15 @@ async def _verify_single_chain(
     # deleted-tail comparison needs the end of the chain, so it runs only when
     # the walk reached it.
     if head is None:
-        if first_nonzero_seq is not None:
-            return head_level_failure("audit_chain_head_missing", first_nonzero_seq)
+        # Any stored event means a head was written: by the append, or by
+        # migration 059 for chains whose rows all predate seq. A chain of
+        # seq=0 rows with no head is therefore not a clean legacy chain. It is
+        # what remains when the seq-signed tail and the head are deleted. Name
+        # the first seq-signed row when one survives, else the last row seen.
+        if last_walked is not None:
+            return head_level_failure(
+                "audit_chain_head_missing", first_nonzero_seq or last_walked[0]
+            )
     else:
         if reached_end and (
             last_walked is None

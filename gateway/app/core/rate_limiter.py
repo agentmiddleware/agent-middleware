@@ -11,7 +11,7 @@ import ipaddress
 import logging
 import os
 import time
-from collections import OrderedDict, defaultdict
+from collections import defaultdict
 from typing import Any
 
 import redis.asyncio as redis
@@ -33,9 +33,6 @@ from .trust_mode import is_production_like_environment
 
 settings = get_settings()
 logger = logging.getLogger(__name__)
-
-# Max concurrent delayed requests for rejected credentials ceiling
-MAX_CONCURRENT_DELAYED_REQUESTS = 100
 
 # Bound every Redis round trip. Without these, a connection left half-open by a
 # Redis restart blocks commands indefinitely, and the cached client is never
@@ -101,11 +98,11 @@ _ANONYMOUS_BUCKET_PREFIX = "anonymous"
 _PREAUTH_BUCKET_PREFIX = "preauth:rejected-credentials"
 _PREAUTH_LIMIT_MULTIPLIER = 10
 
-# Deployment-wide counter for rejected credentials per client address. Once
-# the ceiling is exceeded, further rejected-key attempts are delayed before
-# the response instead of answered immediately. This bounds invalid-key
-# rotation without locking out valid database keys. Shared only when Redis
-# is available; otherwise each process counts its own.
+# Deployment-wide counter for rejected credentials. Once the ceiling is
+# exceeded, further rejected credentials are answered 429 instead of the
+# original 401 or 403. Accepted credentials are always served. The counter
+# is shared only when Redis is available; otherwise each process counts
+# its own, so the ceiling is per process in that case.
 _REJECTED_CREDENTIALS_COUNTER_PREFIX = "rejected-credentials-counter"
 
 # Prefix hashed with a presented X-API-Key to name its bucket; see
@@ -157,13 +154,18 @@ def rate_limit_discovery() -> dict[str, Any]:
     ``RateLimitMiddleware.dispatch``. An authenticated caller denied on scope
     is not: in a trust plane, denials are ordinary traffic.
 
-    Requests with rejected credentials are also counted against a deployment-wide
-    per-client-address ceiling (``rejected_credentials_ceiling``). Once that
-    ceiling is exceeded, further rejected-key attempts from the same address are
-    delayed before the response (``rejected_credentials_delay_seconds``) instead
-    of answered immediately. This bounds invalid-key rotation without locking out
-    valid database keys, which are never delayed. The counter is shared only when
-    Redis is available; otherwise each process counts its own.
+    Requests with rejected credentials are also counted against one
+    deployment-wide ceiling (``rejected_credentials_ceiling``), shared by all
+    client addresses. Once that ceiling is exceeded, a request whose
+    credentials are rejected is answered 429 instead of its original 401 or
+    403. A request whose credentials are accepted is always served, so a flood
+    from one or many addresses cannot lock out a valid key. The counter is
+    shared across processes only when Redis is available
+    (``rejected_credentials_counter_scope`` is ``shared_redis``); without
+    Redis each process counts its own and the effective ceiling is the
+    configured ceiling multiplied by the process count. This caps rejected
+    responses, not authentication work: an over-ceiling request still reaches
+    authentication, which is what lets an accepted credential through.
     """
     cfg = get_settings()
     return {
@@ -179,10 +181,8 @@ def rate_limit_discovery() -> dict[str, Any]:
         "rejected_credentials_scope": "shared_per_client_bucket",
         "rejected_credentials_multiplier": _PREAUTH_LIMIT_MULTIPLIER,
         "rejected_credentials_ceiling": cfg.RATE_LIMIT_REJECTED_CREDENTIALS_CEILING,
-        "rejected_credentials_delay_seconds": (
-            cfg.RATE_LIMIT_REJECTED_CREDENTIALS_DELAY_SECONDS
-        ),
-        "rejected_credentials_concurrent_delay_cap": MAX_CONCURRENT_DELAYED_REQUESTS,
+        "rejected_credentials_ceiling_scope": "deployment_wide",
+        "rejected_credentials_over_ceiling_status": 429,
         "rejected_credentials_counter_scope": (
             "shared_redis" if cfg.REDIS_URL.strip() else "per_process"
         ),
@@ -372,21 +372,10 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         self._lock = asyncio.Lock()
         self._last_sweep = 0.0
 
-        # Rejected credentials counter: client -> (count, window_start) (in-memory fallback)
-        # Fixed 62-second windows matching Redis behavior. OrderedDict for O(1) LRU.
-        self._rejected_credentials_count: OrderedDict[str, tuple[int, float]] = (
-            OrderedDict()
-        )
-        self._rejected_credentials_max_entries = 10000
-        self._rejected_credentials_last_sweep = 0.0
+        # One deployment-wide in-memory counter for rejected credentials,
+        # as (count, window_start). Used only without shared Redis.
+        self._rejected_credentials_count: tuple[int, float] | None = None
         self.rejected_credentials_ceiling = cfg.RATE_LIMIT_REJECTED_CREDENTIALS_CEILING
-        self.rejected_credentials_delay = (
-            cfg.RATE_LIMIT_REJECTED_CREDENTIALS_DELAY_SECONDS
-        )
-        # Cap on concurrent delayed requests to avoid resource exhaustion
-        self._concurrent_delayed_requests = 0
-        self._max_concurrent_delayed_requests = MAX_CONCURRENT_DELAYED_REQUESTS
-        self._delayed_requests_lock = asyncio.Lock()
 
     def _fail_closed_on_redis_outage(self) -> bool:
         """Production-like + REDIS_URL configured → no silent memory fallback."""
@@ -626,31 +615,23 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         now: float,
         *,
         force_memory: bool = False,
-    ) -> tuple[JSONResponse | None, bool]:
-        """Take a pre-auth reservation, or the 429 that refuses it."""
+    ) -> tuple[bool, bool, int]:
+        """Take a pre-auth reservation.
+
+        Returns (exhausted, reserved, reset_in_seconds). When exhausted the
+        caller defers the refusal until authentication has run: an accepted
+        credential is served, a rejected one is answered 429. Deferring is
+        what keeps a shared address from locking out a valid key.
+        """
         if preauth_bucket is None:
-            return None, False
+            return False, False, int(self.window)
         exhausted, reset_in = await self._reserve(
             preauth_bucket,
             now,
             self.preauth_limit,
             force_memory=force_memory,
         )
-        if not exhausted:
-            return None, True
-        return (
-            _rate_limited_response(
-                self.preauth_limit,
-                reset_in,
-                (
-                    "Rate limit exceeded. "
-                    f"{self.preauth_limit} requests per minute without accepted "
-                    "credentials allowed per client; presenting a different API "
-                    "key does not reset it."
-                ),
-            ),
-            False,
-        )
+        return exhausted, not exhausted, reset_in
 
     def _sweep_expired_buckets(self, window_start: float) -> None:
         """Drop in-memory buckets with nothing left inside the window.
@@ -709,122 +690,48 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             reset_in = max(1, int(oldest + self.window - now) + 1)
             return False, remaining, reset_in
 
-    def _rejected_credentials_counter_key(self, client_id: str) -> str:
-        """Name the deployment-wide counter for rejected credentials."""
+    def _rejected_credentials_counter_key(self) -> str:
+        """Name the single deployment-wide counter for rejected credentials."""
         namespace = _limiter_namespace()
-        return f"{namespace}:{_REJECTED_CREDENTIALS_COUNTER_PREFIX}:client:{client_id}"
+        return f"{namespace}:{_REJECTED_CREDENTIALS_COUNTER_PREFIX}:global"
 
-    def _sweep_expired_rejected_credentials(self, now: float) -> None:
-        """Remove expired entries from the in-memory rejected credentials counter.
+    async def _increment_rejected_credentials_in_memory(self, now: float) -> int:
+        """Increment the per-process counter in a fixed window."""
+        async with self._lock:
+            current = self._rejected_credentials_count
+            if current is None or now >= current[1] + self.window + 2.0:
+                self._rejected_credentials_count = (1, now)
+                return 1
+            new_count = current[0] + 1
+            self._rejected_credentials_count = (new_count, current[1])
+            return new_count
 
-        Fixed 62-second windows: entry expires when now >= window_start + window + 2.
-        Called with self._lock held. Amortized: runs at most once per second.
-        Incremental: scans at most 100 entries from the front to avoid long lock hold.
+    async def _check_and_increment_rejected_credentials(self) -> tuple[int, bool]:
+        """Increment the deployment-wide counter and say whether it is over.
+
+        Returns (new_count, over_ceiling). Shared through Redis when a Redis
+        client is available; otherwise counted per process in memory.
         """
-        if now - self._rejected_credentials_last_sweep < 1.0:
-            return
-        self._rejected_credentials_last_sweep = now
-
-        # Incremental sweep: check at most 100 oldest entries
-        checked = 0
-        expired_keys = []
-        for k, (_, window_start) in self._rejected_credentials_count.items():
-            if now >= window_start + self.window + 2.0:
-                expired_keys.append(k)
-            checked += 1
-            if checked >= 100:
-                break
-        for k in expired_keys:
-            del self._rejected_credentials_count[k]
-
-    async def _check_and_increment_rejected_credentials(
-        self, client_id: str
-    ) -> tuple[int, bool]:
-        """Check ceiling and increment the rejected credentials counter atomically.
-
-        Returns (new_count, over_ceiling). Uses INCR return value to avoid GET+INCR race.
-        For in-memory fallback, uses fixed 62-second windows with OrderedDict LRU.
-        """
-        counter_key = self._rejected_credentials_counter_key(client_id)
         client = await self._get_redis()
-        if client is None:
-            now = time.time()
-            async with self._lock:
-                self._sweep_expired_rejected_credentials(now)
-                # Only evict if we're adding a NEW entry and at cap
-                if (
-                    client_id not in self._rejected_credentials_count
-                    and len(self._rejected_credentials_count)
-                    >= self._rejected_credentials_max_entries
-                ):
-                    self._rejected_credentials_count.popitem(last=False)
-                if client_id in self._rejected_credentials_count:
-                    count, window_start = self._rejected_credentials_count[client_id]
-                    # Check if window expired
-                    if now >= window_start + self.window + 2.0:
-                        # Start new window
-                        new_count = 1
-                        self._rejected_credentials_count[client_id] = (new_count, now)
-                    else:
-                        # Increment in current window
-                        new_count = count + 1
-                        self._rejected_credentials_count[client_id] = (
-                            new_count,
-                            window_start,
-                        )
-                    # Move to end for LRU
-                    self._rejected_credentials_count.move_to_end(client_id)
-                else:
-                    # New entry, start window
-                    new_count = 1
-                    self._rejected_credentials_count[client_id] = (new_count, now)
-                over_ceiling = new_count > self.rejected_credentials_ceiling
-                return (new_count, over_ceiling)
-        try:
-            count = await self._incr_window(client, f"rate_limit:{counter_key}")
-            over_ceiling = count > self.rejected_credentials_ceiling
-            return (count, over_ceiling)
-        except Exception:
-            logger.warning(
-                "Failed to check/increment rejected credentials counter; "
-                "falling back to in-memory count.",
-                exc_info=True,
-            )
-            from .runtime_degradation import mark_rejected_credentials_counter_fallback
+        if client is not None:
+            try:
+                count = await self._incr_window(
+                    client, f"rate_limit:{self._rejected_credentials_counter_key()}"
+                )
+                return count, count > self.rejected_credentials_ceiling
+            except Exception:
+                logger.warning(
+                    "Failed to increment rejected credentials counter; "
+                    "falling back to in-memory count.",
+                    exc_info=True,
+                )
+                from .runtime_degradation import (
+                    mark_rejected_credentials_counter_fallback,
+                )
 
-            mark_rejected_credentials_counter_fallback()
-            now = time.time()
-            async with self._lock:
-                self._sweep_expired_rejected_credentials(now)
-                # Only evict if we're adding a NEW entry and at cap
-                if (
-                    client_id not in self._rejected_credentials_count
-                    and len(self._rejected_credentials_count)
-                    >= self._rejected_credentials_max_entries
-                ):
-                    self._rejected_credentials_count.popitem(last=False)
-                if client_id in self._rejected_credentials_count:
-                    count, window_start = self._rejected_credentials_count[client_id]
-                    # Check if window expired
-                    if now >= window_start + self.window + 2.0:
-                        # Start new window
-                        new_count = 1
-                        self._rejected_credentials_count[client_id] = (new_count, now)
-                    else:
-                        # Increment in current window
-                        new_count = count + 1
-                        self._rejected_credentials_count[client_id] = (
-                            new_count,
-                            window_start,
-                        )
-                    # Move to end for LRU
-                    self._rejected_credentials_count.move_to_end(client_id)
-                else:
-                    # New entry, start window
-                    new_count = 1
-                    self._rejected_credentials_count[client_id] = (new_count, now)
-                over_ceiling = new_count > self.rejected_credentials_ceiling
-                return (new_count, over_ceiling)
+                mark_rejected_credentials_counter_fallback()
+        count = await self._increment_rejected_credentials_in_memory(time.time())
+        return count, count > self.rejected_credentials_ceiling
 
     async def dispatch(self, request: Request, call_next) -> Response:
         # Public MCP is intentionally unauthenticated. Ignore caller-supplied
@@ -930,15 +837,17 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         preauth_bucket = None if keyless_route else self._preauth_bucket(request)
         preauth_reserved = False
         preauth_in_memory = False
+        preauth_exceeded = False
+        preauth_reset_in = int(self.window)
         keep_reservation = False
 
         try:
             try:
-                rejection, preauth_reserved = await self._preauth_reserve(
-                    preauth_bucket, now
-                )
-                if rejection is not None:
-                    return rejection
+                (
+                    preauth_exceeded,
+                    preauth_reserved,
+                    preauth_reset_in,
+                ) = await self._preauth_reserve(preauth_bucket, now)
                 for index, (bucket_key, applied_limit) in enumerate(bucket_limits):
                     limited, remaining, reset_in = await self._check_limit_with_redis(
                         bucket_key,
@@ -1005,16 +914,18 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                             "Retry-After": "30",
                         },
                     )
-                if not preauth_reserved:
+                if not preauth_reserved and not preauth_exceeded:
                     # Redis failed before the reservation landed; take it from
                     # memory so the ceiling does not vanish for the outage.
-                    rejection, preauth_reserved = await self._preauth_reserve(
+                    (
+                        preauth_exceeded,
+                        preauth_reserved,
+                        preauth_reset_in,
+                    ) = await self._preauth_reserve(
                         preauth_bucket,
                         now,
                         force_memory=True,
                     )
-                    if rejection is not None:
-                        return rejection
                     preauth_in_memory = preauth_reserved
                 for index, (bucket_key, applied_limit) in enumerate(bucket_limits):
                     limited, remaining, reset_in = await self._check_limit_in_memory(
@@ -1046,6 +957,18 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             acceptance_token = CREDENTIAL_ACCEPTANCE.set(acceptance)
             try:
                 response = await call_next(request)
+            except Exception:
+                if not (preauth_exceeded and not acceptance.accepted):
+                    raise
+                response = _rate_limited_response(
+                    self.preauth_limit,
+                    preauth_reset_in,
+                    (
+                        "Rate limit exceeded. Too many requests with "
+                        "credentials that were not accepted; presenting "
+                        "a different API key does not reset it."
+                    ),
+                )
             finally:
                 CREDENTIAL_ACCEPTANCE.reset(acceptance_token)
                 keep_reservation = not acceptance.accepted
@@ -1056,35 +979,43 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             # scope hands its reservation back: in a trust plane, denials are
             # ordinary traffic, not abuse.
             credentials_rejected = _credentials_were_rejected(response)
-            if credentials_rejected and not acceptance.accepted:
+            if credentials_rejected:
                 keep_reservation = True
-                # Atomically check and increment the deployment-wide rejected
-                # credentials counter. If over the ceiling, defer the rejection
-                # response. Valid keys are never delayed, even from a throttled
-                # address.
-                client_id = _client_id(request)
-                (
-                    count,
-                    over_ceiling,
-                ) = await self._check_and_increment_rejected_credentials(client_id)
-                if over_ceiling:
-                    # Cap concurrent delayed requests to avoid resource exhaustion.
-                    # Past the cap, reject immediately without delay.
-                    async with self._delayed_requests_lock:
-                        if (
-                            self._concurrent_delayed_requests
-                            < self._max_concurrent_delayed_requests
-                        ):
-                            self._concurrent_delayed_requests += 1
-                            apply_delay = True
-                        else:
-                            apply_delay = False
-                    if apply_delay:
-                        try:
-                            await asyncio.sleep(self.rejected_credentials_delay)
-                        finally:
-                            async with self._delayed_requests_lock:
-                                self._concurrent_delayed_requests -= 1
+            if not acceptance.accepted and (preauth_exceeded or credentials_rejected):
+                keep_reservation = True
+                # Deferred rejection, option (i) for issue #276 part (c).
+                # Authentication has already run, so an accepted credential
+                # above is served even when either ceiling is spent. Only a
+                # request without accepted credentials is converted to 429,
+                # once the deployment-wide counter (for rejected credentials)
+                # or the per-client pre-auth bucket (for any unaccepted
+                # request, including routes that never authenticate) is over
+                # its ceiling. Accepted credentials are never counted and
+                # never converted, which is the refund rule: a reservation
+                # is handed back and no global charge is made. This caps
+                # rejected responses, not authentication work.
+                over_ceiling = False
+                if credentials_rejected:
+                    (
+                        _count,
+                        over_ceiling,
+                    ) = await self._check_and_increment_rejected_credentials()
+                if preauth_exceeded or over_ceiling:
+                    limit = (
+                        self.preauth_limit
+                        if preauth_exceeded
+                        else self.rejected_credentials_ceiling
+                    )
+                    reset_in = preauth_reset_in if preauth_exceeded else header_reset
+                    response = _rate_limited_response(
+                        limit,
+                        reset_in,
+                        (
+                            "Rate limit exceeded. Too many requests with "
+                            "credentials that were not accepted; presenting "
+                            "a different API key does not reset it."
+                        ),
+                    )
 
             response.headers["X-RateLimit-Limit"] = str(self.limit)
             response.headers["X-RateLimit-Remaining"] = str(header_remaining)

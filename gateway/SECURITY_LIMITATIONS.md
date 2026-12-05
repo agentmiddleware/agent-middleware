@@ -368,22 +368,25 @@ missing control.
   declared limit on its own, so the effective limit is the declared limit times
   the process count, and a production-like deployment is reported as degraded
   (see the startup posture notes above).
-- **Rejected credentials ceiling**: a deployment-wide per-client-address
-  ceiling (default 100) on rejected API key requests within the window. Once
-  an address exceeds the ceiling, further rejected-key attempts from it are
-  delayed (default 2 seconds, capped at 10) before the 401/403 response instead
-  of answered immediately. This bounds invalid-key rotation without locking
-  out valid keys. Valid credentials from a throttled address are never delayed.
-  The delay adds friction for sequential guessing only; it does not reduce
-  server work or slow a parallel attacker. The ceiling is enforced only when
-  credentials are not accepted, never on denials after authentication. Pre-auth
-  429s (over the per-key or anonymous limit) return early and are never delayed.
-  Delayed requests hold a socket and task for the full delay; a process-wide cap
-  (100 concurrent delayed requests) prevents resource exhaustion. Past that cap,
-  responses are rejected immediately without delay. With `REDIS_URL` set, the counter
-  is shared via Redis; otherwise it is per-process with a fixed 62-second window and
-  OrderedDict LRU eviction to bound memory. Counter failures fall back to in-memory
-  counting, logged and marked under `runtime_degradation`.
+- **Rejected credentials ceiling**: one deployment-wide ceiling (default
+  100 per window) on requests whose credentials were not accepted, counted
+  across all client addresses. Once it is exceeded, a rejected credential
+  is answered 429 instead of its original 401 or 403. The per-client
+  pre-auth bucket is deferred the same way once spent: the request still
+  reaches authentication, an accepted credential is served, and only a
+  rejected credential is answered 429. Accepted credentials are never
+  counted against this ceiling and are never converted to 429, so a flood
+  from one shared address or from many addresses cannot lock out a valid
+  key. This is deferred rejection: it caps rejected responses, not
+  authentication work, because an over-ceiling request still pays the key
+  lookup and password hashing that lets an accepted credential through.
+  Bounding that work is left to an edge limiter. The ceiling applies only
+  when credentials are not accepted, never on denials after
+  authentication. With `REDIS_URL` set the counter is shared via Redis and
+  the ceiling is deployment-wide. Without `REDIS_URL` each process counts
+  its own, so the effective ceiling is the configured ceiling multiplied
+  by the process count. Counter failures fall back to in-memory counting,
+  logged and marked under `runtime_degradation`.
 
 `GET /` and `GET /v1/discover` both publish this as `rate_limits`.
 

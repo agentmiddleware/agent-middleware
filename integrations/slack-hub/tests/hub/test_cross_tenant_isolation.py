@@ -198,9 +198,9 @@ async def test_fallback_idempotency_stores_hmac_only(hub):
         # 1. Check fallback_idempotency: stored key must be HMAC
         fallback_rows = (await session.scalars(select(FallbackIdempotency))).all()
         for row in fallback_rows:
-            assert raw_key not in row.idempotency_key, (
-                f"Raw key found in fallback_idempotency: {row.idempotency_key}"
-            )
+            assert (
+                raw_key not in row.idempotency_key
+            ), f"Raw key found in fallback_idempotency: {row.idempotency_key}"
 
         # Find our row
         our_row = await session.scalar(
@@ -290,9 +290,9 @@ async def test_persist_before_ack(hub, monkeypatch: pytest.MonkeyPatch):
                 InboundEvent.event_id == "Ev_PERSIST_TEST_UNIQUE",
             )
         )
-        assert event_row is not None, (
-            "Inbound event row not found after 200 ack - persistence must happen before response"
-        )
+        assert (
+            event_row is not None
+        ), "Inbound event row not found after 200 ack - persistence must happen before response"
         assert event_row.outcome == "accepted"
         assert event_row.kind == "message"
 
@@ -355,9 +355,9 @@ async def test_ack_withheld_when_persist_fails(hub, monkeypatch: pytest.MonkeyPa
             },
         )
         # If we get here, check it's 5xx
-        assert resp.status_code != 200, (
-            f"Expected 5xx when persistence fails, got {resp.status_code}"
-        )
+        assert (
+            resp.status_code != 200
+        ), f"Expected 5xx when persistence fails, got {resp.status_code}"
         assert 500 <= resp.status_code < 600, f"Expected 5xx status code, got {resp.status_code}"
     except RuntimeError as e:
         # In test mode, httpx may raise the exception directly
@@ -365,9 +365,9 @@ async def test_ack_withheld_when_persist_fails(hub, monkeypatch: pytest.MonkeyPa
 
     # Either exception was raised OR we got 5xx - both mean persistence failure prevented 200
     # The key is that background work was never scheduled
-    assert len(background_tasks_scheduled) == 0, (
-        "Background work should not be scheduled when persistence fails"
-    )
+    assert (
+        len(background_tasks_scheduled) == 0
+    ), "Background work should not be scheduled when persistence fails"
 
 
 @pytest.mark.asyncio
@@ -474,9 +474,9 @@ async def test_cross_tenant_valid_task_404(hub):
                 )
             )
         ).all()
-        assert len(audit_rows) == 0, (
-            "Cross-tenant attempts should leave no audit trail for the task"
-        )
+        assert (
+            len(audit_rows) == 0
+        ), "Cross-tenant attempts should leave no audit trail for the task"
 
 
 @pytest.mark.asyncio
@@ -541,9 +541,9 @@ async def test_allowlist_deny_with_installation(hub):
             )
         )
         assert inbound_event is not None, "InboundEvent row must exist"
-        assert inbound_event.outcome == "denied", (
-            f"Expected denied outcome, got {inbound_event.outcome}"
-        )
+        assert (
+            inbound_event.outcome == "denied"
+        ), f"Expected denied outcome, got {inbound_event.outcome}"
 
         # Exactly one refusal audit row
         refusal_audits = (
@@ -601,6 +601,6 @@ async def test_allowlist_deny_with_installation(hub):
                 )
             )
         ).all()
-        assert len(refusal_audits) == 1, (
-            "Retry should not create a new audit row (idempotent dedup)"
-        )
+        assert (
+            len(refusal_audits) == 1
+        ), "Retry should not create a new audit row (idempotent dedup)"

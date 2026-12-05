@@ -395,13 +395,22 @@ async def test_standard_route_refund_failure_answers_the_bare_code(
         assert TOOL_SECRET not in resp.text
         assert "tool_error" not in resp.text
         assert "SELECT" not in resp.text
+    # The second answer is the stored record, not a second execution.
+    assert (
+        replay.json()["error"]["data"]["receipt"]["receipt_id"]
+        == first.json()["error"]["data"]["receipt"]["receipt_id"]
+    )
 
 
 @pytest.mark.anyio
 async def test_http_invoke_route_refund_failure_answers_the_bare_code(
     client, clean_database, refund_failing_tool
 ):
-    """The REST invoke route answers the same bare code for the same fault."""
+    """The REST invoke route answers the same bare code for the same fault.
+
+    This already held before ``POST /mcp`` was changed; the test pins it so
+    the three routes cannot drift apart again.
+    """
     provisioned = await provision_agent_wallet(client)
     permit = await create_tool_permit(
         client,
@@ -427,12 +436,18 @@ async def test_http_invoke_route_refund_failure_answers_the_bare_code(
     replay = await client.post(f"/mcp/tools/{refund_failing_tool}/invoke", **request)
 
     for resp in (first, replay):
+        assert resp.status_code == 500
         detail = resp.json()["detail"]
         assert detail["error"] == "refund_failed"
         assert detail["receipt"]["outcome"] == "failed_unrefunded"
         assert TOOL_SECRET not in resp.text
         assert "tool_error" not in resp.text
         assert "SELECT" not in resp.text
+    # The second answer is the stored record, not a second execution.
+    assert (
+        replay.json()["detail"]["receipt"]["receipt_id"]
+        == first.json()["detail"]["receipt"]["receipt_id"]
+    )
 
 
 @pytest.mark.anyio

@@ -231,10 +231,12 @@ or Sentinel recovers.
 For `refund_failed`, the API error is the bare code `refund_failed` on
 `POST /mcp`, `POST /mcp/messages` and the REST invoke route, on the first
 call and on every replay. The tool's own error, the upstream error code,
-the refund store's text and the audit store's text never travel: they are
-kept in the server log and the linked audit event. The portable receipt
-signs only the stable `refund_failed` reason; refund reconciliation state
-remains adjacent API/audit context.
+the refund store's text and the audit store's text are not part of that
+error. They stay server-side: in the linked audit event where one was
+written, and otherwise in the server log. A caller that can read the
+wallet's audit events can read that event's `error` field. The portable
+receipt signs only the stable `refund_failed` reason; refund
+reconciliation state remains adjacent API/audit context.
 
 ### Retryable reservation contention
 

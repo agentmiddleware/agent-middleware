@@ -3112,11 +3112,13 @@ async def _execute_registered_tool_inner(
         except Exception as refund_exc:
             # Two reasons. The diagnostic one carries the refund store's (and,
             # below, the audit store's) own text and goes to the server log
-            # and the audit event. The other is stored for replay and names
-            # the tool's error but never infrastructure text, matching the
-            # upstream-dispatch shape. Neither reaches a client whole: every
-            # route answers the bare ``refund_failed`` code, and the receipt
-            # signs that code alone.
+            # and the audit event. The other names the tool's error but never
+            # infrastructure text, matching the upstream-dispatch shape.
+            # Neither reaches a client whole. On a governed call (permit and
+            # idempotency key) the second is stored for replay, every route
+            # answers the bare ``refund_failed`` code, and the receipt signs
+            # that code alone. Without one, the diagnostic reason is raised
+            # to the route's catch-all, which answers ``internal_error``.
             diagnostic_error = f"refund_failed:{refund_exc}; tool_error:{exc}"
             error = f"refund_failed; tool_error:{exc}"
             logger.error(

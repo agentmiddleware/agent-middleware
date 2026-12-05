@@ -842,9 +842,22 @@ class RefundReconciliationService:
                         .values(budget_released_at=released_at, updated_at=released_at)
                         .execution_options(synchronize_session=False)
                     )
-                    release_reservation = (cast(Any, claimed).rowcount or 0) == 1
-                if release_reservation:
-                    # Release the permit reservation with a clamped relative
+                    if (cast(Any, claimed).rowcount or 0) == 1:
+                        # Give back exactly what release_dispatch_budget_once
+                        # gives back, through the same code: the credits and,
+                        # for an attempt that never dispatched, its
+                        # max_calls_per_tool slot. Once budget_released_at is
+                        # set no other path releases this attempt, so a slot
+                        # skipped here would stay consumed for good. A
+                        # contended slot update raises and rolls the whole
+                        # retry back, claim included; the item stays pending.
+                        await get_permit_service().release_claimed_dispatch_reservation(
+                            session, attempt, now=released_at
+                        )
+                elif release_reservation:
+                    # A local tool call has no dispatch attempt; the operator
+                    # retry is its only release. Release the permit
+                    # reservation with a clamped relative
                     # UPDATE for the same reason: ``permits.py`` guarantees
                     # that every ``spent_credits`` write is decided by the
                     # database, and that guarantee is only as good as its

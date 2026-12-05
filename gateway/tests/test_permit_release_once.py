@@ -18,7 +18,7 @@ fails the test.
 from __future__ import annotations
 
 import json
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 
@@ -112,6 +112,15 @@ class _Case:
             assert permit is not None
             return Decimal(permit.spent_credits)
 
+    async def tool_calls(self) -> int:
+        """Calls the permit counts against max_calls_per_tool for this tool."""
+        factory = get_session_factory()
+        async with factory() as session:
+            permit = await session.get(PermitModel, self.permit_id)
+            assert permit is not None
+            counts = json.loads(permit.tool_call_counts_json or "{}")
+            return int(counts.get(self.tool_name, 0))
+
     async def balance(self) -> Decimal:
         response = await self.client.get(
             f"/v1/billing/wallets/{self.wallet_id}",
@@ -191,19 +200,41 @@ async def _start(
     tool_name: str,
     *,
     other_spend: bool = True,
+    max_credits: Decimal = MAX_CREDITS,
+    max_calls: int | None = None,
 ) -> _Case:
     monkeypatch.setattr(mcp_router.settings, "SIMULATION_MODE_HUMAN_APPROVAL", True)
     provisioned = await provision_agent_wallet(client)
     executor = FakeUpstreamExecutor("success")
     _register_upstream(tool_name, executor, credits_per_call=float(CALL_COST))
-    permit = await create_tool_permit(
-        client,
-        wallet_id=provisioned["agent_wallet_id"],
-        key_id=provisioned["key_id"],
-        tool_name=tool_name,
-        max_credits=float(MAX_CREDITS),
-        idem_key=f"{tool_name}-permit",
-    )
+    if max_calls is None:
+        permit = await create_tool_permit(
+            client,
+            wallet_id=provisioned["agent_wallet_id"],
+            key_id=provisioned["key_id"],
+            tool_name=tool_name,
+            max_credits=float(max_credits),
+            idem_key=f"{tool_name}-permit",
+        )
+    else:
+        response = await client.post(
+            "/v1/permits",
+            json={
+                "issuer_wallet_id": provisioned["agent_wallet_id"],
+                "subject_wallet_id": provisioned["agent_wallet_id"],
+                "subject_key_id": provisioned["key_id"],
+                "allowed_tools": [tool_name],
+                "scopes": [f"tool:{tool_name}:invoke", "billing:charge"],
+                "max_credits": float(max_credits),
+                "max_calls_per_tool": {tool_name: max_calls},
+                "expires_at": (
+                    datetime.now(timezone.utc) + timedelta(minutes=30)
+                ).isoformat(),
+            },
+            headers={**BOOTSTRAP_HEADERS, "Idempotency-Key": f"{tool_name}-permit"},
+        )
+        assert response.status_code == 201, response.text
+        permit = response.json()
     case = _Case(client, provisioned, permit, executor, tool_name, Decimal("0"))
     case.start_balance = await case.balance()
     if not other_spend:
@@ -522,5 +553,97 @@ async def test_rolled_back_refund_checkpoint_is_released_by_the_retry_once(
         await case.sweep(attempt.attempt_id)
         assert await case.spent() == CALL_COST
         await _assert_capped(case, ledger_entry_id)
+    finally:
+        get_service_registry().unregister_local(tool_name)
+
+
+@pytest.mark.anyio
+async def test_retry_gives_back_a_pre_dispatch_call_slot_once(
+    client: AsyncClient,
+    clean_database: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pre-dispatch failure holds a max_calls_per_tool slot it never used.
+    When the operator retry is the release, it must give back that slot with
+    the credits, under the same once-only claim, or the slot stays consumed
+    for good once budget_released_at is set."""
+    tool_name = "release-once-pre-dispatch-slot"
+    case = await _start(client, monkeypatch, tool_name, other_spend=False, max_calls=1)
+    try:
+        _lose_refund_ack_once(monkeypatch)
+        receipt_id, ledger_entry_id = _failed_receipt(
+            await case.call("pre_dispatch_failure")
+        )
+        attempt = await case.failed_attempt()
+        assert attempt.call_slot_reserved is True
+        assert attempt.dispatched_at is None
+        assert attempt.budget_released_at is None
+        assert await case.spent() == CALL_COST
+        assert await case.tool_calls() == 1
+        assert case.executor.dispatch_count == 0
+
+        resolved = await case.operator_retry(receipt_id)
+        assert resolved["item"]["status"] == "resolved"
+        assert await case.spent() == Decimal("0")
+        assert await case.tool_calls() == 0
+        assert (await case.failed_attempt()).budget_released_at is not None
+
+        await case.sweep(attempt.attempt_id)
+        assert await case.spent() == Decimal("0")
+        assert await case.tool_calls() == 0
+        assert await case.refund_rows(ledger_entry_id) == 1
+
+        # The slot is back: one call to the tool is admitted, the next is not.
+        assert "error" not in await case.call("success")
+        assert await case.tool_calls() == 1
+        refused = await case.call("success")
+        assert "permit_max_calls_exceeded" in json.dumps(refused["error"])
+        assert await case.spent() == CALL_COST
+        assert await case.balance() == case.start_balance - CALL_COST
+    finally:
+        get_service_registry().unregister_local(tool_name)
+
+
+@pytest.mark.anyio
+async def test_retry_keeps_a_dispatched_call_slot_consumed(
+    client: AsyncClient,
+    clean_database: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Control: a call that reached the upstream used its slot even though it
+    failed and was refunded. The retry gives back the credits only."""
+    tool_name = "release-once-dispatched-slot"
+    case = await _start(
+        client,
+        monkeypatch,
+        tool_name,
+        other_spend=False,
+        max_credits=Decimal("10"),
+        max_calls=2,
+    )
+    try:
+        _lose_refund_ack_once(monkeypatch)
+        receipt_id, ledger_entry_id = _failed_receipt(await case.call("returned_error"))
+        attempt = await case.failed_attempt()
+        assert attempt.call_slot_reserved is True
+        assert attempt.dispatched_at is not None
+        assert await case.spent() == CALL_COST
+        assert await case.tool_calls() == 1
+
+        resolved = await case.operator_retry(receipt_id)
+        assert resolved["item"]["status"] == "resolved"
+        assert await case.spent() == Decimal("0")
+        assert await case.tool_calls() == 1
+
+        await case.sweep(attempt.attempt_id)
+        assert await case.spent() == Decimal("0")
+        assert await case.tool_calls() == 1
+        assert await case.refund_rows(ledger_entry_id) == 1
+
+        assert "error" not in await case.call("success")
+        assert await case.tool_calls() == 2
+        refused = await case.call("success")
+        assert "permit_max_calls_exceeded" in json.dumps(refused["error"])
+        assert await case.spent() == CALL_COST
     finally:
         get_service_registry().unregister_local(tool_name)

@@ -36,12 +36,10 @@ import-free, and the dependency list should remain a superset of both branches.
 ## Tests
 
 ```bash
-cd integrations/slack-hub
-python3 -m venv .venv
-.venv/bin/pip install -e '../../sdk/python' -e '.[dev]'
-.venv/bin/python -m pytest -q
-.venv/bin/ruff check src tests
+uv run --directory integrations/slack-hub --isolated --python 3.12 --extra dev python -m pytest tests -q
 ```
+
+`--with pytest` alone does not install httpx, so collection fails in `tests/hub`.
 
 Tests are fixtures only. They do not call Slack, Grok, or the AMW gateway.
 Test secrets use the `TEST-ONLY-` prefix and are rejected when `HUB_ENV=production`.

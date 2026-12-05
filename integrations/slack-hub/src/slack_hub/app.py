@@ -35,8 +35,9 @@ from slack_hub.providers.grok import GrokProvider
 from slack_hub.queue import DurableQueue, PostgresQueue
 from slack_hub.settings import HubSettings, assert_idempotency_key
 from slack_hub.slack.events import handle_event_callback
+from slack_hub.slack.interactions import handle_block_actions
 from slack_hub.slack.signature import secure_compare, verify_slack_signature
-from slack_hub.slack.transcript import FakeSlackTranscript, HttpSlackTranscript, SlackTranscript
+from slack_hub.slack.transcript import HttpSlackTranscript, SlackTranscript
 from slack_hub.tasks import append_worker_turn as write_worker_turn
 from slack_hub.tasks import (
     approve_task,
@@ -90,10 +91,9 @@ def build_deps(settings: HubSettings, *, clock: Clock | None = None) -> AppDeps:
         )
     else:
         provider = FakeProvider()
-    if settings.hub_env == "production":
-        transcript: SlackTranscript = HttpSlackTranscript(settings.slack_bot_token)
-    else:
-        transcript = FakeSlackTranscript()
+    # Tests pass FakeSlackTranscript on AppDeps. HUB_ENV must not select it.
+    # That class returns timestamps the product would store.
+    transcript: SlackTranscript = HttpSlackTranscript(settings.slack_bot_token)
     return AppDeps(
         settings=settings,
         session_factory=factory,
@@ -202,23 +202,22 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
         except HubError as exc:
             await _audit_signature(deps, exc)
             raise
-        # Slack sends interactions as form-urlencoded with a 'payload' field
-        from urllib.parse import parse_qs
-
-        body = await request.body()
-        parsed = parse_qs(body.decode("utf-8"))
-        payload_str = parsed.get("payload", [""])[0]
-        if not payload_str:
-            raise HubError("validation_error", detail="payload field is required")
-        import json
-
-        payload = json.loads(payload_str)
-        if not isinstance(payload, dict):
-            raise HubError("validation_error", detail="payload must be a JSON object")
-
-        # For now, acknowledge all interactions
-        # Block action values should contain only task_id for future implementation
-        return JSONResponse(status_code=200, content={"ok": True})
+        payload = _interaction_payload(raw)
+        if payload.get("type") != "block_actions":
+            return JSONResponse(
+                status_code=200, content={"ok": True, "ignored": "unsupported_type"}
+            )
+        async with deps.session_factory() as session:
+            async with session.begin():
+                body = await handle_block_actions(
+                    session,
+                    settings=deps.settings,
+                    queue=deps.queue,
+                    permits=deps.permits,
+                    clock=deps.clock,
+                    payload=payload,
+                )
+        return JSONResponse(status_code=200, content=body)
 
     @app.post("/slack/events")
     async def slack_events(request: Request) -> JSONResponse:
@@ -466,6 +465,27 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
         return JSONResponse(status_code=status, content=body)
 
     return app
+
+
+def _interaction_payload(raw: bytes) -> dict[str, Any]:
+    """Slack posts interactions as form data with one JSON ``payload`` field."""
+    import json
+    from urllib.parse import parse_qs
+
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise HubError("validation_error", detail="payload must be UTF-8") from exc
+    payload_str = parse_qs(text).get("payload", [""])[0]
+    if not payload_str:
+        raise HubError("validation_error", detail="payload field is required")
+    try:
+        payload = json.loads(payload_str)
+    except json.JSONDecodeError as exc:
+        raise HubError("validation_error", detail="payload is not valid JSON") from exc
+    if not isinstance(payload, dict):
+        raise HubError("validation_error", detail="payload must be a JSON object")
+    return payload
 
 
 def _require_admin(request: Request, expected: str) -> None:

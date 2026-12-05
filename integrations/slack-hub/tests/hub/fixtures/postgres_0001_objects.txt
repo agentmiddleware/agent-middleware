@@ -1,4 +1,5 @@
 tasks
+ck_tasks_task_id_uuid
 turns
 dispatches
 approvals

@@ -77,7 +77,7 @@ with the gateway's alembic_version table.
 orgs_allowlist is config, not a table (§8). Tables:
 
 tasks
-- task_id text PK (`task_<26 char ulid-like or uuid4 hex>`)
+- task_id text PK (hyphenated lowercase uuid4, 36 characters)
 - org_id text NOT NULL (Slack team_id of requester org)
 - channel_id text NOT NULL ; thread_ts text NULL (set when the root message is posted/bound)
 - requester_user_id text NOT NULL ; assigned_bot_id text NOT NULL (worker bot key)

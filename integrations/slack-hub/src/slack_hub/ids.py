@@ -14,6 +14,8 @@ import uuid
 
 _RECEIPT_ID = re.compile(r"^rcpt-[0-9a-f]{16}$")
 _DECISION_ID = re.compile(r"^pol-[0-9a-f]{16}$")
+# Button values and the tasks primary key. Hyphenated, lowercase, uuid4.
+_TASK_ID = re.compile(r"\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
 
 
 def new_id(prefix: str) -> str:
@@ -23,8 +25,15 @@ def new_id(prefix: str) -> str:
 
 
 def new_task_id() -> str:
-    """``task_`` plus a uuid4 hex (32 chars), which satisfies the id rule."""
-    return f"task_{uuid.uuid4().hex}"
+    """Hyphenated uuid4. This is the only task id shape the hub mints."""
+    return str(uuid.uuid4())
+
+
+def is_task_id(value: str | None) -> bool:
+    """True when ``value`` is a hyphenated lowercase uuid."""
+    if not value:
+        return False
+    return _TASK_ID.fullmatch(value) is not None
 
 
 def new_decision_id() -> str:

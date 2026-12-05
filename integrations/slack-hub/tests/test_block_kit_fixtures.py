@@ -40,8 +40,8 @@ FIXTURE_SCOPES = ["read:weather"]
 FIXTURE_PERMIT_ID = "perm_01fixture0001"
 FIXTURE_NONCE = "nc_01fixture0001"
 FIXTURE_EXPIRES_AT = "2026-12-03T20:00:00Z"
-FIXTURE_TASK_ID = "task_01fixture0001"
-FIXTURE_ACTION_TASK_ID = "00000000-0000-4000-8000-000000000001"
+FIXTURE_TASK_ID = "00000000-0000-4000-8000-000000000001"
+FIXTURE_ACTION_TASK_ID = FIXTURE_TASK_ID
 FIXTURE_APPROVER = "U0123456789"
 FIXTURE_RECEIPT_ID = "rcpt_01fixture0001"
 
@@ -173,8 +173,9 @@ def test_approval_action_ids_and_preview() -> None:
     )
     texts = collect_text_strings(payload)
     assert "Preview" in texts
-    assert any(t == "*Expires at*\n[link removed]" for t in texts)
-    assert all("2026-12-03T20:00:00Z" not in t for t in texts)
+    assert any(t == "*Action*\nweather.get" for t in texts)
+    assert any(t == "*Scope*\nread:weather" for t in texts)
+    assert any(t == "*Expires at*\n2026-12-03T20:00:00Z" for t in texts)
     actions = next(b for b in payload["blocks"] if b["type"] == "actions")
     ids = {el["action_id"] for el in actions["elements"]}
     assert ids == {"amw_hub_approve", "amw_hub_deny"}

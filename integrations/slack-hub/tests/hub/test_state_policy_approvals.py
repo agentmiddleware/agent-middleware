@@ -82,7 +82,7 @@ async def _seed(factory, state: str = "received") -> str:
     async with factory() as session:
         async with session.begin():
             task = Task(
-                task_id=f"task_{token}",
+                task_id=str(uuid.uuid4()),
                 org_id="T_TEST",
                 channel_id="C_CONNECT",
                 thread_ts=None,

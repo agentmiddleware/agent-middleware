@@ -67,6 +67,10 @@ class Task(Base):
     __tablename__ = "tasks"
     __table_args__ = (
         CheckConstraint(_in_clause("state", TASK_STATES), name="ck_tasks_state"),
+        CheckConstraint(
+            "length(task_id) = 36 AND task_id LIKE '________-____-____-____-____________'",
+            name="ck_tasks_task_id_uuid",
+        ),
         Index("ix_tasks_state", "state"),
         Index("ix_tasks_org_created", "org_id", "created_at"),
         Index(

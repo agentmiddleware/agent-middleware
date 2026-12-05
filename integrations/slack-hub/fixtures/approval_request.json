@@ -1,5 +1,5 @@
 {
-  "text": "Approval requested for [link removed] by agent-principal-1",
+  "text": "Approval requested for weather.get by agent-principal-1",
   "blocks": [
     { "type": "header", "text": { "type": "plain_text", "text": "Approval requested", "emoji": false } },
     { "type": "context", "elements": [ { "type": "mrkdwn", "text": "Preview" } ] },
@@ -7,10 +7,10 @@
       "type": "section",
       "fields": [
         { "type": "mrkdwn", "text": "*Requested by*\nagent-principal-1" },
-        { "type": "mrkdwn", "text": "*Action*\n[link removed]" },
+        { "type": "mrkdwn", "text": "*Action*\nweather.get" },
         { "type": "mrkdwn", "text": "*Permit ID*\nperm_01fixture0001" },
-        { "type": "mrkdwn", "text": "*Scope*\n[link removed]" },
-        { "type": "mrkdwn", "text": "*Expires at*\n[link removed]" },
+        { "type": "mrkdwn", "text": "*Scope*\nread:weather" },
+        { "type": "mrkdwn", "text": "*Expires at*\n2026-12-03T20:00:00Z" },
         { "type": "mrkdwn", "text": "*Approval nonce*\nnc_01fixture0001" }
       ]
     },

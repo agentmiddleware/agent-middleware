@@ -24,7 +24,7 @@ A button `value` carries only the hub `task_id`, and that id is a UUID. The valu
 
 ## Tenancy
 
-The tenancy key is `(slack_team_id, amw_tenant_id)`. `resolve_task_for_action(store, task_id, verified_team_id)` loads the task and rejects the action when the stored `slack_team_id` does not match the verified Slack team.
+The tenancy key is `(slack_team_id, amw_tenant_id)`. `resolve_task_for_action(store, task_id, verified_team_id, verified_tenant_id)` loads the task and rejects the action when the stored team or tenant does not match the verified Slack request.
 
 ## Columns / fields
 

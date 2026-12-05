@@ -72,6 +72,7 @@ class HubSettings(BaseSettings):
 
     ``HUB_ENV=production`` refuses secrets that start with ``TEST-ONLY-``,
     the fake provider, and a fallback base URL that is not HTTPS.
+    ``HUB_ENV`` does not select ``FakeSlackTranscript``.
     """
 
     model_config = SettingsConfigDict(env_file=None, extra="ignore", populate_by_name=True)

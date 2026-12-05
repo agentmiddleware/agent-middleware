@@ -59,6 +59,10 @@ def upgrade() -> None:
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
         sa.CheckConstraint(_in("state", _TASK_STATES), name="ck_tasks_state"),
+        sa.CheckConstraint(
+            "length(task_id) = 36 AND task_id LIKE '________-____-____-____-____________'",
+            name="ck_tasks_task_id_uuid",
+        ),
         sa.UniqueConstraint("idempotency_key", name="uq_tasks_idempotency_key"),
     )
     op.create_index("ix_tasks_state", "tasks", ["state"])

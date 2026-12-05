@@ -12,6 +12,7 @@ from slack_hub.block_limits import (
     FIELD_TEXT_MAX,
     SECTION_FIELDS_MAX,
 )
+from slack_hub.ids import is_task_id
 
 # Display text only. Button values stay a bare task UUID and are not redacted.
 _LINK_REMOVED = "[link removed]"
@@ -114,19 +115,18 @@ def _receipts_within_block_limit(
     return shown, len(receipt_ids) - len(shown)
 
 
-def _scope_text(scopes: list[str]) -> str:
-    if not scopes:
-        return "none"
-    return ", ".join(scopes)
-
-
-# Canonical task id. Button values are this UUID and nothing else.
-_TASK_UUID = re.compile(r"\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
+# Structured fields. These stay off the free-text allowlist: a dotted tool
+# name, a colon scope, and an ISO timestamp are not links.
+# Tool id: letter-led labels, dots allowed, no scheme, colon, or slash.
+_ACTION = re.compile(r"\A[a-z][a-z0-9_]{0,63}(?:\.[a-z][a-z0-9_]{0,63}){0,8}\Z")
+# Permit scope, one resource and one action. ``read:weather`` matches. A host
+# or a URL does not.
+_SCOPE = re.compile(r"\A[a-z][a-z0-9_]{0,63}:[a-z][a-z0-9_]{0,63}\Z")
+_EXPIRES_AT = re.compile(r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\Z")
 # Display ids. These stay off the free-text allowlist so a later character
 # filter cannot rewrite a matching id into a different one.
 _RECEIPT_ID = re.compile(r"\A(?:rcpt-[0-9a-f]{16}|rcpt_[0-9a-z]{4,64})\Z")
 _PERMIT_ID = re.compile(r"\A(?:permit-[0-9a-f]{16}|perm_[0-9a-z]{4,64}|pmt_[0-9a-z]{4,64})\Z")
-_PREFIXED_TASK_ID = re.compile(r"\Atask_[0-9a-z]{4,64}\Z")
 
 
 def _matching_id(value: str, pattern: re.Pattern[str]) -> str:
@@ -135,8 +135,23 @@ def _matching_id(value: str, pattern: re.Pattern[str]) -> str:
     return _LINK_REMOVED
 
 
+def _action_display(value: str) -> str:
+    return value if _ACTION.fullmatch(value) else _LINK_REMOVED
+
+
+def _scope_display(scopes: list[str]) -> str:
+    if not scopes:
+        return "none"
+    shown = [scope if _SCOPE.fullmatch(scope) else _LINK_REMOVED for scope in scopes]
+    return ", ".join(shown)
+
+
+def _expires_display(value: str) -> str:
+    return value if _EXPIRES_AT.fullmatch(value) else _LINK_REMOVED
+
+
 def _task_display(task_id: str) -> str:
-    if _TASK_UUID.fullmatch(task_id) or _PREFIXED_TASK_ID.fullmatch(task_id):
+    if is_task_id(task_id):
         return task_id
     return _LINK_REMOVED
 
@@ -149,7 +164,7 @@ def _permit_display(permit_id: str | None) -> str:
 
 def _action_value(task_id: str) -> str:
     """Return the hub task_id. Callers must not put permit data in a value."""
-    if not _TASK_UUID.fullmatch(task_id):
+    if not is_task_id(task_id):
         raise ValueError("action value must be a bare task_id UUID")
     return task_id
 
@@ -187,10 +202,10 @@ class TaskThreadUpdate:
 def build_approval_request(msg: ApprovalRequestMessage) -> dict[str, Any]:
     fields = [
         _field("Requested by", msg.requester),
-        _field("Action", msg.action),
+        _mrkdwn_field("Action", _action_display(msg.action)),
         _mrkdwn_field("Permit ID", _permit_display(msg.permit_id)),
-        _field("Scope", _scope_text(msg.scopes)),
-        _field("Expires at", msg.expires_at),
+        _mrkdwn_field("Scope", _scope_display(msg.scopes)),
+        _mrkdwn_field("Expires at", _expires_display(msg.expires_at)),
     ]
     if msg.nonce is not None:
         fields.append(_field("Approval nonce", msg.nonce))
@@ -225,7 +240,7 @@ def build_approval_request(msg: ApprovalRequestMessage) -> dict[str, Any]:
     ]
     return {
         "text": _fallback_text(
-            f"Approval requested for {_redact_display(msg.action)} "
+            f"Approval requested for {_action_display(msg.action)} "
             f"by {_redact_display(msg.requester)}"
         ),
         "blocks": blocks,
@@ -241,7 +256,7 @@ def build_task_thread_root(msg: TaskThreadRoot) -> dict[str, Any]:
                 _mrkdwn_field("Task ID", _task_display(msg.task_id)),
                 _field("Status", msg.status),
                 _field("Turn", str(msg.turn)),
-                _field("Action", msg.action),
+                _mrkdwn_field("Action", _action_display(msg.action)),
                 _mrkdwn_field("Permit ID", _permit_display(msg.permit_id)),
             ]
         ),

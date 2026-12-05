@@ -172,7 +172,7 @@ async def _awaiting_task(hub) -> str:
     async with hub.factory() as session:
         async with session.begin():
             task = Task(
-                task_id="task_waiting",
+                task_id="00000000-0000-4000-8000-0000000000cc",
                 org_id="T_TEST",
                 channel_id="C_CONNECT",
                 thread_ts="1700000000.000100",

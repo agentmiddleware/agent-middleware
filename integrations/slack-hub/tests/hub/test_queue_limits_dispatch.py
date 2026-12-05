@@ -5,6 +5,7 @@ from __future__ import annotations
 import random
 import sys
 import types
+import uuid
 from datetime import timedelta
 from decimal import Decimal
 
@@ -34,7 +35,7 @@ async def _queue_cases(queue, factory, clock: FrozenClock) -> None:
         async with factory() as session:
             async with session.begin():
                 task = Task(
-                    task_id=f"task_q_{suffix}",
+                    task_id=str(uuid.uuid4()),
                     org_id="T_TEST",
                     channel_id="C_CONNECT",
                     thread_ts=None,

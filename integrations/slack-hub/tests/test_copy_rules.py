@@ -13,8 +13,11 @@ from slack_hub.copy import lint_copy
     "text",
     [
         "Approval requested for weather.get by agent-principal-1",
-        "Task task_01fixture0001 opened, status pending_approval, turn 1",
-        "Task task_01fixture0001 update, status running, turn 2, receipt ID rcpt_01fixture0001",
+        "Task 00000000-0000-4000-8000-000000000001 opened, status pending_approval, turn 1",
+        (
+            "Task 00000000-0000-4000-8000-000000000001 update, "
+            "status running, turn 2, receipt ID rcpt_01fixture0001"
+        ),
         "*Requested by*\nagent-principal-1",
         "*Receipt ID*\nrcpt_01fixture0001",
         "agent-principal-1",

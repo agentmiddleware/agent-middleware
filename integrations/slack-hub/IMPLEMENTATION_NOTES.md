@@ -1,5 +1,7 @@
 # Implementation notes
 
+This directory is the host Slack hub service: Block Kit builders, the FastAPI app, migrations, and the dispatcher. It is not a message builder change on its own.
+
 Host-side Slack hub for Company A, built from `SPEC.md` on branch `amw/hub-slack-coordinator`. Nothing outside `integrations/slack-hub/` was edited. The Performance limiter worktree was not edited.
 
 ## What was built
@@ -22,14 +24,10 @@ A Python package `slack-hub-agent-middleware` under `src/slack_hub/`. It is a Fa
 Command:
 
 ```bash
-cd integrations/slack-hub
-python3 -m venv .venv
-.venv/bin/pip install -e '../../sdk/python' -e '.[dev]'
-.venv/bin/python -m pytest -q
-.venv/bin/ruff check src tests
+uv run --directory integrations/slack-hub --isolated --python 3.12 --extra dev python -m pytest tests -q
 ```
 
-Result of the last run: **31 passed, 0 failed, 0 skipped**. One warning: importing `b2a_sdk` warns that the package is deprecated. The spec names `b2a_sdk`, so the hub still imports it.
+`--with pytest` alone fails at collection because `tests/hub/conftest.py` imports httpx. Result of the last run of the command above: **120 passed**, 0 failed. Two warnings: FastAPI imports a deprecated OpenTelemetry logs module, and importing `b2a_sdk` warns that the package is deprecated. The spec names `b2a_sdk`, so the hub still imports it.
 
 `ruff check` and `ruff format --check` were clean for `src`, `tests`, and `migrations`.
 

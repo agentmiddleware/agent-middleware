@@ -41,6 +41,8 @@ def _approval(
     action: str = FIXTURE_ACTION,
     scopes: list[str] | None = None,
     permit_id: str | None = FIXTURE_PERMIT_ID,
+    expires_at: str = FIXTURE_EXPIRES_AT,
+    task_id: str = FIXTURE_TASK_ID,
 ) -> dict:
     return build_approval_request(
         ApprovalRequestMessage(
@@ -50,8 +52,8 @@ def _approval(
             permit_id=permit_id,
             request_id=request_id,
             nonce=nonce,
-            expires_at=FIXTURE_EXPIRES_AT,
-            task_id=FIXTURE_TASK_ID,
+            expires_at=expires_at,
+            task_id=task_id,
         )
     )
 
@@ -191,15 +193,45 @@ def test_plain_names_pass_unchanged(name: str) -> None:
     assert f"by {name}" in payload["text"]
 
 
-def test_action_label_with_a_dot_is_replaced() -> None:
+def test_action_scope_and_expiry_render_when_they_match() -> None:
+    """These three values contain ``.`` or ``:`` and must still be visible."""
+    from slack_hub.ids import new_task_id
+
+    task_id = new_task_id()
     payload = _approval(
         request_id=None,
         nonce=None,
-        action="weather.get",
-        scopes=["read_weather"],
+        action="payments.charge",
+        scopes=["read:weather", "files.example"],
+        task_id=task_id,
     )
-    assert f"*Action*\n{_LINK_REMOVED}" in _field_texts(payload)
-    assert "weather.get" not in json.dumps(payload)
+    texts = _field_texts(payload)
+    assert "*Action*\npayments.charge" in texts
+    assert "*Scope*\nread:weather, [link removed]" in texts
+    assert f"*Expires at*\n{FIXTURE_EXPIRES_AT}" in texts
+    assert "payments.charge" in payload["text"]
+    blob = json.dumps(payload)
+    assert "files.example" not in blob
+    actions = next(block for block in payload["blocks"] if block["type"] == "actions")
+    assert {element["value"] for element in actions["elements"]} == {task_id}
+
+
+def test_url_like_action_scope_and_expiry_are_removed() -> None:
+    payload = _approval(
+        request_id=None,
+        nonce=None,
+        action="https://192.0.2.1",
+        scopes=["printer:8080"],
+        expires_at="tomorrow at 8",
+    )
+    texts = _field_texts(payload)
+    assert f"*Action*\n{_LINK_REMOVED}" in texts
+    assert f"*Scope*\n{_LINK_REMOVED}" in texts
+    assert f"*Expires at*\n{_LINK_REMOVED}" in texts
+    blob = json.dumps(payload)
+    assert "192.0.2.1" not in blob
+    assert "printer:8080" not in blob
+    assert "tomorrow" not in blob
 
 
 def test_action_label_without_link_characters_is_unchanged() -> None:
@@ -240,7 +272,6 @@ def test_strict_ids_pass_through_unchanged() -> None:
     receipt_id = "rcpt-0123456789abcdef"
     permit_id = "permit-0123456789abcdef"
     task_id = "00000000-0000-4000-8000-000000000002"
-    prefixed = "task_01fixture0002"
     update = build_task_thread_update(
         TaskThreadUpdate(
             task_id=task_id,
@@ -255,16 +286,34 @@ def test_strict_ids_pass_through_unchanged() -> None:
     assert receipt_id in update["text"]
     root = build_task_thread_root(
         TaskThreadRoot(
-            task_id=prefixed,
+            task_id=task_id,
             action="read_weather",
             permit_id=permit_id,
             status="pending_approval",
             turn=1,
         )
     )
-    assert f"*Task ID*\n{prefixed}" in _field_texts(root)
+    assert f"*Task ID*\n{task_id}" in _field_texts(root)
     assert f"*Permit ID*\n{permit_id}" in _field_texts(root)
-    assert prefixed in root["text"]
+    assert task_id in root["text"]
+
+
+def test_prefixed_task_id_is_rejected() -> None:
+    """The old ``task_<32 hex>`` mint is not a button value or a display id."""
+    old_mint = "task_" + ("ab" * 16)
+    with pytest.raises(ValueError, match="task_id UUID"):
+        _approval(request_id=None, nonce=None, task_id=old_mint)
+    root = build_task_thread_root(
+        TaskThreadRoot(
+            task_id=old_mint,
+            action="read_weather",
+            permit_id=FIXTURE_PERMIT_ID,
+            status="pending_approval",
+            turn=1,
+        )
+    )
+    assert f"*Task ID*\n{_LINK_REMOVED}" in _field_texts(root)
+    assert old_mint not in json.dumps(root)
 
 
 def test_ids_outside_their_pattern_are_not_rewritten_by_the_allowlist() -> None:

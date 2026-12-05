@@ -22,6 +22,11 @@ This repository starts with a fresh history. Releases are listed here once tagge
   debit and without a receipt; `gateway/scripts/stress_test_live.py` accepts
   that refusal as well as the older zero-credit receipt. `jsonschema` is now
   a declared dependency (it was already installed through `mcp`).
+- Tool registry (Preview): operators can declare `honors_idempotency_key` and
+  `status_endpoint` via `register_local` / `register_upstream`.
+  `honors_idempotency_key` is metadata only for now and does not change
+  dispatch, keying, or receipt ID behavior. A declared `status_endpoint`
+  with no registered lookup is inert.
 - Receipts: additive signed fields `permit_digest`, `approval_digest`,
   `counterparty`, `sequence` (per-permit, from 0 when a caller opts in; left
   unset otherwise), and `prev_receipt_digest` (omitted at sequence 0). Digests

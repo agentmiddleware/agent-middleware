@@ -8,7 +8,7 @@ gateway, without reading the gateway's code.
 
 | Document | What it covers |
 |---|---|
-| [`permit-v0.1.md`](permit-v0.1.md) | The scoped, signed authority the gateway signs. Operators can request one, and `POST /mcp` can auto-mint a single-tool permit for a wallet-scoped key with no permit id. The gateway does not verify a signed agent origin before permit evaluation |
+| [`permit-v0.1.md`](permit-v0.1.md) | The scoped, signed authority an operator issues to an agent |
 | [`receipt-v0.1.md`](receipt-v0.1.md) | The signed record of one governed tool call, and replay rules |
 | [`key-set-v0.1.md`](key-set-v0.1.md) | How verification keys are published, rotated, and disabled |
 | [`test-vectors/`](test-vectors/) | Signed receipt and permit bundles plus tampered variants, with expected verifier results |

@@ -614,40 +614,52 @@ app = FastAPI(
 )
 
 
-def custom_openapi():
-    """Customize OpenAPI schema with security defaults.
+_OPENAPI_HTTP_METHODS = frozenset(
+    {"get", "put", "post", "delete", "options", "head", "patch", "trace"}
+)
 
-    Adds a default security requirement (API key or Bearer token) for all
-    endpoints except those explicitly marked as public (discovery endpoints).
-    This is a spec-level change only and does not alter runtime behavior.
+
+def _opt_out_operations_without_security(schema: dict[str, Any]) -> None:
+    """Give public operations an explicit empty security requirement.
+
+    A missing operation ``security`` field inherits the document default.
+    Routes that declare no security are public. Stamp ``[]`` on them before
+    the default is added so discovery, health, and key bootstrap stay
+    unauthenticated in the spec. Runtime authentication is unchanged.
+    """
+    for path_item in schema.get("paths", {}).values():
+        if not isinstance(path_item, dict):
+            continue
+        for method, operation in path_item.items():
+            if method not in _OPENAPI_HTTP_METHODS or not isinstance(operation, dict):
+                continue
+            if "security" not in operation:
+                operation["security"] = []
+
+
+def custom_openapi():
+    """Customize OpenAPI schema with a default security requirement.
+
+    Protected operations already declare API key or Bearer security. Public
+    operations receive an empty requirement so they do not inherit the
+    document default. Spec only; runtime authentication is unchanged.
     """
     if app.openapi_schema:
         return app.openapi_schema
 
-    from fastapi.openapi.utils import get_openapi
-
-    openapi_schema = get_openapi(
-        title=app.title,
-        version=app.version,
-        description=app.description,
-        routes=app.routes,
-        servers=app.servers,
-        license_info=app.license_info,
-        contact=app.contact,
-        terms_of_service=app.terms_of_service,
-    )
-
-    # Add default security requirement (per-endpoint overrides already win)
+    # The saved callable is FastAPI.openapi, captured before this replacement,
+    # so every app field (version, tags, webhooks, external docs) is included.
+    openapi_schema = _default_openapi()
+    _opt_out_operations_without_security(openapi_schema)
     if "security" not in openapi_schema:
         openapi_schema["security"] = [
             {"APIKeyHeader": []},
             {"HTTPBearer": []},
         ]
-
-    app.openapi_schema = openapi_schema
-    return app.openapi_schema
+    return openapi_schema
 
 
+_default_openapi = app.openapi
 app.openapi = custom_openapi  # type: ignore[method-assign]
 
 # --- Middleware Stack ---

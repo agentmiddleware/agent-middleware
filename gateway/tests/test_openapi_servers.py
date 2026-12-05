@@ -35,6 +35,17 @@ def test_explicit_public_url_alone_in_production():
     assert _urls(servers) == ["https://gateway.example-buyer.com"]
 
 
+# Document-level security is the default for protected operations. These routes
+# stay public at runtime and must opt out with an empty requirement, or clients
+# generated from the spec will send credentials they do not have.
+_PUBLIC_OPERATIONS = (
+    ("/.well-known/agent.json", "get"),
+    ("/llms.txt", "get"),
+    ("/mcp/tools.json", "get"),
+    ("/health", "get"),
+)
+
+
 async def test_openapi_json_endpoint_returns_200(clean_database):
     """Verify GET /openapi.json succeeds without RecursionError."""
     client = TestClient(app)
@@ -48,3 +59,8 @@ async def test_openapi_json_endpoint_returns_200(clean_database):
         {"APIKeyHeader": []},
         {"HTTPBearer": []},
     ]
+    for path, method in _PUBLIC_OPERATIONS:
+        operation = schema["paths"][path][method]
+        assert operation.get("security") == [], path
+    sponsor = schema["paths"]["/v1/billing/wallets/sponsor"]["post"]
+    assert sponsor["security"]

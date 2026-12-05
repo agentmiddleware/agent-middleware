@@ -44,6 +44,11 @@ from tests.support.golden_regen import require_golden_regen_ack
 from tests.test_trust_helpers import create_tool_permit, provision_agent_wallet
 
 GOLDEN_DIR = Path(__file__).parent / "fixtures" / "receipt_signing_golden"
+# Not published in spec/test-vectors until an RFC accepts the member.
+# generate.py publishes every file in GOLDEN_DIR.
+FORWARDED_KEY_GOLDEN = (
+    Path(__file__).parent / "fixtures" / "receipt_signing_forwarded_key"
+)
 # Fixed 32-byte seed; NOT a production key. Exists only to make the
 # signature pin deterministic.
 _TEST_SEED = bytes(range(32))
@@ -172,6 +177,11 @@ CASES = {
 }
 
 
+def _golden_path(name: str) -> Path:
+    directory = FORWARDED_KEY_GOLDEN if name == "success_forwarded_key" else GOLDEN_DIR
+    return directory / f"{name}.json"
+
+
 def _signing_input(name: str) -> str:
     model, include_linkage = CASES[name]
     payload = ReceiptService._verification_payload(
@@ -189,7 +199,7 @@ def _signature_b64(signing_input: str) -> str:
 def test_receipt_signing_input_is_byte_stable(name: str) -> None:
     signing_input = _signing_input(name)
     signature = _signature_b64(signing_input)
-    golden_path = GOLDEN_DIR / f"{name}.json"
+    golden_path = _golden_path(name)
     actual = {
         "signing_input": signing_input,
         "signing_input_sha256": sha256_hex(signing_input),
@@ -197,7 +207,7 @@ def test_receipt_signing_input_is_byte_stable(name: str) -> None:
     }
 
     if require_golden_regen_ack("UPDATE_RECEIPT_GOLDEN"):
-        GOLDEN_DIR.mkdir(parents=True, exist_ok=True)
+        golden_path.parent.mkdir(parents=True, exist_ok=True)
         golden_path.write_text(json.dumps(actual, indent=2, sort_keys=True) + "\n")
         pytest.skip(f"golden regenerated: {golden_path}")
 
@@ -218,8 +228,11 @@ def test_golden_fixtures_match_cases() -> None:
     The #443 squash onto main kept the approval JSON files and dropped the
     test cases that read them. This assertion fails that class of merge.
     """
-    fixture_names = {path.stem for path in GOLDEN_DIR.glob("*.json")}
-    assert fixture_names == set(CASES)
+    published = {path.stem for path in GOLDEN_DIR.glob("*.json")}
+    held = {path.stem for path in FORWARDED_KEY_GOLDEN.glob("*.json")}
+    assert published.isdisjoint(held)
+    assert held == {"success_forwarded_key"}
+    assert published | held == set(CASES)
 
 
 def test_payload_hash_is_over_payload_without_itself() -> None:

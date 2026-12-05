@@ -38,7 +38,7 @@ paths = [
 description = "Fake keys in test files and generated test vectors (generic-api-key only)"
 targetRules = ["generic-api-key"]
 paths = [
-  '''(?:^|/)(?:gateway/tests/|spec/test-vectors/|sdk/python/tests/|sdk/typescript/test/|integrations/[^/]+/tests/|spec/forwarded-key-v1/)''',
+  '''(?:^|/)(?:gateway/tests/|spec/test-vectors/|sdk/python/tests/|sdk/typescript/test/|integrations/[^/]+/tests/)''',
 ]
 
 [[allowlists]]

@@ -110,7 +110,6 @@ RECEIPT_ADDITIVE = {
     "counterparty",
     "sequence",
     "prev_receipt_digest",
-    "forwarded_idempotency_key_hash",
     "constraints_evaluated",
     "action_contract_version",
     "action_payload_hash",
@@ -466,6 +465,17 @@ class TestReceiptVectors:
             assert re.fullmatch(r"\d+(\.\d+)?", payload["credits_charged"])
             datetime.fromisoformat(payload["created_at"])
             assert payload["kid"] == case["bundle"]["kid"] == TEST_KID
+
+    def test_forwarded_key_is_not_in_the_receipt_spec(self):
+        # CONTRIBUTING.md: normative spec changes wait for an RFC decision.
+        # The gateway signs the member. The protocol documents do not name it.
+        text = (SPEC / "receipt-v0.1.md").read_text()
+        assert "forwarded_idempotency_key_hash" not in text
+        assert not (SPEC / "forwarded-key-v1").exists()
+        _, cases = self._load()
+        for case in cases:
+            signing = case.get("bundle", {}).get("signing_input", "")
+            assert "forwarded_idempotency_key_hash" not in signing, case["name"]
 
     def test_vectors_cover_every_gateway_golden_fixture(self):
         _, cases = self._load()

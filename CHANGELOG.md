@@ -10,7 +10,8 @@ This repository starts with a fresh history. Releases are listed here once tagge
   calls still forward their `act1-` native key unchanged. Receipts for
   dispatched calls sign additive `forwarded_idempotency_key_hash` (SHA-256
   of the exact forwarded string); the raw and forwarded keys are never
-  stored on the receipt. Spec: `spec/forwarded-key-v1/`. Migration 058.
+  stored on the receipt. The receipt spec does not name this member yet.
+  Migration 058.
 - Receipts: additive signed fields `permit_digest`, `approval_digest`,
   `counterparty`, `sequence` (per-permit, from 0 when a caller opts in; left
   unset otherwise), and `prev_receipt_digest` (omitted at sequence 0). Digests

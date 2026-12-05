@@ -47,8 +47,15 @@ from tests.test_mcp_upstream_governed import (
 from tests.test_trust_helpers import create_tool_permit, provision_agent_wallet
 
 ROOT = Path(__file__).resolve().parents[2]
-VECTORS = ROOT / "spec" / "forwarded-key-v1" / "vectors.json"
-BACKCOMPAT = ROOT / "spec" / "forwarded-key-v1" / "backcompat-37618e04.json"
+VECTORS = ROOT / "gateway" / "tests" / "fixtures" / "forwarded_key_v1" / "vectors.json"
+BACKCOMPAT = (
+    ROOT
+    / "gateway"
+    / "tests"
+    / "fixtures"
+    / "forwarded_key_v1"
+    / "backcompat-37618e04.json"
+)
 
 
 @pytest.fixture

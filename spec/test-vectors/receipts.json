@@ -254,69 +254,6 @@
       "expect": "unknown_key"
     },
     {
-      "name": "success_forwarded_key.valid",
-      "bundle": {
-        "receipt_id": "rcpt_golden_0007",
-        "kid": "sk_golden_0001",
-        "alg": "Ed25519",
-        "canonicalization": "awi-canonical-json/1",
-        "signing_input": "{\"alg\":\"Ed25519\",\"audit_event_id\":\"aud_golden_0001\",\"counterparty\":\"partner.example\",\"created_at\":\"2026-09-16T12:30:00+00:00\",\"credits_authorized\":\"2.5\",\"credits_charged\":\"2.5\",\"dispatch_attempt_id\":\"disp_golden_0001\",\"forwarded_idempotency_key_hash\":\"0b8aa25c183cf2082c57a02174966c93425392e6f1ecc784b7b90618e1aeacc7\",\"idempotency_record_id\":\"idem_golden_0001\",\"key_id\":\"key_golden_0001\",\"kid\":\"sk_golden_0001\",\"ledger_entry_id\":\"led_golden_0001\",\"outcome\":\"success\",\"payload_hash\":\"e4a78033aca665fdde92dc9865df58d5cc0e9db1ce71ac92f67d97b2e24084e4\",\"permit_digest\":\"d9b3c6d71c4ad21500425f018e7393200cd53bcfb1e9e9b520d549839181d62e\",\"permit_id\":\"pmt_golden_0001\",\"receipt_id\":\"rcpt_golden_0007\",\"request_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"response_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"sequence\":0,\"tool\":\"golden-path-echo\",\"wallet_id\":\"agt-golden-subject\"}",
-        "signature": "6FVzVsKQi8rilqvYEtY9bRkpuJEAykhxc3YO74oMnfRe6v58DFvUnFBkssRGEg+qUC9NP7oPV/tzI82ym9BjBQ=="
-      },
-      "expect": "verified"
-    },
-    {
-      "name": "success_forwarded_key.bad_signature",
-      "bundle": {
-        "receipt_id": "rcpt_golden_0007",
-        "kid": "sk_golden_0001",
-        "alg": "Ed25519",
-        "canonicalization": "awi-canonical-json/1",
-        "signing_input": "{\"alg\":\"Ed25519\",\"audit_event_id\":\"aud_golden_0001\",\"counterparty\":\"partner.example\",\"created_at\":\"2026-09-16T12:30:00+00:00\",\"credits_authorized\":\"2.5\",\"credits_charged\":\"2.5\",\"dispatch_attempt_id\":\"disp_golden_0001\",\"forwarded_idempotency_key_hash\":\"0b8aa25c183cf2082c57a02174966c93425392e6f1ecc784b7b90618e1aeacc7\",\"idempotency_record_id\":\"idem_golden_0001\",\"key_id\":\"key_golden_0001\",\"kid\":\"sk_golden_0001\",\"ledger_entry_id\":\"led_golden_0001\",\"outcome\":\"success\",\"payload_hash\":\"e4a78033aca665fdde92dc9865df58d5cc0e9db1ce71ac92f67d97b2e24084e4\",\"permit_digest\":\"d9b3c6d71c4ad21500425f018e7393200cd53bcfb1e9e9b520d549839181d62e\",\"permit_id\":\"pmt_golden_0001\",\"receipt_id\":\"rcpt_golden_0007\",\"request_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"response_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"sequence\":0,\"tool\":\"golden-path-echo\",\"wallet_id\":\"agt-golden-subject\"}",
-        "signature": "6VVzVsKQi8rilqvYEtY9bRkpuJEAykhxc3YO74oMnfRe6v58DFvUnFBkssRGEg+qUC9NP7oPV/tzI82ym9BjBQ=="
-      },
-      "expect": "invalid"
-    },
-    {
-      "name": "success_forwarded_key.tampered_payload",
-      "bundle": {
-        "receipt_id": "rcpt_golden_0007",
-        "kid": "sk_golden_0001",
-        "alg": "Ed25519",
-        "canonicalization": "awi-canonical-json/1",
-        "signing_input": "{\"alg\":\"Ed25519\",\"audit_event_id\":\"aud_golden_0001\",\"counterparty\":\"partner.example\",\"created_at\":\"2026-09-16T12:30:00+00:00\",\"credits_authorized\":\"2.5\",\"credits_charged\":\"2.5\",\"dispatch_attempt_id\":\"disp_golden_0001\",\"forwarded_idempotency_key_hash\":\"0b8aa25c183cf2082c57a02174966c93425392e6f1ecc784b7b90618e1aeacc7\",\"idempotency_record_id\":\"idem_golden_0001\",\"key_id\":\"key_golden_0001\",\"kid\":\"sk_golden_0001\",\"ledger_entry_id\":\"led_golden_0001\",\"outcome\":\"xsuccess\",\"payload_hash\":\"e4a78033aca665fdde92dc9865df58d5cc0e9db1ce71ac92f67d97b2e24084e4\",\"permit_digest\":\"d9b3c6d71c4ad21500425f018e7393200cd53bcfb1e9e9b520d549839181d62e\",\"permit_id\":\"pmt_golden_0001\",\"receipt_id\":\"rcpt_golden_0007\",\"request_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"response_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"sequence\":0,\"tool\":\"golden-path-echo\",\"wallet_id\":\"agt-golden-subject\"}",
-        "signature": "6FVzVsKQi8rilqvYEtY9bRkpuJEAykhxc3YO74oMnfRe6v58DFvUnFBkssRGEg+qUC9NP7oPV/tzI82ym9BjBQ=="
-      },
-      "expect": "invalid"
-    },
-    {
-      "name": "success_forwarded_key.envelope_receipt_id_mismatch",
-      "bundle": {
-        "receipt_id": "rcpt_not_the_signed_one",
-        "kid": "sk_golden_0001",
-        "alg": "Ed25519",
-        "canonicalization": "awi-canonical-json/1",
-        "signing_input": "{\"alg\":\"Ed25519\",\"audit_event_id\":\"aud_golden_0001\",\"counterparty\":\"partner.example\",\"created_at\":\"2026-09-16T12:30:00+00:00\",\"credits_authorized\":\"2.5\",\"credits_charged\":\"2.5\",\"dispatch_attempt_id\":\"disp_golden_0001\",\"forwarded_idempotency_key_hash\":\"0b8aa25c183cf2082c57a02174966c93425392e6f1ecc784b7b90618e1aeacc7\",\"idempotency_record_id\":\"idem_golden_0001\",\"key_id\":\"key_golden_0001\",\"kid\":\"sk_golden_0001\",\"ledger_entry_id\":\"led_golden_0001\",\"outcome\":\"success\",\"payload_hash\":\"e4a78033aca665fdde92dc9865df58d5cc0e9db1ce71ac92f67d97b2e24084e4\",\"permit_digest\":\"d9b3c6d71c4ad21500425f018e7393200cd53bcfb1e9e9b520d549839181d62e\",\"permit_id\":\"pmt_golden_0001\",\"receipt_id\":\"rcpt_golden_0007\",\"request_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"response_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"sequence\":0,\"tool\":\"golden-path-echo\",\"wallet_id\":\"agt-golden-subject\"}",
-        "signature": "6FVzVsKQi8rilqvYEtY9bRkpuJEAykhxc3YO74oMnfRe6v58DFvUnFBkssRGEg+qUC9NP7oPV/tzI82ym9BjBQ=="
-      },
-      "expect": "mismatch"
-    },
-    {
-      "name": "success_forwarded_key.unknown_key",
-      "bundle": {
-        "receipt_id": "rcpt_golden_0007",
-        "kid": "sk_golden_0001",
-        "alg": "Ed25519",
-        "canonicalization": "awi-canonical-json/1",
-        "signing_input": "{\"alg\":\"Ed25519\",\"audit_event_id\":\"aud_golden_0001\",\"counterparty\":\"partner.example\",\"created_at\":\"2026-09-16T12:30:00+00:00\",\"credits_authorized\":\"2.5\",\"credits_charged\":\"2.5\",\"dispatch_attempt_id\":\"disp_golden_0001\",\"forwarded_idempotency_key_hash\":\"0b8aa25c183cf2082c57a02174966c93425392e6f1ecc784b7b90618e1aeacc7\",\"idempotency_record_id\":\"idem_golden_0001\",\"key_id\":\"key_golden_0001\",\"kid\":\"sk_golden_0001\",\"ledger_entry_id\":\"led_golden_0001\",\"outcome\":\"success\",\"payload_hash\":\"e4a78033aca665fdde92dc9865df58d5cc0e9db1ce71ac92f67d97b2e24084e4\",\"permit_digest\":\"d9b3c6d71c4ad21500425f018e7393200cd53bcfb1e9e9b520d549839181d62e\",\"permit_id\":\"pmt_golden_0001\",\"receipt_id\":\"rcpt_golden_0007\",\"request_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"response_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"sequence\":0,\"tool\":\"golden-path-echo\",\"wallet_id\":\"agt-golden-subject\"}",
-        "signature": "6FVzVsKQi8rilqvYEtY9bRkpuJEAykhxc3YO74oMnfRe6v58DFvUnFBkssRGEg+qUC9NP7oPV/tzI82ym9BjBQ=="
-      },
-      "keys": {
-        "keys": []
-      },
-      "expect": "unknown_key"
-    },
-    {
       "name": "success_legacy.valid",
       "bundle": {
         "receipt_id": "rcpt_golden_0001",

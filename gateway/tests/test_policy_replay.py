@@ -50,7 +50,6 @@ SPEC_KEYS = Path(__file__).resolve().parents[2] / "spec" / "test-vectors" / "key
 NO_APPROVAL_SUCCESSES = {
     "success_action_v1.json",
     "success_enforcement_build.json",
-    "success_forwarded_key.json",
     "success_legacy.json",
     "success_linked.json",
     "success_permissive.json",

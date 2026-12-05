@@ -1,10 +1,13 @@
 """Audit chain attribution for wallet denials and permit_required digests.
 
 Caller A must not append ``wallet_access_denied`` onto wallet B's chain.
-``permit_required`` stores a keyed digest of the idempotency key. Each of
-those refusals leaves one ``mcp.invoke`` audit event and no receipt.
-``mcp.preperm_reject`` is not on this tree (it is added by an open pull
-request); these tests assert that event is absent.
+That holds for MCP ``mcp.invoke`` and for governed billing
+(``record_governed_action``). A caller with no wallet appends the denial
+to the gateway stream (empty wallet key). ``permit_required`` stores a
+keyed digest of the idempotency key. Each MCP refusal leaves one
+``mcp.invoke`` audit event and no receipt. ``mcp.preperm_reject`` is not
+on this tree (it is added by an open pull request); these tests assert
+that event is absent.
 """
 
 from __future__ import annotations
@@ -27,6 +30,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select
 
 from app.audit.idempotency_digest import idempotency_key_audit_digest
+from app.core.auth import AuthContext
 from app.db.database import get_session_factory
 from app.db.models import (
     AuditChainHeadModel,
@@ -37,6 +41,7 @@ from app.main import app
 from app.routers import mcp as mcp_router
 from app.schemas.billing import ServiceCategory
 from app.services.api_key_service import pepper_for_keyed_digest
+from app.services.governance import record_governed_action
 from app.services.service_registry import get_service_registry
 from app.services.signing_keys import get_signing_key_service
 from tests.test_trust_helpers import provision_agent_wallet
@@ -150,6 +155,34 @@ async def _events_for_request(request_id: str) -> list[_AuditRow]:
         ]
 
 
+async def _record_billing_wallet_denial(
+    *,
+    auth: AuthContext,
+    requested_wallet_id: str,
+    request_id: str,
+) -> None:
+    """Same arguments the billing router passes for a denied charge."""
+    await record_governed_action(
+        event="billing.charge",
+        auth=auth,
+        wallet_id=requested_wallet_id,
+        target="billing",
+        endpoint="/v1/billing/charge",
+        request_id=request_id,
+        allowed=False,
+        reason="wallet_access_denied",
+        ok=False,
+        error="wallet_access_denied",
+    )
+
+
+def _assert_chain_advanced(before: int | None, after: int | None) -> None:
+    if before is None:
+        assert after == 1
+    else:
+        assert after == before + 1
+
+
 async def _receipt_count(tool_name: str) -> int:
     factory = get_session_factory()
     async with factory() as session:
@@ -195,11 +228,7 @@ async def test_caller_cannot_append_wallet_access_denied_to_other_chain(
     assert not isinstance(data, dict) or "receipt" not in data
 
     assert await _chain_seq(victim_wallet_id) == victim_before
-    caller_after = await _chain_seq(caller_wallet_id)
-    if caller_before is None:
-        assert caller_after == 1
-    else:
-        assert caller_after == caller_before + 1
+    _assert_chain_advanced(caller_before, await _chain_seq(caller_wallet_id))
 
     events = await _events_for_request(request_id)
     assert len(events) == 1
@@ -214,6 +243,73 @@ async def test_caller_cannot_append_wallet_access_denied_to_other_chain(
     assert await _receipt_count(tool_name) == 0
     preperm = [row for row in events if row.event == "mcp.preperm_reject"]
     assert preperm == []
+
+
+@pytest.mark.anyio
+async def test_governed_billing_denial_chains_to_caller_not_requested_wallet(
+    client, clean_database
+):
+    """A billing denial must extend caller A's chain, not wallet B's."""
+    caller = await provision_agent_wallet(client)
+    victim = await provision_agent_wallet(client)
+    caller_wallet_id = caller["agent_wallet_id"]
+    victim_wallet_id = victim["agent_wallet_id"]
+    request_id = f"bill-deny-{uuid.uuid4().hex}"
+    caller_before = await _chain_seq(caller_wallet_id)
+    victim_before = await _chain_seq(victim_wallet_id)
+
+    await _record_billing_wallet_denial(
+        auth=AuthContext(
+            source="db",
+            raw_key="runtime-key",
+            key_id=caller["key_id"],
+            wallet_id=caller_wallet_id,
+        ),
+        requested_wallet_id=victim_wallet_id,
+        request_id=request_id,
+    )
+
+    assert await _chain_seq(victim_wallet_id) == victim_before
+    _assert_chain_advanced(caller_before, await _chain_seq(caller_wallet_id))
+
+    events = await _events_for_request(request_id)
+    assert len(events) == 1
+    event = events[0]
+    assert event.event == "billing.charge"
+    assert event.error == "wallet_access_denied"
+    assert event.wallet_id == caller_wallet_id
+    metadata = json.loads(event.metadata_json or "{}")
+    assert metadata["requested_wallet_id"] == victim_wallet_id
+
+
+@pytest.mark.anyio
+async def test_governed_billing_denial_without_caller_wallet_uses_gateway_stream(
+    client, clean_database
+):
+    """A caller with no wallet appends the denial to the empty-key chain."""
+    victim = await provision_agent_wallet(client)
+    victim_wallet_id = victim["agent_wallet_id"]
+    request_id = f"bill-gateway-{uuid.uuid4().hex}"
+    victim_before = await _chain_seq(victim_wallet_id)
+    gateway_before = await _chain_seq("")
+
+    await _record_billing_wallet_denial(
+        auth=AuthContext(source="db", raw_key="runtime-key", wallet_id=None),
+        requested_wallet_id=victim_wallet_id,
+        request_id=request_id,
+    )
+
+    assert await _chain_seq(victim_wallet_id) == victim_before
+    _assert_chain_advanced(gateway_before, await _chain_seq(""))
+
+    events = await _events_for_request(request_id)
+    assert len(events) == 1
+    event = events[0]
+    assert event.event == "billing.charge"
+    assert event.error == "wallet_access_denied"
+    assert event.wallet_id == ""
+    metadata = json.loads(event.metadata_json or "{}")
+    assert metadata["requested_wallet_id"] == victim_wallet_id
 
 
 @pytest.mark.anyio

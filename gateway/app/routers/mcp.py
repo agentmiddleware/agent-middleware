@@ -1596,6 +1596,29 @@ async def _deny_tool_outside_permit(
     raise ToolPermissionDenied(reason, receipt=receipt_payload, details=details)
 
 
+async def _audit_missing_idempotency_key(
+    *,
+    auth: AuthContext,
+    transport: str,
+    endpoint: str,
+    request_id: str | None,
+) -> None:
+    """Durable ``request_shape`` event for a missing required idempotency key.
+
+    An invalid supplied key is refused earlier by ``_shape_reject``. An absent
+    or JSON-null key passes that check and is refused here. The caller's
+    response is unchanged when the audit write fails.
+    """
+    await record_preperm_reject(
+        reason_code="idempotency_key_required",
+        reject_stage="request_shape",
+        auth=auth,
+        transport=transport,
+        endpoint=endpoint,
+        request_id=request_id,
+    )
+
+
 async def _execute_registered_tool_inner(
     *,
     tool_name: str,
@@ -1838,6 +1861,12 @@ async def _execute_registered_tool_inner(
 
     if action_identity is None:
         if governed_call and permit_id and not idempotency_key:
+            await _audit_missing_idempotency_key(
+                auth=auth,
+                transport=transport,
+                endpoint=endpoint,
+                request_id=request_id,
+            )
             await _audit_mcp_invocation(
                 effects_committed=False,
                 decision=tenant_decision,
@@ -5232,6 +5261,12 @@ async def _maybe_mint_demo_permit(request: GovernedRequest) -> str | None:
             # No deterministic retry slot and no client key: refuse rather
             # than mint a random per-attempt key that would let a retry
             # dispatch and bill twice (SEL-498 / #208).
+            await _audit_missing_idempotency_key(
+                auth=request.auth,
+                transport=request.transport,
+                endpoint=request.endpoint,
+                request_id=request.request_id,
+            )
             raise ValueError("idempotency_key_required")
         else:
             permit_id = await _mint_auto_permit(

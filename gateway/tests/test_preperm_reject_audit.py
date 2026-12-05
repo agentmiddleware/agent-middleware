@@ -7,6 +7,7 @@ Uses the default SQLite test DB; no Postgres required.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import logging
 from decimal import Decimal
@@ -44,7 +45,7 @@ from app.services.preperm_reject_audit import (
 from app.services.service_registry import get_service_registry
 from app.services.signing_keys import get_signing_key_service
 from fastapi import HTTPException
-from tests.test_trust_helpers import provision_agent_wallet
+from tests.test_trust_helpers import create_tool_permit, provision_agent_wallet
 
 # Obviously fake fixture secrets for the secrets-scan assertions (RFC 5737 /
 # documentation-style placeholders, not product data).
@@ -700,3 +701,210 @@ async def test_22_flag_off_identical_to_base(
     assert shape.status_code == 400
     assert shape.json()["detail"] == "Invalid JSON"
     assert await _count_events("mcp.preperm_reject") == 0
+
+
+def _audit_request_id_digest(request_id: str) -> str:
+    """The audit-only stand-in for an id the VARCHAR(100) column cannot store."""
+    return "sha256:" + hashlib.sha256(request_id.encode("utf-8")).hexdigest()
+
+
+@pytest.mark.anyio
+async def test_oversized_jsonrpc_id_is_digested_and_response_id_kept(
+    client, clean_database, preperm_flags
+):
+    """A 101-character id must not drop the durable rejection row.
+
+    ``control_plane_audit_events.request_id`` is VARCHAR(100). PostgreSQL
+    rejects the insert; the helper swallows that error. The JSON-RPC response
+    still echoes the caller's id.
+    """
+    provisioned = await provision_agent_wallet(client)
+    long_id = "a" * 101
+    resp = await client.post(
+        "/mcp/messages",
+        json={
+            "jsonrpc": "1.0",
+            "id": long_id,
+            "method": "tools/list",
+            "params": {},
+        },
+        headers=provisioned["agent_headers"],
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["id"] == long_id
+    assert body["error"]["code"] == -32600
+    rows = await _load_preperm_rows()
+    assert len(rows) == 1
+    stored = rows[0].request_id
+    assert stored == _audit_request_id_digest(long_id)
+    assert stored is not None
+    assert len(stored) <= 100
+    assert "\x00" not in stored
+    assert long_id not in (rows[0].metadata_json or "")
+
+
+@pytest.mark.anyio
+async def test_nul_jsonrpc_id_is_digested_and_response_id_kept(
+    client, clean_database, preperm_flags
+):
+    """An embedded NUL must not drop the durable rejection row.
+
+    PostgreSQL rejects NUL in a string column. The response still echoes it.
+    """
+    provisioned = await provision_agent_wallet(client)
+    nul_id = "pre\x00perm"
+    resp = await client.post(
+        "/mcp/messages",
+        json={
+            "jsonrpc": "1.0",
+            "id": nul_id,
+            "method": "tools/list",
+            "params": {},
+        },
+        headers=provisioned["agent_headers"],
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["id"] == nul_id
+    rows = await _load_preperm_rows()
+    assert len(rows) == 1
+    stored = rows[0].request_id
+    assert stored == _audit_request_id_digest(nul_id)
+    assert stored is not None
+    assert "\x00" not in stored
+    assert "\x00" not in (rows[0].metadata_json or "")
+
+
+@pytest.mark.anyio
+async def test_hundred_char_jsonrpc_id_is_stored_unchanged(
+    client, clean_database, preperm_flags
+):
+    provisioned = await provision_agent_wallet(client)
+    exact_id = "b" * 100
+    resp = await client.post(
+        "/mcp/messages",
+        json={
+            "jsonrpc": "1.0",
+            "id": exact_id,
+            "method": "tools/list",
+            "params": {},
+        },
+        headers=provisioned["agent_headers"],
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["id"] == exact_id
+    rows = await _load_preperm_rows()
+    assert len(rows) == 1
+    assert rows[0].request_id == exact_id
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("key_mode", ("absent", "null"))
+async def test_missing_required_idempotency_key_records_one_preperm_reject(
+    client, clean_database, preperm_flags, strict_trust_mode, key_mode: str
+):
+    """Absent and JSON-null keys pass shape validation, then refuse later.
+
+    That refusal must still write exactly one ``mcp.preperm_reject`` with
+    ``reject_stage=request_shape``, and the JSON-RPC body stays the same.
+    """
+    provisioned = await provision_agent_wallet(client)
+    tool_name = f"preperm.missing.idem.{key_mode}"
+    _register_tool(tool_name)
+    try:
+        permit = await create_tool_permit(
+            client,
+            wallet_id=provisioned["agent_wallet_id"],
+            key_id=provisioned["key_id"],
+            tool_name=tool_name,
+            idem_key=f"permit-{key_mode}",
+        )
+        request_id = f"missing-{key_mode}"
+        body = _tools_call(
+            tool=tool_name,
+            wallet_id=provisioned["agent_wallet_id"],
+            request_id=request_id,
+            permit_id=permit["permit_id"],
+        )
+        if key_mode == "null":
+            body["params"]["mcpContext"]["idempotency_key"] = None
+        before_receipts = await _receipt_count()
+        before_idem = await _idempotency_count()
+        resp = await client.post(
+            "/mcp/messages",
+            json=body,
+            headers=provisioned["agent_headers"],
+        )
+        assert resp.status_code == 200, resp.text
+        payload = resp.json()
+        assert payload["id"] == request_id
+        assert payload["error"]["code"] == -32003
+        assert payload["error"]["message"] == "idempotency_key_required"
+        rows = await _load_preperm_rows()
+        assert len(rows) == 1
+        assert rows[0].error == "idempotency_key_required"
+        assert rows[0].wallet_id == provisioned["agent_wallet_id"]
+        assert rows[0].request_id == request_id
+        meta = json.loads(rows[0].metadata_json or "{}")
+        assert meta["reject_stage"] == "request_shape"
+        assert await _receipt_count() == before_receipts
+        assert await _idempotency_count() == before_idem
+    finally:
+        get_service_registry().unregister_local(tool_name)
+
+
+@pytest.mark.anyio
+async def test_demo_auto_permit_missing_key_records_one_preperm_reject(
+    client,
+    clean_database,
+    preperm_flags,
+    demo_settings,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """No retry slot and no client key on the demo auto-permit path.
+
+    That raise used to record neither ``mcp.invoke`` nor ``mcp.preperm_reject``.
+    """
+    monkeypatch.setattr(demo_settings, "MCP_UNKEYED_RETRY_WINDOW_SECONDS", 0)
+    registry = get_service_registry()
+    existed = registry.get_local("partner.echo") is not None
+    if not existed:
+        _register_tool("partner.echo")
+    try:
+        demo = await client.post("/v1/demo/keys", json={})
+        assert demo.status_code == 201, demo.text
+        demo_body = demo.json()
+        before = len(await _load_preperm_rows())
+        before_receipts = await _receipt_count()
+        request_id = "demo-missing-key"
+        resp = await client.post(
+            "/mcp/messages",
+            json=_tools_call(
+                tool="partner.echo",
+                wallet_id=demo_body["wallet_id"],
+                request_id=request_id,
+            ),
+            headers={"X-API-Key": demo_body["api_key"]},
+        )
+        assert resp.status_code == 200, resp.text
+        payload = resp.json()
+        assert payload["id"] == request_id
+        assert payload["error"]["message"] == "idempotency_key_required"
+        rows = await _load_preperm_rows()
+        assert len(rows) == before + 1
+        latest = rows[-1]
+        assert latest.error == "idempotency_key_required"
+        assert latest.wallet_id == demo_body["wallet_id"]
+        meta = json.loads(latest.metadata_json or "{}")
+        assert meta["reject_stage"] == "request_shape"
+        invoke_events = await list_audit_events(
+            event="mcp.invoke",
+            wallet_id=demo_body["wallet_id"],
+            limit=50,
+        )
+        assert all(event.error != "idempotency_key_required" for event in invoke_events)
+        assert await _receipt_count() == before_receipts
+    finally:
+        if not existed:
+            registry.unregister_local("partner.echo")

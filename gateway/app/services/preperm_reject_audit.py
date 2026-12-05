@@ -43,6 +43,32 @@ _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _AUTH_MISSING_ERRORS = frozenset({"missing_credentials"})
 _AUTH_MALFORMED_ERRORS = frozenset({"invalid_token"})
 
+# migration 014: control_plane_audit_events.request_id is VARCHAR(100).
+# PostgreSQL also rejects NUL in that column. A longer or NUL-bearing id is
+# stored as this prefix plus the SHA-256 hex digest (71 characters).
+AUDIT_REQUEST_ID_MAX_LENGTH = 100
+_AUDIT_REQUEST_ID_DIGEST_PREFIX = "sha256:"
+
+
+def bound_audit_request_id(request_id: str | None) -> str | None:
+    """Return a request id the audit column can store.
+
+    The JSON-RPC response still echoes the caller's id. This value is written
+    only on the audit row. An id PostgreSQL would reject (longer than
+    VARCHAR(100), or containing NUL) becomes a bounded digest so the insert
+    still lands. ``record_preperm_reject`` swallows store errors, and a
+    rejected insert would otherwise drop the durable rejection record.
+    """
+    if request_id is None:
+        return None
+    if (
+        len(request_id) <= AUDIT_REQUEST_ID_MAX_LENGTH
+        and "\x00" not in request_id
+    ):
+        return request_id
+    digest = hashlib.sha256(request_id.encode("utf-8", "surrogatepass")).hexdigest()
+    return f"{_AUDIT_REQUEST_ID_DIGEST_PREFIX}{digest}"
+
 
 def auth_reject_reason_code(exc: HTTPException) -> str:
     """Map an auth ``HTTPException`` to a stable non-secret reason code.
@@ -165,7 +191,7 @@ async def record_preperm_reject(
             key_id=auth.key_id if auth is not None else None,
             auth_source=auth.source if auth is not None else None,
             endpoint=endpoint,
-            request_id=request_id,
+            request_id=bound_audit_request_id(request_id),
             ok=False,
             error=reason_code,
             metadata=metadata,

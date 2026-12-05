@@ -22,6 +22,7 @@ passing by skipping the class.
 
 from __future__ import annotations
 
+import hashlib
 import os
 from datetime import datetime, timedelta, timezone
 
@@ -392,3 +393,70 @@ class TestPostgresTrustLoop:
         )
         assert events.status_code == 200, events.text
         assert events.json()["events"], "governed invoke must leave an audit event"
+
+    @pytest.mark.asyncio
+    async def test_preperm_reject_stores_oversized_jsonrpc_id(self, client):
+        """PostgreSQL VARCHAR(100) must not drop the rejection row.
+
+        SQLite stores a 101-character id. PostgreSQL rejects the insert, and
+        the audit helper swallows that error. The response still echoes the
+        caller's id. The stored audit id is a bounded digest.
+        """
+        long_id = "a" * 101
+        response = await client.post(
+            "/mcp/messages",
+            headers={"X-API-Key": "pg-test-key", "Content-Type": "application/json"},
+            json={
+                "jsonrpc": "1.0",
+                "id": long_id,
+                "method": "tools/list",
+                "params": {},
+            },
+        )
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["id"] == long_id
+        assert body["error"]["code"] == -32600
+        stored = await _preperm_request_ids()
+        digest = "sha256:" + hashlib.sha256(long_id.encode("utf-8")).hexdigest()
+        assert digest in stored
+        assert long_id not in stored
+        assert len(digest) <= 100
+
+    @pytest.mark.asyncio
+    async def test_preperm_reject_stores_nul_jsonrpc_id(self, client):
+        """PostgreSQL rejects NUL in a string column. The response still echoes it."""
+        nul_id = "pre\x00perm"
+        response = await client.post(
+            "/mcp/messages",
+            headers={"X-API-Key": "pg-test-key", "Content-Type": "application/json"},
+            json={
+                "jsonrpc": "1.0",
+                "id": nul_id,
+                "method": "tools/list",
+                "params": {},
+            },
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["id"] == nul_id
+        stored = await _preperm_request_ids()
+        digest = "sha256:" + hashlib.sha256(nul_id.encode("utf-8")).hexdigest()
+        assert digest in stored
+        assert all("\x00" not in (value or "") for value in stored)
+
+
+async def _preperm_request_ids() -> list[str | None]:
+    from sqlalchemy import select
+
+    from app.db.database import get_session_factory
+    from app.db.models import ControlPlaneAuditEventModel
+
+    async with get_session_factory()() as session:
+        rows = (
+            await session.execute(
+                select(ControlPlaneAuditEventModel.request_id).where(
+                    ControlPlaneAuditEventModel.event == "mcp.preperm_reject"
+                )
+            )
+        ).all()
+    return [row[0] for row in rows]

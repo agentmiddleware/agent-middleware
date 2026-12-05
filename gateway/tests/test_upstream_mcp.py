@@ -1879,6 +1879,46 @@ async def test_startup_helper_registers_cached_upstream_executor(monkeypatch) ->
         registry.get_executor("partner.notes.write"),
         UpstreamMcpAdapter,
     )
+    assert registered["read_only"] is False
+
+
+@pytest.mark.anyio
+async def test_read_only_tool_ids_are_applied_at_configured_registration(
+    monkeypatch,
+) -> None:
+    """The operator setting is what production registration consults.
+
+    Calling ``register_upstream(read_only=True)`` directly is not this path.
+    An id that this upstream does not register fails closed.
+    """
+    discovered = DiscoveredUpstreamTool(
+        name="partner.write",
+        description="Partner write",
+        input_schema={"type": "object"},
+        output_schema=None,
+    )
+
+    async def fake_discover(self: UpstreamMcpAdapter) -> DiscoveredUpstreamTool:
+        self._discovered_tool = discovered
+        return discovered
+
+    monkeypatch.setattr(UpstreamMcpAdapter, "discover_tool", fake_discover)
+    registry = ServiceRegistry()
+    registered = await register_configured_upstream_mcp(
+        settings=_settings(MCP_UPSTREAM_READ_ONLY_TOOL_IDS="partner.notes.write"),
+        registry=registry,
+    )
+    assert registered is not None
+    assert registered["read_only"] is True
+    assert registry.get_local("partner.notes.write")["read_only"] is True
+
+    with pytest.raises(UpstreamMcpConfigurationError) as exc_info:
+        await register_configured_upstream_mcp(
+            settings=_settings(MCP_UPSTREAM_READ_ONLY_TOOL_IDS="partner.other"),
+            registry=ServiceRegistry(),
+        )
+    assert exc_info.value.code == "upstream_mcp_configuration_invalid"
+    assert "does not register" in exc_info.value.detail
 
 
 @pytest.mark.parametrize(

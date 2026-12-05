@@ -9,6 +9,7 @@ from app.core.config import (
     DuplicateGuardMode,
     Settings,
     effective_duplicate_guard_mode,
+    parse_read_only_upstream_tool_ids,
 )
 from app.main import app
 
@@ -97,6 +98,28 @@ def test_duplicate_guard_overrides_reject_invalid_values():
             VALID_API_KEYS="test-key",
             MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES="not-json",
         )
+
+
+def test_read_only_upstream_tool_ids_default_empty_and_reject_bad_lists():
+    """Operators declare read-only upstream tools by public tool id."""
+    settings = Settings(_env_file=None, VALID_API_KEYS="test-key")
+    assert settings.MCP_UPSTREAM_READ_ONLY_TOOL_IDS == ""
+    assert parse_read_only_upstream_tool_ids("") == frozenset()
+    listed = Settings(
+        _env_file=None,
+        VALID_API_KEYS="test-key",
+        MCP_UPSTREAM_READ_ONLY_TOOL_IDS="partner.notes.count, partner.notes.read",
+    )
+    assert parse_read_only_upstream_tool_ids(
+        listed.MCP_UPSTREAM_READ_ONLY_TOOL_IDS
+    ) == frozenset({"partner.notes.count", "partner.notes.read"})
+    for raw in ("partner.notes.write,", "a,a", "has space", "bad!"):
+        with pytest.raises(ValidationError):
+            Settings(
+                _env_file=None,
+                VALID_API_KEYS="test-key",
+                MCP_UPSTREAM_READ_ONLY_TOOL_IDS=raw,
+            )
 
 
 def test_effective_mode_follows_read_only_and_overrides():

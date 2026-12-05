@@ -12,7 +12,7 @@ Each claim points at where it is stated or implemented in this repository.
   limits the agent to specified tools, a budget in credits, and an expiry.
   ([README](../README.md), `gateway/app/routers/permits.py`)
 - **Idempotent retry.** A retry with the same request key returns the original
-  receipt instead of dispatching again. A new key is a new request. Reusing a
+  receipt instead of dispatching again. A new key with different arguments is a new request. An identical request under a new key is denied on a tool the operator has not declared read-only, for the duplicate window, unless that tool is set to log or the permit allows identical repeats. Reusing a
   key with a different request fails with a conflict before dispatch.
   ([README](../README.md))
 - **Per key dispatch and debit limit.** The gateway dispatches and debits at

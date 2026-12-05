@@ -22,6 +22,6 @@ curl -sS -X POST "$API_URL/mcp/messages" \
   -d '{"jsonrpc":"2.0","id":"YOUR_REQUEST_KEY","method":"tools/call","params":{"name":"YOUR_TOOL_NAME","arguments":{},"mcpContext":{"wallet_id":"YOUR_WALLET_ID","permit_id":"YOUR_PERMIT_ID","idempotency_key":"YOUR_REQUEST_KEY"}}}'
 ```
 
-For a finalized Call, a retry with the same key returns the original receipt instead of dispatching again. Remember that a new key is a new request. Keep the same request body when retrying; a changed request under the same key is a conflict.
+For a finalized Call, a retry with the same key returns the original receipt instead of dispatching again. A new key with different arguments is a new request. An identical request under a new key is denied on a tool the operator has not declared read-only, for the duplicate window, unless that tool is set to log or the permit allows identical repeats. Keep the same request body when retrying; a changed request under the same key is a conflict.
 
 Use `GET /v1/receipts/{receipt_id}/portable` to export an authorized Receipt. Its public verification keys are at `GET /.well-known/trust-keys.json` without a credential. See the [gateway routes](https://github.com/agentmiddleware/agent-middleware/tree/main/gateway/app/routers), the [Python SDK](/docs/python-sdk/), and the [AMW site](https://www.agentmiddleware.dev/).

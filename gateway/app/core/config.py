@@ -6,9 +6,14 @@ All settings are loaded from environment variables for zero-GUI deployment.
 import json
 from decimal import Decimal
 from enum import Enum
+from functools import lru_cache
+
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from functools import lru_cache
+
+_PUBLIC_TOOL_ID_CHARS = set(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-"
+)
 
 
 class DuplicateGuardMode(str, Enum):
@@ -60,6 +65,38 @@ def parse_duplicate_guard_overrides(raw: str) -> dict[str, DuplicateGuardMode]:
             )
         overrides[key] = DuplicateGuardMode(value)
     return overrides
+
+
+def parse_read_only_upstream_tool_ids(raw: str) -> frozenset[str]:
+    """Parse ``MCP_UPSTREAM_READ_ONLY_TOOL_IDS``.
+
+    The value is a comma-separated list of public tool ids (the registry
+    service id, which is ``MCP_UPSTREAM_PUBLIC_TOOL_ID`` in single-tool mode
+    and ``<prefix>.<sha256 of the upstream name>`` in multi-tool mode). An
+    empty string declares none. These ids are marked ``read_only`` when the
+    configured upstream is registered. An upstream ``readOnlyHint`` is not
+    accepted here.
+    """
+    text = raw or ""
+    if not text.strip():
+        return frozenset()
+    parts = [part.strip() for part in text.split(",")]
+    if any(not part for part in parts):
+        raise ValueError(
+            "MCP_UPSTREAM_READ_ONLY_TOOL_IDS must be a comma-separated "
+            "list of public tool ids"
+        )
+    if len(parts) != len(set(parts)):
+        raise ValueError(
+            "MCP_UPSTREAM_READ_ONLY_TOOL_IDS contains a duplicate public tool id"
+        )
+    for part in parts:
+        if len(part) > 128 or any(char not in _PUBLIC_TOOL_ID_CHARS for char in part):
+            raise ValueError(
+                "MCP_UPSTREAM_READ_ONLY_TOOL_IDS entries must be public tool ids "
+                "using only A-Z, a-z, 0-9, _, -, and ."
+            )
+    return frozenset(parts)
 
 
 def effective_duplicate_guard_mode(
@@ -329,6 +366,11 @@ class Settings(BaseSettings):
     # An upstream readOnlyHint is not consulted.
     MCP_UPSTREAM_DUPLICATE_GUARD: DuplicateGuardMode = DuplicateGuardMode.AUTO
     MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES: str = ""
+    # Public tool ids to register with ``read_only`` true. Empty declares
+    # none, so every configured upstream tool is enforced under ``auto``.
+    # A per-tool ``log`` override is a separate exemption and does not mark
+    # the tool read-only for the unkeyed retry key.
+    MCP_UPSTREAM_READ_ONLY_TOOL_IDS: str = ""
 
     @field_validator("MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES")
     @classmethod
@@ -336,8 +378,29 @@ class Settings(BaseSettings):
         parse_duplicate_guard_overrides(value)
         return value
 
+    @field_validator("MCP_UPSTREAM_READ_ONLY_TOOL_IDS")
+    @classmethod
+    def _validate_read_only_upstream_tool_ids(cls, value: str) -> str:
+        parse_read_only_upstream_tool_ids(value)
+        return value
+
     # Probabilistic advisory check; enabling it sends redacted state to TypeSafe.
+    # ``auto`` is not a Jev mode. Any value other than ``off`` sends redacted
+    # state to TypeSafe, and enforcement requires ``enforce``, so ``auto``
+    # would check and then never enforce. Rejected below.
     JEV_RISK_GUARD: DuplicateGuardMode = DuplicateGuardMode.OFF
+
+    @field_validator("JEV_RISK_GUARD")
+    @classmethod
+    def _reject_auto_jev_risk_guard(
+        cls, value: DuplicateGuardMode
+    ) -> DuplicateGuardMode:
+        if value == DuplicateGuardMode.AUTO:
+            raise ValueError(
+                "JEV_RISK_GUARD does not accept 'auto'; use off, log, or enforce"
+            )
+        return value
+
     JEV_RISK_GUARD_MODEL: str = "jev-1.13.0"
     JEV_RISK_GUARD_TIMEOUT_SECONDS: float = 1.5
     JEV_RISK_GUARD_TIERS: str = "medium,high"

@@ -308,6 +308,10 @@ def boot_standalone_environment(
             "SENTINEL_API_URL": "",
             "SIMULATION_MODE_HUMAN_APPROVAL": "true",
             "PUBLIC_URL": "",
+            # The product default auto denies an identical new key on the
+            # refund tool. The lab measures that key-scoped gap, so the
+            # guard stays log. Set before app.main is imported.
+            "MCP_UPSTREAM_DUPLICATE_GUARD": "log",
         }
     )
     return key
@@ -365,6 +369,7 @@ class GatewayUnderTest:
             MCP_UPSTREAM_CREDITS_PER_CALL=str(self.credits_per_call),
             MCP_UPSTREAM_CALL_TIMEOUT_SECONDS=self.call_timeout_seconds,
             MCP_UPSTREAM_CONNECT_TIMEOUT_SECONDS=self.connect_timeout_seconds,
+            MCP_UPSTREAM_DUPLICATE_GUARD="log",
         )
         self._downstream_client = httpx.AsyncClient(
             transport=httpx.ASGITransport(app=self.downstream.asgi),

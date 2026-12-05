@@ -13,6 +13,6 @@ For a Call to `partner.echo`, the Request key identifies one logical operation. 
 
 The gateway checks the Permit before charging. On the configured upstream MCP path, an accepted Request key can produce at most one gateway dispatch and one ledger debit. A Call still in progress can return an in progress response. An upstream timeout after dispatch can produce `delivery_uncertain`, which requires reconciliation.
 
-Remember that a new key is a new request. The upstream tool must honor the forwarded key to avoid duplicate downstream effects.
+A new key with different arguments is a new request. An identical request under a new key is denied on a tool the operator has not declared read-only, for the duplicate window, unless that tool is set to log or the permit allows identical repeats. The upstream tool must honor the forwarded key to avoid duplicate downstream effects.
 
 Read [Permits](/docs/permits/), [Receipts](/docs/receipts/), and [Limits](/docs/limits/) before relying on a Call for a consequential tool.

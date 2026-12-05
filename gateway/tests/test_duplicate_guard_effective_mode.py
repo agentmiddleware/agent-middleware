@@ -225,6 +225,69 @@ async def test_read_only_tool_duplicate_is_only_logged(
 
 
 @pytest.mark.anyio
+async def test_refunded_returned_error_blocks_identical_new_key(
+    client, clean_database, monkeypatch
+):
+    """A post-dispatch tool error still blocks the same arguments.
+
+    Replaying the original key returns the stored error and does not dispatch.
+    A new key with those arguments is ``duplicate_request_new_key``. Changing
+    the arguments reaches the upstream again. That is the recovery the denial
+    text describes.
+    """
+    _use_default_guard(monkeypatch)
+    provisioned = await provision_agent_wallet(client)
+    wallet_id = provisioned["agent_wallet_id"]
+    tool_name = "guard.returned.error"
+    executor = FakeUpstreamExecutor("returned_error")
+    _register_upstream(tool_name, executor, read_only=False)
+    try:
+        permit_id = await _permit(
+            client,
+            wallet_id=wallet_id,
+            key_id=provisioned["key_id"],
+            tool_name=tool_name,
+            idem_key="permit-guard-returned-error",
+        )
+
+        async def call(key: str, message: str):
+            return await client.post(
+                "/mcp/messages",
+                json=_call_body(
+                    tool_name=tool_name,
+                    wallet_id=wallet_id,
+                    permit_id=permit_id,
+                    idempotency_key=key,
+                    message=message,
+                ),
+                headers=provisioned["agent_headers"],
+            )
+
+        first = await call("returned-1", "same-action")
+        assert first.status_code == 200, first.text
+        assert first.json()["error"]["message"] == "upstream_returned_error"
+        assert executor.dispatch_count == 1
+
+        replay = await call("returned-1", "same-action")
+        assert replay.status_code == 200, replay.text
+        assert replay.json()["error"]["message"] == "upstream_returned_error"
+        assert executor.dispatch_count == 1
+
+        blocked = await call("returned-2", "same-action")
+        assert blocked.status_code == 200, blocked.text
+        assert blocked.json()["error"]["message"] == "duplicate_request_new_key"
+        assert executor.dispatch_count == 1
+
+        executor.mode = "success"
+        changed = await call("returned-3", "fixed-action")
+        assert changed.status_code == 200, changed.text
+        assert changed.json()["result"]["receipt"]["outcome"] == "success"
+        assert executor.dispatch_count == 2
+    finally:
+        get_service_registry().unregister_local(tool_name)
+
+
+@pytest.mark.anyio
 async def test_per_tool_override_log_and_enforce(client, clean_database, monkeypatch):
     """An override can log a write tool and enforce a read-only tool."""
     settings = get_settings()

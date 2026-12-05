@@ -190,6 +190,11 @@ def configure_environment() -> None:
     os.environ["ENABLE_PROOF_SURFACES"] = "false"
     os.environ["TRUST_SIGNING_KEY_ID"] = "lab-ed25519"
     os.environ["TRUST_SIGNING_PRIVATE_KEY_B64"] = LAB_PRIVATE_KEY_B64
+    # The product default ``auto`` denies an identical new key on this payout
+    # tool. This lab measures the key-scoped gap (a new key pays twice), so
+    # the guard is pinned to log before the application caches settings.
+    # T06 says not to edit ``expected`` to make that gap look closed.
+    os.environ["MCP_UPSTREAM_DUPLICATE_GUARD"] = "log"
 
 
 configure_environment()
@@ -958,6 +963,9 @@ class Gateway:
             MCP_UPSTREAM_CREDITS_PER_CALL=Decimal(CREDITS_PER_CALL),
             MCP_UPSTREAM_CONNECT_TIMEOUT_SECONDS=CONNECT_TIMEOUT_SECONDS,
             MCP_UPSTREAM_CALL_TIMEOUT_SECONDS=CALL_TIMEOUT_SECONDS,
+            # Same pin as configure_environment. Registration does not read
+            # the guard; dispatch does, from the settings cached at import.
+            MCP_UPSTREAM_DUPLICATE_GUARD="log",
         )
         registered = await register_configured_upstream_mcp(
             settings=settings, http_client=self._upstream_client
@@ -984,6 +992,7 @@ class Gateway:
             "trust_mode_enabled": True,
             "allow_legacy_unpermitted_mcp": False,
             "enable_proof_surfaces": False,
+            "duplicate_guard": "log",
             "database": "sqlite (throwaway, in the run directory)",
         }
         self._events.emit(
@@ -2007,9 +2016,12 @@ class Lab:
 
         limitations = [
             "A new business-operation key after an agent restart is a new action in "
-            "every configuration: the native baseline paid twice, and the gateway "
-            "paid twice with two correct receipts and two debits. Identity is the "
-            "caller's key; nothing here recovers an identity the caller lost.",
+            "every configuration this lab runs: the native baseline paid twice, and "
+            "the gateway paid twice with two correct receipts and two debits. This "
+            "lab pins MCP_UPSTREAM_DUPLICATE_GUARD to log so it keeps measuring "
+            "that key-scoped gap. The product default auto denies an identical "
+            "new key on a tool the operator has not declared read-only, before a "
+            "second dispatch. Identity in this lab is the caller's key.",
             "When the downstream honors idempotency keys and the client persists "
             "them, the gateway does not reduce downstream effects for this fault "
             f"(native {effects('native.lost_response')} vs gateway "

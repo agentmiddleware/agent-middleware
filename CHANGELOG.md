@@ -16,7 +16,11 @@ This repository starts with a fresh history. Releases are listed here once tagge
   `MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES` to a JSON object of public tool
   id to `log` or `enforce` for one tool. The classification does not use an
   upstream `readOnlyHint`. A permit with `allow_identical_repeats` still
-  opts out.
+  opts out. Operators declare read-only upstream tools with
+  `MCP_UPSTREAM_READ_ONLY_TOOL_IDS`, a comma-separated list of public tool
+  ids applied at registration. An id that the configured upstream does not
+  register fails startup. A per-tool `log` override is the exemption that
+  does not mark the tool read-only.
 - Receipts: additive signed fields `permit_digest`, `approval_digest`,
   `counterparty`, `sequence` (per-permit, from 0 when a caller opts in; left
   unset otherwise), and `prev_receipt_digest` (omitted at sequence 0). Digests

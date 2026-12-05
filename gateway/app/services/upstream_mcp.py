@@ -33,7 +33,11 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.types import CallToolResult
 from pydantic import SecretStr, ValidationError
 
-from ..core.config import Settings, get_settings
+from ..core.config import (
+    Settings,
+    get_settings,
+    parse_read_only_upstream_tool_ids,
+)
 from ..core.trust_mode import is_production_like_environment
 from ..core.url_guard import address_is_blocked, is_ambiguous_ipv4_literal
 from ..schemas.billing import ServiceCategory
@@ -1256,6 +1260,15 @@ async def register_configured_upstream_mcp(
         )
         tool_adapter._discovered_tool = discovered
         bindings.append((public_tool_id, discovered, tool_adapter))
+    read_only_ids = parse_read_only_upstream_tool_ids(
+        active_settings.MCP_UPSTREAM_READ_ONLY_TOOL_IDS
+    )
+    unknown = sorted(read_only_ids.difference(public_ids))
+    if unknown:
+        raise UpstreamMcpConfigurationError(
+            "MCP_UPSTREAM_READ_ONLY_TOOL_IDS names a public tool id this "
+            "upstream does not register: " + ", ".join(unknown)
+        )
     registered = [
         active_registry.register_upstream(
             service_id=public_tool_id,
@@ -1269,6 +1282,7 @@ async def register_configured_upstream_mcp(
             upstream_tool_name=discovered.name,
             upstream_origin=configuration.origin,
             credits_per_unit_exact=format(configuration.credits_per_call, "f"),
+            read_only=public_tool_id in read_only_ids,
         )
         for public_tool_id, discovered, tool_adapter in bindings
     ]

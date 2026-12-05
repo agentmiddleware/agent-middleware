@@ -190,12 +190,16 @@ Read across the lost-response rows:
   recovered by retrying the same key; and, when the gateway itself is the one
   that lost the response, an ambiguity that is receipted, charged once, and
   never repeated.
-- **What no configuration handles:** an agent that restarts, loses its key
-  store, and mints a new key for the same invoice pays twice everywhere.
-  The gateway's two payouts are both correctly authorized, dispatched,
-  debited, and receipted. Identity is the caller's key; the boundary keys on
-  it and cannot recover an identity the caller lost. This is printed under
-  "Remaining limitations" on every run.
+- **What this lab's configurations still do not recover:** an agent that
+  restarts, loses its key store, and mints a new key for the same invoice
+  pays twice in every configuration this lab runs. The lab pins
+  `MCP_UPSTREAM_DUPLICATE_GUARD` to `log` before the gateway caches its
+  settings, so the numbers below stay the key-scoped gap. The product
+  default `auto` denies that identical new-key retry on a tool the operator
+  has not declared read-only, before a second dispatch and a second debit.
+  The gateway's two payouts in this lab are both correctly authorized,
+  dispatched, debited, and receipted. This is printed under "Remaining
+  limitations" on every run.
 - **Added latency** in this run was about 90 ms per call at the median
   (in-process, no sockets, throwaway SQLite). That bounds the gateway's own
   compute and durable-write overhead; it is not a network measurement.

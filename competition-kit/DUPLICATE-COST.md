@@ -14,7 +14,7 @@ AMW sits between the agent and the tool. Each call carries a request key (the
 
 - a retry with the same key returns the original receipt instead of
   dispatching again;
-- a new key is a new request;
+- a new key with different arguments is a new request. An identical request under a new key is denied on a tool the operator has not declared read-only, for the duplicate window, unless that tool is set to log or the permit allows identical repeats;
 - reusing a key with a different request fails with a conflict before
   dispatch;
 - a `delivery_uncertain` receipt means no trustworthy answer came back. The

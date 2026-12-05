@@ -94,6 +94,13 @@ scope; each call costs `MCP_UPSTREAM_CREDITS_PER_CALL` and has its own dispatch
 attempt. Reusing an idempotency key with another tool or request body is refused.
 Existing single-tool settings remain the default.
 
+`MCP_UPSTREAM_READ_ONLY_TOOL_IDS` is a comma-separated list of public tool
+ids to register as read-only. In single-tool mode that id is
+`MCP_UPSTREAM_PUBLIC_TOOL_ID`. In multi-tool mode it is
+`<prefix>.<sha256 of the upstream tool name>`. An empty list declares none.
+A listed id that this upstream does not register fails startup. The upstream
+server's own read-only hint is not used.
+
 Keep a second tool id out of the permit (e.g. `YOUR_TOOL_ID.admin`) for the
 out-of-scope denial step.
 

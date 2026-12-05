@@ -47,7 +47,7 @@ make quickstart
 ## Guarantees and limits
 
 - a retry with the same key returns the original receipt instead of dispatching again
-- a new key is a new request
+- a new key with different arguments is a new request. An identical request under a new key is denied on a tool the operator has not declared read-only, for the duplicate window, unless that tool is set to log or the permit allows identical repeats
 - Reusing a key with a different request fails with a conflict before dispatch.
 - A `delivery_uncertain` receipt means no trustworthy answer came back. The debit is kept, and the operator must reconcile with the downstream tool. The gateway does not resend automatically.
 - The gateway limits dispatch and debit per key, but remote effects depend on the tool honoring the forwarded key. A receipt signs request and response hashes, not raw tool content, and cannot prove a remote effect happened. This is not exactly once.

@@ -233,8 +233,12 @@ denied with `duplicate_request_new_key` before any credit reservation or
 upstream call. The denial still writes an audit event and a denial receipt.
 Unknown tools, and tools with no `read_only` flag, are treated as
 non-read-only (fail safe). The flag is the operator declaration already used
-for the unkeyed retry key. An upstream `readOnlyHint` is not consulted,
-because a remote server could set it to avoid this guard.
+for the unkeyed retry key. For the configured upstream, set
+`MCP_UPSTREAM_READ_ONLY_TOOL_IDS` to a comma-separated list of those public
+tool ids. An id that this upstream does not register fails startup. An
+upstream `readOnlyHint` is not consulted, because a remote server could set
+it to avoid this guard. A per-tool `log` override exempts one tool from
+enforcement without marking it read-only.
 
 `log` and `enforce` still apply to every tool that has no override. `off`
 disables detection. Invalid mode values (for example "enforced") are rejected
@@ -259,7 +263,7 @@ monitor never infers it from the values.
 
 ### Optional probabilistic risk advice
 
-`JEV_RISK_GUARD` is **off by default**. Operators may opt
+`JEV_RISK_GUARD` is **off by default**. `auto` is rejected at startup: it is a duplicate-guard mode, not a Jev mode. Operators may opt
 in to send redacted, truncated arguments and tool/permit descriptions to
 TypeSafe for probabilistic advice. It runs only after deterministic policy
 allows the call, never loosens authorization, and fails open on vendor errors.

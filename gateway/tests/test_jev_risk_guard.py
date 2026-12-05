@@ -214,6 +214,10 @@ def test_defaults_and_invalid_modes(monkeypatch):
         for value in ("enforced", "LOG", "", " enforce "):
             with pytest.raises(ValidationError):
                 Settings(_env_file=None, **{field: value})
+    # ``auto`` is the duplicate-guard default. It is not a Jev mode: it would
+    # send redacted state to TypeSafe and then never enforce.
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, JEV_RISK_GUARD="auto")
 
 
 @pytest.mark.anyio

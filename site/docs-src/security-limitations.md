@@ -11,7 +11,7 @@ Check the supported boundary before putting a consequential tool behind AMW. The
 
 ## Understand the receipt boundary
 
-A timeout after the dispatch checkpoint can leave a charged `delivery_uncertain` Receipt. The Receipt does not prove whether the remote tool executed. The upstream tool must honor the forwarded Request key to prevent duplicate downstream effects. For a finalized Call, a retry with the same key returns the original receipt instead of dispatching again; a new key is a new request.
+A timeout after the dispatch checkpoint can leave a charged `delivery_uncertain` Receipt. The Receipt does not prove whether the remote tool executed. The upstream tool must honor the forwarded Request key to prevent duplicate downstream effects. For a finalized Call, a retry with the same key returns the original receipt instead of dispatching again. A new key with different arguments is a new request. An identical request under a new key is denied on a tool the operator has not declared read-only, for the duplicate window, unless that tool is set to log or the permit allows identical repeats.
 
 Offline verification checks the signature against a trusted key set. The issuing origin serves its public key document without an API key:
 

@@ -70,6 +70,7 @@ def test_run_is_green_and_records_its_configuration(lab_run: dict[str, Any]) -> 
     assert lab_run["software"]["mcp"]
     assert lab_run["gateway_configuration"]["public_tool_id"] == "vendor.payout.send"
     assert lab_run["gateway_configuration"]["trust_mode_enabled"] is True
+    assert lab_run["gateway_configuration"]["duplicate_guard"] == "log"
     assert all(item["ok"] for item in lab_run["scenarios"])
 
 

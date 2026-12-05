@@ -98,9 +98,18 @@ states this limit. What they leave behind differs by reason:
 - Arguments to a local tool that do not match its advertised `inputSchema`
   record nothing. The call answers JSON-RPC `-32602` (REST `400`) with
   `invalid_arguments` and a `violations` list of failing paths and JSON
-  Schema keywords, never values. The check runs after the permit and policy
-  gates and before any reservation, quote consume or debit, so there is no
-  ledger entry and no receipt. The governed idempotency claim is released,
+  Schema keywords, never values. The check runs after the missing-permit
+  gate, the permit scope checks and the wallet policy decision, so a caller
+  without authority for the tool cannot use it to probe a schema. It runs
+  before the permit budget check at the real cost, the IGA gate, human
+  approval, the risk guard, any reservation, quote consume or debit, so there
+  is no ledger entry and no receipt. Arguments nested deeper than 64 levels
+  are refused with the keyword `maxDepth`, and, only for a schema that holds a
+  regular expression or `uniqueItems`, arguments over 5,000 values or with a
+  string over 16,384 characters are refused with `maxSize`.
+  (`test_messages_route_refuses_before_any_debit`,
+  `test_same_key_runs_after_the_arguments_are_corrected`,
+  `test_a_permit_for_another_tool_is_denied_ahead_of_validation`) The governed idempotency claim is released,
   like `Tool not executable`, so the same key executes normally once the
   arguments are corrected. Calls bound to an action permit keep their own
   `action_argument_*` denials, and upstream tools are not checked.

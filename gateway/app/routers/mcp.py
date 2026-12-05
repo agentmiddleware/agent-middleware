@@ -1979,11 +1979,14 @@ async def _execute_registered_tool_inner(
         raise PermissionError("permit_required")
 
     # Arguments are checked against the advertised inputSchema here: after the
-    # permit and policy gates, so a caller without authority still gets its
-    # denial (and its receipt) and cannot probe the schema, and before the
-    # reservation, the quote and the debit. An action call is skipped because
-    # its arguments were already validated against the action binding above.
-    # An upstream tool is skipped because its schema is third-party text.
+    # missing-permit gate, the permit scope checks (_deny_tool_outside_permit)
+    # and the wallet policy decision, so a caller without authority for the
+    # tool still gets its denial and cannot probe the schema. It is before the
+    # permit budget check at the real cost, the IGA gate, human approval, the
+    # risk guard, the reservation, the quote consume and the debit. An action
+    # call is skipped because its arguments were already validated against the
+    # action binding above. An upstream tool is skipped because its schema is
+    # third-party text.
     advertised_schema = service.get("input_schema")
     if (
         action_identity is None

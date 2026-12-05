@@ -17,7 +17,13 @@ This repository starts with a fresh history. Releases are listed here once tagge
   `session_id` its handler requires. A derived schema now declares an
   unannotated parameter as an unconstrained property, so a handler with no
   annotations advertises a closed object that lists its parameters where it
-  used to advertise an open one. `partner.notes.write` now declares its 2,000
+  used to advertise an open one. A parameter that defaults to `None` now
+  advertises that it accepts `null`, and a union with a member that has no
+  schema (a `Literal`, a `datetime`, an `Enum`) is advertised as unconstrained
+  where it used to narrow to its other members. Arguments nested deeper than
+  64 levels are refused with the keyword `maxDepth`, and, only for a schema
+  that holds a regular expression or `uniqueItems`, oversized arguments are
+  refused with `maxSize`. `partner.notes.write` now declares its 2,000
   character limit as `maxLength`, so an oversized note is refused before the
   debit and without a receipt; `gateway/scripts/stress_test_live.py` accepts
   that refusal as well as the older zero-credit receipt. `jsonschema` is now

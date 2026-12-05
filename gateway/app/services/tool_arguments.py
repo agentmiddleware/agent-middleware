@@ -33,6 +33,16 @@ _MAX_ERRORS_READ = 200
 #: Most compiled validators kept. Tools are registered and removed at runtime,
 #: so the cache is keyed by schema content and simply reset when it is full.
 _MAX_CACHED_VALIDATORS = 512
+#: Deepest nesting of arguments that is validated. Deeper arguments are refused
+#: with the gateway-defined keyword ``maxDepth``, because the validator
+#: recurses once per level and would otherwise raise ``RecursionError``.
+MAX_ARGUMENT_DEPTH = 64
+#: Limits that apply only when the schema holds a keyword whose cost grows
+#: with the size of the input (a regular expression, ``uniqueItems``).
+#: Arguments over a limit are refused with the keyword ``maxSize``.
+MAX_COSTLY_NODES = 5_000
+MAX_COSTLY_STRING = 16_384
+_COSTLY_KEYWORDS = frozenset({"pattern", "patternProperties", "uniqueItems"})
 #: Most ``$ref`` hops followed while building a path.
 _MAX_REFERENCE_HOPS = 8
 _REFERENCE_KEYWORDS = ("$ref", "$dynamicRef")
@@ -41,6 +51,46 @@ _REFERENCE_KEYWORDS = ("$ref", "$dynamicRef")
 _FALSE_SCHEMA_KEYWORD = "falseSchema"
 
 _validators: dict[str, Draft202012Validator | None] = {}
+_costly: dict[str, bool] = {}
+
+
+def _has_costly_keyword(node: Any) -> bool:
+    if isinstance(node, dict):
+        return any(
+            (key in _COSTLY_KEYWORDS and value not in (False, None))
+            or _has_costly_keyword(value)
+            for key, value in node.items()
+        )
+    if isinstance(node, list):
+        return any(_has_costly_keyword(item) for item in node)
+    return False
+
+
+def _argument_limit(arguments: Any, *, costly: bool) -> str | None:
+    """Keyword for the limit ``arguments`` exceeds, or ``None``.
+
+    An iterative walk, so the scan itself cannot recurse. It stops at the
+    first limit it passes.
+    """
+    nodes = 0
+    stack: list[tuple[Any, int]] = [(arguments, 1)]
+    while stack:
+        value, depth = stack.pop()
+        if depth > MAX_ARGUMENT_DEPTH:
+            return "maxDepth"
+        nodes += 1
+        if costly:
+            if nodes > MAX_COSTLY_NODES:
+                return "maxSize"
+            if isinstance(value, str) and len(value) > MAX_COSTLY_STRING:
+                return "maxSize"
+        if isinstance(value, dict):
+            stack.extend((item, depth + 1) for item in value.values())
+            if costly:
+                stack.extend((key, depth + 1) for key in value)
+        elif isinstance(value, list):
+            stack.extend((item, depth + 1) for item in value)
+    return None
 
 
 def _points_outside_itself(node: Any) -> bool:
@@ -59,6 +109,19 @@ def _points_outside_itself(node: Any) -> bool:
     if isinstance(node, list):
         return any(_points_outside_itself(item) for item in node)
     return False
+
+
+def _is_costly(schema: dict[str, Any]) -> bool:
+    """Whether ``schema`` holds a keyword whose cost grows with the input."""
+    try:
+        key = json.dumps(schema, sort_keys=True, separators=(",", ":"))
+    except (TypeError, ValueError):
+        return False
+    if key not in _costly:
+        if len(_costly) >= _MAX_CACHED_VALIDATORS:
+            _costly.clear()
+        _costly[key] = _has_costly_keyword(schema)
+    return _costly[key]
 
 
 def _validator_for(schema: dict[str, Any]) -> Draft202012Validator | None:
@@ -149,10 +212,22 @@ def argument_violations(
     Each entry is ``{"path": ..., "keyword": ...}``. A missing required
     property is named by its own path. An unknown property is reported at its
     parent, without its name. ``arguments`` is never changed.
+
+    Two gateway-defined keywords report input the check will not run on:
+    ``maxDepth`` for arguments nested more than ``MAX_ARGUMENT_DEPTH`` levels,
+    and ``maxSize`` for arguments over ``MAX_COSTLY_NODES`` values or
+    ``MAX_COSTLY_STRING`` characters in a string, applied only when the schema
+    has a regular expression or ``uniqueItems``.
     """
     validator = _validator_for(schema)
     if validator is None:
         return []
+    costly = _is_costly(schema)
+    limit = _argument_limit(arguments, costly=costly)
+    if limit is not None:
+        # Refuse input shaped to make validation expensive, rather than skip
+        # the check and let it through to the debit.
+        return [{"path": "arguments", "keyword": limit}]
     found: set[tuple[str, str]] = set()
     try:
         for error in islice(validator.iter_errors(arguments), _MAX_ERRORS_READ):
@@ -177,6 +252,11 @@ def argument_violations(
                 if missing:
                     continue
             found.add((base, keyword))
+    except RecursionError:
+        # Depth is bounded above, so this means the schema itself recurses
+        # deeper than the interpreter allows. Fail closed.
+        logger.warning("tool_input_schema_unusable reason=recursion")
+        return [{"path": "arguments", "keyword": "maxDepth"}]
     except Exception as exc:
         logger.warning(
             "tool_input_schema_unusable reason=validation_raised class=%s",

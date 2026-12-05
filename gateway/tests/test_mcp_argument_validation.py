@@ -13,7 +13,8 @@ from "charged and refunded".
 from __future__ import annotations
 
 from decimal import Decimal
-from typing import Any
+from datetime import datetime
+from typing import Any, Literal, Optional, Union
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -25,10 +26,18 @@ from app.db.models import IdempotencyRecordModel, PermitModel, ReceiptModel
 from app.main import app
 from app.schemas.billing import ServiceCategory
 from app.services.service_registry import (
+    _annotation_to_json_schema,
     extract_schema_from_callable,
     get_service_registry,
 )
-from app.services.tool_arguments import MAX_VIOLATIONS, argument_violations
+from app.services.tool_arguments import (
+    MAX_ARGUMENT_DEPTH,
+    MAX_COSTLY_NODES,
+    MAX_COSTLY_STRING,
+    MAX_VIOLATIONS,
+    argument_violations,
+)
+from tests.test_mcp_upstream_governed import FakeUpstreamExecutor, _register_upstream
 from tests.test_trust_helpers import create_tool_permit, provision_agent_wallet
 
 MCP_HEADERS = {
@@ -711,3 +720,239 @@ async def test_a_note_at_the_limit_is_written(client, clean_database, dogfood_to
 
     assert "error" not in resp.json(), resp.text
     assert dogfood_tool.DOGFOOD_NOTES_PATH.exists()
+
+
+def test_a_union_with_an_unrepresentable_member_is_unconstrained():
+    """A Literal, a datetime or an Enum has no schema here. Dropping it would
+    narrow the union to its other members and refuse values it accepts."""
+
+    def handler(
+        mode: Optional[Literal["x", "y"]] = None,
+        when: Optional[datetime] = None,
+        either: Union[Literal["q"], int] = 1,
+    ) -> dict:
+        return {}
+
+    assert _annotation_to_json_schema(Optional[Literal["x", "y"]]) is None
+    schema = extract_schema_from_callable(handler)[0]
+
+    assert schema["properties"]["mode"] == {}
+    assert schema["properties"]["when"] == {}
+    assert schema["properties"]["either"] == {}
+    assert argument_violations(schema, {"mode": "x", "either": "q"}) == []
+
+
+def test_an_implicit_optional_parameter_accepts_null():
+    def handler(e: str = None, g: str | None = None, h=None, i: int = 3) -> dict:  # type: ignore[assignment]
+        return {}
+
+    schema = extract_schema_from_callable(handler)[0]
+
+    assert argument_violations(schema, {"e": None, "g": None, "h": None}) == []
+    assert argument_violations(schema, {"e": "text"}) == []
+    assert argument_violations(schema, {"e": 5}) == [
+        {"path": "arguments.e", "keyword": "anyOf"}
+    ]
+    # A parameter with a non-None default is not widened.
+    assert argument_violations(schema, {"i": None}) == [
+        {"path": "arguments.i", "keyword": "type"}
+    ]
+
+
+def _nest(depth: int, leaf: Any) -> dict[str, Any]:
+    value: Any = leaf
+    for _ in range(depth):
+        value = {"n": value}
+    return value
+
+
+RECURSIVE = {
+    "$defs": {
+        "N": {
+            "type": "object",
+            "properties": {"n": {"$ref": "#/$defs/N"}, "v": {"type": "string"}},
+        }
+    },
+    "$ref": "#/$defs/N",
+}
+
+
+def test_deeply_nested_arguments_are_refused_not_skipped():
+    """Deep nesting used to raise RecursionError inside the validator, which
+    the blanket handler turned into "no violations", so the call went on to
+    the debit."""
+    deep = _nest(900, {"v": 5})
+
+    assert argument_violations(RECURSIVE, deep) == [
+        {"path": "arguments", "keyword": "maxDepth"}
+    ]
+    assert argument_violations(RECURSIVE, _nest(MAX_ARGUMENT_DEPTH + 1, {})) == [
+        {"path": "arguments", "keyword": "maxDepth"}
+    ]
+
+
+def test_arguments_within_the_depth_limit_are_validated():
+    shallow = _nest(20, {"v": 5})
+
+    violations = argument_violations(RECURSIVE, shallow)
+
+    assert violations == [{"path": "arguments" + ".n" * 20 + ".v", "keyword": "type"}]
+
+
+def test_a_costly_schema_bounds_the_size_of_the_input():
+    unique = {
+        "type": "object",
+        "properties": {"xs": {"type": "array", "uniqueItems": True}},
+    }
+    pattern = {
+        "type": "object",
+        "properties": {"t": {"type": "string", "pattern": "^(a+)+$"}},
+    }
+
+    many = {"xs": [{"a": i} for i in range(MAX_COSTLY_NODES + 1)]}
+    long_text = {"t": "a" * (MAX_COSTLY_STRING + 1)}
+
+    assert argument_violations(unique, many) == [
+        {"path": "arguments", "keyword": "maxSize"}
+    ]
+    assert argument_violations(pattern, long_text) == [
+        {"path": "arguments", "keyword": "maxSize"}
+    ]
+    assert argument_violations(unique, {"xs": [{"a": i} for i in range(100)]}) == []
+
+
+def test_a_plain_schema_does_not_limit_the_size_of_the_input():
+    """A tool that takes a large document has no costly keyword, so a long
+    string is not a reason to refuse the call."""
+    plain = {"type": "object", "properties": {"t": {"type": "string"}}}
+
+    assert argument_violations(plain, {"t": "x" * 900_000}) == []
+
+
+@pytest.mark.anyio
+async def test_an_explicit_null_for_a_typed_parameter_is_refused(
+    client, clean_database, counted_tool
+):
+    provisioned = await provision_agent_wallet(client)
+    permit = await _permit(client, provisioned)
+    before = await _snapshot(client, provisioned, counted_tool)
+
+    resp = await client.post(
+        "/mcp/messages",
+        **_messages_call(provisioned, permit, {"text": None}, "argcheck-null-1"),
+    )
+
+    error = resp.json()["error"]
+    assert error["code"] == -32602
+    assert error["data"]["violations"] == [
+        {"path": "arguments.text", "keyword": "type"}
+    ]
+    assert await _snapshot(client, provisioned, counted_tool) == before
+
+
+@pytest.mark.anyio
+async def test_a_tool_without_a_stored_schema_is_not_checked(client, clean_database):
+    """A handler that takes only **kwargs has no derived schema, so nothing is
+    validated and every argument reaches it, as before."""
+    provisioned = await provision_agent_wallet(client)
+    seen: list[dict[str, Any]] = []
+
+    def open_handler(**kwargs: Any) -> dict[str, Any]:
+        seen.append(kwargs)
+        return {"ok": True}
+
+    registry = get_service_registry()
+    registry.register_local(
+        service_id=TOOL,
+        name=TOOL,
+        description="Open handler",
+        category=ServiceCategory.AGENT_COMMS,
+        func=open_handler,
+        credits_per_unit=2.0,
+        unit_name="call",
+    )
+    try:
+        assert registry.get_local(TOOL)["input_schema"] is None
+        permit = await _permit(client, provisioned)
+        resp = await client.post(
+            "/mcp/messages",
+            **_messages_call(
+                provisioned, permit, {"anything": 5, "else": [1]}, "argcheck-open-1"
+            ),
+        )
+    finally:
+        registry.unregister_local(TOOL)
+
+    assert "error" not in resp.json(), resp.text
+    assert seen == [{"anything": 5, "else": [1]}]
+
+
+@pytest.mark.anyio
+async def test_an_upstream_tool_is_not_checked_here(client, clean_database):
+    """Upstream schemas are third-party text and are not validated by this
+    check, so the call reaches the upstream executor."""
+    provisioned = await provision_agent_wallet(client)
+    executor = FakeUpstreamExecutor("success")
+    _register_upstream(TOOL, executor)
+    try:
+        permit = await _permit(client, provisioned)
+        resp = await client.post(
+            "/mcp/messages",
+            **_messages_call(
+                provisioned,
+                permit,
+                {"message": 5, "extra": SECRET_VALUE},
+                "argcheck-upstream-1",
+            ),
+        )
+    finally:
+        get_service_registry().unregister_local(TOOL)
+
+    assert resp.json().get("error", {}).get("data", {}).get("error") != (
+        "invalid_arguments"
+    )
+    assert len(executor.calls) == 1
+
+
+@pytest.mark.anyio
+async def test_rest_invoke_repeats_the_refusal_and_runs_once_corrected(
+    client, clean_database, counted_tool
+):
+    provisioned = await provision_agent_wallet(client)
+    permit = await _permit(client, provisioned)
+    key = "argcheck-rest-retry-1"
+
+    first = await client.post(
+        f"/mcp/tools/{TOOL}/invoke",
+        **_invoke_call(provisioned, permit, {"text": 5}, key),
+    )
+    again = await client.post(
+        f"/mcp/tools/{TOOL}/invoke",
+        **_invoke_call(provisioned, permit, {"text": 5}, key),
+    )
+    fixed = await client.post(
+        f"/mcp/tools/{TOOL}/invoke",
+        **_invoke_call(provisioned, permit, {"text": "two"}, key),
+    )
+
+    assert first.status_code == again.status_code == 400
+    assert first.json()["detail"]["violations"] == again.json()["detail"]["violations"]
+    assert fixed.status_code == 200, fixed.text
+    assert counted_tool.effects == ["two"]
+
+
+@pytest.mark.anyio
+async def test_standard_route_runs_with_the_same_key_once_corrected(
+    client, standard_mcp_enabled, clean_database, counted_tool
+):
+    provisioned = await provision_agent_wallet(client)
+    key = "argcheck-standard-retry-1"
+
+    refused = await client.post("/mcp", **_standard_call(provisioned, {"text": 5}, key))
+    fixed = await client.post(
+        "/mcp", **_standard_call(provisioned, {"text": "two"}, key)
+    )
+
+    assert refused.json()["error"]["code"] == -32602
+    assert "error" not in fixed.json(), fixed.text
+    assert counted_tool.effects == ["two"]

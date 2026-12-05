@@ -19,6 +19,7 @@ from app.db.models import (
     HumanApprovalModel,
     IdempotencyRecordModel,
     LedgerEntryModel,
+    McpDispatchAttemptModel,
     PermitModel,
     ReceiptModel,
     WalletModel,
@@ -693,6 +694,26 @@ class RefundReconciliationService:
                     item.ledger_entry_id,
                     with_for_update=True,
                 )
+                # An upstream call's reservation belongs to its dispatch
+                # attempt, and the dispatch reconciler can give it back too.
+                # Locked before the permit, the order
+                # ``release_dispatch_budget_once`` takes them in.
+                attempt: McpDispatchAttemptModel | None = None
+                if receipt.dispatch_attempt_id is not None:
+                    attempt = await session.get(
+                        McpDispatchAttemptModel,
+                        receipt.dispatch_attempt_id,
+                        with_for_update=True,
+                    )
+                    if (
+                        attempt is None
+                        or attempt.idempotency_record_id != record.record_id
+                        or attempt.wallet_id != item.wallet_id
+                        or attempt.permit_id != item.permit_id
+                    ):
+                        raise RefundReconciliationError(
+                            "refund_reconciliation_linkage_invalid"
+                        )
                 permit = await session.get(
                     PermitModel,
                     item.permit_id,
@@ -761,7 +782,16 @@ class RefundReconciliationService:
                     raise RefundReconciliationError(
                         "refund_reconciliation_state_conflict"
                     )
-                if permit.spent_credits < item.credits:
+                # A reservation the dispatch reconciler already gave back is
+                # not a conflict: there is nothing left to release, and
+                # refusing would keep the item pending for a refunded charge.
+                reservation_released = (
+                    attempt is not None and attempt.budget_released_at is not None
+                )
+                release_credits = (
+                    item.credits if attempt is None else attempt.credits_authorized
+                )
+                if not reservation_released and permit.spent_credits < release_credits:
                     raise RefundReconciliationError(
                         "refund_reconciliation_budget_conflict"
                     )
@@ -799,23 +829,59 @@ class RefundReconciliationService:
                 # ``spent_credits`` write is decided by the database, and that
                 # guarantee is only as good as its weakest caller. This one sat
                 # outside that module and wrote back a value read earlier.
-                await session.execute(
-                    sa_update(PermitModel)
-                    .where(
-                        cast(
-                            ColumnElement[bool],
-                            PermitModel.permit_id == permit.permit_id,
+                #
+                # One reservation is released at most once. For an upstream
+                # call the dispatch attempt's ``budget_released_at`` is the
+                # marker every releaser shares, so claim it here with the same
+                # guarded UPDATE as ``release_dispatch_budget_once`` and
+                # subtract only if this transaction won the claim. Without the
+                # claim this release and the dispatch reconciler's each ran
+                # once, in either order, and the permit admitted the call's
+                # cost past ``max_credits``. A local tool has no attempt and no
+                # second releaser; this work item is its only marker.
+                release_claimed = True
+                if attempt is not None:
+                    released_at = utc_now()
+                    claimed = await session.execute(
+                        sa_update(McpDispatchAttemptModel)
+                        .where(
+                            cast(
+                                ColumnElement[bool],
+                                McpDispatchAttemptModel.attempt_id
+                                == attempt.attempt_id,
+                            ),
+                            cast(
+                                ColumnElement[bool],
+                                cast(
+                                    Any, McpDispatchAttemptModel.budget_released_at
+                                ).is_(None),
+                            ),
                         )
+                        .values(
+                            budget_released_at=released_at,
+                            updated_at=released_at,
+                        )
+                        .execution_options(synchronize_session=False)
                     )
-                    .values(
-                        spent_credits=clamped_decrement(
-                            PermitModel.spent_credits, item.credits
-                        ),
-                        updated_at=utc_now(),
+                    release_claimed = (cast(Any, claimed).rowcount or 0) == 1
+                if release_claimed:
+                    await session.execute(
+                        sa_update(PermitModel)
+                        .where(
+                            cast(
+                                ColumnElement[bool],
+                                PermitModel.permit_id == permit.permit_id,
+                            )
+                        )
+                        .values(
+                            spent_credits=clamped_decrement(
+                                PermitModel.spent_credits, release_credits
+                            ),
+                            updated_at=utc_now(),
+                        )
+                        .execution_options(synchronize_session=False)
                     )
-                    .execution_options(synchronize_session=False)
-                )
-                await session.refresh(permit)
+                    await session.refresh(permit)
                 resolved_at = utc_now().isoformat()
                 state = cast(dict[str, Any], payload["refund_reconciliation"])
                 state["status"] = "resolved"

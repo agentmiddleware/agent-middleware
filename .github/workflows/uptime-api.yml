@@ -1,0 +1,249 @@
+name: AMW API Uptime Check
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: uptime-api
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check /health endpoint
+        id: health
+        run: |
+          echo "Checking https://api.agentmiddleware.dev/health"
+
+          # Curl's built-in retry appends every attempt's body to stdout and cannot reset it.
+          # Judge each attempt from its own file instead (one retry, two attempts).
+          URL="https://api.agentmiddleware.dev/health"
+          WORKDIR=$(mktemp -d)
+          trap 'rm -rf "$WORKDIR"' EXIT
+
+          ATTEMPT=1
+          MAX_ATTEMPTS=2
+          PASS=0
+          while [ "$ATTEMPT" -le "$MAX_ATTEMPTS" ]; do
+            BODY_FILE=$(mktemp "${WORKDIR}/body.XXXXXX")
+            CODE_FILE=$(mktemp "${WORKDIR}/code.XXXXXX")
+
+            START_MS=$(date +%s%3N)
+            # Capture curl's status so a failed attempt can retry. Exit 0 is required
+            # before this attempt can pass; HTTP 200 alone is not a complete transfer.
+            CURL_RC=0
+            curl -sS --max-time 10 -o "$BODY_FILE" -w '%{http_code}' "$URL" > "$CODE_FILE" || CURL_RC=$?
+            END_MS=$(date +%s%3N)
+
+            HTTP_CODE=$(tr -d '[:space:]' < "$CODE_FILE")
+            if [ -z "$HTTP_CODE" ]; then
+              HTTP_CODE="000"
+            fi
+            LATENCY_MS=$((END_MS - START_MS))
+
+            # Require exactly one top-level JSON object before field checks.
+            # `jq -e .` accepts several top-level values and keeps the last, so
+            # {} followed by {"status":"healthy"} would otherwise pass.
+            # Empty input, truncated JSON, arrays, and scalars fail closed.
+            PARSE_OK=0
+            if [ "$CURL_RC" -eq 0 ] && jq -e -s 'length == 1 and (.[0] | type == "object")' "$BODY_FILE" >/dev/null; then
+              PARSE_OK=1
+            fi
+
+            # jq -e fails closed when .status is missing, null, or not "healthy".
+            if [ "$CURL_RC" -eq 0 ] && [ "$PARSE_OK" -eq 1 ] && [ "$HTTP_CODE" = "200" ] && jq -e '.status == "healthy"' "$BODY_FILE" >/dev/null; then
+              PASS=1
+              break
+            fi
+
+            # Display only. This does not decide pass/fail.
+            STATUS=$(jq -r '.status // "missing"' "$BODY_FILE" 2>/dev/null || echo "parse-error")
+
+            if [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ]; then
+              echo "Attempt ${ATTEMPT} failed (curl ${CURL_RC}, HTTP ${HTTP_CODE}, json_ok ${PARSE_OK}, status '${STATUS:-empty}'); retrying in 20 seconds"
+              sleep 20
+            fi
+            ATTEMPT=$((ATTEMPT + 1))
+          done
+
+          BODY=$(cat "$BODY_FILE")
+
+          echo "latency_ms=$LATENCY_MS" >> "$GITHUB_OUTPUT"
+          echo "http_code=$HTTP_CODE" >> "$GITHUB_OUTPUT"
+
+          echo "### /health" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Status: $HTTP_CODE" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Latency: ${LATENCY_MS}ms" >> "$GITHUB_STEP_SUMMARY"
+          echo '```json' >> "$GITHUB_STEP_SUMMARY"
+          if ! jq . "$BODY_FILE" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null; then
+            cat "$BODY_FILE" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$PASS" -ne 1 ]; then
+            if [ "$CURL_RC" -ne 0 ]; then
+              echo "::error::Health endpoint request failed (curl exit ${CURL_RC}, HTTP ${HTTP_CODE}, latency: ${LATENCY_MS}ms)"
+              echo "Response body: $BODY"
+              exit 1
+            fi
+
+            if [ "$HTTP_CODE" != "200" ]; then
+              echo "::error::Health endpoint returned HTTP $HTTP_CODE (latency: ${LATENCY_MS}ms)"
+              echo "Response body: $BODY"
+              exit 1
+            fi
+
+            if [ "$PARSE_OK" -ne 1 ]; then
+              echo "::error::Health endpoint returned invalid JSON (HTTP ${HTTP_CODE}, latency: ${LATENCY_MS}ms)"
+              echo "Response body: $BODY"
+              exit 1
+            fi
+
+            echo "::error::Health endpoint missing .status field or status is not 'healthy' (actual: '${STATUS:-missing}') (latency: ${LATENCY_MS}ms)"
+            echo "Response body: $BODY"
+            exit 1
+          fi
+
+          echo "✅ Health endpoint OK (${LATENCY_MS}ms)"
+
+      - name: Check /health/dependencies endpoint
+        id: dependencies
+        run: |
+          echo "Checking https://api.agentmiddleware.dev/health/dependencies"
+
+          # Curl's built-in retry appends every attempt's body to stdout and cannot reset it.
+          # Judge each attempt from its own file instead (one retry, two attempts).
+          URL="https://api.agentmiddleware.dev/health/dependencies"
+          WORKDIR=$(mktemp -d)
+          trap 'rm -rf "$WORKDIR"' EXIT
+
+          ATTEMPT=1
+          MAX_ATTEMPTS=2
+          PASS=0
+          while [ "$ATTEMPT" -le "$MAX_ATTEMPTS" ]; do
+            BODY_FILE=$(mktemp "${WORKDIR}/body.XXXXXX")
+            CODE_FILE=$(mktemp "${WORKDIR}/code.XXXXXX")
+
+            START_MS=$(date +%s%3N)
+            # Capture curl's status so a failed attempt can retry. Exit 0 is required
+            # before this attempt can pass; HTTP 200 alone is not a complete transfer.
+            CURL_RC=0
+            curl -sS --max-time 10 -o "$BODY_FILE" -w '%{http_code}' "$URL" > "$CODE_FILE" || CURL_RC=$?
+            END_MS=$(date +%s%3N)
+
+            HTTP_CODE=$(tr -d '[:space:]' < "$CODE_FILE")
+            if [ -z "$HTTP_CODE" ]; then
+              HTTP_CODE="000"
+            fi
+            LATENCY_MS=$((END_MS - START_MS))
+
+            # Require exactly one top-level JSON object before field checks.
+            # `jq -e .` accepts several top-level values and keeps the last, so
+            # {} followed by {"status":"healthy"} would otherwise pass.
+            # Empty input, truncated JSON, arrays, and scalars fail closed.
+            PARSE_OK=0
+            if [ "$CURL_RC" -eq 0 ] && jq -e -s 'length == 1 and (.[0] | type == "object")' "$BODY_FILE" >/dev/null; then
+              PARSE_OK=1
+            fi
+
+            # jq -e fails closed when a required field is missing or has the wrong value.
+            if [ "$CURL_RC" -eq 0 ] && [ "$PARSE_OK" -eq 1 ] && [ "$HTTP_CODE" = "200" ] && jq -e '.status == "healthy"' "$BODY_FILE" >/dev/null && jq -e '.runtime_degradation.degraded == false' "$BODY_FILE" >/dev/null; then
+              PASS=1
+              break
+            fi
+
+            # Display only. This does not decide pass/fail.
+            STATUS=$(jq -r '.status // "missing"' "$BODY_FILE" 2>/dev/null || echo "parse-error")
+            DEGRADED=$(jq -r '.runtime_degradation.degraded // "missing"' "$BODY_FILE" 2>/dev/null || echo "parse-error")
+
+            if [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ]; then
+              echo "Attempt ${ATTEMPT} failed (curl ${CURL_RC}, HTTP ${HTTP_CODE}, json_ok ${PARSE_OK}, status '${STATUS:-empty}', degraded '${DEGRADED:-empty}'); retrying in 20 seconds"
+              sleep 20
+            fi
+            ATTEMPT=$((ATTEMPT + 1))
+          done
+
+          BODY=$(cat "$BODY_FILE")
+
+          echo "latency_ms=$LATENCY_MS" >> "$GITHUB_OUTPUT"
+          echo "http_code=$HTTP_CODE" >> "$GITHUB_OUTPUT"
+
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "### /health/dependencies" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Status: $HTTP_CODE" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Latency: ${LATENCY_MS}ms" >> "$GITHUB_STEP_SUMMARY"
+          echo '```json' >> "$GITHUB_STEP_SUMMARY"
+          if ! jq . "$BODY_FILE" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null; then
+            cat "$BODY_FILE" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$PASS" -ne 1 ]; then
+            if [ "$CURL_RC" -ne 0 ]; then
+              echo "::error::Dependencies endpoint request failed (curl exit ${CURL_RC}, HTTP ${HTTP_CODE}, latency: ${LATENCY_MS}ms)"
+              echo "Response body: $BODY"
+              exit 1
+            fi
+
+            if [ "$HTTP_CODE" != "200" ]; then
+              echo "::error::Dependencies endpoint returned HTTP $HTTP_CODE (latency: ${LATENCY_MS}ms)"
+              echo "Response body: $BODY"
+              exit 1
+            fi
+
+            if [ "$PARSE_OK" -ne 1 ]; then
+              echo "::error::Dependencies endpoint returned invalid JSON (HTTP ${HTTP_CODE}, latency: ${LATENCY_MS}ms)"
+              echo "Response body: $BODY"
+              exit 1
+            fi
+
+            if [ "$STATUS" != "healthy" ]; then
+              echo "::error::Dependencies endpoint missing .status field or status is not 'healthy' (actual: '$STATUS') (latency: ${LATENCY_MS}ms)"
+              echo "Response body: $BODY"
+              exit 1
+            fi
+
+            # If we reach here, .status was healthy but .runtime_degradation.degraded check failed.
+            # REASONS is display only.
+            REASONS=$(jq -r '.runtime_degradation.reasons // [] | join(", ")' "$BODY_FILE" 2>/dev/null || echo "")
+            echo "::error::Dependencies endpoint missing .runtime_degradation.degraded field or degraded is not false (actual: '$DEGRADED') (latency: ${LATENCY_MS}ms)"
+            if [ -n "$REASONS" ]; then
+              echo "Degradation reasons: $REASONS"
+            fi
+            echo "Response body: $BODY"
+            exit 1
+          fi
+
+          echo "✅ Dependencies endpoint OK (${LATENCY_MS}ms)"
+
+      - name: Check TLS certificate expiry
+        run: |
+          echo "Checking TLS certificate for api.agentmiddleware.dev"
+          
+          CERT_INFO=$(echo | openssl s_client -servername api.agentmiddleware.dev -connect api.agentmiddleware.dev:443 2>/dev/null | openssl x509 -noout -dates)
+          
+          EXPIRY_DATE=$(echo "$CERT_INFO" | grep "notAfter=" | cut -d= -f2)
+          EXPIRY_EPOCH=$(date -d "$EXPIRY_DATE" +%s)
+          NOW_EPOCH=$(date +%s)
+          DAYS_UNTIL_EXPIRY=$(( (EXPIRY_EPOCH - NOW_EPOCH) / 86400 ))
+          
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### TLS Certificate" >> $GITHUB_STEP_SUMMARY
+          echo "- Expires: $EXPIRY_DATE" >> $GITHUB_STEP_SUMMARY
+          echo "- Days until expiry: $DAYS_UNTIL_EXPIRY" >> $GITHUB_STEP_SUMMARY
+          
+          if [ $DAYS_UNTIL_EXPIRY -lt 7 ]; then
+            echo "::error::TLS certificate expires in $DAYS_UNTIL_EXPIRY days (less than 7 days)"
+            exit 1
+          elif [ $DAYS_UNTIL_EXPIRY -lt 21 ]; then
+            echo "::warning::TLS certificate expires in $DAYS_UNTIL_EXPIRY days (less than 21 days)"
+          fi
+          
+          echo "✅ TLS certificate valid for $DAYS_UNTIL_EXPIRY more days"

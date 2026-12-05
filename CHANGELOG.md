@@ -4,6 +4,13 @@ This repository starts with a fresh history. Releases are listed here once tagge
 
 ## [Unreleased]
 
+- Docs: site pages for permits and receipts describe reference gateway
+  auto-mint on `POST /mcp`. An unkeyed retry verifies an enterprise bearer
+  before a permit is minted, and a failed check is `idempotency_key_required`.
+  A demo wallet mismatch on `/mcp/messages` and
+  `/mcp/tools/{service_id}/invoke` writes no `mcp.invoke` audit. The normative
+  permit draft is unchanged because no RFC decision is linked. Branch
+  `amw/security-automint-optin` remains a planned opt-in, not shipped behavior.
 - Receipts: additive signed fields `permit_digest`, `approval_digest`,
   `counterparty`, `sequence` (per-permit, from 0 when a caller opts in; left
   unset otherwise), and `prev_receipt_digest` (omitted at sequence 0). Digests

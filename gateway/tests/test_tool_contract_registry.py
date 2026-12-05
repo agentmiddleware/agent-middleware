@@ -766,19 +766,30 @@ def test_matching_contract_aliases_accepted(
 
 
 @pytest.mark.parametrize("alias", ["tool_contract", "contract"])
+@pytest.mark.parametrize("contract_form", ["mapping", "instance", "mapping_with_none"])
 @pytest.mark.parametrize(
     ("explicit_args", "mapping"),
     [
         ({"honors_idempotency_key": False}, {"status_endpoint": "/status"}),
         ({"status_endpoint": "/status"}, {"honors_idempotency_key": False}),
+        ({"honors_idempotency_key": True}, {"status_endpoint": "/status"}),
+        ({"status_endpoint": "/status"}, {"honors_idempotency_key": True}),
     ],
 )
-def test_partial_contract_mapping_preserves_explicit_fields(
+def test_partial_contract_preserves_explicit_fields(
     register_contract_tool: Callable[..., dict[str, Any]],
     alias: str,
+    contract_form: str,
     explicit_args: dict[str, Any],
     mapping: dict[str, Any],
 ) -> None:
-    record = register_contract_tool(**explicit_args, **{alias: mapping})
-    assert record["honors_idempotency_key"] is False
-    assert record["status_endpoint"] == "/status"
+    declaration: ToolContract | dict[str, Any] = mapping
+    if contract_form == "instance":
+        declaration = ToolContract.from_dict(mapping)
+    elif contract_form == "mapping_with_none":
+        declaration = {**dict.fromkeys(explicit_args), **mapping}
+
+    record = register_contract_tool(**explicit_args, **{alias: declaration})
+    expected = ToolContract.from_dict({**explicit_args, **mapping})
+    assert record["honors_idempotency_key"] is expected.honors_idempotency_key
+    assert record["status_endpoint"] == expected.status_endpoint

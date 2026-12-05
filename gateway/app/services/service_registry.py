@@ -280,6 +280,8 @@ def _resolve_tool_contract(
 
     for _, supplied in aliases:
         for field, value in supplied.items():
+            if value is None:
+                continue
             if values[field] is not None and values[field] != value:
                 raise ValueError(f"conflicting {field} provided")
             if values[field] is None:

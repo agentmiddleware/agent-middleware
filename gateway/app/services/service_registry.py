@@ -150,21 +150,13 @@ def extract_schema_from_callable(
 
         properties = {}
         required = []
-        # A handler that takes ``**kwargs`` accepts properties beyond the
-        # declared ones, and an unannotated parameter is accepted without
-        # being listed below. Either way the schema must not close the object.
+        # Only a handler that takes ``**kwargs`` accepts properties beyond
+        # the declared ones. An unannotated parameter is still a named
+        # parameter, so it is declared below with an unconstrained schema
+        # and the object stays closed.
         accepts_extra = any(
             param.kind is inspect.Parameter.VAR_KEYWORD
-            or (
-                param.kind
-                not in (
-                    inspect.Parameter.VAR_POSITIONAL,
-                    inspect.Parameter.VAR_KEYWORD,
-                )
-                and name not in ("self", "cls")
-                and name not in type_hints
-            )
-            for name, param in sig.parameters.items()
+            for param in sig.parameters.values()
         )
 
         for param_name, param in sig.parameters.items():
@@ -181,9 +173,11 @@ def extract_schema_from_callable(
             if param_name in type_hints:
                 hint = type_hints[param_name]
                 properties[param_name] = _annotation_to_json_schema(hint) or {}
+            else:
+                properties[param_name] = {}
 
-                if param.default is inspect.Parameter.empty:
-                    required.append(param_name)
+            if param.default is inspect.Parameter.empty:
+                required.append(param_name)
 
         input_schema = (
             {

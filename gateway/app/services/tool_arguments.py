@@ -36,6 +36,9 @@ _MAX_CACHED_VALIDATORS = 512
 #: Most ``$ref`` hops followed while building a path.
 _MAX_REFERENCE_HOPS = 8
 _REFERENCE_KEYWORDS = ("$ref", "$dynamicRef")
+#: Keyword reported for a boolean ``False`` subschema, which has no keyword
+#: of its own in JSON Schema but forbids every value at that location.
+_FALSE_SCHEMA_KEYWORD = "falseSchema"
 
 _validators: dict[str, Draft202012Validator | None] = {}
 
@@ -153,7 +156,14 @@ def argument_violations(
     found: set[tuple[str, str]] = set()
     try:
         for error in islice(validator.iter_errors(arguments), _MAX_ERRORS_READ):
-            keyword = str(error.validator)
+            # A boolean ``False`` subschema yields no validator keyword
+            # (``error.validator`` is ``None``); report the defined
+            # false-schema keyword instead of the string ``"None"``.
+            keyword = (
+                str(error.validator)
+                if error.validator is not None
+                else _FALSE_SCHEMA_KEYWORD
+            )
             base, complete = _path(schema, error.absolute_path)
             if complete and keyword == "required" and isinstance(error.instance, dict):
                 declared = error.validator_value

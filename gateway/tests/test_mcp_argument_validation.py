@@ -500,18 +500,61 @@ def test_a_kwargs_handler_gets_an_open_schema():
     assert extract_schema_from_callable(open_)[0]["additionalProperties"] is True
 
 
-def test_an_unannotated_parameter_keeps_the_schema_open():
-    """An unannotated parameter is not listed, so the object must stay open
-    or a call that passes it would be refused."""
+def test_an_unannotated_parameter_is_a_closed_unconstrained_property():
+    """An unannotated parameter is declared with an unconstrained schema
+    and the object stays closed, so an unknown property is refused."""
 
     def mixed(text: str = "one", extra=None) -> dict:
         return {"text": text}
 
     schema = extract_schema_from_callable(mixed)[0]
 
-    assert schema["properties"] == {"text": {"type": "string"}}
-    assert schema["additionalProperties"] is True
+    assert schema["properties"] == {"text": {"type": "string"}, "extra": {}}
+    assert schema["additionalProperties"] is False
     assert argument_violations(schema, {"text": "one", "extra": 5}) == []
+    assert argument_violations(schema, {"text": "one", "bogus": 1}) == [
+        {"path": "arguments", "keyword": "additionalProperties"}
+    ]
+
+    # A parameter without a default is required whether or not it is
+    # annotated.
+    def needs_unannotated(text: str, extra) -> dict:
+        return {"text": text}
+
+    required_schema = extract_schema_from_callable(needs_unannotated)[0]
+    assert required_schema["properties"] == {
+        "text": {"type": "string"},
+        "extra": {},
+    }
+    assert required_schema["required"] == ["text", "extra"]
+    assert argument_violations(required_schema, {"text": "one"}) == [
+        {"path": "arguments.extra", "keyword": "required"}
+    ]
+
+
+def test_a_boolean_false_subschema_reports_a_defined_keyword():
+    """A boolean ``False`` subschema has no JSON Schema keyword; the
+    violation must name the defined false-schema keyword, never ``None``."""
+
+    schema = {"type": "object", "properties": {"a": False}}
+
+    assert argument_violations(schema, {"a": 1}) == [
+        {"path": "arguments", "keyword": "falseSchema"}
+    ]
+    assert argument_violations(schema, {}) == []
+
+    nested = {
+        "type": "object",
+        "properties": {
+            "inner": {
+                "type": "object",
+                "properties": {"b": False},
+            }
+        },
+    }
+    assert argument_violations(nested, {"inner": {"b": 1}}) == [
+        {"path": "arguments.inner", "keyword": "falseSchema"}
+    ]
 
 
 def test_an_annotated_kwargs_parameter_is_not_a_property():

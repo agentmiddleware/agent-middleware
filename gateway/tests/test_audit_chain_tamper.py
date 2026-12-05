@@ -19,8 +19,13 @@ from app.db.models import AuditChainHeadModel, ControlPlaneAuditEventModel
 from app.services.audit_chain import (
     AuditChainContendedError,
     AuditChainHeadMissingError,
+    _clone_audit_intent,
     _sign_with_previous,
+    append_chained_audit_event,
+    is_pending_unsigned_audit_event,
+    persist_unsigned_audit_event,
     verify_audit_chain,
+    verify_audit_event_link,
 )
 from app.services.audit_log import record_audit_event
 from app.services.signing_keys import get_signing_key_service, sha256_hex
@@ -576,3 +581,166 @@ async def test_legacy_seq_zero_chain_without_a_head_still_verifies(clean_databas
     result = await verify_audit_chain(wallet_id=wallet_id)
     assert result.valid is True, result
     assert result.checked_events == 3
+
+
+async def _rewrite_as_headless_legacy_chain(wallet_id: str) -> str:
+    """Resign recorded rows as a pre-sequence chain and drop the head.
+
+    Returns the chain hash of the legacy tail. Callers use that as the
+    predecessor a later recovery must keep.
+    """
+    factory = get_session_factory()
+    async with factory() as session:
+        rows = (
+            (
+                await session.execute(
+                    select(ControlPlaneAuditEventModel)
+                    .where(ControlPlaneAuditEventModel.wallet_id == wallet_id)
+                    .order_by(ControlPlaneAuditEventModel.created_at)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        previous_hash = None
+        tail_hash = ""
+        for row in rows:
+            row.seq = 0
+            row.previous_hash = previous_hash
+            payload = _payload_without_seq(row)
+            row.payload_hash = sha256_hex(payload)
+            payload["payload_hash"] = row.payload_hash
+            assert row.signature_key_id is not None
+            row.signature, row.signature_key_id, _ = (
+                get_signing_key_service().sign_payload_with_key_id(
+                    payload, row.signature_key_id
+                )
+            )
+            row.chain_hash = sha256_hex(
+                {
+                    "previous_hash": previous_hash,
+                    "payload_hash": row.payload_hash,
+                    "signature": row.signature,
+                }
+            )
+            previous_hash = row.chain_hash
+            tail_hash = row.chain_hash
+            session.add(row)
+        head = await session.get(AuditChainHeadModel, wallet_id)
+        assert head is not None
+        await session.delete(head)
+        await session.commit()
+    return tail_hash
+
+
+@pytest.mark.anyio
+async def test_pending_recovery_continues_a_headless_legacy_chain(clean_database):
+    """A newer unsigned row must not become the predecessor of a legacy tail.
+
+    Legacy rows all store seq 0 and have no head. A signing outage then
+    records an unsigned event, and a second newer unsigned row is still
+    waiting when recovery signs the first. Predecessor selection has to
+    ignore both, or recovery signs sequence 1 with an empty previous hash
+    and a one-event check treats that unsigned row as the tail.
+    """
+    wallet_id = "wlt-legacy-pending-recovery"
+    base = utc_now()
+    for n in range(2):
+        await record_audit_event(
+            event="trust.legacy",
+            wallet_id=wallet_id,
+            created_at=base + timedelta(seconds=n),
+            metadata={"n": n},
+        )
+    tail_hash = await _rewrite_as_headless_legacy_chain(wallet_id)
+
+    outage = ControlPlaneAuditEventModel(
+        event_id="audit-legacy-outage",
+        created_at=base + timedelta(seconds=10),
+        event="mcp.refund_reconciliation.resolved",
+        wallet_id=wallet_id,
+        ok=True,
+        metadata_json="{}",
+    )
+    await persist_unsigned_audit_event(outage)
+    still_pending = ControlPlaneAuditEventModel(
+        event_id="audit-legacy-still-pending",
+        created_at=base + timedelta(seconds=11),
+        event="mcp.refund_reconciliation.resolved",
+        wallet_id=wallet_id,
+        ok=True,
+        metadata_json='{"later": true}',
+    )
+    await persist_unsigned_audit_event(still_pending)
+
+    recovered = await append_chained_audit_event(_clone_audit_intent(outage))
+    assert recovered.seq == 1
+    assert recovered.previous_hash == tail_hash
+    assert recovered.signature
+    assert is_pending_unsigned_audit_event(recovered) is False
+
+    factory = get_session_factory()
+    async with factory() as session:
+        waiting = await session.get(ControlPlaneAuditEventModel, still_pending.event_id)
+    assert waiting is not None
+    assert is_pending_unsigned_audit_event(waiting) is True
+
+    link = await verify_audit_event_link(recovered)
+    assert link.valid is True, link
+    chain = await verify_audit_chain(wallet_id=wallet_id)
+    assert chain.valid is True, chain
+    assert chain.checked_events == 3
+
+
+@pytest.mark.anyio
+async def test_stripped_legacy_genesis_is_not_a_pending_commitment(clean_database):
+    """Clearing legacy signing evidence must not make the chain look empty.
+
+    A legacy genesis payload already omits seq and has no previous hash.
+    Removing its signature, signing key, and chain hash used to leave a
+    payload hash that matched the unsigned commitment, so verification
+    skipped the only event and reported a valid chain.
+    """
+    wallet_id = "wlt-legacy-genesis-stripped"
+    await record_audit_event(
+        event="trust.legacy",
+        wallet_id=wallet_id,
+        metadata={"n": 0},
+    )
+    await _rewrite_as_headless_legacy_chain(wallet_id)
+
+    factory = get_session_factory()
+    async with factory() as session:
+        event = (
+            await session.execute(
+                select(ControlPlaneAuditEventModel).where(
+                    ControlPlaneAuditEventModel.wallet_id == wallet_id
+                )
+            )
+        ).scalar_one()
+        event.signature = None
+        event.signature_key_id = None
+        event.chain_hash = None
+        session.add(event)
+        await session.commit()
+        stored_id = event.event_id
+
+    async with factory() as session:
+        damaged = await session.get(ControlPlaneAuditEventModel, stored_id)
+    assert damaged is not None
+    # The stored hash is still the legacy genesis body. That body is what
+    # an unsigned commitment used to hash, so recognition must not use it.
+    assert damaged.seq == 0
+    assert damaged.previous_hash is None
+    assert damaged.payload_hash == sha256_hex(_payload_without_seq(damaged))
+    assert is_pending_unsigned_audit_event(damaged) is False
+
+    chain = await verify_audit_chain(wallet_id=wallet_id)
+    assert chain.valid is False
+    assert chain.reason == "audit_signature_missing"
+    assert chain.broken_event_id == stored_id
+
+    link = await verify_audit_event_link(damaged)
+    assert link.valid is False
+    assert link.reason == "audit_signature_missing"
+    assert link.broken_event_id == stored_id

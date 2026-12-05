@@ -188,7 +188,7 @@ def _legacy_kwargs_content(schema: dict[str, Any], arguments: dict[str, Any]) ->
     if len(arguments) != 1 or not isinstance(legacy, dict):
         return None
     try:
-        from jsonschema.validators import validator_for
+        from jsonschema.validators import validator_for  # type: ignore[import-untyped]
         from referencing import Registry
 
         validator_class = validator_for(schema)

@@ -7,7 +7,8 @@ Measures:
 
 Repo-native style matches ``gateway/scripts/awi_representation_benchmark.py``:
 print JSON, optional ``--check`` shape validation, and ``--fail-on-regression``
-against a recorded baseline (fails when any p95 exceeds 2x baseline).
+against a recorded baseline (stable paths fail above 2x p95; near-zero
+baselines use an absolute floor).
 """
 
 from __future__ import annotations
@@ -238,16 +239,27 @@ def _validate(report: dict[str, Any]) -> None:
                 raise SystemExit(f"{name}.{key} is negative")
 
 
+# Baselines below this are timer noise. Stable measurements use a strict 2x gate.
+_NEAR_ZERO_P95_MS = 0.05
+_ABS_FLOOR_MS = {
+    "idempotency_key_derivation": 0.5,
+    "upstream_status_lookup": 0.5,
+    "limiter_check": 3.0,
+}
+
+
+def _p95_threshold(name: str, base_p95: float) -> float:
+    """2x for a stable baseline. The floor applies only when the baseline is near zero."""
+    doubled = base_p95 * 2.0
+    if base_p95 < _NEAR_ZERO_P95_MS:
+        return max(doubled, _ABS_FLOOR_MS.get(name, 1.0))
+    return doubled
+
+
 def _check_regression(report: dict[str, Any], baseline_path: Path) -> None:
     if not baseline_path.is_file():
         raise SystemExit(f"baseline not found: {baseline_path}")
     baseline = json.loads(baseline_path.read_text())
-    # Absolute floor avoids false fails on sub-ms noise and SQLite fixture jitter.
-    abs_floor_ms = {
-        "idempotency_key_derivation": 0.5,
-        "upstream_status_lookup": 0.5,
-        "limiter_check": 3.0,
-    }
     failures: list[str] = []
     for name, stats in report["paths"].items():
         base = (baseline.get("paths") or {}).get(name) or {}
@@ -255,14 +267,14 @@ def _check_regression(report: dict[str, Any], baseline_path: Path) -> None:
         if base_p95 <= 0:
             continue
         actual_p95 = float(stats["p95_ms"])
-        threshold = max(base_p95 * 2.0, base_p95 + abs_floor_ms.get(name, 1.0))
+        threshold = _p95_threshold(name, base_p95)
         if actual_p95 > threshold:
             failures.append(
                 f"{name}: p95_ms {actual_p95:.4f} > threshold {threshold:.4f} "
-                f"(2x baseline {base_p95:.4f} or baseline+floor)"
+                f"(baseline {base_p95:.4f})"
             )
     if failures:
-        raise SystemExit("regression >2x baseline:\n" + "\n".join(failures))
+        raise SystemExit("regression above the p95 gate:\n" + "\n".join(failures))
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -288,7 +300,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--fail-on-regression",
         action="store_true",
-        help="exit non-zero when any path p95 exceeds 2x the baseline (with floor)",
+        help="exit non-zero when a stable path p95 exceeds 2x the baseline",
     )
     parser.add_argument(
         "--baseline",

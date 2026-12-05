@@ -98,7 +98,7 @@ def build_deps(settings: HubSettings, *, clock: Clock | None = None) -> AppDeps:
         settings=settings,
         session_factory=factory,
         queue=PostgresQueue(factory, clock),
-        limiter=load_limiter(settings, clock=clock),
+        limiter=load_limiter(settings, clock=clock, session_factory=factory),
         provider=provider,
         transcript=transcript,
         permits=build_permit_client(settings),

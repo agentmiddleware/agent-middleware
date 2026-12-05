@@ -271,6 +271,56 @@ class FallbackIdempotency(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
+class SlackHubThreadLimit(Base):
+    """Per-thread turn and wall-clock chain state. Naive UTC, matching the limiter."""
+
+    __tablename__ = "slack_hub_thread_limits"
+    __table_args__ = (
+        CheckConstraint("turn_count >= 0", name="ck_slack_hub_thread_turn_count"),
+        Index("ix_slack_hub_thread_limits_updated", "updated_at"),
+    )
+
+    workspace_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    thread_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    turn_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    chain_started_at: Mapped[datetime] = mapped_column(DateTime(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(), nullable=False)
+
+
+class SlackHubRateBucket(Base):
+    """Per-agent and workspace rate window counter."""
+
+    __tablename__ = "slack_hub_rate_buckets"
+    __table_args__ = (
+        CheckConstraint("request_count >= 0", name="ck_slack_hub_rate_request_count"),
+        Index("ix_slack_hub_rate_buckets_updated", "updated_at"),
+    )
+
+    workspace_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    agent_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    window_start: Mapped[datetime] = mapped_column(DateTime(), primary_key=True)
+    request_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(), nullable=False)
+
+
+class SlackHubAgentBudget(Base):
+    """Per-agent credit budget. Mutations go through the limiter's atomic SQL."""
+
+    __tablename__ = "slack_hub_agent_budgets"
+    __table_args__ = (
+        CheckConstraint("spent_credits >= 0", name="ck_slack_hub_budget_spent_nonneg"),
+        CheckConstraint("max_credits >= 0", name="ck_slack_hub_budget_max_nonneg"),
+        CheckConstraint("spent_credits <= max_credits", name="ck_slack_hub_budget_spent_le_max"),
+    )
+
+    agent_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    spent_credits: Mapped[Decimal] = mapped_column(
+        Numeric(precision=20, scale=8), nullable=False, server_default="0"
+    )
+    max_credits: Mapped[Decimal] = mapped_column(Numeric(precision=20, scale=8), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(), nullable=False)
+
+
 def make_engine(url: str) -> AsyncEngine:
     """Create an async engine. In-memory SQLite uses one shared connection."""
     kwargs: dict[str, Any] = {}

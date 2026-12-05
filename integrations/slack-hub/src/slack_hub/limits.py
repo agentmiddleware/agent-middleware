@@ -1,11 +1,9 @@
 """Limiter protocol used by the dispatcher.
 
-``PerfLimiterAdapter`` talks to the performance branch's ``SlackHubLimiter``
-when that module is importable. On this branch the module is absent, so
-``load_limiter`` falls back to ``FixtureLimiter`` and logs
-``limiter_fallback_fixture``.
-
-# TODO(perf-limiter): run against real SlackHubLimiter after merge.
+``load_limiter`` selects ``perf`` (default), ``fixture``, or a dotted class
+path. ``perf`` constructs ``SlackHubLimiter`` with the app session factory and
+a config mapped from ``HubSettings``. If that module cannot be imported,
+``load_limiter`` logs ``limiter_fallback_fixture`` and uses ``FixtureLimiter``.
 """
 
 from __future__ import annotations
@@ -20,6 +18,7 @@ from typing import Protocol
 import structlog
 
 from slack_hub.clock import Clock, SystemClock
+from slack_hub.config import SlackHubLimiterConfig
 from slack_hub.settings import HubSettings
 
 log = structlog.get_logger(__name__)
@@ -181,32 +180,35 @@ class FixtureLimiter:
         )
 
 
+def limiter_config_from_settings(settings: HubSettings) -> SlackHubLimiterConfig:
+    """Map hub settings onto the Postgres limiter config."""
+    return SlackHubLimiterConfig(
+        max_turns=settings.hub_default_max_turns,
+        max_wall_seconds=settings.hub_default_deadline_seconds,
+        rate_limit=settings.hub_rate_per_minute,
+        rate_window_seconds=60,
+        default_budget_credits=float(settings.hub_default_budget_credits),
+    )
+
+
+def _import_module(name: str):
+    return importlib.import_module(name)
+
+
 class PerfLimiterAdapter:
-    """Map hub limit requests onto ``slack_hub.limiter.SlackHubLimiter``.
+    """Map hub limit requests onto ``slack_hub.limiter.SlackHubLimiter``."""
 
-    The performance module is imported lazily so this branch imports cleanly
-    when that file is not present.
-
-    # TODO(consolidate after #454)
-    This adapter reaches Performance's limiter through lazy import with a
-    fixture fallback when the module is not present. After PR #454 merges,
-    this adapter and FixtureLimiter can be consolidated.
-    """
-
-    def __init__(self, settings: HubSettings) -> None:
-        limiter_mod = importlib.import_module("slack_hub.limiter")
-        errors_mod = importlib.import_module("slack_hub.errors")
+    def __init__(self, settings: HubSettings, session_factory: object) -> None:
+        if session_factory is None:
+            raise TypeError("session_factory is required")
+        limiter_mod = _import_module("slack_hub.limiter")
+        errors_mod = _import_module("slack_hub.errors")
         self._request_cls = limiter_mod.DispatchLimitRequest
-        self._limiter = limiter_mod.SlackHubLimiter  # constructed by the caller pattern below
-        # The perf class needs a session factory. When tests inject a fake
-        # module, SlackHubLimiter may be a simple stand-in that ignores args.
-        try:
-            self._impl = limiter_mod.SlackHubLimiter()
-        except TypeError:
-            self._impl = limiter_mod.SlackHubLimiter(None)
+        self._impl = limiter_mod.SlackHubLimiter(
+            session_factory,
+            limiter_config_from_settings(settings),
+        )
         self._errors = errors_mod
-        self._settings = settings
-        del self._limiter
 
     async def check_and_consume(self, req: LimitRequest) -> LimitDecision:
         request = self._request_cls(
@@ -223,8 +225,12 @@ class PerfLimiterAdapter:
         except self._errors.WallTimeLimitExceeded as exc:
             return _denied(LimitKind.TIME, "deadline_exceeded", None, exc)
         except self._errors.RateLimitExceeded as exc:
-            retry = float(self._settings.hub_rate_per_minute and 60)
-            return _denied(LimitKind.RATE, "rate_limited", retry, exc)
+            return _denied(
+                LimitKind.RATE,
+                "rate_limited",
+                float(exc.retry_after_seconds),
+                exc,
+            )
         except self._errors.BudgetLimitExceeded as exc:
             return _denied(LimitKind.BUDGET, "budget_exceeded", None, exc)
         snapshot = {
@@ -260,7 +266,7 @@ def _load_dotted(path: str, settings: HubSettings, clock: Clock | None) -> Limit
     module_name, _, attr = path.rpartition(".")
     if not module_name:
         raise ImportError(f"HUB_LIMITER dotted path is missing a module: {path}")
-    module = importlib.import_module(module_name)
+    module = _import_module(module_name)
     obj = getattr(module, attr)
     if isinstance(obj, type):
         try:
@@ -270,18 +276,23 @@ def _load_dotted(path: str, settings: HubSettings, clock: Clock | None) -> Limit
     return obj  # type: ignore[no-any-return]
 
 
-def load_limiter(settings: HubSettings, *, clock: Clock | None = None) -> Limiter:
+def load_limiter(
+    settings: HubSettings,
+    *,
+    clock: Clock | None = None,
+    session_factory: object | None = None,
+) -> Limiter:
     """Select perf, fixture, or a dotted class path.
 
-    Default ``perf`` uses the performance limiter when it imports, and the
-    fixture limiter otherwise.
+    Default ``perf`` uses ``SlackHubLimiter`` on ``session_factory``. A missing
+    limiter module falls back to the in-memory fixture limiter.
     """
     choice = (settings.hub_limiter or "perf").strip()
     if choice == "fixture":
         return _fixture_from_settings(settings, clock)
     if choice == "perf":
         try:
-            return PerfLimiterAdapter(settings)
+            return PerfLimiterAdapter(settings, session_factory)
         except ModuleNotFoundError:
             log.warning("limiter_fallback_fixture")
             return _fixture_from_settings(settings, clock)

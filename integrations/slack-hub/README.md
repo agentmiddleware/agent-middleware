@@ -18,10 +18,10 @@ not a signature.
 
 The performance limiter in `slack_hub.limiter` enforces:
 
-- **turns** — max turns per conversation/thread
-- **wall time** — max elapsed seconds per dispatch chain
-- **rate** — requests per window per agent/workspace
-- **budget** — credit/token budget per agent
+- **turns**: max turns per conversation/thread
+- **wall time**: max elapsed seconds per dispatch chain
+- **rate**: requests per window per agent/workspace
+- **budget**: credit/token budget per agent
 
 Over-limit dispatches raise a typed error (HTTP 429 with Retry-After header) and are not executed.
 
@@ -48,11 +48,12 @@ project and Postgres. This package does not create those resources. A separate
 worker process can run `python -m slack_hub.dispatcher`. By default the API
 process also runs the dispatcher loop when `HUB_RUN_DISPATCHER=1`.
 
-The performance limiter lives in `slack_hub.limiter` on another branch. This
-branch does not create that module. `load_limiter` uses it when it imports,
-and otherwise uses the in-memory fixture limiter. `src/slack_hub/__init__.py`
-and `pyproject.toml` are shared merge points: the init module stays
-import-free, and the dependency list should remain a superset of both branches.
+The default limiter is `slack_hub.limiter.SlackHubLimiter` on this package's
+database (`HUB_LIMITER=perf`). `build_deps` passes the app session factory and
+a config mapped from hub settings. `HUB_LIMITER=fixture` selects the in-memory
+limiter. `src/slack_hub/__init__.py` and `pyproject.toml` are shared merge
+points: the init module stays import-free, and the dependency list should
+remain a superset of both branches.
 
 ## Tests
 

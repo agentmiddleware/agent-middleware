@@ -349,6 +349,17 @@ def test_migrations_sqlite_and_postgres_sql(
     command.downgrade(config, "base")
     command.upgrade(config, "head")
 
+    import sqlite3
+
+    with sqlite3.connect(database) as conn:
+        rows = conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        tables = {row[0] for row in rows}
+    assert {
+        "slack_hub_thread_limits",
+        "slack_hub_rate_buckets",
+        "slack_hub_agent_budgets",
+    } <= tables
+
     pg = Config(str(ROOT / "alembic.ini"))
     pg.set_main_option("script_location", str(ROOT / "migrations"))
     pg.set_main_option("sqlalchemy.url", "postgresql://user:pass@localhost/hub")

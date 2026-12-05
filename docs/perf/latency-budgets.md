@@ -40,8 +40,10 @@ uv run --directory integrations/slack-hub --no-project --isolated --python 3.12 
   python -m slack_hub.bench --fail-on-regression --baseline bench_baseline.json
 ```
 
-The command fails when any path's measured p95 exceeds **2x** the baseline p95
-(with a small absolute floor so sub-ms fixture noise does not false-fail).
+The command fails when a stable path (baseline p95 of at least 0.05 ms) exceeds
+2x that baseline. A baseline below 0.05 ms is near-zero fixture noise and uses
+an absolute floor instead: 0.5 ms for the in-memory paths and 3 ms for the
+limiter check.
 
 Gateway wrapper: `gateway/scripts/slack_hub_micro_bench.py`.
 

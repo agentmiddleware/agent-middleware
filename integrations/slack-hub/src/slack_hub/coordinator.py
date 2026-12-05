@@ -1,16 +1,8 @@
-"""Slack hub coordinator: every dispatch path enforces the limiter first.
+"""Direct event entry that checks ``SlackHubLimiter`` before the handler.
 
-# TODO(consolidate after #454): This module duplicates coordinator dispatch logic
-# that exists in the main coordinator branch. After PR #454 merges, reconcile the
-# dispatch paths with the canonical coordinator implementation.
-
-Dispatch call sites (all must call ``_guarded_dispatch``):
-
-1. ``dispatch_mention``
-2. ``dispatch_thread_reply``
-3. ``dispatch_slash_command``
-4. ``dispatch_reaction``
-5. ``dispatch_app_home``
+The worker path is ``Dispatcher`` in ``dispatcher.py``. ``build_deps`` wires
+that loop to the same limiter through ``PerfLimiterAdapter``. This class is
+the five-kind entry for a caller that already holds a ``SlackHubLimiter``.
 """
 
 from __future__ import annotations

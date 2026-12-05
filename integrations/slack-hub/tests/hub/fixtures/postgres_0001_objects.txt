@@ -15,3 +15,8 @@ uq_approvals_one_pending
 ix_audit_task
 thread_ts IS NOT NULL
 status = 'pending'
+slack_hub_thread_limits
+slack_hub_rate_buckets
+slack_hub_agent_budgets
+ix_slack_hub_thread_limits_updated
+ix_slack_hub_rate_buckets_updated

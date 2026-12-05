@@ -180,20 +180,33 @@ class CustomLimiter:
         return LimitDecision(True, None, "custom", None, {"thread": req.thread_key})
 
 
-def test_dotted_limiter_and_fixture_fallback() -> None:
+def test_dotted_limiter_and_missing_module_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     import structlog
 
     settings = hub_settings()
     settings.hub_limiter = "tests.hub.test_queue_limits_dispatch.CustomLimiter"
     loaded = load_limiter(settings)
     assert isinstance(loaded, CustomLimiter)
+
+    def missing(name: str):
+        if name in {"slack_hub.limiter", "slack_hub.errors"}:
+            raise ModuleNotFoundError(name)
+        return original_import(name)
+
+    from slack_hub import limits as limits_mod
+
+    original_import = limits_mod._import_module
+    monkeypatch.setattr(limits_mod, "_import_module", missing)
     settings.hub_limiter = "perf"
-    sys.modules.pop("slack_hub.limiter", None)
-    sys.modules.pop("slack_hub.errors", None)
     with structlog.testing.capture_logs() as logs:
-        fallback = load_limiter(settings)
+        fallback = load_limiter(settings, session_factory=object())
     assert isinstance(fallback, FixtureLimiter)
     assert any(entry.get("event") == "limiter_fallback_fixture" for entry in logs)
+
+
+def test_perf_adapter_requires_session_factory() -> None:
+    with pytest.raises(TypeError, match="session_factory is required"):
+        PerfLimiterAdapter(hub_settings(), None)
 
 
 class _Req:
@@ -215,7 +228,7 @@ class _Result:
         self.window_start = NOW
 
 
-def _install_fake_perf(mode: str) -> None:
+def _install_fake_perf(monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
     errors = types.ModuleType("slack_hub.errors")
 
     class SlackHubLimitExceeded(Exception):
@@ -235,7 +248,9 @@ def _install_fake_perf(mode: str) -> None:
         pass
 
     class RateLimitExceeded(SlackHubLimitExceeded):
-        pass
+        def __init__(self, **kwargs: object) -> None:
+            super().__init__(**kwargs)  # type: ignore[arg-type]
+            self.retry_after_seconds = 17
 
     class BudgetLimitExceeded(SlackHubLimitExceeded):
         pass
@@ -286,8 +301,8 @@ def _install_fake_perf(mode: str) -> None:
     limiter.SlackHubLimiter = SlackHubLimiter
     limiter.DispatchLimitRequest = _Req
     limiter.LimitCheckResult = _Result
-    sys.modules["slack_hub.errors"] = errors
-    sys.modules["slack_hub.limiter"] = limiter
+    monkeypatch.setitem(sys.modules, "slack_hub.errors", errors)
+    monkeypatch.setitem(sys.modules, "slack_hub.limiter", limiter)
 
 
 @pytest.mark.parametrize(
@@ -301,21 +316,107 @@ def _install_fake_perf(mode: str) -> None:
     ],
 )
 async def test_perf_adapter_maps_fake_module(
-    mode: str, reason: str | None, kind: LimitKind | None
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    reason: str | None,
+    kind: LimitKind | None,
 ) -> None:
-    # TODO(perf-limiter): run against real SlackHubLimiter after merge.
-    _install_fake_perf(mode)
-    try:
-        adapter = PerfLimiterAdapter(hub_settings())
-        decision = await adapter.check_and_consume(
-            LimitRequest("T_TEST", "worker-bot", "task", "thread", Decimal("1"), NOW)
-        )
-    finally:
-        sys.modules.pop("slack_hub.limiter", None)
-        sys.modules.pop("slack_hub.errors", None)
+    _install_fake_perf(monkeypatch, mode)
+    adapter = PerfLimiterAdapter(hub_settings(), object())
+    decision = await adapter.check_and_consume(
+        LimitRequest("T_TEST", "worker-bot", "task", "thread", Decimal("1"), NOW)
+    )
     assert decision.reason_code == reason
     assert decision.kind == kind
     assert decision.allowed is (mode == "ok")
+    if mode == "rate":
+        assert decision.retry_after_seconds == 17
+
+
+async def test_dispatcher_real_limiter_on_sqlite(factory) -> None:
+    """The worker path consumes through SlackHubLimiter, not a missing session."""
+    from sqlalchemy import text
+
+    clock = FrozenClock(NOW)
+    settings = hub_settings()
+    settings.hub_limiter = "perf"
+    settings.hub_default_budget_credits = Decimal("10")
+    settings.hub_default_max_turns = 4
+    settings.hub_rate_per_minute = 30
+    limiter = load_limiter(settings, clock=clock, session_factory=factory)
+    assert isinstance(limiter, PerfLimiterAdapter)
+    dispatcher = Dispatcher(
+        settings=settings,
+        session_factory=factory,
+        queue=PostgresQueue(factory, clock),
+        limiter=limiter,
+        provider=FakeProvider(
+            [
+                ProviderResult(
+                    status="accepted",
+                    content="working",
+                    credits=Decimal("1"),
+                    receipt_id="rcpt-0123456789abcdef",
+                )
+            ]
+        ),
+        transcript=FakeSlackTranscript(),
+        permits=FakePermitClient(),
+        clock=clock,
+        rng=random.Random(1),
+    )
+    async with factory() as session:
+        async with session.begin():
+            outcome = await create_task(
+                session,
+                settings=settings,
+                queue=dispatcher.queue,
+                permits=dispatcher.permits,
+                clock=clock,
+                idempotency_key="limiter-sqlite-1",
+                org_id="T_TEST",
+                channel_id="C_CONNECT",
+                requester_user_id="U_REQUESTER",
+                bot_id="worker-bot",
+                title="summarize",
+                input_text="please summarize",
+                budget_credits=Decimal("10"),
+                max_turns=4,
+                deadline_seconds=3600,
+                requires_approval=False,
+                actor_type="slack_user",
+                actor_id="U_REQUESTER",
+            )
+            task_id = outcome.task.task_id
+    assert await dispatcher.run_once() == 1
+    async with factory() as session:
+        task = await session.get(Task, task_id)
+        assert task is not None
+        assert task.state == "awaiting_worker"
+        spent = (
+            await session.execute(
+                text(
+                    "SELECT spent_credits FROM slack_hub_agent_budgets WHERE agent_id = :agent_id"
+                ),
+                {"agent_id": "worker-bot"},
+            )
+        ).one()
+    assert Decimal(str(spent[0])) == Decimal("1")
+
+
+async def test_build_deps_passes_session_factory() -> None:
+    from slack_hub.app import build_deps
+
+    settings = hub_settings()
+    settings.hub_limiter = "perf"
+    deps = build_deps(settings)
+    try:
+        assert isinstance(deps.limiter, PerfLimiterAdapter)
+        assert deps.limiter._impl._session_factory is deps.session_factory
+        assert deps.limiter._impl.config.max_turns == settings.hub_default_max_turns
+        assert deps.limiter._impl.config.rate_limit == settings.hub_rate_per_minute
+    finally:
+        await deps.session_factory.kw["bind"].dispose()
 
 
 async def test_dispatcher_e2e_and_transcript_failure(factory) -> None:

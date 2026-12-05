@@ -26,6 +26,20 @@ from slack_hub.upstream_status import (
 )
 
 
+def test_budget_parameters_bind_as_numeric() -> None:
+    from sqlalchemy.dialects.postgresql import asyncpg
+
+    from slack_hub.limiter import _budget_insert_stmt, _budget_update_stmt
+
+    dialect = asyncpg.dialect()
+    insert_sql = str(_budget_insert_stmt().compile(dialect=dialect))
+    update_sql = str(_budget_update_stmt().compile(dialect=dialect))
+    assert "::NUMERIC(20, 8)" in insert_sql
+    assert "::NUMERIC(20, 8)" in update_sql
+    assert "VARCHAR" not in insert_sql
+    assert "VARCHAR" not in update_sql
+
+
 def test_load_limiter_config_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in (
         "SLACK_HUB_MAX_TURNS",
@@ -294,7 +308,8 @@ async def test_rate_limit_has_retry_after_seconds(sqlite_limiter):
         session_factory=session_factory,
         config=SlackHubLimiterConfig(rate_limit=1, rate_window_seconds=60),
     )
-    now = datetime.now()
+    # 11 seconds into an epoch-aligned 60 second window.
+    now = datetime(1970, 1, 1, 0, 0, 10)
 
     # First request succeeds
     await limiter.check_and_consume(
@@ -307,7 +322,7 @@ async def test_rate_limit_has_retry_after_seconds(sqlite_limiter):
         )
     )
 
-    # Second request exceeds rate limit and includes retry_after_seconds
+    # Second request exceeds rate limit and includes the window remainder.
     with pytest.raises(RateLimitExceeded) as exc_info:
         await limiter.check_and_consume(
             DispatchLimitRequest(
@@ -319,7 +334,7 @@ async def test_rate_limit_has_retry_after_seconds(sqlite_limiter):
             )
         )
 
-    assert exc_info.value.retry_after_seconds == 60
+    assert exc_info.value.retry_after_seconds == 49
     assert exc_info.value.limit == "rate"
 
 

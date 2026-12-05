@@ -11,9 +11,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from math import ceil
 from typing import Any, Protocol
 
-from sqlalchemy import text
+from sqlalchemy import Numeric, bindparam, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from slack_hub.config import SlackHubLimiterConfig, load_limiter_config
@@ -23,6 +24,38 @@ from slack_hub.errors import (
     TurnsLimitExceeded,
     WallTimeLimitExceeded,
 )
+
+_NUMERIC = Numeric(precision=20, scale=8)
+
+
+def _budget_insert_stmt():
+    """Insert the agent ceiling. ``max_credits`` binds as NUMERIC, not VARCHAR."""
+    return text(
+        """
+        INSERT INTO slack_hub_agent_budgets (
+            agent_id, spent_credits, max_credits, updated_at
+        )
+        VALUES (
+            :agent_id, 0, :max_credits, CURRENT_TIMESTAMP
+        )
+        ON CONFLICT (agent_id) DO NOTHING
+        """
+    ).bindparams(bindparam("max_credits", type_=_NUMERIC))
+
+
+def _budget_update_stmt():
+    """Add ``cost`` only when the row stays within its ceiling."""
+    return text(
+        """
+        UPDATE slack_hub_agent_budgets
+        SET
+            spent_credits = spent_credits + :cost,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE agent_id = :agent_id
+          AND spent_credits + :cost <= max_credits
+        RETURNING spent_credits, max_credits
+        """
+    ).bindparams(bindparam("cost", type_=_NUMERIC))
 
 
 class SessionFactory(Protocol):
@@ -116,6 +149,7 @@ class SlackHubLimiter:
                     agent_id=request.agent_id,
                     thread_id=request.thread_id,
                     window_start=window_start,
+                    now=now,
                 )
                 turn_count, chain_started_at = await self._consume_turns_and_wall(
                     session,
@@ -142,6 +176,13 @@ class SlackHubLimiter:
             max_credits=maximum,
         )
 
+    def _retry_after_seconds(self, now: datetime, window_start: datetime) -> int:
+        """Seconds left in the rate window. Zero when the window has already elapsed."""
+        remaining = self._config.rate_window_seconds - (now - window_start).total_seconds()
+        if remaining <= 0:
+            return 0
+        return ceil(remaining)
+
     def _window_start(self, now: datetime) -> datetime:
         epoch = datetime(1970, 1, 1)
         elapsed = int((now - epoch).total_seconds())
@@ -156,6 +197,7 @@ class SlackHubLimiter:
         agent_id: str,
         thread_id: str,
         window_start: datetime,
+        now: datetime,
     ) -> int:
         row = (
             await session.execute(
@@ -192,6 +234,7 @@ class SlackHubLimiter:
                 workspace_id=workspace_id,
                 agent_id=agent_id,
                 thread_id=thread_id,
+                retry_after_seconds=self._retry_after_seconds(now, window_start),
             )
         return int(row[0])
 
@@ -295,37 +338,17 @@ class SlackHubLimiter:
         cost: Decimal,
     ) -> tuple[Decimal, Decimal]:
         default_max = Decimal(str(self._config.default_budget_credits))
-        # Ensure the agent budget row exists with the configured ceiling.
-        # Bind numerics as strings so SQLite fixtures and Postgres NUMERIC
-        # both accept the parameter (sqlite3 rejects Decimal directly).
+        # NUMERIC bindparams. asyncpg would otherwise send VARCHAR, which
+        # Postgres rejects for these columns. SQLite has no native Decimal
+        # and SQLAlchemy converts the value before the driver sees it.
         await session.execute(
-            text(
-                """
-                INSERT INTO slack_hub_agent_budgets (
-                    agent_id, spent_credits, max_credits, updated_at
-                )
-                VALUES (
-                    :agent_id, 0, :max_credits, CURRENT_TIMESTAMP
-                )
-                ON CONFLICT (agent_id) DO NOTHING
-                """
-            ),
-            {"agent_id": agent_id, "max_credits": format(default_max, "f")},
+            _budget_insert_stmt(),
+            {"agent_id": agent_id, "max_credits": default_max},
         )
         row = (
             await session.execute(
-                text(
-                    """
-                    UPDATE slack_hub_agent_budgets
-                    SET
-                        spent_credits = spent_credits + :cost,
-                        updated_at = CURRENT_TIMESTAMP
-                    WHERE agent_id = :agent_id
-                      AND spent_credits + :cost <= max_credits
-                    RETURNING spent_credits, max_credits
-                    """
-                ),
-                {"agent_id": agent_id, "cost": format(cost, "f")},
+                _budget_update_stmt(),
+                {"agent_id": agent_id, "cost": cost},
             )
         ).one_or_none()
         if row is None:

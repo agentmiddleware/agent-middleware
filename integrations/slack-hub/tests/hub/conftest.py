@@ -111,6 +111,33 @@ async def factory() -> async_sessionmaker[AsyncSession]:
 
 
 @pytest.fixture
+async def session(factory: async_sessionmaker[AsyncSession]) -> AsyncSession:
+    """Provide a database session for tests."""
+    async with factory() as session:
+        yield session
+
+
+@pytest.fixture
+def test_settings() -> HubSettings:
+    """Provide test settings."""
+    return hub_settings()
+
+
+@pytest.fixture
+def fake_queue():
+    """Provide a fake queue for tests."""
+    from slack_hub.queue import FakeQueue
+
+    return FakeQueue()
+
+
+@pytest.fixture
+def fake_permits():
+    """Provide fake permits for tests."""
+    return FakePermitClient()
+
+
+@pytest.fixture
 async def hub(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("HUB_WORKER_TOKEN_WORKER_BOT", "TEST-ONLY-worker-token")
     monkeypatch.setenv("HUB_FALLBACK_SECRET_TEST", "TEST-ONLY-fallback-secret")

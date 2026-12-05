@@ -170,7 +170,7 @@ async def sign_audit_model(model: ControlPlaneAuditEventModel) -> None:
     async with factory() as session:
         result = await session.execute(
             select(ControlPlaneAuditEventModel)
-            .where(_chain_wallet_filter(model.wallet_id))
+            .where(_chain_wallet_filter(model.wallet_id), _chain_link_clause())
             .order_by(
                 desc(cast(ColumnElement[Any], ControlPlaneAuditEventModel.seq)),
                 desc(cast(ColumnElement[Any], ControlPlaneAuditEventModel.created_at)),
@@ -243,39 +243,76 @@ def _intent_matches(
     )
 
 
+# Distinct from a signed audit payload. A legacy genesis body also omits
+# seq and stores previous_hash None, so hashing that body alone would accept
+# a genesis row whose signature and chain hash had been cleared.
+_UNSIGNED_AUDIT_DOMAIN = "amw.control_plane_audit.unsigned.v1"
+
+
 def unsigned_audit_commitment(event: ControlPlaneAuditEventModel) -> str:
     """Hash the event body with no chain link and no sequence.
 
     A replica that cannot sign stores this commitment. Later signing checks
     it before the event joins the chain, so an edited body is not signed.
+    The domain keeps the hash off the signed-payload space: a legacy genesis
+    payload is the same body, and must not verify as this commitment.
     """
     return sha256_hex(
-        audit_payload(
-            event_id=event.event_id,
-            created_at=event.created_at,
-            event=event.event,
-            wallet_id=event.wallet_id,
-            tool=event.tool,
-            endpoint=event.endpoint,
-            auth_source=event.auth_source,
-            key_id=event.key_id,
-            policy_decision_id=event.policy_decision_id,
-            request_id=event.request_id,
-            ok=event.ok,
-            error=event.error,
-            metadata_json=event.metadata_json,
-            previous_hash=None,
-            seq=None,
-        )
+        {
+            "domain": _UNSIGNED_AUDIT_DOMAIN,
+            "payload": audit_payload(
+                event_id=event.event_id,
+                created_at=event.created_at,
+                event=event.event,
+                wallet_id=event.wallet_id,
+                tool=event.tool,
+                endpoint=event.endpoint,
+                auth_source=event.auth_source,
+                key_id=event.key_id,
+                policy_decision_id=event.policy_decision_id,
+                request_id=event.request_id,
+                ok=event.ok,
+                error=event.error,
+                metadata_json=event.metadata_json,
+                previous_hash=None,
+                seq=None,
+            ),
+        }
+    )
+
+
+def _chain_link_clause() -> ColumnElement[bool]:
+    """Rows that already carry a chain link.
+
+    An unsigned commitment stores seq 0 and empty link fields. Selecting
+    one as the predecessor signs the next event with no previous hash.
+    A damaged legacy genesis shares that empty shape and is not a
+    predecessor either. Its payload hash does not match the unsigned
+    domain, so verification still reports it.
+    """
+    model = ControlPlaneAuditEventModel
+    signature_col = cast(ColumnElement[Any], model.signature)
+    signature_key_col = cast(ColumnElement[Any], model.signature_key_id)
+    chain_hash_col = cast(ColumnElement[Any], model.chain_hash)
+    previous_hash_col = cast(ColumnElement[Any], model.previous_hash)
+    return cast(
+        ColumnElement[bool],
+        or_(
+            cast(ColumnElement[bool], model.seq != 0),
+            cast(ColumnElement[bool], signature_col.is_not(None)),
+            cast(ColumnElement[bool], signature_key_col.is_not(None)),
+            cast(ColumnElement[bool], chain_hash_col.is_not(None)),
+            cast(ColumnElement[bool], previous_hash_col.is_not(None)),
+        ),
     )
 
 
 def is_pending_unsigned_audit_event(event: ControlPlaneAuditEventModel) -> bool:
     """True when the row is a durable unsigned event waiting to be signed.
 
-    Chain verification skips this shape. A signed row with its signature
-    removed still has a chain hash or a payload hash that does not match
-    this commitment, so it stays a defect instead of disappearing.
+    Chain verification skips this shape. Clearing the signature of a signed
+    row does not match this commitment, including a legacy genesis whose
+    body otherwise looks unsigned, so that row stays a defect.
     """
     if (
         event.seq != 0
@@ -399,7 +436,10 @@ async def append_chained_audit_event(
                                 cast(Any, ControlPlaneAuditEventModel.seq),
                                 cast(Any, ControlPlaneAuditEventModel.chain_hash),
                             )
-                            .where(_chain_wallet_filter(model.wallet_id))
+                            .where(
+                                _chain_wallet_filter(model.wallet_id),
+                                _chain_link_clause(),
+                            )
                             .order_by(
                                 desc(
                                     cast(
@@ -426,10 +466,11 @@ async def append_chained_audit_event(
                             # A seq-signed row exists, so a head was written
                             # and has since gone. Refuse rather than guess.
                             raise AuditChainHeadMissingError("audit_chain_head_missing")
-                        # Every stored row predates seq (migration 017 set
-                        # them to 0) and no head was ever written. Continue
-                        # the legacy chain from its terminal link at seq 1,
-                        # which verification accepts after a legacy run.
+                        # Every linked row predates seq (migration 017 set
+                        # them to 0) and no head was ever written. Unsigned
+                        # rows are excluded above. Continue the legacy chain
+                        # from its terminal link at seq 1, which verification
+                        # accepts after a legacy run.
                         previous_hash = terminal[1]
                 target.seq = observed_seq + 1
                 _sign_with_previous(target, previous_hash, signing_key_id=key.key_id)
@@ -828,6 +869,7 @@ async def verify_audit_event_link(
                     cast(
                         ColumnElement[bool], ControlPlaneAuditEventModel.seq < event.seq
                     ),
+                    _chain_link_clause(),
                 )
                 .order_by(
                     desc(cast(ColumnElement[Any], ControlPlaneAuditEventModel.seq)),

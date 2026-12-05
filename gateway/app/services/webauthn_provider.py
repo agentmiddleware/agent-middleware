@@ -138,6 +138,16 @@ class CredentialRecord:
     name: str = ""
 
 
+class CredentialVerificationFailed(ValueError):
+    """Verification completed and did not accept the credential.
+
+    The result is known: the challenge is marked failed and no verification
+    was recorded. This covers a rejected assertion, an unregistered
+    credential and a verifier that fails closed. Callers can tell it apart
+    from an error that leaves the result unknown.
+    """
+
+
 class WebAuthnProvider:
     """
     WebAuthn/Passkey flow for high-risk AWI actions.
@@ -398,7 +408,9 @@ class WebAuthnProvider:
             Verification result with session_id, action, and expiry info.
 
         Raises:
-            ValueError: If challenge is invalid, expired, or credential verification fails.
+            ValueError: If the challenge is invalid or expired.
+            CredentialVerificationFailed: If verification completed without
+                accepting the credential. The challenge is then marked failed.
         """
         try:
             challenge = self.precheck_response(challenge_id, credential)
@@ -419,7 +431,7 @@ class WebAuthnProvider:
 
         if not verified:
             challenge.status = ChallengeStatus.FAILED
-            raise ValueError("Credential verification failed")
+            raise CredentialVerificationFailed("Credential verification failed")
 
         challenge.status = ChallengeStatus.VERIFIED
 

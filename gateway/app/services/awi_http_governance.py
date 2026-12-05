@@ -598,8 +598,10 @@ async def _finalize_awi_http(
     raise AssertionError("unreachable")
 
 
-async def _refund_undispatched(ctx: AwiHttpGovernedContext) -> None:
-    """Compensate only a trusted, explicit proof that no action was dispatched."""
+async def _refund_undispatched(
+    ctx: AwiHttpGovernedContext, *, reason: str = "not dispatched"
+) -> None:
+    """Compensate only a trusted, explicit proof that no action took effect."""
     if ctx.ledger_entry_id is None:
         return
     # Set before compensation: an uncertain refund/release must never fall into
@@ -608,7 +610,7 @@ async def _refund_undispatched(ctx: AwiHttpGovernedContext) -> None:
     await get_agent_money().refund_charge(
         wallet_id=ctx.wallet_id,
         charge_entry_id=ctx.ledger_entry_id,
-        description=f"AWI HTTP {ctx.tool_name}: not dispatched",
+        description=f"AWI HTTP {ctx.tool_name}: {reason}",
         caller=CallerIdentity.for_wallet(ctx.wallet_id),
     )
     ctx.credits_charged = Decimal("0")
@@ -673,18 +675,28 @@ async def raise_awi_http_error(
     *,
     status_code: int,
     detail: dict[str, Any],
+    confirmed_failure: bool = False,
 ) -> None:
-    """Receipt a rejection or uncertain callback error without losing its owner."""
+    """Receipt a rejection or uncertain callback error without losing its owner.
+
+    ``confirmed_failure`` is for a callback that ran to completion and reported
+    its own failure with no effect to deliver. The result is known, so the
+    debit is refunded even though dispatch started. Never set it for an error
+    that leaves the result unknown.
+    """
     if ctx.replay_response is not None or ctx.finalized:
         raise HTTPException(status_code=status_code, detail=detail)
     if ctx.finalization_started:
         raise HTTPException(
             status_code=503, detail={"error": "awi_finalization_incomplete"}
         )
-    if ctx.dispatch_started:
+    if ctx.dispatch_started and not confirmed_failure:
         outcome = await _awi_uncertain_outcome(ctx)
     elif ctx.ledger_entry_id:
-        await _refund_undispatched(ctx)
+        await _refund_undispatched(
+            ctx,
+            reason="confirmed failure" if ctx.dispatch_started else "not dispatched",
+        )
         outcome = "failed_refunded"
     else:
         outcome = "insufficient_funds" if status_code == 402 else "denied"

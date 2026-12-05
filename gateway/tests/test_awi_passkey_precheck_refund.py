@@ -1,10 +1,10 @@
-"""Issue 353: /passkey/verify refunds rejections it makes before doing any work.
+"""Issue 353: /passkey/verify refunds every rejection whose result is known.
 
 A missing credential id, or a challenge already verified, failed or expired,
-is rejected without assertion work and without changing challenge state. The
-result is known and nothing happened, so the admission debit is refunded and
-the receipt reads ``failed_refunded``, not ``delivery_uncertain``. A real
-failed assertion still marks the challenge failed and keeps its charge.
+is rejected without assertion work and without changing challenge state. A
+verification that completes without accepting the credential marks the
+challenge failed, but the result is just as known. In both cases the admission debit is refunded and the
+receipt reads ``failed_refunded``, not ``delivery_uncertain``.
 """
 
 from __future__ import annotations
@@ -151,22 +151,26 @@ async def test_lapsed_challenge_is_refunded(client, clean_database):
     await _assert_refunded(response, wallet, permit_id, "Challenge expired")
 
 
-async def test_failed_assertion_keeps_its_charge(client, clean_database):
+async def test_failed_assertion_is_refunded(client, clean_database):
     wallet, permit_id, challenge_id, headers = await _prepare(client)
-    response = await client.post(
-        PATH,
-        json={"challenge_id": challenge_id, "credential": {"id": "cred"}},
-        headers={**headers, "Idempotency-Key": "pk-bad-assertion"},
+    body = {"challenge_id": challenge_id, "credential": {"id": "cred"}}
+    first = await client.post(
+        PATH, json=body, headers={**headers, "Idempotency-Key": "pk-bad-assertion"}
     )
-    assert response.status_code == 400, response.text
-    detail = response.json()["detail"]
-    assert detail["message"] == "Credential verification failed"
-    # Assertion work ran and the challenge is now spent, so the charge stays.
-    assert detail["receipt"]["outcome"] == "delivery_uncertain"
-    assert (
-        get_webauthn_provider().get_challenge(challenge_id).status
-        == ChallengeStatus.FAILED
+    # The credential is not accepted (here the verifier fails closed): a
+    # known result, not an uncertain one.
+    await _assert_refunded(first, wallet, permit_id, "Credential verification failed")
+    # The attempt still spends the challenge, so it cannot be tried again.
+    challenge = get_webauthn_provider().get_challenge(challenge_id)
+    assert challenge.status == ChallengeStatus.FAILED
+    replay = await client.post(
+        PATH, json=body, headers={**headers, "Idempotency-Key": "pk-bad-assertion"}
     )
+    # A same-key retry returns the stored rejection and moves no money.
+    assert replay.status_code == first.status_code
+    assert replay.json() == first.json()
     ledger = await _ledger(wallet)
-    assert len(ledger) == 1 and ledger[0].amount < 0
-    assert await _spent(permit_id) > 0
+    assert len(ledger) == 2
+    assert sum(entry.amount for entry in ledger) == 0
+    assert await _spent(permit_id) == 0
+    assert challenge.status == ChallengeStatus.FAILED

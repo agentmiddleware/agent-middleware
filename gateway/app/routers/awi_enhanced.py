@@ -290,7 +290,10 @@ async def verify_passkey(
         raise_awi_http_error,
     )
     from ..services.awi_session import get_awi_session_manager
-    from ..services.webauthn_provider import get_webauthn_provider
+    from ..services.webauthn_provider import (
+        CredentialVerificationFailed,
+        get_webauthn_provider,
+    )
 
     webauthn = get_webauthn_provider()
     challenge = webauthn.get_challenge(request.challenge_id)
@@ -323,7 +326,8 @@ async def verify_passkey(
         # dispatch: raise_awi_http_error then refunds the debit and receipts
         # failed_refunded instead of keeping it as delivery_uncertain. They
         # run after the replay check so a same-key retry of a success still
-        # gets its stored receipt, not "Challenge already verified".
+        # gets its stored receipt, not "Challenge already verified". A failed
+        # assertion is handled below: it is just as known, only later.
         webauthn.precheck_response(request.challenge_id, request.credential)
         gov.dispatch_started = True
         result = await webauthn.verify_response(
@@ -335,6 +339,17 @@ async def verify_passkey(
             gov,
             request_payload=request_payload,
             response_payload=body,
+        )
+    except CredentialVerificationFailed as e:
+        # Verification completed and did not accept the credential: the
+        # challenge is spent and no verification exists. That is a confirmed
+        # failure, so it is refunded
+        # rather than left as delivery_uncertain for an operator to reconcile.
+        await raise_awi_http_error(
+            gov,
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"error": "verification_failed", "message": str(e)},
+            confirmed_failure=True,
         )
     except ValueError as e:
         await raise_awi_http_error(

@@ -48,11 +48,47 @@ class GovernedRequestInvalid(ValueError):
     """The protocol request cannot be normalized into a governed request.
 
     Raised before any permit, idempotency, metering, or dispatch step runs.
+    The ``ToolArgumentsInvalid`` subclass is the one exception: see its
+    docstring.
     Transports map it to their invalid-params shape (JSON-RPC ``-32602``,
     HTTP 400); every message starts with ``Invalid params`` so the shared
     JSON-RPC code mapping recognizes it even when it propagates as a plain
     ``ValueError``.
     """
+
+
+class ToolArgumentsInvalid(GovernedRequestInvalid):
+    """The arguments do not match the tool's advertised ``inputSchema``.
+
+    Unlike its parent, this is raised inside the governed pipeline: after the
+    permit checks, so it cannot be used to probe a tool without authority, and
+    before any reservation or debit. Nothing is recorded for it, and the
+    idempotency claim is released so the same key works once the arguments
+    are corrected.
+
+    The message is a fixed string. The violations travel as structured data
+    and name only schema-declared paths and JSON Schema keywords.
+    """
+
+    MESSAGE = "Invalid params: arguments do not match the tool inputSchema"
+
+    def __init__(self, violations: list[dict[str, str]]) -> None:
+        super().__init__(self.MESSAGE)
+        self.violations = [dict(item) for item in violations]
+
+    def as_error_data(self) -> dict[str, Any]:
+        return {
+            "error": "invalid_arguments",
+            "reason_code": "invalid_arguments",
+            "violations": [dict(item) for item in self.violations],
+            "remediation": {
+                "type": "fix_arguments_and_retry",
+                "detail": (
+                    "Send arguments that match the tool inputSchema from "
+                    "tools/list. Nothing was charged or dispatched."
+                ),
+            },
+        }
 
 
 _CONTEXT_STRING_FIELDS = ("wallet_id", "permit_id", "quote_id", "request_path")

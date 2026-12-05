@@ -74,6 +74,7 @@ PINNED = frozenset(
         "idempotency_key_too_long",
         "insufficient_funds",
         "invalid_action_binding",
+        "invalid_arguments",
         "invalid_action_digest",
         "invalid_action_permit_scope",
         "invalid_action_schema",

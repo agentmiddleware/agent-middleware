@@ -33,7 +33,9 @@ from fastapi.responses import JSONResponse
 from pydantic import AliasChoices, BaseModel, Field, model_validator
 from sqlalchemy.exc import IntegrityError
 
+from ..audit.idempotency_digest import idempotency_key_audit_digest
 from ..audit.lightweight import record_audit
+from ..policy.decisions import audit_chain_wallet_for_event
 from ..core.config import DuplicateGuardMode, get_settings
 from ..core.time import to_naive_utc, utc_now
 from ..core.reason_codes import REFUSAL_REASON_CODES, is_refusal_reason_code
@@ -1962,7 +1964,15 @@ async def _execute_registered_tool_inner(
             ok=False,
             error="permit_required",
             extra_metadata={
-                "idempotency_key": idempotency_key,
+                **(
+                    {
+                        "idempotency_key_hmac": idempotency_key_audit_digest(
+                            idempotency_key
+                        )
+                    }
+                    if idempotency_key
+                    else {}
+                ),
                 "request_hash": effective_request_hash,
             },
         )
@@ -4986,18 +4996,25 @@ async def _audit_mcp_invocation(
     can actually make -- and a durable dispatch attempt makes that release
     impossible, because its NOT NULL foreign key pins the record.
     """
-    record_audit(
-        "mcp.invoke",
-        tool=decision.tool_name,
-        wallet_id=decision.wallet_id,
-        transport=transport,
-        auth_source=decision.auth_source,
-        key_id=decision.key_id,
-        policy_decision_id=decision.decision_id,
-        request_id=decision.request_id,
-        ok=ok,
-        error=error,
+    chain_wallet_id = audit_chain_wallet_for_event(decision, error=error)
+    # The requested wallet is payload, never the chain key, on this denial.
+    requested_wallet_id = (
+        decision.wallet_id if error == "wallet_access_denied" else None
     )
+    audit_log_fields: dict[str, Any] = {
+        "tool": decision.tool_name,
+        "wallet_id": chain_wallet_id,
+        "transport": transport,
+        "auth_source": decision.auth_source,
+        "key_id": decision.key_id,
+        "policy_decision_id": decision.decision_id,
+        "request_id": decision.request_id,
+        "ok": ok,
+        "error": error,
+    }
+    if requested_wallet_id is not None:
+        audit_log_fields["requested_wallet_id"] = requested_wallet_id
+    record_audit("mcp.invoke", **audit_log_fields)
     try:
         if dispatch_attempt is not None:
             metadata_attempt_id = (extra_metadata or {}).get("dispatch_attempt_id")
@@ -5008,9 +5025,17 @@ async def _audit_mcp_invocation(
             return await get_mcp_dispatch_reconciliation_service().get_or_create_terminal_audit(
                 dispatch_attempt.attempt_id
             )
+        metadata: dict[str, Any] = {
+            "transport": transport,
+            **({"estimated_cost": decision.estimated_cost} if ok else {}),
+            "policy_reason": decision.reason,
+            **(extra_metadata or {}),
+        }
+        if requested_wallet_id is not None:
+            metadata["requested_wallet_id"] = requested_wallet_id
         return await record_audit_event(
             event="mcp.invoke",
-            wallet_id=decision.wallet_id,
+            wallet_id=chain_wallet_id,
             tool=decision.tool_name,
             endpoint=endpoint,
             auth_source=decision.auth_source,
@@ -5019,12 +5044,7 @@ async def _audit_mcp_invocation(
             request_id=decision.request_id,
             ok=ok,
             error=error,
-            metadata={
-                "transport": transport,
-                **({"estimated_cost": decision.estimated_cost} if ok else {}),
-                "policy_reason": decision.reason,
-                **(extra_metadata or {}),
-            },
+            metadata=metadata,
         )
     except AuditChainContendedError as exc:
         if not effects_committed:

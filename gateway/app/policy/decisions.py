@@ -18,9 +18,27 @@ class PolicyDecision:
     key_id: str | None
     estimated_cost: float | None
     request_id: str | None
+    # Set on every decision. Audit writers read it only for
+    # ``wallet_access_denied``, so a denial is chained to the caller (or the
+    # gateway stream) instead of the wallet named in the request.
+    authenticated_wallet_id: str | None = None
 
     def model_dump(self, **_: Any) -> dict[str, Any]:
         return asdict(self)
+
+
+def audit_chain_wallet_for_event(decision: PolicyDecision, *, error: str | None) -> str:
+    """Wallet key whose audit chain should store this event.
+
+    ``wallet_access_denied`` belongs to the authenticated caller. The wallet
+    named in the request stays on ``decision.wallet_id`` for the payload and
+    is not the chain key, so one caller cannot append a denial onto another
+    wallet's chain. A caller with no wallet uses the gateway stream (empty
+    key). Any other error keeps ``decision.wallet_id``.
+    """
+    if error == "wallet_access_denied":
+        return decision.authenticated_wallet_id or ""
+    return decision.wallet_id
 
 
 def evaluate_tool_invocation(
@@ -42,6 +60,7 @@ def evaluate_tool_invocation(
             key_id=auth.key_id,
             estimated_cost=estimated_cost,
             request_id=request_id,
+            authenticated_wallet_id=auth.wallet_id,
         )
 
     return PolicyDecision(
@@ -54,6 +73,7 @@ def evaluate_tool_invocation(
         key_id=auth.key_id,
         estimated_cost=estimated_cost,
         request_id=request_id,
+        authenticated_wallet_id=auth.wallet_id,
     )
 
 
@@ -95,4 +115,5 @@ def evaluate_governed_action(
         key_id=key_id,
         estimated_cost=estimated_cost,
         request_id=request_id,
+        authenticated_wallet_id=auth.wallet_id if auth else None,
     )

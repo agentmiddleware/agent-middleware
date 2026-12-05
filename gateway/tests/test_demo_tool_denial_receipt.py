@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import timedelta
 from decimal import Decimal
@@ -24,6 +25,7 @@ from app.services.agent_money import AgentMoney
 from app.services.ownership import CallerIdentity
 from app.services.permits import PermitService, get_permit_service
 from app.services.receipts import (
+    ReceiptError,
     ReceiptService,
     ReceiptWriteContendedError,
     get_receipt_service,
@@ -39,6 +41,7 @@ from tests.test_demo_auto_permit import (
     demo_settings as _demo_settings,
     echo_tools as _echo_tools,
 )
+from tests.test_preperm_one_record_per_refusal import _count_preperm_reject_events
 from tests.test_trust_helpers import BOOTSTRAP_HEADERS
 
 client = _client
@@ -144,6 +147,67 @@ async def _assert_verified(client: AsyncClient, demo: dict, receipt_id: str) -> 
     assert response.status_code == 200, response.text
     assert response.json()["valid"] is True
     assert response.json()["reason"] is None
+
+
+@pytest.mark.parametrize("surface", SURFACES)
+async def test_concurrent_demo_denials_keep_distinct_contiguous_receipts(
+    client, clean_database, demo_settings, echo_tools, monkeypatch, surface
+):
+    demo = await _demo_key(client)
+    before = await _financial_snapshot()
+    original = ReceiptService.create_receipt
+    barrier = asyncio.Barrier(3)
+    initial_attempts = 0
+
+    async def collide(self, **kwargs):
+        nonlocal initial_attempts
+        if initial_attempts < 3:
+            initial_attempts += 1
+            # Force concurrent requests to select the same head, then use the
+            # real receipt writer and database uniqueness constraint.
+            await asyncio.wait_for(barrier.wait(), timeout=10)
+        return await original(self, **kwargs)
+
+    monkeypatch.setattr(ReceiptService, "create_receipt", collide)
+    responses = await asyncio.gather(
+        *(
+            _invoke(client, demo, surface, request_key=f"concurrent-denial-{index}")
+            for index in range(3)
+        )
+    )
+    receipt_ids = {
+        _denial(response, surface)["receipt"]["receipt_id"] for response in responses
+    }
+    assert len(receipt_ids) == 3
+    rows = sorted(await _receipts(), key=lambda row: row.sequence)
+    assert {row.receipt_id for row in rows} == receipt_ids
+    assert [row.sequence for row in rows] == [0, 1, 2]
+    assert rows[0].prev_receipt_digest is None
+    for previous, current in zip(rows, rows[1:], strict=False):
+        signing_input = await get_receipt_service().signing_input(previous.receipt_id)
+        assert signing_input is not None
+        assert current.prev_receipt_digest == sha256_hex(signing_input)
+    for row in rows:
+        await _assert_verified(client, demo, row.receipt_id)
+    async with get_session_factory()() as session:
+        events = (
+            (
+                await session.execute(
+                    select(ControlPlaneAuditEventModel).where(
+                        ControlPlaneAuditEventModel.wallet_id == demo["wallet_id"],
+                        ControlPlaneAuditEventModel.event == "mcp.invoke",
+                        ControlPlaneAuditEventModel.error == "demo_tool_not_allowed",
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert {event.event_id for event in events} == {row.audit_event_id for row in rows}
+    assert len(events) == 3
+    assert await _count_preperm_reject_events(wallet_id=demo["wallet_id"]) == 0
+    assert await _financial_snapshot() == before
+    assert echo_tools == []
 
 
 @pytest.mark.parametrize("surface", SURFACES)
@@ -444,15 +508,19 @@ async def test_expired_or_exhausted_signup_can_still_evidence_denial(
 
 
 @pytest.mark.parametrize("surface", SURFACES)
-@pytest.mark.parametrize("failure", ["signing", "storage"])
+@pytest.mark.parametrize("failure", ["signing", "storage", "sequence"])
 async def test_receipt_failure_never_executes_bills_or_mints(
     client, clean_database, demo_settings, echo_tools, monkeypatch, surface, failure
 ):
     demo = await _demo_key(client)
     before = await _financial_snapshot()
-    if failure == "storage":
+    if failure in {"storage", "sequence"}:
         fault = AsyncMock(
-            side_effect=ReceiptWriteContendedError("receipt_write_contended")
+            side_effect=(
+                ReceiptWriteContendedError("receipt_write_contended")
+                if failure == "storage"
+                else ReceiptError("receipt_sequence_conflict")
+            )
         )
         monkeypatch.setattr(ReceiptService, "create_receipt", fault)
     else:
@@ -471,7 +539,7 @@ async def test_receipt_failure_never_executes_bills_or_mints(
     monkeypatch.setattr(AgentMoney, "charge", billing)
     monkeypatch.setattr(PermitService, "create_permit", mint)
     response = await _invoke(client, demo, surface)
-    if failure == "storage":
+    if failure in {"storage", "sequence"}:
         if surface == "rest":
             assert response.status_code == 409, response.text
             assert response.json()["detail"]["error"] == "receipt_write_contended"
@@ -488,6 +556,10 @@ async def test_receipt_failure_never_executes_bills_or_mints(
         assert response.json()["error"]["code"] == -32603
         assert response.json()["error"]["message"] == "internal_error"
     assert fault.await_count >= 1
+    if failure == "sequence":
+        from app.core.resilience import WRITE_CONFLICT_MAX_ATTEMPTS
+
+        assert fault.await_count == WRITE_CONFLICT_MAX_ATTEMPTS
     assert "injected receipt signing failure" not in response.text
     billing.assert_not_called()
     mint.assert_not_called()
@@ -515,14 +587,13 @@ async def test_demo_denial_cannot_append_to_tampered_receipt_chain(
     mint = AsyncMock(side_effect=AssertionError("denial must not mint a permit"))
     monkeypatch.setattr(AgentMoney, "charge", billing)
     monkeypatch.setattr(PermitService, "create_permit", mint)
-    response = await _invoke(client, demo, surface, request_key="after-tampering")
-    assert response.status_code == 200, response.text
-    if surface == "rest":
-        assert response.json()["isError"] is True
-        assert response.json()["structuredContent"]["error"] == "internal_error"
-    else:
-        assert response.json()["error"]["code"] == -32603
-        assert response.json()["error"]["message"] == "internal_error"
+    before_events = await _count_preperm_reject_events(wallet_id=demo["wallet_id"])
+    for _ in range(2):
+        response = await _invoke(client, demo, surface, request_key="after-tampering")
+        assert "receipt" not in _denial(response, surface)
+    assert await _count_preperm_reject_events(wallet_id=demo["wallet_id"]) == (
+        before_events + (0 if surface == "standard" else 2)
+    )
     assert {row.receipt_id for row in await _receipts()} == {receipt_id}
     assert await _financial_snapshot() == before
     assert echo_tools == []

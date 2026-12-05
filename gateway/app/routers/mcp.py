@@ -47,6 +47,7 @@ from sqlmodel import col, select
 from ..audit.lightweight import record_audit
 from ..core.config import DuplicateGuardMode, get_settings
 from ..core.time import to_naive_utc, utc_now
+from ..core.resilience import run_with_write_conflict_retry
 from ..core.reason_codes import REFUSAL_REASON_CODES, is_refusal_reason_code
 from ..policy.jev_guard import evaluate_jev_guard
 from ..services.jev_guard_metadata import jev_audit_id, load_jev_guard_metadata
@@ -1434,19 +1435,25 @@ async def _demo_tool_denial_receipt(
         ).scalar_one_or_none()
     if permit is None:
         return None
-    return await _action_request_denial_receipt(
-        permit_id=permit.permit_id,
-        wallet_id=wallet_id,
-        auth=auth,
-        tool_name=tool_name,
-        arguments=arguments,
-        reason="demo_tool_not_allowed",
-        endpoint=endpoint,
-        transport=transport,
-        request_id=request_id,
-        transport_key=transport_key,
-        demo_issue_denial=True,
-    )
+    try:
+        return await _action_request_denial_receipt(
+            permit_id=permit.permit_id,
+            wallet_id=wallet_id,
+            auth=auth,
+            tool_name=tool_name,
+            arguments=arguments,
+            reason="demo_tool_not_allowed",
+            endpoint=endpoint,
+            transport=transport,
+            request_id=request_id,
+            transport_key=transport_key,
+            demo_issue_denial=True,
+        )
+    except ReceiptError as exc:
+        if exc.reason != "receipt_prev_unverified":
+            raise
+        logger.warning("demo_denial_receipt_chain_unverified")
+        return None
 
 
 async def _action_request_denial_receipt(
@@ -1497,34 +1504,6 @@ async def _action_request_denial_receipt(
             return None
     except (TypeError, ValueError):
         return None
-    sequence = None
-    prev_receipt_digest = None
-    if demo_issue_denial:
-        # Only demo denials opt into this chain. Existing execution receipts
-        # keep their current optional provenance behavior. The service checks
-        # the predecessor and enforces unique (permit_id, sequence) on insert;
-        # concurrent append conflicts fail closed like other receipt failures.
-        async with get_session_factory()() as session:
-            previous = (
-                await session.execute(
-                    select(ReceiptModel)
-                    .where(
-                        ReceiptModel.permit_id == permit_id,
-                        col(ReceiptModel.sequence).is_not(None),
-                    )
-                    .order_by(col(ReceiptModel.sequence).desc())
-                    .limit(1)
-                )
-            ).scalar_one_or_none()
-            sequence = 0
-            if previous is not None:
-                assert previous.sequence is not None
-                sequence = previous.sequence + 1
-                prev_receipt_digest = await receipt_digest_for_model(
-                    previous, session=session
-                )
-                if prev_receipt_digest is None:
-                    raise ReceiptError("receipt_prev_unverified")
     # This hashes the refused request. It is intentionally not the authorized
     # action digest and carries no idempotency/dispatch/ledger owner linkage.
     denied_request = {
@@ -1541,38 +1520,82 @@ async def _action_request_denial_receipt(
         estimated_cost=None,
         request_id=request_id,
     )
-    audit = await _audit_mcp_invocation(
-        decision=decision,
-        endpoint=endpoint,
-        transport=transport,
-        ok=False,
-        error=reason,
-        effects_committed=False,
-        extra_metadata={
-            "evidence_scope": "request_denial",
-            "permit_id": permit_id,
-            "transport_idempotency_key": transport_key,
-            "request_hash": sha256_hex(denied_request),
-        },
+    audit = None
+
+    async def write_receipt() -> dict[str, Any]:
+        nonlocal audit
+        sequence = None
+        prev_receipt_digest = None
+        if demo_issue_denial:
+            # Allocate before auditing, and read a fresh head on every retry.
+            # The receipt service enforces unique (permit_id, sequence) on insert.
+            async with get_session_factory()() as session:
+                previous = (
+                    await session.execute(
+                        select(ReceiptModel)
+                        .where(
+                            ReceiptModel.permit_id == permit_id,
+                            col(ReceiptModel.sequence).is_not(None),
+                        )
+                        .order_by(col(ReceiptModel.sequence).desc())
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                sequence = 0
+                if previous is not None:
+                    assert previous.sequence is not None
+                    sequence = previous.sequence + 1
+                    prev_receipt_digest = await receipt_digest_for_model(
+                        previous, session=session
+                    )
+                    if prev_receipt_digest is None:
+                        raise ReceiptError("receipt_prev_unverified")
+        # A sequence race must not append another audit event for this request.
+        if audit is None:
+            audit = await _audit_mcp_invocation(
+                decision=decision,
+                endpoint=endpoint,
+                transport=transport,
+                ok=False,
+                error=reason,
+                effects_committed=False,
+                extra_metadata={
+                    "evidence_scope": "request_denial",
+                    "permit_id": permit_id,
+                    "transport_idempotency_key": transport_key,
+                    "request_hash": sha256_hex(denied_request),
+                },
+            )
+        receipt = await get_receipt_service().create_receipt(
+            permit_id=permit_id,
+            wallet_id=wallet_id,
+            key_id=auth.key_id,
+            tool=tool_name,
+            request_payload=denied_request,
+            response_payload={"error": reason},
+            ledger_entry_id=None,
+            credits_authorized=Decimal("0"),
+            credits_charged=Decimal("0"),
+            outcome="denied",
+            reason_code=_stable_receipt_reason(reason),
+            audit_event_id=audit.event_id,
+            constraints_evaluated={"evidence_scope": "request_denial"},
+            sequence=sequence,
+            prev_receipt_digest=prev_receipt_digest,
+        )
+        return _receipt_response_payload(receipt)
+
+    if not demo_issue_denial:
+        return await write_receipt()
+    return await run_with_write_conflict_retry(
+        write_receipt,
+        restart_on=lambda exc: (
+            isinstance(exc, ReceiptError) and exc.reason == "receipt_sequence_conflict"
+        ),
+        on_exhausted=lambda exc: ReceiptWriteContendedError(
+            ReceiptWriteContendedError.reason
+        ),
     )
-    receipt = await get_receipt_service().create_receipt(
-        permit_id=permit_id,
-        wallet_id=wallet_id,
-        key_id=auth.key_id,
-        tool=tool_name,
-        request_payload=denied_request,
-        response_payload={"error": reason},
-        ledger_entry_id=None,
-        credits_authorized=Decimal("0"),
-        credits_charged=Decimal("0"),
-        outcome="denied",
-        reason_code=_stable_receipt_reason(reason),
-        audit_event_id=audit.event_id,
-        constraints_evaluated={"evidence_scope": "request_denial"},
-        sequence=sequence,
-        prev_receipt_digest=prev_receipt_digest,
-    )
-    return _receipt_response_payload(receipt)
 
 
 async def _assert_action_current_access(

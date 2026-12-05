@@ -67,6 +67,7 @@ def test_discovery_payload_matches_the_documented_120_default(monkeypatch) -> No
         {
             "RATE_LIMIT_PER_MINUTE": 120,
             "RATE_LIMIT_ANONYMOUS_GLOBAL_MULTIPLIER": 20,
+            "RATE_LIMIT_REJECTED_CREDENTIALS_CEILING": 100,
             "REDIS_URL": "",
         },
     )()
@@ -78,6 +79,10 @@ def test_discovery_payload_matches_the_documented_120_default(monkeypatch) -> No
     assert payload["burst_allowance"] == 0
     assert payload["unauthenticated_scope"] == "per_client_anonymous_bucket"
     assert payload["unauthenticated_global_multiplier"] == 20
+    assert payload["rejected_credentials_ceiling"] == 100
+    assert payload["rejected_credentials_ceiling_scope"] == "deployment_wide"
+    assert payload["rejected_credentials_over_ceiling_status"] == 429
+    assert payload["rejected_credentials_counter_scope"] == "per_process"
 
 
 @pytest.mark.anyio
@@ -528,11 +533,12 @@ async def test_the_real_unknown_key_path_is_bounded() -> None:
 
 @pytest.mark.anyio
 async def test_concurrent_rejections_cannot_exceed_the_ceiling() -> None:
-    """The budget is reserved before the request, not charged after it.
+    """Over-ceiling rejections are deferred to 429 after authentication.
 
-    Reading the bucket and charging it after the response would let every
-    request already in flight pass the same read, so a caller with enough
-    concurrency would walk straight past the ceiling.
+    Deferred rejection (issue #276, option i) lets every request reach
+    authentication so an accepted credential is never locked out by a
+    shared address. Only rejected credentials over the ceiling get 429,
+    so concurrency does not increase the number of non-429 rejections.
     """
 
     entered = 0
@@ -564,7 +570,7 @@ async def test_concurrent_rejections_cannot_exceed_the_ceiling() -> None:
         gate.set()
         responses = await asyncio.gather(*tasks)
 
-    assert entered == ceiling
+    assert entered == attempts
     assert sum(r.status_code == 429 for r in responses) == attempts - ceiling
 
 
@@ -961,3 +967,386 @@ async def test_readiness_route_wide_budget_limits_a_distributed_flood() -> None:
     assert statuses[30:] == [429]
     # Another route is not charged to the readiness route-wide bucket.
     assert await _status_for(limiter, "/v1/discover", client="198.51.100.200") == 200
+
+
+# --- Deployment-wide rejected credentials ceiling (issue #276 part c) -------
+
+
+@pytest.mark.anyio
+async def test_under_ceiling_rejections_keep_original_status(monkeypatch) -> None:
+    """Rejected credentials under the ceiling keep their 401."""
+    monkeypatch.setenv("RATE_LIMIT_REJECTED_CREDENTIALS_CEILING", "10")
+    get_settings.cache_clear()
+    try:
+
+        async def deny(_request):
+            return PlainTextResponse("no", status_code=401)
+
+        limited = RateLimitMiddleware(Starlette(routes=[Route("/v1/w", deny)]))
+        limited._redis_url = ""
+        transport = ASGITransport(app=limited)
+        async with AsyncClient(transport=transport, base_url="http://test") as http:
+            responses = [
+                await http.get("/v1/w", headers={"X-API-Key": f"invalid-{i}"})
+                for i in range(10)
+            ]
+        assert all(r.status_code == 401 for r in responses)
+        assert limited._rejected_credentials_count is not None
+        assert limited._rejected_credentials_count[0] == 10
+    finally:
+        get_settings.cache_clear()
+
+
+@pytest.mark.anyio
+async def test_over_ceiling_rejections_become_429(monkeypatch) -> None:
+    """Once the deployment-wide ceiling is exceeded, rejections become 429."""
+    monkeypatch.setenv("RATE_LIMIT_REJECTED_CREDENTIALS_CEILING", "2")
+    get_settings.cache_clear()
+    try:
+
+        async def deny(_request):
+            return PlainTextResponse("no", status_code=401)
+
+        limited = RateLimitMiddleware(Starlette(routes=[Route("/v1/w", deny)]))
+        limited._redis_url = ""
+        transport = ASGITransport(app=limited)
+        async with AsyncClient(transport=transport, base_url="http://test") as http:
+            first = await http.get("/v1/w", headers={"X-API-Key": "invalid-1"})
+            second = await http.get("/v1/w", headers={"X-API-Key": "invalid-2"})
+            over = await http.get("/v1/w", headers={"X-API-Key": "invalid-3"})
+        assert (first.status_code, second.status_code) == (401, 401)
+        assert over.status_code == 429
+        assert over.headers.get("retry-after")
+    finally:
+        get_settings.cache_clear()
+
+
+@pytest.mark.anyio
+async def test_distributed_invalid_key_flood_meets_global_ceiling(
+    monkeypatch,
+) -> None:
+    """Invalid keys from many addresses share one deployment-wide ceiling."""
+    monkeypatch.setenv("RATE_LIMIT_REJECTED_CREDENTIALS_CEILING", "5")
+    get_settings.cache_clear()
+    try:
+
+        async def deny(_request):
+            return PlainTextResponse("no", status_code=401)
+
+        limited = RateLimitMiddleware(Starlette(routes=[Route("/v1/w", deny)]))
+        limited._redis_url = ""
+        statuses = [
+            await _status_for(
+                limited,
+                "/v1/w",
+                api_key=f"invalid-{index}",
+                client=f"198.51.100.{index + 1}",
+            )
+            for index in range(7)
+        ]
+        assert statuses[:5] == [401] * 5
+        assert statuses[5:] == [429, 429]
+    finally:
+        get_settings.cache_clear()
+
+
+@pytest.mark.anyio
+async def test_valid_key_behind_shared_address_after_invalid_flood(
+    accepted_keys, monkeypatch
+) -> None:
+    """Issue reproduction: limit 2, pre-auth ceiling 20, 25 invalid keys.
+
+    The invalid flood answers 429 once the per-client pre-auth bucket is
+    spent, but a valid key from the same peer is still served.
+    """
+    monkeypatch.setenv("RATE_LIMIT_REJECTED_CREDENTIALS_CEILING", "100")
+    get_settings.cache_clear()
+    try:
+        limited = RateLimitMiddleware(_governed_app(), requests_per_minute=2)
+        limited._redis_url = ""
+        transport = ASGITransport(app=limited)
+        async with AsyncClient(transport=transport, base_url="http://test") as http:
+            statuses = [
+                (
+                    await http.get("/v1/wallets", headers={"X-API-Key": f"invalid-{i}"})
+                ).status_code
+                for i in range(25)
+            ]
+            valid = await http.get(
+                "/v1/wallets", headers={"X-API-Key": accepted_keys[0]}
+            )
+        assert statuses[:20] == [403] * 20
+        assert statuses[20:] == [429] * 5
+        assert valid.status_code == 200
+    finally:
+        get_settings.cache_clear()
+
+
+@pytest.mark.anyio
+async def test_valid_key_served_when_global_ceiling_is_spent(
+    accepted_keys, monkeypatch
+) -> None:
+    """Accepted credentials are served and not counted when the ceiling is spent."""
+    monkeypatch.setenv("RATE_LIMIT_REJECTED_CREDENTIALS_CEILING", "2")
+    get_settings.cache_clear()
+    try:
+        limited = RateLimitMiddleware(_governed_app(), requests_per_minute=20)
+        limited._redis_url = ""
+        transport = ASGITransport(app=limited)
+        async with AsyncClient(transport=transport, base_url="http://test") as http:
+            assert (
+                await http.get(
+                    "/v1/wallets", headers={"X-API-Key": "unknown-but-well-formed-1"}
+                )
+            ).status_code == 403
+            valid_1 = await http.get(
+                "/v1/wallets", headers={"X-API-Key": accepted_keys[0]}
+            )
+            assert (
+                await http.get(
+                    "/v1/wallets", headers={"X-API-Key": "unknown-but-well-formed-2"}
+                )
+            ).status_code == 403
+            valid_2 = await http.get(
+                "/v1/wallets", headers={"X-API-Key": accepted_keys[1]}
+            )
+            over = await http.get(
+                "/v1/wallets", headers={"X-API-Key": "unknown-but-well-formed-3"}
+            )
+            valid_3 = await http.get(
+                "/v1/wallets", headers={"X-API-Key": accepted_keys[2]}
+            )
+        assert (valid_1.status_code, valid_2.status_code, valid_3.status_code) == (
+            200,
+            200,
+            200,
+        )
+        assert over.status_code == 429
+        # Refund rule: only the three rejected requests were counted.
+        assert limited._rejected_credentials_count is not None
+        assert limited._rejected_credentials_count[0] == 3
+    finally:
+        get_settings.cache_clear()
+
+
+@pytest.mark.anyio
+async def test_accepted_credentials_are_never_counted(
+    accepted_keys, monkeypatch
+) -> None:
+    monkeypatch.setenv("RATE_LIMIT_REJECTED_CREDENTIALS_CEILING", "1")
+    get_settings.cache_clear()
+    try:
+        limited = RateLimitMiddleware(_governed_app(), requests_per_minute=20)
+        limited._redis_url = ""
+        transport = ASGITransport(app=limited)
+        async with AsyncClient(transport=transport, base_url="http://test") as http:
+            for key in accepted_keys[:3]:
+                response = await http.get("/v1/wallets", headers={"X-API-Key": key})
+                assert response.status_code == 200
+        assert limited._rejected_credentials_count is None
+    finally:
+        get_settings.cache_clear()
+
+
+@pytest.mark.anyio
+async def test_403_unknown_key_is_counted_and_becomes_429(monkeypatch) -> None:
+    monkeypatch.setenv("RATE_LIMIT_REJECTED_CREDENTIALS_CEILING", "1")
+    get_settings.cache_clear()
+    try:
+
+        async def deny(_request):
+            return PlainTextResponse(
+                "no",
+                status_code=403,
+                headers={CREDENTIAL_REJECTED_HEADER: "1"},
+            )
+
+        limited = RateLimitMiddleware(Starlette(routes=[Route("/v1/w", deny)]))
+        limited._redis_url = ""
+        transport = ASGITransport(app=limited)
+        async with AsyncClient(transport=transport, base_url="http://test") as http:
+            await http.get("/v1/w", headers={"X-API-Key": "unknown-1"})
+            over = await http.get("/v1/w", headers={"X-API-Key": "unknown-2"})
+        assert over.status_code == 429
+        assert CREDENTIAL_REJECTED_HEADER.lower() not in over.headers
+    finally:
+        get_settings.cache_clear()
+
+
+@pytest.mark.anyio
+async def test_rejected_credentials_counter_is_global_in_redis(
+    monkeypatch,
+) -> None:
+    """All addresses increment one global Redis key, not a key per address."""
+    monkeypatch.setenv("RATE_LIMIT_REJECTED_CREDENTIALS_CEILING", "5")
+    get_settings.cache_clear()
+    try:
+        seen_keys: list[str] = []
+
+        class _RecordingRedis:
+            def __init__(self) -> None:
+                self.counts: dict[str, int] = {}
+                self.expiries: dict[str, float] = {}
+
+            async def incr(self, key: str) -> int:
+                seen_keys.append(key)
+                now = time.time()
+                if key in self.expiries and self.expiries[key] <= now:
+                    del self.counts[key]
+                    del self.expiries[key]
+                self.counts[key] = self.counts.get(key, 0) + 1
+                return self.counts[key]
+
+            async def expire(self, key: str, seconds: int) -> bool:
+                self.expiries[key] = time.time() + seconds
+                return True
+
+        fake = _RecordingRedis()
+
+        async def _fake_redis():
+            return fake
+
+        async def deny(_request):
+            return PlainTextResponse("no", status_code=401)
+
+        shared = RateLimitMiddleware(Starlette(routes=[Route("/v1/w", deny)]))
+        shared._get_redis = _fake_redis  # type: ignore[method-assign]
+        for index in range(3):
+            await _status_for(
+                shared,
+                "/v1/w",
+                api_key=f"invalid-{index}",
+                client=f"198.51.100.{index + 1}",
+            )
+        counter_keys = [k for k in seen_keys if "rejected-credentials-counter" in k]
+        assert counter_keys
+        assert all(
+            k.endswith("rejected-credentials-counter:global") for k in counter_keys
+        )
+        assert len(set(counter_keys)) == 1
+    finally:
+        get_settings.cache_clear()
+
+
+@pytest.mark.anyio
+async def test_rejected_credentials_counter_sharing_between_instances(
+    monkeypatch,
+) -> None:
+    """Two instances sharing Redis meet the same global ceiling."""
+    monkeypatch.setenv("RATE_LIMIT_REJECTED_CREDENTIALS_CEILING", "2")
+    get_settings.cache_clear()
+    try:
+
+        class _SharedRedis:
+            def __init__(self) -> None:
+                self.counts: dict[str, int] = {}
+
+            async def incr(self, key: str) -> int:
+                self.counts[key] = self.counts.get(key, 0) + 1
+                return self.counts[key]
+
+            async def expire(self, key: str, _seconds: int) -> bool:
+                return True
+
+        fake = _SharedRedis()
+
+        async def _fake_redis():
+            return fake
+
+        async def deny(_request):
+            return PlainTextResponse("no", status_code=401)
+
+        instance_a = RateLimitMiddleware(Starlette(routes=[Route("/v1/w", deny)]))
+        instance_a._get_redis = _fake_redis  # type: ignore[method-assign]
+        instance_b = RateLimitMiddleware(Starlette(routes=[Route("/v1/w", deny)]))
+        instance_b._get_redis = _fake_redis  # type: ignore[method-assign]
+
+        assert (
+            await _status_for(instance_a, "/v1/w", api_key="bad-1", client="10.0.0.1")
+            == 401
+        )
+        assert (
+            await _status_for(instance_b, "/v1/w", api_key="bad-2", client="10.0.0.2")
+            == 401
+        )
+        assert (
+            await _status_for(instance_a, "/v1/w", api_key="bad-3", client="10.0.0.3")
+            == 429
+        )
+    finally:
+        get_settings.cache_clear()
+
+
+@pytest.mark.anyio
+async def test_redis_fallback_marks_runtime_degradation(monkeypatch) -> None:
+    """Redis failure falls back to memory and marks runtime_degradation."""
+    monkeypatch.setenv("RATE_LIMIT_REJECTED_CREDENTIALS_CEILING", "2")
+    get_settings.cache_clear()
+    try:
+        from app.core.runtime_degradation import (
+            get_runtime_degradation,
+            reset_runtime_degradation,
+        )
+
+        reset_runtime_degradation()
+
+        class _FailingRedis:
+            async def incr(self, _key: str) -> int:
+                raise RuntimeError("Redis down")
+
+            async def expire(self, _key: str, _seconds: int) -> bool:
+                raise RuntimeError("Redis down")
+
+        async def _fake_redis():
+            return _FailingRedis()
+
+        async def deny(_request):
+            return PlainTextResponse("no", status_code=401)
+
+        limited = RateLimitMiddleware(Starlette(routes=[Route("/v1/w", deny)]))
+        limited._get_redis = _fake_redis  # type: ignore[method-assign]
+        transport = ASGITransport(app=limited)
+        async with AsyncClient(transport=transport, base_url="http://test") as http:
+            response = await http.get("/v1/w", headers={"X-API-Key": "invalid-1"})
+            assert response.status_code == 401
+
+        degradation = get_runtime_degradation()
+        assert degradation["degraded"]
+        assert "rejected_credentials_counter_memory_fallback" in degradation["reasons"]
+        assert degradation["rate_limiter"]["rejected_credentials_counter_fallback"]
+        reset_runtime_degradation()
+    finally:
+        get_settings.cache_clear()
+
+
+@pytest.mark.anyio
+async def test_rejected_credentials_window_expiry(monkeypatch) -> None:
+    """The per-process global counter resets after its fixed window."""
+    monkeypatch.setenv("RATE_LIMIT_REJECTED_CREDENTIALS_CEILING", "5")
+    get_settings.cache_clear()
+    try:
+
+        async def deny(_request):
+            return PlainTextResponse("no", status_code=401)
+
+        limited = RateLimitMiddleware(Starlette(routes=[Route("/v1/w", deny)]))
+        limited._redis_url = ""
+        transport = ASGITransport(app=limited)
+        mock_time = [time.time()]
+        monkeypatch.setattr("time.time", lambda: mock_time[0])
+        async with AsyncClient(transport=transport, base_url="http://test") as http:
+            await http.get("/v1/w", headers={"X-API-Key": "invalid-1"})
+            assert limited._rejected_credentials_count is not None
+            count, window_start = limited._rejected_credentials_count
+            assert count == 1
+            mock_time[0] = window_start + limited.window + 1.9
+            await http.get("/v1/w", headers={"X-API-Key": "invalid-2"})
+            assert limited._rejected_credentials_count == (2, window_start)
+            mock_time[0] = window_start + limited.window + 2.1
+            await http.get("/v1/w", headers={"X-API-Key": "invalid-3"})
+            assert limited._rejected_credentials_count is not None
+            count3, window_start3 = limited._rejected_credentials_count
+            assert count3 == 1
+            assert window_start3 > window_start
+    finally:
+        get_settings.cache_clear()

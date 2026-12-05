@@ -468,6 +468,12 @@ class Settings(BaseSettings):
     RATE_LIMIT_PER_MINUTE: int = 120
     # Deployment-wide anonymous ceiling, as a multiple of RATE_LIMIT_PER_MINUTE.
     RATE_LIMIT_ANONYMOUS_GLOBAL_MULTIPLIER: int = Field(default=20, ge=1)
+    # Deployment-wide ceiling on requests whose credentials were not
+    # accepted, counted across all client addresses in one window. Once
+    # exceeded, a rejected credential is answered 429 instead of 401 or 403.
+    # Accepted credentials are never counted and always served. Shared only
+    # when Redis is configured; without it each process counts its own.
+    RATE_LIMIT_REJECTED_CREDENTIALS_CEILING: int = Field(default=100, ge=1)
 
     # --- LLM / AI Agent Intelligence ---
     # Provider: openai, azure, anthropic, ollama

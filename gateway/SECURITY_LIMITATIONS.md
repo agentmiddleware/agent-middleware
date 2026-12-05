@@ -368,6 +368,25 @@ missing control.
   declared limit on its own, so the effective limit is the declared limit times
   the process count, and a production-like deployment is reported as degraded
   (see the startup posture notes above).
+- **Rejected credentials ceiling**: one deployment-wide ceiling (default
+  100 per window) on requests whose credentials were not accepted, counted
+  across all client addresses. Once it is exceeded, a rejected credential
+  is answered 429 instead of its original 401 or 403. The per-client
+  pre-auth bucket is deferred the same way once spent: the request still
+  reaches authentication, an accepted credential is served, and only a
+  rejected credential is answered 429. Accepted credentials are never
+  counted against this ceiling and are never converted to 429, so a flood
+  from one shared address or from many addresses cannot lock out a valid
+  key. This is deferred rejection: it caps rejected responses, not
+  authentication work, because an over-ceiling request still pays the key
+  lookup and password hashing that lets an accepted credential through.
+  Bounding that work is left to an edge limiter. The ceiling applies only
+  when credentials are not accepted, never on denials after
+  authentication. With `REDIS_URL` set the counter is shared via Redis and
+  the ceiling is deployment-wide. Without `REDIS_URL` each process counts
+  its own, so the effective ceiling is the configured ceiling multiplied
+  by the process count. Counter failures fall back to in-memory counting,
+  logged and marked under `runtime_degradation`.
 
 `GET /` and `GET /v1/discover` both publish this as `rate_limits`.
 

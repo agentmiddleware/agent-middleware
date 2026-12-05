@@ -300,6 +300,10 @@ async def test_tools_json_advertises_the_dogfood_text_limit(client, dogfood_tool
     assert text["maxLength"] == DOGFOOD_MAX_TEXT_CHARS
     assert dogfood["inputSchema"]["required"] == []
     assert dogfood["inputSchema"]["additionalProperties"] is False
+    # The model docstring is published as the schema description.
+    assert dogfood["inputSchema"]["description"] == (
+        "Arguments for partner.notes.write."
+    )
 
 
 @pytest.mark.anyio

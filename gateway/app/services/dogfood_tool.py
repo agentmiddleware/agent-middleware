@@ -43,13 +43,12 @@ DOGFOOD_MAX_TEXT_CHARS = 2_000
 DOGFOOD_MAX_NOTES = 1_000
 
 
+# The length limit is part of the advertised inputSchema, so an oversized
+# ``text`` is refused as a client error before any debit instead of failing
+# inside the tool after the charge. The docstring is published to clients as
+# the schema description, so it stays one plain sentence.
 class WriteNoteArguments(BaseModel):
-    """Advertised arguments of ``partner.notes.write``.
-
-    The length limit is part of the ``inputSchema``, so an oversized ``text``
-    is refused as a client error before any debit instead of failing inside
-    the tool after the charge.
-    """
+    """Arguments for partner.notes.write."""
 
     text: str = Field(default="hello", max_length=DOGFOOD_MAX_TEXT_CHARS)
 

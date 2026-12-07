@@ -222,7 +222,7 @@ or Sentinel recovers.
 |-------------|---------|-------------|
 | `upstream_prepare_failed` | Atomic authorization/dispatch preparation failed before an upstream call could start. | Repair the gateway or database preparation failure, then retry with a new idempotency key. |
 | `upstream_pre_dispatch_failed` | Charging or checkpointing failed before confirmed upstream dispatch; any discovered debit was refunded. | Fix the gateway or upstream configuration, then retry with a new idempotency key. |
-| `upstream_returned_error` | The upstream MCP server returned a tool error and the debit was refunded. | Inspect the adjacent upstream result, fix the request or server, then retry with a new key. |
+| `upstream_returned_error` | The upstream MCP server returned a tool error and the debit was refunded. | Inspect the adjacent upstream result (`error.data.upstream_result` on the JSON-RPC routes; the REST invoke route does not return it), fix the request or server, then retry with a new key. |
 | `response_rejected` | The upstream response was invalid or too large to retain; the dispatch occurred and the charge is retained. | Inspect dispatch/audit context and fix the response contract or size limit; do not retry automatically. |
 | `delivery_uncertain` | Dispatch may have occurred, but the terminal result is unknown; the charge is retained. | Reconcile with the upstream invocation ID before considering any retry. |
 | `tool_execution_failed` | A local registered tool raised and the debit was refunded. Arguments that do not match the tool's `inputSchema` are refused earlier as `invalid_arguments`. | Fix the tool or arguments, then retry with a new idempotency key. |
@@ -233,9 +233,16 @@ For `refund_failed`, the API error names the tool's own error after the
 reason (`refund_failed; tool_error:…` for a local tool,
 `refund_failed; upstream_error:…` for a configured upstream tool) and may
 append `audit_failed`. The refund store's and audit store's own text never
-travels: it is kept in the server log and the linked audit event. The
+travels: it is kept in the server log only. The linked audit event stores the
+stable `refund_failed` code, because the wallet's own key can read its audit
+events and an event's error cannot be redacted after it is written. The
 portable receipt signs only the stable `refund_failed` reason; refund
 reconciliation state remains adjacent API/audit context.
+
+`error.data.upstream_result` is sent by `POST /mcp` and `POST /mcp/messages`
+when the gateway holds the upstream payload for the failed call. `POST
+/mcp/tools/{service_id}/invoke` omits it and answers an allowlist of
+`error.data` keys only.
 
 ### Retryable reservation contention
 

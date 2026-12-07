@@ -28,6 +28,12 @@ This repository starts with a fresh history. Releases are listed here once tagge
   debit and without a receipt; `gateway/scripts/stress_test_live.py` accepts
   that refusal as well as the older zero-credit receipt. `jsonschema` is now
   a declared dependency (it was already installed through `mcp`).
+- MCP errors: when a local tool fails and its refund also fails, the audit
+  event now stores the stable `refund_failed` code. The refund store's and the
+  tool's own error text stay in the server log, because the wallet's key can
+  read its audit events. The upstream refund failure is logged too. Docs now
+  state that `error.data.upstream_result` is sent by `POST /mcp` and
+  `POST /mcp/messages` and omitted by the REST invoke route.
 - Tool registry (Preview): operators can declare `honors_idempotency_key` and
   `status_endpoint` via `register_local` / `register_upstream`.
   `honors_idempotency_key` is metadata only for now and does not change

@@ -268,6 +268,11 @@
       "permanent": true
     },
     {
+      "source": "/docs/pilot-operations",
+      "destination": "/docs/pilot-operations/",
+      "permanent": true
+    },
+    {
       "source": "/docs/http-api",
       "destination": "/docs/http-api/",
       "permanent": true

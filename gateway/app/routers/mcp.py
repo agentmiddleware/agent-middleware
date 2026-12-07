@@ -3111,16 +3111,20 @@ async def _execute_registered_tool_inner(
             )
         except Exception as refund_exc:
             # Two reasons. The diagnostic one carries the refund store's (and,
-            # below, the audit store's) own text and goes to the server log
-            # and the audit event. The one that travels — error message,
-            # replayed envelope, receipt reason — names the tool's error but
-            # never infrastructure text, matching the upstream-dispatch shape.
+            # below, the audit store's) own text and stays in the server log
+            # and the RuntimeError the route logs under a correlation id. The
+            # one that travels names the tool's error but never
+            # infrastructure text, matching the upstream-dispatch shape. The
+            # audit event stores the fixed code only: the wallet's own key can
+            # read its events, and the event's error is covered by its hash
+            # and signature, so it cannot be redacted after it is written.
             diagnostic_error = f"refund_failed:{refund_exc}; tool_error:{exc}"
             error = f"refund_failed; tool_error:{exc}"
             logger.error(
-                "Failed to refund MCP charge %s after tool error: %s",
+                "Failed to refund MCP charge %s after tool error: %s; tool error: %s",
                 charge_result.entry_id,
-                refund_exc,
+                _sanitize_log_message(refund_exc),
+                _sanitize_log_message(exc),
             )
             audit_event = None
             try:
@@ -3130,7 +3134,7 @@ async def _execute_registered_tool_inner(
                     endpoint=endpoint,
                     transport=transport,
                     ok=False,
-                    error=diagnostic_error,
+                    error="refund_failed",
                     extra_metadata={
                         **policy_metadata,
                         **_trust_metadata(
@@ -5246,7 +5250,10 @@ _INVOKE_PUBLIC_REASONS: frozenset[str] = frozenset(
     }
 )
 # extra_data keys a GovernedToolError may expose on this route. upstream_result
-# is the raw upstream payload and stays server-side.
+# is the raw upstream payload and stays server-side here. POST /mcp and
+# POST /mcp/messages send extra_data whole, so their error.data can carry it;
+# this route answers an allowlist only. The difference is documented in
+# docs/denial-details.md.
 _INVOKE_PUBLIC_EXTRA_KEYS: tuple[str, ...] = (
     "dispatch",
     "refund_reconciliation",

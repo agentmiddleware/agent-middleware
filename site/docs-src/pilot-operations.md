@@ -126,7 +126,7 @@ Run failure tests against disposable PostgreSQL and the exact deployment candida
 - [ ] Verify replay after completion returns stored accounting without execution.
 - [ ] Inject crashes before/after the dispatch claim and after upstream execution.
 - [ ] Verify lost responses become documented uncertainty without automatic redispatch.
-- [ ] Verify a replacement cannot execute until the original attempt is provably unable to dispatch.
+- [ ] Verify a replacement cannot execute until the original attempt is provably unable to dispatch and a fresh authoritative lookup after fencing and resolution of outstanding sends establishes non-execution.
 - [ ] Verify refund/reconciliation races cannot duplicate refunds or reservation release.
 - [ ] Test regression scenarios from reported accounting defects, including issue #434.
 - [ ] Verify expired, revoked, out-of-scope, and over-budget permits block new actions.
@@ -233,9 +233,9 @@ Baseline-based latency/error thresholds must be approved before launch. Integrit
 ### 5.2 Response procedure
 1. **Contain.** Use the exact tested dispatch-blocking control from Section 2. Revocation does not cancel already dispatched calls or fence a paused worker that already holds a dispatch claim. Preserve read-only investigative access and account for in-flight operations.
 2. **Preserve evidence.** Capture UTC timestamps, deployed versions, operation/request identifiers, state transitions, receipt/ledger links, and upstream references. Exclude secrets and sensitive content.
-3. **Determine downstream status.** Use an authoritative, read-only lookup. Gateway timeouts, missing receipts, and dispatch claims do not independently prove execution or non-execution.
+3. **Determine downstream status.** Use an authoritative, read-only lookup for initial triage. Gateway timeouts, missing receipts, and dispatch claims do not independently prove execution or non-execution. This preliminary lookup does not authorize replacement; Step 5 requires a fresh post-fence check.
 4. **Reconcile.** Use supported reconciliation mechanisms. Do not directly edit balances, clear request identities, delete idempotency records, or reset reservations to restore service.
-5. **Control replacement actions.** Never automatically retry uncertainty under a new key. Replacement requires authoritative evidence of non-execution, evidence that the original attempt cannot later dispatch, explicit approval, and linkage to the original operation. If either non-execution or prevention of later dispatch cannot be established, quarantine the operation.
+5. **Control replacement actions.** Never automatically retry uncertainty under a new key. First establish that the original attempt cannot later dispatch and resolve outstanding sends. Then obtain a fresh authoritative non-execution lookup after fencing completes and outstanding sends are resolved, with provider finality/consistency sufficient to cover the original operation. An earlier lookup is insufficient because the original could have executed before fencing. Replacement also requires explicit approval and linkage to the original operation. If post-fence non-execution, outstanding-send resolution, or prevention of later dispatch cannot be established, quarantine the operation.
 6. **Repair and validate.** Reproduce the failure in isolation, add a regression test, and validate the recovery candidate. Verify database compatibility before rollback; migrations may prevent older images from restarting.
 7. **Recover gradually.** Obtain incident-lead approval, run one capped canary, verify accounting and independent upstream outcome, then restore traffic incrementally. Critical incidents also require pilot-owner restart approval.
 8. **Review.** Complete the incident log, reconciliation reports, root-cause analysis, and corrective actions with owners and deadlines.
@@ -387,6 +387,8 @@ A missing key or unavailable verifier is not the same as an invalid signature. A
 - **Authoritative read-only lookup / result / consistency limitations:** [Required]
 - **Original-attempt fencing evidence / verified at (UTC):** [Required before replacement; otherwise record not established]
 - **Paused workers / queued or in-flight sends / replicas covered:** [Evidence that none can later dispatch the original attempt]
+- **Fencing completion / outstanding sends resolved at (UTC):** [Both timestamps and evidence]
+- **Post-fence lookup time / authority / finality evidence:** [Required before replacement; lookup must follow fencing completion and resolution of outstanding sends]
 - **Outstanding discrepancy:** [Description or none]
 
 ### Outcome classification
@@ -412,7 +414,7 @@ Do not infer non-execution from a timeout, missing receipt, or an absent result 
 - **Post-action verification:** [Evidence]
 - **Replacement business-operation and request references:** [Required if approved]
 
-**Replacement gate:** No automatic new-key retry. Require authoritative evidence of non-execution, verified fencing that prevents any later dispatch by the original attempt, explicit approval, and linkage to the original operation. Fencing evidence must cover paused workers, queued/in-flight sends, and every replica that can resume the original attempt. Pausing new traffic, permit revocation, and a read-only status lookup alone do not establish this. If the original attempt may still resume or send, keep the operation quarantined; do not assume the gateway provides a built-in send fence. Downstream compensation is a separately authorized action, not a replay.
+**Replacement gate:** No automatic new-key retry. First verify fencing that prevents any later dispatch by the original attempt and resolve outstanding sends. Then obtain a fresh authoritative non-execution lookup after fencing completes and outstanding sends are resolved. Record the lookup's time, authority, and provider finality/consistency evidence: a stale or eventually consistent negative lookup is not conclusive. Evidence from before fencing is not sufficient because an effect could occur between that lookup and fencing. Replacement also requires explicit approval and linkage to the original operation. Fencing evidence must cover paused workers, queued/in-flight sends, and every replica that can resume the original attempt. Pausing new traffic, permit revocation, and a read-only status lookup alone do not establish this. If the original attempt may still resume or send, keep the operation quarantined; do not assume the gateway provides a built-in send fence. Keep it quarantined as well if a conclusive post-fence lookup or outstanding-send resolution is unavailable. Downstream compensation is a separately authorized action, not a replay.
 
 ### Completion checks
 - [ ] Every known request identity for the operation was examined.
@@ -422,7 +424,7 @@ Do not infer non-execution from a timeout, missing receipt, or an absent result 
 - [ ] No duplicate refund or reservation release was introduced.
 - [ ] No direct balance edits, reservation resets, or idempotency-record deletion were used as a shortcut.
 - [ ] Any replacement or compensation is explicitly approved and linked.
-- [ ] Original-attempt fencing was verified before any replacement was approved.
+- [ ] Original-attempt fencing was verified before any replacement was approved. Outstanding sends were resolved, and a later authoritative lookup conclusively established non-execution before approval.
 - [ ] Remaining uncertainty and evidence gaps are recorded.
 
 ### Final disposition

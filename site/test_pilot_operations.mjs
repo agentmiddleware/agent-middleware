@@ -83,6 +83,11 @@ for (const [source, expected] of [
   ["`a**b`", "<p><code>a**b</code></p>"],
   ["**`<SCRIPT>`**", "<p><strong><code>&lt;SCRIPT&gt;</code></strong></p>"],
   ["**Status:** Draft", "<p><strong>Status:</strong> Draft</p>"],
+  ["**[glob](https://example.com/**)**", '<p><strong><a href="https://example.com/**">glob</a></strong></p>'],
+  ["**left [glob](https://example.com/a**b) right**", '<p><strong>left <a href="https://example.com/a**b">glob</a> right</strong></p>'],
+  ["**literal [Required]**", "<p><strong>literal [Required]</strong></p>"],
+  ["**unclosed `a**b`", "<p>**unclosed <code>a**b</code></p>"],
+  ["**first** and **unclosed", "<p><strong>first</strong> and **unclosed</p>"],
 ]) {
   test(`bold preserves atomic code spans: ${source}`, () => {
     assert.equal(inspectHtml(source).markup, expected);
@@ -98,6 +103,8 @@ test("handbook requires compromised-key disabling and original-attempt fencing",
   assert.ok(source.includes("If the original attempt may still resume or send, keep the operation quarantined"));
   assert.ok(source.includes("**Original-attempt fencing evidence / verified at (UTC):**"));
   assert.ok(source.includes("Original-attempt fencing was verified before any replacement was approved."));
+  assert.ok(source.includes("fresh authoritative non-execution lookup after fencing completes and outstanding sends are resolved"));
+  assert.ok(source.includes("**Post-fence lookup time / authority / finality evidence:**"));
 });
 
 test("bold links preserve unsafe-destination rejection", () => {
@@ -108,7 +115,7 @@ except build_docs.DocsBuildError:
     print(json.dumps({"rejected": True}))
 else:
     print(json.dumps({"rejected": False}))
-`, "**[unsafe](javascript:alert)**");
+`, "**[unsafe](javascript:alert**)**");
   assert.equal(result.rejected, true);
 });
 

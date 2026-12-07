@@ -12,8 +12,8 @@ DOCS_SOURCE = Path(__file__).resolve().parent / "docs-src"
 SITE_URL = "https://www.agentmiddleware.dev"
 LICENSE_LINE = "Apache 2.0 (gateway is Fair Source, FSL-1.1)"
 FRONT_MATTER_FIELDS = {"title", "section", "order", "description"}
-# A complete code span is atomic inside bold: its asterisks are literal data.
-INLINE = re.compile(r"`([^`]+)`|\[([^\]]+)\]\(([^)]+)\)|\*\*((?:`[^`]+`|[^`])+?)\*\*")
+# Code spans and complete links are atomic before bold delimiters are paired.
+INLINE = re.compile(r"`([^`]+)`|\[([^\]]+)\]\(([^)]+)\)|(\*\*)")
 HEADING = re.compile(r"^(#{1,6})\s+(.+)$")
 LIST_ITEM = re.compile(r"^(?:([-*])\s+|(\d+)\.\s+)(.+)$")
 TABLE_RULE = re.compile(
@@ -42,13 +42,22 @@ def _safe_href(destination: str) -> str:
 def _inline(source: str) -> str:
     parts: list[str] = []
     cursor = 0
-    for match in INLINE.finditer(source):
+    matches = list(INLINE.finditer(source))
+    strong_remaining = sum(match[4] is not None for match in matches)
+    strong_remaining -= strong_remaining % 2
+    in_strong = False
+    for match in matches:
         parts.append(html.escape(source[cursor : match.start()]))
         code, label, destination, strong = match.groups()
         if code is not None:
             parts.append(f"<code>{html.escape(code)}</code>")
         elif strong is not None:
-            parts.append(f"<strong>{_inline(strong)}</strong>")
+            if strong_remaining:
+                parts.append("</strong>" if in_strong else "<strong>")
+                in_strong = not in_strong
+                strong_remaining -= 1
+            else:
+                parts.append(html.escape(strong))
         else:
             parts.append(
                 f'<a href="{_safe_href(destination)}">{html.escape(label)}</a>'

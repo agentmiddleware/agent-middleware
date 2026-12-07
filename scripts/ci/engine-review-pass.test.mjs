@@ -104,7 +104,7 @@ function expectVerdict(result, failure = null) {
 
 const reviewerEngines = [
   'claude', 'codex', 'cursor', 'gemini', 'grok', 'muse', 'kimi', 'pi',
-  'deepseek', 'hermes', 'antigravity', 'visual-designer', 'product-designer',
+  'deepseek', 'hermes', 'antigravity', 'visual-designer', 'product-designer', 'oz',
 ];
 const branchPrefixes = [...reviewerEngines, 'ci', 'dependabot'];
 
@@ -338,6 +338,92 @@ test('fix/ accepts a non-author PASS when a commit trailer declares the author e
   });
   expectVerdict(result);
   assert.deepEqual(result.calls.filter((c) => c === 'reviews' || c === 'commits').sort(), ['commits', 'reviews']);
+});
+
+for (const source of ['trailer', 'body', 'label']) {
+  const declaration = source === 'trailer'
+    ? { commits: [commitWithTrailer('oz')] }
+    : source === 'body'
+      ? { body: 'Author-Engine: oz\n' }
+      : { labels: [{ name: 'author-engine:oz' }] };
+
+  test(`docs/ accepts truthful Oz ${source} metadata with independent review`, async () => {
+    expectVerdict(await evaluate({
+      branch: 'docs/pilot-operations-handbook',
+      ...declaration,
+      reviews: [review('claude')],
+    }));
+  });
+
+  test(`docs/ rejects Oz self-PASS with ${source} metadata`, async () => {
+    expectVerdict(await evaluate({
+      branch: 'docs/pilot-operations-handbook',
+      ...declaration,
+      reviews: [review('oz')],
+    }), NO_PASS);
+  });
+}
+
+test('Oz can review a non-Oz author but cannot approve another Oz run', async () => {
+  expectVerdict(await evaluate({ branch: 'claude/fix', reviews: [review('oz')] }));
+  expectVerdict(await evaluate({ branch: 'oz/fix', reviews: [review('oz')] }), NO_PASS);
+});
+
+for (const sha of ['0'.repeat(40), HEAD.slice(0, 39), `${HEAD}0`, `g${HEAD.slice(1)}`]) {
+  test(`oz/ rejects stale or malformed independent PASS SHA ${sha}`, async () => {
+    expectVerdict(await evaluate({
+      branch: 'oz/engine-review-identity',
+      reviews: [review('claude', { body: `REVIEW: PASS claude ${sha}` })],
+    }), NO_PASS);
+  });
+}
+
+for (const association of ['CONTRIBUTOR', 'NONE', '']) {
+  test(`oz/ rejects independent PASS from untrusted ${JSON.stringify(association)}`, async () => {
+    expectVerdict(await evaluate({
+      branch: 'oz/engine-review-identity',
+      reviews: [review('claude', { author_association: association })],
+    }), NO_PASS);
+  });
+}
+
+test('Oz metadata must agree across trailer, body, and label', async () => {
+  expectVerdict(await evaluate({
+    branch: 'docs/pilot-operations-handbook',
+    commits: [commitWithTrailer('oz')],
+    body: 'Author-Engine: oz\n',
+    labels: [{ name: 'author-engine:oz' }],
+    reviews: [review('claude')],
+  }));
+  expectVerdict(await evaluate({
+    branch: 'docs/pilot-operations-handbook',
+    commits: [commitWithTrailer('oz')],
+    body: 'Author-Engine: claude\n',
+    reviews: [review('codex')],
+  }), 'Author-Engine sources disagree (commit trailer=oz; PR body=claude). They must name the same engine set.');
+});
+
+test('Oz author remains blocked by independent FAIL or native changes requested', async () => {
+  expectVerdict(await evaluate({
+    branch: 'oz/engine-review-identity',
+    reviews: [
+      review('claude', { body: `REVIEW: FAIL claude ${HEAD}` }),
+      review('codex', { id: 2 }),
+    ],
+  }), blockedBy('claude'));
+  expectVerdict(await evaluate({
+    branch: 'oz/engine-review-identity',
+    reviews: [review('claude', { state: 'CHANGES_REQUESTED' })],
+  }), changesRequestedBy('trusted-reviewer'));
+});
+
+test('Oz non-author review still must be a submitted review, not a comment', async () => {
+  const result = await evaluate({
+    branch: 'oz/engine-review-identity',
+    comments: [review('claude')],
+  });
+  expectVerdict(result, NO_PASS);
+  assert.deepEqual(result.calls, ['reviews']);
 });
 
 test('fix/ fails closed when the PR commit list is truncated', async () => {

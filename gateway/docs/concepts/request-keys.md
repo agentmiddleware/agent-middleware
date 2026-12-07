@@ -231,6 +231,27 @@ the code for changed action arguments.
 8. A stable key does not guarantee a remote effect happened exactly once.
    `delivery_uncertain` still needs reconciliation.
 
+## Tool contract declarations
+
+The tool registry allows operators to declare per-tool contract metadata when
+registering tools with `register_local` or `register_upstream`:
+
+- `honors_idempotency_key`: Optional boolean. `True` indicates that the tool
+  accepts and honors forwarded request keys. `False` indicates that it does not.
+  When absent or `None`, the status is unknown (never assumed `True`).
+- `status_endpoint`: Optional non-empty string. Declares that the tool has an
+  upstream status lookup endpoint for reconciliation. Default is `None`.
+
+These contract fields are strictly operator declarations. The gateway never
+derives them from upstream MCP annotations such as `idempotentHint`, which
+untrusted remote servers could manipulate.
+
+Both fields are inert at registration time. A declared `status_endpoint` without
+a registered upstream status lookup does not change dispatch or reconciliation.
+Likewise, `honors_idempotency_key=False` preserves existing dispatch, keying,
+and receipt ID behavior until downstream consumers (such as duplicate guards or
+reconciliation lookups) inspect the contract via `get_tool_contract`.
+
 ## Bring your own key
 
 You may send a key you made yourself. It must be a nonblank string of at most

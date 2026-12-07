@@ -135,6 +135,38 @@ class PermitRequest:
 
 
 @dataclass(slots=True)
+class ActionPermitRequest:
+    """Issuer-selected arguments for one action permit.
+
+    The gateway derives the signed action binding from its configuration.
+    Live issuance remains frozen; this helper also supports fixture gateways.
+    """
+
+    issuer_wallet_id: str
+    subject_wallet_id: str
+    max_credits: Decimal
+    expires_at: datetime
+    tool_name: str
+    arguments: JsonObject
+    subject_key_id: str | None = None
+    nonce: str | None = None
+
+    def to_payload(self) -> JsonObject:
+        payload: JsonObject = {
+            "issuer_wallet_id": self.issuer_wallet_id,
+            "subject_wallet_id": self.subject_wallet_id,
+            "subject_key_id": self.subject_key_id,
+            "max_credits": str(self.max_credits),
+            "expires_at": self.expires_at.isoformat(),
+            "tool_name": self.tool_name,
+            "arguments": self.arguments,
+        }
+        if self.nonce is not None:
+            payload["nonce"] = self.nonce
+        return payload
+
+
+@dataclass(slots=True)
 class Permit:
     """A signed authorization permit returned by the trust plane."""
 
@@ -154,10 +186,35 @@ class Permit:
     issued_at: datetime
     revoked_at: datetime | None
     raw: JsonObject = field(repr=False)
+    action_contract_version: int | None = None
+    action_payload_hash: str | None = None
+    action_schema_id: str | None = None
+    action_schema_version: str | None = None
+    action_public_tool_id: str | None = None
+    action_upstream_binding_hash: str | None = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Permit:
         revoked_at = data.get("revoked_at")
+        action_version = data.get("action_contract_version")
+        action_fields = {
+            name: _optional_string(data, name)
+            for name in (
+                "action_payload_hash",
+                "action_schema_id",
+                "action_schema_version",
+                "action_public_tool_id",
+                "action_upstream_binding_hash",
+            )
+        }
+        if action_version is not None or any(value is not None for value in action_fields.values()):
+            if action_version is None or not all(action_fields.values()):
+                raise ValueError("incomplete_action_binding")
+            if type(action_version) is not int or action_version != 1:
+                raise ValueError("unsupported_action_contract")
+            for name in ("action_payload_hash", "action_upstream_binding_hash"):
+                if re.fullmatch(r"[0-9a-f]{64}", action_fields[name] or "") is None:
+                    raise ValueError("invalid_action_binding")
         return cls(
             permit_id=_required_string(data, "permit_id"),
             issuer_wallet_id=_required_string(data, "issuer_wallet_id"),
@@ -175,6 +232,8 @@ class Permit:
             issued_at=_datetime(data.get("issued_at"), "issued_at"),
             revoked_at=(_datetime(revoked_at, "revoked_at") if revoked_at is not None else None),
             raw=dict(data),
+            action_contract_version=action_version,
+            **action_fields,
         )
 
 

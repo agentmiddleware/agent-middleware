@@ -19,8 +19,10 @@ from __future__ import annotations
 import asyncio
 from typing import Any, overload
 
+from .actions import ActionToolBinding
 from .errors import AgentMiddlewareError
 from .models import (
+    ActionPermitRequest,
     EvidenceBundle,
     InvocationResult,
     Permit,
@@ -112,6 +114,37 @@ class SyncAgentMiddlewareClient:
     ) -> Permit:
         """Create a signed permit using a caller-owned idempotency key."""
         return self._run(self._client.create_permit(request, idempotency_key=idempotency_key))
+
+    def create_action_permit(
+        self,
+        request: ActionPermitRequest,
+        *,
+        idempotency_key: str,
+    ) -> Permit:
+        """Request one action permit; live issuance remains frozen."""
+        return self._run(
+            self._client.create_action_permit(request, idempotency_key=idempotency_key)
+        )
+
+    def invoke_action(
+        self,
+        binding: ActionToolBinding,
+        arguments: dict[str, Any],
+        *,
+        wallet_id: str,
+        permit: Permit,
+        idempotency_key: str,
+    ) -> InvocationResult:
+        """Preflight the bound payload, then invoke the governed action."""
+        return self._run(
+            self._client.invoke_action(
+                binding,
+                arguments,
+                wallet_id=wallet_id,
+                permit=permit,
+                idempotency_key=idempotency_key,
+            )
+        )
 
     @overload
     def invoke_tool(

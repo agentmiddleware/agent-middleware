@@ -12,7 +12,8 @@ DOCS_SOURCE = Path(__file__).resolve().parent / "docs-src"
 SITE_URL = "https://www.agentmiddleware.dev"
 LICENSE_LINE = "Apache 2.0 (gateway is Fair Source, FSL-1.1)"
 FRONT_MATTER_FIELDS = {"title", "section", "order", "description"}
-INLINE = re.compile(r"`([^`]+)`|\[([^\]]+)\]\(([^)]+)\)|\*\*(.+?)\*\*")
+# A complete code span is atomic inside bold: its asterisks are literal data.
+INLINE = re.compile(r"`([^`]+)`|\[([^\]]+)\]\(([^)]+)\)|\*\*((?:`[^`]+`|[^`])+?)\*\*")
 HEADING = re.compile(r"^(#{1,6})\s+(.+)$")
 LIST_ITEM = re.compile(r"^(?:([-*])\s+|(\d+)\.\s+)(.+)$")
 TABLE_RULE = re.compile(

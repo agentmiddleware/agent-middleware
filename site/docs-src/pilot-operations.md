@@ -113,7 +113,7 @@ These checks concern review work only. They do not establish deployment acceptan
 - [ ] Issue short-lived, narrowly scoped, wallet/key-bound permits where supported.
 - [ ] Configure supported call caps and confirm unsupported constraints fail closed.
 - [ ] Apply human approval requirements at the approved risk threshold.
-- [ ] Store secrets securely and rehearse credential/signing-key rotation.
+- [ ] Store secrets securely; rehearse credential/signing-key rotation and explicit disabling of a compromised signing key.
 - [ ] Test backup restoration and document migration/rollback boundaries.
 
 ### 3.4 Request identity and failure validation
@@ -126,6 +126,7 @@ Run failure tests against disposable PostgreSQL and the exact deployment candida
 - [ ] Verify replay after completion returns stored accounting without execution.
 - [ ] Inject crashes before/after the dispatch claim and after upstream execution.
 - [ ] Verify lost responses become documented uncertainty without automatic redispatch.
+- [ ] Verify a replacement cannot execute until the original attempt is provably unable to dispatch.
 - [ ] Verify refund/reconciliation races cannot duplicate refunds or reservation release.
 - [ ] Test regression scenarios from reported accounting defects, including issue #434.
 - [ ] Verify expired, revoked, out-of-scope, and over-budget permits block new actions.
@@ -139,7 +140,7 @@ An open issue is not proof of a current defect. The reviewed source contains a o
 - [ ] Verify exported receipts offline against separately retained trusted public-key snapshots.
 - [ ] Store evidence outside the gateway's administrative boundary with appropriate access controls.
 - [ ] Implement upstream read-only lookup or document manual outcome verification.
-- [ ] Demonstrate uncertainty reconciliation without automatic replacement execution.
+- [ ] Demonstrate uncertainty reconciliation and original-attempt fencing before any approved replacement execution.
 - [ ] Validate every alert path with an injected failure.
 - [ ] Exercise dispatch shutdown, containment, and a controlled recovery canary.
 - [ ] Attach owner, evidence, timestamp, tested version, and result to each completed control.
@@ -230,21 +231,22 @@ Baseline-based latency/error thresholds must be approved before launch. Integrit
 - **Reconciliation case:** Isolated uncertainty consistent with documented semantics. Hold that operation; escalate if material, accumulating, or beyond its response target.
 
 ### 5.2 Response procedure
-1. **Contain.** Use the exact tested dispatch-blocking control from Section 2. Revocation does not cancel already dispatched calls. Preserve read-only investigative access and account for in-flight operations.
+1. **Contain.** Use the exact tested dispatch-blocking control from Section 2. Revocation does not cancel already dispatched calls or fence a paused worker that already holds a dispatch claim. Preserve read-only investigative access and account for in-flight operations.
 2. **Preserve evidence.** Capture UTC timestamps, deployed versions, operation/request identifiers, state transitions, receipt/ledger links, and upstream references. Exclude secrets and sensitive content.
 3. **Determine downstream status.** Use an authoritative, read-only lookup. Gateway timeouts, missing receipts, and dispatch claims do not independently prove execution or non-execution.
 4. **Reconcile.** Use supported reconciliation mechanisms. Do not directly edit balances, clear request identities, delete idempotency records, or reset reservations to restore service.
-5. **Control replacement actions.** Never automatically retry uncertainty under a new key. If non-execution cannot be established, quarantine the operation. Replacement requires documented authoritative evidence and explicit approval.
+5. **Control replacement actions.** Never automatically retry uncertainty under a new key. Replacement requires authoritative evidence of non-execution, evidence that the original attempt cannot later dispatch, explicit approval, and linkage to the original operation. If either non-execution or prevention of later dispatch cannot be established, quarantine the operation.
 6. **Repair and validate.** Reproduce the failure in isolation, add a regression test, and validate the recovery candidate. Verify database compatibility before rollback; migrations may prevent older images from restarting.
 7. **Recover gradually.** Obtain incident-lead approval, run one capped canary, verify accounting and independent upstream outcome, then restore traffic incrementally. Critical incidents also require pilot-owner restart approval.
 8. **Review.** Complete the incident log, reconciliation reports, root-cause analysis, and corrective actions with owners and deadlines.
 
 ### 5.3 Credential or signing-key compromise
 - Disable affected authority and dispatch paths using the tested containment procedure.
+- Before recovery, explicitly disable the affected signing `kid` with `status="disabled"` through the approved operator/service procedure. Rotation or retirement alone is not sufficient: a redeploy can leave the old key active, and a stale replica can reactivate a retired key. Follow the [signing-key compromise procedure](https://github.com/agentmiddleware/agent-middleware/blob/main/gateway/docs/key-management.md#compromise-response) and its current-posture limitations. There is no public admin rotation/disable endpoint or implemented KMS integration to assume.
 - Rotate credentials through the approved process without including secret values in incident records.
 - Preserve historical public-key material and identify potentially affected operations and receipts.
-- Treat receipts issued during the compromise window as requiring further corroboration; valid signatures alone do not establish trustworthy claims.
-- Reconcile stale/in-flight attempts before rotation where safe and consistent with the deployment's credential-redaction limitations. If immediate rotation is required, restrict captured results and investigate possible reflected old credentials.
+- Do not accept receipts or permits under the disabled key as valid authorization. Preserve historical evidence, but treat receipts issued during the compromise window as requiring further corroboration. Previously retained offline key snapshots do not automatically learn the disabled status; notify consumers and refresh their trust decisions.
+- Do not delay disabling a compromised signing key for reconciliation. For upstream bearer-token rotation, reconcile stale/in-flight attempts before rotation only where safe and consistent with the deployment's credential-redaction limitations. If immediate rotation is required, restrict captured results and investigate possible reflected old credentials.
 
 ### 5.4 Communications
 - Open a timestamped incident record and assign the incident lead.
@@ -255,6 +257,7 @@ Baseline-based latency/error thresholds must be approved before launch. Integrit
 
 ### 5.5 Recovery and closure gates
 - Fault contained; affected authority and credentials appropriately secured.
+- For signing-key compromise, the affected `kid` is confirmed disabled and no replica can sign under it; replacement signing material and consumer key-status handling are verified.
 - Affected operations reconciled or explicitly quarantined with owners and deadlines.
 - Authorization, dispatch, budget, refund, and accounting invariants checked.
 - Recovery candidate validated, compatibility checked, and canary successful.
@@ -304,6 +307,7 @@ Repeat for each event:
 - **Dispatch restriction applied:** [Exact control]
 - **Applied by / at (UTC):** [Required]
 - **Verification new dispatches are blocked:** [Evidence]
+- **Original-attempt fencing / outstanding send status:** [Evidence or explicitly not established]
 - **Outstanding in-flight operations:** [References]
 - **Credentials / permits disabled or rotated:** [Identifiers only]
 - **Evidence preserved at:** [Restricted location]
@@ -381,6 +385,8 @@ A missing key or unavailable verifier is not the same as an invalid signature. A
 - **Independent downstream effect count:** [Confirmed count or unknown]
 - **Downstream amount / currency:** [Separate from gateway credits]
 - **Authoritative read-only lookup / result / consistency limitations:** [Required]
+- **Original-attempt fencing evidence / verified at (UTC):** [Required before replacement; otherwise record not established]
+- **Paused workers / queued or in-flight sends / replicas covered:** [Evidence that none can later dispatch the original attempt]
 - **Outstanding discrepancy:** [Description or none]
 
 ### Outcome classification
@@ -394,7 +400,7 @@ Select one and cite supporting evidence:
 - **Supporting evidence:** [References]
 - **Evidence limitations:** [Required]
 
-Do not infer non-execution from a timeout, missing receipt, or an absent result in an eventually consistent lookup.
+Do not infer non-execution from a timeout, missing receipt, or an absent result in an eventually consistent lookup. A non-execution observation is not evidence that a paused original worker cannot later send.
 
 ### Resolution and approval
 - **Decision:** No action / Supported reconciliation / Refund / Downstream compensation / Replacement operation / Continue quarantine
@@ -406,7 +412,7 @@ Do not infer non-execution from a timeout, missing receipt, or an absent result 
 - **Post-action verification:** [Evidence]
 - **Replacement business-operation and request references:** [Required if approved]
 
-**Replacement gate:** No automatic new-key retry. Require authoritative evidence of non-execution and explicit approval. Link an approved replacement to the original operation. Downstream compensation is a separately authorized action, not a replay.
+**Replacement gate:** No automatic new-key retry. Require authoritative evidence of non-execution, verified fencing that prevents any later dispatch by the original attempt, explicit approval, and linkage to the original operation. Fencing evidence must cover paused workers, queued/in-flight sends, and every replica that can resume the original attempt. Pausing new traffic, permit revocation, and a read-only status lookup alone do not establish this. If the original attempt may still resume or send, keep the operation quarantined; do not assume the gateway provides a built-in send fence. Downstream compensation is a separately authorized action, not a replay.
 
 ### Completion checks
 - [ ] Every known request identity for the operation was examined.
@@ -416,6 +422,7 @@ Do not infer non-execution from a timeout, missing receipt, or an absent result 
 - [ ] No duplicate refund or reservation release was introduced.
 - [ ] No direct balance edits, reservation resets, or idempotency-record deletion were used as a shortcut.
 - [ ] Any replacement or compensation is explicitly approved and linked.
+- [ ] Original-attempt fencing was verified before any replacement was approved.
 - [ ] Remaining uncertainty and evidence gaps are recorded.
 
 ### Final disposition

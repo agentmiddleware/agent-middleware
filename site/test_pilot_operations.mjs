@@ -24,8 +24,28 @@ ${code}
   return JSON.parse(result.stdout);
 }
 
+function inspectHtml(source, render = true) {
+  return python(`
+from html.parser import HTMLParser
+
+class Elements(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.tags = []
+
+    def handle_starttag(self, tag, attrs):
+        self.tags.append(tag)
+
+markup = build_docs.render_markdown(payload["source"]) if payload["render"] else payload["source"]
+parser = Elements()
+parser.feed(markup)
+parser.close()
+print(json.dumps({"markup": markup, "tags": parser.tags}))
+`, { source, render });
+}
+
 test("bold labels and task states render safely without executable markup", () => {
-  const markup = python("print(json.dumps(build_docs.render_markdown(payload)))", [
+  const { markup, tags } = inspectHtml([
     "**Status:** Draft",
     "- [ ] **Pending:** verify <script>alert(1)</script>",
     "- [x] Reviewed `source`",
@@ -35,7 +55,49 @@ test("bold labels and task states render safely without executable markup", () =
   assert.match(markup, /<input type="checkbox" disabled \/> <strong>Pending:<\/strong>/);
   assert.equal((markup.match(/type="checkbox" disabled checked/g) || []).length, 2);
   assert.match(markup, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
-  assert.doesNotMatch(markup, /<script>/);
+  assert.equal(tags.includes("script"), false);
+});
+
+test("HTML inspection recognizes mixed-case script elements with attributes", () => {
+  const { tags } = inspectHtml('<ScRiPt src="/untrusted.js"></ScRiPt>', false);
+  assert.deepEqual(tags, ["script"]);
+});
+
+for (const source of [
+  "<script>alert(1)</script>",
+  "<SCRIPT>alert(1)</SCRIPT>",
+  '<ScRiPt src="/untrusted.js"></ScRiPt>',
+  '**<SCRIPT src="/untrusted.js">alert(1)</SCRIPT>**',
+  "`<SCRIPT>alert(1)</SCRIPT>`",
+]) {
+  test(`rendering escapes script markup structurally: ${source}`, () => {
+    const { markup, tags } = inspectHtml(source);
+    assert.equal(tags.includes("script"), false);
+    assert.ok(markup.includes("&lt;"), "script input is escaped, not silently dropped");
+  });
+}
+
+for (const [source, expected] of [
+  ["**`a**b`**", "<p><strong><code>a**b</code></strong></p>"],
+  ["**left `a**b` right**", "<p><strong>left <code>a**b</code> right</strong></p>"],
+  ["`a**b`", "<p><code>a**b</code></p>"],
+  ["**`<SCRIPT>`**", "<p><strong><code>&lt;SCRIPT&gt;</code></strong></p>"],
+  ["**Status:** Draft", "<p><strong>Status:</strong> Draft</p>"],
+]) {
+  test(`bold preserves atomic code spans: ${source}`, () => {
+    assert.equal(inspectHtml(source).markup, expected);
+  });
+}
+
+test("handbook requires compromised-key disabling and original-attempt fencing", () => {
+  const source = readFileSync(new URL("./docs-src/pilot-operations.md", import.meta.url), "utf8");
+  assert.ok(source.includes('status="disabled"'));
+  assert.ok(source.includes("Rotation or retirement alone is not sufficient"));
+  assert.ok(source.includes("gateway/docs/key-management.md#compromise-response"));
+  assert.ok(source.includes("Do not delay disabling a compromised signing key"));
+  assert.ok(source.includes("If the original attempt may still resume or send, keep the operation quarantined"));
+  assert.ok(source.includes("**Original-attempt fencing evidence / verified at (UTC):**"));
+  assert.ok(source.includes("Original-attempt fencing was verified before any replacement was approved."));
 });
 
 test("bold links preserve unsafe-destination rejection", () => {
@@ -62,7 +124,7 @@ test("handbook is discoverable and renders all templates and internal anchors", 
   assert.match(page, /<h2 id="6-incident-log-template">/);
   assert.match(page, /<h2 id="7-reconciliation-report-template">/);
   assert.match(page, /<strong>Status:<\/strong> Draft for operational approval/);
-  assert.equal((page.match(/type="checkbox"/g) || []).length, 60);
+  assert.equal((page.match(/type="checkbox"/g) || []).length, 62);
   assert.equal((page.match(/type="checkbox" disabled checked/g) || []).length, 6);
   assert.doesNotMatch(page, /\*\*|\[ \]|\[x\]/);
   const ids = new Set([...page.matchAll(/\bid="([^"]+)"/g)].map((match) => match[1]));

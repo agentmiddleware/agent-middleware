@@ -15,7 +15,7 @@ from decimal import Decimal
 from typing import Any, cast
 from urllib.parse import urlsplit
 
-from sqlalchemy import func, select, update as sa_update
+from sqlalchemy import and_, exists, func, not_, or_, select, update as sa_update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
@@ -42,6 +42,7 @@ from app.services.permits import (
     get_permit_service,
 )
 from app.services.signing_keys import canonical_json, sha256_hex
+from app.services.refund_reconciliation import UNSIGNED_RECEIPT_KEY
 
 logger = logging.getLogger(__name__)
 
@@ -380,6 +381,66 @@ def _validated_terminal_result(
     return _bounded_result(
         result_payload,
         max_result_bytes=max_result_bytes,
+    )
+
+
+def _matching_operation_debit(*, linked_by_entry_id: bool) -> ColumnElement[bool]:
+    """SQL for the debit ``_find_operation_debit`` treats as still outstanding.
+
+    A linked attempt is loaded by ``ledger_entry_id``. An unlinked attempt is
+    loaded by wallet and operation key. Either way the row counts only when
+    it is a negative debit for this attempt. A non-debit or non-negative row
+    fails closed in the caller instead of being skipped, so it stays selectable.
+    """
+    predicates: list[ColumnElement[bool]] = [
+        cast(
+            ColumnElement[bool],
+            LedgerEntryModel.wallet_id == McpDispatchAttemptModel.wallet_id,
+        ),
+        cast(ColumnElement[bool], LedgerEntryModel.action == "debit"),
+        cast(
+            ColumnElement[bool],
+            LedgerEntryModel.operation_key
+            == McpDispatchAttemptModel.idempotency_record_id,
+        ),
+        cast(ColumnElement[bool], LedgerEntryModel.amount < 0),
+    ]
+    if linked_by_entry_id:
+        predicates.append(
+            cast(
+                ColumnElement[bool],
+                LedgerEntryModel.entry_id == McpDispatchAttemptModel.ledger_entry_id,
+            )
+        )
+    return cast(
+        ColumnElement[bool],
+        exists(select(cast(Any, LedgerEntryModel.entry_id)).where(*predicates)),
+    )
+
+
+def _releasable_budget_reservation() -> ColumnElement[bool]:
+    """Reservations the budget sweep can give back without cutting a live debit.
+
+    Matches the caller's skip: release when ``debit_refunded_at`` is set, or
+    when no valid operation debit exists. An unrefunded debit stays out of the
+    limited batch so it cannot starve a newer releasable reservation.
+    """
+    holds_unrefunded_debit = or_(
+        and_(
+            cast(Any, McpDispatchAttemptModel.ledger_entry_id).is_not(None),
+            _matching_operation_debit(linked_by_entry_id=True),
+        ),
+        and_(
+            cast(Any, McpDispatchAttemptModel.ledger_entry_id).is_(None),
+            _matching_operation_debit(linked_by_entry_id=False),
+        ),
+    )
+    return cast(
+        ColumnElement[bool],
+        or_(
+            cast(Any, McpDispatchAttemptModel.debit_refunded_at).is_not(None),
+            not_(holds_unrefunded_debit),
+        ),
     )
 
 
@@ -2143,6 +2204,29 @@ class McpDispatchAttemptService:
                             ColumnElement[bool],
                             cast(Any, ReceiptModel.receipt_id).is_(None),
                         ),
+                        # A pending refund recorded without a receipt ID
+                        # (RefundReconciliationService.create_pending) is
+                        # owned by sign_unsigned_pending and the operator
+                        # retry, exactly as a signed failed_unrefunded receipt
+                        # is: compensating it here as well could refund money
+                        # that the unsigned item still lists as owed. Only a
+                        # charged record with no receipt reference can be such
+                        # an item, so no other attempt is left out, whatever
+                        # text its stored response contains. Each test stands
+                        # alone so that a NULL response_json keeps the attempt
+                        # listed.
+                        or_(
+                            cast(Any, IdempotencyRecordModel.response_json).is_(None),
+                            cast(Any, IdempotencyRecordModel.response_reference).is_not(
+                                None
+                            ),
+                            cast(Any, IdempotencyRecordModel.ledger_entry_id).is_(None),
+                            not_(
+                                cast(
+                                    Any, IdempotencyRecordModel.response_json
+                                ).contains(f'"{UNSIGNED_RECEIPT_KEY}"', autoescape=True)
+                            ),
+                        ),
                     )
                     .order_by(
                         cast(ColumnElement[Any], McpDispatchAttemptModel.updated_at)
@@ -2227,18 +2311,7 @@ class McpDispatchAttemptService:
         idle_seconds: int = 300,
         limit: int = 100,
     ) -> list[McpDispatchAttemptModel]:
-        """Return terminal attempts whose dispatch reservation is still held.
-
-        This is a *candidate* query, not a safe-to-release list, and the
-        distinction is load-bearing: the rows it returns include charged
-        attempts whose debit was never refunded -- a `failed_unrefunded`
-        receipt, or a `_finalize_terminal` that just failed inside
-        `refund_charge`. Releasing one of those would decrement
-        `spent_credits` while the ledger debit still stands and let a later
-        invoke charge past `max_credits`. The caller
-        (`DispatchReconciliationService.reconcile`) is what gates each row on
-        proof the money came back or never left; do not call this and release
-        blindly.
+        """Return releasable terminal attempts whose reservation is still held.
 
         The live path absorbs a contended ``release_dispatch_budget_once``
         rather than propagating it, because propagating would skip the audit
@@ -2251,8 +2324,21 @@ class McpDispatchAttemptService:
         until the permit expired.
 
         Only ``returned_error`` is selected. It is the sole state with a
-        reservation to give back -- a succeeded dispatch *spent* its budget --
-        and it is the only state ``release_dispatch_budget_once`` accepts.
+        reservation to give back. A succeeded dispatch spent its budget, and
+        ``release_dispatch_budget_once`` accepts only ``returned_error``.
+
+        Releasable means the debit was already refunded, or no operation debit
+        exists because the call was refused before it was charged. Attempts
+        that still hold an unrefunded debit are excluded here, before
+        ``limit``. Taking the oldest ``limit`` rows first let a backlog of
+        those stuck attempts fill the batch, so a newer reservation that could
+        be released was never reached.
+
+        This is still not a license to release blindly. The caller rechecks
+        the debit: one can land after this snapshot, and a linked ledger row
+        that fails validation must fail closed rather than count as proof the
+        money never left. Releasing an unrefunded debit would decrement
+        ``spent_credits`` while the ledger debit still stands.
         """
         if idle_seconds < 0 or not 1 <= limit <= 500:
             raise DispatchAttemptError("dispatch_reconciliation_query_invalid")
@@ -2278,6 +2364,7 @@ class McpDispatchAttemptService:
                                 ColumnElement[bool],
                                 McpDispatchAttemptModel.updated_at < cutoff,
                             ),
+                            _releasable_budget_reservation(),
                         )
                         .order_by(
                             cast(

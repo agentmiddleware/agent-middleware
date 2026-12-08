@@ -85,6 +85,10 @@
     <lastmod>@@BUILD_DATE@@</lastmod>
   </url>
   <url>
+    <loc>https://www.agentmiddleware.dev/docs/pilot-operations/</loc>
+    <lastmod>@@BUILD_DATE@@</lastmod>
+  </url>
+  <url>
     <loc>https://www.agentmiddleware.dev/docs/http-api/</loc>
     <lastmod>@@BUILD_DATE@@</lastmod>
   </url>

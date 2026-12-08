@@ -103,7 +103,17 @@ Branches whose first path segment is an engine name, `ci`, or `dependabot` (for 
 - a standalone PR body line
 - an `author-engine:<engine>` label
 
-If more than one Author-Engine source is present, they must name the same set of author engines or the check fails. That set may contain more than one engine (for example two different trailers on non-merge commits), and a REVIEW: PASS from any engine in the set is ignored. No declaration on such a branch also fails. Allowed engines: `claude`, `codex`, `cursor`, `gemini`, `grok`, `muse`, `kimi`, `pi`, `deepseek`, `hermes`, `antigravity`, `visual-designer`, `product-designer`. Prefer the trailer: changing it changes the head SHA and invalidates old PASS markers. Editing the body or labels re-runs the check.
+If more than one Author-Engine source is present, they must name the same set of author engines or the check fails. That set may contain more than one engine (for example two different trailers on non-merge commits), and a REVIEW: PASS from any engine in the set is ignored. No declaration on such a branch also fails. Allowed engines: `claude`, `codex`, `cursor`, `gemini`, `grok`, `muse`, `kimi`, `pi`, `deepseek`, `hermes`, `antigravity`, `visual-designer`, `product-designer`, `oz`. Prefer the trailer: changing it changes the head SHA and invalidates old PASS markers. Editing the body or labels re-runs the check.
+
+`oz` identifies the Warp/Oz authoring harness, not its dynamically selected
+underlying model. Declare Oz-authored work as `Author-Engine: oz` (or use an
+`oz/` branch prefix), rather than guessing a model or substituting another
+existing identity. Every Oz run uses the same `oz` identity for this gate:
+changing the underlying model or starting another Oz agent does not make its
+review independent of an Oz author. Use a genuinely different supported
+authoring/review engine for the required non-author PASS. Existing identities
+retain their current meaning and behavior; this addition does not reclassify
+them or change SHA, association, conflicting-metadata, or blocking-review rules.
 
 Example commit message:
 

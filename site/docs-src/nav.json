@@ -26,7 +26,8 @@
         {"title": "CrewAI", "slug": "crewai"},
         {"title": "AutoGen", "slug": "autogen"},
         {"title": "OpenAI Agents", "slug": "openai-agents"},
-        {"title": "PayPal sandbox demo", "slug": "paypal-sandbox-demo"}
+        {"title": "PayPal sandbox demo", "slug": "paypal-sandbox-demo"},
+        {"title": "Pilot operational handbook", "slug": "pilot-operations"}
       ]
     },
     {

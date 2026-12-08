@@ -5,6 +5,8 @@ from __future__ import annotations
 import warnings
 from typing import TYPE_CHECKING
 
+from .actions import ActionToolBinding, action_payload_hash
+
 # Dependency-minimal surface, imported eagerly: errors, models, and the offline
 # receipt verifier need only the standard library plus ``cryptography`` (loaded
 # lazily inside the verifier itself). Keeping these free of the HTTP stack is
@@ -26,6 +28,7 @@ from .models import (
     ACPCheckoutRequest,
     ACPCheckoutResponse,
     ACPLineItem,
+    ActionPermitRequest,
     EvidenceBundle,
     InvocationResult,
     Permit,
@@ -106,6 +109,8 @@ __all__ = [
     "ACPCheckoutRequest",
     "ACPCheckoutResponse",
     "ACPLineItem",
+    "ActionPermitRequest",
+    "ActionToolBinding",
     "APIError",
     "AgentMiddlewareClient",
     "AgentMiddlewareError",
@@ -136,6 +141,7 @@ __all__ = [
     "VerificationResult",
     "VerificationStatus",
     "X402Client",
+    "action_payload_hash",
     "billable",
     "combined",
     "monitored",

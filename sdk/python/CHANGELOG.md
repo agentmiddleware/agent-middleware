@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `ActionToolBinding` and `action_payload_hash(binding, wallet_id, arguments)`
+  compute the gateway-compatible `amw-action-json-v1` digest offline, including
+  restricted schema validation and defaults. No gateway dependency is required.
+- `ActionPermitRequest` and `create_action_permit(request, idempotency_key=...)`
+  support issuer-selected arguments through `/v1/action-permits`. Live issuance
+  remains frozen in this pre-revenue Preview.
+- `Permit` exposes the six optional action binding fields.
+  `invoke_action(binding, arguments, wallet_id=..., permit=..., idempotency_key=...)`
+  checks those fields and the digest before sending, raising
+  `ValueError("action_payload_mismatch")` for changed bound arguments. Both
+  async and sync clients support these methods through the `amw` import surface.
+  Preflight does not verify permit signatures. The gateway rechecks at call time
+  and does not yet verify signed agent origin before permit evaluation.
+- Reuse one caller-owned key for retries and retain the returned receipt ID.
+  The remote effect is deduplicated only if the tool honors the forwarded key.
+
 ## 0.5.1
 
 ### Fixed

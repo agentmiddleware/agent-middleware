@@ -4,7 +4,8 @@ CI runs it so the numbers the report prints cannot drift from the code: the
 existing integration pays twice, a correctly used native idempotency key pays
 once with no gateway involved, the gateway pays once at either fault hop, an
 ambiguous dispatch is receipted and never repeated, and an agent restart with a
-new key defeats every configuration. The saved artifacts must exist and carry
+new key is paid twice natively and refused as a duplicate by the gateway. The
+saved artifacts must exist and carry
 no credential material.
 """
 
@@ -180,22 +181,22 @@ def test_forwarded_key_reaches_the_downstream(lab_run: dict[str, Any]) -> None:
     )
 
 
-def test_agent_restart_with_a_new_key_defeats_every_configuration(
+def test_agent_restart_with_a_new_key_is_refused_by_the_gateway(
     lab_run: dict[str, Any],
 ) -> None:
     native = _scenario(lab_run, "native.agent_restart_new_key")
     gateway = _scenario(lab_run, "gateway.agent_restart_new_key")
     assert native["downstream_effects"] == 2
-    assert gateway["downstream_effects"] == 2
-    assert gateway["gateway_dispatches"] == 2
-    assert gateway["debits"] == 2
-    assert len(gateway["receipt_ids"]) == 2
+    assert gateway["attempts"][1]["kind"] == "duplicate_request_new_key"
+    assert gateway["downstream_effects"] == 1
+    assert gateway["gateway_dispatches"] == 1
+    assert gateway["debits"] == 1
     assert (
         gateway["attempts"][0]["idempotency_key"]
         != gateway["attempts"][1]["idempotency_key"]
     )
     assert (
-        lab_run["verdicts"]["agent_restart_with_a_new_key_defeats_every_configuration"]
+        lab_run["verdicts"]["gateway_refuses_a_new_key_duplicate_after_restart"]
         is True
     )
 

@@ -295,15 +295,22 @@ python3 verify_receipt.py \
   --keys trust-keys.json \
   --expect-issuer https://api.thisisatest.tech</code></pre>
           <p>
+            The gateway signed this receipt while it answered at
+            <code>api.thisisatest.tech</code>, so the receipt and the key
+            snapshot name that earlier hostname as the issuer. Keep it in
+            <code>--expect-issuer</code> for this sample. Live calls use
+            <code>api.agentmiddleware.dev</code>.
+          </p>
+          <p>
             The verifier is a standalone script published on this page: it
             checks the signature over the receipt's hashes using the supplied
             key snapshot, with no account and no call back to the gateway.
             Anyone with a source checkout can use the SDK CLI
             <code>b2a-verify-receipt</code> instead. The same public key set
             is also served live, with no key needed, at
-            <code>https://api.thisisatest.tech/.well-known/trust-keys.json</code>
+            <code>https://api.agentmiddleware.dev/.well-known/trust-keys.json</code>
             (and
-            <code>https://api.thisisatest.tech/.well-known/jwks.json</code>).
+            <code>https://api.agentmiddleware.dev/.well-known/jwks.json</code>).
           </p>
         </div>
       </section>
@@ -319,8 +326,8 @@ python3 verify_receipt.py \
           needed to try permits and the demo tool. Production keys are issued
           during the Preview pilot through the pilot contact below.
         </p>
-        <pre tabindex="0"><code>curl -sS https://api.thisisatest.tech/health
-curl -sS https://api.thisisatest.tech/.well-known/trust-keys.json</code></pre>
+        <pre tabindex="0"><code>curl -sS https://api.agentmiddleware.dev/health
+curl -sS https://api.agentmiddleware.dev/.well-known/trust-keys.json</code></pre>
       </section>
 
       <section class="section pilot-section proof-contact" aria-labelledby="proof-contact-title">

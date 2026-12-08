@@ -41,6 +41,7 @@ from .core.health import (
     build_public_dependency_report,
     check_redis_liveness,
     check_database_readiness,
+    check_signing_key_readiness,
     check_mqtt_readiness,
     gather_dependency_report,
 )
@@ -176,6 +177,24 @@ _SIGNING_KEY_REMEDIATION = {
 }
 
 
+# Seconds between passes of the /v1/telemetry anomaly detector.
+TELEMETRY_ANALYSIS_INTERVAL_SECONDS = 60
+
+
+def telemetry_analysis_enabled(cfg=settings) -> bool:
+    """Whether this boot runs the /v1/telemetry anomaly detection loop.
+
+    The loop serves the telemetry proof surface, so it runs only where that
+    router is mounted (ENABLE_PROOF_SURFACES) and its event store exists
+    (DATABASE_URL). ENVIRONMENT=test never starts it.
+    """
+    return bool(
+        cfg.ENABLE_PROOF_SURFACES
+        and cfg.DATABASE_URL
+        and (cfg.ENVIRONMENT or "").strip().lower() != "test"
+    )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     validate_trust_mode_guardrails(settings)
@@ -299,6 +318,9 @@ async def lifespan(app: FastAPI):
                 # reserve and the receipt write (only touches idle permits).
                 if settings.DATABASE_URL:
                     from .services.idempotency import get_idempotency_service
+                    from .services.refund_reconciliation import (
+                        get_refund_reconciliation_service,
+                    )
                     from .services.mcp_dispatch_attempts import (
                         MAX_UPSTREAM_CALL_TIMEOUT_SECONDS,
                         MAX_UPSTREAM_CONNECT_TIMEOUT_SECONDS,
@@ -390,6 +412,19 @@ async def lifespan(app: FastAPI):
                             "cleanup_completed",
                             idempotency_records_repaired=repaired,
                             idempotency_records_needing_review=needs_review,
+                        )
+
+                    # Pending refunds recorded while this or another replica
+                    # could not sign get their receipt from a replica that can.
+                    (
+                        refund_receipts_signed,
+                        refund_receipts_unsigned,
+                    ) = await get_refund_reconciliation_service().sign_unsigned_pending()
+                    if refund_receipts_signed or refund_receipts_unsigned:
+                        logger.info(
+                            "cleanup_completed",
+                            refund_receipts_signed=refund_receipts_signed,
+                            refund_receipts_still_unsigned=refund_receipts_unsigned,
                         )
 
             except asyncio.CancelledError:
@@ -505,6 +540,21 @@ async def lifespan(app: FastAPI):
         startup_time_s=time.monotonic() - startup_time,
     )
 
+    # Last startup step, so a failed boot never leaves the loop running.
+    telemetry_pm = None
+    if telemetry_analysis_enabled(settings):
+        from .core.dependencies import get_autonomous_pm
+
+        telemetry_pm = get_autonomous_pm()
+        await telemetry_pm.start_background_analysis(
+            interval_seconds=TELEMETRY_ANALYSIS_INTERVAL_SECONDS
+        )
+        logger.info(
+            "app_startup",
+            phase="telemetry_analysis_started",
+            interval_s=TELEMETRY_ANALYSIS_INTERVAL_SECONDS,
+        )
+
     logger.info("app_ready", version=settings.APP_VERSION)
 
     yield
@@ -523,6 +573,10 @@ async def lifespan(app: FastAPI):
         except asyncio.CancelledError:
             pass
         logger.info("app_shutdown", phase="cleanup_task_stopped")
+
+    if telemetry_pm is not None:
+        await telemetry_pm.stop_background_analysis()
+        logger.info("app_shutdown", phase="telemetry_analysis_stopped")
 
     await close_db()
     await close_durable_state()
@@ -840,17 +894,19 @@ for router_module in CORE_TRUST_ROUTERS:
     )
 app.include_router(api_keys.admin_router)
 
-# Self-serve dev keys: the handler is triple-gated at runtime (its own
-# ENABLE_DEV_KEY_SELF_PROVISION flag answers 404, production-like environments
-# fail closed with 403, and cross-origin browser calls are refused), so the
-# route stays mounted for local flag flips — but it is only *advertised* in
-# the OpenAPI schema when the local opt-in flag is actually on. Production
-# cannot set the flag (validate_trust_mode_guardrails refuses to boot), so
-# the public spec never carries the path.
+# Self-serve dev keys: the route is triple-gated at runtime (while its
+# ENABLE_DEV_KEY_SELF_PROVISION flag is off it does not match, so it answers
+# like an unknown path; production-like environments fail closed with 403;
+# cross-origin browser calls are refused), so the route stays mounted for
+# local flag flips. It is only *advertised* in the OpenAPI schema when the
+# local opt-in flag is actually on. Production cannot set the flag
+# (validate_trust_mode_guardrails refuses to boot), so the public spec never
+# carries the path. Demo key issuance follows the same pattern under
+# ENABLE_DEMO_TENANT; its admin funnel report stays mounted and documented.
 app.include_router(
     dev_keys.router, include_in_schema=settings.ENABLE_DEV_KEY_SELF_PROVISION
 )
-app.include_router(demo_keys.router)
+app.include_router(demo_keys.router, include_in_schema=settings.ENABLE_DEMO_TENANT)
 app.include_router(demo_keys.admin_router)
 
 # Stripe webhooks answer only signed Stripe traffic; a deployment with no
@@ -1336,6 +1392,10 @@ async def health_ready():
 
     checks["database"] = await check_database_readiness()
     if checks["database"]["status"] != "up":
+        all_healthy = False
+
+    checks["signing_key"] = await check_signing_key_readiness()
+    if checks["signing_key"]["status"] != "up":
         all_healthy = False
 
     return JSONResponse(

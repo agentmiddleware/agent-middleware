@@ -12,7 +12,9 @@ from app.services.audit_chain import (
     AuditChainVerification,
     AuditEventConflictError,
     audit_payload,
+    is_pending_unsigned_audit_event,
     sign_audit_model,
+    sign_pending_audit_events,
     verify_audit_chain,
 )
 from app.services.audit_log import (
@@ -28,7 +30,9 @@ __all__ = [
     "AuditChainVerification",
     "AuditEventConflictError",
     "audit_payload",
+    "is_pending_unsigned_audit_event",
     "sign_audit_model",
+    "sign_pending_audit_events",
     "verify_audit_chain",
     "record_audit_event",
     "list_audit_events",

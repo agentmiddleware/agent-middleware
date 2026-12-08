@@ -208,13 +208,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: false
       - name: Install
+        env:
+          PROJECT: ${{ matrix.project }}
         run: |
-          if [ "${{ matrix.project }}" = "gateway" ]; then
+          if [ "$PROJECT" = "gateway" ]; then
             # The gateway is an application, not a wheel: install its pinned requirements
             # plus the in-repo SDK it imports.
             uv venv
@@ -233,9 +235,11 @@ jobs:
           uv run --no-sync ruff format --check .
       - name: Type check (mypy, if configured)
         if: matrix.python-version == '3.12'
+        env:
+          PROJECT: ${{ matrix.project }}
         run: |
           if grep -q '^\[tool\.mypy\]' pyproject.toml 2>/dev/null || [ -f mypy.ini ]; then
-            if [ "${{ matrix.project }}" = "sdk/python" ]; then
+            if [ "$PROJECT" = "sdk/python" ]; then
               uv pip install -e ".[mcp]"
             fi
             uv pip install "mypy==${MYPY_VERSION}" && uv run --no-sync mypy .
@@ -280,9 +284,11 @@ jobs:
           trap - EXIT
           "${hook[@]}" --all-files
       - name: Test (pytest)
+        env:
+          PROJECT: ${{ matrix.project }}
         run: |
           set +e
-          if [ "${{ matrix.project }}" = "gateway" ]; then
+          if [ "$PROJECT" = "gateway" ]; then
             # Shared-runner scheduling can add a few ms to the ACP wall-clock
             # median. The separate trust gate still checks its strict 45 ms bound.
             ACP_CHECKOUT_MEDIAN_BUDGET_S=0.055 uv run --no-sync pytest -q --ignore=tests/judge_e2e -m "not production_trust" -n auto --timeout 300 &&
@@ -293,8 +299,11 @@ jobs:
           fi
           rc=$?
           # exit code 5 = no tests collected; don't fail packages that have none yet
-          if [ "$rc" -eq 5 ]; then echo "::notice::no tests in ${{ matrix.project }}"; exit 0; fi
+          if [ "$rc" -eq 5 ]; then echo "::notice::no tests in $PROJECT"; exit 0; fi
           exit $rc
+      - name: Runnable Python examples
+        if: matrix.project == 'gateway' && matrix.python-version == '3.12'
+        run: uv run --no-sync python -m pytest ../examples/tests -q -rs
       - name: Offline verifier vectors
         if: matrix.project == 'sdk/python' && matrix.python-version == '3.12'
         run: uv run --no-sync python ../../verifier/check_vectors.py
@@ -317,7 +326,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.12"
           enable-cache: false
@@ -342,7 +351,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.12"
           enable-cache: false
@@ -384,7 +393,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.12"
           enable-cache: false
@@ -464,7 +473,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.12"
           enable-cache: false
@@ -606,26 +615,6 @@ jobs:
       - name: Build and import release and development images
         run: bash .github/scripts/smoke_gateway_image.sh
 
-  site:
-    name: Site tests
-    needs: detect
-    if: >-
-      ${{ always() && needs.detect.result == 'success' && needs.detect.outputs.docs_only != 'true' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: "22"
-          package-manager-cache: false
-      - name: Test site
-        run: node --test site/test_*.mjs
-
   typescript:
     name: Node ${{ matrix.node-version }} / ${{ matrix.project }}
     needs: detect
@@ -648,7 +637,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node-version }}
           package-manager-cache: false
@@ -676,6 +665,46 @@ jobs:
       - name: Test
         run: $PM run --if-present test
 
+  site:
+    # The marketing site has no package manager dependencies: its suites use
+    # only Node built-ins and read the checked-in pages and scripts. They take
+    # well under a second, so every non-docs change runs them rather than
+    # path-filtering (some suites also read gateway sources).
+    name: Site tests / Node ${{ matrix.node-version }}
+    needs: detect
+    if: >-
+      ${{ always() && needs.detect.result == 'success' && needs.detect.outputs.docs_only != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ["22", "24"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node-version }}
+          package-manager-cache: false
+      - name: Test (node --test)
+        # Same suites as the command in site/README.md, from the repository
+        # root. node --test exits 0 when its pattern matches no file, so fail
+        # here if the suites were moved or renamed. Node gets the quoted
+        # pattern, not the expanded paths: it reads each argument as a glob,
+        # so a path with brackets in its name would match nothing.
+        run: |
+          shopt -s nullglob
+          suites=(site/test_*.mjs)
+          if [ "${#suites[@]}" -eq 0 ]; then
+            echo "::error::no site/test_*.mjs suites found"
+            exit 1
+          fi
+          node --test 'site/test_*.mjs'
+
   engine-review-pass-tests:
     # Guards the Engine Review Pass inline script. Always run: cheap, and the
     # review gate must not drift even on docs-only PRs.
@@ -688,7 +717,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           package-manager-cache: false
@@ -716,7 +745,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.12"
           enable-cache: false

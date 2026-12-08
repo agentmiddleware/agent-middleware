@@ -12,6 +12,24 @@ This repository starts with a fresh history. Releases are listed here once tagge
   `amw-audit-idempotency-key-v1`; SHA-256 of that same message only when no
   pepper is available) instead of the raw idempotency key. Existing rows are
   not rewritten.
+- Audit chain: a wallet chain with stored events and no head row now reports
+  `audit_chain_head_missing`, and the writer refuses to append to it. Before,
+  a chain made only of pre-seq (`seq = 0`) events was excused, so deleting every
+  later event and the head row of such a wallet verified clean. Migration 058
+  gives each existing pre-seq chain a head row (`last_seq = 0`) so real chains
+  keep verifying and appending. See `gateway/docs/schema-058-rollout.md` for the
+  compatibility release and for what this still does not detect.
+- MCP errors: when a local tool fails and its refund also fails, the audit
+  event now stores the stable `refund_failed` code. The refund store's and the
+  tool's own error text stay in the server log, because the wallet's key can
+  read its audit events. The upstream refund failure is logged too. Docs now
+  state that `error.data.upstream_result` is sent by `POST /mcp` and
+  `POST /mcp/messages` and omitted by the REST invoke route.
+- Tool registry (Preview): operators can declare `honors_idempotency_key` and
+  `status_endpoint` via `register_local` / `register_upstream`.
+  `honors_idempotency_key` is metadata only for now and does not change
+  dispatch, keying, or receipt ID behavior. A declared `status_endpoint`
+  with no registered lookup is inert.
 - Receipts: additive signed fields `permit_digest`, `approval_digest`,
   `counterparty`, `sequence` (per-permit, from 0 when a caller opts in; left
   unset otherwise), and `prev_receipt_digest` (omitted at sequence 0). Digests

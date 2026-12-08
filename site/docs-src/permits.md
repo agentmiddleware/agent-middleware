@@ -21,4 +21,6 @@ For example, a Permit for `partner.echo` can carry `tool:partner.echo:invoke` an
 
 `POST /v1/permits` creates a Permit and requires an `Idempotency-Key` header. Permits are reusable budget envelopes. A live single action Permit issuance path is frozen in the current repository.
 
+[Typed actions for consequential tools: SDK helpers, fixture example, and issuance limits](https://github.com/agentmiddleware/agent-middleware/blob/main/gateway/docs/concepts/typed-actions.md).
+
 Read [Calls and request keys](/docs/calls-and-request-keys/) to see how a Call presents a Permit. Read [Credits](/docs/credits/) for the budget rule.

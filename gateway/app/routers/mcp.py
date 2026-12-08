@@ -26,10 +26,20 @@ import unicodedata
 import uuid
 from dataclasses import asdict
 from decimal import Decimal
-from typing import Any, NoReturn
+from typing import Annotated, Any, NoReturn
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Query, Response
+from fastapi import (
+    APIRouter,
+    Depends,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    Security,
+)
 from fastapi.responses import JSONResponse
+from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import AliasChoices, BaseModel, Field, model_validator
 from sqlalchemy.exc import IntegrityError
 
@@ -41,8 +51,14 @@ from ..policy.jev_guard import evaluate_jev_guard
 from ..services.jev_guard_metadata import jev_audit_id, load_jev_guard_metadata
 from ..core.auth import (
     AuthContext,
+    api_key_header,
+    bearer_header,
     get_auth_context,
     reject_anonymous_production_catalog,
+)
+from ..services.preperm_reject_audit import (
+    auth_reject_reason_code,
+    record_preperm_reject,
 )
 from ..core.oidc_iga import (
     EnterprisePrincipal,
@@ -707,6 +723,40 @@ async def get_tools_json(
     return JSONResponse(content=manifest)
 
 
+async def get_mcp_messages_auth_context(
+    api_key: str | None = Security(api_key_header),
+    authorization: Annotated[str | None, Header()] = None,
+    _bearer: HTTPAuthorizationCredentials | None = Security(bearer_header),
+    # Same Request injection contract as get_auth_context: FastAPI supplies the
+    # request on the HTTP path; direct callers may pass none.
+    request: Request = None,  # type: ignore[assignment]
+) -> AuthContext:
+    """MCP ``/mcp/messages`` auth dependency that audits pre-permit auth fails.
+
+    Calls ``get_auth_context`` unchanged. On ``HTTPException``, records one
+    ``mcp.preperm_reject`` when the unauthenticated audit flag is on, then
+    re-raises the identical exception so the 401/403 body stays byte-identical.
+    Other routers keep using ``get_auth_context`` directly.
+    """
+    try:
+        return await get_auth_context(
+            api_key=api_key,
+            authorization=authorization,
+            _bearer=_bearer,
+            request=request,
+        )
+    except HTTPException as exc:
+        await record_preperm_reject(
+            reason_code=auth_reject_reason_code(exc),
+            reject_stage="auth",
+            auth=None,
+            transport="jsonrpc",
+            endpoint="/mcp/messages",
+            request_id=None,
+        )
+        raise
+
+
 @router.post(
     "/messages",
     name="MCP JSON-RPC Messages",
@@ -724,7 +774,7 @@ async def get_tools_json(
 )
 async def handle_messages(
     request: Request,
-    auth: AuthContext = Depends(get_auth_context),
+    auth: AuthContext = Depends(get_mcp_messages_auth_context),
     money: AgentMoney = Depends(get_agent_money),
 ) -> JSONResponse:
     """
@@ -736,13 +786,43 @@ async def handle_messages(
 
     The request body is a JSON-RPC 2.0 request.
     """
+    if auth is None:
+        return JSONResponse(
+            status_code=200,
+            content={
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {
+                    "code": -32002,
+                    "message": "Authentication required",
+                    "data": {"reason": "auth_required"},
+                },
+            },
+        )
+
     raw_body = await request.body()
+
+    async def _shape_reject(
+        reason_code: str, request_id_value: str | None = None
+    ) -> None:
+        await record_preperm_reject(
+            reason_code=reason_code,
+            reject_stage="request_shape",
+            auth=auth,
+            transport="jsonrpc",
+            endpoint="/mcp/messages",
+            request_id=request_id_value,
+            raw_body=raw_body,
+        )
+
     if _json_nesting_depth_exceeds(raw_body, _MAX_JSON_NESTING_DEPTH):
         # Python 3.11's parser raises RecursionError, not JSONDecodeError, on
         # deep nesting; the standard endpoint already pre-screens raw bytes.
+        detail = "Invalid JSON: nesting depth exceeds the supported limit"
+        await _shape_reject(detail)
         raise HTTPException(
             status_code=400,
-            detail="Invalid JSON: nesting depth exceeds the supported limit",
+            detail=detail,
         )
     try:
         body = _loads_strict_json(raw_body)
@@ -750,7 +830,9 @@ async def handle_messages(
         # Malformed JSON, a non-UTF-8 body, a non-finite number, or an
         # unpaired surrogate: all are ValueErrors, and none may reach the
         # pipeline — the last two would fail the reply after the charge.
-        raise HTTPException(status_code=400, detail="Invalid JSON")
+        detail = "Invalid JSON"
+        await _shape_reject(detail)
+        raise HTTPException(status_code=400, detail=detail)
 
     # The envelope is validated before any member is read. A body that parsed
     # but is not an object (``[]``, ``null``, a string, a number) used to reach
@@ -758,33 +840,34 @@ async def handle_messages(
     # JSON-RPC invalid-request shape and a null id because no id can be
     # trusted from a non-object body.
     if not isinstance(body, dict):
-        return _jsonrpc_error_response(
-            None, -32600, "Invalid Request: JSON-RPC envelope must be an object"
-        )
+        message = "Invalid Request: JSON-RPC envelope must be an object"
+        await _shape_reject(message)
+        return _jsonrpc_error_response(None, -32600, message)
     request_id = _safe_jsonrpc_id(body.get("id"))
+    request_id_str = str(request_id) if request_id is not None else None
     # A version member that is present must be exactly "2.0": a "1.0" envelope
     # used to reach dispatch and execute a governed action. The member is not
     # required here — this route has always accepted version-less envelopes
     # and the standard endpoint is the strict transport — so only a stated,
     # wrong version is refused.
     if "jsonrpc" in body and body["jsonrpc"] != "2.0":
-        return _jsonrpc_error_response(
-            request_id, -32600, 'Invalid Request: jsonrpc must be "2.0"'
-        )
+        message = 'Invalid Request: jsonrpc must be "2.0"'
+        await _shape_reject(message, request_id_str)
+        return _jsonrpc_error_response(request_id, -32600, message)
     method = body.get("method")
     if not isinstance(method, str) or not method:
-        return _jsonrpc_error_response(
-            request_id, -32600, "Invalid Request: method must be a non-empty string"
-        )
+        message = "Invalid Request: method must be a non-empty string"
+        await _shape_reject(message, request_id_str)
+        return _jsonrpc_error_response(request_id, -32600, message)
     params = body.get("params")
     if params is None:
         params = {}
     elif not isinstance(params, dict):
         # JSON-RPC allows positional params in general; this server's methods
         # take named params only, and ``[]`` must not turn into ``{}``.
-        return _jsonrpc_error_response(
-            request_id, -32602, "Invalid params: params must be an object"
-        )
+        message = "Invalid params: params must be an object"
+        await _shape_reject(message, request_id_str)
+        return _jsonrpc_error_response(request_id, -32602, message)
 
     if method == "tools/list":
         result = await _handle_tools_list(params)
@@ -811,6 +894,7 @@ async def handle_messages(
                 ]
             )
         except InvalidIdempotencyKeyError as e:
+            await _shape_reject(e.reason_code, request_id_str)
             return _public_jsonrpc_error(
                 e,
                 request=request,
@@ -819,6 +903,7 @@ async def handle_messages(
                 data=e.as_error_data(),
             )
         except GovernedRequestInvalid as e:
+            await _shape_reject(str(e), request_id_str)
             return _public_jsonrpc_error(
                 e, request=request, rpc_id=request_id, code=-32602
             )
@@ -1656,6 +1741,14 @@ async def _execute_registered_tool_inner(
 
     # Refuse bounded credentials before permit lookup, idempotency, or dispatch.
     if auth.allowed_tools is not None and tool_name not in auth.allowed_tools:
+        await record_preperm_reject(
+            reason_code="key_tool_not_allowed",
+            reject_stage="tool_allowlist",
+            auth=auth,
+            transport=transport,
+            endpoint=endpoint,
+            request_id=request_id,
+        )
         raise ToolPermissionDenied("key_tool_not_allowed")
     demo_tools = settings.demo_allowed_tools_list
     if demo_tools:
@@ -1668,6 +1761,14 @@ async def _execute_registered_tool_inner(
             and getattr(wallet, "tenant", None) == "demo"
             and tool_name not in demo_tools
         ):
+            await record_preperm_reject(
+                reason_code="demo_tool_not_allowed",
+                reject_stage="tool_allowlist",
+                auth=auth,
+                transport=transport,
+                endpoint=endpoint,
+                request_id=request_id,
+            )
             raise ToolPermissionDenied("demo_tool_not_allowed")
 
     governed_call = bool(permit_id) or (
@@ -5241,6 +5342,14 @@ async def _maybe_mint_demo_permit(request: GovernedRequest) -> str | None:
             and request.tool_name not in request.auth.allowed_tools
         )
     ):
+        await record_preperm_reject(
+            reason_code="demo_tool_not_allowed",
+            reject_stage="tool_allowlist",
+            auth=request.auth,
+            transport=request.transport,
+            endpoint=request.endpoint,
+            request_id=request.request_id,
+        )
         raise ToolPermissionDenied("demo_tool_not_allowed")
     _ensure_local_mcp_tools_registered()
     registry = get_service_registry()

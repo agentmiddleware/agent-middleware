@@ -39,5 +39,8 @@ def test_state_changing_core_trust_routes_have_auth_dependencies():
         }
         if route.path.startswith(("/v1/permits", "/v1/receipts", "/v1/audit", "/mcp")):
             checked += 1
-            assert "get_auth_context" in dependency_names
+            assert (
+                "get_auth_context" in dependency_names
+                or "get_mcp_messages_auth_context" in dependency_names
+            )
     assert checked >= 4

@@ -1,0 +1,42 @@
+/home/ubuntu/.local/lib/python3.12/site-packages/mutmut/configuration.py:189: UserWarning: The config paths_to_mutate is deprecated. Please rename it to source_paths
+  warnings.warn("The config paths_to_mutate is deprecated. Please rename it to source_paths")
+⠋ Generating mutants
+    done in 38ms (0 files mutated, 0 ignored, 1 unmodified)
+⠙ Running stats     
+Traceback (most recent call last):
+  File "/home/ubuntu/.local/bin/mutmut", line 8, in <module>
+    sys.exit(cli())
+             ^^^^^
+  File "/home/ubuntu/.local/lib/python3.12/site-packages/click/core.py", line 1653, in __call__
+    return self.main(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/ubuntu/.local/lib/python3.12/site-packages/click/core.py", line 1560, in main
+    rv = self.invoke(ctx)
+         ^^^^^^^^^^^^^^^^
+  File "/home/ubuntu/.local/lib/python3.12/site-packages/click/core.py", line 2054, in invoke
+    return _process_result(sub_ctx.command.invoke(sub_ctx))
+                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/ubuntu/.local/lib/python3.12/site-packages/click/core.py", line 1414, in invoke
+    return ctx.invoke(self.callback, **ctx.params)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/ubuntu/.local/lib/python3.12/site-packages/click/core.py", line 911, in invoke
+    return callback(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/ubuntu/.local/lib/python3.12/site-packages/mutmut/__main__.py", line 1164, in run
+    _run(mutant_names, max_children)
+  File "/home/ubuntu/.local/lib/python3.12/site-packages/mutmut/__main__.py", line 1227, in _run
+    collect_or_load_stats(
+  File "/home/ubuntu/.local/lib/python3.12/site-packages/mutmut/__main__.py", line 884, in collect_or_load_stats
+    run_stats_collection(runner)
+  File "/home/ubuntu/.local/lib/python3.12/site-packages/mutmut/__main__.py", line 410, in run_stats_collection
+    collect_stats_exit_code = runner.collect_stats(tests)
+                              ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/ubuntu/.local/lib/python3.12/site-packages/mutmut/workers/isolation.py", line 993, in collect_stats
+    return self.test_runner.run_stats(tests=tests or [])
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/ubuntu/.local/lib/python3.12/site-packages/mutmut/runners/harness.py", line 219, in run_stats
+    return int(self.execute_pytest(pytest_args, plugins=[stats_collector]))
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/ubuntu/.local/lib/python3.12/site-packages/mutmut/runners/harness.py", line 146, in execute_pytest
+    raise BadTestExecutionCommandsException(params)
+mutmut.runners.harness.BadTestExecutionCommandsException: Failed to run pytest with args: ['--rootdir=.', '--tb=native', '-x', '-q', '-p', 'no:randomly', '-p', 'no:random-order']. If your config sets debug=true, the original pytest error should be above.

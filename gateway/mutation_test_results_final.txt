@@ -1,0 +1,117 @@
+================================================================================
+Custom Mutation Testing for PR #331
+Target: app/services/signing_keys.py
+================================================================================
+
+Verifying tests pass on original code...
+✓ Tests pass on original code
+
+Running 12 mutations...
+
+================================================================================
+Testing mutation: remove_retired_status_check
+  File: signing_keys.py:316
+  Description: Remove 'key.status == "retired"' check
+================================================================================
+✓ KILLED - Tests failed as expected
+
+================================================================================
+Testing mutation: remove_retired_at_check
+  File: signing_keys.py:317
+  Description: Remove 'key.retired_at is not None' check
+================================================================================
+✓ KILLED - Tests failed as expected
+
+================================================================================
+Testing mutation: negate_retirement_condition
+  File: signing_keys.py:316
+  Description: Negate entire retirement condition
+================================================================================
+✓ KILLED - Tests failed as expected
+
+================================================================================
+Testing mutation: change_or_to_and
+  File: signing_keys.py:316
+  Description: Change 'or' to 'and' in retirement condition
+================================================================================
+✓ KILLED - Tests failed as expected
+
+================================================================================
+Testing mutation: change_retired_string
+  File: signing_keys.py:316
+  Description: Change 'retired' to 'RETIRED' (case mismatch)
+================================================================================
+✓ KILLED - Tests failed as expected
+
+================================================================================
+Testing mutation: remove_entire_retirement_check
+  File: signing_keys.py:316
+  Description: Remove entire retirement check block
+================================================================================
+✓ KILLED - Tests failed as expected
+
+================================================================================
+Testing mutation: remove_raise_retired
+  File: signing_keys.py:319
+  Description: Remove raise statement for retired key
+================================================================================
+✓ KILLED - Tests failed as expected
+
+================================================================================
+Testing mutation: change_retired_error_code
+  File: signing_keys.py:319
+  Description: Change error code from signing_key_retired
+================================================================================
+✓ KILLED - Tests failed as expected
+
+================================================================================
+Testing mutation: rewrite_retired_key_row
+  File: signing_keys.py:340
+  Description: Allow row rewrite for retired keys (reintroduces bug)
+================================================================================
+✗ SURVIVED - Tests still passed!
+
+================================================================================
+Testing mutation: flip_retired_at_null_check
+  File: signing_keys.py:317
+  Description: Flip retired_at null check (is not None -> is None)
+================================================================================
+✓ KILLED - Tests failed as expected
+
+================================================================================
+Testing mutation: check_disabled_instead
+  File: signing_keys.py:316
+  Description: Check 'disabled' instead of 'retired'
+================================================================================
+✓ KILLED - Tests failed as expected
+
+================================================================================
+Testing mutation: remove_status_active_check
+  File: signing_keys.py:320
+  Description: Remove 'status != active' validation
+================================================================================
+✓ KILLED - Tests failed as expected
+
+================================================================================
+MUTATION TESTING SUMMARY
+================================================================================
+
+Total mutants: 12
+Killed: 11
+Survived: 1
+Mutation score: 91.7%
+
+================================================================================
+SURVIVING MUTANTS
+================================================================================
+
+Mutant: rewrite_retired_key_row
+  Location: signing_keys.py:340
+  Description: Allow row rewrite for retired keys (reintroduces bug)
+  Original:             if key:...
+  Mutated:             if key and key.status != "retired":...
+  Analysis: REAL GAP: This mutation changes behavior and should be caught by tests
+
+================================================================================
+GATE RESULT: FAIL
+Reason: 1 real mutation(s) survived

@@ -25,7 +25,8 @@ from unittest.mock import patch
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select
+from sqlalchemy import cast, select
+from sqlalchemy.sql.elements import ColumnElement
 
 from app.core.time import utc_now
 from app.db.database import get_session_factory
@@ -566,3 +567,52 @@ async def test_row_unchanged_after_refusal(clean_database):
     assert after.retired_at == before.retired_at
     assert after.activated_at == before.activated_at
     assert after.public_key_b64 == before.public_key_b64
+
+
+async def test_ensure_active_key_never_rewrites_retired_row():
+    """ensure_active_key never rewrites a retired key's row.
+    
+    This test specifically catches the mutation that changes:
+        if key:
+    to:
+        if key and key.status != "retired":
+    
+    That mutation would allow the code to fall through to the INSERT
+    logic, which could rewrite the retired row or create a duplicate.
+    """
+    # Create and retire a key
+    service = SigningKeyService()
+    await service.ensure_active_key()
+    key_id = service._key_id
+    await service.retire_key_metadata(key_id)
+    
+    # Capture retired row
+    before = await _key_row(key_id)
+    assert before is not None
+    assert before.status == "retired"
+    
+    # Call ensure_active_key (should refuse, not rewrite)
+    with pytest.raises(SigningKeyError) as exc:
+        await service.ensure_active_key()
+    assert "signing_key_retired" in str(exc.value)
+    
+    # Verify row was not rewritten or duplicated
+    after = await _key_row(key_id)
+    assert after is not None
+    
+    # Row must be completely unchanged
+    assert after.status == before.status == "retired"
+    assert after.retired_at == before.retired_at
+    assert after.activated_at == before.activated_at
+    assert after.public_key_b64 == before.public_key_b64
+    
+    # Verify no duplicate rows were created
+    factory = get_session_factory()
+    async with factory() as session:
+        result = await session.execute(
+            select(SigningKeyModel).where(
+                SigningKeyModel.key_id == key_id
+            )
+        )
+        all_rows = result.scalars().all()
+        assert len(all_rows) == 1, "Retired key row must not be duplicated"

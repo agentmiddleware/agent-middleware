@@ -119,6 +119,7 @@ ADMISSION_REASON_CODES: frozenset[str] = frozenset(
         "idempotency_key_required_for_human_approval",
         "idempotency_key_reused",
         "idempotency_key_too_long",
+        "invalid_arguments",
         "key_tool_not_allowed",
         "self_issued_permit_auto_mint_disabled",
         "wallet_access_denied",

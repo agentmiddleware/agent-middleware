@@ -142,7 +142,7 @@ from app.services.permits import (
 )
 from app.services.service_registry import get_service_registry
 from app.trust import approval_window_seconds, wallet_human_approval_required
-from app.trust.adapters import GovernedRequestInvalid
+from app.trust.adapters import GovernedRequestInvalid, ToolArgumentsInvalid
 
 logger = logging.getLogger(__name__)
 
@@ -1005,6 +1005,8 @@ async def _governed_tools_call(
     except PermissionError as e:
         raise _mcp_error(-32003, str(e)) from e
     except InvalidIdempotencyKeyError as e:
+        raise _mcp_error(-32602, str(e), e.as_error_data()) from e
+    except ToolArgumentsInvalid as e:
         raise _mcp_error(-32602, str(e), e.as_error_data()) from e
     except GovernedRequestInvalid as e:
         raise _mcp_error(-32602, str(e)) from e

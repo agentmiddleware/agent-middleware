@@ -95,6 +95,31 @@ states this limit. What they leave behind differs by reason:
   applies to idempotency records, so a same-key retry answers
   `idempotency_in_progress` until an operator clears the row. Retrying under
   a new key is unaffected.
+- Arguments to a local tool that do not match its advertised `inputSchema`
+  record nothing. The call answers JSON-RPC `-32602` (REST `400`) with
+  `invalid_arguments` and a `violations` list of failing paths and JSON
+  Schema keywords, never values. The check runs after the missing-permit
+  gate, the permit scope checks and the wallet policy decision, so a caller
+  without authority for the tool cannot use it to probe a schema. It runs
+  before the permit budget check at the real cost, the IGA gate, human
+  approval, the risk guard, any reservation, quote consume or debit, so there
+  is no ledger entry and no receipt. Arguments nested deeper than 64 levels
+  are refused with the keyword `maxDepth`, and, only for a schema that mentions
+  `uniqueItems: true` anywhere, arguments over 5,000 values or with a string
+  over 16,384 characters are refused with `maxSize`. No regular expression
+  from a schema is ever run: the engine can backtrack for seconds on a short
+  input and cannot be interrupted. When validating a call would reach
+  `pattern`, `patternProperties`, or a `patternProperties` sibling of
+  `additionalProperties` or `unevaluatedProperties`, the check for that call is
+  stopped there: violations found before that point are still reported, and
+  if there are none the check for that call is skipped and the tool validates
+  its own input, as it did before this check.
+  (`test_messages_route_refuses_before_any_debit`,
+  `test_same_key_runs_after_the_arguments_are_corrected`,
+  `test_a_permit_for_another_tool_is_denied_ahead_of_validation`) The governed idempotency claim is released,
+  like `Tool not executable`, so the same key executes normally once the
+  arguments are corrected. Calls bound to an action permit keep their own
+  `action_argument_*` denials, and upstream tools are not checked.
 - `permit_required` on a resolved tool records nothing. A same-key retry returns
   the same error while nothing has changed, and after minting a permit it
   executes normally

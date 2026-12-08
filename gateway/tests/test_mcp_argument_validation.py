@@ -12,6 +12,7 @@ from "charged and refunded".
 
 from __future__ import annotations
 
+import re
 from decimal import Decimal
 from datetime import datetime
 from typing import Any, Literal, Optional, Union
@@ -846,14 +847,14 @@ def test_a_schema_with_a_regular_expression_is_not_run(schema):
     assert argument_violations(schema, slow) == []
 
 
-def test_data_inside_a_schema_is_not_searched_for_keywords():
-    """Examples and extension keywords hold data. A key spelled ``pattern`` or
-    ``uniqueItems`` there neither disables the check nor limits its input."""
+def test_regular_expression_keys_in_data_do_not_disable_the_check():
+    """Examples and extension keywords hold data. A key spelled ``pattern``
+    there is never run, so the check still reports a real violation."""
     schema = {
         "type": "object",
         "properties": {"n": {"type": "integer", "example": {"pattern": "x"}}},
-        "examples": [{"patternProperties": 1, "uniqueItems": True}],
-        "x-meta": {"pattern": "^(a+)+$", "uniqueItems": True},
+        "examples": [{"patternProperties": 1}],
+        "x-meta": {"pattern": "^(a+)+$"},
         "default": {"pattern": "x"},
     }
 
@@ -861,6 +862,15 @@ def test_data_inside_a_schema_is_not_searched_for_keywords():
         {"path": "arguments.n", "keyword": "type"}
     ]
     assert argument_violations(schema, {"n": 5, "t": "x" * 900_000}) == []
+
+
+def test_unique_items_true_anywhere_applies_the_size_limit():
+    """The size limit looks at every position, so it can only over-apply."""
+    schema = {"type": "object", "x-meta": {"uniqueItems": True}}
+
+    assert argument_violations(schema, {"t": "x" * (MAX_COSTLY_STRING + 1)}) == [
+        {"path": "arguments", "keyword": "maxSize"}
+    ]
 
 
 def test_unique_items_false_does_not_limit_the_input():
@@ -872,97 +882,226 @@ def test_unique_items_false_does_not_limit_the_input():
     assert argument_violations(schema, {"xs": list(range(MAX_COSTLY_NODES * 2))}) == []
 
 
-def test_a_regular_expression_below_an_applicator_is_still_found():
-    """Keywords nested under subschema keywords are seen, so the schema is
-    skipped rather than evaluated."""
-    schema = {
-        "type": "object",
-        "properties": {
-            "t": {
-                "anyOf": [{"type": "integer"}, {"type": "string", "pattern": "^(a+)+$"}]
-            },
-            "m": {"type": "array", "items": {"type": "string", "pattern": "^(a+)+$"}},
-        },
-    }
-
-    assert (
-        argument_violations(schema, {"t": "a" * 40 + "!", "m": ["a" * 40 + "!"]}) == []
-    )
+_HOSTILE_PATTERNS = {"^(a+)+$", "^x"}
 
 
-SLOW = "a" * 40 + "!"
+class _RegexSpy:
+    """Stands in for ``re`` inside jsonschema.
+
+    jsonschema runs a few regular expressions of its own on the metaschema,
+    which are fixed and linear, so those pass through. A pattern that comes
+    from the schema under test is recorded and not run, so a failure shows up
+    as a recorded call and not as a hang. It does not raise, because a raise
+    inside schema checking would be read as an invalid schema and skipped.
+    """
+
+    def __init__(self):
+        self.hostile: list[str] = []
+
+    def __getattr__(self, name):
+        real = getattr(re, name)
+        if not callable(real) or isinstance(real, type):
+            return real
+
+        def call(pattern, *args, **kwargs):
+            if pattern in _HOSTILE_PATTERNS:
+                self.hostile.append(pattern)
+                return None
+            return real(pattern, *args, **kwargs)
+
+        return call
+
+
+@pytest.fixture
+def no_regex(monkeypatch):
+    """Record any schema pattern that jsonschema would run."""
+    from jsonschema import _keywords, _utils
+
+    spy = _RegexSpy()
+    monkeypatch.setattr(_keywords, "re", spy)
+    monkeypatch.setattr(_utils, "re", spy)
+    return spy
+
+
+HOSTILE = "a" * 40 + "!"
+CATASTROPHIC = "^(a+)+$"
 
 
 @pytest.mark.parametrize(
-    "schema",
+    ("schema", "arguments"),
     [
+        pytest.param(
+            {"type": "object", "properties": {"t": {"pattern": CATASTROPHIC}}},
+            {"t": HOSTILE},
+            id="pattern",
+        ),
+        pytest.param(
+            {
+                "type": "object",
+                "patternProperties": {CATASTROPHIC: {"type": "integer"}},
+            },
+            {HOSTILE: 1},
+            id="pattern-properties",
+        ),
+        pytest.param(
+            {
+                "type": "object",
+                "patternProperties": {CATASTROPHIC: {"type": "integer"}},
+                "additionalProperties": False,
+            },
+            {HOSTILE: 1},
+            id="additional-properties-beside-pattern-properties",
+        ),
+        pytest.param(
+            {
+                "type": "object",
+                "allOf": [{"patternProperties": {CATASTROPHIC: {"type": "integer"}}}],
+                "unevaluatedProperties": False,
+            },
+            {HOSTILE: 1},
+            id="unevaluated-properties-reaching-pattern-properties",
+        ),
+        pytest.param(
+            {"type": "object", "propertyNames": {"pattern": CATASTROPHIC}},
+            {HOSTILE: 1},
+            id="property-names",
+        ),
+        pytest.param(
+            {
+                "type": "object",
+                "properties": {"t": {"$ref": "#/$defs/bad"}},
+                "$defs": {"bad": {"pattern": CATASTROPHIC}},
+            },
+            {"t": HOSTILE},
+            id="ref-to-a-definition",
+        ),
         pytest.param(
             {
                 "type": "object",
                 "properties": {"t": {"$ref": "#/x-defs/bad"}},
-                "x-defs": {"bad": {"type": "string", "pattern": "^(a+)+$"}},
+                "x-defs": {"bad": {"pattern": CATASTROPHIC}},
             },
+            {"t": HOSTILE},
             id="ref-into-an-extension-keyword",
         ),
         pytest.param(
             {
                 "type": "object",
                 "properties": {"t": {"$ref": "#/example"}},
-                "example": {"type": "string", "pattern": "^(a+)+$"},
+                "example": {"pattern": CATASTROPHIC},
             },
+            {"t": HOSTILE},
             id="ref-into-example",
         ),
         pytest.param(
             {
                 "type": "object",
-                "properties": {"t": {"$ref": "#/x-defs/0"}},
-                "x-defs": [{"type": "string", "pattern": "^(a+)+$"}],
+                "properties": {"t": {"$ref": "#/x-defs/a%2Fb"}},
+                # The validator decodes the fragment and then splits it, so it
+                # reads x-defs, a, b. A resolver that splits first would take
+                # the key "a/b", which has no pattern.
+                "x-defs": {
+                    "a/b": {"type": "string"},
+                    "a": {"b": {"pattern": CATASTROPHIC}},
+                },
             },
-            id="ref-through-a-list-index",
+            {"t": HOSTILE},
+            id="ref-with-a-percent-encoded-slash",
+        ),
+        pytest.param(
+            {
+                "type": "object",
+                # The root has a harmless x-defs/p. The reference below sits in
+                # a nested resource, so it resolves against that resource's own
+                # x-defs/p, which holds the pattern.
+                "x-defs": {"p": {"type": "string"}},
+                "properties": {
+                    "t": {
+                        "$id": "https://example.com/sub",
+                        "x-defs": {"p": {"pattern": CATASTROPHIC}},
+                        "$ref": "#/x-defs/p",
+                    }
+                },
+            },
+            {"t": HOSTILE},
+            id="ref-resolved-against-a-nested-id",
         ),
         pytest.param(
             {
                 "type": "object",
                 "properties": {"t": {"$ref": "#bad"}},
-                "x-defs": {"bad": {"$anchor": "bad", "pattern": "^(a+)+$"}},
+                "x-defs": {"bad": {"$anchor": "bad", "pattern": CATASTROPHIC}},
             },
+            {"t": HOSTILE},
             id="ref-to-an-anchor",
         ),
         pytest.param(
             {
                 "type": "object",
                 "properties": {"t": {"$dynamicRef": "#bad"}},
-                "x-defs": {"bad": {"$dynamicAnchor": "bad", "pattern": "^(a+)+$"}},
+                "x-defs": {"bad": {"$dynamicAnchor": "bad", "pattern": CATASTROPHIC}},
             },
+            {"t": HOSTILE},
             id="dynamic-ref",
+        ),
+        pytest.param(
+            {
+                "type": "object",
+                "properties": {
+                    "t": {"anyOf": [{"type": "integer"}, {"pattern": CATASTROPHIC}]},
+                    "m": {"type": "array", "items": {"pattern": CATASTROPHIC}},
+                },
+            },
+            {"t": HOSTILE, "m": [HOSTILE]},
+            id="below-an-applicator",
+        ),
+        pytest.param(
+            {"type": "object", "properties": {"t": {"not": {"pattern": "^x"}}}},
+            {"t": HOSTILE},
+            id="under-not",
         ),
     ],
 )
-def test_a_reference_into_data_cannot_hide_a_regular_expression(schema):
-    """The validator runs whatever a reference names, so the search follows
-    local pointers, and gives up safely on a reference it cannot follow."""
-    assert argument_violations(schema, {"t": SLOW}) == []
+def test_no_regular_expression_from_a_schema_is_ever_run(no_regex, schema, arguments):
+    """The guarantee, stated at the point of execution: whatever way a schema
+    reaches a regular expression, none is run, however it is reached. A
+    reference cannot hide one because nothing here predicts what the validator
+    will reach; the keywords that would run one raise instead."""
+    assert argument_violations(schema, arguments) == []
+    assert no_regex.hostile == []
 
 
-def test_a_reference_to_a_definition_keeps_the_check():
-    """A reference that stays inside the schema is followed precisely: a
-    parameter named like a keyword below it does not disable the check."""
-    schema = {
-        "type": "object",
-        "properties": {"address": {"$ref": "#/$defs/Address"}},
-        "$defs": {
-            "Address": {
+@pytest.mark.parametrize(
+    ("schema", "arguments", "expected"),
+    [
+        pytest.param(
+            {
                 "type": "object",
-                "properties": {"pattern": {"type": "string"}},
-                "required": ["pattern"],
-            }
-        },
-    }
-
-    assert argument_violations(schema, {"address": {"pattern": 5}}) == [
-        {"path": "arguments.address.pattern", "keyword": "type"}
-    ]
-    assert argument_violations(schema, {"address": {"pattern": "x" * 900_000}}) == []
+                "properties": {"a": {"type": "string"}},
+                "additionalProperties": False,
+            },
+            {"a": "x", "b": 1},
+            [{"path": "arguments", "keyword": "additionalProperties"}],
+            id="additional-properties",
+        ),
+        pytest.param(
+            {
+                "type": "object",
+                "properties": {"a": {"type": "string"}},
+                "unevaluatedProperties": False,
+            },
+            {"a": "x", "b": 1},
+            [{"path": "arguments", "keyword": "unevaluatedProperties"}],
+            id="unevaluated-properties",
+        ),
+    ],
+)
+def test_the_guards_do_not_disable_a_schema_without_a_regular_expression(
+    no_regex, schema, arguments, expected
+):
+    """The guarded keywords still enforce when no pattern is involved."""
+    assert argument_violations(schema, arguments) == expected
+    assert no_regex.hostile == []
 
 
 def test_a_property_named_like_a_keyword_is_not_a_keyword():

@@ -13,6 +13,11 @@ Two rules keep it safe to run on the request path:
 * A schema that cannot be used is not the caller's fault. If the stored schema
   is not valid JSON Schema, points outside itself, or makes the validator
   raise, the check is skipped and the call proceeds as it did before.
+* No regular expression from a schema is ever run. Python's engine can
+  backtrack for seconds on a short input, holds the interpreter while it does,
+  and cannot be interrupted. The validator is built so that every place it
+  would run one raises instead (see ``_RegexNotRun``), and the check for that
+  call is skipped. The tool still validates its own input, as it did before.
 """
 
 from __future__ import annotations
@@ -21,9 +26,8 @@ import json
 import logging
 from itertools import islice
 from typing import Any
-from urllib.parse import unquote
 
-from jsonschema import Draft202012Validator
+from jsonschema import Draft202012Validator, validators
 
 logger = logging.getLogger(__name__)
 
@@ -38,50 +42,11 @@ _MAX_CACHED_VALIDATORS = 512
 #: with the gateway-defined keyword ``maxDepth``, because the validator
 #: recurses once per level and would otherwise raise ``RecursionError``.
 MAX_ARGUMENT_DEPTH = 64
-#: Limits that apply only when the schema holds a keyword whose cost grows
-#: with the size of the input (``uniqueItems``).
-#: Arguments over a limit are refused with the keyword ``maxSize``.
+#: Limits that apply only when the schema mentions ``uniqueItems`` as true,
+#: whose cost grows with the size of the input. Arguments over a limit are
+#: refused with the keyword ``maxSize``.
 MAX_COSTLY_NODES = 5_000
 MAX_COSTLY_STRING = 16_384
-_COSTLY_KEYWORDS = frozenset({"uniqueItems"})
-#: Keywords that run a regular expression. Python's engine can backtrack for
-#: seconds on a short input, holds the interpreter while it does, and cannot
-#: be interrupted, so the gateway does not evaluate them on the request path.
-#: A schema that holds one is not checked here; the tool still validates its
-#: own input, as it did before this check existed.
-_REGEX_KEYWORDS = frozenset({"pattern", "patternProperties"})
-#: References the walk cannot resolve to a location in the same document.
-_UNFOLLOWABLE_REFERENCES = frozenset({"$dynamicRef", "$recursiveRef"})
-_UNRESOLVED = object()
-#: Keywords whose value is one subschema.
-_SUBSCHEMA_KEYWORDS = frozenset(
-    {
-        "additionalProperties",
-        "items",
-        "contains",
-        "propertyNames",
-        "if",
-        "then",
-        "else",
-        "not",
-        "unevaluatedItems",
-        "unevaluatedProperties",
-        "contentSchema",
-    }
-)
-#: Keywords whose value is a list of subschemas.
-_SUBSCHEMA_LIST_KEYWORDS = frozenset({"allOf", "anyOf", "oneOf", "prefixItems"})
-#: Keywords whose value maps a name to a subschema. The names are not keywords.
-_NAMED_SCHEMA_KEYWORDS = frozenset(
-    {
-        "properties",
-        "patternProperties",
-        "$defs",
-        "definitions",
-        "dependentSchemas",
-        "dependencies",
-    }
-)
 #: Most ``$ref`` hops followed while building a path.
 _MAX_REFERENCE_HOPS = 8
 _REFERENCE_KEYWORDS = ("$ref", "$dynamicRef")
@@ -93,85 +58,66 @@ _validators: dict[str, Draft202012Validator | None] = {}
 _costly: dict[str, bool] = {}
 
 
-def _every_key(schema: Any) -> set[str]:
-    """Every key anywhere in ``schema``, data positions included.
+class _RegexNotRun(Exception):
+    """Raised in place of running a regular expression from a schema."""
 
-    The conservative answer when a reference cannot be followed: it can name a
-    keyword that is only a name or an example, which at worst skips a check,
-    and it cannot miss one the validator would run.
+
+#: The stock keyword implementations, for the ones that are only guarded.
+_STOCK = Draft202012Validator.VALIDATORS
+
+
+def _decline_pattern(validator: Any, pattern: Any, instance: Any, schema: Any) -> Any:
+    if validator.is_type(instance, "string"):
+        raise _RegexNotRun
+    return ()
+
+
+def _decline_pattern_properties(
+    validator: Any, patterns: Any, instance: Any, schema: Any
+) -> Any:
+    if patterns and instance and validator.is_type(instance, "object"):
+        raise _RegexNotRun
+    return ()
+
+
+def _guard_additional_properties(
+    validator: Any, value: Any, instance: Any, schema: Any
+) -> Any:
+    # The stock keyword matches every property name against the sibling
+    # ``patternProperties`` to find the ones that are "additional".
+    if "patternProperties" in schema and validator.is_type(instance, "object"):
+        raise _RegexNotRun
+    return _STOCK["additionalProperties"](validator, value, instance, schema)
+
+
+def _guard_unevaluated_properties(document_has_patterns: bool) -> Any:
+    def keyword(validator: Any, value: Any, instance: Any, schema: Any) -> Any:
+        # The stock keyword collects evaluated names from every subschema it
+        # can reach, matching ``patternProperties`` against them.
+        if document_has_patterns and validator.is_type(instance, "object"):
+            raise _RegexNotRun
+        return _STOCK["unevaluatedProperties"](validator, value, instance, schema)
+
+    return keyword
+
+
+def _scan(schema: Any, key: str, *, value: Any = ...) -> bool:
+    """True when a dict anywhere in ``schema`` has ``key`` (and ``value``).
+
+    Every position counts, names and examples included. That is a superset of
+    what the validator can reach however a reference gets there, so it can
+    only over-report. An iterative walk, so nesting cannot exhaust the stack.
     """
-    found: set[str] = set()
     stack: list[Any] = [schema]
     while stack:
         node = stack.pop()
         if isinstance(node, dict):
-            found.update(key for key in node if isinstance(key, str))
+            if key in node and (value is ... or node[key] is value):
+                return True
             stack.extend(node.values())
         elif isinstance(node, list):
             stack.extend(node)
-    return found
-
-
-def _pointer(root: Any, reference: str) -> Any:
-    """The node a local ``#/...`` reference names, or ``_UNRESOLVED``."""
-    if not reference.startswith("#/"):
-        return _UNRESOLVED
-    node = root
-    for token in reference[2:].split("/"):
-        token = unquote(token).replace("~1", "/").replace("~0", "~")
-        if isinstance(node, dict) and token in node:
-            node = node[token]
-        elif isinstance(node, list) and token.isdigit() and int(token) < len(node):
-            node = node[int(token)]
-        else:
-            return _UNRESOLVED
-    return node
-
-
-def _keywords_used(schema: Any) -> set[str]:
-    """Keywords that the validator can run for ``schema``.
-
-    Only keywords that hold subschemas are followed. A property named
-    ``pattern`` is a name, not a keyword, and so is anything inside ``enum``,
-    ``const``, ``default``, ``example``, ``examples`` or an extension keyword:
-    their values are data, however they are spelled. ``uniqueItems`` counts
-    only when it is true.
-
-    A local ``$ref`` is followed to where it points, because the validator
-    runs whatever it names, even inside an extension keyword. A reference that
-    is not a plain pointer (``#name``, ``$dynamicRef``, ``$recursiveRef``)
-    cannot be followed here, so every key counts. An iterative walk, so a
-    deeply nested schema cannot exhaust the stack.
-    """
-    found: set[str] = set()
-    stack: list[Any] = [schema]
-    seen: set[int] = set()
-    while stack:
-        node = stack.pop()
-        if not isinstance(node, dict) or id(node) in seen:
-            continue
-        seen.add(id(node))
-        for key, value in node.items():
-            if key == "uniqueItems" and value is not True:
-                continue
-            found.add(key)
-            if key in _UNFOLLOWABLE_REFERENCES:
-                return _every_key(schema)
-            if key == "$ref":
-                target = _pointer(schema, value) if isinstance(value, str) else None
-                if target is _UNRESOLVED:
-                    return _every_key(schema)
-                stack.append(target)
-            elif key in _SUBSCHEMA_KEYWORDS:
-                if isinstance(value, list):
-                    stack.extend(value)
-                else:
-                    stack.append(value)
-            elif key in _SUBSCHEMA_LIST_KEYWORDS and isinstance(value, list):
-                stack.extend(value)
-            elif key in _NAMED_SCHEMA_KEYWORDS and isinstance(value, dict):
-                stack.extend(value.values())
-    return found
+    return False
 
 
 def _argument_limit(arguments: Any, *, costly: bool) -> str | None:
@@ -220,7 +166,7 @@ def _points_outside_itself(node: Any) -> bool:
 
 
 def _is_costly(schema: dict[str, Any]) -> bool:
-    """Whether ``schema`` holds a keyword whose cost grows with the input."""
+    """Whether ``schema`` has a ``uniqueItems`` that is true, anywhere in it."""
     try:
         key = json.dumps(schema, sort_keys=True, separators=(",", ":"))
     except (TypeError, ValueError):
@@ -228,7 +174,7 @@ def _is_costly(schema: dict[str, Any]) -> bool:
     if key not in _costly:
         if len(_costly) >= _MAX_CACHED_VALIDATORS:
             _costly.clear()
-        _costly[key] = bool(_keywords_used(schema) & _COSTLY_KEYWORDS)
+        _costly[key] = _scan(schema, "uniqueItems", value=True)
     return _costly[key]
 
 
@@ -244,11 +190,20 @@ def _validator_for(schema: dict[str, Any]) -> Draft202012Validator | None:
     try:
         if _points_outside_itself(schema):
             logger.warning("tool_input_schema_unusable reason=external_reference")
-        elif _keywords_used(schema) & _REGEX_KEYWORDS:
-            logger.warning("tool_input_schema_unusable reason=regular_expression")
         else:
             Draft202012Validator.check_schema(schema)
-            validator = Draft202012Validator(schema)
+            checked = validators.extend(
+                Draft202012Validator,
+                {
+                    "pattern": _decline_pattern,
+                    "patternProperties": _decline_pattern_properties,
+                    "additionalProperties": _guard_additional_properties,
+                    "unevaluatedProperties": _guard_unevaluated_properties(
+                        _scan(schema, "patternProperties")
+                    ),
+                },
+            )
+            validator = checked(schema)
     except Exception as exc:
         logger.warning(
             "tool_input_schema_unusable reason=invalid_schema class=%s",
@@ -327,8 +282,9 @@ def argument_violations(
     ``maxDepth`` for arguments nested more than ``MAX_ARGUMENT_DEPTH`` levels,
     and ``maxSize`` for arguments over ``MAX_COSTLY_NODES`` values or
     ``MAX_COSTLY_STRING`` characters in a string, applied only when the schema
-    has ``uniqueItems``. A schema that uses ``pattern`` or ``patternProperties``
-    is not checked at all: see ``_REGEX_KEYWORDS``.
+    mentions ``uniqueItems`` as true. No regular expression is run: when
+    validation would reach one, the check for that call is skipped and the
+    result is empty (see ``_RegexNotRun``).
     """
     validator = _validator_for(schema)
     if validator is None:
@@ -363,6 +319,9 @@ def argument_violations(
                 if missing:
                     continue
             found.add((base, keyword))
+    except _RegexNotRun:
+        logger.debug("tool_input_schema_unusable reason=regular_expression")
+        return []
     except RecursionError:
         # Depth is bounded above, so this means the schema itself recurses
         # deeper than the interpreter allows. Fail closed.

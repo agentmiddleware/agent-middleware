@@ -196,8 +196,7 @@ def test_agent_restart_with_a_new_key_is_refused_by_the_gateway(
         != gateway["attempts"][1]["idempotency_key"]
     )
     assert (
-        lab_run["verdicts"]["gateway_refuses_a_new_key_duplicate_after_restart"]
-        is True
+        lab_run["verdicts"]["gateway_refuses_a_new_key_duplicate_after_restart"] is True
     )
 
 

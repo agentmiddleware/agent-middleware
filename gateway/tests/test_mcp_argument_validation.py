@@ -890,6 +890,81 @@ def test_a_regular_expression_below_an_applicator_is_still_found():
     )
 
 
+SLOW = "a" * 40 + "!"
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        pytest.param(
+            {
+                "type": "object",
+                "properties": {"t": {"$ref": "#/x-defs/bad"}},
+                "x-defs": {"bad": {"type": "string", "pattern": "^(a+)+$"}},
+            },
+            id="ref-into-an-extension-keyword",
+        ),
+        pytest.param(
+            {
+                "type": "object",
+                "properties": {"t": {"$ref": "#/example"}},
+                "example": {"type": "string", "pattern": "^(a+)+$"},
+            },
+            id="ref-into-example",
+        ),
+        pytest.param(
+            {
+                "type": "object",
+                "properties": {"t": {"$ref": "#/x-defs/0"}},
+                "x-defs": [{"type": "string", "pattern": "^(a+)+$"}],
+            },
+            id="ref-through-a-list-index",
+        ),
+        pytest.param(
+            {
+                "type": "object",
+                "properties": {"t": {"$ref": "#bad"}},
+                "x-defs": {"bad": {"$anchor": "bad", "pattern": "^(a+)+$"}},
+            },
+            id="ref-to-an-anchor",
+        ),
+        pytest.param(
+            {
+                "type": "object",
+                "properties": {"t": {"$dynamicRef": "#bad"}},
+                "x-defs": {"bad": {"$dynamicAnchor": "bad", "pattern": "^(a+)+$"}},
+            },
+            id="dynamic-ref",
+        ),
+    ],
+)
+def test_a_reference_into_data_cannot_hide_a_regular_expression(schema):
+    """The validator runs whatever a reference names, so the search follows
+    local pointers, and gives up safely on a reference it cannot follow."""
+    assert argument_violations(schema, {"t": SLOW}) == []
+
+
+def test_a_reference_to_a_definition_keeps_the_check():
+    """A reference that stays inside the schema is followed precisely: a
+    parameter named like a keyword below it does not disable the check."""
+    schema = {
+        "type": "object",
+        "properties": {"address": {"$ref": "#/$defs/Address"}},
+        "$defs": {
+            "Address": {
+                "type": "object",
+                "properties": {"pattern": {"type": "string"}},
+                "required": ["pattern"],
+            }
+        },
+    }
+
+    assert argument_violations(schema, {"address": {"pattern": 5}}) == [
+        {"path": "arguments.address.pattern", "keyword": "type"}
+    ]
+    assert argument_violations(schema, {"address": {"pattern": "x" * 900_000}}) == []
+
+
 def test_a_property_named_like_a_keyword_is_not_a_keyword():
     """A tool with a parameter called ``pattern`` is still checked, and its
     input is not size-limited because of the name."""

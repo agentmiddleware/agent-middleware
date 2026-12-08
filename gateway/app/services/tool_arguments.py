@@ -21,6 +21,7 @@ import json
 import logging
 from itertools import islice
 from typing import Any
+from urllib.parse import unquote
 
 from jsonschema import Draft202012Validator
 
@@ -49,6 +50,9 @@ _COSTLY_KEYWORDS = frozenset({"uniqueItems"})
 #: A schema that holds one is not checked here; the tool still validates its
 #: own input, as it did before this check existed.
 _REGEX_KEYWORDS = frozenset({"pattern", "patternProperties"})
+#: References the walk cannot resolve to a location in the same document.
+_UNFOLLOWABLE_REFERENCES = frozenset({"$dynamicRef", "$recursiveRef"})
+_UNRESOLVED = object()
 #: Keywords whose value is one subschema.
 _SUBSCHEMA_KEYWORDS = frozenset(
     {
@@ -89,27 +93,76 @@ _validators: dict[str, Draft202012Validator | None] = {}
 _costly: dict[str, bool] = {}
 
 
-def _keywords_used(schema: Any) -> set[str]:
-    """Keywords that appear in schema positions of ``schema``.
+def _every_key(schema: Any) -> set[str]:
+    """Every key anywhere in ``schema``, data positions included.
 
-    Only keywords that hold subschemas are followed. A property named
-    ``pattern`` is a name, not a keyword, and so is anything inside ``enum``,
-    ``const``, ``default``, ``example``, ``examples`` or an extension keyword:
-    their values are data, however they are spelled. ``uniqueItems`` counts
-    only when it is true. An iterative walk, so a deeply nested schema cannot
-    exhaust the stack here.
+    The conservative answer when a reference cannot be followed: it can name a
+    keyword that is only a name or an example, which at worst skips a check,
+    and it cannot miss one the validator would run.
     """
     found: set[str] = set()
     stack: list[Any] = [schema]
     while stack:
         node = stack.pop()
-        if not isinstance(node, dict):
+        if isinstance(node, dict):
+            found.update(key for key in node if isinstance(key, str))
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+    return found
+
+
+def _pointer(root: Any, reference: str) -> Any:
+    """The node a local ``#/...`` reference names, or ``_UNRESOLVED``."""
+    if not reference.startswith("#/"):
+        return _UNRESOLVED
+    node = root
+    for token in reference[2:].split("/"):
+        token = unquote(token).replace("~1", "/").replace("~0", "~")
+        if isinstance(node, dict) and token in node:
+            node = node[token]
+        elif isinstance(node, list) and token.isdigit() and int(token) < len(node):
+            node = node[int(token)]
+        else:
+            return _UNRESOLVED
+    return node
+
+
+def _keywords_used(schema: Any) -> set[str]:
+    """Keywords that the validator can run for ``schema``.
+
+    Only keywords that hold subschemas are followed. A property named
+    ``pattern`` is a name, not a keyword, and so is anything inside ``enum``,
+    ``const``, ``default``, ``example``, ``examples`` or an extension keyword:
+    their values are data, however they are spelled. ``uniqueItems`` counts
+    only when it is true.
+
+    A local ``$ref`` is followed to where it points, because the validator
+    runs whatever it names, even inside an extension keyword. A reference that
+    is not a plain pointer (``#name``, ``$dynamicRef``, ``$recursiveRef``)
+    cannot be followed here, so every key counts. An iterative walk, so a
+    deeply nested schema cannot exhaust the stack.
+    """
+    found: set[str] = set()
+    stack: list[Any] = [schema]
+    seen: set[int] = set()
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, dict) or id(node) in seen:
             continue
+        seen.add(id(node))
         for key, value in node.items():
             if key == "uniqueItems" and value is not True:
                 continue
             found.add(key)
-            if key in _SUBSCHEMA_KEYWORDS:
+            if key in _UNFOLLOWABLE_REFERENCES:
+                return _every_key(schema)
+            if key == "$ref":
+                target = _pointer(schema, value) if isinstance(value, str) else None
+                if target is _UNRESOLVED:
+                    return _every_key(schema)
+                stack.append(target)
+            elif key in _SUBSCHEMA_KEYWORDS:
                 if isinstance(value, list):
                     stack.extend(value)
                 else:

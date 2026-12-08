@@ -17,6 +17,17 @@ This repository starts with a fresh history. Releases are listed here once tagge
   id to `log` or `enforce` for one tool. The classification does not use an
   upstream `readOnlyHint`. A permit with `allow_identical_repeats` still
   opts out.
+- Upstream MCP: optional reference status lookup (`register_reference_status_lookup`)
+  performs a read-only `GET {origin}/amw/dispatch-status/{invocation_id}`. It is
+  opt-in and registers nothing on import. The request sends `Accept-Encoding:
+  identity` and refuses any other `Content-Encoding`. The byte cap applies to
+  the raw body. A completed result whose serialized JSON contains the status
+  bearer token is refused. The lookup is asked only about a stale
+  `dispatch_claimed` attempt, before `delivery_uncertain` is written, so a
+  signed `delivery_uncertain` receipt that already exists is never rewritten.
+  `completed` supplies the MCP result; HTTP 404 or `not_found` stays
+  `delivery_uncertain` with no refund. The partner must honor the forwarded
+  idempotency key.
 - Breaking: `POST /mcp` no longer mints a self-issued single-tool permit for
   non-demo tenants unless the caller opts in. The default
   `MCP_AUTO_MINT_SELF_ISSUED_PERMIT` is false. Opt in for the whole gateway

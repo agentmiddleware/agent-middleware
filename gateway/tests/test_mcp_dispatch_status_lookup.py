@@ -1,11 +1,14 @@
 """SEL-351: optional per-upstream status lookup for stale claimed dispatches.
 
 The hook may only move a stale ``dispatch_claimed`` attempt to a
-provider-confirmed delivered result. That result goes through the live path's
-result gate, so an ``isError`` result is refunded just like on the live path.
-The hook never re-sends, it decides the outcome before the single receipt is
-signed, and any doubt leaves the attempt ``delivery_uncertain``, including a
-provider claim of non-delivery: a paused worker may still hold the claim.
+provider-confirmed delivered result. The lookup is asked about that attempt
+before ``delivery_uncertain`` is written, so a signed ``delivery_uncertain``
+receipt that already exists is never rewritten. That result goes through the
+live path's result gate, so an ``isError`` result is refunded just like on
+the live path. The hook never re-sends, it decides the outcome before the
+single receipt is signed, and any doubt leaves the attempt
+``delivery_uncertain``, including a provider claim of non-delivery: a paused
+worker may still hold the claim.
 """
 
 from __future__ import annotations
@@ -550,6 +553,12 @@ async def test_already_uncertain_receipt_is_never_rewritten(
     client: AsyncClient,
     clean_database,
 ) -> None:
+    """A signed delivery_uncertain receipt is left alone.
+
+    The lookup is asked about a stale dispatch_claimed attempt before
+    delivery_uncertain is written. After that receipt exists, the lookup is
+    not called and the receipt is not rewritten.
+    """
     seed = await _seed_claimed(client, "lookup-after-receipt")
     plain = McpDispatchReconciliationService(max_result_bytes=4096, status_lookups={})
     await plain.reconcile(idle_seconds=300)

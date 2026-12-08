@@ -187,6 +187,49 @@ async def test_upstream_result_never_reaches_client(clean_database, monkeypatch)
 
 
 @pytest.mark.anyio
+async def test_jsonrpc_route_sends_upstream_result_that_invoke_omits(
+    clean_database, monkeypatch, registered_tool
+):
+    """Documented difference (docs/denial-details.md): POST /mcp/messages sends
+    a governed error's extra_data whole, so error.data carries upstream_result,
+    while the REST invoke route answers an allowlist only."""
+    marker = _marker()
+    exc = mcp_router.GovernedToolError(
+        "upstream_returned_error",
+        extra_data={"upstream_result": {"error": marker}},
+        status_code=502,
+    )
+
+    async def boom(_request):
+        raise exc
+
+    monkeypatch.setattr(mcp_router._mcp_adapter, "invoke", boom)
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        wallet_id = await _create_funded_agent_wallet(
+            client, f"invoke-jsonrpc-{uuid.uuid4().hex[:12]}"
+        )
+        jsonrpc = await client.post(
+            "/mcp/messages",
+            json={
+                "jsonrpc": "2.0",
+                "id": "upstream-result-1",
+                "method": "tools/call",
+                "params": {
+                    "name": SERVICE_ID,
+                    "arguments": {},
+                    "mcpContext": {"wallet_id": wallet_id},
+                },
+            },
+            headers={"X-API-Key": _api_key()},
+        )
+        rest = await _invoke(client, wallet_id, {})
+    assert jsonrpc.json()["error"]["data"]["upstream_result"] == {"error": marker}
+    assert marker not in rest.text
+
+
+@pytest.mark.anyio
 async def test_identical_errors_replay_byte_identical(clean_database, monkeypatch):
     exc = mcp_router.GovernedToolError("quote_expired", status_code=409)
 

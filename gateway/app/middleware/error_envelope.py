@@ -36,6 +36,13 @@ ERROR_COPY: dict[str, tuple[str, str]] = {
         "This call needs a key for one wallet.",
         "Use a key linked to the wallet for this call.",
     ),
+    "self_issued_permit_auto_mint_disabled": (
+        "This key does not mint a permit for the call.",
+        "Create a permit with POST /v1/permits and send its permit id on the call. "
+        "Or set MCP_AUTO_MINT_SELF_ISSUED_PERMIT, list the tenant in "
+        "MCP_AUTO_MINT_SELF_ISSUED_PERMIT_TENANTS, or list the key id in "
+        "MCP_AUTO_MINT_SELF_ISSUED_PERMIT_KEY_IDS.",
+    ),
     "rate_limited": (
         "Too many requests.",
         "Wait for the limit to reset before sending another request.",

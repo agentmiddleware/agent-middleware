@@ -15,6 +15,19 @@ This repository starts with a fresh history. Releases are listed here once tagge
   `completed` supplies the MCP result; HTTP 404 or `not_found` stays
   `delivery_uncertain` with no refund. The partner must honor the forwarded
   idempotency key.
+- Breaking: `POST /mcp` no longer mints a self-issued single-tool permit for
+  non-demo tenants unless the caller opts in. The default
+  `MCP_AUTO_MINT_SELF_ISSUED_PERMIT` is false. Opt in for the whole gateway
+  with `MCP_AUTO_MINT_SELF_ISSUED_PERMIT=true`, for specific tenants with
+  `MCP_AUTO_MINT_SELF_ISSUED_PERMIT_TENANTS` (comma-separated tenant labels),
+  or for specific keys with `MCP_AUTO_MINT_SELF_ISSUED_PERMIT_KEY_IDS`
+  (comma-separated key ids). The demo tenant still auto-mints. A call that
+  used to auto-mint and now has no permit fails before any permit, dispatch,
+  or charge with JSON-RPC `-32003` and reason
+  `self_issued_permit_auto_mint_disabled`. Migration: send `permit_id` from
+  `POST /v1/permits`, or set one of the flags above and restart. The key
+  `allowed_tools` list is now enforced for every tenant before that mint,
+  not only for the demo tenant. An explicit `permit_id` is unchanged.
 - Audit chain: a wallet chain with stored events and no head row now reports
   `audit_chain_head_missing`, and the writer refuses to append to it. Before,
   a chain made only of pre-seq (`seq = 0`) events was excused, so deleting every

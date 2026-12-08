@@ -14,11 +14,13 @@ import re
 import uuid
 import warnings
 from contextlib import asynccontextmanager
+from copy import deepcopy
 from typing import Any, overload
 from urllib.parse import urlsplit
 
 import httpx
 
+from .actions import ActionToolBinding, action_payload_hash
 from .errors import (
     APIError,
     AuthenticationError,
@@ -32,6 +34,7 @@ from .errors import (
 from .models import (
     ACPCheckoutRequest,
     ACPCheckoutResponse,
+    ActionPermitRequest,
     EvidenceBundle,
     InvocationResult,
     Permit,
@@ -109,10 +112,13 @@ class DryRunSimulation:
         client: AgentMiddlewareClient,
         wallet_id: str,
         session_id: str | None = None,
+        initial_balance: float | None = None,
     ):
         self._client = client
         self.wallet_id = wallet_id
         self.session_id = session_id
+        # Virtual balance the server reported when the session started.
+        self.initial_balance = initial_balance
         self._charges: list[dict] = []
         self._total_cost = 0.0
         self._would_succeed = True
@@ -412,6 +418,70 @@ class AgentMiddlewareClient:
             return Permit.from_dict(payload)
         except ValueError as exc:
             raise APIError(f"invalid_permit_response: {exc}", payload=payload) from exc
+
+    async def create_action_permit(
+        self,
+        request: ActionPermitRequest,
+        *,
+        idempotency_key: str,
+    ) -> Permit:
+        """Request an action permit with a binding derived by the gateway.
+
+        This does not enable frozen live issuance or bypass issuer authority.
+        """
+        key = self._validate_idempotency_key(idempotency_key)
+        payload = await self._request_json(
+            "POST",
+            "/v1/action-permits",
+            wallet_id=request.issuer_wallet_id,
+            headers={"Idempotency-Key": key},
+            json=request.to_payload(),
+        )
+        try:
+            permit = Permit.from_dict(payload)
+            if permit.action_contract_version != 1:
+                raise ValueError("action_permit_required")
+            return permit
+        except ValueError as exc:
+            raise APIError(f"invalid_permit_response: {exc}", payload=payload) from exc
+
+    async def invoke_action(
+        self,
+        binding: ActionToolBinding,
+        arguments: dict[str, Any],
+        *,
+        wallet_id: str,
+        permit: Permit,
+        idempotency_key: str,
+    ) -> InvocationResult:
+        """Check the bound payload locally, then invoke the governed tool.
+
+        A changed payload raises ``ValueError('action_payload_mismatch')``
+        before transport. This convenience check does not verify a signature;
+        the gateway independently evaluates the permit and configured binding.
+        Reuse the same key for retries. The remote effect is deduplicated only
+        if the tool honors the forwarded key.
+        """
+        if type(permit.action_contract_version) is not int or permit.action_contract_version != 1:
+            raise ValueError("action_permit_required")
+        if (
+            permit.subject_wallet_id != wallet_id
+            or permit.action_public_tool_id != binding.public_tool_id
+            or permit.action_upstream_binding_hash != binding.upstream_binding_hash
+            or permit.action_schema_id != binding.schema_id
+            or permit.action_schema_version != binding.schema_version
+        ):
+            raise ValueError("action_binding_mismatch")
+        snapshot = deepcopy(arguments)
+        if action_payload_hash(binding, wallet_id, snapshot) != permit.action_payload_hash:
+            raise ValueError("action_payload_mismatch")
+        return await self.invoke_tool(
+            binding.public_tool_id,
+            snapshot,
+            wallet_id=wallet_id,
+            permit_id=permit.permit_id,
+            idempotency_key=idempotency_key,
+        )
 
     def _raise_mcp_error(
         self,
@@ -1003,11 +1073,13 @@ class AgentMiddlewareClient:
         response.raise_for_status()
         session_data = response.json()
         session_id = session_data.get("session_id")
+        virtual_balance = session_data.get("virtual_balance")
 
         sim = DryRunSimulation(
             client=self,
             wallet_id=wallet_id,
             session_id=session_id,
+            initial_balance=float(virtual_balance) if virtual_balance is not None else None,
         )
         sim._active = True
 

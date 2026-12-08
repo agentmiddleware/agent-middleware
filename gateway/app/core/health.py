@@ -480,50 +480,35 @@ async def _check_signing_key() -> dict[str, Any]:
     return {"status": "up", "state": "loaded"}
 
 
-# Key row states that mean this replica cannot be trusted to sign. A missing
-# row is fine (the first signature creates it); an active row is fine.
-_UNUSABLE_KEY_ROW_STATUSES: dict[str, str] = {
-    "retired": "signing_key_retired",
-    "disabled": "signing_key_disabled",
-}
-
-
 async def _configured_key_row_problem() -> str | None:
     """Read the configured key's row and name why it cannot sign, if it cannot.
 
-    Read-only: it never creates or reactivates the row, so a health probe can
-    not undo a retirement. A replica still configured with a retired or
-    disabled key id, or with key material that does not match its row, is
-    reported down, which takes it out of a readiness-gated rotation before it
-    reaches the charge. A row lookup that fails (for example the database is
-    down) is left to the postgres check rather than reported twice here.
+    Uses ``SigningKeyService.configured_key_problem``, the same rule
+    ``ensure_active_key`` signs by, so readiness and signing cannot disagree:
+    a retired row (or an active row with ``retired_at`` set), a disabled row,
+    an unknown status, or a row bound to other key material is reported down.
+    Read-only: it never creates or rewrites the row. A row lookup that fails
+    (for example the database is down) is left to the postgres check rather
+    than reported twice here.
     """
 
     try:
-        status = await get_signing_key_service().configured_key_status()
-    except SigningKeyError as exc:
-        if str(exc) == "signing_key_id_public_key_mismatch":
-            return "signing_key_id_public_key_mismatch"
-        return None
+        return await get_signing_key_service().configured_key_problem()
     except Exception:
         # Not reported down here (the postgres check owns a database outage),
         # but never silent: a failure that is not the database would otherwise
         # leave readiness "up" with no trace of why the row went unread.
         logger.warning("signing key row check raised", exc_info=True)
         return None
-    if status is None:
-        return None
-    return _UNUSABLE_KEY_ROW_STATUSES.get(status)
 
 
 async def check_signing_key_readiness() -> dict[str, Any]:
     """``/health/ready`` entry for the signing key, shared with the full report.
 
     Down when this replica's configured key cannot sign: invalid or missing key
-    material, or a key row that is retired, disabled or bound to other key
-    material. A load balancer that gates on readiness then stops sending
-    governed calls to a replica that would refuse them, or, while a retired
-    row can still be reactivated, would sign under a key the operator retired.
+    material, or a key row that is retired, disabled, in an unknown status or
+    bound to other key material. A load balancer that gates on readiness then
+    stops sending governed calls to a replica that would refuse them.
     """
     return await _run_check("signing_key", _check_signing_key)
 
@@ -595,49 +580,47 @@ async def _check_sentinel(simulation_modes: dict[str, bool]) -> dict[str, Any]:
     return {"status": "up"}
 
 
-async def gather_dependency_report() -> dict[str, Any]:
+async def gather_dependency_report(
+    only: frozenset[str] | None = None,
+) -> dict[str, Any]:
     """
-    Run every dependency check in parallel and return a consolidated report.
+    Run the dependency checks in parallel and return a consolidated report.
 
     Overall status degrades to ``degraded`` if any required dependency
     returns ``down``. ``not_configured`` and ``not_used`` are both
     considered healthy.
+
+    ``only`` limits the probes that are started to the named dependencies and
+    the report to their entries. A probe that is not named is never started,
+    so it makes no outbound call. The unauthenticated route passes
+    ``PUBLIC_DEPENDENCY_KEYS`` when proof surfaces are unmounted: it would
+    discard the other verdicts, so probing Stripe, the LLM provider, the MQTT
+    broker or Sentinel there is outbound work and latency that an anonymous
+    caller could trigger for nothing. ``None`` runs every probe.
     """
     settings = get_settings()
     sim_modes = get_simulation_modes()
 
-    (
-        postgres,
-        redis_res,
-        mqtt,
-        stripe_res,
-        llm,
-        upstream_mcp,
-        signing_key,
-        sentinel,
-    ) = await asyncio.gather(
-        _run_check("postgres", _check_postgres),
-        _run_check("redis", _check_redis),
-        _run_check("mqtt", lambda: _check_mqtt(sim_modes)),
-        _run_check("stripe", _check_stripe),
-        _run_check("llm", lambda: _check_llm(sim_modes)),
-        _run_check("upstream_mcp", _check_upstream_mcp),
-        _run_check("signing_key", _check_signing_key),
-        _run_check("sentinel", lambda: _check_sentinel(sim_modes)),
+    # Declaration order is the order of the keys in the report.
+    probes: dict[str, Callable[[], Awaitable[dict[str, Any]]]] = {
+        "postgres": _check_postgres,
+        "redis": _check_redis,
+        "mqtt": lambda: _check_mqtt(sim_modes),
+        "stripe": _check_stripe,
+        "llm": lambda: _check_llm(sim_modes),
+        "upstream_mcp": _check_upstream_mcp,
+        "signing_key": _check_signing_key,
+        "sentinel": lambda: _check_sentinel(sim_modes),
+    }
+    selected = [name for name in probes if only is None or name in only]
+    results = await asyncio.gather(
+        *(_run_check(name, probes[name]) for name in selected)
     )
-
-    dependencies = {
-        "postgres": postgres,
-        "redis": redis_res,
+    dependencies = dict(zip(selected, results, strict=True))
+    if "mqtt" in dependencies:
         # The full report is served unauthenticated wherever proof surfaces
         # are mounted, so the broker address is projected out here too.
-        "mqtt": _public_mqtt_probe(mqtt),
-        "stripe": stripe_res,
-        "llm": llm,
-        "upstream_mcp": upstream_mcp,
-        "signing_key": signing_key,
-        "sentinel": sentinel,
-    }
+        dependencies["mqtt"] = _public_mqtt_probe(dependencies["mqtt"])
 
     unhealthy = [
         name for name, r in dependencies.items() if r.get("status") not in _OK_STATUSES

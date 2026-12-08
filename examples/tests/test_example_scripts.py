@@ -9,11 +9,15 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import json
 import os
+import subprocess
 import sys
+from decimal import Decimal
 from pathlib import Path
 
 import dry_run_example
+import httpx
 import mcp_tool_example
 import one_tool_call
 import pytest
@@ -134,28 +138,111 @@ def test_retry_tool_error_returns_nonzero(
     assert asyncio.run(call_with_retry.main()) == 1
 
 
-def test_one_tool_call_runs_without_error(
-    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The one_tool_call example must complete successfully and print expected output."""
-    # Isolate env changes and clear cached settings after the example runs
-    import sys
-    from importlib import reload
+def _status_error(status: int) -> httpx.HTTPStatusError:
+    request = httpx.Request("POST", "http://127.0.0.1:9/v1/billing/wallets/sponsor")
+    return httpx.HTTPStatusError(
+        "error", request=request, response=httpx.Response(status, request=request)
+    )
 
-    original_env = dict(os.environ)
-    
-    try:
-        assert asyncio.run(one_tool_call.main()) == 0
-        out = capsys.readouterr().out
-        # Verify the output format matches the documented example exactly
-        assert "Receipt ID: rcpt-" in out
-        assert "Tool: partner.notes.write\n" in out
-        assert "Outcome: success\n" in out
-        assert "Credits charged: 2.00000000\n" in out
-        assert "Verification: valid\n" in out
-    finally:
-        # Restore environment and clear gateway module cache
-        os.environ.clear()
-        os.environ.update(original_env)
-        if "app.config" in sys.modules:
-            reload(sys.modules["app.config"])
+
+def test_dry_run_403_names_the_admin_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Issue #361: a wallet-scoped key gets 403; say which key the script needs."""
+    hints = " ".join(dry_run_example._failure_hints(_status_error(403)))
+    assert "bootstrap admin key" in hints
+    assert "VALID_API_KEYS" in hints
+    assert "localhost:8000" not in hints
+
+
+def test_dry_run_connection_hint_uses_configured_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(dry_run_example, "API_URL", "http://127.0.0.1:9")
+    hints = " ".join(dry_run_example._failure_hints(httpx.ConnectError("refused")))
+    assert "http://127.0.0.1:9" in hints
+    assert "localhost:8000" not in hints
+    not_found = " ".join(dry_run_example._failure_hints(_status_error(404)))
+    assert "ENABLE_PROOF_SURFACES=true" in not_found
+    assert "http://127.0.0.1:9" in not_found
+
+
+def test_dry_run_prints_server_initial_balance() -> None:
+    source = Path(dry_run_example.__file__).read_text()
+    assert "Initial virtual balance: {sim.initial_balance}" in source
+
+
+def test_one_tool_call_runs_without_error() -> None:
+    """Isolate gateway settings and singleton services from other example fixtures."""
+    completed = subprocess.run(
+        [sys.executable, one_tool_call.__file__],
+        cwd=_REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    out = completed.stdout
+    assert "Receipt ID: rcpt-" in out
+    assert "Tool: partner.notes.write\n" in out
+    assert "Outcome: success\n" in out
+    assert "Credits charged: 2.00000000\n" in out
+    assert "Verification: valid\n" in out
+
+
+def test_serve_awaits_the_async_server_inside_the_running_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #359: --serve runs under asyncio.run, so it must not call asyncio.run again."""
+    import b2a_sdk.mcp
+
+    calls: list[dict[str, object]] = []
+
+    async def fake_serve_async(**kwargs: object) -> None:
+        asyncio.get_running_loop()
+        calls.append(kwargs)
+
+    def nested_serve(**kwargs: object) -> None:
+        asyncio.run(fake_serve_async(**kwargs))
+
+    monkeypatch.setenv("B2A_API_URL", "http://127.0.0.1:9")
+    monkeypatch.setattr(b2a_sdk.mcp, "serve_async", fake_serve_async)
+    monkeypatch.setattr(b2a_sdk.mcp, "serve", nested_serve)
+
+    asyncio.run(mcp_tool_example.main_serve())
+
+    assert calls == [{"transport": "stdio", "api_url": "http://127.0.0.1:9"}]
+
+
+def test_typed_action_fixture_runs_without_network() -> None:
+    """Run the real fixture in isolation and reject any attempted socket connection."""
+    script = _REPO_ROOT / "examples" / "typed-action" / "demo.py"
+    runner = """
+import runpy
+import socket
+import sys
+
+def reject_network(*args, **kwargs):
+    raise AssertionError("typed action fixture attempted network access")
+
+socket.create_connection = reject_network
+socket.socket.connect = reject_network
+socket.socket.connect_ex = reject_network
+runpy.run_path(sys.argv[1], run_name="__main__")
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", runner, str(script)],
+        cwd=_REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    result = json.loads(completed.stdout.strip().splitlines()[-1])
+    assert result["receipt_id"]
+    assert result["receipt_id"] == result["retry_receipt_id"]
+    assert result["sdk_refusal"] == "action_payload_mismatch"
+    assert result["gateway_refusal"] == "action_payload_mismatch"
+    assert result["dispatch_count"] == 1
+    assert Decimal(result["credits_charged"]) == Decimal(result["configured_cost"])
+    assert f"Receipt ID: {result['receipt_id']}" in completed.stdout

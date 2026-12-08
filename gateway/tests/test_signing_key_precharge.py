@@ -1,7 +1,7 @@
 """A replica whose signing key cannot sign refuses before it charges.
 
-Every governed outcome past the charge needs a signed audit event and a signed
-receipt. When the configured key cannot sign (its row is disabled, retired or
+Every governed outcome past the charge needs a signed audit event and a
+receipt ID. When the configured key cannot sign (its row is disabled, retired or
 bound to other key material) the old order was: reserve, charge, run the tool,
 then fail to sign. The wallet was debited and the tool had run, but nothing
 recorded either, and the idempotency record stayed in progress for manual
@@ -322,7 +322,7 @@ async def test_health_logs_a_key_row_read_that_fails(
     async def broken(self: SigningKeyService) -> None:
         raise RuntimeError("row read failed")
 
-    monkeypatch.setattr(SigningKeyService, "configured_key_status", broken)
+    monkeypatch.setattr(SigningKeyService, "configured_key_problem", broken)
     with caplog.at_level("WARNING", logger="app.core.health"):
         report = await gather_dependency_report()
 
@@ -393,6 +393,42 @@ async def test_standard_mcp_refuses_before_the_mint_and_the_charge(
     assert again.status_code == 200, again.text
     assert "error" not in again.json(), again.text
     assert echo_tool["count"] == 1
+
+
+@pytest.mark.anyio
+async def test_a_replica_left_on_a_retired_key_refuses_before_the_charge(
+    client: AsyncClient, clean_database: None, echo_tool
+) -> None:
+    """After a rotation, a replica still on the old key id charges nothing.
+
+    A retired key refuses to sign (``signing_key_retired``), and the entry
+    check turns that into the same retryable ``signing_key_unavailable``
+    before any reservation or debit, so the caller retries on a redeployed
+    replica instead of paying for a call this one cannot receipt.
+    """
+    case = await _setup(client, suffix="retired")
+    ctx = case["ctx"]
+    wallet_id = ctx["agent_wallet_id"]
+    body = _jsonrpc_body(
+        wallet_id=wallet_id,
+        permit_id=case["permit"]["permit_id"],
+        key="signing-precharge-retired",
+    )
+    debits_before = await _debits(wallet_id)
+    await get_signing_key_service().retire_key_metadata(case["key_id"])
+
+    with pytest.raises(SigningKeyUnavailableError) as raised:
+        await get_signing_key_service().assert_ready_to_sign()
+    assert raised.value.cause == "signing_key_retired"
+
+    resp = await client.post("/mcp/messages", json=body, headers=ctx["agent_headers"])
+
+    error = resp.json()["error"]
+    assert error["code"] == -32005, error
+    assert error["message"] == "signing_key_unavailable", error
+    assert await _debits(wallet_id) == debits_before
+    assert echo_tool["count"] == 0
+    assert (await _key_row(case["key_id"])).status == "retired"
 
 
 @pytest.mark.anyio
@@ -474,3 +510,44 @@ async def test_the_refusal_logs_its_underlying_reason_once(
     assert len(lines) == 1, lines
     assert "cause=signing_key_disabled" in lines[0]
     assert key.key_id in lines[0]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("edit", "error"),
+    [
+        ({"retired_at_from_activated": True}, "signing_key_retired"),
+        ({"status": "suspended"}, "signing_key_status_invalid"),
+    ],
+)
+async def test_health_agrees_with_signing_on_edge_rows(
+    client: AsyncClient, clean_database: None, edit: dict[str, Any], error: str
+) -> None:
+    """Readiness reports down exactly where ``ensure_active_key`` refuses.
+
+    An active row with ``retired_at`` set, and a status that is none of
+    active, retired or disabled, both refuse to sign; health used to report
+    both ``up`` because it only matched the status names.
+    """
+    service = get_signing_key_service()
+    key = await service.ensure_active_key()
+    async with get_session_factory()() as session:
+        row = await session.get(SigningKeyModel, key.key_id)
+        assert row is not None
+        if edit.get("retired_at_from_activated"):
+            row.retired_at = row.activated_at
+        if "status" in edit:
+            row.status = edit["status"]
+        session.add(row)
+        await session.commit()
+
+    with pytest.raises(SigningKeyUnavailableError) as raised:
+        await service.assert_ready_to_sign()
+    assert raised.value.cause == error
+
+    report = await gather_dependency_report()
+    assert report["dependencies"]["signing_key"]["status"] == "down"
+    assert report["dependencies"]["signing_key"]["error"] == error
+    ready = await client.get("/health/ready")
+    assert ready.status_code == 503, ready.text
+    assert ready.json()["checks"]["signing_key"]["error"] == error

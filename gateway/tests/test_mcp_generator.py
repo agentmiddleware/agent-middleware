@@ -818,7 +818,7 @@ class TestMcpInvokeRoute:
 
             assert response.status_code == 200
             payload = response.json()
-            assert payload["error"]["code"] == -32603
+            assert payload["error"]["code"] == -32006
             assert payload["error"]["message"] == "tool_execution_failed"
             assert "boom" not in payload["error"]["message"]
             assert "boom" not in response.text
@@ -893,7 +893,7 @@ class TestMcpInvokeRoute:
 
             assert response.status_code == 200
             payload = response.json()
-            assert payload["error"]["code"] == -32603
+            assert payload["error"]["code"] == -32006
             # The tool's own text mimics a refusal code; the wrapped failure
             # is classified by type, so the mimic must not select the message.
             assert payload["error"]["message"] == "tool_execution_failed"
@@ -969,7 +969,7 @@ class TestMcpInvokeRoute:
 
     @pytest.mark.anyio
     async def test_messages_tools_call_reports_refund_failure(
-        self, clean_database, monkeypatch
+        self, clean_database, monkeypatch, caplog
     ):
         registry = get_service_registry()
 
@@ -1041,8 +1041,15 @@ class TestMcpInvokeRoute:
             audit_events = audit_resp.json()["events"]
             assert len(audit_events) == 1
             assert audit_events[0]["ok"] is False
-            assert "refund_failed:refund down" in audit_events[0]["error"]
-            assert "tool_error:tool exploded" in audit_events[0]["error"]
+            # The wallet's key reads this event: it carries the stable code,
+            # and the refund store's and the tool's text stay in the log.
+            assert audit_events[0]["error"] == "refund_failed"
+            assert "refund down" not in audit_resp.text
+            assert "tool exploded" not in audit_resp.text
+            logged = [r.getMessage() for r in caplog.records]
+            assert any(
+                "refund down" in line and "tool exploded" in line for line in logged
+            )
 
             assert ledger_resp.status_code == 200
             tool_entries = [

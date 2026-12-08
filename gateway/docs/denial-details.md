@@ -221,22 +221,28 @@ or Sentinel recovers.
 |-------------|---------|-------------|
 | `upstream_prepare_failed` | Atomic authorization/dispatch preparation failed before an upstream call could start. | Repair the gateway or database preparation failure, then retry with a new idempotency key. |
 | `upstream_pre_dispatch_failed` | Charging or checkpointing failed before confirmed upstream dispatch; any discovered debit was refunded. | Fix the gateway or upstream configuration, then retry with a new idempotency key. |
-| `upstream_returned_error` | The upstream MCP server returned a tool error and the debit was refunded. | Inspect the adjacent upstream result, fix the request or server, then retry with a new key. |
+| `upstream_returned_error` | The upstream MCP server returned a tool error and the debit was refunded. | Inspect the adjacent upstream result (`error.data.upstream_result` on the JSON-RPC routes; the REST invoke route does not return it), fix the request or server, then retry with a new key. |
 | `response_rejected` | The upstream response was invalid or too large to retain; the dispatch occurred and the charge is retained. | Inspect dispatch/audit context and fix the response contract or size limit; do not retry automatically. |
 | `delivery_uncertain` | Dispatch may have occurred, but the terminal result is unknown; the charge is retained. | Reconcile with the upstream invocation ID before considering any retry. |
 | `tool_execution_failed` | A local registered tool raised and the debit was refunded. | Fix the tool or arguments, then retry with a new idempotency key. |
 | `refund_failed` | The tool/dispatch failed and its debit could not be refunded; an operator work item is pending. | Do not retry the action; complete and verify refund reconciliation first. |
 | `failed_refunded` | Reconciliation finalized a stale prepared or otherwise confirmed failure and compensated any debit. | Inspect adjacent dispatch error/audit context for the underlying cause; use a new key only for an intentional retry. |
 
-For `refund_failed`, the API error is the bare code `refund_failed` on
-`POST /mcp`, `POST /mcp/messages` and the REST invoke route, on the first
-call and on every replay. The tool's own error, the upstream error code,
-the refund store's text and the audit store's text are not part of that
-error. They stay server-side: in the linked audit event where one was
-written, and otherwise in the server log. A caller that can read the
-wallet's audit events can read that event's `error` field. The portable
-receipt signs only the stable `refund_failed` reason; refund
+For a governed `refund_failed`, the API error is the bare code `refund_failed`
+on `POST /mcp`, `POST /mcp/messages` and the REST invoke route, on the first
+call and on every replay. The tool's own error, the upstream error code, and
+the refund and audit stores' text are not part of that error. The local-tool
+audit event stores only the stable code; an upstream audit event can include
+the upstream reason. A caller that can read the wallet's audit events can read
+their `error` fields. The stores' diagnostic text remains in the server log.
+When signed, the portable receipt carries only the stable `refund_failed`
+reason; refund
 reconciliation state remains adjacent API/audit context.
+
+`error.data.upstream_result` is sent by `POST /mcp` and `POST /mcp/messages`
+when the gateway holds the upstream payload for the failed call. `POST
+/mcp/tools/{service_id}/invoke` omits it and answers an allowlist of
+`error.data` keys only.
 
 ### Retryable reservation contention
 

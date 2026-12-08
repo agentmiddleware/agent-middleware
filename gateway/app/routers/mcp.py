@@ -3110,21 +3110,22 @@ async def _execute_registered_tool_inner(
                 caller=CallerIdentity.for_wallet(wallet_id),
             )
         except Exception as refund_exc:
-            # Two reasons. The diagnostic one carries the refund store's (and,
-            # below, the audit store's) own text and goes to the server log
-            # and the audit event. The other names the tool's error but never
-            # infrastructure text, matching the upstream-dispatch shape.
-            # Neither reaches a client whole. On a governed call (permit and
-            # idempotency key) the second is stored for replay, every route
-            # answers the bare ``refund_failed`` code, and the receipt signs
-            # that code alone. Without one, the diagnostic reason is raised
-            # to the route's catch-all, which answers ``internal_error``.
+            # The diagnostic reason carries the refund store's and, below, the
+            # audit store's text to the server log. The other reason names the
+            # tool's error but not infrastructure text and is stored for replay
+            # on a governed call. Routes answer the bare ``refund_failed`` code
+            # and a signed receipt carries that code alone. The audit event
+            # stores only the fixed code because the wallet's key can read it
+            # and its signed error cannot be redacted. Without a governed call,
+            # the diagnostic reason reaches the route's catch-all, which logs
+            # it under a correlation id and answers ``internal_error``.
             diagnostic_error = f"refund_failed:{refund_exc}; tool_error:{exc}"
             error = f"refund_failed; tool_error:{exc}"
             logger.error(
-                "Failed to refund MCP charge %s after tool error: %s",
+                "Failed to refund MCP charge %s after tool error: %s; tool error: %s",
                 charge_result.entry_id,
-                refund_exc,
+                _sanitize_log_message(refund_exc),
+                _sanitize_log_message(exc),
             )
             audit_event = None
             try:
@@ -3134,7 +3135,7 @@ async def _execute_registered_tool_inner(
                     endpoint=endpoint,
                     transport=transport,
                     ok=False,
-                    error=diagnostic_error,
+                    error="refund_failed",
                     extra_metadata={
                         **policy_metadata,
                         **_trust_metadata(
@@ -3190,7 +3191,18 @@ async def _execute_registered_tool_inner(
                         ok=False,
                         error="refund_failed",
                         metadata={
-                            "receipt_id": receipt_payload["receipt_id"],
+                            "receipt_id": (
+                                receipt_payload["receipt_id"]
+                                if receipt_payload is not None
+                                else None
+                            ),
+                            # Only an unsigned receipt adds a key, so the
+                            # signed case keeps its existing audit shape.
+                            **(
+                                {"receipt_status": "unsigned"}
+                                if receipt_payload is None
+                                else {}
+                            ),
                             "permit_id": permit_model.permit_id,
                             "ledger_entry_id": charge_result.entry_id,
                             "credits": str(credits_charged),
@@ -3858,6 +3870,14 @@ async def _raise_refunded_upstream_failure(
             ledger_entry_id=ledger_entry_id,
         )
     except Exception as refund_exc:
+        # The text that travels names only the upstream reason. The refund
+        # store's own error is kept in the server log, as it is for a local
+        # tool, so an operator can see why the refund did not complete.
+        logger.error(
+            "Failed to refund upstream MCP charge %s after upstream error: %s",
+            ledger_entry_id,
+            _sanitize_log_message(refund_exc),
+        )
         error = f"refund_failed; upstream_error:{reason}"
         audit_event = await _audit_mcp_invocation(
             effects_committed=True,
@@ -4547,8 +4567,13 @@ async def _finalize_unrefunded_failure(
     response_hash_override: str | None = None,
     approval_id: str | None = None,
     counterparty: str | None = None,
-) -> tuple[dict[str, Any], dict[str, Any]]:
+) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     """Persist the signed failure and its exact-once operator work item.
+
+    The receipt payload is ``None`` when the receipt could not be signed (the
+    signing key became unusable after the call was admitted). The work item is
+    recorded all the same, marked ``receipt_status: unsigned``, and a replica
+    whose key can sign signs the receipt later.
 
     Both call sites reach here having already charged the caller, run the tool
     and failed the refund, so this is unconditionally a post-effects site --
@@ -4591,6 +4616,13 @@ async def _finalize_unrefunded_failure(
         # losses at the other post-effects sites, and it still may not be
         # called retryable: the charge stands and the tool already ran.
         raise _receipt_contention_after_effects() from exc
+    if receipt is None:
+        logger.error(
+            "mcp_refund_reconciliation_receipt_unsigned ledger_entry_id=%s wallet_id=%s",
+            ledger_entry_id,
+            wallet_id,
+        )
+        return None, reconciliation
     receipt_payload = _receipt_response_payload(receipt)
     return receipt_payload, reconciliation
 
@@ -5242,7 +5274,10 @@ _INVOKE_PUBLIC_REASONS: frozenset[str] = frozenset(
     }
 )
 # extra_data keys a GovernedToolError may expose on this route. upstream_result
-# is the raw upstream payload and stays server-side.
+# is the raw upstream payload and stays server-side here. POST /mcp and
+# POST /mcp/messages send extra_data whole, so their error.data can carry it;
+# this route answers an allowlist only. The difference is documented in
+# docs/denial-details.md.
 _INVOKE_PUBLIC_EXTRA_KEYS: tuple[str, ...] = (
     "dispatch",
     "refund_reconciliation",

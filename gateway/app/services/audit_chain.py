@@ -170,7 +170,7 @@ async def sign_audit_model(model: ControlPlaneAuditEventModel) -> None:
     async with factory() as session:
         result = await session.execute(
             select(ControlPlaneAuditEventModel)
-            .where(_chain_wallet_filter(model.wallet_id))
+            .where(_chain_wallet_filter(model.wallet_id), _chain_link_clause())
             .order_by(
                 desc(cast(ColumnElement[Any], ControlPlaneAuditEventModel.seq)),
                 desc(cast(ColumnElement[Any], ControlPlaneAuditEventModel.created_at)),
@@ -216,6 +216,116 @@ class AuditChainContendedError(RuntimeError):
     reason = "audit_chain_head_contention"
 
 
+_AUDIT_INTENT_FIELDS = (
+    "event_id",
+    "created_at",
+    "event",
+    "wallet_id",
+    "tool",
+    "endpoint",
+    "auth_source",
+    "key_id",
+    "policy_decision_id",
+    "request_id",
+    "ok",
+    "error",
+    "metadata_json",
+)
+
+
+def _intent_matches(
+    existing: ControlPlaneAuditEventModel,
+    intended: ControlPlaneAuditEventModel,
+) -> bool:
+    return all(
+        getattr(existing, field) == getattr(intended, field)
+        for field in _AUDIT_INTENT_FIELDS
+    )
+
+
+# Distinct from a signed audit payload. A legacy genesis body also omits
+# seq and stores previous_hash None, so hashing that body alone would accept
+# a genesis row whose signature and chain hash had been cleared.
+_UNSIGNED_AUDIT_DOMAIN = "amw.control_plane_audit.unsigned.v1"
+
+
+def unsigned_audit_commitment(event: ControlPlaneAuditEventModel) -> str:
+    """Hash the event body with no chain link and no sequence.
+
+    A replica that cannot sign stores this commitment. Later signing checks
+    it before the event joins the chain, so an edited body is not signed.
+    The domain keeps the hash off the signed-payload space: a legacy genesis
+    payload is the same body, and must not verify as this commitment.
+    """
+    return sha256_hex(
+        {
+            "domain": _UNSIGNED_AUDIT_DOMAIN,
+            "payload": audit_payload(
+                event_id=event.event_id,
+                created_at=event.created_at,
+                event=event.event,
+                wallet_id=event.wallet_id,
+                tool=event.tool,
+                endpoint=event.endpoint,
+                auth_source=event.auth_source,
+                key_id=event.key_id,
+                policy_decision_id=event.policy_decision_id,
+                request_id=event.request_id,
+                ok=event.ok,
+                error=event.error,
+                metadata_json=event.metadata_json,
+                previous_hash=None,
+                seq=None,
+            ),
+        }
+    )
+
+
+def _chain_link_clause() -> ColumnElement[bool]:
+    """Rows that already carry a chain link.
+
+    An unsigned commitment stores seq 0 and empty link fields. Selecting
+    one as the predecessor signs the next event with no previous hash.
+    A damaged legacy genesis shares that empty shape and is not a
+    predecessor either. Its payload hash does not match the unsigned
+    domain, so verification still reports it.
+    """
+    model = ControlPlaneAuditEventModel
+    signature_col = cast(ColumnElement[Any], model.signature)
+    signature_key_col = cast(ColumnElement[Any], model.signature_key_id)
+    chain_hash_col = cast(ColumnElement[Any], model.chain_hash)
+    previous_hash_col = cast(ColumnElement[Any], model.previous_hash)
+    return cast(
+        ColumnElement[bool],
+        or_(
+            cast(ColumnElement[bool], model.seq != 0),
+            cast(ColumnElement[bool], signature_col.is_not(None)),
+            cast(ColumnElement[bool], signature_key_col.is_not(None)),
+            cast(ColumnElement[bool], chain_hash_col.is_not(None)),
+            cast(ColumnElement[bool], previous_hash_col.is_not(None)),
+        ),
+    )
+
+
+def is_pending_unsigned_audit_event(event: ControlPlaneAuditEventModel) -> bool:
+    """True when the row is a durable unsigned event waiting to be signed.
+
+    Chain verification skips this shape. Clearing the signature of a signed
+    row does not match this commitment, including a legacy genesis whose
+    body otherwise looks unsigned, so that row stays a defect.
+    """
+    if (
+        event.seq != 0
+        or event.signature is not None
+        or event.signature_key_id is not None
+        or event.chain_hash is not None
+        or event.previous_hash is not None
+        or not event.payload_hash
+    ):
+        return False
+    return event.payload_hash == unsigned_audit_commitment(event)
+
+
 def _assert_same_audit_intent(
     existing: ControlPlaneAuditEventModel,
     intended: ControlPlaneAuditEventModel,
@@ -226,24 +336,7 @@ def _assert_same_audit_intent(
     are deliberately excluded from the caller intent comparison. Their hashes
     are still checked below before the persisted event is returned.
     """
-    intent_fields = (
-        "event_id",
-        "created_at",
-        "event",
-        "wallet_id",
-        "tool",
-        "endpoint",
-        "auth_source",
-        "key_id",
-        "policy_decision_id",
-        "request_id",
-        "ok",
-        "error",
-        "metadata_json",
-    )
-    if any(
-        getattr(existing, field) != getattr(intended, field) for field in intent_fields
-    ):
+    if not _intent_matches(existing, intended):
         raise AuditEventConflictError("audit_event_id_conflict")
 
     if (
@@ -305,9 +398,19 @@ async def append_chained_audit_event(
                     ControlPlaneAuditEventModel,
                     model.event_id,
                 )
+                target = model
                 if existing is not None:
-                    _assert_same_audit_intent(existing, model)
-                    return existing
+                    if is_pending_unsigned_audit_event(existing):
+                        # Same event id, still unsigned: sign this row in
+                        # place. Inserting another row would collide, and
+                        # returning it unsigned would drop the signature the
+                        # caller can produce now.
+                        if not _intent_matches(existing, model):
+                            raise AuditEventConflictError("audit_event_id_conflict")
+                        target = existing
+                    else:
+                        _assert_same_audit_intent(existing, model)
+                        return existing
 
                 row = (
                     await session.execute(
@@ -327,46 +430,29 @@ async def append_chained_audit_event(
                 if row is None:
                     # No head does not mean an empty chain. A genesis signed
                     # over rows that are already stored splits the hash links.
-                    terminal = (
+                    existing_rows = (
                         await session.execute(
-                            select(
-                                cast(Any, ControlPlaneAuditEventModel.seq),
-                                cast(Any, ControlPlaneAuditEventModel.chain_hash),
+                            select(ControlPlaneAuditEventModel).where(
+                                _chain_wallet_filter(model.wallet_id)
                             )
-                            .where(_chain_wallet_filter(model.wallet_id))
-                            .order_by(
-                                desc(
-                                    cast(
-                                        ColumnElement[Any],
-                                        ControlPlaneAuditEventModel.seq,
-                                    )
-                                ),
-                                desc(
-                                    cast(
-                                        ColumnElement[Any],
-                                        ControlPlaneAuditEventModel.created_at,
-                                    )
-                                ),
-                            )
-                            .limit(1)
                         )
-                    ).first()
-                    if terminal is not None:
+                    ).scalars()
+                    if any(
+                        not is_pending_unsigned_audit_event(existing)
+                        for existing in existing_rows
+                    ):
                         # A first writer may have committed between the head
                         # and event reads. Only that race warrants a retry.
                         if await session.get(AuditChainHeadModel, wallet_key):
                             raise _HeadConflict()
-                        if terminal[0] != 0:
-                            # A seq-signed row exists, so a head was written
-                            # and has since gone. Refuse rather than guess.
-                            raise AuditChainHeadMissingError("audit_chain_head_missing")
-                        # Every stored row predates seq (migration 017 set
-                        # them to 0) and no head was ever written. Continue
-                        # the legacy chain from its terminal link at seq 1,
-                        # which verification accepts after a legacy run.
-                        previous_hash = terminal[1]
-                model.seq = observed_seq + 1
-                _sign_with_previous(model, previous_hash, signing_key_id=key.key_id)
+                        # Rows exist but the head is gone. Migration 058 gives
+                        # every pre-seq chain a head, so a head-less chain is
+                        # a deleted head whether its rows are seq-signed or
+                        # not. Refuse rather than guess and re-anchor a chain
+                        # whose tail may have been removed.
+                        raise AuditChainHeadMissingError("audit_chain_head_missing")
+                target.seq = observed_seq + 1
+                _sign_with_previous(target, previous_hash, signing_key_id=key.key_id)
                 now = utc_now()
                 if row is None:
                     # First event for this wallet; a unique PK collision means a
@@ -374,8 +460,8 @@ async def append_chained_audit_event(
                     session.add(
                         AuditChainHeadModel(
                             wallet_key=wallet_key,
-                            last_seq=model.seq,
-                            last_chain_hash=model.chain_hash,
+                            last_seq=target.seq,
+                            last_chain_hash=target.chain_hash,
                             updated_at=now,
                         )
                     )
@@ -399,16 +485,16 @@ async def append_chained_audit_event(
                                 ),
                             )
                             .values(
-                                last_seq=model.seq,
-                                last_chain_hash=model.chain_hash,
+                                last_seq=target.seq,
+                                last_chain_hash=target.chain_hash,
                                 updated_at=now,
                             )
                         ),
                     )
                     if result.rowcount == 0:
                         raise _HeadConflict()
-                session.add(model)
-            return model
+                session.add(target)
+            return target
         except (_HeadConflict, IntegrityError, OperationalError) as exc:
             # Classify before spending any of the budget. A fault no retry could
             # clear -- `no such table`, a disconnected pool -- used to burn all
@@ -441,6 +527,92 @@ async def append_chained_audit_event(
     # `raise RuntimeError("audit_chain_head_contention")` that stood here, which
     # advertised a reason code no caller could ever actually receive.
     raise AssertionError("audit_chain_retry_budget_invalid")
+
+
+def _clone_audit_intent(
+    source: ControlPlaneAuditEventModel,
+) -> ControlPlaneAuditEventModel:
+    """Copy the caller intent without chain fields from a possibly half-signed row."""
+    return ControlPlaneAuditEventModel(
+        event_id=source.event_id,
+        created_at=source.created_at,
+        event=source.event,
+        wallet_id=source.wallet_id,
+        tool=source.tool,
+        endpoint=source.endpoint,
+        auth_source=source.auth_source,
+        key_id=source.key_id,
+        policy_decision_id=source.policy_decision_id,
+        request_id=source.request_id,
+        ok=source.ok,
+        error=source.error,
+        metadata_json=source.metadata_json,
+        seq=0,
+    )
+
+
+async def persist_unsigned_audit_event(
+    source: ControlPlaneAuditEventModel,
+) -> ControlPlaneAuditEventModel:
+    """Store ``source`` without a signature so a later signer can append it.
+
+    The row is not a chain link. Verification ignores it until
+    :func:`sign_pending_audit_events` (or another append of the same event
+    id) signs it onto the wallet head.
+    """
+    stored = _clone_audit_intent(source)
+    stored.payload_hash = unsigned_audit_commitment(stored)
+    factory = get_session_factory()
+    async with factory() as session:
+        async with session.begin():
+            existing = await session.get(ControlPlaneAuditEventModel, stored.event_id)
+            if existing is not None:
+                if is_pending_unsigned_audit_event(existing) and _intent_matches(
+                    existing, stored
+                ):
+                    return existing
+                raise AuditEventConflictError("audit_event_id_conflict")
+            session.add(stored)
+    return stored
+
+
+async def sign_pending_audit_events(*, wallet_id: str | None = None) -> int:
+    """Sign unsigned audit events recorded while this replica could not sign.
+
+    ``wallet_id`` limits the pass to one chain. ``None`` signs every wallet.
+    A row whose stored commitment no longer matches its body is not signed.
+    """
+    factory = get_session_factory()
+    async with factory() as session:
+        signature_col = cast(ColumnElement[Any], ControlPlaneAuditEventModel.signature)
+        chain_hash_col = cast(
+            ColumnElement[Any], ControlPlaneAuditEventModel.chain_hash
+        )
+        previous_hash_col = cast(
+            ColumnElement[Any], ControlPlaneAuditEventModel.previous_hash
+        )
+        stmt = select(ControlPlaneAuditEventModel).where(
+            cast(ColumnElement[bool], ControlPlaneAuditEventModel.seq == 0),
+            cast(ColumnElement[bool], signature_col.is_(None)),
+            cast(ColumnElement[bool], chain_hash_col.is_(None)),
+            cast(ColumnElement[bool], previous_hash_col.is_(None)),
+        )
+        if wallet_id is not None:
+            stmt = stmt.where(
+                cast(
+                    ColumnElement[bool],
+                    ControlPlaneAuditEventModel.wallet_id == wallet_id,
+                )
+            )
+        rows = (await session.execute(stmt)).scalars().all()
+        pending = [row for row in rows if is_pending_unsigned_audit_event(row)]
+        # Copy intent out of this session before append opens its own.
+        clones = [_clone_audit_intent(row) for row in pending]
+    signed = 0
+    for clone in clones:
+        await append_chained_audit_event(clone)
+        signed += 1
+    return signed
 
 
 # Rows loaded by one statement while verifying. Memory is bounded by this page,
@@ -655,6 +827,16 @@ async def verify_audit_event_link(
     ``complete`` is always False, and sequence holes or a deleted tail are
     outside its scope.
     """
+    if is_pending_unsigned_audit_event(event):
+        return AuditChainVerification(
+            False,
+            1,
+            event.event_id,
+            event.event_id,
+            "audit_signature_pending",
+            event.event_id,
+            complete=False,
+        )
     chain_filter = _chain_wallet_filter(event.wallet_id)
     factory = get_session_factory()
     async with factory() as session:
@@ -666,6 +848,7 @@ async def verify_audit_event_link(
                     cast(
                         ColumnElement[bool], ControlPlaneAuditEventModel.seq < event.seq
                     ),
+                    _chain_link_clause(),
                 )
                 .order_by(
                     desc(cast(ColumnElement[Any], ControlPlaneAuditEventModel.seq)),
@@ -736,7 +919,9 @@ async def _verify_single_chain(
     # Keyset position of the last walked event: (seq, created_at, event_id).
     cursor: tuple[int, datetime, str] | None = None
     expected_seq = 1
-    first_nonzero_seq: str | None = None
+    # First event the head-missing check can name: the resume cursor event, or
+    # the first event walked. Any stored event proves the chain has a head.
+    first_evidence: str | None = None
     # Last walked event as (event_id, seq, chain_hash); seeded from the cursor.
     last_walked: tuple[str, int, str | None] | None = None
     if after_seq is not None or after_event_id is not None:
@@ -780,8 +965,7 @@ async def _verify_single_chain(
         # The cursor event is evidence for the head-missing check below. Without
         # it, deleting every later event and the head row would leave nothing to
         # walk, and a resumed verification would report a clean, complete pass.
-        if anchor_seq != 0:
-            first_nonzero_seq = anchor_id
+        first_evidence = anchor_id
 
     walked = 0
     checked = 0
@@ -838,6 +1022,10 @@ async def _verify_single_chain(
         head = rows[0][1] if rows else None
 
         for event in page:
+            # Not a chain link yet. Skipping it keeps a missing signing key
+            # from failing verification of events that are already signed.
+            if is_pending_unsigned_audit_event(event):
+                continue
             in_window = (
                 created_after is None or event.created_at >= created_after
             ) and (created_before is None or event.created_at <= created_before)
@@ -869,8 +1057,8 @@ async def _verify_single_chain(
                 if first_seq_break is None and event.seq != expected_seq:
                     first_seq_break = event.event_id
                 expected_seq = event.seq + 1
-            if first_nonzero_seq is None and event.seq != 0:
-                first_nonzero_seq = event.event_id
+            if first_evidence is None:
+                first_evidence = event.event_id
             previous_hash = event.chain_hash
             last_walked = (event.event_id, event.seq, event.chain_hash)
 
@@ -913,8 +1101,8 @@ async def _verify_single_chain(
     # deleted-tail comparison needs the end of the chain, so it runs only when
     # the walk reached it.
     if head is None:
-        if first_nonzero_seq is not None:
-            return head_level_failure("audit_chain_head_missing", first_nonzero_seq)
+        if first_evidence is not None:
+            return head_level_failure("audit_chain_head_missing", first_evidence)
     else:
         if reached_end and (
             last_walked is None

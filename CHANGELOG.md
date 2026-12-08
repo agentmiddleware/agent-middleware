@@ -17,6 +17,13 @@ This repository starts with a fresh history. Releases are listed here once tagge
   `POST /v1/permits`, or set one of the flags above and restart. The key
   `allowed_tools` list is now enforced for every tenant before that mint,
   not only for the demo tenant. An explicit `permit_id` is unchanged.
+- Audit chain: a wallet chain with stored events and no head row now reports
+  `audit_chain_head_missing`, and the writer refuses to append to it. Before,
+  a chain made only of pre-seq (`seq = 0`) events was excused, so deleting every
+  later event and the head row of such a wallet verified clean. Migration 058
+  gives each existing pre-seq chain a head row (`last_seq = 0`) so real chains
+  keep verifying and appending. See `gateway/docs/schema-058-rollout.md` for the
+  compatibility release and for what this still does not detect.
 - MCP errors: when a local tool fails and its refund also fails, the audit
   event now stores the stable `refund_failed` code. The refund store's and the
   tool's own error text stay in the server log, because the wallet's key can

@@ -75,6 +75,7 @@ jobs:
               'antigravity',
               'visual-designer',
               'product-designer',
+              'oz',
             ]);
             // Branch prefixes may include bot or non-engine names. Those
             // names must not count as reviewer engines in REVIEW: markers.

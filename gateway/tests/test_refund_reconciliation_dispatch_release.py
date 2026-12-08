@@ -491,13 +491,13 @@ async def test_release_landing_inside_the_operator_retry_is_not_repeated(
             patched.setattr(
                 reconciliation_module,
                 "get_session_factory",
-                # Statement 3 is the correlated-refund lookup: the attempt and
+                # Statement 4 is the correlated-refund lookup: the attempt and
                 # the permit are already loaded and nothing is written yet.
                 interleaving_factory(
                     get_session_factory(),
                     concurrent_dispatch_release,
                     state,
-                    fire_on=3,
+                    fire_on=4,
                 ),
             )
             resolved = await scenario.operator_retry()

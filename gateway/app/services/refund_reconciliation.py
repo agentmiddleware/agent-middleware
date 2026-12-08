@@ -6,9 +6,10 @@ import asyncio
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 import json
+import logging
 from typing import Any, Literal, cast
 
-from sqlalchemy import select, update as sa_update
+from sqlalchemy import and_, or_, select, update as sa_update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -29,11 +30,44 @@ from app.schemas.trust import RefundReconciliationItem
 from app.schemas.trust import ReceiptResponse
 from app.services.permits import get_permit_service
 from app.services.receipts import get_receipt_service
-from app.services.signing_keys import SigningKeyError, get_signing_key_service
+from app.services.signing_keys import (
+    SigningKeyError,
+    get_signing_key_service,
+    sha256_hex,
+)
+
+logger = logging.getLogger(__name__)
 
 
 RECONCILIATION_KIND = "mcp_failed_refund"
 RECONCILIATION_VERSION = 1
+
+# Top-level key of a stored response whose failed_unrefunded receipt could not
+# be signed yet. It holds the inputs a replica with a usable key needs to sign
+# that receipt later (``sign_unsigned_pending``). It is never replayed to a
+# caller: replay reads only named keys of the stored response.
+UNSIGNED_RECEIPT_KEY = "unsigned_receipt"
+UNSIGNED_RECEIPT_VERSION = 1
+
+
+def _unsigned_marker(record: IdempotencyRecordModel) -> dict[str, Any] | None:
+    """Return the unsigned-receipt marker of ``record``'s stored response."""
+    if record.response_json is None:
+        return None
+    try:
+        payload = json.loads(record.response_json)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    marker = payload.get(UNSIGNED_RECEIPT_KEY)
+    if (
+        not isinstance(marker, dict)
+        or marker.get("version") != UNSIGNED_RECEIPT_VERSION
+        or not isinstance(marker.get("inputs"), dict)
+    ):
+        return None
+    return marker
 
 
 class RefundReconciliationError(RuntimeError):
@@ -81,7 +115,7 @@ class RefundReconciliationContendedError(RuntimeError):
 
 def build_pending_refund_reconciliation(
     *,
-    receipt_id: str,
+    receipt_id: str | None,
     wallet_id: str,
     permit_id: str,
     ledger_entry_id: str,
@@ -165,7 +199,7 @@ class RefundReconciliationService:
         permit_id: str,
         key_id: str | None,
         tool_name: str,
-        request_payload: dict[str, Any],
+        request_payload: dict[str, Any] | None,
         ledger_entry_id: str,
         credits_authorized: Decimal,
         credits_charged: Decimal,
@@ -176,8 +210,23 @@ class RefundReconciliationService:
         response_payload: dict[str, Any] | None = None,
         response_hash_override: str | None = None,
         counterparty: str | None = None,
-    ) -> tuple[ReceiptResponse, dict[str, Any]]:
-        """Atomically insert the signed receipt and durable pending work item."""
+        request_hash: str | None = None,
+        _from_unsigned: bool = False,
+    ) -> tuple[ReceiptResponse | None, dict[str, Any]]:
+        """Atomically insert the receipt ID and durable pending work item.
+
+        When the receipt cannot be signed (any ``SigningKeyError`` that is not
+        the one restart reason, for example a key retired or disabled after
+        the call was admitted), the debt is still recorded: the stored
+        response carries the pending work item with ``receipt_id`` ``None``
+        and an ``unsigned_receipt`` marker holding everything needed to sign
+        the receipt later. The receipt is then ``None`` in the return value.
+        ``sign_unsigned_pending`` signs it from a replica whose key can sign,
+        through this same method with ``_from_unsigned=True``, which accepts
+        that marker as the checkpoint instead of an empty response.
+        """
+        if (request_payload is None) == (request_hash is None):
+            raise RefundReconciliationError("refund_reconciliation_request_invalid")
 
         async def validated_checkpoint(
             session: AsyncSession,
@@ -204,9 +253,19 @@ class RefundReconciliationService:
             if (
                 record is None
                 or record.ledger_entry_id != ledger_entry_id
-                or record.response_json is not None
                 or record.response_reference is not None
             ):
+                raise RefundReconciliationError(
+                    "refund_reconciliation_checkpoint_invalid"
+                )
+            # A fresh checkpoint has no stored response yet; signing an
+            # unsigned pending item later starts from its marker instead.
+            if _from_unsigned:
+                if _unsigned_marker(record) is None:
+                    raise RefundReconciliationError(
+                        "refund_reconciliation_checkpoint_invalid"
+                    )
+            elif record.response_json is not None:
                 raise RefundReconciliationError(
                     "refund_reconciliation_checkpoint_invalid"
                 )
@@ -304,6 +363,7 @@ class RefundReconciliationService:
                             key_id=key_id,
                             tool=tool_name,
                             request_payload=request_payload,
+                            request_hash=request_hash,
                             response_payload=response_payload or {"error": reason},
                             ledger_entry_id=ledger_entry_id,
                             credits_authorized=credits_authorized,
@@ -353,11 +413,318 @@ class RefundReconciliationService:
                 "signing_key_not_active"
             )
 
+        try:
+            return await run_with_write_conflict_retry(
+                attempt,
+                on_exhausted=lambda exc: RefundReconciliationContendedError(),
+                restart_on=retired_under_the_attempt,
+            )
+        except SigningKeyError as exc:
+            if _from_unsigned:
+                # Signing later on a replica that still cannot sign: leave the
+                # unsigned item in place for the next pass.
+                raise
+            effective_payload = response_payload or {"error": reason}
+            inputs: dict[str, Any] = {
+                "wallet_id": wallet_id,
+                "endpoint": endpoint,
+                "idempotency_key": idempotency_key,
+                "permit_id": permit_id,
+                "key_id": key_id,
+                "tool_name": tool_name,
+                "request_hash": (
+                    request_hash
+                    if request_hash is not None
+                    else sha256_hex(cast(dict[str, Any], request_payload))
+                ),
+                "ledger_entry_id": ledger_entry_id,
+                "credits_authorized": str(credits_authorized),
+                "credits_charged": str(credits_charged),
+                "audit_event_id": audit_event_id,
+                "reason": reason,
+                "dispatch_attempt_id": dispatch_attempt_id,
+                "approval_id": approval_id,
+                "response_payload": effective_payload,
+                "response_hash_override": response_hash_override,
+                "counterparty": counterparty,
+            }
+            reconciliation = await self._record_unsigned_pending(
+                validated_checkpoint=validated_checkpoint,
+                inputs=inputs,
+                response_hash=sha256_hex(effective_payload),
+                signing_error=str(exc),
+            )
+            return None, reconciliation
+
+    @staticmethod
+    async def _refund_landed_and_budget_released(inputs: dict[str, Any]) -> bool:
+        """Whether this charge was refunded *and* its reservation released.
+
+        Only that combination makes the unsigned item wrong to sign. A refund
+        row with the reservation still held is the lost acknowledgement case:
+        the live path refunded the charge, then failed to checkpoint it on the
+        dispatch attempt (``mark_debit_refunded``), and went down the
+        refund-failed path. Nothing else releases that reservation (the
+        dispatch sweep skips an attempt whose refund was never checkpointed
+        while its debit stands), so the item is signed as usual and the
+        operator retry, finding the refund row, releases the reservation once
+        without refunding again.
+
+        The reservation counts as released when the dispatch attempt says so.
+        Without a dispatch attempt nothing but the operator retry releases it.
+        """
+        ledger_entry_id = inputs["ledger_entry_id"]
+        factory = get_session_factory()
+        async with factory() as session:
+            refund = (
+                await session.execute(
+                    select(cast(Any, LedgerEntryModel.entry_id))
+                    .where(
+                        cast(
+                            ColumnElement[bool],
+                            LedgerEntryModel.correlation_id == ledger_entry_id,
+                        ),
+                        cast(
+                            ColumnElement[bool],
+                            LedgerEntryModel.action == "refund",
+                        ),
+                    )
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if (
+                refund is None
+                and (await session.get(LedgerEntryModel, f"refund-{ledger_entry_id}"))
+                is None
+            ):
+                return False
+            attempt_id = inputs.get("dispatch_attempt_id")
+            if not attempt_id:
+                return False
+            attempt = await session.get(McpDispatchAttemptModel, attempt_id)
+            released = attempt is not None and attempt.budget_released_at is not None
+            if not released:
+                logger.warning(
+                    "refund_reconciliation_unsigned_refund_unacknowledged",
+                    extra={
+                        "ledger_entry_id": ledger_entry_id,
+                        "dispatch_attempt_id": attempt_id,
+                    },
+                )
+            return released
+
+    async def _record_unsigned_pending(
+        self,
+        *,
+        validated_checkpoint: Any,
+        inputs: dict[str, Any],
+        response_hash: str,
+        signing_error: str,
+    ) -> dict[str, Any]:
+        """Store the pending refund without a receipt, in one transaction.
+
+        The work item names no receipt yet (``receipt_id`` ``None``) and the
+        marker beside it keeps the receipt inputs. ``response_hash`` is the hash
+        of the response payload as it was handed in, so signing later can
+        refuse a payload the JSON round trip changed instead of signing a
+        different hash. The record is completed with status 500, so a replay
+        of the same key never runs the tool again; it is refused or given
+        the stored answer (docs/failure-semantics.md).
+        """
+        factory = get_session_factory()
+
+        async def attempt() -> dict[str, Any]:
+            async with factory() as session:
+                async with session.begin():
+                    record = await validated_checkpoint(session, lock=True)
+                    reconciliation = build_pending_refund_reconciliation(
+                        receipt_id=None,
+                        wallet_id=inputs["wallet_id"],
+                        permit_id=inputs["permit_id"],
+                        ledger_entry_id=inputs["ledger_entry_id"],
+                        credits=Decimal(inputs["credits_charged"]),
+                    )
+                    reconciliation["receipt_status"] = "unsigned"
+                    record.response_json = json.dumps(
+                        {
+                            "content": [],
+                            "isError": True,
+                            "error": inputs["reason"],
+                            "receipt": None,
+                            "refund_reconciliation": reconciliation,
+                            UNSIGNED_RECEIPT_KEY: {
+                                "version": UNSIGNED_RECEIPT_VERSION,
+                                "signing_error": signing_error,
+                                "recorded_at": utc_now().isoformat(),
+                                "response_hash": response_hash,
+                                "inputs": inputs,
+                            },
+                        },
+                        default=str,
+                    )
+                    record.status_code = 500
+                    session.add(record)
+                    await session.flush()
+                    return reconciliation
+
         return await run_with_write_conflict_retry(
             attempt,
             on_exhausted=lambda exc: RefundReconciliationContendedError(),
-            restart_on=retired_under_the_attempt,
         )
+
+    @staticmethod
+    async def _unsigned_page(
+        *, after: tuple[Any, str] | None, limit: int
+    ) -> list[IdempotencyRecordModel]:
+        """One page of unsigned pending refunds, oldest first, after ``after``.
+
+        Keyset order on ``(created_at, record_id)``, so a caller that advances
+        past every record it has seen never reads the same one twice in a pass,
+        whether or not that record could be signed.
+
+        An unsigned pending refund is only ever recorded on a charged record
+        with no receipt reference (``create_pending`` validates that checkpoint
+        first), so the page asks for exactly that before it looks at the stored
+        text. The text alone is not enough: a caller chooses text that other
+        stored responses repeat, for example the tool name in a ``Tool not
+        found`` denial, which the shipped trust flags record at no charge. The
+        match is escaped because ``_`` is a LIKE wildcard.
+
+        The lower bound on ``created_at`` repeats what the keyset condition
+        already implies. It lets the database seek into the ``created_at``
+        index instead of reading it from the oldest record on every page.
+        """
+        created = cast(Any, IdempotencyRecordModel.created_at)
+        record_id = cast(Any, IdempotencyRecordModel.record_id)
+        conditions = [
+            cast(Any, IdempotencyRecordModel.response_reference).is_(None),
+            cast(Any, IdempotencyRecordModel.ledger_entry_id).is_not(None),
+            cast(Any, IdempotencyRecordModel.response_json).contains(
+                f'"{UNSIGNED_RECEIPT_KEY}"', autoescape=True
+            ),
+        ]
+        if after is not None:
+            conditions.append(created >= after[0])
+            conditions.append(
+                or_(
+                    created > after[0],
+                    and_(created == after[0], record_id > after[1]),
+                )
+            )
+        factory = get_session_factory()
+        async with factory() as session:
+            return list(
+                (
+                    await session.execute(
+                        select(IdempotencyRecordModel)
+                        .where(*conditions)
+                        .order_by(created, record_id)
+                        .limit(limit)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+
+    async def sign_unsigned_pending(self, *, limit: int = 50) -> tuple[int, int]:
+        """Sign the receipts of pending refunds recorded without one.
+
+        Runs from the periodic cleanup on every replica. A replica whose key
+        cannot sign leaves each item as it is; one whose key can sign writes
+        the ``failed_unrefunded`` receipt and turns the item into an ordinary
+        pending work item (the same shape ``create_pending`` writes when it
+        can sign), which the operator list and ``retry`` then see. Concurrent
+        signers are safe: the checkpoint is re-read under a row lock and the
+        second signer finds it already signed.
+
+        Every unsigned item is visited once per pass, in pages of ``limit``.
+        An item that is refused or cannot be signed stays unsigned and the scan
+        moves past it, so items that can never be signed (a refund that already
+        landed and was released, a payload that no longer matches its hash)
+        cannot keep newer items from being signed.
+
+        Returns ``(signed, still_unsigned)`` for the whole pass.
+        """
+        if limit < 1:
+            raise ValueError("limit must be positive")
+        signed = 0
+        still_unsigned = 0
+        after: tuple[Any, str] | None = None
+        while True:
+            records = await self._unsigned_page(after=after, limit=limit)
+            if not records:
+                break
+            after = (records[-1].created_at, records[-1].record_id)
+            for record in records:
+                marker = _unsigned_marker(record)
+                if marker is None:
+                    continue
+                inputs = dict(marker["inputs"])
+                if await self._refund_landed_and_budget_released(inputs):
+                    # The money already came back and the permit reservation was
+                    # already given back, by another path (for example a dispatch
+                    # reconciler pass that ran before it learned to leave these
+                    # items alone). A failed_unrefunded receipt would then claim a
+                    # debt that no longer exists, and the operator retry would
+                    # release the permit budget a second time. Leave it for an
+                    # operator, loudly.
+                    logger.error(
+                        "refund_reconciliation_unsigned_already_refunded",
+                        extra={
+                            "record_id": record.record_id,
+                            "ledger_entry_id": inputs["ledger_entry_id"],
+                        },
+                    )
+                    still_unsigned += 1
+                    continue
+                if sha256_hex(inputs["response_payload"]) != marker.get(
+                    "response_hash"
+                ):
+                    # The stored payload no longer hashes to what the caller's
+                    # response was; signing it would sign a different response.
+                    logger.error(
+                        "refund_reconciliation_unsigned_payload_mismatch",
+                        extra={"record_id": record.record_id},
+                    )
+                    still_unsigned += 1
+                    continue
+                try:
+                    await self.create_pending(
+                        wallet_id=inputs["wallet_id"],
+                        endpoint=inputs["endpoint"],
+                        idempotency_key=inputs["idempotency_key"],
+                        permit_id=inputs["permit_id"],
+                        key_id=inputs["key_id"],
+                        tool_name=inputs["tool_name"],
+                        request_payload=None,
+                        request_hash=inputs["request_hash"],
+                        ledger_entry_id=inputs["ledger_entry_id"],
+                        credits_authorized=Decimal(inputs["credits_authorized"]),
+                        credits_charged=Decimal(inputs["credits_charged"]),
+                        audit_event_id=inputs["audit_event_id"],
+                        reason=inputs["reason"],
+                        dispatch_attempt_id=inputs["dispatch_attempt_id"],
+                        approval_id=inputs["approval_id"],
+                        response_payload=inputs["response_payload"],
+                        response_hash_override=inputs["response_hash_override"],
+                        counterparty=inputs["counterparty"],
+                        _from_unsigned=True,
+                    )
+                except SigningKeyError:
+                    still_unsigned += 1
+                    continue
+                except (RefundReconciliationError, RefundReconciliationContendedError):
+                    # Signed concurrently by another replica, or contended: the
+                    # next pass reads it again.
+                    logger.info(
+                        "refund_reconciliation_unsigned_skipped",
+                        extra={"record_id": record.record_id},
+                        exc_info=True,
+                    )
+                    still_unsigned += 1
+                    continue
+                signed += 1
+        return signed, still_unsigned
 
     @staticmethod
     def _decode_response(record: IdempotencyRecordModel) -> dict[str, Any]:
@@ -694,26 +1061,15 @@ class RefundReconciliationService:
                     item.ledger_entry_id,
                     with_for_update=True,
                 )
-                # An upstream call's reservation belongs to its dispatch
-                # attempt, and the dispatch reconciler can give it back too.
                 # Locked before the permit, the order
-                # ``release_dispatch_budget_once`` takes them in.
-                attempt: McpDispatchAttemptModel | None = None
-                if receipt.dispatch_attempt_id is not None:
-                    attempt = await session.get(
-                        McpDispatchAttemptModel,
-                        receipt.dispatch_attempt_id,
-                        with_for_update=True,
-                    )
-                    if (
-                        attempt is None
-                        or attempt.idempotency_record_id != record.record_id
-                        or attempt.wallet_id != item.wallet_id
-                        or attempt.permit_id != item.permit_id
-                    ):
-                        raise RefundReconciliationError(
-                            "refund_reconciliation_linkage_invalid"
-                        )
+                # release_dispatch_budget_once takes them in (attempt, then
+                # permit), so this retry and the sweep cannot deadlock.
+                attempt = await self._dispatch_attempt_for_item(
+                    session,
+                    record=record,
+                    receipt=receipt,
+                    item=item,
+                )
                 permit = await session.get(
                     PermitModel,
                     item.permit_id,
@@ -782,16 +1138,22 @@ class RefundReconciliationService:
                     raise RefundReconciliationError(
                         "refund_reconciliation_state_conflict"
                     )
-                # A reservation the dispatch reconciler already gave back is
-                # not a conflict: there is nothing left to release, and
-                # refusing would keep the item pending for a refunded charge.
-                reservation_released = (
-                    attempt is not None and attempt.budget_released_at is not None
+                # A governed upstream call's reservation is keyed by its
+                # dispatch attempt, and the live path, the dispatch reconciler
+                # and the budget-only sweep all give it back through
+                # release_dispatch_budget_once, which sets budget_released_at.
+                # When one of them already did, this retry must not decrement
+                # again: that second release is what let a permit admit one
+                # call's cost past max_credits (issue #434). It also must not
+                # refuse the item as a budget conflict, or an item whose
+                # reservation is already back would stay pending for good.
+                release_reservation = (
+                    attempt is None or attempt.budget_released_at is None
                 )
                 release_credits = (
                     item.credits if attempt is None else attempt.credits_authorized
                 )
-                if not reservation_released and permit.spent_credits < release_credits:
+                if release_reservation and permit.spent_credits < release_credits:
                     raise RefundReconciliationError(
                         "refund_reconciliation_budget_conflict"
                     )
@@ -824,23 +1186,13 @@ class RefundReconciliationService:
                         correlation_id=item.ledger_entry_id,
                     )
                     session.add(refund)
-                # Release the permit reservation with a clamped relative UPDATE
-                # for the same reason: ``permits.py`` guarantees that every
-                # ``spent_credits`` write is decided by the database, and that
-                # guarantee is only as good as its weakest caller. This one sat
-                # outside that module and wrote back a value read earlier.
-                #
-                # One reservation is released at most once. For an upstream
-                # call the dispatch attempt's ``budget_released_at`` is the
-                # marker every releaser shares, so claim it here with the same
-                # guarded UPDATE as ``release_dispatch_budget_once`` and
-                # subtract only if this transaction won the claim. Without the
-                # claim this release and the dispatch reconciler's each ran
-                # once, in either order, and the permit admitted the call's
-                # cost past ``max_credits``. A local tool has no attempt and no
-                # second releaser; this work item is its only marker.
-                release_claimed = True
-                if attempt is not None:
+                if attempt is not None and release_reservation:
+                    # The same once-only gate as release_dispatch_budget_once,
+                    # in this transaction: exactly one caller can flip
+                    # budget_released_at from NULL, on every engine (FOR
+                    # UPDATE is a no-op on SQLite). Setting it here is what
+                    # stops a later sweep or reconcile from releasing this
+                    # reservation a second time.
                     released_at = utc_now()
                     claimed = await session.execute(
                         sa_update(McpDispatchAttemptModel)
@@ -857,57 +1209,47 @@ class RefundReconciliationService:
                                 ).is_(None),
                             ),
                         )
-                        .values(
-                            budget_released_at=released_at,
-                            updated_at=released_at,
-                        )
+                        .values(budget_released_at=released_at, updated_at=released_at)
                         .execution_options(synchronize_session=False)
                     )
-                    release_claimed = (cast(Any, claimed).rowcount or 0) == 1
-                if release_claimed:
-                    permit_values: dict[str, Any] = {
-                        "spent_credits": clamped_decrement(
-                            PermitModel.spent_credits, release_credits
-                        ),
-                        "updated_at": utc_now(),
-                    }
-                    permit_guards = [
-                        cast(
-                            ColumnElement[bool],
-                            PermitModel.permit_id == permit.permit_id,
+                    if (cast(Any, claimed).rowcount or 0) == 1:
+                        # Give back exactly what release_dispatch_budget_once
+                        # gives back, through the same code: the credits and,
+                        # for an attempt that never dispatched, its
+                        # max_calls_per_tool slot. Once budget_released_at is
+                        # set no other path releases this attempt, so a slot
+                        # skipped here would stay consumed for good. A
+                        # contended slot update raises and rolls the whole
+                        # retry back, claim included; the item stays pending.
+                        await get_permit_service().release_claimed_dispatch_reservation(
+                            session, attempt, now=released_at
                         )
-                    ]
-                    # Winning the claim also owns the attempt's call slot. As
-                    # in ``release_dispatch_budget_once``, a slot comes back
-                    # only for a call that never dispatched, in the same
-                    # statement, guarded on the counter this transaction read.
-                    released_counts = self._counts_without_undispatched_slot(
-                        attempt, permit
-                    )
-                    if released_counts is not None:
-                        permit_values["tool_call_counts_json"] = released_counts
-                        permit_guards.append(
+                elif release_reservation:
+                    # A local tool call has no dispatch attempt; the operator
+                    # retry is its only release. Release the permit
+                    # reservation with a clamped relative
+                    # UPDATE for the same reason: ``permits.py`` guarantees
+                    # that every ``spent_credits`` write is decided by the
+                    # database, and that guarantee is only as good as its
+                    # weakest caller. This one sat outside that module and
+                    # wrote back a value read earlier.
+                    await session.execute(
+                        sa_update(PermitModel)
+                        .where(
                             cast(
                                 ColumnElement[bool],
-                                PermitModel.tool_call_counts_json
-                                == permit.tool_call_counts_json,
+                                PermitModel.permit_id == permit.permit_id,
                             )
                         )
-                    released = await session.execute(
-                        sa_update(PermitModel)
-                        .where(*permit_guards)
-                        .values(**permit_values)
+                        .values(
+                            spent_credits=clamped_decrement(
+                                PermitModel.spent_credits, item.credits
+                            ),
+                            updated_at=utc_now(),
+                        )
                         .execution_options(synchronize_session=False)
                     )
-                    if (cast(Any, released).rowcount or 0) != 1:
-                        # The call counter moved under this transaction, which
-                        # only an engine without row locks allows. Roll back
-                        # the claim with everything else; the item stays
-                        # pending and the retry can simply be sent again.
-                        raise RefundReconciliationError(
-                            "refund_reconciliation_state_conflict"
-                        )
-                    await session.refresh(permit)
+                await session.refresh(permit)
                 resolved_at = utc_now().isoformat()
                 state = cast(dict[str, Any], payload["refund_reconciliation"])
                 state["status"] = "resolved"
@@ -925,35 +1267,51 @@ class RefundReconciliationService:
             return resolved, False
 
     @staticmethod
-    def _counts_without_undispatched_slot(
-        attempt: McpDispatchAttemptModel | None,
-        permit: PermitModel,
-    ) -> str | None:
-        """Return the permit's call counters with this attempt's slot given back.
+    async def _dispatch_attempt_for_item(
+        session: AsyncSession,
+        *,
+        record: IdempotencyRecordModel,
+        receipt: ReceiptModel,
+        item: RefundReconciliationItem,
+    ) -> McpDispatchAttemptModel | None:
+        """Lock the dispatch attempt that holds this item's reservation, if any.
 
-        ``None`` when there is no slot to return: a local tool, an attempt
-        that reserved none, one that dispatched (a dispatched call used its
-        slot even if it was later refunded), or a counter already at zero.
+        A local tool call has no dispatch attempt; its reservation is released
+        only by the operator retry, as before. A governed upstream call has
+        exactly one, bound to the same idempotency record, and the receipt
+        names it. Any disagreement between the two fails closed.
         """
+        attempt = (
+            await session.execute(
+                select(McpDispatchAttemptModel)
+                .where(
+                    cast(
+                        ColumnElement[bool],
+                        McpDispatchAttemptModel.idempotency_record_id
+                        == record.record_id,
+                    )
+                )
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if attempt is None:
+            if receipt.dispatch_attempt_id is not None:
+                raise RefundReconciliationError("refund_reconciliation_linkage_invalid")
+            return None
         if (
-            attempt is None
-            or not attempt.call_slot_reserved
-            or attempt.dispatched_at is not None
-            or not permit.tool_call_counts_json
+            (
+                receipt.dispatch_attempt_id is not None
+                and receipt.dispatch_attempt_id != attempt.attempt_id
+            )
+            or attempt.permit_id != item.permit_id
+            or attempt.wallet_id != item.wallet_id
+            or (
+                attempt.ledger_entry_id is not None
+                and attempt.ledger_entry_id != item.ledger_entry_id
+            )
         ):
-            return None
-        try:
-            counts = json.loads(permit.tool_call_counts_json)
-        except ValueError:
-            return None
-        if not isinstance(counts, dict):
-            return None
-        current = counts.get(attempt.public_tool_id)
-        # type() not isinstance(): bool subclasses int, and a malformed stored
-        # counter of ``true`` must not be treated as a decrementable number.
-        if type(current) is not int or current <= 0:
-            return None
-        return json.dumps({**counts, attempt.public_tool_id: current - 1})
+            raise RefundReconciliationError("refund_reconciliation_linkage_invalid")
+        return attempt
 
     async def _apply_refund(
         self,

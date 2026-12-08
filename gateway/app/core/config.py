@@ -256,6 +256,18 @@ class Settings(BaseSettings):
     def demo_allowed_tools_list(self) -> list[str]:
         return [t.strip() for t in self.DEMO_ALLOWED_TOOLS.split(",") if t.strip()]
 
+    @staticmethod
+    def _csv_tokens(raw: str) -> frozenset[str]:
+        return frozenset(part.strip() for part in raw.split(",") if part.strip())
+
+    @property
+    def mcp_auto_mint_self_issued_permit_tenants(self) -> frozenset[str]:
+        return self._csv_tokens(self.MCP_AUTO_MINT_SELF_ISSUED_PERMIT_TENANTS)
+
+    @property
+    def mcp_auto_mint_self_issued_permit_key_ids(self) -> frozenset[str]:
+        return self._csv_tokens(self.MCP_AUTO_MINT_SELF_ISSUED_PERMIT_KEY_IDS)
+
     # --- Enterprise IGA bridge (OIDC -> PolicyBundle) ---
     # JSON object mapping a trusted enterprise OIDC issuer URL to its pinned
     # verification material, e.g.
@@ -395,13 +407,22 @@ class Settings(BaseSettings):
 
     # --- Standard MCP endpoint (POST /mcp) ---
     # Spec-compliant stateless Streamable HTTP surface for standard MCP
-    # clients. tools/call mints a bounded single-tool permit from the
-    # caller's wallet before entering the governed invoke path, so the
-    # permit -> meter -> receipt -> audit loop is unchanged. On by default
-    # (owner decision); it always requires an API key. Set false to stop
-    # serving and advertising it.
+    # clients. When self-issued auto-mint is enabled for the caller,
+    # tools/call mints a bounded single-tool permit from the caller's wallet
+    # before entering the governed invoke path, so the permit -> meter ->
+    # receipt -> audit loop is unchanged. On by default (owner decision); it
+    # always requires an API key. Set false to stop serving and advertising it.
     ENABLE_STANDARD_MCP_ENDPOINT: bool = True
     STANDARD_MCP_PERMIT_TTL_SECONDS: int = 120
+    # Self-issued single-tool permit on POST /mcp when the caller did not
+    # pass a permit id. Off by default for every tenant except demo, which
+    # keeps minting under the demo caps. Opt in with the global flag, by
+    # listing tenant labels, or by listing API key ids. A caller that is
+    # not opted in is refused with self_issued_permit_auto_mint_disabled
+    # and must send a permit id (POST /v1/permits) or opt in.
+    MCP_AUTO_MINT_SELF_ISSUED_PERMIT: bool = False
+    MCP_AUTO_MINT_SELF_ISSUED_PERMIT_TENANTS: str = ""
+    MCP_AUTO_MINT_SELF_ISSUED_PERMIT_KEY_IDS: str = ""
 
     # Unkeyed tools/call retry safety (SEL-484 / G1, MCP issue #3394).
     # A mutating call without a client idempotency key gets a deterministic

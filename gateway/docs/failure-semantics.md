@@ -111,7 +111,9 @@ states this limit. What they leave behind differs by reason:
   input and cannot be interrupted. When validating a call would reach
   `pattern`, `patternProperties`, or a `patternProperties` sibling of
   `additionalProperties` or `unevaluatedProperties`, the check for that call is
-  skipped and the tool validates its own input, as it did before this check.
+  stopped there: violations found before that point are still reported, and
+  if there are none the check for that call is skipped and the tool validates
+  its own input, as it did before this check.
   (`test_messages_route_refuses_before_any_debit`,
   `test_same_key_runs_after_the_arguments_are_corrected`,
   `test_a_permit_for_another_tool_is_denied_ahead_of_validation`) The governed idempotency claim is released,

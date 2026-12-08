@@ -16,8 +16,10 @@ Two rules keep it safe to run on the request path:
 * No regular expression from a schema is ever run. Python's engine can
   backtrack for seconds on a short input, holds the interpreter while it does,
   and cannot be interrupted. The validator is built so that every place it
-  would run one raises instead (see ``_RegexNotRun``), and the check for that
-  call is skipped. The tool still validates its own input, as it did before.
+  would run one raises instead (see ``_RegexNotRun``) and validation stops
+  there. Violations found before that point are still reported; if there are
+  none, the check for that call is skipped and the tool validates its own
+  input, as it did before.
 """
 
 from __future__ import annotations
@@ -191,7 +193,9 @@ def _validator_for(schema: dict[str, Any]) -> Draft202012Validator | None:
         if _points_outside_itself(schema):
             logger.warning("tool_input_schema_unusable reason=external_reference")
         else:
-            Draft202012Validator.check_schema(schema)
+            # No format assertions: the ``regex`` format would compile every
+            # ``pattern`` in the schema, and no pattern is ever run here.
+            Draft202012Validator.check_schema(schema, format_checker=None)
             checked = validators.extend(
                 Draft202012Validator,
                 {
@@ -283,8 +287,8 @@ def argument_violations(
     and ``maxSize`` for arguments over ``MAX_COSTLY_NODES`` values or
     ``MAX_COSTLY_STRING`` characters in a string, applied only when the schema
     mentions ``uniqueItems`` as true. No regular expression is run: when
-    validation would reach one, the check for that call is skipped and the
-    result is empty (see ``_RegexNotRun``).
+    validation would reach one it stops, and the result is the violations
+    found up to that point, which may be none (see ``_RegexNotRun``).
     """
     validator = _validator_for(schema)
     if validator is None:
@@ -320,8 +324,11 @@ def argument_violations(
                     continue
             found.add((base, keyword))
     except _RegexNotRun:
+        # Validation stopped where it would have run a regular expression.
+        # What it yielded before that is a real violation, because an error is
+        # only yielded after the whole subtree it names has been evaluated, so
+        # it is kept. If there is none, the check for this call is skipped.
         logger.debug("tool_input_schema_unusable reason=regular_expression")
-        return []
     except RecursionError:
         # Depth is bounded above, so this means the schema itself recurses
         # deeper than the interpreter allows. Fail closed.

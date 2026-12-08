@@ -24,8 +24,9 @@ This repository starts with a fresh history. Releases are listed here once tagge
   64 levels are refused with the keyword `maxDepth`, and, only for a schema
   that mentions `uniqueItems: true`, oversized arguments are refused with
   `maxSize`. No regular expression from a schema is run, because a
-  backtracking pattern cannot be interrupted: when validation would reach one,
-  the check for that call is skipped. `partner.notes.write` now declares its 2,000
+  backtracking pattern cannot be interrupted: when validation would reach one
+  it stops, violations found before that point are still reported, and
+  otherwise the check for that call is skipped. `partner.notes.write` now declares its 2,000
   character limit as `maxLength`, so an oversized note is refused before the
   debit and without a receipt; `gateway/scripts/stress_test_live.py` accepts
   that refusal as well as the older zero-credit receipt. `jsonschema` is now

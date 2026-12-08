@@ -915,11 +915,13 @@ class _RegexSpy:
 @pytest.fixture
 def no_regex(monkeypatch):
     """Record any schema pattern that jsonschema would run."""
-    from jsonschema import _keywords, _utils
+    from jsonschema import _format, _keywords, _utils
 
     spy = _RegexSpy()
     monkeypatch.setattr(_keywords, "re", spy)
     monkeypatch.setattr(_utils, "re", spy)
+    # The ``regex`` format compiles patterns while a schema is checked.
+    monkeypatch.setattr(_format, "re", spy)
     return spy
 
 
@@ -1068,6 +1070,37 @@ def test_no_regular_expression_from_a_schema_is_ever_run(no_regex, schema, argum
     reference cannot hide one because nothing here predicts what the validator
     will reach; the keywords that would run one raise instead."""
     assert argument_violations(schema, arguments) == []
+    assert no_regex.hostile == []
+
+
+def test_a_violation_found_before_a_regular_expression_is_still_reported(no_regex):
+    """Validation stops where it would run a regular expression, and what it
+    already found is real, so it is reported and not discarded."""
+    schema = {
+        "type": "object",
+        "properties": {
+            "n": {"type": "integer"},
+            "t": {"type": "string", "pattern": CATASTROPHIC},
+        },
+    }
+
+    assert argument_violations(schema, {"n": "five", "t": HOSTILE}) == [
+        {"path": "arguments.n", "keyword": "type"}
+    ]
+    assert no_regex.hostile == []
+
+
+def test_checking_a_schema_does_not_compile_its_patterns(no_regex):
+    """``check_schema`` asserts the ``regex`` format unless told not to, which
+    compiles every pattern in a stored schema."""
+    schema = {
+        "type": "object",
+        "properties": {"t": {"type": "string", "pattern": CATASTROPHIC}},
+    }
+
+    assert argument_violations(schema, {"t": 5}) == [
+        {"path": "arguments.t", "keyword": "type"}
+    ]
     assert no_regex.hostile == []
 
 

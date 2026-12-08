@@ -1150,7 +1150,10 @@ class RefundReconciliationService:
                 release_reservation = (
                     attempt is None or attempt.budget_released_at is None
                 )
-                if release_reservation and permit.spent_credits < item.credits:
+                release_credits = (
+                    item.credits if attempt is None else attempt.credits_authorized
+                )
+                if release_reservation and permit.spent_credits < release_credits:
                     raise RefundReconciliationError(
                         "refund_reconciliation_budget_conflict"
                     )

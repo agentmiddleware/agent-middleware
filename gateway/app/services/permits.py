@@ -1797,7 +1797,7 @@ class PermitService:
                     tool_name = attempt.public_tool_id
                     if tool_name in current_counts:
                         current_count = current_counts[tool_name]
-                        if isinstance(current_count, int) and current_count > 0:
+                        if type(current_count) is int and current_count > 0:
                             updated_counts = dict(current_counts)
                             updated_counts[tool_name] = current_count - 1
                             permit_update_values["tool_call_counts_json"] = json.dumps(

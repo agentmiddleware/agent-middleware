@@ -4357,7 +4357,7 @@
           "Trust Signing Keys"
         ],
         "summary": "Get Active Signing Key",
-        "description": "Return public metadata for the active transaction-evidence signing key.",
+        "description": "Return public metadata for the active transaction-evidence signing key.\n\nA replica whose configured key cannot sign (retired, disabled, bound to\nother key material) answers 503 ``signing_key_unavailable``, the same\nreason the governed paths give, rather than an unclassified 500. The\nunderlying reason stays in the server log.",
         "operationId": "get_active_signing_key_v1_signing_keys_active_get",
         "security": [
           {
@@ -5638,6 +5638,28 @@
         }
       }
     },
+    "/docs/static-dev-api-keys.md": {
+      "get": {
+        "tags": [
+          "Static"
+        ],
+        "summary": "Static dev API keys",
+        "description": "Local-only dev key class and the dev self-provision endpoint.",
+        "operationId": "get_static_dev_api_keys_md_docs_static_dev_api_keys_md_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "text/markdown": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/dashboard": {
       "get": {
         "tags": [
@@ -5764,75 +5786,6 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/APIKeyUsageDailyResponse"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/v1/demo/keys": {
-      "get": {
-        "tags": [
-          "Demo"
-        ],
-        "summary": "How to request a demo API key",
-        "operationId": "demo_key_help_v1_demo_keys_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "additionalProperties": true,
-                  "type": "object",
-                  "title": "Response Demo Key Help V1 Demo Keys Get"
-                }
-              }
-            }
-          }
-        }
-      },
-      "post": {
-        "tags": [
-          "Demo"
-        ],
-        "summary": "Mint a self-serve demo key (anonymous)",
-        "operationId": "issue_demo_key_v1_demo_keys_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/DemoKeyIssueRequest"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "title": "Body"
-              }
-            }
-          }
-        },
-        "responses": {
-          "201": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/DemoKeyIssueResponse"
                 }
               }
             }
@@ -7396,206 +7349,6 @@
           "last_issued_at"
         ],
         "title": "DemoKeyFunnelRow"
-      },
-      "DemoKeyIssueRequest": {
-        "properties": {
-          "utm_source": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Utm Source"
-          },
-          "utm_medium": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Utm Medium"
-          },
-          "utm_campaign": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Utm Campaign"
-          },
-          "utm_content": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Utm Content"
-          },
-          "utm_term": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Utm Term"
-          },
-          "referrer": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Referrer",
-            "description": "document.referrer of the page that requested the key."
-          }
-        },
-        "type": "object",
-        "title": "DemoKeyIssueRequest",
-        "description": "Optional acquisition attribution; all fields may be omitted."
-      },
-      "DemoKeyIssueResponse": {
-        "properties": {
-          "api_key": {
-            "type": "string",
-            "title": "Api Key",
-            "description": "Demo API key (shown once; store it now)."
-          },
-          "key_id": {
-            "type": "string",
-            "title": "Key Id"
-          },
-          "key_prefix": {
-            "type": "string",
-            "title": "Key Prefix"
-          },
-          "wallet_id": {
-            "type": "string",
-            "title": "Wallet Id",
-            "description": "Demo agent wallet backing this key."
-          },
-          "sponsor_wallet_id": {
-            "type": "string",
-            "title": "Sponsor Wallet Id"
-          },
-          "tenant": {
-            "type": "string",
-            "title": "Tenant",
-            "default": "demo"
-          },
-          "allowed_tools": {
-            "anyOf": [
-              {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Allowed Tools",
-            "description": "Tool allowlist, or null for unrestricted."
-          },
-          "expires_at": {
-            "anyOf": [
-              {
-                "type": "string",
-                "format": "date-time"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Expires At"
-          },
-          "max_uses": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Max Uses"
-          },
-          "budget_credits": {
-            "type": "string",
-            "title": "Budget Credits"
-          },
-          "base_url": {
-            "type": "string",
-            "title": "Base Url",
-            "description": "API base URL hint for SDK callers."
-          },
-          "note": {
-            "type": "string",
-            "title": "Note"
-          },
-          "permit_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Permit Id",
-            "description": "Short-lived permit scoped to demo_tool only, or null when demo_tool is not in the demo allowlist."
-          },
-          "permit_expires_at": {
-            "anyOf": [
-              {
-                "type": "string",
-                "format": "date-time"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Permit Expires At",
-            "description": "Expiry of permit_id (ISO 8601, UTC)."
-          },
-          "demo_tool": {
-            "type": "string",
-            "title": "Demo Tool",
-            "description": "The only tool permit_id authorizes.",
-            "default": "partner.echo"
-          }
-        },
-        "type": "object",
-        "required": [
-          "api_key",
-          "key_id",
-          "key_prefix",
-          "wallet_id",
-          "sponsor_wallet_id",
-          "budget_credits",
-          "base_url",
-          "note"
-        ],
-        "title": "DemoKeyIssueResponse",
-        "description": "A freshly minted demo credential. The secret is shown once."
       },
       "DispatchEvidenceResponse": {
         "properties": {

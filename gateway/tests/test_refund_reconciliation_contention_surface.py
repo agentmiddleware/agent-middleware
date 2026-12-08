@@ -175,6 +175,7 @@ class _KeyRetiredAfterResolution:
         self._state = state
         self._retirements = retirements
         self._rotate = rotate
+        self._rotation_base_key_id = real._key_id
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._real, name)
@@ -187,9 +188,10 @@ class _KeyRetiredAfterResolution:
                 # A real rotation to a fresh key id: the resolved key is
                 # retired and the process signs under the new id from the next
                 # resolution on, as the replica that rotated would.
-                await self._real.rotate_active_key_metadata(
-                    f"{key.key_id}-rotated-{self._state['resolved']}"
-                )
+                suffix = f"-r{self._state['resolved']}"
+                key_id_limit = SigningKeyModel.__table__.c.key_id.type.length
+                base = self._rotation_base_key_id[: key_id_limit - len(suffix)]
+                await self._real.rotate_active_key_metadata(f"{base}{suffix}")
                 self._state["retired"] += 1
             else:
                 self._state["retired"] += await _retire_active_keys()
@@ -207,11 +209,12 @@ def _retire_key_after_resolution(
     # service, so the process-wide one is never mutated and is back in place
     # when the test ends.
     _install_signing_service(monkeypatch, _copy_of_signing_service())
+    service = _KeyRetiredAfterResolution(
+        real_get_signing_key_service(), state, retirements, rotate
+    )
 
     def patched_get_signing_key_service():
-        return _KeyRetiredAfterResolution(
-            real_get_signing_key_service(), state, retirements, rotate
-        )
+        return service
 
     monkeypatch.setattr(
         reconciliation_module,
@@ -645,6 +648,12 @@ async def test_a_key_rotated_under_every_attempt_exhausts_like_contention(
 
     # One resolution per attempt, and not one more than the documented budget.
     assert state["resolved"] == WRITE_CONFLICT_MAX_ATTEMPTS, state
+    async with get_session_factory()() as session:
+        key_ids = (await session.scalars(select(SigningKeyModel.key_id))).all()
+    assert len(key_ids) == WRITE_CONFLICT_MAX_ATTEMPTS + 1
+    # SQLite does not enforce VARCHAR lengths; PostgreSQL does.
+    key_id_limit = SigningKeyModel.__table__.c.key_id.type.length
+    assert all(len(key_id) <= key_id_limit for key_id in key_ids)
     assert resp.status_code == 200, resp.text
     error = resp.json()["error"]
     assert error["code"] != -32005, error

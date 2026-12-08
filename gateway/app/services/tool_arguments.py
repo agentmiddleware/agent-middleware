@@ -49,21 +49,24 @@ _COSTLY_KEYWORDS = frozenset({"uniqueItems"})
 #: A schema that holds one is not checked here; the tool still validates its
 #: own input, as it did before this check existed.
 _REGEX_KEYWORDS = frozenset({"pattern", "patternProperties"})
-#: Keywords whose value is instance data or prose, never a subschema. A key
-#: inside one is not a keyword even when it is spelled like one.
-_DATA_KEYWORDS = frozenset(
+#: Keywords whose value is one subschema.
+_SUBSCHEMA_KEYWORDS = frozenset(
     {
-        "enum",
-        "const",
-        "default",
-        "examples",
-        "required",
-        "dependentRequired",
-        "title",
-        "description",
-        "$comment",
+        "additionalProperties",
+        "items",
+        "contains",
+        "propertyNames",
+        "if",
+        "then",
+        "else",
+        "not",
+        "unevaluatedItems",
+        "unevaluatedProperties",
+        "contentSchema",
     }
 )
+#: Keywords whose value is a list of subschemas.
+_SUBSCHEMA_LIST_KEYWORDS = frozenset({"allOf", "anyOf", "oneOf", "prefixItems"})
 #: Keywords whose value maps a name to a subschema. The names are not keywords.
 _NAMED_SCHEMA_KEYWORDS = frozenset(
     {
@@ -89,27 +92,32 @@ _costly: dict[str, bool] = {}
 def _keywords_used(schema: Any) -> set[str]:
     """Keywords that appear in schema positions of ``schema``.
 
-    A property named ``pattern`` is a name, not a keyword, and so is anything
-    inside ``enum``, ``const``, ``default`` or ``examples``. An iterative walk,
-    so a deeply nested schema cannot exhaust the stack here.
+    Only keywords that hold subschemas are followed. A property named
+    ``pattern`` is a name, not a keyword, and so is anything inside ``enum``,
+    ``const``, ``default``, ``example``, ``examples`` or an extension keyword:
+    their values are data, however they are spelled. ``uniqueItems`` counts
+    only when it is true. An iterative walk, so a deeply nested schema cannot
+    exhaust the stack here.
     """
     found: set[str] = set()
     stack: list[Any] = [schema]
     while stack:
         node = stack.pop()
-        if isinstance(node, list):
-            stack.extend(node)
-            continue
         if not isinstance(node, dict):
             continue
         for key, value in node.items():
-            if key in _DATA_KEYWORDS:
+            if key == "uniqueItems" and value is not True:
                 continue
             found.add(key)
-            if key in _NAMED_SCHEMA_KEYWORDS and isinstance(value, dict):
+            if key in _SUBSCHEMA_KEYWORDS:
+                if isinstance(value, list):
+                    stack.extend(value)
+                else:
+                    stack.append(value)
+            elif key in _SUBSCHEMA_LIST_KEYWORDS and isinstance(value, list):
+                stack.extend(value)
+            elif key in _NAMED_SCHEMA_KEYWORDS and isinstance(value, dict):
                 stack.extend(value.values())
-            else:
-                stack.append(value)
     return found
 
 

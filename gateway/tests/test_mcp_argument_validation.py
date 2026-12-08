@@ -846,6 +846,50 @@ def test_a_schema_with_a_regular_expression_is_not_run(schema):
     assert argument_violations(schema, slow) == []
 
 
+def test_data_inside_a_schema_is_not_searched_for_keywords():
+    """Examples and extension keywords hold data. A key spelled ``pattern`` or
+    ``uniqueItems`` there neither disables the check nor limits its input."""
+    schema = {
+        "type": "object",
+        "properties": {"n": {"type": "integer", "example": {"pattern": "x"}}},
+        "examples": [{"patternProperties": 1, "uniqueItems": True}],
+        "x-meta": {"pattern": "^(a+)+$", "uniqueItems": True},
+        "default": {"pattern": "x"},
+    }
+
+    assert argument_violations(schema, {"n": "five"}) == [
+        {"path": "arguments.n", "keyword": "type"}
+    ]
+    assert argument_violations(schema, {"n": 5, "t": "x" * 900_000}) == []
+
+
+def test_unique_items_false_does_not_limit_the_input():
+    schema = {
+        "type": "object",
+        "properties": {"xs": {"type": "array", "uniqueItems": False}},
+    }
+
+    assert argument_violations(schema, {"xs": list(range(MAX_COSTLY_NODES * 2))}) == []
+
+
+def test_a_regular_expression_below_an_applicator_is_still_found():
+    """Keywords nested under subschema keywords are seen, so the schema is
+    skipped rather than evaluated."""
+    schema = {
+        "type": "object",
+        "properties": {
+            "t": {
+                "anyOf": [{"type": "integer"}, {"type": "string", "pattern": "^(a+)+$"}]
+            },
+            "m": {"type": "array", "items": {"type": "string", "pattern": "^(a+)+$"}},
+        },
+    }
+
+    assert (
+        argument_violations(schema, {"t": "a" * 40 + "!", "m": ["a" * 40 + "!"]}) == []
+    )
+
+
 def test_a_property_named_like_a_keyword_is_not_a_keyword():
     """A tool with a parameter called ``pattern`` is still checked, and its
     input is not size-limited because of the name."""

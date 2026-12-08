@@ -82,7 +82,7 @@ The checked-in Node suites cover site JavaScript behavior:
 node --test site/test_*.mjs
 ```
 
-Run this command from the repository root.
+Run this command from the repository root. CI runs the same command on Node 22 and 24 in the `Site tests` job of [ci.yml](../.github/workflows/ci.yml), and `CI result` waits for it.
 
 ```bash
 cd site
@@ -96,6 +96,11 @@ Open `http://127.0.0.1:8765/`.
 
 ## Public surfaces
 
+- `/docs/pilot-operations/` is the pilot operational handbook: readiness gates,
+  monitoring, incident response, and incident/reconciliation report templates.
+  Edit `docs-src/pilot-operations.md`; the navigation manifest, generated docs
+  index, and machine-readable docs index expose it. The handbook remains a
+  draft until operators supply deployment evidence and approval.
 - `/` — a free demo key button and one Python quickstart for `partner.echo`.
   The key panel opens on the page, keeps the key and wallet masked until
   revealed, and fills both export lines in the copyable setup block. The

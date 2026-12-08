@@ -128,6 +128,27 @@ For distinct LLM tool calls, pass each stable `tool_call.id` as `key`; the
 argument-derived default can give separate calls with identical arguments
 the same key.
 
+## Typed actions for consequential tools
+
+For payments, refunds, outbound messages, and deletes, use the typed-action
+path when authority must bind the exact payload. `ActionToolBinding` and
+`action_payload_hash` compute the gateway-compatible digest.
+`create_action_permit(ActionPermitRequest(...), idempotency_key=...)` requests
+the bound permit, and `invoke_action(binding, arguments, wallet_id=...,
+permit=..., idempotency_key=...)` checks the payload locally before invoking.
+The gateway rechecks it at call time. Both async and synchronous clients
+support these methods. Tool permits remain suitable for reusable tool and
+budget authority when the arguments may vary within that authority.
+
+AMW is a pre-revenue Preview, and the gateway is Fair Source, FSL-1.1-ALv2.
+Live action-permit issuance remains frozen; the normal application does not
+mount `/v1/action-permits`. Start with the
+[typed-action guide](../../gateway/docs/concepts/typed-actions.md) and
+[runnable fixture](../../examples/typed-action/README.md), which creates its
+records locally and demonstrates a retry returning the original receipt ID.
+The remote effect is deduplicated only if the tool honors the forwarded key.
+The gateway does not yet verify signed agent origin before permit evaluation.
+
 ## Governed tool call
 
 ```python

@@ -17,6 +17,17 @@ This repository starts with a fresh history. Releases are listed here once tagge
   `POST /v1/permits`, or set one of the flags above and restart. The key
   `allowed_tools` list is now enforced for every tenant before that mint,
   not only for the demo tenant. An explicit `permit_id` is unchanged.
+- MCP errors: when a local tool fails and its refund also fails, the audit
+  event now stores the stable `refund_failed` code. The refund store's and the
+  tool's own error text stay in the server log, because the wallet's key can
+  read its audit events. The upstream refund failure is logged too. Docs now
+  state that `error.data.upstream_result` is sent by `POST /mcp` and
+  `POST /mcp/messages` and omitted by the REST invoke route.
+- Tool registry (Preview): operators can declare `honors_idempotency_key` and
+  `status_endpoint` via `register_local` / `register_upstream`.
+  `honors_idempotency_key` is metadata only for now and does not change
+  dispatch, keying, or receipt ID behavior. A declared `status_endpoint`
+  with no registered lookup is inert.
 - Receipts: additive signed fields `permit_digest`, `approval_digest`,
   `counterparty`, `sequence` (per-permit, from 0 when a caller opts in; left
   unset otherwise), and `prev_receipt_digest` (omitted at sequence 0). Digests

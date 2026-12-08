@@ -32,11 +32,17 @@ DENY              constraint violated -> machine-actionable denial
 
 ### ALLOW
 
-The server mints a bounded, signed, single-tool, short-lived permit from the
-caller's wallet, meters the call, and writes a signed receipt when the outcome
-finalizes. For the configured upstream MCP tool, identical retries under the
-same accepted idempotency key allow at most one gateway dispatch and at most
-one debit. This does not guarantee delivery or a downstream effect.
+When the caller is the demo tenant, or has opted in
+(`MCP_AUTO_MINT_SELF_ISSUED_PERMIT`,
+`MCP_AUTO_MINT_SELF_ISSUED_PERMIT_TENANTS`, or
+`MCP_AUTO_MINT_SELF_ISSUED_PERMIT_KEY_IDS`), the server mints a bounded,
+signed, single-tool, short-lived permit from the caller's wallet, meters the
+call, and writes a signed receipt when the outcome finalizes. Other callers
+must pass a `permit_id`. A missing permit fails closed with
+`self_issued_permit_auto_mint_disabled` before anything is minted. The key
+`allowed_tools` list is enforced for every tenant on that path. For the
+configured upstream MCP tool, identical retries under the same accepted
+idempotency key allow at most one gateway dispatch and at most one debit. This does not guarantee delivery or a downstream effect.
 Local governed tools have no dispatch state machine and interrupted calls fail
 closed into manual review.
 

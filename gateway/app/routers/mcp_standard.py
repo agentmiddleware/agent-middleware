@@ -10,12 +10,20 @@ evidence pipeline. Configured upstream tools additionally use the at-most-one
 gateway dispatch and explicit outcome/uncertainty state machine.
 
 Standard clients cannot supply the wallet/permit context the governed adapter
-requires, so ``tools/call`` mints a bounded, signed, single-tool, short-lived
-permit on behalf of the caller's wallet (derived from its API key) and then
-delegates to the same governed invoke path as ``/mcp/messages``. The full
-permit -> meter -> receipt -> audit loop applies unchanged; only the minting
-step moves server-side. Bootstrap/admin keys have no wallet and are refused:
-there is no wallet to encumber, and this endpoint must never bypass metering.
+requires. When self-issued auto-mint is enabled for the caller, ``tools/call``
+mints a bounded, signed, single-tool, short-lived permit on behalf of the
+caller's wallet (derived from its API key) and then delegates to the same
+governed invoke path as ``/mcp/messages``. Auto-mint is off by default
+(``MCP_AUTO_MINT_SELF_ISSUED_PERMIT``). A tenant label in
+``MCP_AUTO_MINT_SELF_ISSUED_PERMIT_TENANTS`` or a key id in
+``MCP_AUTO_MINT_SELF_ISSUED_PERMIT_KEY_IDS`` opts that caller in. The demo
+tenant keeps minting. A caller that is not opted in and did not pass a
+permit id is refused with ``self_issued_permit_auto_mint_disabled`` before
+any permit is written. The key's ``allowed_tools`` list is enforced for
+every tenant before that mint. The full permit -> meter -> receipt -> audit
+loop applies unchanged when a permit is minted or supplied. Bootstrap/admin
+keys have no wallet and are refused: there is no wallet to encumber, and
+this endpoint must never bypass metering.
 
 Wallet policy decides the shape of the auto-minted permit. When an active
 policy bundle for the caller's wallet sets ``human_approval_required``, the
@@ -82,6 +90,10 @@ from app.core.auth import AuthContext, get_auth_context
 from app.core.browser_origin import validate_browser_origin
 from app.services.audit_chain import AuditChainContendedError
 from app.services.receipts import ReceiptWriteContendedError
+from app.services.signing_keys import (
+    SigningKeyUnavailableError,
+    get_signing_key_service,
+)
 from app.services.billing_engine import LedgerWriteContendedError
 from app.core.config import get_settings
 from app.core.time import utc_now
@@ -174,9 +186,83 @@ _IDEMPOTENCY_KEY_REQUIRED_DATA: dict[str, Any] = {
     },
 }
 
+_SELF_ISSUED_AUTO_MINT_DISABLED_DATA: dict[str, Any] = {
+    "error": "self_issued_permit_auto_mint_disabled",
+    "reason_code": "self_issued_permit_auto_mint_disabled",
+    "remediation": {
+        "type": "obtain_permit_or_opt_in",
+        "obtain_permit": "POST /v1/permits",
+        "detail": (
+            "Pass a permit_id for a permit that allows this tool, or opt in "
+            "to self-issued auto-mint. Set MCP_AUTO_MINT_SELF_ISSUED_PERMIT"
+            "=true, add the tenant to MCP_AUTO_MINT_SELF_ISSUED_PERMIT_TENANTS, "
+            "or add the key id to MCP_AUTO_MINT_SELF_ISSUED_PERMIT_KEY_IDS. "
+            "The demo tenant already auto-mints."
+        ),
+    },
+}
+
+_KEY_TOOL_NOT_ALLOWED_DATA: dict[str, Any] = {
+    "error": "key_tool_not_allowed",
+    "reason_code": "key_tool_not_allowed",
+    "remediation": {
+        "type": "use_allowed_tool",
+        "detail": (
+            "This API key's allowed_tools list does not include the requested tool."
+        ),
+    },
+}
+
 
 def _mcp_error(code: int, message: str, data: dict[str, Any] | None = None) -> McpError:
     return McpError(mcp_types.ErrorData(code=code, message=message, data=data))
+
+
+def self_issued_auto_mint_enabled(auth: AuthContext) -> bool:
+    """Whether ``/mcp`` may mint a self-issued single-tool permit.
+
+    The demo tenant keeps the historical behavior. Every other caller is
+    off unless the global default is on, the key id is listed, or the
+    tenant label is listed.
+    """
+    if auth.tenant == "demo":
+        return True
+    settings = get_settings()
+    if settings.MCP_AUTO_MINT_SELF_ISSUED_PERMIT:
+        return True
+    if auth.key_id and auth.key_id in settings.mcp_auto_mint_self_issued_permit_key_ids:
+        return True
+    if auth.tenant and auth.tenant in settings.mcp_auto_mint_self_issued_permit_tenants:
+        return True
+    return False
+
+
+def _enforce_self_issued_auto_mint(
+    auth: AuthContext, tool_name: str, *, map_mcp_errors: bool
+) -> None:
+    """Refuse a permit-less ``/mcp`` call that may not mint.
+
+    The key allowlist applies to every non-demo tenant here. Demo keeps its
+    own ``demo_tool_not_allowed`` check inside the mint. An explicit
+    ``permit_id`` never reaches this helper.
+    """
+    if (
+        auth.tenant != "demo"
+        and auth.allowed_tools is not None
+        and tool_name not in auth.allowed_tools
+    ):
+        if map_mcp_errors:
+            raise _mcp_error(-32003, "key_tool_not_allowed", _KEY_TOOL_NOT_ALLOWED_DATA)
+        raise PermitError("key_tool_not_allowed")
+    if self_issued_auto_mint_enabled(auth):
+        return
+    if map_mcp_errors:
+        raise _mcp_error(
+            -32003,
+            "self_issued_permit_auto_mint_disabled",
+            _SELF_ISSUED_AUTO_MINT_DISABLED_DATA,
+        )
+    raise PermitError("self_issued_permit_auto_mint_disabled")
 
 
 def _permit_error(
@@ -524,6 +610,7 @@ async def _mint_auto_permit(
     wallet_id = auth.wallet_id
     if not wallet_id:  # narrowed by the caller; fail closed regardless
         raise _mcp_error(-32003, "wallet_scoped_key_required")
+    _enforce_self_issued_auto_mint(auth, tool_name, map_mcp_errors=map_mcp_errors)
     settings = get_settings()
     ttl_seconds = _auto_permit_ttl_seconds(
         tenant=auth.tenant, requires_human_approval=requires_human_approval
@@ -714,6 +801,12 @@ async def _governed_tools_call(
     ):
         raise _mcp_error(-32003, "action_permit_required")
 
+    # Before any lock, mint, or approval page: a missing permit fails closed
+    # unless this caller is opted in (demo always is). The key allowlist is
+    # enforced here for every non-demo tenant.
+    if permit_id is None:
+        _enforce_self_issued_auto_mint(auth, tool_name, map_mcp_errors=True)
+
     # Wallet policy shapes the permit this surface mints. A policy demanding a
     # human decision is materialized as an approval-gated permit rather than
     # surfacing as an unsatisfiable denial: the agent calls the tool normally
@@ -739,6 +832,15 @@ async def _governed_tools_call(
                 },
             },
         )
+
+    # Refuse before the auto-mint (which signs a permit) and before anything
+    # is begun or charged when this replica's signing key cannot sign. The
+    # governed pipeline checks again at its own entry; this one keeps the mint
+    # from failing first under a less precise error.
+    try:
+        await get_signing_key_service().assert_ready_to_sign()
+    except SigningKeyUnavailableError as exc:
+        raise _mcp_error(-32005, SigningKeyUnavailableError.reason) from exc
 
     auto_minted = permit_id is None
     # Unkeyed mutating calls get a deterministic retry slot so a lost-response
@@ -846,6 +948,10 @@ async def _governed_tools_call(
         # non-retryable type, so what arrives is a refusal that ran nothing and
         # whose idempotency record has already been released.
         raise _mcp_error(-32005, ReceiptWriteContendedError.reason) from e
+    except SigningKeyUnavailableError as e:
+        # Raised only before anything is begun or charged (the governed entry
+        # check), so the same key may be retried on a replica that can sign.
+        raise _mcp_error(-32005, SigningKeyUnavailableError.reason) from e
     except PermitWriteContendedError as e:
         # The first guarded write on the way in, and the one this ladder was
         # missing: a contended permit reserve fell past every branch here into

@@ -1526,6 +1526,7 @@ async def _deny_tool_outside_permit(
     request_id: str | None,
     effective_request_payload: dict[str, Any],
     effective_request_hash: str,
+    idem_record_id: str | None = None,
 ) -> None:
     """Refuse a permit denial before registration can influence its evidence.
 
@@ -1594,6 +1595,26 @@ async def _deny_tool_outside_permit(
             outcome="denied",
             status_code=403,
             response_extra_data={"details": details},
+        )
+    elif validation.permit is None and idem_record_id is not None and idempotency_key:
+        # permit_not_found is the only validation outcome with no permit
+        # row: validate_for_action returns permit=None only when the row
+        # does not exist. The refusal is a validation error about the
+        # request, not a decision bound to a permit, so it must not be
+        # stored as the key's final answer. The fingerprint covers
+        # permit_id, so completing the record here would burn the key: a
+        # corrected retry (same key, existing permit) changes the
+        # fingerprint and is refused idempotency_key_reused even though
+        # nothing executed and nothing was charged. Release the
+        # just-claimed record instead, pinned to the granted row;
+        # abandon() itself refuses rows with a stored response or a
+        # ledger checkpoint. Same rule as
+        # _release_unresolved_tool_idempotency.
+        await idem.abandon(
+            wallet_id=wallet_id,
+            endpoint=idempotency_endpoint,
+            idempotency_key=idempotency_key,
+            expected_record_id=idem_record_id,
         )
     else:
         await _complete_governed_denial_idempotency(
@@ -1955,6 +1976,9 @@ async def _execute_registered_tool_inner(
             request_id=request_id,
             effective_request_payload=effective_request_payload,
             effective_request_hash=effective_request_hash,
+            idem_record_id=(
+                idem_begin.record_id if idem_started and idem_begin else None
+            ),
         )
 
     if not service:
@@ -2208,17 +2232,39 @@ async def _execute_registered_tool_inner(
                     response_extra_data={"details": permit_validation.details},
                 )
             elif permit_validation.reason:
-                await _complete_governed_denial_idempotency(
-                    unaccepted_action_owner_id=idem_begin.record_id
-                    if idem_begin
-                    else None,
-                    idem=idem,
-                    idem_started=idem_started,
-                    wallet_id=wallet_id,
-                    endpoint=idempotency_endpoint,
-                    idempotency_key=idempotency_key,
-                    reason=permit_validation.reason,
-                )
+                if action_identity is not None:
+                    await _complete_governed_denial_idempotency(
+                        unaccepted_action_owner_id=idem_begin.record_id
+                        if idem_begin
+                        else None,
+                        idem=idem,
+                        idem_started=idem_started,
+                        wallet_id=wallet_id,
+                        endpoint=idempotency_endpoint,
+                        idempotency_key=idempotency_key,
+                        reason=permit_validation.reason,
+                    )
+                else:
+                    # permit_model is None in this branch, and
+                    # validate_for_action returns permit=None only for
+                    # permit_not_found. Same rule as the
+                    # _deny_tool_outside_permit site above: a refusal for a
+                    # permit row that does not exist is a validation error
+                    # about the request and must not be stored as the key's
+                    # final answer, or a corrected retry is refused
+                    # idempotency_key_reused though nothing executed.
+                    # Release the just-claimed record, pinned to the
+                    # granted row. (Normally unreachable: the earlier site
+                    # raises first; this keeps the priced check from
+                    # becoming a second burn path, e.g. if the permit row
+                    # disappears between the two validations.)
+                    await _release_unresolved_tool_idempotency(
+                        idem=idem,
+                        idem_begin=idem_begin if idem_started else None,
+                        wallet_id=wallet_id,
+                        endpoint=idempotency_endpoint,
+                        idempotency_key=idempotency_key,
+                    )
             raise ToolPermissionDenied(
                 reason,
                 receipt=receipt_payload,

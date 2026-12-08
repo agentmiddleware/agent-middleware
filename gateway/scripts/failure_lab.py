@@ -1726,20 +1726,25 @@ class Lab:
         )
         m.check("attempts", len(m.attempts), 2)
         m.check("first attempt lost", m.attempts[0].kind, "response_lost")
-        m.check("retry succeeds under a new key", m.attempts[1].kind, "success")
+        m.check(
+            "retry refused as a duplicate under a new key",
+            m.attempts[1].kind,
+            "duplicate_request_new_key",
+        )
         m.check(
             "keys differ across the restart",
             m.attempts[0].idempotency_key != m.attempts[1].idempotency_key,
             True,
         )
-        m.check("downstream effects", m.downstream_effects, 2)
-        m.check("gateway dispatches", m.gateway_dispatches, 2)
-        m.check("debits", m.debits, 2)
+        m.check("downstream effects", m.downstream_effects, 1)
+        m.check("gateway dispatches", m.gateway_dispatches, 1)
+        m.check("debits", m.debits, 1)
         m.check("distinct receipts", len(m.receipt_ids), 2)
         m.notes.append(
-            "Both payouts were authorized, dispatched, debited, and receipted "
-            "correctly. The gateway keys identity on the caller's key; it cannot "
-            "recover an identity the caller lost either."
+            "The gateway refused the second payout as a duplicate of the first "
+            "even though the caller minted a new key: one dispatch, one debit, "
+            "one downstream effect. The native baseline keys identity on the "
+            "caller's key alone and paid twice."
         )
         return self._finish(m)
 
@@ -1999,17 +2004,18 @@ class Lab:
                 and (by.get("gateway.lost_response.downstream_hop") is not None)
                 and by["gateway.lost_response.downstream_hop"].refunds == 0
             ),
-            "agent_restart_with_a_new_key_defeats_every_configuration": (
+            "gateway_refuses_a_new_key_duplicate_after_restart": (
                 effects("native.agent_restart_new_key") == 2
-                and effects("gateway.agent_restart_new_key") == 2
+                and effects("gateway.agent_restart_new_key") == 1
             ),
         }
 
         limitations = [
             "A new business-operation key after an agent restart is a new action in "
-            "every configuration: the native baseline paid twice, and the gateway "
-            "paid twice with two correct receipts and two debits. Identity is the "
-            "caller's key; nothing here recovers an identity the caller lost.",
+            "the native baseline, which paid twice. The gateway refused the "
+            "duplicate and paid once. This covers a duplicate the gateway can "
+            "recognize; it does not recover an identity the caller lost in "
+            "general.",
             "When the downstream honors idempotency keys and the client persists "
             "them, the gateway does not reduce downstream effects for this fault "
             f"(native {effects('native.lost_response')} vs gateway "
@@ -2039,7 +2045,7 @@ class Lab:
                 "gateway_reduces_effects_vs_existing",
                 "gateway_never_redispatched_after_ambiguity",
                 "gateway_retained_the_charge_after_ambiguity",
-                "agent_restart_with_a_new_key_defeats_every_configuration",
+                "gateway_refuses_a_new_key_duplicate_after_restart",
             )
         )
         if verdicts["gateway_reduces_effects_vs_native_baseline"]:
@@ -2299,7 +2305,7 @@ def render_report(summary: dict[str, Any]) -> str:
 
     restart = summary["comparison"]["agent_restart_new_key"]
     out.append(
-        "Agent restart, new key for the same invoice (no configuration recovers this):"
+        "Agent restart, new key for the same invoice (gateway refuses the duplicate):"
     )
     out.append(f"  Native baseline effects: {restart['native']}")
     out.append(f"  Gateway effects:         {restart['gateway']}")

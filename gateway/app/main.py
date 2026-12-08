@@ -37,6 +37,7 @@ from .core.durable_state import (
 )
 from .core.health import (
     CHECK_TIMEOUT_SECONDS,
+    PUBLIC_DEPENDENCY_KEYS,
     build_public_dependency_report,
     check_redis_liveness,
     check_database_readiness,
@@ -298,6 +299,9 @@ async def lifespan(app: FastAPI):
                 # reserve and the receipt write (only touches idle permits).
                 if settings.DATABASE_URL:
                     from .services.idempotency import get_idempotency_service
+                    from .services.refund_reconciliation import (
+                        get_refund_reconciliation_service,
+                    )
                     from .services.mcp_dispatch_attempts import (
                         MAX_UPSTREAM_CALL_TIMEOUT_SECONDS,
                         MAX_UPSTREAM_CONNECT_TIMEOUT_SECONDS,
@@ -389,6 +393,19 @@ async def lifespan(app: FastAPI):
                             "cleanup_completed",
                             idempotency_records_repaired=repaired,
                             idempotency_records_needing_review=needs_review,
+                        )
+
+                    # Pending refunds recorded while this or another replica
+                    # could not sign get their receipt from a replica that can.
+                    (
+                        refund_receipts_signed,
+                        refund_receipts_unsigned,
+                    ) = await get_refund_reconciliation_service().sign_unsigned_pending()
+                    if refund_receipts_signed or refund_receipts_unsigned:
+                        logger.info(
+                            "cleanup_completed",
+                            refund_receipts_signed=refund_receipts_signed,
+                            refund_receipts_still_unsigned=refund_receipts_unsigned,
                         )
 
             except asyncio.CancelledError:
@@ -1366,13 +1383,15 @@ async def health_ready():
     ),
 )
 async def health_dependencies():
-    report = await gather_dependency_report()
     if get_settings().ENABLE_PROOF_SURFACES:
         # Proof surfaces are mounted and reachable, so their dependency truth
         # and simulation flags are live, relevant disclosures.
-        return report
+        return await gather_dependency_report()
     # Production posture: report the wedge, not a billboard of unmounted
     # surfaces. Full truth stays in the startup log (phase="runtime_posture").
+    # The other probes are not started: their verdicts would be discarded, and
+    # an anonymous caller must not be able to trigger outbound calls for them.
+    report = await gather_dependency_report(only=PUBLIC_DEPENDENCY_KEYS)
     return build_public_dependency_report(report)
 
 

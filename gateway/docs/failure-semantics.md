@@ -74,11 +74,16 @@ states this limit. What they leave behind differs by reason:
   record is begun. The response carries an unbound denial receipt
   (`idempotency_record_id = null`) minted per call while the permit row still
   verifies, so a same-key retry returns a fresh receipt rather than a replay.
-- An unknown tool (`Tool not found`) on a governed call *without* a permit, or
-  `permit_not_found`, on a call that carries an idempotency key completes a
-  terminal *idempotency record*; a same-key replay returns the original error
+- An unknown tool (`Tool not found`) on a governed call *without* a permit
+  that carries an idempotency key completes a terminal *idempotency record*;
+  a same-key replay returns the original error
   envelope
   (`test_strict_mode_replays_missing_tool_lookup_error_with_idempotency_key`).
+- `permit_not_found` releases the claimed idempotency record when no permit
+  row exists. A same-key retry revalidates the request, and a corrected permit
+  ID can use the same key
+  (`test_strict_mode_revalidates_unknown_permit_denial_with_idempotency_key`,
+  `test_permit_not_found_refusal_does_not_burn_idempotency_key`).
 - A call *without* a permit to a registered but non-executable tool (`Tool not
   executable`) records nothing: no governed record is begun for a resolved tool
   without a permit, so the key is untouched

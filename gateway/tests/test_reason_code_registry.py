@@ -108,6 +108,7 @@ PINNED = frozenset(
         "response_rejected",
         "repeat_window_issuance_disabled",
         "risk_tier_not_allowed",
+        "self_issued_permit_auto_mint_disabled",
         "service_category_not_allowed",
         "tool_execution_failed",
         "tool_not_allowed",

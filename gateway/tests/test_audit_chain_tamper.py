@@ -7,14 +7,18 @@ do not call the network.
 
 from __future__ import annotations
 
+import importlib.util
 from datetime import datetime, timedelta
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import select
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
+from sqlalchemy import delete, select
 
 from app.core.time import utc_now
-from app.db.database import get_session_factory
+from app.db.database import get_engine, get_session_factory
 from app.db.models import AuditChainHeadModel, ControlPlaneAuditEventModel
 from app.services.audit_chain import (
     AuditChainContendedError,
@@ -499,30 +503,32 @@ async def test_blank_wallet_id_shares_the_wallet_less_chain(clean_database):
     assert blank.checked_events == 2
 
 
-@pytest.mark.anyio
-async def test_legacy_seq_zero_chain_without_a_head_still_verifies(clean_database):
-    """Rows from before seq existed are all seq 0 and have no head.
+async def _make_legacy_chain(wallet_id: str | None, count: int = 2) -> str | None:
+    """Rewrite ``count`` real events as a chain from before seq existed.
 
-    Those rows must keep verifying. A modern chain (seq starting at 1)
-    with the head removed must not.
+    Migration 017 stamped existing events with seq 0 and signed them without
+    seq. Returns the terminal chain hash. The wallet's head row is removed,
+    which is the state migration 058 starts from.
     """
-    wallet_id = "wlt-legacy-seq0"
     base = utc_now()
-    for n in range(2):
+    for n in range(count):
         await record_audit_event(
             event="trust.legacy",
             wallet_id=wallet_id,
             created_at=base + timedelta(seconds=n),
             metadata={"n": n},
         )
-
     factory = get_session_factory()
     async with factory() as session:
         rows = (
             (
                 await session.execute(
                     select(ControlPlaneAuditEventModel)
-                    .where(ControlPlaneAuditEventModel.wallet_id == wallet_id)
+                    .where(
+                        ControlPlaneAuditEventModel.wallet_id == wallet_id
+                        if wallet_id
+                        else ControlPlaneAuditEventModel.wallet_id.is_(None)
+                    )
                     .order_by(ControlPlaneAuditEventModel.created_at)
                 )
             )
@@ -551,16 +557,93 @@ async def test_legacy_seq_zero_chain_without_a_head_still_verifies(clean_databas
             )
             previous_hash = row.chain_hash
             session.add(row)
-        head = await session.get(AuditChainHeadModel, wallet_id)
+        head = await session.get(AuditChainHeadModel, wallet_id or "")
         assert head is not None
         await session.delete(head)
         await session.commit()
+    return previous_hash
+
+
+async def _run_seal_migration() -> None:
+    """Run migration 058's upgrade against the test database."""
+    path = (
+        Path(__file__).resolve().parents[1]
+        / "migrations"
+        / "versions"
+        / "058_seal_legacy_audit_chains.py"
+    )
+    spec = importlib.util.spec_from_file_location("seal_legacy_audit_chains", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    def apply(sync_connection) -> None:  # noqa: ANN001
+        with Operations.context(MigrationContext.configure(sync_connection)):
+            module.upgrade()
+
+    engine = get_engine()
+    assert engine is not None
+    async with engine.begin() as connection:
+        await connection.run_sync(apply)
+
+
+@pytest.mark.anyio
+async def test_legacy_seq_zero_chain_without_a_head_is_missing_its_head(
+    clean_database,
+):
+    """A chain of seq 0 rows with no head is a deleted head, not a legacy chain.
+
+    Migration 058 gives every real pre-seq chain a head, so the verifier no
+    longer excuses a head-less chain, and the writer no longer re-anchors it.
+    """
+    wallet_id = "wlt-legacy-seq0"
+    await _make_legacy_chain(wallet_id)
 
     result = await verify_audit_chain(wallet_id=wallet_id)
-    assert result.valid is True, result
-    assert result.checked_events == 2
+    assert result.valid is False, result
+    assert result.reason == "audit_chain_head_missing"
 
-    # The next append continues the legacy chain instead of refusing it.
+    with pytest.raises(AuditChainHeadMissingError, match="audit_chain_head_missing"):
+        await record_audit_event(
+            event="trust.legacy", wallet_id=wallet_id, metadata={"n": 2}
+        )
+    factory = get_session_factory()
+    async with factory() as session:
+        stored = (
+            (
+                await session.execute(
+                    select(ControlPlaneAuditEventModel).where(
+                        ControlPlaneAuditEventModel.wallet_id == wallet_id
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(stored) == 2
+        assert await session.get(AuditChainHeadModel, wallet_id) is None
+
+
+@pytest.mark.anyio
+async def test_migration_058_seals_a_legacy_chain_and_the_writer_continues_it(
+    clean_database,
+):
+    wallet_id = "wlt-legacy-sealed"
+    terminal_hash = await _make_legacy_chain(wallet_id)
+
+    await _run_seal_migration()
+
+    factory = get_session_factory()
+    async with factory() as session:
+        head = await session.get(AuditChainHeadModel, wallet_id)
+        assert head is not None
+        assert (head.last_seq, head.last_chain_hash) == (0, terminal_hash)
+    sealed = await verify_audit_chain(wallet_id=wallet_id)
+    assert sealed.valid is True, sealed
+    assert sealed.checked_events == 2
+
+    # The next append continues from the sealed head, as it continued from the
+    # terminal legacy event before.
     await record_audit_event(
         event="trust.legacy", wallet_id=wallet_id, metadata={"n": 2}
     )
@@ -573,21 +656,20 @@ async def test_legacy_seq_zero_chain_without_a_head_still_verifies(clean_databas
                 )
             )
         ).scalar_one()
-        assert appended.previous_hash == previous_hash
+        assert appended.previous_hash == terminal_hash
         head = await session.get(AuditChainHeadModel, wallet_id)
         assert head is not None
-        assert head.last_seq == 1
-        assert head.last_chain_hash == appended.chain_hash
+        assert (head.last_seq, head.last_chain_hash) == (1, appended.chain_hash)
     result = await verify_audit_chain(wallet_id=wallet_id)
     assert result.valid is True, result
     assert result.checked_events == 3
 
 
-async def _rewrite_as_headless_legacy_chain(wallet_id: str) -> str:
-    """Resign recorded rows as a pre-sequence chain and drop the head.
+async def _rewrite_as_sealed_legacy_chain(wallet_id: str) -> str:
+    """Resign recorded rows as a pre-sequence chain and seal the head.
 
-    Returns the chain hash of the legacy tail. Callers use that as the
-    predecessor a later recovery must keep.
+    Returns the chain hash of the legacy tail. The head represents the
+    migration-058 anchor and is the predecessor a later recovery must keep.
     """
     factory = get_session_factory()
     async with factory() as session:
@@ -628,20 +710,20 @@ async def _rewrite_as_headless_legacy_chain(wallet_id: str) -> str:
             session.add(row)
         head = await session.get(AuditChainHeadModel, wallet_id)
         assert head is not None
-        await session.delete(head)
+        head.last_seq = 0
+        head.last_chain_hash = tail_hash
         await session.commit()
     return tail_hash
 
 
 @pytest.mark.anyio
-async def test_pending_recovery_continues_a_headless_legacy_chain(clean_database):
+async def test_pending_recovery_continues_a_sealed_legacy_chain(clean_database):
     """A newer unsigned row must not become the predecessor of a legacy tail.
 
-    Legacy rows all store seq 0 and have no head. A signing outage then
-    records an unsigned event, and a second newer unsigned row is still
-    waiting when recovery signs the first. Predecessor selection has to
-    ignore both, or recovery signs sequence 1 with an empty previous hash
-    and a one-event check treats that unsigned row as the tail.
+    Legacy rows all store seq 0 and the migration-sealed head anchors their
+    tail. A signing outage then records an unsigned event, and a second newer
+    unsigned row is still waiting when recovery signs the first. Predecessor
+    selection has to ignore both unsigned rows.
     """
     wallet_id = "wlt-legacy-pending-recovery"
     base = utc_now()
@@ -652,7 +734,7 @@ async def test_pending_recovery_continues_a_headless_legacy_chain(clean_database
             created_at=base + timedelta(seconds=n),
             metadata={"n": n},
         )
-    tail_hash = await _rewrite_as_headless_legacy_chain(wallet_id)
+    tail_hash = await _rewrite_as_sealed_legacy_chain(wallet_id)
 
     outage = ControlPlaneAuditEventModel(
         event_id="audit-legacy-outage",
@@ -707,7 +789,7 @@ async def test_stripped_legacy_genesis_is_not_a_pending_commitment(clean_databas
         wallet_id=wallet_id,
         metadata={"n": 0},
     )
-    await _rewrite_as_headless_legacy_chain(wallet_id)
+    await _rewrite_as_sealed_legacy_chain(wallet_id)
 
     factory = get_session_factory()
     async with factory() as session:
@@ -744,3 +826,106 @@ async def test_stripped_legacy_genesis_is_not_a_pending_commitment(clean_databas
     assert link.valid is False
     assert link.reason == "audit_signature_missing"
     assert link.broken_event_id == stored_id
+
+
+@pytest.mark.anyio
+async def test_deleting_the_tail_and_the_head_of_a_sealed_chain_is_detected(
+    clean_database,
+):
+    """The case in issue 277: every later event and the head row are deleted."""
+    wallet_id = "wlt-legacy-tail-deleted"
+    await _make_legacy_chain(wallet_id)
+    factory = get_session_factory()
+    async with factory() as session:
+        legacy_event_id = (
+            await session.execute(
+                select(ControlPlaneAuditEventModel.event_id)
+                .where(ControlPlaneAuditEventModel.wallet_id == wallet_id)
+                .order_by(ControlPlaneAuditEventModel.created_at)
+                .limit(1)
+            )
+        ).scalar_one()
+    await _run_seal_migration()
+    for n in range(2):
+        await record_audit_event(
+            event="trust.modern", wallet_id=wallet_id, metadata={"n": n}
+        )
+    assert (await verify_audit_chain(wallet_id=wallet_id)).valid is True
+
+    async with factory() as session:
+        await session.execute(
+            delete(ControlPlaneAuditEventModel).where(
+                ControlPlaneAuditEventModel.wallet_id == wallet_id,
+                ControlPlaneAuditEventModel.seq > 0,
+            )
+        )
+        await session.execute(
+            delete(AuditChainHeadModel).where(
+                AuditChainHeadModel.wallet_key == wallet_id
+            )
+        )
+        await session.commit()
+
+    full = await verify_audit_chain(wallet_id=wallet_id)
+    assert full.valid is False, full
+    assert full.reason == "audit_chain_head_missing"
+    resumed = await verify_audit_chain(
+        wallet_id=wallet_id, after_seq=0, after_event_id=legacy_event_id
+    )
+    assert resumed.valid is False, resumed
+    assert resumed.reason == "audit_chain_head_missing"
+
+
+@pytest.mark.anyio
+async def test_migration_058_leaves_heads_and_deleted_heads_alone(clean_database):
+    """Sealing covers only a legacy chain with no head and no modern event."""
+    kept = "wlt-legacy-has-head"
+    modern_no_head = "wlt-modern-head-deleted"
+    await _make_legacy_chain(kept)
+    assert await _head_snapshot(kept) is None
+    # Seal once, then run the migration again: a chain that already has a head
+    # is not touched.
+    await _run_seal_migration()
+    first = await _head_snapshot(kept)
+    assert first is not None
+    await _run_seal_migration()
+    assert await _head_snapshot(kept) == first
+
+    for n in range(2):
+        await record_audit_event(
+            event="trust.modern", wallet_id=modern_no_head, metadata={"n": n}
+        )
+    factory = get_session_factory()
+    async with factory() as session:
+        await session.execute(
+            delete(AuditChainHeadModel).where(
+                AuditChainHeadModel.wallet_key == modern_no_head
+            )
+        )
+        await session.commit()
+    await _run_seal_migration()
+    assert await _head_snapshot(modern_no_head) is None
+    result = await verify_audit_chain(wallet_id=modern_no_head)
+    assert result.valid is False
+    assert result.reason == "audit_chain_head_missing"
+
+
+@pytest.mark.anyio
+async def test_migration_058_seals_the_wallet_less_chain_under_one_key(
+    clean_database,
+):
+    terminal_hash = await _make_legacy_chain(None)
+
+    await _run_seal_migration()
+
+    assert await _head_snapshot("") == (0, terminal_hash)
+    result = await verify_audit_chain(wallet_id=None)
+    assert result.valid is True, result
+    assert result.checked_events == 2
+
+
+async def _head_snapshot(wallet_key: str) -> tuple[int, str | None] | None:
+    factory = get_session_factory()
+    async with factory() as session:
+        head = await session.get(AuditChainHeadModel, wallet_key)
+        return None if head is None else (head.last_seq, head.last_chain_hash)

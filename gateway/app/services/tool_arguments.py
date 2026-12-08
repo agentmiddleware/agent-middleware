@@ -38,11 +38,43 @@ _MAX_CACHED_VALIDATORS = 512
 #: recurses once per level and would otherwise raise ``RecursionError``.
 MAX_ARGUMENT_DEPTH = 64
 #: Limits that apply only when the schema holds a keyword whose cost grows
-#: with the size of the input (a regular expression, ``uniqueItems``).
+#: with the size of the input (``uniqueItems``).
 #: Arguments over a limit are refused with the keyword ``maxSize``.
 MAX_COSTLY_NODES = 5_000
 MAX_COSTLY_STRING = 16_384
-_COSTLY_KEYWORDS = frozenset({"pattern", "patternProperties", "uniqueItems"})
+_COSTLY_KEYWORDS = frozenset({"uniqueItems"})
+#: Keywords that run a regular expression. Python's engine can backtrack for
+#: seconds on a short input, holds the interpreter while it does, and cannot
+#: be interrupted, so the gateway does not evaluate them on the request path.
+#: A schema that holds one is not checked here; the tool still validates its
+#: own input, as it did before this check existed.
+_REGEX_KEYWORDS = frozenset({"pattern", "patternProperties"})
+#: Keywords whose value is instance data or prose, never a subschema. A key
+#: inside one is not a keyword even when it is spelled like one.
+_DATA_KEYWORDS = frozenset(
+    {
+        "enum",
+        "const",
+        "default",
+        "examples",
+        "required",
+        "dependentRequired",
+        "title",
+        "description",
+        "$comment",
+    }
+)
+#: Keywords whose value maps a name to a subschema. The names are not keywords.
+_NAMED_SCHEMA_KEYWORDS = frozenset(
+    {
+        "properties",
+        "patternProperties",
+        "$defs",
+        "definitions",
+        "dependentSchemas",
+        "dependencies",
+    }
+)
 #: Most ``$ref`` hops followed while building a path.
 _MAX_REFERENCE_HOPS = 8
 _REFERENCE_KEYWORDS = ("$ref", "$dynamicRef")
@@ -54,16 +86,31 @@ _validators: dict[str, Draft202012Validator | None] = {}
 _costly: dict[str, bool] = {}
 
 
-def _has_costly_keyword(node: Any) -> bool:
-    if isinstance(node, dict):
-        return any(
-            (key in _COSTLY_KEYWORDS and value not in (False, None))
-            or _has_costly_keyword(value)
-            for key, value in node.items()
-        )
-    if isinstance(node, list):
-        return any(_has_costly_keyword(item) for item in node)
-    return False
+def _keywords_used(schema: Any) -> set[str]:
+    """Keywords that appear in schema positions of ``schema``.
+
+    A property named ``pattern`` is a name, not a keyword, and so is anything
+    inside ``enum``, ``const``, ``default`` or ``examples``. An iterative walk,
+    so a deeply nested schema cannot exhaust the stack here.
+    """
+    found: set[str] = set()
+    stack: list[Any] = [schema]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, list):
+            stack.extend(node)
+            continue
+        if not isinstance(node, dict):
+            continue
+        for key, value in node.items():
+            if key in _DATA_KEYWORDS:
+                continue
+            found.add(key)
+            if key in _NAMED_SCHEMA_KEYWORDS and isinstance(value, dict):
+                stack.extend(value.values())
+            else:
+                stack.append(value)
+    return found
 
 
 def _argument_limit(arguments: Any, *, costly: bool) -> str | None:
@@ -120,7 +167,7 @@ def _is_costly(schema: dict[str, Any]) -> bool:
     if key not in _costly:
         if len(_costly) >= _MAX_CACHED_VALIDATORS:
             _costly.clear()
-        _costly[key] = _has_costly_keyword(schema)
+        _costly[key] = bool(_keywords_used(schema) & _COSTLY_KEYWORDS)
     return _costly[key]
 
 
@@ -136,6 +183,8 @@ def _validator_for(schema: dict[str, Any]) -> Draft202012Validator | None:
     try:
         if _points_outside_itself(schema):
             logger.warning("tool_input_schema_unusable reason=external_reference")
+        elif _keywords_used(schema) & _REGEX_KEYWORDS:
+            logger.warning("tool_input_schema_unusable reason=regular_expression")
         else:
             Draft202012Validator.check_schema(schema)
             validator = Draft202012Validator(schema)
@@ -217,7 +266,8 @@ def argument_violations(
     ``maxDepth`` for arguments nested more than ``MAX_ARGUMENT_DEPTH`` levels,
     and ``maxSize`` for arguments over ``MAX_COSTLY_NODES`` values or
     ``MAX_COSTLY_STRING`` characters in a string, applied only when the schema
-    has a regular expression or ``uniqueItems``.
+    has ``uniqueItems``. A schema that uses ``pattern`` or ``patternProperties``
+    is not checked at all: see ``_REGEX_KEYWORDS``.
     """
     validator = _validator_for(schema)
     if validator is None:

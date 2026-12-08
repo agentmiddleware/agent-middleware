@@ -22,8 +22,9 @@ This repository starts with a fresh history. Releases are listed here once tagge
   schema (a `Literal`, a `datetime`, an `Enum`) is advertised as unconstrained
   where it used to narrow to its other members. Arguments nested deeper than
   64 levels are refused with the keyword `maxDepth`, and, only for a schema
-  that holds a regular expression or `uniqueItems`, oversized arguments are
-  refused with `maxSize`. `partner.notes.write` now declares its 2,000
+  that holds `uniqueItems`, oversized arguments are refused with `maxSize`. A
+  schema that uses `pattern` or `patternProperties` is not checked at the
+  gateway, because a backtracking pattern cannot be interrupted. `partner.notes.write` now declares its 2,000
   character limit as `maxLength`, so an oversized note is refused before the
   debit and without a receipt; `gateway/scripts/stress_test_live.py` accepts
   that refusal as well as the older zero-credit receipt. `jsonschema` is now

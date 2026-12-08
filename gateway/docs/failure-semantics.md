@@ -104,9 +104,12 @@ states this limit. What they leave behind differs by reason:
   before the permit budget check at the real cost, the IGA gate, human
   approval, the risk guard, any reservation, quote consume or debit, so there
   is no ledger entry and no receipt. Arguments nested deeper than 64 levels
-  are refused with the keyword `maxDepth`, and, only for a schema that holds a
-  regular expression or `uniqueItems`, arguments over 5,000 values or with a
-  string over 16,384 characters are refused with `maxSize`.
+  are refused with the keyword `maxDepth`, and, only for a schema that holds
+  `uniqueItems`, arguments over 5,000 values or with a string over 16,384
+  characters are refused with `maxSize`. A schema that uses `pattern` or
+  `patternProperties` is not checked at the gateway: the regular expression
+  engine can backtrack for seconds on a short input and cannot be interrupted,
+  so the tool validates that input itself.
   (`test_messages_route_refuses_before_any_debit`,
   `test_same_key_runs_after_the_arguments_are_corrected`,
   `test_a_permit_for_another_tool_is_denied_ahead_of_validation`) The governed idempotency claim is released,

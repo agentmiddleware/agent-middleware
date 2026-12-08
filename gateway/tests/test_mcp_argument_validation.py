@@ -405,13 +405,6 @@ def test_violations_name_paths_and_keywords_only():
             {"type": "object", "additionalProperties": {"type": "integer"}},
             id="additional-properties-map",
         ),
-        pytest.param(
-            {
-                "type": "object",
-                "patternProperties": {"^[a-z_]+$": {"type": "integer"}},
-            },
-            id="pattern-properties-map",
-        ),
     ],
 )
 @pytest.mark.parametrize(
@@ -421,11 +414,7 @@ def test_a_caller_supplied_key_never_appears_in_a_path(schema, key):
     """A key under an open map is caller text, however plain it looks."""
     violations = argument_violations(schema, {key: "x"})
 
-    assert violations in (
-        [{"path": "arguments", "keyword": "type"}],
-        # "key with spaces" does not match the pattern, so nothing constrains it.
-        [],
-    )
+    assert violations == [{"path": "arguments", "keyword": "type"}]
     assert key not in str(violations)
 
 
@@ -804,21 +793,77 @@ def test_a_costly_schema_bounds_the_size_of_the_input():
         "type": "object",
         "properties": {"xs": {"type": "array", "uniqueItems": True}},
     }
-    pattern = {
-        "type": "object",
-        "properties": {"t": {"type": "string", "pattern": "^(a+)+$"}},
-    }
 
     many = {"xs": [{"a": i} for i in range(MAX_COSTLY_NODES + 1)]}
-    long_text = {"t": "a" * (MAX_COSTLY_STRING + 1)}
+
+    long_text = {"xs": ["a" * (MAX_COSTLY_STRING + 1)]}
 
     assert argument_violations(unique, many) == [
         {"path": "arguments", "keyword": "maxSize"}
     ]
-    assert argument_violations(pattern, long_text) == [
+    assert argument_violations(unique, long_text) == [
         {"path": "arguments", "keyword": "maxSize"}
     ]
     assert argument_violations(unique, {"xs": [{"a": i} for i in range(100)]}) == []
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        pytest.param(
+            {
+                "type": "object",
+                "properties": {"t": {"type": "string", "pattern": "^(a+)+$"}},
+            },
+            id="pattern",
+        ),
+        pytest.param(
+            {
+                "type": "object",
+                "patternProperties": {"^(a+)+$": {"type": "integer"}},
+            },
+            id="pattern-properties",
+        ),
+        pytest.param(
+            {
+                "type": "object",
+                "properties": {
+                    "t": {"not": {"pattern": "^x"}},
+                    "n": {"type": "integer"},
+                },
+            },
+            id="pattern-under-not",
+        ),
+    ],
+)
+def test_a_schema_with_a_regular_expression_is_not_run(schema):
+    """A backtracking pattern can hold the gateway for seconds on a short
+    input and cannot be interrupted, so such a schema is not evaluated. The
+    input that would make it slow, and a type error beside it, both pass the
+    gateway; the tool validates its own input."""
+    slow = {"t": "a" * 40 + "!", "n": "not an integer", "a" * 40 + "!": "x"}
+
+    assert argument_violations(schema, slow) == []
+
+
+def test_a_property_named_like_a_keyword_is_not_a_keyword():
+    """A tool with a parameter called ``pattern`` is still checked, and its
+    input is not size-limited because of the name."""
+    schema = {
+        "type": "object",
+        "properties": {
+            "pattern": {"type": "string"},
+            "uniqueItems": {"type": "string"},
+            "mode": {"enum": ["pattern", "uniqueItems"], "default": "pattern"},
+        },
+        "required": ["pattern"],
+    }
+
+    assert argument_violations(schema, {"pattern": 5}) == [
+        {"path": "arguments.pattern", "keyword": "type"}
+    ]
+    assert argument_violations(schema, {"pattern": "x" * 900_000}) == []
+    assert argument_violations(schema, {"pattern": "ok", "mode": "pattern"}) == []
 
 
 def test_a_plain_schema_does_not_limit_the_size_of_the_input():

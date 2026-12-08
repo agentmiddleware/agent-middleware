@@ -95,7 +95,7 @@ async def _ensure_tables(session: AsyncSession) -> None:
 
 
 @pytest.mark.asyncio(loop_scope="session")
-async def test_postgres_budget_not_overspent_under_concurrency() -> None:
+async def test_postgres_budget_not_overspent_under_concurrency(clean_database) -> None:
     _require_opted_in_postgres()
     factory = get_session_factory()
     suffix = uuid.uuid4().hex[:12]
@@ -166,7 +166,7 @@ async def test_postgres_budget_not_overspent_under_concurrency() -> None:
 
 
 @pytest.mark.asyncio(loop_scope="session")
-async def test_postgres_integration_single_consume() -> None:
+async def test_postgres_integration_single_consume(clean_database) -> None:
     _require_opted_in_postgres()
     factory = get_session_factory()
     suffix = uuid.uuid4().hex[:12]

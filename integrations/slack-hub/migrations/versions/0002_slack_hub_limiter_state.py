@@ -5,7 +5,7 @@ Revises: 0001_hub_initial
 Create Date: 2026-12-04
 
 The hub uses its own DATABASE_URL. These tables match the limiter SQL in
-slack_hub.limiter and the gateway revision 058_slack_hub_limiter_state.
+slack_hub.limiter and the gateway revision 059_slack_hub_limiter_state.
 Timestamps are naive UTC because the limiter strips tzinfo before write.
 """
 

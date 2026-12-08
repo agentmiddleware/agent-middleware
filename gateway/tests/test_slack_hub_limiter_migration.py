@@ -18,7 +18,7 @@ def _script() -> ScriptDirectory:
 def test_slack_hub_limiter_migration_is_single_head() -> None:
     script = _script()
     heads = script.get_heads()
-    assert heads == ["058_slack_hub_limiter_state"]
-    revision = script.get_revision("058_slack_hub_limiter_state")
+    assert heads == ["059_slack_hub_limiter_state"]
+    revision = script.get_revision("059_slack_hub_limiter_state")
     assert revision is not None
-    assert revision.down_revision == "057_receipt_permit_seq_unique"
+    assert revision.down_revision == "058_seal_legacy_audit_chains"

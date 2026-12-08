@@ -267,7 +267,7 @@ worktree ~/amw-work/perf-slack-hub-limiter, not pushed as of Dec 3 ~4:25 AM PT).
 thread_id, cost_credits: Decimal = 1, now=None)) -> LimitCheckResult(turn_count, chain_started_at,
 rate_count, window_start, spent_credits, max_credits)`; raises `slack_hub.errors.SlackHubLimitExceeded`
 subclasses `TurnsLimitExceeded`, `WallTimeLimitExceeded`, `RateLimitExceeded`, `BudgetLimitExceeded`.
-It also owns gateway/migrations/versions/058_slack_hub_limiter_state.py.
+It also owns gateway/migrations/versions/059_slack_hub_limiter_state.py.
 READ those files (read-only; do not edit that worktree) and build to that contract.
 
 FILE-COLLISION RULE (both branches live under integrations/slack-hub): this branch MUST NOT create

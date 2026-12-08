@@ -12,7 +12,8 @@ DOCS_SOURCE = Path(__file__).resolve().parent / "docs-src"
 SITE_URL = "https://www.agentmiddleware.dev"
 LICENSE_LINE = "Apache 2.0 (gateway is Fair Source, FSL-1.1)"
 FRONT_MATTER_FIELDS = {"title", "section", "order", "description"}
-INLINE = re.compile(r"`([^`]+)`|\[([^\]]+)\]\(([^)]+)\)")
+# Code spans and complete links are atomic before bold delimiters are paired.
+INLINE = re.compile(r"`([^`]+)`|\[([^\]]+)\]\(([^)]+)\)|(\*\*)")
 HEADING = re.compile(r"^(#{1,6})\s+(.+)$")
 LIST_ITEM = re.compile(r"^(?:([-*])\s+|(\d+)\.\s+)(.+)$")
 TABLE_RULE = re.compile(
@@ -41,11 +42,22 @@ def _safe_href(destination: str) -> str:
 def _inline(source: str) -> str:
     parts: list[str] = []
     cursor = 0
-    for match in INLINE.finditer(source):
+    matches = list(INLINE.finditer(source))
+    strong_remaining = sum(match[4] is not None for match in matches)
+    strong_remaining -= strong_remaining % 2
+    in_strong = False
+    for match in matches:
         parts.append(html.escape(source[cursor : match.start()]))
-        code, label, destination = match.groups()
+        code, label, destination, strong = match.groups()
         if code is not None:
             parts.append(f"<code>{html.escape(code)}</code>")
+        elif strong is not None:
+            if strong_remaining:
+                parts.append("</strong>" if in_strong else "<strong>")
+                in_strong = not in_strong
+                strong_remaining -= 1
+            else:
+                parts.append(html.escape(strong))
         else:
             parts.append(
                 f'<a href="{_safe_href(destination)}">{html.escape(label)}</a>'
@@ -139,7 +151,17 @@ def render_markdown(source: str) -> str:
                 close_list()
                 result.append(f"<{kind}>")
                 list_kind = kind
-            result.append(f"<li>{_inline(item[3])}</li>")
+            task = (
+                re.fullmatch(r"\[([ xX])\]\s+(.+)", item[3]) if kind == "ul" else None
+            )
+            if task is not None:
+                checked = " checked" if task[1].casefold() == "x" else ""
+                result.append(
+                    '<li><label><input type="checkbox" disabled'
+                    f"{checked} /> {_inline(task[2])}</label></li>"
+                )
+            else:
+                result.append(f"<li>{_inline(item[3])}</li>")
         else:
             close_list()
             paragraph.append(stripped)

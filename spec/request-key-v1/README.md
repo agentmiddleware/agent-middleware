@@ -40,14 +40,15 @@ field path.
 The gateway compares the full arguments sent with a request to its first
 accepted request. Changing an excluded argument while reusing the same key
 causes `idempotency_key_reused`; the first result is not replayed. The billing
-REST and MCP REST invoke routes return HTTP 409 for that code. `/mcp` and
-`/mcp/messages` report the same message with JSON-RPC `-32603`. Match the
-message: that code is also used for other failures. Keep the arguments
+REST and MCP REST invoke routes return HTTP 409 for that code. `/mcp/messages` reports the same message with JSON-RPC `-32603`, and `/mcp` with
+`-32003`. Match the message: `-32603` is also used for other failures. Keep the arguments
 sent on a retry the same as the first try.
 
-If an agent regenerates arguments for a retry, a key derived from those
-arguments changes with them, and the retry becomes a new request that can
-dispatch and charge again. A hash of the arguments is therefore a poor
-identity for a retry; persist the key from the first attempt.
+If an agent regenerates arguments for a retry and derives the key from them,
+a change to any field the key covers produces a different key, and the retry
+becomes a new request that can dispatch and charge again. A change confined to
+an excluded field keeps the key but is rejected with `idempotency_key_reused`.
+A hash of the arguments is therefore a poor identity for a retry; persist the
+key from the first attempt.
 
 Apache 2.0 (gateway is Fair Source, FSL-1.1)

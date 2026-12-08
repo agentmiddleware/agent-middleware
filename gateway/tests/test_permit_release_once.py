@@ -99,6 +99,7 @@ class _Case:
                 wallet_id=self.wallet_id,
                 permit_id=self.permit_id,
                 idempotency_key=f"{self.tool_name}-call-{self.calls}",
+                message=f"operation-{self.calls}",
             ),
             headers=self.provisioned["agent_headers"],
         )

@@ -3491,6 +3491,7 @@ async def _upstream_refund_failure_with_key_lost(
                 wallet_id=wallet_id,
                 permit_id=permit["permit_id"],
                 idempotency_key=f"partner-upstream-unsigned-{suffix}-ok",
+                message="prior-success",
             ),
             headers=provisioned["agent_headers"],
         )

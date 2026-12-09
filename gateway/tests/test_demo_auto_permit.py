@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 from datetime import timedelta
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -20,7 +22,7 @@ from sqlalchemy import select
 from app.core.config import get_settings
 from app.core.time import utc_now
 from app.db.database import get_session_factory
-from app.db.models import PermitModel
+from app.db.models import ControlPlaneAuditEventModel, PermitModel, ReceiptModel
 from app.main import app
 from app.routers import mcp as mcp_router
 from app.schemas.billing import ServiceCategory
@@ -214,6 +216,41 @@ async def _permits_for(wallet_id: str) -> list[PermitModel]:
             select(PermitModel).where(PermitModel.subject_wallet_id == wallet_id)
         )
         return [p for p in rows.scalars() if p.permit_id not in _ISSUED_PERMIT_IDS]
+
+
+async def _mcp_invoke_audits(
+    wallet_id: str, tool: str
+) -> list[ControlPlaneAuditEventModel]:
+    async with get_session_factory()() as session:
+        rows = await session.execute(
+            select(ControlPlaneAuditEventModel).where(
+                ControlPlaneAuditEventModel.wallet_id == wallet_id,
+                ControlPlaneAuditEventModel.tool == tool,
+                ControlPlaneAuditEventModel.event == "mcp.invoke",
+            )
+        )
+        return list(rows.scalars())
+
+
+async def _receipts_for(wallet_id: str, tool: str) -> list[ReceiptModel]:
+    async with get_session_factory()() as session:
+        rows = await session.execute(
+            select(ReceiptModel).where(
+                ReceiptModel.wallet_id == wallet_id,
+                ReceiptModel.tool == tool,
+            )
+        )
+        return list(rows.scalars())
+
+
+def _audit_denial_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        record.message
+        for record in caplog.records
+        if record.name == "agent_middleware.audit"
+        and '"event": "mcp.invoke"' in record.message
+        and '"error": "wallet_access_denied"' in record.message
+    ]
 
 
 @pytest.mark.anyio
@@ -470,6 +507,81 @@ async def test_demo_key_cannot_auto_mint_for_another_wallet(
     assert await _permits_for(demo["wallet_id"]) == []
     assert await _permits_for(normal["agent_wallet_id"]) == []
     assert echo_tools == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("transport", ["rest", "jsonrpc"])
+async def test_demo_preflight_wallet_denial_skips_audit_inner_denial_writes_both(
+    client: AsyncClient,
+    clean_database,
+    demo_settings,
+    echo_tools,
+    caplog: pytest.LogCaptureFixture,
+    transport: str,
+) -> None:
+    """Demo preflight refuses before the governed pipeline writes audit.
+
+    A non-demo caller hits ``_execute_registered_tool_inner``, which writes
+    the ``mcp.invoke`` log line and the hash-chained row before it reads a
+    permit. A demo caller with no permit id is refused in
+    ``_maybe_mint_demo_permit`` and leaves neither record and no receipt.
+    """
+    tool = "partner.echo"
+    victim = await provision_agent_wallet(client)
+    demo = await _demo_key(client)
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="agent_middleware.audit"):
+        demo_response = await _call(
+            client,
+            transport=transport,
+            tool=tool,
+            wallet_id=victim["agent_wallet_id"],
+            api_key=demo["api_key"],
+            request_key=f"demo-preflight-wallet-{transport}",
+        )
+    _error(demo_response, transport, "wallet_access_denied")
+    assert "receipt_id" not in demo_response.text
+    assert await _mcp_invoke_audits(victim["agent_wallet_id"], tool) == []
+    assert await _receipts_for(victim["agent_wallet_id"], tool) == []
+    assert _audit_denial_lines(caplog) == []
+
+    caller = await provision_agent_wallet(client)
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="agent_middleware.audit"):
+        inner_response = await _call(
+            client,
+            transport=transport,
+            tool=tool,
+            wallet_id=victim["agent_wallet_id"],
+            api_key=caller["agent_headers"]["X-API-Key"],
+            request_key=f"inner-wallet-deny-{transport}",
+        )
+    _error(inner_response, transport, "wallet_access_denied")
+    assert "receipt_id" not in inner_response.text
+    audits = await _mcp_invoke_audits(victim["agent_wallet_id"], tool)
+    assert len(audits) == 1
+    assert audits[0].ok is False
+    assert audits[0].error == "wallet_access_denied"
+    assert audits[0].chain_hash
+    assert await _receipts_for(victim["agent_wallet_id"], tool) == []
+    assert len(_audit_denial_lines(caplog)) == 1
+    assert echo_tools == []
+
+
+def test_permit_docs_match_preflight_audit_and_leave_spec_pending_rfc() -> None:
+    repo = Path(__file__).resolve().parents[2]
+    spec = (repo / "spec" / "permit-v0.1.md").read_text(encoding="utf-8")
+    receipts = (repo / "site" / "docs-src" / "receipts.md").read_text(encoding="utf-8")
+    permits = (repo / "site" / "docs-src" / "permits.md").read_text(encoding="utf-8")
+    assert "agent cannot mint its own permit" in spec
+    assert "checked after permit validation" not in spec
+    assert "demo caller who sends no Permit" in receipts
+    assert (
+        "Wallet access denied before the Permit is consulted is written" not in receipts
+    )
+    assert "unkeyed retry verifies that bearer earlier" in permits
+    assert "opt-in for non-demo tenants" in permits
+    assert "self_issued_permit_auto_mint_disabled" in permits
 
 
 @pytest.mark.anyio

@@ -4,6 +4,12 @@ This repository starts with a fresh history. Releases are listed here once tagge
 
 ## [Unreleased]
 
+- Docs: site pages for permits and receipts describe reference gateway
+  auto-mint on `POST /mcp`. An unkeyed retry verifies an enterprise bearer
+  before a permit is minted, and a failed check is `idempotency_key_required`.
+  A demo wallet mismatch on `/mcp/messages` and
+  `/mcp/tools/{service_id}/invoke` writes no `mcp.invoke` audit. The normative
+  permit draft is unchanged because no RFC decision is linked.
 - Upstream MCP: optional reference status lookup (`register_reference_status_lookup`)
   performs a read-only `GET {origin}/amw/dispatch-status/{invocation_id}`. It is
   opt-in and registers nothing on import. The request sends `Accept-Encoding:

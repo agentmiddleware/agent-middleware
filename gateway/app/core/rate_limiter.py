@@ -97,6 +97,10 @@ _ANONYMOUS_BUCKET_PREFIX = "anonymous"
 # bounded.
 _PREAUTH_BUCKET_PREFIX = "preauth:rejected-credentials"
 _PREAUTH_LIMIT_MULTIPLIER = 10
+# The same traffic is also counted in one deployment-wide bucket, at
+# RATE_LIMIT_REJECTED_GLOBAL_MULTIPLIER times the per-client ceiling, so a flood
+# spread over many addresses meets a ceiling too. Unlike the per-client bucket
+# it never refuses a request before authentication; see ``dispatch``.
 
 # Prefix hashed with a presented X-API-Key to name its bucket; see
 # _api_key_bucket.
@@ -143,7 +147,8 @@ def rate_limit_discovery() -> dict[str, Any]:
     Requests whose credentials the app does not accept — a ``401``, the
     ``403`` an unknown API key is answered with, or any request to a route
     that never authenticates — are additionally charged to a shared per-client
-    bucket (``rejected_credentials_scope``); see
+    bucket (``rejected_credentials_scope``) and to a deployment-wide ceiling
+    (``rejected_credentials_global_multiplier`` times that bucket); see
     ``RateLimitMiddleware.dispatch``. An authenticated caller denied on scope
     is not: in a trust plane, denials are ordinary traffic.
     """
@@ -160,6 +165,9 @@ def rate_limit_discovery() -> dict[str, Any]:
         ),
         "rejected_credentials_scope": "shared_per_client_bucket",
         "rejected_credentials_multiplier": _PREAUTH_LIMIT_MULTIPLIER,
+        "rejected_credentials_global_multiplier": (
+            cfg.RATE_LIMIT_REJECTED_GLOBAL_MULTIPLIER
+        ),
         "burst_allowance": 0,
         "per_partner_override": False,
         "headers": [
@@ -248,6 +256,11 @@ def _limiter_namespace() -> str:
 def _anonymous_global_bucket() -> str:
     """Name the deployment-wide backstop shared by all anonymous callers."""
     return f"{_limiter_namespace()}:{_ANONYMOUS_BUCKET_PREFIX}:global"
+
+
+def _preauth_global_bucket() -> str:
+    """Name the deployment-wide ceiling on credentials that were not accepted."""
+    return f"{_limiter_namespace()}:{_PREAUTH_BUCKET_PREFIX}:global"
 
 
 def _api_key_bucket(presented_key: str | None, client_id: str = "unknown") -> str:
@@ -461,6 +474,15 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         limited = int(count) > effective_limit
         return limited, remaining, reset_in
 
+    @property
+    def preauth_global_limit(self) -> int:
+        """Deployment-wide ceiling on requests whose credentials were not accepted.
+
+        Read from settings on every use, like the anonymous backstop, so a
+        changed multiplier applies without rebuilding the middleware.
+        """
+        return self.preauth_limit * settings.RATE_LIMIT_REJECTED_GLOBAL_MULTIPLIER
+
     def _preauth_bucket(self, request: Request) -> str:
         """Name the shared bucket that unaccepted credentials are charged to."""
         namespace = (
@@ -608,6 +630,35 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             ),
             False,
         )
+
+    async def _preauth_global_reserve(
+        self,
+        global_bucket: str | None,
+        now: float,
+        *,
+        force_memory: bool = False,
+    ) -> tuple[bool, int | None]:
+        """Take a deployment-wide reservation, but never refuse the request.
+
+        Returns ``(reserved, over_ceiling_reset)``. When the ceiling is spent
+        the unit is not taken (``_reserve`` hands it straight back, so the
+        counter keeps meaning "reservations held") and ``over_ceiling_reset``
+        is the seconds until the window resets. The request is not refused
+        here: it still reaches authentication, so a valid credential is served
+        however many invalid ones arrived first. Only a credential that
+        authentication then refuses is answered 429.
+        """
+        if global_bucket is None:
+            return False, None
+        exhausted, reset_in = await self._reserve(
+            global_bucket,
+            now,
+            self.preauth_global_limit,
+            force_memory=force_memory,
+        )
+        if exhausted:
+            return False, reset_in
+        return True, None
 
     def _sweep_expired_buckets(self, window_start: float) -> None:
         """Drop in-memory buckets with nothing left inside the window.
@@ -772,6 +823,17 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         preauth_in_memory = False
         keep_reservation = False
 
+        # Deployment-wide ceiling on the same traffic (issue 276). The per-client
+        # bucket above leaves many addresses with one budget each; this one is
+        # shared by all of them while the counters are shared. It never refuses
+        # a request before authentication: over the ceiling the request still
+        # runs, and only a refused credential is answered 429.
+        global_bucket = None if keyless_route else _preauth_global_bucket()
+        global_reserved = False
+        global_in_memory = False
+        global_decided = False
+        over_ceiling_reset: int | None = None
+
         try:
             try:
                 rejection, preauth_reserved = await self._preauth_reserve(
@@ -779,6 +841,11 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                 )
                 if rejection is not None:
                     return rejection
+                (
+                    global_reserved,
+                    over_ceiling_reset,
+                ) = await self._preauth_global_reserve(global_bucket, now)
+                global_decided = True
                 for index, (bucket_key, applied_limit) in enumerate(bucket_limits):
                     limited, remaining, reset_in = await self._check_limit_with_redis(
                         bucket_key,
@@ -856,6 +923,19 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                     if rejection is not None:
                         return rejection
                     preauth_in_memory = preauth_reserved
+                if not global_decided:
+                    # Same for the deployment-wide ceiling: decide it from memory
+                    # rather than leave it undecided for the outage.
+                    (
+                        global_reserved,
+                        over_ceiling_reset,
+                    ) = await self._preauth_global_reserve(
+                        global_bucket,
+                        now,
+                        force_memory=True,
+                    )
+                    global_in_memory = global_reserved
+                    global_decided = True
                 for index, (bucket_key, applied_limit) in enumerate(bucket_limits):
                     limited, remaining, reset_in = await self._check_limit_in_memory(
                         bucket_key,
@@ -895,8 +975,27 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             # on the request was accepted. An authenticated caller denied on
             # scope hands its reservation back: in a trust plane, denials are
             # ordinary traffic, not abuse.
-            if _credentials_were_rejected(response):
+            credentials_rejected = _credentials_were_rejected(response)
+            if credentials_rejected:
                 keep_reservation = True
+
+            # Deferred rejection. The deployment-wide ceiling was already spent
+            # when this request arrived, so it was let through to authentication
+            # rather than refused: a credential the app accepted is served, and
+            # a request that never authenticated or was denied on scope is left
+            # as it is. Only a refused credential, already a 401 or 403 with no
+            # side effect, is answered 429 instead.
+            if credentials_rejected and over_ceiling_reset is not None:
+                return _rate_limited_response(
+                    self.preauth_global_limit,
+                    over_ceiling_reset,
+                    (
+                        "Rate limit exceeded. "
+                        f"{self.preauth_global_limit} requests per minute without "
+                        "accepted credentials allowed for this deployment; "
+                        "requests with accepted credentials are not affected."
+                    ),
+                )
 
             response.headers["X-RateLimit-Limit"] = str(self.limit)
             response.headers["X-RateLimit-Remaining"] = str(header_remaining)
@@ -912,4 +1011,10 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                     preauth_bucket,
                     now,
                     force_memory=preauth_in_memory,
+                )
+            if global_bucket is not None and global_reserved and not keep_reservation:
+                await self._release(
+                    global_bucket,
+                    now,
+                    force_memory=global_in_memory,
                 )

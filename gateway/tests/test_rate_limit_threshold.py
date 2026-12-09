@@ -22,6 +22,7 @@ from app.core.config import get_settings
 from app.core.rate_limiter import (
     _MEMORY_BUCKET_SWEEP_THRESHOLD,
     RateLimitMiddleware,
+    _preauth_global_bucket,
     rate_limit_discovery,
 )
 
@@ -67,6 +68,7 @@ def test_discovery_payload_matches_the_documented_120_default(monkeypatch) -> No
         {
             "RATE_LIMIT_PER_MINUTE": 120,
             "RATE_LIMIT_ANONYMOUS_GLOBAL_MULTIPLIER": 20,
+            "RATE_LIMIT_REJECTED_GLOBAL_MULTIPLIER": 10,
             "REDIS_URL": "",
         },
     )()
@@ -78,6 +80,7 @@ def test_discovery_payload_matches_the_documented_120_default(monkeypatch) -> No
     assert payload["burst_allowance"] == 0
     assert payload["unauthenticated_scope"] == "per_client_anonymous_bucket"
     assert payload["unauthenticated_global_multiplier"] == 20
+    assert payload["rejected_credentials_global_multiplier"] == 10
 
 
 @pytest.mark.anyio
@@ -961,3 +964,321 @@ async def test_readiness_route_wide_budget_limits_a_distributed_flood() -> None:
     assert statuses[30:] == [429]
     # Another route is not charged to the readiness route-wide bucket.
     assert await _status_for(limiter, "/v1/discover", client="198.51.100.200") == 200
+
+
+# --- Deployment-wide ceiling on unaccepted credentials (issue 276, part c) ---
+#
+# Limiter at 1 per minute: the per-client pre-auth ceiling is 10 and, with a
+# multiplier of 2, the deployment-wide ceiling is 20. Two addresses each send
+# ten unknown keys (every one is answered 403 and kept), which spends the
+# deployment-wide ceiling without touching a third address's own budget.
+
+_PER_CLIENT_CEILING = 10
+_DEPLOYMENT_CEILING = 20
+
+
+def _deployment_limiter(monkeypatch) -> RateLimitMiddleware:
+    from app.core import rate_limiter as rate_limiter_module
+
+    monkeypatch.setattr(
+        rate_limiter_module.settings, "RATE_LIMIT_REJECTED_GLOBAL_MULTIPLIER", 2
+    )
+    limiter = RateLimitMiddleware(_governed_app(), requests_per_minute=1)
+    limiter._redis_url = ""  # in-memory counters; no Redis client is opened
+    assert limiter.preauth_limit == _PER_CLIENT_CEILING
+    assert limiter.preauth_global_limit == _DEPLOYMENT_CEILING
+    return limiter
+
+
+async def _send(limiter, path: str, *, key: str | None = None, client: str):
+    transport = ASGITransport(app=limiter, client=(client, 5000))
+    headers = {"X-API-Key": key} if key is not None else {}
+    async with AsyncClient(transport=transport, base_url="http://test") as http:
+        return await http.get(path, headers=headers)
+
+
+async def _spend_deployment_ceiling(limiter) -> None:
+    for address in ("192.0.2.1", "192.0.2.2"):
+        for index in range(_PER_CLIENT_CEILING):
+            response = await _send(
+                limiter,
+                "/v1/wallets",
+                key=f"unknown-key-{address}-{index}",
+                client=address,
+            )
+            assert response.status_code == 403
+            assert response.json()["detail"]["error"] == "invalid_api_key"
+
+
+def _held(limiter, bucket: str) -> int:
+    window_start = time.time() - limiter.window
+    return len([ts for ts in limiter._requests.get(bucket, ()) if ts > window_start])
+
+
+@pytest.mark.anyio
+async def test_a_flood_across_many_addresses_meets_a_deployment_wide_ceiling(
+    monkeypatch,
+) -> None:
+    """Invalid keys spread over many addresses were bounded per address only."""
+    limiter = _deployment_limiter(monkeypatch)
+    await _spend_deployment_ceiling(limiter)
+
+    # Fresh addresses have spent nothing of their own, so the refusal below can
+    # only come from the deployment-wide ceiling. Before it existed each of
+    # these was answered 403 forever.
+    for index in range(5):
+        response = await _send(
+            limiter,
+            "/v1/wallets",
+            key=f"another-unknown-key-{index}",
+            client=f"198.51.100.{index + 1}",
+        )
+        assert response.status_code == 429
+        assert response.json()["detail"]["error"] == "rate_limited"
+        assert response.headers["X-RateLimit-Limit"] == str(_DEPLOYMENT_CEILING)
+        assert int(response.headers["Retry-After"]) >= 1
+        assert CREDENTIAL_REJECTED_HEADER.lower() not in response.headers
+
+
+@pytest.mark.anyio
+async def test_valid_credentials_are_served_when_the_deployment_ceiling_is_spent(
+    monkeypatch, accepted_keys
+) -> None:
+    """Deferred rejection: over the ceiling, a request still reaches auth."""
+    limiter = _deployment_limiter(monkeypatch)
+    await _spend_deployment_ceiling(limiter)
+    bucket = _preauth_global_bucket()
+    assert _held(limiter, bucket) == _DEPLOYMENT_CEILING
+
+    for index, address in enumerate(("198.51.100.20", "198.51.100.21")):
+        response = await _send(
+            limiter, "/v1/wallets", key=accepted_keys[index], client=address
+        )
+        assert response.status_code == 200
+        assert response.json() == {"source": "env"}
+
+    # Served requests neither spend nor change the ceiling.
+    assert _held(limiter, bucket) == _DEPLOYMENT_CEILING
+
+
+@pytest.mark.anyio
+async def test_over_the_ceiling_only_a_refused_credential_is_answered_429(
+    monkeypatch, accepted_keys
+) -> None:
+    """A route that never authenticates, and a scope denial, are left alone."""
+    limiter = _deployment_limiter(monkeypatch)
+    await _spend_deployment_ceiling(limiter)
+
+    public = await _send(limiter, "/v1/discover", client="198.51.100.30")
+    assert public.status_code == 200
+    assert public.json() == {"public": True}
+
+    # Authenticated, then denied on scope: ordinary governed traffic.
+    denied = await _send(
+        limiter, "/v1/wallets/denied", key=accepted_keys[2], client="198.51.100.31"
+    )
+    assert denied.status_code == 403
+    assert denied.json()["detail"] == {"error": "insufficient_scope"}
+
+    # No credential at all on a route that requires one is a refused credential.
+    missing = await _send(limiter, "/v1/wallets", client="198.51.100.32")
+    assert missing.status_code == 429
+
+
+@pytest.mark.anyio
+async def test_requests_over_the_ceiling_do_not_inflate_the_counter(
+    monkeypatch,
+) -> None:
+    """The counter keeps meaning reservations held, however hard it is hit."""
+    limiter = _deployment_limiter(monkeypatch)
+    await _spend_deployment_ceiling(limiter)
+    bucket = _preauth_global_bucket()
+
+    for index in range(40):
+        response = await _send(
+            limiter,
+            "/v1/wallets",
+            key=f"flood-key-{index}",
+            client=f"203.0.113.{index + 1}",
+        )
+        assert response.status_code == 429
+
+    assert _held(limiter, bucket) == _DEPLOYMENT_CEILING
+
+
+@pytest.mark.anyio
+async def test_accepted_credentials_hand_back_the_deployment_reservation(
+    monkeypatch, accepted_keys
+) -> None:
+    limiter = _deployment_limiter(monkeypatch)
+    bucket = _preauth_global_bucket()
+
+    for index in range(5):
+        response = await _send(
+            limiter,
+            "/v1/wallets",
+            key=accepted_keys[index],
+            client=f"198.51.100.{index + 1}",
+        )
+        assert response.status_code == 200
+
+    assert _held(limiter, bucket) == 0
+
+    refused = await _send(limiter, "/v1/wallets", key="unknown-key", client="192.0.2.9")
+    assert refused.status_code == 403
+    assert _held(limiter, bucket) == 1
+
+
+@pytest.mark.anyio
+async def test_a_request_the_per_key_bucket_refuses_gives_the_reservation_back(
+    monkeypatch, accepted_keys
+) -> None:
+    """Refused before it ran, so it owes neither reservation."""
+    limiter = _deployment_limiter(monkeypatch)
+    bucket = _preauth_global_bucket()
+
+    first = await _send(
+        limiter, "/v1/wallets", key=accepted_keys[0], client="198.51.100.40"
+    )
+    second = await _send(
+        limiter, "/v1/wallets", key=accepted_keys[0], client="198.51.100.40"
+    )
+
+    assert (first.status_code, second.status_code) == (200, 429)
+    assert _held(limiter, bucket) == 0
+
+
+@pytest.mark.anyio
+async def test_the_per_client_ceiling_still_refuses_before_authentication(
+    monkeypatch, accepted_keys
+) -> None:
+    """Part (a)/(b) behavior is unchanged: an exhausted address is refused."""
+    limiter = _deployment_limiter(monkeypatch)
+    for index in range(_PER_CLIENT_CEILING):
+        await _send(
+            limiter, "/v1/wallets", key=f"unknown-key-{index}", client="192.0.2.50"
+        )
+
+    response = await _send(
+        limiter, "/v1/wallets", key=accepted_keys[0], client="192.0.2.50"
+    )
+
+    assert response.status_code == 429
+    assert "per client" in response.json()["detail"]["message"]
+
+
+@pytest.mark.anyio
+async def test_keyless_routes_are_not_charged_to_the_deployment_ceiling(
+    monkeypatch,
+) -> None:
+    from app.core import rate_limiter as rate_limiter_module
+
+    monkeypatch.setattr(
+        rate_limiter_module.settings, "RATE_LIMIT_REJECTED_GLOBAL_MULTIPLIER", 2
+    )
+    limiter = _anonymous_limiter(1)  # answers 200 on every path, no auth at all
+    bucket = _preauth_global_bucket()
+
+    for index in range(5):
+        assert (
+            await _status_for(limiter, "/health/ready", client=f"192.0.2.{index + 1}")
+            == 200
+        )
+
+    assert _held(limiter, bucket) == 0
+
+
+class _SharedRedis:
+    """Counters two workers share, as one Redis would hold them."""
+
+    def __init__(self, *, fail_on: str | None = None) -> None:
+        self.counts: dict[str, int] = {}
+        self.fail_on = fail_on
+        self.failed = False
+
+    async def incr(self, key: str) -> int:
+        if self.fail_on and self.fail_on in key and not self.failed:
+            self.failed = True
+            raise ConnectionError("simulated command failure")
+        self.counts[key] = self.counts.get(key, 0) + 1
+        return self.counts[key]
+
+    async def expire(self, key: str, _seconds: int) -> bool:
+        return True
+
+    async def decr(self, key: str) -> int:
+        self.counts[key] = self.counts.get(key, 0) - 1
+        return self.counts[key]
+
+    async def delete(self, key: str) -> int:
+        self.counts.pop(key, None)
+        return 1
+
+    async def aclose(self) -> None:
+        return None
+
+
+def _worker(monkeypatch, shared: _SharedRedis) -> RateLimitMiddleware:
+    limiter = _deployment_limiter(monkeypatch)
+    limiter._redis_url = "redis://shared.test:6379/0"
+
+    async def _get_redis():
+        return shared
+
+    limiter._get_redis = _get_redis  # type: ignore[method-assign]
+    return limiter
+
+
+@pytest.mark.anyio
+async def test_the_ceiling_is_deployment_wide_across_workers_with_shared_counters(
+    monkeypatch,
+) -> None:
+    shared = _SharedRedis()
+    worker_a = _worker(monkeypatch, shared)
+    worker_b = _worker(monkeypatch, shared)
+
+    for limiter, address in ((worker_a, "192.0.2.1"), (worker_b, "192.0.2.2")):
+        for index in range(_PER_CLIENT_CEILING):
+            response = await _send(
+                limiter, "/v1/wallets", key=f"unknown-{address}-{index}", client=address
+            )
+            assert response.status_code == 403
+
+    # Neither worker has seen more than half of the ceiling on its own.
+    response = await _send(
+        worker_a, "/v1/wallets", key="one-more-unknown-key", client="198.51.100.77"
+    )
+    assert response.status_code == 429
+
+
+@pytest.mark.anyio
+async def test_a_redis_command_failure_keeps_the_ceiling_in_force_from_memory(
+    monkeypatch, accepted_keys
+) -> None:
+    """The deployment reservation is taken from memory, and given back from it."""
+    shared = _SharedRedis(fail_on=":preauth:rejected-credentials:global")
+    worker = _worker(monkeypatch, shared)
+    bucket = _preauth_global_bucket()
+
+    refused = await _send(worker, "/v1/wallets", key="unknown-key", client="192.0.2.60")
+    assert refused.status_code == 403
+    assert shared.failed
+    assert _held(worker, bucket) == 1
+
+    accepted = await _send(
+        worker, "/v1/wallets", key=accepted_keys[0], client="192.0.2.61"
+    )
+    assert accepted.status_code == 200
+    assert _held(worker, bucket) == 1
+
+
+def test_the_deployment_ceiling_multiplier_has_a_default_and_must_be_positive() -> None:
+    from pydantic import ValidationError
+
+    from app.core.config import Settings
+
+    assert Settings().RATE_LIMIT_REJECTED_GLOBAL_MULTIPLIER == 10
+    for bad in (0, -1):
+        with pytest.raises(ValidationError):
+            Settings(RATE_LIMIT_REJECTED_GLOBAL_MULTIPLIER=bad)
+    assert Settings(RATE_LIMIT_REJECTED_GLOBAL_MULTIPLIER=1)

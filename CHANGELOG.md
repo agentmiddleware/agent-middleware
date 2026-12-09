@@ -4,6 +4,18 @@ This repository starts with a fresh history. Releases are listed here once tagge
 
 ## [Unreleased]
 
+- Rate limiting: requests whose credentials the app does not accept are now
+  also counted against a deployment-wide ceiling, `RATE_LIMIT_REJECTED_GLOBAL_MULTIPLIER`
+  (default 10) times the per-client pre-auth ceiling. Before, a flood of
+  invalid keys spread over many addresses was bounded per address only. The
+  ceiling never refuses a request before authentication: over it, a valid key
+  is still served, a route that never authenticates and a scope denial are
+  answered as before, and only a refused credential is answered `429` instead
+  of `401` or `403`, with `X-RateLimit-Limit` set to the ceiling. A client that
+  treats `403 invalid_api_key` as final can see `429` for the same bad key
+  during a flood. The ceiling caps refusals, not the work of checking a key,
+  and it is deployment-wide only with `REDIS_URL` set. Discovery publishes
+  `rejected_credentials_global_multiplier`. Part (c) of issue 276.
 - Upstream MCP: optional reference status lookup (`register_reference_status_lookup`)
   performs a read-only `GET {origin}/amw/dispatch-status/{invocation_id}`. It is
   opt-in and registers nothing on import. The request sends `Accept-Encoding:

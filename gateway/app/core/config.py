@@ -356,15 +356,14 @@ class Settings(BaseSettings):
 
     @field_validator("JEV_RISK_GUARD")
     @classmethod
-    def _reject_auto_risk_guard(
-        cls, value: DuplicateGuardMode
-    ) -> DuplicateGuardMode:
+    def _reject_auto_risk_guard(cls, value: DuplicateGuardMode) -> DuplicateGuardMode:
         # ``auto`` is a duplicate-guard mode only. The risk guard escalates on
         # ``enforce`` and skips ``off``, so ``auto`` would send state to the
         # advisory service without ever opening the approval gate.
         if value is DuplicateGuardMode.AUTO:
             raise ValueError("JEV_RISK_GUARD must be one of off, log, enforce")
         return value
+
     TYPESAFE_API_KEY: SecretStr = SecretStr("")
     # Optional PostHog product tracking (docs/product-analytics.md). Blank
     # key = tracking off. Declared here so .env entries load.

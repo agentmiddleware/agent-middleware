@@ -322,6 +322,11 @@ async def test_standard_mcp_demo_permit_uses_configured_caps_and_denies_other_to
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(demo_settings, "ENABLE_STANDARD_MCP_ENDPOINT", True)
+    # Demo mint does not consult the non-demo opt-in. Force the product
+    # default off so this call still succeeds only because the tenant is demo.
+    monkeypatch.setattr(demo_settings, "MCP_AUTO_MINT_SELF_ISSUED_PERMIT", False)
+    monkeypatch.setattr(demo_settings, "MCP_AUTO_MINT_SELF_ISSUED_PERMIT_TENANTS", "")
+    monkeypatch.setattr(demo_settings, "MCP_AUTO_MINT_SELF_ISSUED_PERMIT_KEY_IDS", "")
     monkeypatch.setattr(demo_settings, "DEMO_AUTO_PERMIT_MAX_CREDITS", Decimal("2"))
     monkeypatch.setattr(demo_settings, "DEMO_AUTO_PERMIT_TTL_SECONDS", 60)
     demo = await _demo_key(client)
@@ -575,6 +580,8 @@ def test_permit_docs_match_preflight_audit_and_leave_spec_pending_rfc() -> None:
         "Wallet access denied before the Permit is consulted is written" not in receipts
     )
     assert "unkeyed retry verifies that bearer earlier" in permits
+    assert "opt-in for non-demo tenants" in permits
+    assert "self_issued_permit_auto_mint_disabled" in permits
 
 
 @pytest.mark.anyio

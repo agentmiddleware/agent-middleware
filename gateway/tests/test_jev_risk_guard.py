@@ -216,10 +216,8 @@ def test_defaults_and_invalid_modes(monkeypatch):
                 Settings(_env_file=None, **{field: value})
     with pytest.raises(ValidationError):
         Settings(_env_file=None, JEV_RISK_GUARD="auto")
-    assert (
-        Settings(_env_file=None, MCP_UPSTREAM_DUPLICATE_GUARD="auto").MCP_UPSTREAM_DUPLICATE_GUARD
-        is DuplicateGuardMode.AUTO
-    )
+    settings = Settings(_env_file=None, MCP_UPSTREAM_DUPLICATE_GUARD="auto")
+    assert settings.MCP_UPSTREAM_DUPLICATE_GUARD is DuplicateGuardMode.AUTO
 
 
 @pytest.mark.anyio

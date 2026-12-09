@@ -145,8 +145,8 @@ budget authority when the arguments may vary within that authority.
 AMW is a pre-revenue Preview, and the gateway is Fair Source, FSL-1.1-ALv2.
 Live action-permit issuance remains frozen; the normal application does not
 mount `/v1/action-permits`. Start with the
-[typed-action guide](../../gateway/docs/concepts/typed-actions.md) and
-[runnable fixture](../../examples/typed-action/README.md), which creates its
+[typed-action guide](https://github.com/agentmiddleware/agent-middleware/blob/main/gateway/docs/concepts/typed-actions.md) and
+[runnable fixture](https://github.com/agentmiddleware/agent-middleware/blob/main/examples/typed-action/README.md), which creates its
 records locally and demonstrates a retry returning the original receipt ID.
 The remote effect is deduplicated only if the tool honors the forwarded key.
 The gateway does not yet verify signed agent origin before permit evaluation.

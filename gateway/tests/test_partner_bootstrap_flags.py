@@ -123,10 +123,23 @@ def _run_main(monkeypatch, extra: list[str]) -> int:
     return bootstrap.main()
 
 
-def _assert_no_secret_leak(combined: str) -> None:
+def _without(text: str, *chosen_by_test: object) -> str:
+    """Remove text the test itself chose, such as a key file path or a random id.
+
+    The 4 character tail of the minted key is a random hex string. A random path
+    or id can contain the same 4 characters by chance without the key being
+    printed, so the tail check runs only on what the CLI could have taken from
+    the key. The full key and its 8 character head are checked on the whole text.
+    """
+    for known in sorted({str(item) for item in chosen_by_test}, key=len, reverse=True):
+        text = text.replace(known, "")
+    return text
+
+
+def _assert_no_secret_leak(combined: str, *chosen_by_test: object) -> None:
     assert MINTED_KEY not in combined
     assert MINTED_KEY[:8] not in combined
-    assert MINTED_KEY[-4:] not in combined
+    assert MINTED_KEY[-4:] not in _without(combined, *chosen_by_test)
     assert BOOTSTRAP_SECRET not in combined
 
 
@@ -159,7 +172,7 @@ def test_cli_output_modes_never_print_full_key(monkeypatch, capsys, tmp_path, mo
     assert _run_main(monkeypatch, extra) == 0
     captured = capsys.readouterr()
     combined = captured.out + captured.err
-    _assert_no_secret_leak(combined)
+    _assert_no_secret_leak(combined, key_path, tmp_path)
     assert "[created]" in captured.err
     assert "[created]" not in captured.out
     if mode == "--json":
@@ -178,6 +191,36 @@ def test_cli_output_modes_never_print_full_key(monkeypatch, capsys, tmp_path, mo
         assert f"key_file:           {key_path}\n" in captured.out
 
 
+@pytest.mark.parametrize("mode", ["--json", None])
+def test_key_file_path_holding_the_key_tail_is_not_reported_as_a_leak(
+    monkeypatch, capsys, tmp_path, mode
+):
+    # Issue 472: a random path can hold the same 4 characters as the key tail.
+    key_path = tmp_path / f"{MINTED_KEY[-4:]}.key"
+    extra = ["--key-file", str(key_path)]
+    if mode:
+        extra.append(mode)
+    assert _run_main(monkeypatch, extra) == 0
+    captured = capsys.readouterr()
+    combined = captured.out + captured.err
+    assert MINTED_KEY[-4:] in combined
+    _assert_no_secret_leak(combined, key_path, tmp_path)
+
+
+def test_leak_check_still_catches_the_tail_outside_the_chosen_text():
+    tail = MINTED_KEY[-4:]
+    chosen = f"/work/{tail}/minted.key"
+    _assert_no_secret_leak(f"key_file: {chosen}\n", chosen)
+    with pytest.raises(AssertionError):
+        _assert_no_secret_leak(f"key_file: {chosen}\n")
+    with pytest.raises(AssertionError):
+        _assert_no_secret_leak(f"key_file: {chosen}\nkey ends {tail}\n", chosen)
+    with pytest.raises(AssertionError):
+        _assert_no_secret_leak(f"{MINTED_KEY[:8]}", chosen)
+    with pytest.raises(AssertionError):
+        _assert_no_secret_leak(MINTED_KEY, chosen)
+
+
 @pytest.mark.parametrize("mode", ["--key-only", "--json", None])
 def test_cli_key_file_writes_0600_and_omits_full_key_from_stdio(
     monkeypatch, capsys, tmp_path, mode
@@ -189,7 +232,7 @@ def test_cli_key_file_writes_0600_and_omits_full_key_from_stdio(
     assert _run_main(monkeypatch, extra) == 0
     captured = capsys.readouterr()
     combined = captured.out + captured.err
-    _assert_no_secret_leak(combined)
+    _assert_no_secret_leak(combined, key_path, tmp_path)
     assert str(key_path) in captured.out
     assert key_path.read_text(encoding="utf-8") == MINTED_KEY
     assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
@@ -421,7 +464,9 @@ def test_write_failure_after_mint_prints_key_id_not_secret(
     assert "revoke" in captured.err.lower()
     assert MINTED_KEY not in combined
     assert MINTED_KEY[:8] not in combined
-    assert MINTED_KEY[-4:] not in combined
+    assert MINTED_KEY[-4:] not in _without(
+        combined, key_path, tmp_path, agent_id, key_name, sponsor_name
+    )
     assert bootstrap_secret not in combined
 
 

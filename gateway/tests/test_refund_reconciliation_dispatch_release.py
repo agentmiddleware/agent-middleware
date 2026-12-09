@@ -456,6 +456,51 @@ async def test_operator_retry_returns_the_call_slot_of_an_undispatched_call(
         get_service_registry().unregister_local(scenario.tool_name)
 
 
+@pytest.mark.anyio
+async def test_operator_retry_leaves_a_boolean_call_count_untouched(
+    client, clean_database, monkeypatch
+):
+    """A JSON boolean is not a call slot (#466).
+
+    ``True`` is a subclass of ``int`` and ``True - 1`` is ``0``, so an
+    ``isinstance`` check would store a zero and free a slot the counter never
+    held. The credit reservation still comes back.
+    """
+    scenario = await _failed_call_with_raising_refund_checkpoint(
+        client,
+        monkeypatch,
+        suffix="bool-count",
+        checkpoint_commits=True,
+        other_spend=True,
+        failure_mode="pre_dispatch_failure",
+        max_calls=3,
+    )
+    try:
+        attempt = await scenario.attempt()
+        assert attempt.call_slot_reserved is True
+        assert attempt.dispatched_at is None
+        async with get_session_factory()() as session:
+            permit = await session.get(PermitModel, scenario.permit_id)
+            assert permit is not None
+            permit.tool_call_counts_json = json.dumps({scenario.tool_name: True})
+            session.add(permit)
+            await session.commit()
+        spent_before = await scenario.spent_credits()
+
+        resolved = await scenario.operator_retry()
+        assert resolved.status_code == 200, resolved.text
+
+        async with get_session_factory()() as session:
+            permit = await session.get(PermitModel, scenario.permit_id)
+        assert permit is not None
+        stored = json.loads(permit.tool_call_counts_json or "{}")
+        assert stored[scenario.tool_name] is True
+        assert await scenario.spent_credits() == spent_before - CALL_COST
+        assert (await scenario.attempt()).budget_released_at is not None
+    finally:
+        get_service_registry().unregister_local(scenario.tool_name)
+
+
 @requires_sqlite_row_lock_noop
 @pytest.mark.anyio
 async def test_release_landing_inside_the_operator_retry_is_not_repeated(

@@ -1,0 +1,17 @@
+{
+  "type": "event_callback",
+  "token": "TEST-ONLY-legacy-token",
+  "team_id": "T_TEST",
+  "api_app_id": "A_TEST",
+  "event_id": "Ev_WORKER_REPLY",
+  "event_time": 1700000002,
+  "event": {
+    "type": "message",
+    "bot_id": "B_WORKER",
+    "text": "done: finished the summary",
+    "ts": "1700000002.000100",
+    "thread_ts": "1700000000.000100",
+    "channel": "C_CONNECT",
+    "event_ts": "1700000002.000100"
+  }
+}

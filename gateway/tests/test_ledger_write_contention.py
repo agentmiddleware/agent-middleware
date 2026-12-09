@@ -95,7 +95,7 @@ def _call_body(
         "method": "tools/call",
         "params": {
             "name": tool_name,
-            "arguments": {"message": "hello"},
+            "arguments": {"message": idempotency_key},
             "mcpContext": {
                 "wallet_id": wallet_id,
                 "permit_id": permit_id,

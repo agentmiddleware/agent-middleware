@@ -4,6 +4,14 @@ This repository starts with a fresh history. Releases are listed here once tagge
 
 ## [Unreleased]
 
+- Audit: `wallet_access_denied` events are appended to the authenticated
+  caller's audit chain, or to the gateway stream when the caller has no
+  wallet. The wallet named in the request is stored only as
+  `requested_wallet_id`. `permit_required` stores `idempotency_key_hmac`
+  (HMAC-SHA256 with the API-key pepper, domain label
+  `amw-audit-idempotency-key-v1`; SHA-256 of that same message only when no
+  pepper is available) instead of the raw idempotency key. Existing rows are
+  not rewritten.
 - Upstream MCP: optional reference status lookup (`register_reference_status_lookup`)
   performs a read-only `GET {origin}/amw/dispatch-status/{invocation_id}`. It is
   opt-in and registers nothing on import. The request sends `Accept-Encoding:

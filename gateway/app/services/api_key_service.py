@@ -156,6 +156,15 @@ def _api_key_hash_pepper() -> bytes | None:
     return None
 
 
+def pepper_for_keyed_digest() -> bytes | None:
+    """Pepper for domain-separated HMACs that are not API-key hashes.
+
+    Same bytes as API-key hashing, including the public local-dev pepper.
+    Callers must domain-separate the message. Never log the return value.
+    """
+    return _api_key_hash_pepper()
+
+
 def api_key_hashing_configured() -> bool:
     return _api_key_hash_pepper() is not None
 

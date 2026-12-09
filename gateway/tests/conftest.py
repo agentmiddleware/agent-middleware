@@ -208,6 +208,12 @@ os.environ.setdefault("VALID_API_KEYS", "test-key")
 # for examples that flip back to strict at the test boundary).
 os.environ.setdefault("TRUST_MODE_ENABLED", "false")
 os.environ.setdefault("ALLOW_LEGACY_UNPERMITTED_MCP", "true")
+# Product default is off: POST /mcp does not mint a self-issued permit unless
+# the caller opts in (or is the demo tenant). Tests written before that flip
+# call tools/call without a permit id; keep them on the opted-in path. Tests
+# of the new default set MCP_AUTO_MINT_SELF_ISSUED_PERMIT false on the
+# settings object.
+os.environ.setdefault("MCP_AUTO_MINT_SELF_ISSUED_PERMIT", "true")
 # Stop the suite from self-throttling. RateLimitMiddleware exempts only the
 # literal "test-key"; unauthenticated requests share a per-client
 # "anonymous" bucket (one address in tests) and provisioned agent keys each get their own, so a fast full-suite

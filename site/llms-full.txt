@@ -9,7 +9,7 @@ Origin roles:
 - https://www.agentmiddleware.dev: human site and published proof. Its homepage
   issues free sandbox demo keys inline with no account needed. It executes no
   tools and holds no customer data.
-- https://api.thisisatest.tech: the gateway itself. All protected actions live
+- https://api.agentmiddleware.dev: the gateway itself. All protected actions live
   here.
 
 Do not treat the marketing origin as an API base URL.
@@ -73,6 +73,10 @@ trust-keys.json --expect-issuer https://api.thisisatest.tech` checks the
 signature with no API credential and no callback to the issuer. Exit 0 verified,
 1 invalid, 2 undetermined.
 
+The gateway signed this receipt while it answered at api.thisisatest.tech, so
+the receipt and the key snapshot name that earlier hostname as the issuer. Keep
+it in --expect-issuer for this sample. Live calls use api.agentmiddleware.dev.
+
 Exit 0 proves the receipt matches the supplied key snapshot. It does not
 independently authenticate who supplied that snapshot; pin the key through a
 trusted channel before relying on issuer identity.
@@ -84,9 +88,9 @@ access is needed: download receipt.json, trust-keys.json, verify_receipt.py, and
 from https://www.agentmiddleware.dev/proof/, run `python3 -m pip install
 cryptography`, then `python3 verify_receipt.py --bundle receipt.json --keys
 trust-keys.json --expect-issuer https://api.thisisatest.tech`. Keyless live
-calls: https://api.thisisatest.tech/health and
-https://api.thisisatest.tech/.well-known/trust-keys.json. Public API contract:
-https://api.thisisatest.tech/openapi.json and https://api.thisisatest.tech/docs.
+calls: https://api.agentmiddleware.dev/health and
+https://api.agentmiddleware.dev/.well-known/trust-keys.json. Public API contract:
+https://api.agentmiddleware.dev/openapi.json and https://api.agentmiddleware.dev/docs.
 The free sandbox demo key can run the demo tool. Production tool calls need a
 design partner key (Preview).
 
@@ -111,7 +115,7 @@ customer validation, production settlement, or compliance evidence.
 
 ## Runtime honesty
 
-GET https://api.thisisatest.tech/health/dependencies
+GET https://api.agentmiddleware.dev/health/dependencies
 
 HTTP 200 alone does not mean every dependency is ready. Inspect `status` and
 the selected tool's dependencies. Health never replaces authentication or

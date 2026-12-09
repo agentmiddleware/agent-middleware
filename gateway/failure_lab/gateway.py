@@ -298,6 +298,8 @@ def boot_standalone_environment(
             "ENABLE_DOGFOOD_TOOL": "false",
             "ENABLE_DEV_KEY_SELF_PROVISION": "false",
             "ENABLE_STANDARD_MCP_ENDPOINT": "true",
+            # Lab scenarios call POST /mcp without a permit id.
+            "MCP_AUTO_MINT_SELF_ISSUED_PERMIT": "true",
             "MCP_UPSTREAM_ENABLED": "false",
             "TRUST_SIGNING_KEY_ID": "failure-lab-ephemeral-ed25519",
             "TRUST_SIGNING_PRIVATE_KEY_B64": seed,

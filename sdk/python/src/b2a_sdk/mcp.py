@@ -162,6 +162,48 @@ def generate_manifest(
     return manifest
 
 
+def _tool_input_schema(tool: dict[str, Any]) -> dict[str, Any]:
+    """Return the gateway tool's JSON Schema for its arguments.
+
+    A supplied schema is returned as is: the gateway permits one that omits
+    the root ``type``. Falls back to an open object only when the manifest
+    entry carries none.
+    """
+    schema = tool.get("inputSchema")
+    if not isinstance(schema, dict):
+        schema = tool.get("input_schema")
+    if not isinstance(schema, dict):
+        return {"type": "object", "properties": {}}
+    return schema
+
+
+def _legacy_kwargs_content(schema: dict[str, Any], arguments: dict[str, Any]) -> dict | None:
+    """Return the content of a pre issue #360 ``{"kwargs": {...}}`` wrapper.
+
+    Bridges before issue #360 advertised one ``kwargs`` object. The same shape
+    can also be a direct argument the tool's own schema accepts, so it counts
+    as a wrapper only when the schema rejects the arguments as sent and
+    accepts the wrapped object. Returns None in every other case, including a
+    schema that cannot be evaluated, so the arguments are forwarded unchanged.
+    """
+    legacy = arguments.get("kwargs")
+    if len(arguments) != 1 or not isinstance(legacy, dict):
+        return None
+    try:
+        from jsonschema.validators import validator_for  # type: ignore[import-untyped]
+        from referencing import Registry
+
+        validator_class = validator_for(schema)
+        validator_class.check_schema(schema)
+        # An empty registry keeps a remote ``$ref`` from being fetched.
+        validator = validator_class(schema, registry=Registry())
+        if validator.is_valid(arguments) or not validator.is_valid(legacy):
+            return None
+    except Exception:
+        return None
+    return legacy
+
+
 def generate_standalone_server(
     output_path: str,
     title: str = "B2A MCP Server",
@@ -273,10 +315,26 @@ async def serve_async(
     """
     try:
         from mcp.server.fastmcp import Context, FastMCP
+        from mcp.server.fastmcp.tools import Tool
+        from mcp.server.fastmcp.utilities.func_metadata import ArgModelBase
         from mcp.types import CallToolResult, TextContent
+        from pydantic import ConfigDict
     except ImportError:
         print('Error: mcp package required. Install: pip install "amw-sdk[mcp]"')
         return
+
+    class GatewayArguments(ArgModelBase):
+        """Accept any argument object and hand it to the handler unchanged.
+
+        The gateway validates arguments against the tool's own schema, so the
+        bridge forwards them as sent instead of re-validating them against a
+        Python signature.
+        """
+
+        model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
+
+        def model_dump_one_level(self) -> dict[str, Any]:
+            return {"arguments": dict(self.model_extra or {})}
 
     manifest = generate_manifest(api_url=api_url)
     tools = manifest.get("tools", [])
@@ -375,9 +433,10 @@ async def serve_async(
     for tool in tools:
         name = tool.get("name", "unknown")
         desc = tool.get("description", "")
+        input_schema = _tool_input_schema(tool)
 
-        async def create_handler(svc_id: str, svc_name: str):
-            async def handler(ctx: Context, **kwargs: dict[str, Any]) -> Any:
+        def create_handler(svc_id: str, schema: dict[str, Any]):
+            async def handler(ctx: Context, arguments: dict[str, Any]) -> Any:
                 meta = ctx.request_context.meta
                 metadata = (
                     meta.model_dump(mode="json", by_alias=True, exclude_none=True)
@@ -385,16 +444,28 @@ async def serve_async(
                     else {}
                 )
                 idempotency_key = metadata.get("io.agentmiddleware/idempotency_key")
+                legacy = _legacy_kwargs_content(schema, arguments)
+                if legacy is not None:
+                    arguments = legacy
                 return await call_tool(
                     service_id=svc_id,
-                    input_data=kwargs.pop("kwargs", kwargs),
+                    input_data=arguments,
                     api_key=os.getenv("B2A_API_KEY", ""),
                     idempotency_key=idempotency_key,
                 )
 
             return handler
 
-        mcp.add_tool(await create_handler(name, desc), name=name, description=desc)
+        # Advertise the gateway's own input schema and forward arguments as
+        # sent. FastMCP would otherwise derive both from the handler signature.
+        mcp.add_tool(create_handler(name, input_schema), name=name, description=desc)
+        registered: Tool | None = mcp._tool_manager.get_tool(name)
+        if registered is None:
+            raise RuntimeError(f"FastMCP did not register tool {name!r}")
+        registered.parameters = input_schema
+        registered.fn_metadata = registered.fn_metadata.model_copy(
+            update={"arg_model": GatewayArguments}
+        )
 
     output = sys.stderr if transport == "stdio" else sys.stdout
     print(f"Starting MCP server with {len(tools)} tools...", file=output)

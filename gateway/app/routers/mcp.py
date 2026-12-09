@@ -3226,14 +3226,15 @@ async def _execute_registered_tool_inner(
                 caller=CallerIdentity.for_wallet(wallet_id),
             )
         except Exception as refund_exc:
-            # Two reasons. The diagnostic one carries the refund store's (and,
-            # below, the audit store's) own text and stays in the server log
-            # and the RuntimeError the route logs under a correlation id. The
-            # one that travels names the tool's error but never
-            # infrastructure text, matching the upstream-dispatch shape. The
-            # audit event stores the fixed code only: the wallet's own key can
-            # read its events, and the event's error is covered by its hash
-            # and signature, so it cannot be redacted after it is written.
+            # The diagnostic reason carries the refund store's and, below, the
+            # audit store's text to the server log. The other reason names the
+            # tool's error but not infrastructure text and is stored for replay
+            # on a governed call. Routes answer the bare ``refund_failed`` code
+            # and a signed receipt carries that code alone. The audit event
+            # stores only the fixed code because the wallet's key can read it
+            # and its signed error cannot be redacted. Without a governed call,
+            # the diagnostic reason reaches the route's catch-all, which logs
+            # it under a correlation id and answers ``internal_error``.
             diagnostic_error = f"refund_failed:{refund_exc}; tool_error:{exc}"
             error = f"refund_failed; tool_error:{exc}"
             logger.error(

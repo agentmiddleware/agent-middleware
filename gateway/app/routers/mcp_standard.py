@@ -120,6 +120,7 @@ from app.routers.mcp import (
     _internal_error,
     _json_nesting_depth_exceeds,
     _loads_strict_json,
+    _public_jsonrpc_message,
     _terminal_record_contended_data,
     _value_error_jsonrpc_code,
     _verified_enterprise_principal,
@@ -995,9 +996,11 @@ async def _governed_tools_call(
         data = dict(e.extra_data)
         if e.receipt:
             data["receipt"] = e.receipt
-        # The tool's own exception text stays in the server log: a tool
-        # failure answers the canned reason code, as on /mcp/messages.
-        message = "tool_execution_failed" if e.tool_originated else str(e)
+        # Same message as /mcp/messages for the same error: a stable reason
+        # code passes through bare, and a tool's own exception text never
+        # travels. That includes the text after ``refund_failed;``, which the
+        # stored reason carries for the audit trail.
+        message = _public_jsonrpc_message(e, code=e.jsonrpc_code)
         raise _mcp_error(e.jsonrpc_code, message, data or None) from e
     except ToolExecutionError as e:
         logger.error("mcp_tool_execution_failed surface=/mcp request_id=%s", request_id)

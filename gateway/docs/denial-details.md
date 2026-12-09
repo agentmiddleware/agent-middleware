@@ -229,14 +229,15 @@ or Sentinel recovers.
 | `refund_failed` | The tool/dispatch failed and its debit could not be refunded; an operator work item is pending. | Do not retry the action; complete and verify refund reconciliation first. |
 | `failed_refunded` | Reconciliation finalized a stale prepared or otherwise confirmed failure and compensated any debit. | Inspect adjacent dispatch error/audit context for the underlying cause; use a new key only for an intentional retry. |
 
-For `refund_failed`, the API error names the tool's own error after the
-reason (`refund_failed; tool_error:…` for a local tool,
-`refund_failed; upstream_error:…` for a configured upstream tool) and may
-append `audit_failed`. The refund store's and audit store's own text never
-travels: it is kept in the server log only. The linked audit event stores the
-stable `refund_failed` code, because the wallet's own key can read its audit
-events and an event's error cannot be redacted after it is written. The
-portable receipt signs only the stable `refund_failed` reason; refund
+For a governed `refund_failed`, the API error is the bare code `refund_failed`
+on `POST /mcp`, `POST /mcp/messages` and the REST invoke route, on the first
+call and on every replay. The tool's own error, the upstream error code, and
+the refund and audit stores' text are not part of that error. The local-tool
+audit event stores only the stable code; an upstream audit event can include
+the upstream reason. A caller that can read the wallet's audit events can read
+their `error` fields. The stores' diagnostic text remains in the server log.
+When signed, the portable receipt carries only the stable `refund_failed`
+reason; refund
 reconciliation state remains adjacent API/audit context.
 
 `error.data.upstream_result` is sent by `POST /mcp` and `POST /mcp/messages`

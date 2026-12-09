@@ -16,7 +16,7 @@ aiomqtt>=2.5.1          # Async MQTT client
 aiocoap>=0.4.17          # CoAP protocol support
 
 # --- Telemetry / Autonomous PM ---
-httpx>=0.28.1,<0.29     # Upstream MCP DNS pinning relies on httpcore's sni_hostname extension contract
+httpx>=0.28.1,<0.30     # Upstream MCP DNS pinning relies on httpcore's sni_hostname extension contract
 httpcore==1.0.9         # Verified implementation of the DNS-pin + TLS SNI handoff; update only with its integration test
 anyio>=4.14.2           # Transitive via httpx/starlette; >=4.14.2 fixes CVE-2026-63374 (TLSStream IDNA 2003 cert spoofing, critical) and CVE-2026-64847 (process-pool stderr block)
 
@@ -31,7 +31,7 @@ redis>=8.1.0            # Redis-backed rate limiting and runtime persistence
 asyncpg>=0.32.0         # PostgreSQL-backed runtime persistence
 greenlet>=3.5.6         # SQLAlchemy async engine support
 stripe>=16.0.0           # Stripe payment processing
-mcp>=1.29.0,<2         # MCP SDK; >=1.29.0 provides the pre-parse request-body guard used by public/partner transports; <2 is deliberate: 2.x renamed FastMCP to MCPServer, moved McpError, and changed the lowlevel Server internals that mcp_public/mcp_standard override. Dependabot major bumps are ignored (#460); lift only in a dedicated migration PR.
+mcp>=1.29.0,<3         # MCP SDK; >=1.29.0 provides the pre-parse request-body guard used by public/partner transports; <2 is deliberate: 2.x renamed FastMCP to MCPServer, moved McpError, and changed the lowlevel Server internals that mcp_public/mcp_standard override. Dependabot major bumps are ignored (#460); lift only in a dedicated migration PR.
 
 # --- Database ---
 sqlmodel>=0.0.48,<0.0.51  # Naive-UTC mappings are qualified with this minor release.

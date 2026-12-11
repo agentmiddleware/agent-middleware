@@ -36,6 +36,7 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 from mcp.server.mcpserver import Context, MCPServer
+from mcp.types import CallToolResult, TextContent
 from pydantic import StrictInt, StrictStr
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.requests import Request
@@ -275,13 +276,9 @@ def build_downstream_app(
         payment_id: StrictStr,
         amount: StrictInt,
         currency: StrictStr = "USD",
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | CallToolResult:
         meta = ctx.request_context.meta
-        meta_payload = (
-            meta.model_dump(mode="json", by_alias=True, exclude_none=True)
-            if meta is not None
-            else {}
-        )
+        meta_payload = dict(meta) if meta is not None else {}
         request = RefundRequest.from_mapping(
             {
                 "operation_id": operation_id,
@@ -301,7 +298,11 @@ def build_downstream_app(
                 idempotency_key=idempotency_key,
             )
         except NativeConflictError as exc:
-            raise ValueError(exc.code) from exc
+            return CallToolResult(
+                content=[TextContent(type="text", text=exc.code)],
+                is_error=True,
+                structured_content={"error": exc.code},
+            )
         payload = result.as_dict()
         payload["forwarded_invocation_id"] = meta_payload.get(_INVOCATION_META_KEY)
         payload["forwarded_idempotency_key"] = idempotency_key or None

@@ -329,10 +329,10 @@ async def test_unknown_method_is_not_a_server_error(
         payload = response.json()
         assert payload["error"]["code"] == -32601, response.text
     elif method in {"tools/execute", "INITIALIZE"}:
-        # Methods the SDK does not model are rejected as invalid params.
+        # MCP 2 returns method-not-found for methods the server does not model.
         # They still must not run a tool.
         payload = response.json()
-        assert payload["error"]["code"] == -32602, response.text
+        assert payload["error"]["code"] == -32601, response.text
     assert effect_tool == []
 
 

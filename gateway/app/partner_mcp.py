@@ -221,11 +221,7 @@ def _bearer_candidate(scope: Scope) -> str:
 
 def _safe_forwarded_metadata(ctx: Context) -> dict[str, str | None]:
     metadata = ctx.request_context.meta
-    payload: dict[str, Any] = (
-        metadata.model_dump(mode="json", by_alias=True, exclude_none=True)
-        if metadata is not None
-        else {}
-    )
+    payload: dict[str, Any] = dict(metadata) if metadata is not None else {}
 
     def bounded_string(key: str) -> str | None:
         value = payload.get(key)

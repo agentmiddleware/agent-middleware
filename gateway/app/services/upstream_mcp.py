@@ -530,9 +530,7 @@ class _InjectedClientTransport(httpx2.AsyncBaseTransport):
     def __init__(self, client: httpx.AsyncClient) -> None:
         self._client = client
 
-    async def handle_async_request(
-        self, request: httpx2.Request
-    ) -> httpx2.Response:
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
         legacy_request = httpx.Request(
             request.method,
             str(request.url),
@@ -577,9 +575,7 @@ class _PinnedAsyncTransport(httpx2.AsyncBaseTransport):
             trust_env=False,
         )
 
-    async def handle_async_request(
-        self, request: httpx2.Request
-    ) -> httpx2.Response:
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
         if (
             request.url != self._expected_url
             or request.headers.get("Host") != self._expected_host_header

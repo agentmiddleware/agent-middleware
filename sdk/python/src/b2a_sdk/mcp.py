@@ -419,7 +419,15 @@ async def serve_async(
                         structuredContent=structured,
                     )
                 result = envelope["result"]
-                return result if legacy_result_format else CallToolResult.model_validate(result)
+                if legacy_result_format:
+                    return result
+                parsed_result = CallToolResult.model_validate(result)
+                receipt = result.get("receipt") if isinstance(result, dict) else None
+                if receipt is not None:
+                    metadata = dict(parsed_result.meta or {})
+                    metadata.setdefault("io.agentmiddleware/receipt", receipt)
+                    parsed_result = parsed_result.model_copy(update={"meta": metadata})
+                return parsed_result
             except (ValueError, KeyError, TypeError):
                 structured = _gateway_response_uncertain(
                     keyed=idempotency_key is not None, response=response
@@ -438,11 +446,7 @@ async def serve_async(
         def create_handler(svc_id: str, schema: dict[str, Any]):
             async def handler(ctx: Context, arguments: dict[str, Any]) -> Any:
                 meta = ctx.request_context.meta
-                metadata = (
-                    meta.model_dump(mode="json", by_alias=True, exclude_none=True)
-                    if meta is not None
-                    else {}
-                )
+                metadata = dict(meta) if meta is not None else {}
                 idempotency_key = metadata.get("io.agentmiddleware/idempotency_key")
                 legacy = _legacy_kwargs_content(schema, arguments)
                 if legacy is not None:
@@ -462,7 +466,9 @@ async def serve_async(
         registered: Tool | None = mcp._tool_manager.get_tool(name)
         if registered is None:
             raise RuntimeError(f"MCPServer did not register tool {name!r}")
-        registered.parameters = input_schema
+        registered.parameters = (
+            input_schema if "type" in input_schema else {"type": "object", **input_schema}
+        )
         registered.fn_metadata = registered.fn_metadata.model_copy(
             update={"arg_model": GatewayArguments}
         )
@@ -483,9 +489,7 @@ async def serve_async(
     elif transport == "sse":
         import uvicorn
 
-        server = uvicorn.Server(
-            uvicorn.Config(mcp.sse_app(), host="127.0.0.1", port=port)
-        )
+        server = uvicorn.Server(uvicorn.Config(mcp.sse_app(), host="127.0.0.1", port=port))
         await server.serve()
     else:
         raise ValueError(f"Unknown transport: {transport}")

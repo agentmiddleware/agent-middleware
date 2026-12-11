@@ -155,10 +155,10 @@ _STATUS_VALUES = [
 ]
 
 _READ_ONLY = mcp_types.ToolAnnotations(
-    readOnlyHint=True,
-    destructiveHint=False,
-    idempotentHint=True,
-    openWorldHint=False,
+    read_only_hint=True,
+    destructive_hint=False,
+    idempotent_hint=True,
+    open_world_hint=False,
 )
 
 _TOOLS: list[mcp_types.Tool] = [
@@ -177,7 +177,7 @@ _TOOLS: list[mcp_types.Tool] = [
             "disagrees without demonstrating a bad signature; remaining "
             "statuses mean the verifier cannot tell."
         ),
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {
                 "bundle": {
@@ -204,7 +204,7 @@ _TOOLS: list[mcp_types.Tool] = [
             "required": ["bundle"],
             "additionalProperties": False,
         },
-        outputSchema={
+        output_schema={
             "type": "object",
             "properties": {
                 "ok": {
@@ -251,12 +251,12 @@ _TOOLS: list[mcp_types.Tool] = [
             "for receipt verification, or where its public discovery and "
             "verification endpoints live. The tool name is a legacy alias."
         ),
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {},
             "additionalProperties": False,
         },
-        outputSchema={
+        output_schema={
             "type": "object",
             "properties": {
                 "name": {"type": "string"},
@@ -326,7 +326,7 @@ _TOOLS: list[mcp_types.Tool] = [
             "full input schemas live at GET /mcp/tools.json. This tool "
             "cannot invoke anything."
         ),
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {
                 "category": {
@@ -350,7 +350,7 @@ _TOOLS: list[mcp_types.Tool] = [
             },
             "additionalProperties": False,
         },
-        outputSchema={
+        output_schema={
             "type": "object",
             "properties": {
                 "tools": {
@@ -673,7 +673,7 @@ def _build_public_mcp_server() -> Server:
             raise _mcp_error(-32603, "internal_error") from exc
         return mcp_types.CallToolResult(
             content=[mcp_types.TextContent(type="text", text=text)],
-            structuredContent=structured,
+            structured_content=structured,
         )
 
     return Server(

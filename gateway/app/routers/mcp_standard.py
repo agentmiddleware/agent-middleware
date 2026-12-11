@@ -72,7 +72,7 @@ import logging
 import time
 from datetime import timedelta
 from decimal import Decimal, InvalidOperation
-from typing import Any
+from typing import Any, cast
 
 import anyio
 import mcp.types as mcp_types
@@ -83,7 +83,7 @@ from mcp.server.streamable_http_manager import (
     StreamableHTTPSessionManager,
 )
 from mcp.shared.exceptions import MCPError
-from pydantic import TypeAdapter, ValidationError
+from pydantic import ConfigDict, TypeAdapter, ValidationError
 from starlette.responses import JSONResponse, Response
 from starlette.types import Message, Receive, Scope, Send
 
@@ -156,6 +156,16 @@ _META_KEY_SOURCE = 'params._meta["io.agentmiddleware/idempotency_key"]'
 # A legacy-transport client may send its key in params.mcpContext; the
 # source label names that location in the conflict/refusal payload.
 _LEGACY_CONTEXT_KEY_SOURCE = "params.mcpContext.idempotency_key"
+
+
+class _StandardCallToolRequestParams(mcp_types.CallToolRequestParams):
+    model_config = ConfigDict(extra="allow")
+
+
+class _GovernedCallToolResult(mcp_types.CallToolResult):
+    permit_id: str | None = None
+    receipt: dict[str, Any] | None = None
+
 
 # Idempotency scope for auto-minted permits; distinct from the governed-call
 # scope so mint replay and call replay never collide.
@@ -325,18 +335,17 @@ def _meta_idempotency_key_source(
     refused, never fall through to a generated key. A JSON ``null`` entry is
     the one value that reads as absent, matching an omitted entry.
     """
-    meta = params.meta
-    extra = getattr(meta, "model_extra", None) if meta is not None else None
-    if not extra or _IDEMPOTENCY_META_KEY not in extra:
+    meta = cast(dict[str, Any], params.meta or {})
+    if _IDEMPOTENCY_META_KEY not in meta:
         return None
-    value = extra[_IDEMPOTENCY_META_KEY]
+    value = meta[_IDEMPOTENCY_META_KEY]
     if value is None:
         return None
     return (_META_KEY_SOURCE, value)
 
 
 def _action_permit_reference(params: mcp_types.CallToolRequestParams) -> str | None:
-    meta = getattr(params.meta, "model_extra", None) or {}
+    meta = cast(dict[str, Any], params.meta or {})
     extra = params.model_extra or {}
     legacy = extra.get("mcpContext", {})
     values = []
@@ -1035,8 +1044,8 @@ def _build_standard_mcp_server() -> Server:
 
     async def handle_call_tool(
         ctx: Any,
-        req: mcp_types.CallToolRequestParams,
-    ) -> mcp_types.CallToolResult:
+        req: _StandardCallToolRequestParams,
+    ) -> _GovernedCallToolResult:
         """Governed tools/call.
 
         Registered directly (not through the ``@server.call_tool()``
@@ -1078,7 +1087,7 @@ def _build_standard_mcp_server() -> Server:
                 meta = dict(payload.get("_meta") or {})
                 meta[_RECEIPT_META_KEY] = receipt
                 payload["_meta"] = meta
-            return mcp_types.CallToolResult.model_validate(payload)
+            return _GovernedCallToolResult.model_validate(payload)
         except MCPError:
             raise
         except Exception as e:
@@ -1090,13 +1099,16 @@ def _build_standard_mcp_server() -> Server:
             error = _internal_error(e, surface="/mcp", request_id=request_id)
             raise _mcp_error(error["code"], error["message"], error["data"]) from e
 
-    return Server(
+    server = Server(
         McpGenerator.MANIFEST_NAME,
         version=MCP_SERVER_VERSION,
         instructions=_SERVER_INSTRUCTIONS,
         on_list_tools=list_tools,
-        on_call_tool=handle_call_tool,
     )
+    server.add_request_handler(
+        "tools/call", _StandardCallToolRequestParams, handle_call_tool
+    )
+    return server
 
 
 _standard_mcp_server = _build_standard_mcp_server()
@@ -1153,10 +1165,12 @@ class _SdkTransportResponse(Response):
         server: Server,
         *,
         max_request_body_size: int | None = None,
+        preserve_top_level_receipt: bool = False,
     ) -> None:
         super().__init__()
         self._server = server
         self._max_request_body_size = max_request_body_size
+        self._preserve_top_level_receipt = preserve_top_level_receipt
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if self._max_request_body_size is not None:
@@ -1257,8 +1271,83 @@ class _SdkTransportResponse(Response):
             json_response=True,
             stateless=True,
         )
+        response_messages: list[Message] = []
+
+        async def capture_send(message: Message) -> None:
+            response_messages.append(message)
+
         async with manager.run():
-            await manager.handle_request(scope, receive, send)
+            await manager.handle_request(scope, receive, capture_send)
+
+        if self._preserve_top_level_receipt:
+            self._restore_top_level_receipt(response_messages)
+        for message in response_messages:
+            await send(message)
+
+    @staticmethod
+    def _restore_top_level_receipt(messages: list[Message]) -> None:
+        start = next(
+            (
+                message
+                for message in messages
+                if message["type"] == "http.response.start"
+            ),
+            None,
+        )
+        if start is None or start["status"] != 200:
+            return
+        body_messages = [
+            message for message in messages if message["type"] == "http.response.body"
+        ]
+        if not body_messages:
+            return
+        body = b"".join(message.get("body", b"") for message in body_messages)
+        try:
+            payload = json.loads(body)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return
+        result = payload.get("result") if isinstance(payload, dict) else None
+        if not isinstance(result, dict):
+            return
+        meta = result.get("_meta") if isinstance(result, dict) else None
+        receipt = meta.get(_RECEIPT_META_KEY) if isinstance(meta, dict) else None
+        if receipt is None:
+            return
+        changed = False
+        if "receipt" not in result:
+            result["receipt"] = receipt
+            changed = True
+        if (
+            "permit_id" not in result
+            and isinstance(receipt, dict)
+            and isinstance(receipt.get("permit_id"), str)
+        ):
+            result["permit_id"] = receipt["permit_id"]
+            changed = True
+        if not changed:
+            return
+        try:
+            encoded = json.dumps(
+                payload,
+                ensure_ascii=False,
+                separators=(",", ":"),
+                allow_nan=False,
+            ).encode("utf-8")
+        except (TypeError, ValueError):
+            return
+        headers = [
+            (name, value)
+            for name, value in start["headers"]
+            if name.lower() != b"content-length"
+        ]
+        headers.append((b"content-length", str(len(encoded)).encode("ascii")))
+        start["headers"] = headers
+        messages[:] = [
+            message for message in messages if message["type"] != "http.response.body"
+        ]
+        messages.append(
+            {"type": "http.response.body", "body": encoded, "more_body": False}
+        )
 
 
 @router.post(
@@ -1359,7 +1448,10 @@ async def handle_standard_mcp(
     _require_enabled()
     _validate_origin(request)
     request.scope.setdefault("state", {})["auth_context"] = auth
-    return _SdkTransportResponse(_standard_mcp_server)
+    return _SdkTransportResponse(
+        _standard_mcp_server,
+        preserve_top_level_receipt=True,
+    )
 
 
 @router.api_route("", methods=["GET", "DELETE"], include_in_schema=False)

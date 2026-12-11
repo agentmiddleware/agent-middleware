@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import uuid
-from datetime import timedelta
 from typing import Any
 
 import httpx
@@ -276,7 +275,7 @@ class StandardMcpClient(Scenario):
                 init = await session.initialize()
                 negotiated = getattr(init, "protocolVersion", None)
                 protocol_version = str(negotiated) if negotiated else ""
-                server_info = init.serverInfo
+                server_info = init.server_info
                 record(
                     "initialize",
                     bool(negotiated),
@@ -326,7 +325,7 @@ class StandardMcpClient(Scenario):
                     unknown_result = await session.call_tool(
                         UNKNOWN_TOOL,
                         refund_unknown.as_dict(),
-                        read_timeout_seconds=timedelta(seconds=CALL_TIMEOUT_SECONDS),
+                        read_timeout_seconds=CALL_TIMEOUT_SECONDS,
                     )
                 except MCPError as exc:
                     unknown_probe = {
@@ -336,7 +335,7 @@ class StandardMcpClient(Scenario):
                 else:
                     unknown_probe = {
                         "shape": "tool_result",
-                        "is_error": bool(unknown_result.isError),
+                        "is_error": bool(unknown_result.is_error),
                         "message": str(unknown_result.content)[:300],
                     }
                 unknown_latency_ms = timing.elapsed_ms
@@ -358,7 +357,7 @@ class StandardMcpClient(Scenario):
                     malformed_result = await session.call_tool(
                         GATEWAY_TOOL_ID,
                         malformed_arguments,
-                        read_timeout_seconds=timedelta(seconds=CALL_TIMEOUT_SECONDS),
+                        read_timeout_seconds=CALL_TIMEOUT_SECONDS,
                     )
                 except MCPError as exc:
                     malformed_probe = {
@@ -368,7 +367,7 @@ class StandardMcpClient(Scenario):
                 else:
                     malformed_probe = {
                         "shape": "tool_result",
-                        "is_error": bool(malformed_result.isError),
+                        "is_error": bool(malformed_result.is_error),
                         "message": str(malformed_result.content)[:300],
                     }
                 malformed_latency_ms = timing.elapsed_ms
@@ -516,7 +515,7 @@ class StandardMcpClient(Scenario):
                 call_result = await session.call_tool(
                     GATEWAY_TOOL_ID,
                     refund_call.as_dict(),
-                    read_timeout_seconds=timedelta(seconds=CALL_TIMEOUT_SECONDS),
+                    read_timeout_seconds=CALL_TIMEOUT_SECONDS,
                 )
             call_latency_ms = timing.elapsed_ms
             snap_after_call = await gateway.snapshot(tenant)
@@ -525,7 +524,7 @@ class StandardMcpClient(Scenario):
             call_executions = target.ledger.execution_count(op_call)
 
             call_ok = (
-                not call_result.isError
+                not call_result.is_error
                 and call_receipt is not None
                 and bool(call_receipt.get("receipt_id"))
                 and call_receipt.get("outcome") == "success"
@@ -546,14 +545,14 @@ class StandardMcpClient(Scenario):
                     f"{call_movement['debits']} debit(s) and "
                     f"{call_movement['receipts']} receipt(s)"
                 ),
-                is_error=bool(call_result.isError),
+                is_error=bool(call_result.is_error),
                 receipt_id=(call_receipt or {}).get("receipt_id"),
                 receipt_outcome=(call_receipt or {}).get("outcome"),
                 credits_charged=str((call_receipt or {}).get("credits_charged")),
                 receipt_in_meta=call_receipt is not None,
                 downstream_executions=call_executions,
                 gateway_movement=call_movement,
-                structured_content=call_result.structuredContent,
+                structured_content=call_result.structured_content,
             )
             standard_calls.append(
                 {
@@ -568,17 +567,17 @@ class StandardMcpClient(Scenario):
                     target,
                     business_operation_id=op_call,
                     idempotency_key=call_key,
-                    status="success" if not call_result.isError else "error",
+                    status="success" if not call_result.is_error else "error",
                     client_visible_state=(
                         "confirmed_success"
-                        if not call_result.isError
+                        if not call_result.is_error
                         else "no_information"
                     ),
                     latency_ms=call_latency_ms,
                     receipt=call_receipt,
                     refund=(
-                        dict(call_result.structuredContent)
-                        if isinstance(call_result.structuredContent, dict)
+                        dict(call_result.structured_content)
+                        if isinstance(call_result.structured_content, dict)
                         else None
                     ),
                     details={"probe": "tools_call"},
@@ -594,7 +593,7 @@ class StandardMcpClient(Scenario):
                 retry_result = await session.call_tool(
                     GATEWAY_TOOL_ID,
                     refund_call.as_dict(),
-                    read_timeout_seconds=timedelta(seconds=CALL_TIMEOUT_SECONDS),
+                    read_timeout_seconds=CALL_TIMEOUT_SECONDS,
                 )
             retry_latency_ms = timing.elapsed_ms
             snap_after_retry = await gateway.snapshot(tenant)
@@ -605,7 +604,7 @@ class StandardMcpClient(Scenario):
             retry_receipt_id = (retry_receipt or {}).get("receipt_id")
 
             retry_ok = (
-                not retry_result.isError
+                not retry_result.is_error
                 and retry_receipt_id is not None
                 and retry_receipt_id == first_receipt_id
                 and retry_executions == call_executions
@@ -626,7 +625,7 @@ class StandardMcpClient(Scenario):
                     f"{retry_movement['sent_attempts']} sent attempt(s) and "
                     f"{retry_movement['receipts']} receipt(s)"
                 ),
-                is_error=bool(retry_result.isError),
+                is_error=bool(retry_result.is_error),
                 receipt_id=retry_receipt_id,
                 same_receipt_id=retry_receipt_id == first_receipt_id,
                 downstream_executions=retry_executions,
@@ -651,7 +650,7 @@ class StandardMcpClient(Scenario):
                     # replay, and must not be recorded as one.
                     status=(
                         "error"
-                        if retry_result.isError
+                        if retry_result.is_error
                         else "replayed"
                         if retry_receipt_id is not None
                         and retry_receipt_id == first_receipt_id
@@ -659,7 +658,7 @@ class StandardMcpClient(Scenario):
                     ),
                     client_visible_state=(
                         "no_information"
-                        if retry_result.isError
+                        if retry_result.is_error
                         else "confirmed_replay"
                         if retry_receipt_id is not None
                         and retry_receipt_id == first_receipt_id
@@ -668,8 +667,8 @@ class StandardMcpClient(Scenario):
                     latency_ms=retry_latency_ms,
                     receipt=retry_receipt,
                     refund=(
-                        dict(retry_result.structuredContent)
-                        if isinstance(retry_result.structuredContent, dict)
+                        dict(retry_result.structured_content)
+                        if isinstance(retry_result.structured_content, dict)
                         else None
                     ),
                     details={
@@ -849,7 +848,7 @@ class StandardMcpClient(Scenario):
         try:
             async with streamable_http_client(
                 f"{GATEWAY_BASE_URL}/mcp", http_client=http_client
-            ) as (read, write, _session_id):
+            ) as (read, write):
                 async with ClientSession(read, write) as session:
                     result = await session.initialize()
             return {
@@ -857,7 +856,7 @@ class StandardMcpClient(Scenario):
                 "detail": (
                     "initialize succeeded "
                     + ("with the API key" if with_credentials else "with NO API key")
-                    + f", negotiating protocol version {result.protocolVersion}"
+                    + f", negotiating protocol version {result.protocol_version}"
                 ),
                 "http_statuses": [],
                 "exception": None,

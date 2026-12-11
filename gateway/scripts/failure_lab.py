@@ -201,6 +201,7 @@ import httpx  # noqa: E402
 from httpx import ASGITransport, AsyncClient  # noqa: E402
 from mcp import ClientSession  # noqa: E402
 from mcp.client.streamable_http import streamable_http_client  # noqa: E402
+from mcp.server.mcpserver.exceptions import ToolError  # noqa: E402
 from mcp.server.mcpserver import Context, MCPServer  # noqa: E402
 from mcp.server.transport_security import TransportSecuritySettings  # noqa: E402
 from mcp.shared.exceptions import MCPError  # noqa: E402
@@ -435,18 +436,19 @@ class PaymentRail:
             idempotency_key: str | None = None,
         ) -> dict[str, Any]:
             meta = ctx.request_context.meta
-            forwarded = (
-                meta.model_dump(mode="json", by_alias=True, exclude_none=True)
-                if meta is not None
-                else {}
-            )
-            return rail.execute(
-                vendor=vendor,
-                invoice=invoice,
-                amount_usd=amount_usd,
-                idempotency_key=idempotency_key,
-                forwarded_meta=forwarded,
-            )
+            forwarded = dict(meta) if meta is not None else {}
+            try:
+                return rail.execute(
+                    vendor=vendor,
+                    invoice=invoice,
+                    amount_usd=amount_usd,
+                    idempotency_key=idempotency_key,
+                    forwarded_meta=forwarded,
+                )
+            except ValueError as exc:
+                if "idempotency_error" not in str(exc):
+                    raise
+                raise ToolError(str(exc)) from exc
 
         self.asgi_app = self.server.streamable_http_app(
             stateless_http=True,
@@ -727,15 +729,13 @@ class DirectCaller:
             async with asyncio.timeout(DIRECT_CALL_TIMEOUT_SECONDS):
                 async with streamable_http_client(
                     UPSTREAM_URL, http_client=self._client, terminate_on_close=True
-                ) as (read_stream, write_stream, _get_session_id):
+                ) as (read_stream, write_stream):
                     async with ClientSession(read_stream, write_stream) as session:
                         await session.initialize()
                         result = await session.call_tool(
                             UPSTREAM_TOOL,
                             args,
-                            read_timeout_seconds=timedelta(
-                                seconds=DIRECT_CALL_TIMEOUT_SECONDS
-                            ),
+                            read_timeout_seconds=DIRECT_CALL_TIMEOUT_SECONDS,
                         )
         except Exception as exc:  # the lost response surfaces here
             latency_ms = (time.perf_counter() - started) * 1000
@@ -751,13 +751,16 @@ class DirectCaller:
             return attempt
 
         latency_ms = (time.perf_counter() - started) * 1000
-        if result.isError:
+        if result.is_error:
             text = " ".join(
                 getattr(item, "text", "") for item in result.content
             ).strip()
             kind = (
                 "downstream_idempotency_conflict"
-                if "idempotency_error" in text
+                if (
+                    "idempotency_error" in text
+                    or "operation_id_reused_with_different_payload" in text
+                )
                 else "downstream_error"
             )
             attempt = Attempt(
@@ -768,7 +771,7 @@ class DirectCaller:
                 detail=text[:200],
             )
         else:
-            payload = result.structuredContent
+            payload = result.structured_content
             if not isinstance(payload, dict):
                 payload = json.loads(getattr(result.content[0], "text", "{}"))
             attempt = Attempt(

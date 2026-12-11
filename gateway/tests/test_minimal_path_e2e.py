@@ -131,7 +131,6 @@ async def test_minimal_viable_path(live_server, wallet):
         streamable_http_client(f"{live_server}/mcp", http_client=http_client) as (
             read,
             write,
-            _,
         ),
     ):
         async with ClientSession(read, write) as session:
@@ -141,7 +140,7 @@ async def test_minimal_viable_path(live_server, wallet):
             first = await session.call_tool(GOVERNED_TOOL, {"text": "governed hello"})
             retry = await session.call_tool(GOVERNED_TOOL, {"text": "governed hello"})
 
-    assert first.isError is False
+    assert first.is_error is False
     receipt = first.meta[RECEIPT_META_KEY]
     assert receipt["permit_id"]  # authorized: server-minted wallet-bounded permit
     assert retry.meta[RECEIPT_META_KEY]["receipt_id"] == receipt["receipt_id"]

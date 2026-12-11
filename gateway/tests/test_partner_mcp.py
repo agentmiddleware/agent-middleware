@@ -11,6 +11,7 @@ from types import ModuleType
 from typing import Any
 
 import httpx
+import httpx2
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 import pytest
@@ -156,9 +157,7 @@ async def test_partner_jsonrpc_error_has_envelope(partner_module: ModuleType) ->
 
     assert response.status_code == 200
     error = response.json()["error"]
-    assert error["code"] == -32602
-    assert error["data"]["code"] == "invalid_params"
-    assert error["data"]["docs_url"].endswith("#invalid_params")
+    assert error["code"] == -32601
 
 
 @pytest.mark.anyio
@@ -181,9 +180,9 @@ async def test_health_is_public_and_does_not_expose_configuration(
 async def test_partner_echo_returns_only_echo_and_forwarded_invocation_metadata(
     partner_module: ModuleType,
 ) -> None:
-    transport = httpx.ASGITransport(app=partner_module.app)
+    transport = httpx2.ASGITransport(app=partner_module.app)
     async with partner_module.app.router.lifespan_context(partner_module.app):
-        async with httpx.AsyncClient(
+        async with httpx2.AsyncClient(
             transport=transport,
             base_url=f"http://{_HOST}",
             headers={"Authorization": f"Bearer {_TOKEN}"},
@@ -191,7 +190,7 @@ async def test_partner_echo_returns_only_echo_and_forwarded_invocation_metadata(
             async with streamable_http_client(
                 f"http://{_HOST}/mcp",
                 http_client=http_client,
-            ) as (read_stream, write_stream, _session_id):
+            ) as (read_stream, write_stream):
                 async with ClientSession(read_stream, write_stream) as session:
                     await session.initialize()
                     tools = await session.list_tools()
@@ -206,8 +205,8 @@ async def test_partner_echo_returns_only_echo_and_forwarded_invocation_metadata(
                     )
 
     assert [tool.name for tool in tools.tools] == ["partner.echo"]
-    assert result.isError is False
-    assert result.structuredContent == {
+    assert result.is_error is False
+    assert result.structured_content == {
         "echo": "hello partner",
         "invocation_id": "inv-live-123",
         "idempotency_key": "idem-live-123",

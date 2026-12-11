@@ -161,11 +161,7 @@ async def partner_write(call_token: str, ctx: Context) -> dict[str, Any]:
         raise ValueError("call_token must contain between 1 and 512 characters")
 
     metadata = ctx.request_context.meta
-    metadata_payload = (
-        metadata.model_dump(mode="json", by_alias=True, exclude_none=True)
-        if metadata is not None
-        else {}
-    )
+    metadata_payload = dict(metadata) if metadata is not None else {}
     invocation_id = metadata_payload.get(_INVOCATION_META_KEY)
     idempotency_key = metadata_payload.get(_IDEMPOTENCY_META_KEY)
     if not isinstance(invocation_id, str) or not invocation_id:

@@ -84,4 +84,12 @@ async def action_counters(request: Request):
     )
 
 
-app = partner._BearerAuthMiddleware(partner.server.streamable_http_app())
+app = partner._BearerAuthMiddleware(
+    partner.server.streamable_http_app(
+        stateless_http=True,
+        json_response=True,
+        transport_security=partner.TransportSecuritySettings(
+            allowed_hosts=[partner._ALLOWED_HOST]
+        ),
+    )
+)

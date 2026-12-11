@@ -91,14 +91,11 @@ def test_sync_detects_dropped_bounds_extras_and_markers(
 
 
 def test_mcp_major_bound_preserved() -> None:
-    """The mcp<2 ceiling is deliberate: 2.x renamed FastMCP to MCPServer and
-    moved McpError. Dependabot major bumps are ignored (#460)."""
+    """The gateway uses the MCP 2.3 low-level handler and server APIs."""
     for req in _pyproject_dependencies():
         if canonicalize_name(req.name) == "mcp":
-            assert req.specifier.contains("1.99.0"), f"mcp lower bound slipped: {req}"
-            assert not req.specifier.contains("2.0.0"), (
-                f"mcp<2 ceiling lifted without the dedicated migration PR: {req}"
-            )
+            assert req.specifier.contains("2.3.0"), f"mcp lower bound slipped: {req}"
+            assert not req.specifier.contains("3.0.0"), f"mcp<3 ceiling slipped: {req}"
             return
     raise AssertionError("mcp missing from pyproject [project].dependencies")
 

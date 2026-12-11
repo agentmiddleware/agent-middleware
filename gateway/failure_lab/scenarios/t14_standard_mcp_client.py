@@ -214,7 +214,7 @@ class StandardMcpClient(Scenario):
     async def run_configuration(
         self, target: Target, log: EventLog
     ) -> ConfigurationResult:
-        from mcp.shared.exceptions import McpError
+        from mcp.shared.exceptions import MCPError
 
         gateway, tenant, _ = target.require_gateway()
         configuration = target.configuration.value
@@ -328,7 +328,7 @@ class StandardMcpClient(Scenario):
                         refund_unknown.as_dict(),
                         read_timeout_seconds=timedelta(seconds=CALL_TIMEOUT_SECONDS),
                     )
-                except McpError as exc:
+                except MCPError as exc:
                     unknown_probe = {
                         "shape": "jsonrpc_error",
                         **_jsonrpc_error(exc),
@@ -360,7 +360,7 @@ class StandardMcpClient(Scenario):
                         malformed_arguments,
                         read_timeout_seconds=timedelta(seconds=CALL_TIMEOUT_SECONDS),
                     )
-                except McpError as exc:
+                except MCPError as exc:
                     malformed_probe = {
                         "shape": "jsonrpc_error",
                         **_jsonrpc_error(exc),

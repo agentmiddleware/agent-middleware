@@ -35,7 +35,7 @@ from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 from typing import Any
 
-from mcp.server.fastmcp import Context, FastMCP
+from mcp.server.mcpserver import Context, MCPServer
 from pydantic import StrictInt, StrictStr
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.requests import Request
@@ -252,15 +252,12 @@ def build_downstream_app(
     ),
     crash_hook: Callable[[], None] | None = None,
 ) -> DownstreamApp:
-    server = FastMCP(
+    server = MCPServer(
         "failure-lab-simulated-refund",
         instructions=(
             "Simulated refund processor for the Agent Gateway Failure Lab. "
             "Every call may move (simulated) money."
         ),
-        stateless_http=True,
-        json_response=True,
-        transport_security=TransportSecuritySettings(allowed_hosts=list(allowed_hosts)),
     )
 
     @server.tool(
@@ -419,7 +416,11 @@ def build_downstream_app(
         injector.restart()
         return JSONResponse({"status": "reset"})
 
-    starlette_app = server.streamable_http_app()
+    starlette_app = server.streamable_http_app(
+        stateless_http=True,
+        json_response=True,
+        transport_security=TransportSecuritySettings(allowed_hosts=list(allowed_hosts)),
+    )
     outer = FaultInjectionMiddleware(
         _BearerAuth(starlette_app, bearer_token),
         injector,

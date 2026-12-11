@@ -22,15 +22,15 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequenc
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
-from datetime import timedelta
 from decimal import Decimal, InvalidOperation, localcontext
 from typing import Any, Protocol, cast
 from urllib.parse import SplitResult, urlsplit
 
 import httpx
+import httpx2
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
-from mcp.types import CallToolResult
+from mcp.types import CallToolResult, PaginatedRequestParams
 from pydantic import SecretStr, ValidationError
 
 from ..core.config import Settings, get_settings
@@ -83,13 +83,15 @@ _CALL_METRICS: dict[str, Any] = {
 class McpSession(Protocol):
     async def initialize(self) -> Any: ...
 
-    async def list_tools(self, cursor: str | None = None) -> Any: ...
+    async def list_tools(
+        self, *, params: PaginatedRequestParams | None = None
+    ) -> Any: ...
 
     async def call_tool(
         self,
         name: str,
         arguments: dict[str, Any] | None = None,
-        read_timeout_seconds: timedelta | None = None,
+        read_timeout_seconds: float | None = None,
         *,
         meta: dict[str, Any] | None = None,
     ) -> CallToolResult: ...
@@ -480,10 +482,10 @@ class _GuardedResponseRejected(RuntimeError):
     """Internal marker for a response rejected before buffering or parsing."""
 
 
-class _BoundedResponseStream(httpx.AsyncByteStream):
+class _BoundedResponseStream(httpx2.AsyncByteStream):
     def __init__(
         self,
-        stream: httpx.AsyncByteStream,
+        stream: httpx2.AsyncByteStream,
         *,
         limit: int,
         state: _ResponseGuardState,
@@ -506,7 +508,7 @@ class _BoundedResponseStream(httpx.AsyncByteStream):
         await self._stream.aclose()
 
 
-class _DelegatedResponseStream(httpx.AsyncByteStream):
+class _DelegatedResponseStream(httpx2.AsyncByteStream):
     """Keep an injected client's streamed response alive without owning the client."""
 
     def __init__(self, response: httpx.Response) -> None:
@@ -524,17 +526,26 @@ class _DelegatedResponseStream(httpx.AsyncByteStream):
         await self._response.aclose()
 
 
-class _InjectedClientTransport(httpx.AsyncBaseTransport):
+class _InjectedClientTransport(httpx2.AsyncBaseTransport):
     def __init__(self, client: httpx.AsyncClient) -> None:
         self._client = client
 
-    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+    async def handle_async_request(
+        self, request: httpx2.Request
+    ) -> httpx2.Response:
+        legacy_request = httpx.Request(
+            request.method,
+            str(request.url),
+            headers=request.headers,
+            content=await request.aread(),
+            extensions=request.extensions,
+        )
         response = await self._client.send(
-            request,
+            legacy_request,
             follow_redirects=False,
             stream=True,
         )
-        return httpx.Response(
+        return httpx2.Response(
             response.status_code,
             headers=response.headers,
             stream=_DelegatedResponseStream(response),
@@ -542,7 +553,7 @@ class _InjectedClientTransport(httpx.AsyncBaseTransport):
         )
 
 
-class _PinnedAsyncTransport(httpx.AsyncBaseTransport):
+class _PinnedAsyncTransport(httpx2.AsyncBaseTransport):
     """Connect to one validated address while retaining HTTP Host and TLS SNI."""
 
     def __init__(
@@ -551,22 +562,24 @@ class _PinnedAsyncTransport(httpx.AsyncBaseTransport):
         *,
         pinned_address: str,
         response_guard: _ResponseGuardState,
-        transport: httpx.AsyncBaseTransport | None = None,
+        transport: httpx2.AsyncBaseTransport | None = None,
     ) -> None:
         parts = _parse_url_shape(configuration.url)
-        self._expected_url = httpx.URL(configuration.url)
+        self._expected_url = httpx2.URL(configuration.url)
         self._expected_host_header = self._expected_url.netloc.decode("ascii")
         self._server_name = (parts.hostname or "").strip("[]").rstrip(".").lower()
         self._pinned_address = pinned_address
         self._max_response_bytes = configuration.max_response_bytes
         self._response_guard = response_guard
-        self._transport = transport or httpx.AsyncHTTPTransport(
+        self._transport = transport or httpx2.AsyncHTTPTransport(
             verify=True,
             retries=0,
             trust_env=False,
         )
 
-    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+    async def handle_async_request(
+        self, request: httpx2.Request
+    ) -> httpx2.Response:
         if (
             request.url != self._expected_url
             or request.headers.get("Host") != self._expected_host_header
@@ -577,7 +590,7 @@ class _PinnedAsyncTransport(httpx.AsyncBaseTransport):
 
         extensions = dict(request.extensions)
         extensions["sni_hostname"] = self._server_name
-        pinned_request = httpx.Request(
+        pinned_request = httpx2.Request(
             request.method,
             request.url.copy_with(host=self._pinned_address),
             headers=request.headers,
@@ -612,11 +625,11 @@ class _PinnedAsyncTransport(httpx.AsyncBaseTransport):
         # This is the identity-encoded HTTP body cap, including the JSON-RPC
         # envelope. Discovery and tool results are separately capped after
         # parsing so their retained canonical payloads cannot exceed the limit.
-        return httpx.Response(
+        return httpx2.Response(
             response.status_code,
             headers=response.headers,
             stream=_BoundedResponseStream(
-                cast(httpx.AsyncByteStream, response.stream),
+                cast(httpx2.AsyncByteStream, response.stream),
                 limit=self._max_response_bytes,
                 state=self._response_guard,
             ),
@@ -737,7 +750,7 @@ class UpstreamMcpAdapter:
         self,
         *,
         response_guard: _ResponseGuardState | None = None,
-    ) -> AsyncIterator[httpx.AsyncClient]:
+    ) -> AsyncIterator[httpx2.AsyncClient]:
         active_guard = response_guard or _ResponseGuardState()
         if self._injected_http_client is not None and is_production_like_environment(
             self.configuration.environment
@@ -749,7 +762,7 @@ class UpstreamMcpAdapter:
             self.configuration,
             resolver=self._resolver,
         )
-        delegated_transport: httpx.AsyncBaseTransport | None = None
+        delegated_transport: httpx2.AsyncBaseTransport | None = None
         if self._injected_http_client is not None:
             if self._injected_http_client.follow_redirects:
                 raise UpstreamMcpConfigurationError(
@@ -768,7 +781,7 @@ class UpstreamMcpAdapter:
             delegated_transport = _InjectedClientTransport(self._injected_http_client)
 
         token = self.configuration.bearer_token.get_secret_value()
-        timeout = httpx.Timeout(
+        timeout = httpx2.Timeout(
             connect=self.configuration.connect_timeout_seconds,
             read=self.configuration.call_timeout_seconds,
             write=self.configuration.call_timeout_seconds,
@@ -780,7 +793,7 @@ class UpstreamMcpAdapter:
             response_guard=active_guard,
             transport=delegated_transport,
         )
-        async with httpx.AsyncClient(
+        async with httpx2.AsyncClient(
             headers={
                 "Authorization": f"Bearer {token}",
                 "Accept-Encoding": "identity",
@@ -803,7 +816,7 @@ class UpstreamMcpAdapter:
                 self.configuration.url,
                 http_client=client,
                 terminate_on_close=True,
-            ) as (read_stream, write_stream, _get_session_id):
+            ) as (read_stream, write_stream):
                 async with ClientSession(read_stream, write_stream) as session:
                     yield cast(McpSession, session)
 
@@ -837,7 +850,13 @@ class UpstreamMcpAdapter:
                 for _page in range(_MAX_DISCOVERY_PAGES):
                     async with asyncio.timeout(self.configuration.call_timeout_seconds):
                         page = await _await_guarded_response(
-                            session.list_tools(cursor=cursor),
+                            session.list_tools(
+                                params=(
+                                    PaginatedRequestParams(cursor=cursor)
+                                    if cursor
+                                    else None
+                                )
+                            ),
                             response_guard=response_guard,
                         )
                     page_payload = page.model_dump(
@@ -874,7 +893,7 @@ class UpstreamMcpAdapter:
                             else tool.name == self.configuration.tool_name
                         )
                     )
-                    cursor = page.nextCursor
+                    cursor = page.next_cursor
                     if not cursor:
                         break
                     if cursor in seen_cursors:
@@ -925,16 +944,16 @@ class UpstreamMcpAdapter:
                 raise UpstreamMcpConfigurationError(
                     "upstream tool name must be 1 to 128 safe MCP tool-name characters"
                 )
-            if not isinstance(selected.inputSchema, dict):
+            if not isinstance(selected.input_schema, dict):
                 raise UpstreamMcpConfigurationError(
                     "configured upstream tool has an invalid input schema"
                 )
-            input_schema_type = selected.inputSchema.get("type")
+            input_schema_type = selected.input_schema.get("type")
             if input_schema_type is not None and input_schema_type != "object":
                 raise UpstreamMcpConfigurationError(
                     "configured upstream tool input schema must describe an object"
                 )
-            output_schema = selected.outputSchema
+            output_schema = selected.output_schema
             if output_schema is not None and not isinstance(output_schema, dict):
                 raise UpstreamMcpConfigurationError(
                     "configured upstream tool has an invalid output schema"
@@ -943,7 +962,7 @@ class UpstreamMcpAdapter:
                 DiscoveredUpstreamTool(
                     name=selected.name,
                     description=_GATEWAY_TOOL_DESCRIPTION,
-                    input_schema=selected.inputSchema,
+                    input_schema=selected.input_schema,
                     output_schema=output_schema,
                 )
             )
@@ -1054,9 +1073,7 @@ class UpstreamMcpAdapter:
                             session.call_tool(
                                 self.configuration.tool_name,
                                 arguments,
-                                read_timeout_seconds=timedelta(
-                                    seconds=self.configuration.call_timeout_seconds
-                                ),
+                                read_timeout_seconds=self.configuration.call_timeout_seconds,
                                 meta={
                                     "io.agentmiddleware/invocation_id": invocation_id,
                                     "io.agentmiddleware/idempotency_key": idempotency_key,

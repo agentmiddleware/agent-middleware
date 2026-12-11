@@ -201,9 +201,9 @@ import httpx  # noqa: E402
 from httpx import ASGITransport, AsyncClient  # noqa: E402
 from mcp import ClientSession  # noqa: E402
 from mcp.client.streamable_http import streamable_http_client  # noqa: E402
-from mcp.server.fastmcp import Context, FastMCP  # noqa: E402
+from mcp.server.mcpserver import Context, MCPServer  # noqa: E402
 from mcp.server.transport_security import TransportSecuritySettings  # noqa: E402
-from mcp.shared.exceptions import McpError  # noqa: E402
+from mcp.shared.exceptions import MCPError  # noqa: E402
 from pydantic import SecretStr  # noqa: E402
 
 from app.core.config import Settings  # noqa: E402
@@ -415,13 +415,8 @@ class PaymentRail:
         self._effects_path = effects_path
         self._events = events
         self._stored: dict[str, tuple[str, dict[str, Any]]] = {}
-        self.server = FastMCP(
+        self.server = MCPServer(
             "failure-lab-payment-rail",
-            stateless_http=True,
-            json_response=True,
-            transport_security=TransportSecuritySettings(
-                allowed_hosts=["localhost:9000"],
-            ),
         )
         rail = self
 
@@ -453,7 +448,13 @@ class PaymentRail:
                 forwarded_meta=forwarded,
             )
 
-        self.asgi_app = self.server.streamable_http_app()
+        self.asgi_app = self.server.streamable_http_app(
+            stateless_http=True,
+            json_response=True,
+            transport_security=TransportSecuritySettings(
+                allowed_hosts=["localhost:9000"],
+            ),
+        )
 
     def lifespan(self) -> Any:
         return self.asgi_app.router.lifespan_context(self.asgi_app)
@@ -671,7 +672,7 @@ def _is_transport_loss(exc: BaseException) -> bool:
     for member in _flatten_exceptions(exc):
         if isinstance(member, (httpx.TransportError, TimeoutError)):
             return True
-        if isinstance(member, McpError) and "closed" in str(member).lower():
+        if isinstance(member, MCPError) and "closed" in str(member).lower():
             return True
     return False
 

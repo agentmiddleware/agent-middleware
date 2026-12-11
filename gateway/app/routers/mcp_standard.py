@@ -76,13 +76,14 @@ from typing import Any
 
 import anyio
 import mcp.types as mcp_types
-from anyio.abc import TaskStatus
 from fastapi import APIRouter, Depends, HTTPException, Request
 from mcp.server.lowlevel import Server
-from mcp.server.streamable_http import StreamableHTTPServerTransport
-from mcp.server.streamable_http_manager import RequestBodyLimitMiddleware
-from mcp.shared.exceptions import McpError
-from pydantic import ValidationError
+from mcp.server.streamable_http_manager import (
+    RequestBodyLimitMiddleware,
+    StreamableHTTPSessionManager,
+)
+from mcp.shared.exceptions import MCPError
+from pydantic import TypeAdapter, ValidationError
 from starlette.responses import JSONResponse, Response
 from starlette.types import Message, Receive, Scope, Send
 
@@ -147,6 +148,7 @@ from app.trust.adapters import GovernedRequestInvalid
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/mcp", tags=["MCP Standard Endpoint"])
+_JSONRPC_MESSAGE_ADAPTER = TypeAdapter(mcp_types.JSONRPCMessage)
 
 _IDEMPOTENCY_META_KEY = "io.agentmiddleware/idempotency_key"
 _RECEIPT_META_KEY = "io.agentmiddleware/receipt"
@@ -214,8 +216,8 @@ _KEY_TOOL_NOT_ALLOWED_DATA: dict[str, Any] = {
 }
 
 
-def _mcp_error(code: int, message: str, data: dict[str, Any] | None = None) -> McpError:
-    return McpError(mcp_types.ErrorData(code=code, message=message, data=data))
+def _mcp_error(code: int, message: str, data: dict[str, Any] | None = None) -> MCPError:
+    return MCPError(code=code, message=message, data=data)
 
 
 def self_issued_auto_mint_enabled(auth: AuthContext) -> bool:
@@ -270,7 +272,7 @@ def _permit_error(
     *,
     tool_name: str | None = None,
     record: dict[str, Any] | None = None,
-) -> McpError:
+) -> MCPError:
     """Map an auto-mint failure to a structured, machine-actionable error.
 
     The budget case names the concrete gap and the two ways out. The caller's
@@ -1014,7 +1016,7 @@ async def _governed_tools_call(
             error = _internal_error(e, surface="/mcp", request_id=request_id)
             raise _mcp_error(error["code"], error["message"], error["data"]) from e
         raise _mcp_error(code, str(e)) from e
-    except McpError:
+    except MCPError:
         raise
     except Exception as e:
         error = _internal_error(e, surface="/mcp", request_id=request_id)
@@ -1022,25 +1024,19 @@ async def _governed_tools_call(
 
 
 def _build_standard_mcp_server() -> Server:
-    server = Server(
-        McpGenerator.MANIFEST_NAME,
-        version=MCP_SERVER_VERSION,
-        instructions=_SERVER_INSTRUCTIONS,
-    )
-
-    @server.list_tools()
-    async def list_tools() -> list[mcp_types.Tool]:
+    async def list_tools(_ctx: Any, _params: Any) -> mcp_types.ListToolsResult:
         result = await _handle_tools_list({})
         tools = []
         for tool in result["tools"]:
             payload = dict(tool)
             payload.setdefault("inputSchema", {"type": "object"})
             tools.append(mcp_types.Tool.model_validate(payload))
-        return tools
+        return mcp_types.ListToolsResult(tools=tools)
 
     async def handle_call_tool(
-        req: mcp_types.CallToolRequest,
-    ) -> mcp_types.ServerResult:
+        ctx: Any,
+        req: mcp_types.CallToolRequestParams,
+    ) -> mcp_types.CallToolResult:
         """Governed tools/call.
 
         Registered directly (not through the ``@server.call_tool()``
@@ -1050,7 +1046,6 @@ def _build_standard_mcp_server() -> Server:
         outcome is already charged and receipted, so it is returned as an
         ``isError`` tool result telling the model not to resend.
         """
-        ctx = server.request_context
         http_request = ctx.request if isinstance(ctx.request, Request) else None
         auth: AuthContext | None = None
         if http_request is not None:
@@ -1066,14 +1061,14 @@ def _build_standard_mcp_server() -> Server:
             # Validated before anything is minted or metered: a present-but-
             # unusable key is refused here, and only a truly absent key
             # proceeds to the generated-key path inside _governed_tools_call.
-            client_key = _client_idempotency_key(http_request, req.params)
+            client_key = _client_idempotency_key(http_request, req)
 
             result = await _governed_tools_call(
                 auth=auth,
-                tool_name=req.params.name,
-                arguments=req.params.arguments or {},
+                tool_name=req.name,
+                arguments=req.arguments or {},
                 client_idempotency_key=client_key,
-                permit_id=_action_permit_reference(req.params),
+                permit_id=_action_permit_reference(req),
                 request_id=request_id,
             )
 
@@ -1083,10 +1078,8 @@ def _build_standard_mcp_server() -> Server:
                 meta = dict(payload.get("_meta") or {})
                 meta[_RECEIPT_META_KEY] = receipt
                 payload["_meta"] = meta
-            return mcp_types.ServerResult(
-                mcp_types.CallToolResult.model_validate(payload)
-            )
-        except McpError:
+            return mcp_types.CallToolResult.model_validate(payload)
+        except MCPError:
             raise
         except Exception as e:
             # The SDK reports any other exception that escapes a handler as
@@ -1097,8 +1090,13 @@ def _build_standard_mcp_server() -> Server:
             error = _internal_error(e, surface="/mcp", request_id=request_id)
             raise _mcp_error(error["code"], error["message"], error["data"]) from e
 
-    server.request_handlers[mcp_types.CallToolRequest] = handle_call_tool
-    return server
+    return Server(
+        McpGenerator.MANIFEST_NAME,
+        version=MCP_SERVER_VERSION,
+        instructions=_SERVER_INSTRUCTIONS,
+        on_list_tools=list_tools,
+        on_call_tool=handle_call_tool,
+    )
 
 
 _standard_mcp_server = _build_standard_mcp_server()
@@ -1117,7 +1115,7 @@ def _jsonrpc_shape_refusal(parsed: Any) -> tuple[int, int, str] | None:
     if isinstance(parsed, list):
         return (400, -32600, "Invalid Request: batch requests are not supported")
     try:
-        mcp_types.JSONRPCMessage.model_validate(parsed)
+        _JSONRPC_MESSAGE_ADAPTER.validate_python(parsed)
     except ValidationError:
         return (400, -32600, "Invalid Request: body is not a JSON-RPC 2.0 message")
     return None
@@ -1254,31 +1252,13 @@ class _SdkTransportResponse(Response):
         receive: Receive,
         send: Send,
     ) -> None:
-        transport = StreamableHTTPServerTransport(
-            mcp_session_id=None,
-            is_json_response_enabled=True,
+        manager = StreamableHTTPSessionManager(
+            app=self._server,
+            json_response=True,
+            stateless=True,
         )
-
-        async with anyio.create_task_group() as tg:
-
-            async def run_server(
-                *, task_status: TaskStatus[None] = anyio.TASK_STATUS_IGNORED
-            ) -> None:
-                async with transport.connect() as (read_stream, write_stream):
-                    task_status.started()
-                    try:
-                        await self._server.run(
-                            read_stream,
-                            write_stream,
-                            self._server.create_initialization_options(),
-                            stateless=True,
-                        )
-                    except Exception:  # pragma: no cover - response already sent
-                        logger.exception("MCP stateless session crashed")
-
-            await tg.start(run_server)
-            await transport.handle_request(scope, receive, send)
-            await transport.terminate()
+        async with manager.run():
+            await manager.handle_request(scope, receive, send)
 
 
 @router.post(

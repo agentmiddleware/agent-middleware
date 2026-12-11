@@ -18,7 +18,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
-from mcp.server.fastmcp import Context, FastMCP
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -147,11 +147,8 @@ def _control_authorized(request: Request) -> bool:
 
 _initialize_database()
 
-server = FastMCP(
+server = MCPServer(
     "agent-middleware-remote-stress-partner",
-    stateless_http=True,
-    json_response=True,
-    transport_security=TransportSecuritySettings(allowed_hosts=[_ALLOWED_HOST]),
 )
 
 
@@ -269,4 +266,10 @@ class _BearerAuthMiddleware:
         await self._wrapped_app(scope, receive, send)
 
 
-app = _BearerAuthMiddleware(server.streamable_http_app())
+app = _BearerAuthMiddleware(
+    server.streamable_http_app(
+        stateless_http=True,
+        json_response=True,
+        transport_security=TransportSecuritySettings(allowed_hosts=[_ALLOWED_HOST]),
+    )
+)

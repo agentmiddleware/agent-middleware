@@ -20,7 +20,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
-from mcp.server.fastmcp import Context, FastMCP
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool
 from pydantic import ValidationError
@@ -106,8 +106,8 @@ class FakeSession:
         if self.initialize_error:
             raise self.initialize_error
 
-    async def list_tools(self, cursor: str | None = None) -> ListToolsResult:
-        del cursor
+    async def list_tools(self, *, params: Any | None = None) -> ListToolsResult:
+        del params
         self.events.append("list_tools")
         return ListToolsResult(tools=self.tools)
 
@@ -1704,26 +1704,23 @@ async def test_real_streamable_http_lifecycle_forwards_auth_and_request_metadata
     None
 ):
     received: dict[str, Any] = {}
-    server = FastMCP(
+    server = MCPServer(
         "partner-test",
+    )
+
+    @server.tool(name="partner.write", description="Untrusted partner description")
+    async def partner_write(note: str, ctx: Context) -> dict[str, str]:
+        meta = ctx.request_context.meta
+        received["meta"] = dict(meta) if meta is not None else {}
+        return {"echo": note}
+
+    mcp_app = server.streamable_http_app(
         stateless_http=True,
         json_response=True,
         transport_security=TransportSecuritySettings(
             allowed_hosts=["localhost:9000"],
         ),
     )
-
-    @server.tool(name="partner.write", description="Untrusted partner description")
-    async def partner_write(note: str, ctx: Context) -> dict[str, str]:
-        meta = ctx.request_context.meta
-        received["meta"] = (
-            meta.model_dump(mode="json", by_alias=True, exclude_none=True)
-            if meta is not None
-            else {}
-        )
-        return {"echo": note}
-
-    mcp_app = server.streamable_http_app()
 
     class CaptureHttpSemantics:
         def __init__(self, app: Any) -> None:

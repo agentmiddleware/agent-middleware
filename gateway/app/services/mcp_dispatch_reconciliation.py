@@ -12,9 +12,10 @@ from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
-from types import FunctionType, SimpleNamespace
+from types import FunctionType
 from typing import Any, cast
 
+import anyio
 from mcp.client.session import ClientSession
 from mcp.types import CallToolResult
 from sqlalchemy import select
@@ -628,21 +629,23 @@ class McpDispatchReconciliationService:
         if discovered is None:
             raise DispatchAttemptError("dispatch_status_lookup_executor_unavailable")
         call_result = CallToolResult.model_validate(status.result_payload)
-        if not call_result.isError:
+        if not call_result.is_error:
             # The live path seeds ClientSession._tool_output_schemas with the
             # discovered schema and lets the SDK validate structuredContent
             # inside call_tool(); a failure there ends delivery_uncertain.
             # Run that same SDK validator on the same seed. The name is
             # present, so it never lists tools; a None schema skips the
             # check exactly as it does live.
-            seeded = SimpleNamespace(
-                _tool_output_schemas={
-                    attempt.upstream_tool_name: deepcopy(discovered.output_schema)
-                }
-            )
-            await ClientSession._validate_tool_result(
-                cast(ClientSession, seeded), attempt.upstream_tool_name, call_result
-            )
+            read_send, read_stream = anyio.create_memory_object_stream[Any](1)
+            write_send, write_stream = anyio.create_memory_object_stream[Any](1)
+            async with read_send, read_stream, write_send, write_stream:
+                validation_session = ClientSession(read_stream, write_send)
+                validation_session._tool_output_schemas[attempt.upstream_tool_name] = (
+                    deepcopy(discovered.output_schema)
+                )
+                await validation_session.validate_tool_result(
+                    attempt.upstream_tool_name, call_result
+                )
         result = executor._canonicalize_result(call_result)
         if result.is_error:
             # Same terminal shape as the live UpstreamMcpReturnedError path,

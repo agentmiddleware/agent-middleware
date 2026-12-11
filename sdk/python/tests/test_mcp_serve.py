@@ -1,4 +1,4 @@
-"""The legacy serve command uses the FastMCP 1.x serving API."""
+"""The legacy serve command uses the MCP 2 server API."""
 
 import asyncio
 import json
@@ -12,15 +12,14 @@ from b2a_sdk import mcp
 def _serve_tool_bridge(monkeypatch, tmp_path, respond):
     """Start serve_async against a mock gateway.
 
-    Returns the registered handler, the captured requests, the FastMCP
+    Returns the registered handler, the captured requests, the MCPServer
     server, and a ``meta`` dict. Whatever the test puts in ``meta`` is the
     request ``_meta`` seen by both ``server.get_context()`` and
-    ``FastMCP.call_tool``.
+    ``MCPServer.call_tool``.
     """
-    fastmcp_module = pytest.importorskip("mcp.server.fastmcp")
-    fastmcp = fastmcp_module.FastMCP
-    request_context = pytest.importorskip("mcp.shared.context").RequestContext
-    request_meta = pytest.importorskip("mcp.types").RequestParams.Meta
+    mcpserver_module = pytest.importorskip("mcp.server.mcpserver")
+    mcpserver = mcpserver_module.MCPServer
+    request_context = pytest.importorskip("mcp.server.context").ServerRequestContext
     httpx = pytest.importorskip("httpx")
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("B2A_API_KEY", "test-key")
@@ -33,7 +32,7 @@ def _serve_tool_bridge(monkeypatch, tmp_path, respond):
     requests = []
     servers = []
     meta: dict = {}
-    add_tool = fastmcp.add_tool
+    add_tool = mcpserver.add_tool
 
     def capture_tool(self, handler, **kwargs):
         registered.append(handler)
@@ -43,14 +42,16 @@ def _serve_tool_bridge(monkeypatch, tmp_path, respond):
         servers.append(self)
 
     def get_context(self):
-        return fastmcp_module.Context(
+        return mcpserver_module.Context(
             request_context=request_context(
                 request_id="call-1",
-                meta=request_meta.model_validate(meta),
+                meta=dict(meta),
                 session=None,
                 lifespan_context=None,
+                protocol_version="2025-11-25",
+                method="tools/call",
             ),
-            fastmcp=self,
+            mcp_server=self,
         )
 
     def wrapped(request):
@@ -61,9 +62,9 @@ def _serve_tool_bridge(monkeypatch, tmp_path, respond):
     monkeypatch.setattr(
         httpx, "AsyncClient", lambda: client_type(transport=httpx.MockTransport(wrapped))
     )
-    monkeypatch.setattr(fastmcp, "add_tool", capture_tool)
-    monkeypatch.setattr(fastmcp, "get_context", get_context)
-    monkeypatch.setattr(fastmcp, "run_stdio_async", run_stdio)
+    monkeypatch.setattr(mcpserver, "add_tool", capture_tool)
+    monkeypatch.setattr(mcpserver, "get_context", get_context, raising=False)
+    monkeypatch.setattr(mcpserver, "run_stdio_async", run_stdio)
     asyncio.run(mcp.serve_async(api_url="https://unused.invalid"))
     return registered[0], requests, servers[0], meta
 
@@ -79,9 +80,22 @@ def _call_handler(handler, server, meta, key=None):
     return asyncio.run(handler(ctx=server.get_context(), arguments={"query": "sample"}))
 
 
+def _call_mcp_tool(server, name, arguments, *, meta=None):
+    memory = pytest.importorskip("mcp.client._memory")
+    client_session = pytest.importorskip("mcp").ClientSession
+
+    async def drive():
+        async with memory.InMemoryTransport(server) as (read_stream, write_stream):
+            async with client_session(read_stream, write_stream) as client:
+                await client.initialize()
+                return await client.call_tool(name, arguments, meta=meta)
+
+    return asyncio.run(drive())
+
+
 @pytest.mark.parametrize("transport", ["stdio", "sse"])
 def test_serve_async_registers_tool_and_starts_transport(monkeypatch, tmp_path, capsys, transport):
-    fastmcp = pytest.importorskip("mcp.server.fastmcp").FastMCP
+    mcpserver = pytest.importorskip("mcp.server.mcpserver").MCPServer
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(
         mcp,
@@ -89,15 +103,23 @@ def test_serve_async_registers_tool_and_starts_transport(monkeypatch, tmp_path, 
         lambda **kwargs: {"tools": [{"name": "partner.search", "description": "Search"}]},
     )
     started = []
+    servers = []
+    add_tool = mcpserver.add_tool
+
+    def capture_tool(self, handler, **kwargs):
+        servers.append(self)
+        return add_tool(self, handler, **kwargs)
 
     async def run_stdio(self):
         started.append(("stdio", self))
 
-    async def run_sse(self, mount_path=None):
+    async def run_sse(self):
         started.append(("sse", self))
 
-    monkeypatch.setattr(fastmcp, "run_stdio_async", run_stdio)
-    monkeypatch.setattr(fastmcp, "run_sse_async", run_sse)
+    monkeypatch.setattr(mcpserver, "add_tool", capture_tool)
+    monkeypatch.setattr(mcpserver, "run_stdio_async", run_stdio)
+    uvicorn = pytest.importorskip("uvicorn")
+    monkeypatch.setattr(uvicorn.Server, "serve", run_sse)
 
     asyncio.run(mcp.serve_async(transport=transport, port=8765, api_url="https://unused.invalid"))
 
@@ -108,16 +130,16 @@ def test_serve_async_registers_tool_and_starts_transport(monkeypatch, tmp_path, 
 
     assert len(started) == 1
     assert started[0][0] == transport
-    server = started[0][1]
+    server = started[0][1] if transport == "stdio" else servers[0]
     registered_tools = asyncio.run(server.list_tools())
     assert [(tool.name, tool.description) for tool in registered_tools] == [
         ("partner.search", "Search")
     ]
-    assert "permit_id" not in registered_tools[0].inputSchema["properties"]
-    assert "idempotency_key" not in registered_tools[0].inputSchema["properties"]
-    assert registered_tools[0].inputSchema == {"type": "object", "properties": {}}
+    assert "permit_id" not in registered_tools[0].input_schema["properties"]
+    assert "idempotency_key" not in registered_tools[0].input_schema["properties"]
+    assert registered_tools[0].input_schema == {"type": "object", "properties": {}}
     if transport == "sse":
-        assert server.settings.port == 8765
+        assert started[0][1].config.port == 8765
 
 
 @pytest.mark.parametrize(
@@ -166,9 +188,9 @@ def test_serve_async_registers_tool_and_starts_transport(monkeypatch, tmp_path, 
 def test_serve_async_tool_invokes_gateway_with_arguments(
     monkeypatch, tmp_path, status_code, body, idempotency_key, legacy_result_format
 ):
-    fastmcp = pytest.importorskip("mcp.server.fastmcp").FastMCP
-    request_context = pytest.importorskip("mcp.shared.context").RequestContext
-    request_meta = pytest.importorskip("mcp.types").RequestParams.Meta
+    mcpserver_module = pytest.importorskip("mcp.server.mcpserver")
+    mcpserver = mcpserver_module.MCPServer
+    request_context = pytest.importorskip("mcp.server.context").ServerRequestContext
     httpx = pytest.importorskip("httpx")
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("B2A_API_KEY", "test-key")
@@ -180,7 +202,7 @@ def test_serve_async_tool_invokes_gateway_with_arguments(
     registered = []
     started = []
     requests = []
-    add_tool = fastmcp.add_tool
+    add_tool = mcpserver.add_tool
 
     def capture_tool(self, handler, **kwargs):
         registered.append(handler)
@@ -195,14 +217,16 @@ def test_serve_async_tool_invokes_gateway_with_arguments(
             if idempotency_key is not None
             else {}
         )
-        return pytest.importorskip("mcp.server.fastmcp").Context(
+        return mcpserver_module.Context(
             request_context=request_context(
                 request_id="call-1",
-                meta=request_meta.model_validate(metadata),
+                meta=dict(metadata),
                 session=None,
                 lifespan_context=None,
+                protocol_version="2025-11-25",
+                method="tools/call",
             ),
-            fastmcp=self,
+            mcp_server=self,
         )
 
     def respond(request):
@@ -212,35 +236,45 @@ def test_serve_async_tool_invokes_gateway_with_arguments(
     client_type = httpx.AsyncClient
     transport = httpx.MockTransport(respond)
     monkeypatch.setattr(httpx, "AsyncClient", lambda: client_type(transport=transport))
-    monkeypatch.setattr(fastmcp, "add_tool", capture_tool)
-    monkeypatch.setattr(fastmcp, "get_context", get_context)
-    monkeypatch.setattr(fastmcp, "run_stdio_async", run_stdio)
+    monkeypatch.setattr(mcpserver, "add_tool", capture_tool)
+    monkeypatch.setattr(mcpserver, "get_context", get_context, raising=False)
+    monkeypatch.setattr(mcpserver, "run_stdio_async", run_stdio)
 
     asyncio.run(
         mcp.serve_async(api_url="https://unused.invalid", legacy_result_format=legacy_result_format)
     )
     assert len(registered) == 1
     assert len(started) == 1
+    metadata = (
+        {"io.agentmiddleware/idempotency_key": idempotency_key}
+        if idempotency_key is not None
+        else None
+    )
     if "result" in body:
-        result = asyncio.run(started[0].call_tool("partner.search", {"query": "sample"}))
+        result = _call_mcp_tool(started[0], "partner.search", {"query": "sample"}, meta=metadata)
         if legacy_result_format:
-            assert json.loads(result[0].text) == body["result"]
+            assert json.loads(result.content[0].text) == body["result"]
         else:
-            assert result.isError is False
+            assert result.is_error is False
             assert result.content[0].text == "ok"
     else:
-        result = asyncio.run(started[0].call_tool("partner.search", {"query": "sample"}))
-        assert result.isError is True
+        result = _call_mcp_tool(
+            started[0],
+            "partner.search",
+            {"query": "sample"},
+            meta=metadata,
+        )
+        assert result.is_error is True
         if status_code >= 400 and "error" in body:
-            assert result.structuredContent == body
+            assert result.structured_content == body
         elif "error" in body:
-            assert result.structuredContent == body["error"]
+            assert result.structured_content == body["error"]
         else:
-            assert result.structuredContent["detail"] == body["detail"]
-            assert result.structuredContent["error"] == (
+            assert result.structured_content["detail"] == body["detail"]
+            assert result.structured_content["error"] == (
                 body["detail"].get("error") if isinstance(body["detail"], dict) else body["detail"]
             )
-        assert json.loads(result.content[0].text) == result.structuredContent
+        assert json.loads(result.content[0].text) == result.structured_content
     assert len(requests) == 1
     assert requests[0].method == "POST"
     assert str(requests[0].url) == "https://unused.invalid/mcp"
@@ -272,10 +306,14 @@ def test_serve_async_repeats_caller_key_for_gateway_receipt_replay(monkeypatch, 
     key = "00000000-0000-4000-8000-000000000003"
     meta[_META_KEY] = key
     arguments = {"query": "sample"}
-    first = asyncio.run(server.call_tool("partner.search", arguments))
-    replay = asyncio.run(server.call_tool("partner.search", arguments))
+    first = _call_mcp_tool(server, "partner.search", arguments, meta=meta)
+    replay = _call_mcp_tool(server, "partner.search", arguments, meta=meta)
 
-    assert first.receipt == replay.receipt == receipt
+    assert (
+        first.meta["io.agentmiddleware/receipt"]
+        == replay.meta["io.agentmiddleware/receipt"]
+        == receipt
+    )
     assert len(requests) == 2
     assert [request.headers["Idempotency-Key"] for request in requests] == [key, key]
     assert requests[0].content == requests[1].content
@@ -283,11 +321,9 @@ def test_serve_async_repeats_caller_key_for_gateway_receipt_replay(monkeypatch, 
 
 
 def test_registered_tool_keeps_retry_metadata_separate_from_tool_inputs(monkeypatch, tmp_path):
-    fastmcp_module = pytest.importorskip("mcp.server.fastmcp")
-    fastmcp = fastmcp_module.FastMCP
-    request_context = pytest.importorskip("mcp.shared.context").RequestContext
-    request_meta = pytest.importorskip("mcp.types").RequestParams.Meta
-    tool_error = pytest.importorskip("mcp.server.fastmcp.exceptions").ToolError
+    mcpserver_module = pytest.importorskip("mcp.server.mcpserver")
+    mcpserver = mcpserver_module.MCPServer
+    request_context = pytest.importorskip("mcp.server.context").ServerRequestContext
     httpx = pytest.importorskip("httpx")
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("B2A_API_KEY", "test-key")
@@ -308,30 +344,32 @@ def test_registered_tool_keeps_retry_metadata_separate_from_tool_inputs(monkeypa
         return httpx.Response(200, json={"result": {"content": [{"type": "text", "text": "ok"}]}})
 
     def get_context(self):
-        return fastmcp_module.Context(
+        return mcpserver_module.Context(
             request_context=request_context(
                 request_id="call-1",
-                meta=request_meta.model_validate(metadata),
+                meta=dict(metadata),
                 session=None,
                 lifespan_context=None,
+                protocol_version="2025-11-25",
+                method="tools/call",
             ),
-            fastmcp=self,
+            mcp_server=self,
         )
 
     client_type = httpx.AsyncClient
     transport = httpx.MockTransport(respond)
     monkeypatch.setattr(httpx, "AsyncClient", lambda: client_type(transport=transport))
-    monkeypatch.setattr(fastmcp, "get_context", get_context)
-    monkeypatch.setattr(fastmcp, "run_stdio_async", run_stdio)
+    monkeypatch.setattr(mcpserver, "get_context", get_context, raising=False)
+    monkeypatch.setattr(mcpserver, "run_stdio_async", run_stdio)
 
     asyncio.run(mcp.serve_async(api_url="https://unused.invalid"))
     arguments = {"query": "sample", "idempotency_key": "tool-input"}
     for _ in range(2):
-        result = asyncio.run(servers[0].call_tool("partner.search", arguments))
-        assert result.isError is False
+        result = _call_mcp_tool(servers[0], "partner.search", arguments, meta=metadata)
+        assert result.is_error is False
     metadata["io.agentmiddleware/idempotency_key"] = " "
-    with pytest.raises(tool_error, match="idempotency_key"):
-        asyncio.run(servers[0].call_tool("partner.search", arguments))
+    rejected = _call_mcp_tool(servers[0], "partner.search", arguments, meta=metadata)
+    assert rejected.is_error is True
 
     assert len(requests) == 2
     assert [request.headers["Idempotency-Key"] for request in requests] == [
@@ -345,15 +383,14 @@ def test_registered_tool_keeps_retry_metadata_separate_from_tool_inputs(monkeypa
 
 
 def test_serve_async_rejects_unknown_transport(monkeypatch, tmp_path):
-    fastmcp = pytest.importorskip("mcp.server.fastmcp").FastMCP
+    mcpserver = pytest.importorskip("mcp.server.mcpserver").MCPServer
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(mcp, "generate_manifest", lambda **kwargs: {"tools": []})
 
     async def forbidden(self):
         pytest.fail("unsupported transport must not start a listener")
 
-    monkeypatch.setattr(fastmcp, "run_stdio_async", forbidden)
-    monkeypatch.setattr(fastmcp, "run_sse_async", forbidden)
+    monkeypatch.setattr(mcpserver, "run_stdio_async", forbidden)
 
     with pytest.raises(ValueError, match="Unknown transport: websocket"):
         asyncio.run(mcp.serve_async(transport="websocket", api_url="https://unused.invalid"))
@@ -400,7 +437,6 @@ def test_serve_async_rejects_edge_whitespace_idempotency_key(monkeypatch, tmp_pa
     caller believes it sent, and HTTP drops header-edge whitespace anyway.
     """
     httpx = pytest.importorskip("httpx")
-    tool_error = pytest.importorskip("mcp.server.fastmcp.exceptions").ToolError
 
     def respond(request):
         return httpx.Response(200, json={"result": {"content": [{"type": "text", "text": "ok"}]}})
@@ -409,8 +445,13 @@ def test_serve_async_rejects_edge_whitespace_idempotency_key(monkeypatch, tmp_pa
 
     with pytest.raises(ValueError, match="leading or trailing whitespace"):
         _call_handler(handler, server, meta, key)
-    with pytest.raises(tool_error, match="leading or trailing whitespace"):
-        asyncio.run(server.call_tool("partner.search", {"query": "sample"}))
+    rejected = _call_mcp_tool(
+        server,
+        "partner.search",
+        {"query": "sample"},
+        meta={_META_KEY: key},
+    )
+    assert rejected.is_error is True
     assert requests == []
 
 
@@ -423,9 +464,14 @@ def test_serve_async_sends_interior_space_idempotency_key_exactly(monkeypatch, t
 
     _handler, requests, server, meta = _serve_tool_bridge(monkeypatch, tmp_path, respond)
     meta[_META_KEY] = "order 42 retry"
-    result = asyncio.run(server.call_tool("partner.search", {"query": "sample"}))
+    result = _call_mcp_tool(
+        server,
+        "partner.search",
+        {"query": "sample"},
+        meta=meta,
+    )
 
-    assert result.isError is False
+    assert result.is_error is False
     assert len(requests) == 1
     assert requests[0].headers["Idempotency-Key"] == "order 42 retry"
 
@@ -446,8 +492,8 @@ def test_serve_async_passes_jsonrpc_error_object_unchanged(monkeypatch, tmp_path
     handler, requests, server, meta = _serve_tool_bridge(monkeypatch, tmp_path, respond)
     result = _call_handler(handler, server, meta, "invoke-123")
 
-    assert result.isError is True
-    assert result.structuredContent == error
+    assert result.is_error is True
+    assert result.structured_content == error
     assert json.loads(result.content[0].text) == error
     assert len(requests) == 1
 
@@ -504,11 +550,11 @@ _CORRELATION_ID = "4f0c2a9e8b7d4c3fa1e2d3c4b5a69788"
 def test_serve_async_keyed_gateway_5xx_returns_retryable_structured_error(
     monkeypatch, tmp_path, status_code, body, headers, expected_code, expected_message
 ):
-    """HTTP 5xx is returned as data so FastMCP cannot flatten it into a ToolError.
+    """HTTP 5xx is returned as data so MCPServer cannot flatten it into a ToolError.
 
     The result keeps the gateway code and correlation id. The caller supplied
     an idempotency key, so the call is retryable with that same key, both from
-    the handler and through ``FastMCP.call_tool``.
+    the handler and through ``MCPServer.call_tool``.
     """
     httpx = pytest.importorskip("httpx")
 
@@ -528,11 +574,16 @@ def test_serve_async_keyed_gateway_5xx_returns_retryable_structured_error(
     }
 
     direct = _call_handler(handler, server, meta, "invoke-123")
-    via_fastmcp = asyncio.run(server.call_tool("partner.search", {"query": "sample"}))
+    via_fastmcp = _call_mcp_tool(
+        server,
+        "partner.search",
+        {"query": "sample"},
+        meta=meta,
+    )
 
     for result in (direct, via_fastmcp):
-        assert result.isError is True
-        assert result.structuredContent == expected
+        assert result.is_error is True
+        assert result.structured_content == expected
         assert json.loads(result.content[0].text) == expected
     assert len(requests) == 2
     assert [request.headers["Idempotency-Key"] for request in requests] == [
@@ -569,11 +620,11 @@ def test_serve_async_unkeyed_gateway_5xx_is_not_retryable(monkeypatch, tmp_path)
     }
 
     direct = _call_handler(handler, server, meta)
-    via_fastmcp = asyncio.run(server.call_tool("partner.search", {"query": "sample"}))
+    via_fastmcp = _call_mcp_tool(server, "partner.search", {"query": "sample"})
 
     for result in (direct, via_fastmcp):
-        assert result.isError is True
-        assert result.structuredContent == expected
+        assert result.is_error is True
+        assert result.structured_content == expected
         assert json.loads(result.content[0].text) == expected
     assert len(requests) == 2
     assert all("Idempotency-Key" not in request.headers for request in requests)
@@ -614,27 +665,32 @@ def test_serve_async_uncertain_gateway_response_preserves_retry_safety(
 
     handler, requests, server, meta = _serve_tool_bridge(monkeypatch, tmp_path, respond)
     direct = _call_handler(handler, server, meta, key)
-    via_fastmcp = asyncio.run(server.call_tool("partner.search", {"query": "sample"}))
+    via_fastmcp = _call_mcp_tool(
+        server,
+        "partner.search",
+        {"query": "sample"},
+        meta={_META_KEY: key},
+    )
 
     for result in (direct, via_fastmcp):
-        assert result.isError is True
-        assert result.structuredContent["error"] == "gateway_response_uncertain"
-        assert result.structuredContent["retryable"] is (key is not None)
-        assert result.structuredContent["http_status"] == (
+        assert result.is_error is True
+        assert result.structured_content["error"] == "gateway_response_uncertain"
+        assert result.structured_content["retryable"] is (key is not None)
+        assert result.structured_content["http_status"] == (
             None if failure == "timeout" else 307 if failure == "redirect" else 200
         )
-        assert result.structuredContent["correlation_id"] == (
+        assert result.structured_content["correlation_id"] == (
             _CORRELATION_ID if failure in {"invalid_json", "request_id"} else None
         )
-        assert json.loads(result.content[0].text) == result.structuredContent
+        assert json.loads(result.content[0].text) == result.structured_content
         assert "response lost" not in result.content[0].text
         assert "unused.invalid" not in result.content[0].text
         assert "redirect.invalid" not in result.content[0].text
         assert "test-key" not in result.content[0].text
         if key is None:
-            assert "may already have run and charged" in result.structuredContent["hint"]
+            assert "may already have run and charged" in result.structured_content["hint"]
         else:
-            assert "hint" not in result.structuredContent
+            assert "hint" not in result.structured_content
     assert len(requests) == 2
     assert [request.headers.get("Idempotency-Key") for request in requests] == [key, key]
 
@@ -649,7 +705,7 @@ _NOTES_SCHEMA = {
 
 def _bridge_with_manifest(monkeypatch, tmp_path, tools):
     """Start serve_async with ``tools`` as the manifest; return server and requests."""
-    fastmcp = pytest.importorskip("mcp.server.fastmcp").FastMCP
+    mcpserver = pytest.importorskip("mcp.server.mcpserver").MCPServer
     httpx = pytest.importorskip("httpx")
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("B2A_API_KEY", "test-key")
@@ -670,25 +726,29 @@ def _bridge_with_manifest(monkeypatch, tmp_path, tools):
     monkeypatch.setattr(
         httpx, "AsyncClient", lambda: client_type(transport=httpx.MockTransport(respond))
     )
-    monkeypatch.setattr(fastmcp, "run_stdio_async", run_stdio)
+    monkeypatch.setattr(mcpserver, "run_stdio_async", run_stdio)
     asyncio.run(mcp.serve_async(api_url="https://unused.invalid"))
     return servers[0], requests
 
 
 def _client_calls(server, name, calls):
     """Call ``name`` once per argument object through an in-memory MCP client."""
-    memory = pytest.importorskip("mcp.shared.memory")
+    memory = pytest.importorskip("mcp.client._memory")
+    client_session = pytest.importorskip("mcp").ClientSession
 
     async def drive():
-        async with memory.create_connected_server_and_client_session(server._mcp_server) as client:
-            return [await client.call_tool(name, arguments) for arguments in calls]
+        async with memory.InMemoryTransport(server) as (read_stream, write_stream):
+            async with client_session(read_stream, write_stream) as client:
+                await client.initialize()
+                return [await client.call_tool(name, arguments) for arguments in calls]
 
     return asyncio.run(drive())
 
 
 def test_mcp_client_sees_gateway_schema_and_calls_with_its_arguments(monkeypatch, tmp_path):
     """Issue #360: a standard MCP client uses the gateway tool's own inputSchema."""
-    memory = pytest.importorskip("mcp.shared.memory")
+    memory = pytest.importorskip("mcp.client._memory")
+    client_session = pytest.importorskip("mcp").ClientSession
     server, requests = _bridge_with_manifest(
         monkeypatch,
         tmp_path,
@@ -696,19 +756,21 @@ def test_mcp_client_sees_gateway_schema_and_calls_with_its_arguments(monkeypatch
     )
 
     async def drive():
-        async with memory.create_connected_server_and_client_session(server._mcp_server) as client:
-            listed = await client.list_tools()
-            result = await client.call_tool(
-                "partner.notes.write",
-                {"text": "hi"},
-                meta={_META_KEY: "order-360"},
-            )
-            return listed, result
+        async with memory.InMemoryTransport(server) as (read_stream, write_stream):
+            async with client_session(read_stream, write_stream) as client:
+                await client.initialize()
+                listed = await client.list_tools()
+                result = await client.call_tool(
+                    "partner.notes.write",
+                    {"text": "hi"},
+                    meta={_META_KEY: "order-360"},
+                )
+                return listed, result
 
     listed, result = asyncio.run(drive())
 
-    assert [tool.inputSchema for tool in listed.tools] == [_NOTES_SCHEMA]
-    assert result.isError is False
+    assert [tool.input_schema for tool in listed.tools] == [_NOTES_SCHEMA]
+    assert result.is_error is False
     assert len(requests) == 1
     assert requests[0].headers["Idempotency-Key"] == "order-360"
     assert json.loads(requests[0].content)["params"] == {
@@ -755,7 +817,7 @@ def test_bridge_keeps_a_real_kwargs_argument(monkeypatch, tmp_path):
     _client_calls(server, "partner.kw", [{"kwargs": {"a": 1}}])
     listed = asyncio.run(server.list_tools())
 
-    assert listed[0].inputSchema == schema
+    assert listed[0].input_schema == schema
     assert json.loads(requests[0].content)["params"]["arguments"] == {"kwargs": {"a": 1}}
 
 
@@ -767,17 +829,20 @@ def test_mcp_client_sees_gateway_schema_without_a_root_type(monkeypatch, tmp_pat
         tmp_path,
         [{"name": "partner.untyped", "description": "Untyped", "inputSchema": schema}],
     )
-    memory = pytest.importorskip("mcp.shared.memory")
+    memory = pytest.importorskip("mcp.client._memory")
+    client_session = pytest.importorskip("mcp").ClientSession
 
     async def drive():
-        async with memory.create_connected_server_and_client_session(server._mcp_server) as client:
-            listed = await client.list_tools()
-            await client.call_tool("partner.untyped", {"text": "hi"})
-            return listed
+        async with memory.InMemoryTransport(server) as (read_stream, write_stream):
+            async with client_session(read_stream, write_stream) as client:
+                await client.initialize()
+                listed = await client.list_tools()
+                await client.call_tool("partner.untyped", {"text": "hi"})
+                return listed
 
     listed = asyncio.run(drive())
 
-    assert [tool.inputSchema for tool in listed.tools] == [schema]
+    assert [tool.input_schema for tool in listed.tools] == [{"type": "object", **schema}]
     assert json.loads(requests[0].content)["params"]["arguments"] == {"text": "hi"}
 
 

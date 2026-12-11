@@ -61,7 +61,7 @@ def _printable_ascii_idempotency_key(idempotency_key: str) -> str:
 def _gateway_server_error(response: httpx.Response, keyed: bool) -> dict[str, Any]:
     """Structured content for a gateway HTTP 5xx.
 
-    FastMCP turns a raised exception into a bare ``ToolError`` string, which
+    MCPServer turns a raised exception into a bare ``ToolError`` string, which
     drops the gateway's error code and correlation id. Returning them as data
     keeps both. ``retryable`` is true only when the caller supplied an
     idempotency key. Under SEL-498, an unkeyed mutating call on POST /mcp
@@ -314,9 +314,9 @@ async def serve_async(
         legacy_result_format: Wrap successful gateway responses as JSON text
     """
     try:
-        from mcp.server.fastmcp import Context, FastMCP
-        from mcp.server.fastmcp.tools import Tool
-        from mcp.server.fastmcp.utilities.func_metadata import ArgModelBase
+        from mcp.server.mcpserver import Context, MCPServer
+        from mcp.server.mcpserver.tools import Tool
+        from mcp.server.mcpserver.utilities.func_metadata import ArgModelBase
         from mcp.types import CallToolResult, TextContent
         from pydantic import ConfigDict
     except ImportError:
@@ -339,7 +339,7 @@ async def serve_async(
     manifest = generate_manifest(api_url=api_url)
     tools = manifest.get("tools", [])
 
-    mcp = FastMCP("B2A Marketplace", port=port)
+    mcp = MCPServer("B2A Marketplace")
 
     async def call_tool(
         service_id: str,
@@ -419,7 +419,15 @@ async def serve_async(
                         structuredContent=structured,
                     )
                 result = envelope["result"]
-                return result if legacy_result_format else CallToolResult.model_validate(result)
+                if legacy_result_format:
+                    return result
+                parsed_result = CallToolResult.model_validate(result)
+                receipt = result.get("receipt") if isinstance(result, dict) else None
+                if receipt is not None:
+                    metadata = dict(parsed_result.meta or {})
+                    metadata.setdefault("io.agentmiddleware/receipt", receipt)
+                    parsed_result = parsed_result.model_copy(update={"meta": metadata})
+                return parsed_result
             except (ValueError, KeyError, TypeError):
                 structured = _gateway_response_uncertain(
                     keyed=idempotency_key is not None, response=response
@@ -438,11 +446,7 @@ async def serve_async(
         def create_handler(svc_id: str, schema: dict[str, Any]):
             async def handler(ctx: Context, arguments: dict[str, Any]) -> Any:
                 meta = ctx.request_context.meta
-                metadata = (
-                    meta.model_dump(mode="json", by_alias=True, exclude_none=True)
-                    if meta is not None
-                    else {}
-                )
+                metadata = dict(meta) if meta is not None else {}
                 idempotency_key = metadata.get("io.agentmiddleware/idempotency_key")
                 legacy = _legacy_kwargs_content(schema, arguments)
                 if legacy is not None:
@@ -457,12 +461,14 @@ async def serve_async(
             return handler
 
         # Advertise the gateway's own input schema and forward arguments as
-        # sent. FastMCP would otherwise derive both from the handler signature.
+        # sent. MCPServer would otherwise derive both from the handler signature.
         mcp.add_tool(create_handler(name, input_schema), name=name, description=desc)
         registered: Tool | None = mcp._tool_manager.get_tool(name)
         if registered is None:
-            raise RuntimeError(f"FastMCP did not register tool {name!r}")
-        registered.parameters = input_schema
+            raise RuntimeError(f"MCPServer did not register tool {name!r}")
+        registered.parameters = (
+            input_schema if "type" in input_schema else {"type": "object", **input_schema}
+        )
         registered.fn_metadata = registered.fn_metadata.model_copy(
             update={"arg_model": GatewayArguments}
         )
@@ -481,7 +487,10 @@ async def serve_async(
     if transport == "stdio":
         await mcp.run_stdio_async()
     elif transport == "sse":
-        await mcp.run_sse_async()
+        import uvicorn
+
+        server = uvicorn.Server(uvicorn.Config(mcp.sse_app(), host="127.0.0.1", port=port))
+        await server.serve()
     else:
         raise ValueError(f"Unknown transport: {transport}")
 

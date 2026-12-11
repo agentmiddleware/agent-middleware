@@ -471,7 +471,7 @@ class ServiceRegistry:
         """Register one runtime-backed remote MCP tool without persisting secrets.
 
         ``read_only`` is an operator declaration (never taken from the
-        upstream's own ``readOnlyHint``, which a remote server could set to
+        upstream's own ``read_only_hint``, which a remote server could set to
         dodge retry dedupe). It exempts the tool from the deterministic
         unkeyed retry key; the default treats the tool as mutating.
 

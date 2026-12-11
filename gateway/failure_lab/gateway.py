@@ -1200,7 +1200,7 @@ class GatewayUnderTest:
         try:
             async with streamable_http_client(
                 f"{GATEWAY_BASE_URL}/mcp", http_client=http_client
-            ) as (read, write, _get_session_id):
+            ) as (read, write):
                 async with ClientSession(read, write) as session:
                     yield session
         finally:

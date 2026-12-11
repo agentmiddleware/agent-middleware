@@ -18,7 +18,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
-from mcp.server.fastmcp import Context, FastMCP
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -147,11 +147,8 @@ def _control_authorized(request: Request) -> bool:
 
 _initialize_database()
 
-server = FastMCP(
+server = MCPServer(
     "agent-middleware-remote-stress-partner",
-    stateless_http=True,
-    json_response=True,
-    transport_security=TransportSecuritySettings(allowed_hosts=[_ALLOWED_HOST]),
 )
 
 
@@ -164,11 +161,7 @@ async def partner_write(call_token: str, ctx: Context) -> dict[str, Any]:
         raise ValueError("call_token must contain between 1 and 512 characters")
 
     metadata = ctx.request_context.meta
-    metadata_payload = (
-        metadata.model_dump(mode="json", by_alias=True, exclude_none=True)
-        if metadata is not None
-        else {}
-    )
+    metadata_payload = dict(metadata) if metadata is not None else {}
     invocation_id = metadata_payload.get(_INVOCATION_META_KEY)
     idempotency_key = metadata_payload.get(_IDEMPOTENCY_META_KEY)
     if not isinstance(invocation_id, str) or not invocation_id:
@@ -269,4 +262,10 @@ class _BearerAuthMiddleware:
         await self._wrapped_app(scope, receive, send)
 
 
-app = _BearerAuthMiddleware(server.streamable_http_app())
+app = _BearerAuthMiddleware(
+    server.streamable_http_app(
+        stateless_http=True,
+        json_response=True,
+        transport_security=TransportSecuritySettings(allowed_hosts=[_ALLOWED_HOST]),
+    )
+)

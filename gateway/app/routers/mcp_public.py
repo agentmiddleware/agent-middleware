@@ -39,7 +39,7 @@ from typing import TYPE_CHECKING, Any
 import mcp.types as mcp_types
 from fastapi import APIRouter, HTTPException, Request
 from mcp.server.lowlevel import Server
-from mcp.shared.exceptions import McpError
+from mcp.shared.exceptions import MCPError
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.responses import Response
 
@@ -155,10 +155,10 @@ _STATUS_VALUES = [
 ]
 
 _READ_ONLY = mcp_types.ToolAnnotations(
-    readOnlyHint=True,
-    destructiveHint=False,
-    idempotentHint=True,
-    openWorldHint=False,
+    read_only_hint=True,
+    destructive_hint=False,
+    idempotent_hint=True,
+    open_world_hint=False,
 )
 
 _TOOLS: list[mcp_types.Tool] = [
@@ -177,7 +177,7 @@ _TOOLS: list[mcp_types.Tool] = [
             "disagrees without demonstrating a bad signature; remaining "
             "statuses mean the verifier cannot tell."
         ),
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {
                 "bundle": {
@@ -204,7 +204,7 @@ _TOOLS: list[mcp_types.Tool] = [
             "required": ["bundle"],
             "additionalProperties": False,
         },
-        outputSchema={
+        output_schema={
             "type": "object",
             "properties": {
                 "ok": {
@@ -251,12 +251,12 @@ _TOOLS: list[mcp_types.Tool] = [
             "for receipt verification, or where its public discovery and "
             "verification endpoints live. The tool name is a legacy alias."
         ),
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {},
             "additionalProperties": False,
         },
-        outputSchema={
+        output_schema={
             "type": "object",
             "properties": {
                 "name": {"type": "string"},
@@ -326,7 +326,7 @@ _TOOLS: list[mcp_types.Tool] = [
             "full input schemas live at GET /mcp/tools.json. This tool "
             "cannot invoke anything."
         ),
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {
                 "category": {
@@ -350,7 +350,7 @@ _TOOLS: list[mcp_types.Tool] = [
             },
             "additionalProperties": False,
         },
-        outputSchema={
+        output_schema={
             "type": "object",
             "properties": {
                 "tools": {
@@ -383,8 +383,8 @@ _TOOLS: list[mcp_types.Tool] = [
 ]
 
 
-def _mcp_error(code: int, message: str) -> McpError:
-    return McpError(mcp_types.ErrorData(code=code, message=message))
+def _mcp_error(code: int, message: str) -> MCPError:
+    return MCPError(code=code, message=message)
 
 
 async def _published_key_set() -> dict[str, bytes | VerificationKey] | None:
@@ -643,49 +643,46 @@ _TOOL_HANDLERS = {
 
 
 def _build_public_mcp_server() -> Server:
-    server = Server(
-        PUBLIC_SERVER_NAME,
-        version=MCP_SERVER_VERSION,
-        instructions=_SERVER_INSTRUCTIONS,
-    )
-
-    @server.list_tools()
-    async def list_tools() -> list[mcp_types.Tool]:
-        return _TOOLS
+    async def list_tools(_ctx: Any, _params: Any) -> mcp_types.ListToolsResult:
+        return mcp_types.ListToolsResult(tools=_TOOLS)
 
     async def handle_call_tool(
-        req: mcp_types.CallToolRequest,
-    ) -> mcp_types.ServerResult:
+        _ctx: Any,
+        req: mcp_types.CallToolRequestParams,
+    ) -> mcp_types.CallToolResult:
         """Dispatch to a public read-only handler.
 
         Registered directly (repo convention, see ``mcp_standard``) so
         argument-validation failures surface as JSON-RPC errors with real
         codes instead of collapsing into ``isError`` text results.
         """
-        handler = _TOOL_HANDLERS.get(req.params.name)
+        handler = _TOOL_HANDLERS.get(req.name)
         if handler is None:
             raise _mcp_error(
                 -32602,
-                f"Unknown tool: {req.params.name!r}. This public endpoint "
+                f"Unknown tool: {req.name!r}. This public endpoint "
                 "serves only read-only verification and discovery tools; "
                 "governed tools require the authenticated /mcp endpoint.",
             )
         try:
-            structured, text = await handler(req.params.arguments or {})
-        except McpError:
+            structured, text = await handler(req.arguments or {})
+        except MCPError:
             raise
         except Exception as exc:
             logger.exception("public_mcp_tool_call_failed")
             raise _mcp_error(-32603, "internal_error") from exc
-        return mcp_types.ServerResult(
-            mcp_types.CallToolResult(
-                content=[mcp_types.TextContent(type="text", text=text)],
-                structuredContent=structured,
-            )
+        return mcp_types.CallToolResult(
+            content=[mcp_types.TextContent(type="text", text=text)],
+            structured_content=structured,
         )
 
-    server.request_handlers[mcp_types.CallToolRequest] = handle_call_tool
-    return server
+    return Server(
+        PUBLIC_SERVER_NAME,
+        version=MCP_SERVER_VERSION,
+        instructions=_SERVER_INSTRUCTIONS,
+        on_list_tools=list_tools,
+        on_call_tool=handle_call_tool,
+    )
 
 
 _public_mcp_server = _build_public_mcp_server()

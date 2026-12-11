@@ -17,7 +17,6 @@ import pytest
 from tests.conftest import running_on_sqlite
 from uuid import uuid4
 from httpx import ASGITransport, AsyncClient
-from mcp.types import LATEST_PROTOCOL_VERSION
 from b2a_sdk.receipt_verifier import key_set_from_document, verify_bundle
 
 from app.core.config import get_settings
@@ -156,11 +155,11 @@ async def test_discovery_preserves_typed_tools_alongside_no_argument_tool(
         assert manifest.status_code == 200
         for tools in (standard.json()["result"]["tools"], manifest.json()["tools"]):
             by_name = {tool["name"]: Tool.model_validate(tool) for tool in tools}
-            assert by_name["discovery.ready"].inputSchema == {
+            assert by_name["discovery.ready"].input_schema == {
                 "type": "object",
                 "properties": {},
             }
-            assert by_name["discovery.echo"].inputSchema == typed_schema
+            assert by_name["discovery.echo"].input_schema == typed_schema
     finally:
         for name in handlers:
             registry.unregister_local(name)
@@ -232,7 +231,7 @@ async def test_initialize_unsupported_version_offers_latest(
         json=_initialize("1999-01-01"),
         headers=BOOTSTRAP_MCP_HEADERS,
     )
-    assert resp.json()["result"]["protocolVersion"] == LATEST_PROTOCOL_VERSION
+    assert resp.json()["result"]["protocolVersion"] == "2025-11-25"
 
 
 @pytest.mark.anyio

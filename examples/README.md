@@ -64,7 +64,7 @@ dispatching or charging again.
 
 ```bash
 # From gateway/, after `make quickstart` and the key mint in QUICKSTART.md:
-AGENT_API_KEY=<wallet-scoped-local-key> uv run --with "mcp>=1.29,<2" python ../examples/mcp-client/call_with_retry.py
+AGENT_API_KEY=<wallet-scoped-local-key> uv run --with "mcp>=2.3,<3" python ../examples/mcp-client/call_with_retry.py
 ```
 
 Optional overrides: `AMW_MCP_URL` (default `http://127.0.0.1:8000/mcp`) and
@@ -79,7 +79,7 @@ retry receipt: rcpt-9f2c41a7b6e04d21 outcome: success
 
 An illustrative copy of that shape lives in
 [`mcp-client/expected_output.txt`](mcp-client/expected_output.txt).
-`uv run --with "mcp>=1.29,<2"` supplies the MCP SDK for that one command.
+`uv run --with "mcp>=2.3,<3"` supplies the MCP SDK for that one command.
 `outcome: success` is the receipt field the gateway writes on a successful call.
 
 ### `mcp-client/mcp.json` — local client config template

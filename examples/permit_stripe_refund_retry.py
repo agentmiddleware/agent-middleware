@@ -106,7 +106,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
-from mcp.server.fastmcp import Context, FastMCP
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -281,14 +281,8 @@ class StripeRefundServer:
     refund_calls: list[dict[str, str]] = field(default_factory=list)
 
     def build_app(self) -> Any:
-        server = FastMCP(
+        server = MCPServer(
             "amw-t03-stripe-refund",
-            stateless_http=True,
-            json_response=True,
-            transport_security=TransportSecuritySettings(
-                enable_dns_rebinding_protection=True,
-                allowed_hosts=[self.allowed_host],
-            ),
         )
 
         @server.tool(
@@ -300,7 +294,14 @@ class StripeRefundServer:
         ) -> dict[str, Any]:
             return await self.refund(payment_intent, amount, currency, ctx)
 
-        return server.streamable_http_app()
+        return server.streamable_http_app(
+            stateless_http=True,
+            json_response=True,
+            transport_security=TransportSecuritySettings(
+                enable_dns_rebinding_protection=True,
+                allowed_hosts=[self.allowed_host],
+            ),
+        )
 
     async def refund(
         self, payment_intent: str, amount: int, currency: str, ctx: Context

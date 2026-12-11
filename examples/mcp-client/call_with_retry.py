@@ -1,6 +1,6 @@
 """Call a governed tool through the gateway's standard MCP endpoint, then retry.
 
-Uses the official MCP Python SDK (`pip install "mcp>=1.29,<2"`). Run a local
+Uses the official MCP Python SDK (`pip install "mcp>=2.3,<3"`). Run a local
 gateway first (`cd gateway && make quickstart`) and mint a key as shown in
 QUICKSTART.md, then:
 
@@ -21,9 +21,9 @@ import uuid
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
-try:  # mcp 2.x ships its own httpx fork
+try:  # MCP 2.x ships its own httpx fork
     import httpx2 as httpx
-except ImportError:  # mcp 1.x
+except ImportError:
     import httpx
 
 URL = os.environ.get("AMW_MCP_URL", "http://127.0.0.1:8000/mcp")

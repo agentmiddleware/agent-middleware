@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from typing import Annotated, Any
 from urllib.parse import urlsplit
 
-from mcp.server.fastmcp import Context, FastMCP
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import Field, SecretStr
 from starlette.applications import Starlette
@@ -221,11 +221,7 @@ def _bearer_candidate(scope: Scope) -> str:
 
 def _safe_forwarded_metadata(ctx: Context) -> dict[str, str | None]:
     metadata = ctx.request_context.meta
-    payload: dict[str, Any] = (
-        metadata.model_dump(mode="json", by_alias=True, exclude_none=True)
-        if metadata is not None
-        else {}
-    )
+    payload: dict[str, Any] = dict(metadata) if metadata is not None else {}
 
     def bounded_string(key: str) -> str | None:
         value = payload.get(key)
@@ -248,18 +244,11 @@ def create_partner_mcp_app(
     expected_token_digest = hashlib.sha256(
         configuration.bearer_token.get_secret_value().encode("ascii")
     ).digest()
-    server = FastMCP(
+    server = MCPServer(
         "agent-middleware-partner-pilot",
         instructions=(
             "Controlled stateless echo server for governed upstream MCP "
             "integration verification."
-        ),
-        stateless_http=True,
-        json_response=True,
-        max_request_body_size=64 * 1024,
-        transport_security=TransportSecuritySettings(
-            enable_dns_rebinding_protection=True,
-            allowed_hosts=list(configuration.allowed_hosts),
         ),
     )
 
@@ -282,7 +271,15 @@ def create_partner_mcp_app(
             "idempotency_key": forwarded["idempotency_key"],
         }
 
-    application = server.streamable_http_app()
+    application = server.streamable_http_app(
+        stateless_http=True,
+        json_response=True,
+        max_request_body_size=64 * 1024,
+        transport_security=TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=list(configuration.allowed_hosts),
+        ),
+    )
     application.add_middleware(
         _BearerAuthMiddleware,
         expected_token_digest=expected_token_digest,

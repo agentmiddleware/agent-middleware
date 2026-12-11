@@ -46,11 +46,10 @@ dependencies = [
 verify = [
     "cryptography>=50.0.0",
 ]
-# Legacy serving (`python -m b2a_sdk.mcp serve`) imports FastMCP, which
-# mcp 2.x renamed to MCPServer. Standalone generation is retired.
+# Legacy serving (`python -m b2a_sdk.mcp serve`) uses MCPServer.
 # Bound matches the application's requirements.txt.
 mcp = [
-    "mcp>=1.29.0,<2",
+    "mcp>=2.3.0,<3",
 ]
 dev = [
     "pytest>=9.0.3",

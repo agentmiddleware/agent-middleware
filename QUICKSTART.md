@@ -88,7 +88,7 @@ operation every time.**
 Run the included client using the official MCP Python SDK:
 
 ```bash
-uv run --with "mcp>=1.29,<2" python ../examples/mcp-client/call_with_retry.py
+uv run --with "mcp>=2.3,<3" python ../examples/mcp-client/call_with_retry.py
 ```
 
 It prints `first receipt: rcpt-...` and `retry receipt: rcpt-...` with the

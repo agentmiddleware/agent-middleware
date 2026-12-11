@@ -35,7 +35,8 @@ from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 from typing import Any
 
-from mcp.server.fastmcp import Context, FastMCP
+from mcp.server.mcpserver import Context, MCPServer
+from mcp.types import CallToolResult, TextContent
 from pydantic import StrictInt, StrictStr
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.requests import Request
@@ -252,15 +253,12 @@ def build_downstream_app(
     ),
     crash_hook: Callable[[], None] | None = None,
 ) -> DownstreamApp:
-    server = FastMCP(
+    server = MCPServer(
         "failure-lab-simulated-refund",
         instructions=(
             "Simulated refund processor for the Agent Gateway Failure Lab. "
             "Every call may move (simulated) money."
         ),
-        stateless_http=True,
-        json_response=True,
-        transport_security=TransportSecuritySettings(allowed_hosts=list(allowed_hosts)),
     )
 
     @server.tool(
@@ -278,13 +276,9 @@ def build_downstream_app(
         payment_id: StrictStr,
         amount: StrictInt,
         currency: StrictStr = "USD",
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | CallToolResult:
         meta = ctx.request_context.meta
-        meta_payload = (
-            meta.model_dump(mode="json", by_alias=True, exclude_none=True)
-            if meta is not None
-            else {}
-        )
+        meta_payload = dict(meta) if meta is not None else {}
         request = RefundRequest.from_mapping(
             {
                 "operation_id": operation_id,
@@ -304,7 +298,11 @@ def build_downstream_app(
                 idempotency_key=idempotency_key,
             )
         except NativeConflictError as exc:
-            raise ValueError(exc.code) from exc
+            return CallToolResult(
+                content=[TextContent(type="text", text=exc.code)],
+                is_error=True,
+                structured_content={"error": exc.code},
+            )
         payload = result.as_dict()
         payload["forwarded_invocation_id"] = meta_payload.get(_INVOCATION_META_KEY)
         payload["forwarded_idempotency_key"] = idempotency_key or None
@@ -419,7 +417,11 @@ def build_downstream_app(
         injector.restart()
         return JSONResponse({"status": "reset"})
 
-    starlette_app = server.streamable_http_app()
+    starlette_app = server.streamable_http_app(
+        stateless_http=True,
+        json_response=True,
+        transport_security=TransportSecuritySettings(allowed_hosts=list(allowed_hosts)),
+    )
     outer = FaultInjectionMiddleware(
         _BearerAuth(starlette_app, bearer_token),
         injector,

@@ -156,7 +156,7 @@ export AGENT_API_KEY=$(echo "$PROVISION_JSON" | python3 -c 'import json,sys; pri
 
 NOTES=data/dogfood_partner_notes.jsonl
 if [ -f "$NOTES" ]; then wc -l < "$NOTES"; else echo 0; fi   # note the count (0 if the file does not exist yet)
-uv run --with "mcp>=1.29,<2" python ../examples/mcp-client/call_with_retry.py
+uv run --with "mcp>=2.3,<3" python ../examples/mcp-client/call_with_retry.py
 if [ -f "$NOTES" ]; then wc -l < "$NOTES"; else echo 0; fi   # count went up by one for two calls
 ```
 

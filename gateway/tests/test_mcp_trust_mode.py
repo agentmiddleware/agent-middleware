@@ -332,7 +332,7 @@ async def test_strict_mode_missing_permit_denial_leaves_no_idempotency_record(
 
 
 @pytest.mark.anyio
-async def test_strict_mode_replays_unknown_permit_denial_with_idempotency_key(
+async def test_strict_mode_revalidates_unknown_permit_denial_with_idempotency_key(
     client,
     clean_database,
     strict_trust_mode,
@@ -368,6 +368,13 @@ async def test_strict_mode_replays_unknown_permit_denial_with_idempotency_key(
             json=body,
             headers=provisioned["agent_headers"],
         )
+        assert (
+            await _governed_idempotency_record_count(
+                wallet_id=provisioned["agent_wallet_id"],
+                idempotency_key="strict-unknown-permit-replay-idem",
+            )
+            == 0
+        )
         replay = await client.post(
             "/mcp/messages",
             json=body,
@@ -382,13 +389,13 @@ async def test_strict_mode_replays_unknown_permit_denial_with_idempotency_key(
     assert replay.json()["error"]["message"] == "permit_not_found"
     assert replay.json()["error"]["message"] != "idempotency_in_progress"
     assert calls["count"] == 0
-    # docs/failure-semantics.md: permit_not_found completes a terminal record.
+    # An unknown permit leaves the key available after each refusal.
     assert (
         await _governed_idempotency_record_count(
             wallet_id=provisioned["agent_wallet_id"],
             idempotency_key="strict-unknown-permit-replay-idem",
         )
-        == 1
+        == 0
     )
     await _assert_no_tool_debits(
         client=client,

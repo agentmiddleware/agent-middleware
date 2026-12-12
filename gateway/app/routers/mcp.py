@@ -39,7 +39,11 @@ from ..core.config import DuplicateGuardMode, get_settings
 from ..core.time import to_naive_utc, utc_now
 from ..core.reason_codes import REFUSAL_REASON_CODES, is_refusal_reason_code
 from ..policy.jev_guard import evaluate_jev_guard
-from ..services.jev_guard_metadata import jev_audit_id, load_jev_guard_metadata
+from ..services.jev_guard_metadata import (
+    jev_audit_id,
+    load_jev_guard_metadata,
+    load_legacy_jev_escalation,
+)
 from ..core.auth import (
     AuthContext,
     get_auth_context,
@@ -86,6 +90,7 @@ from ..services.mcp_phase9_tools import sync_proof_surface_mcp_registration
 from ..services.mcp_dispatch_attempts import (
     DispatchAttemptConflictError,
     DispatchClaimUnavailableError,
+    DispatchIntentRejectedError,
     DispatchPrepareCommitUncertainError,
     DispatchPrepareRolledBackError,
     DispatchResultRejectedError,
@@ -2658,6 +2663,17 @@ async def _execute_registered_tool_inner(
             if jev_event_id is not None
             else None
         )
+        checkpoint_missing = stored_jev is None
+        if checkpoint_missing and jev_event_id is not None and permit_model:
+            stored_jev = await load_legacy_jev_escalation(
+                wallet_id=wallet_id,
+                endpoint=idempotency_endpoint,
+                idempotency_key=idempotency_key or "",
+                permit_id=permit_model.permit_id,
+                tool=tool_name,
+                arguments=arguments,
+                estimated_credits=registered_cost,
+            )
         if stored_jev is None:
             evaluated = policy.evaluated_constraints.get("evaluated", [])
             tiers = [constraint.get("risk_tier") for constraint in evaluated]
@@ -2692,29 +2708,29 @@ async def _execute_registered_tool_inner(
                 "mode": jev_settings.JEV_RISK_GUARD.value,
                 "advisory": True,
             }
-            if jev_event_id is not None:
-                # This checkpoint survives pending approval abandoning its
-                # idempotency record, and is recoverable after a worker crash.
-                try:
-                    await record_audit_event(
-                        event="jev.risk_guard",
-                        event_id=jev_event_id,
-                        wallet_id=wallet_id,
-                        tool=tool_name,
-                        endpoint=endpoint,
-                        auth_source=decision.auth_source,
-                        key_id=auth.key_id,
-                        policy_decision_id=decision.decision_id,
-                        request_id=request_id,
-                        ok=True,
-                        error=None,
-                        metadata={"jev_risk_guard": stored_jev},
-                    )
-                except (IntegrityError, AuditEventConflictError):
-                    winner = await load_jev_guard_metadata(jev_event_id, wallet_id)
-                    if winner is None:
-                        raise
-                    stored_jev = winner
+        if checkpoint_missing and jev_event_id is not None:
+            # This checkpoint survives pending approval abandoning its
+            # idempotency record, and is recoverable after a worker crash.
+            try:
+                await record_audit_event(
+                    event="jev.risk_guard",
+                    event_id=jev_event_id,
+                    wallet_id=wallet_id,
+                    tool=tool_name,
+                    endpoint=endpoint,
+                    auth_source=decision.auth_source,
+                    key_id=auth.key_id,
+                    policy_decision_id=decision.decision_id,
+                    request_id=request_id,
+                    ok=True,
+                    error=None,
+                    metadata={"jev_risk_guard": stored_jev},
+                )
+            except (IntegrityError, AuditEventConflictError):
+                winner = await load_jev_guard_metadata(jev_event_id, wallet_id)
+                if winner is None:
+                    raise
+                stored_jev = winner
         jev_metadata = {"jev_risk_guard": stored_jev}
         policy_metadata.update(jev_metadata)
         jev_escalated = (
@@ -3896,9 +3912,17 @@ async def _execute_upstream_after_charge(
 ) -> dict[str, Any]:
     """Dispatch once and durably classify every post-charge remote outcome."""
 
+    # The upstream client can wrap checkpoint failures during session teardown.
+    # Preserve the local denial code without weakening the terminal write fence.
+    intent_rejection: str | None = None
+
     async def claim_dispatch() -> None:
+        nonlocal intent_rejection
         try:
             await dispatch_service.claim_dispatch(dispatch_attempt.attempt_id)
+        except DispatchIntentRejectedError as exc:
+            intent_rejection = str(exc)
+            raise UpstreamMcpPreDispatchError(intent_rejection) from exc
         except DispatchClaimUnavailableError as exc:
             raise UpstreamMcpDispatchClaimUnavailableError() from exc
 
@@ -4012,7 +4036,7 @@ async def _execute_upstream_after_charge(
     except UpstreamMcpPreDispatchError as exc:
         terminal_payload = {
             "error": "failed_refunded",
-            "error_code": exc.code,
+            "error_code": intent_rejection or exc.code,
         }
         try:
             terminal = await dispatch_service.complete_pre_dispatch_failure(
@@ -4021,7 +4045,7 @@ async def _execute_upstream_after_charge(
                 ledger_entry_id=ledger_entry_id,
                 credits_charged=credits_charged,
                 result_payload=terminal_payload,
-                error_code=exc.http_error_code or exc.code,
+                error_code=intent_rejection or exc.http_error_code or exc.code,
                 max_result_bytes=settings.MCP_UPSTREAM_MAX_RESPONSE_BYTES,
             )
         except DispatchAttemptConflictError:

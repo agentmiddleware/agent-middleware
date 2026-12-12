@@ -5,7 +5,7 @@ from uuid import uuid4
 
 import pytest
 
-from app.core.config import get_settings
+from app.core.config import DuplicateGuardMode, get_settings
 from app.services import mcp_dispatch_attempts, outcomes, pilot_metrics, transparency
 from tests.test_intent_binding import _invoke, pilot as pilot
 from tests.test_mcp_dispatch_reconciliation import _seed_attempt, client as client
@@ -13,6 +13,7 @@ from tests.test_outcomes import (
     case as case,
     _install_stripe_observer,
     _provider_evidence,
+    _refund,
 )
 from tests import test_tool_diagnostics
 from tests.test_transparency import _deny
@@ -64,6 +65,57 @@ async def test_admin_gate_and_disabled_status(client, clean_database, monkeypatc
         monkeypatch.setattr(settings, name, off)
 
 
+async def test_duplicate_enforcement_alone_exposes_admin_totals(
+    tool_pilot, monkeypatch
+):
+    client, agent, executor, body = tool_pilot
+    settings = get_settings()
+    monkeypatch.setattr(settings, "MCP_RELEASE_EFFECT_FREE_DENIALS", False)
+    monkeypatch.setattr(settings, "MCP_INTENT_POLICIES", {})
+    monkeypatch.setattr(settings, "OUTCOMES_ENABLED", False)
+    monkeypatch.setattr(settings, "TRANSPARENCY_ENABLED", False)
+    for mode in (DuplicateGuardMode.OFF, DuplicateGuardMode.LOG):
+        monkeypatch.setattr(settings, "MCP_UPSTREAM_DUPLICATE_GUARD", mode)
+        assert (await client.get(STATUS, headers=BOOTSTRAP_HEADERS)).status_code == 404
+    monkeypatch.setattr(
+        settings, "MCP_UPSTREAM_DUPLICATE_GUARD", DuplicateGuardMode.ENFORCE
+    )
+    headers = agent["agent_headers"]
+    assert (await client.get(STATUS, headers=headers)).status_code == 403
+    assert (
+        "result"
+        in (await client.post("/mcp/messages", headers=headers, json=body)).json()
+    )
+    body["params"]["mcpContext"]["idempotency_key"] = uuid4().hex
+    refused = await client.post("/mcp/messages", headers=headers, json=body)
+    assert refused.json()["error"]["message"] == "duplicate_request_new_key"
+    assert executor.dispatch_count == 1
+    assert (await _admin_status(client))["duplicate_refusals"] == {
+        "cross_key": 1,
+        "intent": 0,
+        "total": 1,
+    }
+
+
+async def test_latest_confirmed_mismatch_is_separate_from_unresolved(case, client):
+    _install_stripe_observer(
+        case, [{**_refund(case), "amount": case["args"]["amount"] + 1}]
+    )
+    signed = await client.post(
+        case["post"], headers=case["headers"], json=_provider_evidence(case)
+    )
+    assert signed.json()["outcome"] == "confirmed_success"
+    assert (await _admin_status(client))["outcomes"]["confirmed_mismatches"] == 0
+    assert await outcomes.reconcile_outcomes() == 1
+    assert (await _admin_status(client))["outcomes"] == {
+        "open": 0,
+        "unresolved": 0,
+        "review_required": 0,
+        "confirmed_mismatches": 1,
+        "past_observation_window": 0,
+    }
+
+
 async def test_observation_window_and_late_proof(case, client, monkeypatch):
     async def counts():
         return (await _admin_status(client))["outcomes"]
@@ -72,6 +124,7 @@ async def test_observation_window_and_late_proof(case, client, monkeypatch):
         "open": 1,
         "unresolved": 1,
         "review_required": 0,
+        "confirmed_mismatches": 0,
         "past_observation_window": 0,
     }
     assert await outcomes.reconcile_outcomes() == 1
@@ -84,6 +137,7 @@ async def test_observation_window_and_late_proof(case, client, monkeypatch):
         "open": 0,
         "unresolved": 0,
         "review_required": 1,
+        "confirmed_mismatches": 0,
         "past_observation_window": 0,
     }
     late = await client.post(
@@ -103,6 +157,7 @@ async def test_signed_success_awaiting_api_is_open_but_resolved(case, client):
         "open": 1,
         "unresolved": 0,
         "review_required": 0,
+        "confirmed_mismatches": 0,
         "past_observation_window": 0,
     }
 

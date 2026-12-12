@@ -65,7 +65,7 @@ async def post_evidence(
 @router.get("/{receipt_id}/outcome", response_model=OutcomeResponse)
 async def read_outcome(
     receipt_id: str,
-    sequence: int | None = Query(None, ge=1),
+    sequence: int | None = Query(None, ge=1, le=2147483647),
     auth: AuthContext = Depends(get_auth_context),
 ) -> OutcomeResponse:
     """Fetch the latest verified outcome, or an immutable earlier revision."""

@@ -91,7 +91,8 @@ def calendar_arguments(
     extended = _object(_object(arguments).get("extendedProperties", {}))
     private = _object(extended.get("private", {}))
     op = _text(business_operation_id)
-    if private.get("business_operation_id", op) != op:
+    # Only the partner may stamp the invocation ID from trusted MCP metadata.
+    if "amw_invocation_id" in private or private.get("business_operation_id", op) != op:
         raise ValueError(_INVALID)
     return {
         **arguments,
@@ -367,6 +368,7 @@ class CalendarAdapter:
             "privateExtendedProperty": f"business_operation_id={op}",
             "showDeleted": "false",
         }
+        invocation_ref: str | None = None
         seen: set[str] = set()
         matches = {}
         for _ in range(_MAX_PAGES):
@@ -393,21 +395,23 @@ class CalendarAdapter:
                     "tentative",
                 ):
                     return None
-                if (
-                    _object(
-                        _object(event.get("extendedProperties")).get("private")
-                    ).get("business_operation_id")
-                    != op
-                ):
+                # Check the authoritative event, not the search result. The
+                # provider's invocation marker is outside the business digest.
+                extended = _object(event.pop("extendedProperties", None))
+                private = _object(extended.get("private"))
+                if private.get("business_operation_id") != op:
                     return None
-                effect = intended_effect(
+                matches[ref] = intended_effect(
                     CALENDAR_CONTRACT, {**event, "calendar_id": self.calendar_id}, op
                 )
-                matches[ref] = effect
-                if len(matches) > 1:
-                    return _observation(CALENDAR_SOURCE, expected, matches)
+                if private.get("amw_invocation_id") == invocation_id:
+                    invocation_ref = min(ref, invocation_ref or ref)
             if "nextPageToken" not in page:
-                return _observation(CALENDAR_SOURCE, expected, matches)
+                # Count every correlated event for duplicate detection, but a
+                # different invocation alone proves nothing about this receipt.
+                if not invocation_ref:
+                    return _observation(CALENDAR_SOURCE, expected, {})
+                return _observation(CALENDAR_SOURCE, expected, matches, invocation_ref)
             params["pageToken"] = _text(page["nextPageToken"])
         return None
 

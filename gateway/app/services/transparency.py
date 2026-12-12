@@ -50,7 +50,8 @@ async def append_leaf(
     if not get_settings().TRANSPARENCY_ENABLED:
         return
     # SQLite and Postgres serialize this upsert with the sealer's UPDATE.
-    # Clock rollback or a blocked writer cannot append into a closed batch.
+    # Take max(writer, next open period, last assigned period) in both
+    # dialects. A delayed writer must not split a newer unsealed batch.
     row = (
         await session.execute(
             text("""
@@ -61,6 +62,7 @@ async def append_leaf(
             last_seq = transparency_heads.last_seq + 1,
             last_period = CASE
               WHEN transparency_heads.next_period > :period
+                AND transparency_heads.next_period >= transparency_heads.last_period
                 THEN transparency_heads.next_period
               WHEN transparency_heads.last_period > :period
                 THEN transparency_heads.last_period
@@ -265,4 +267,18 @@ async def attest_batch(wallet: str, period: int, witness: str, timestamp: str) -
                 .returning(col(TransparencyCheckpoint.period))
             )
         ).scalar_one_or_none()
-    return saved is not None
+    if saved is not None:
+        return True
+
+    # Another verifier may have committed while we checked the signatures.
+    # Read its committed row in a fresh transaction, outside the prior
+    # session's identity map. An identical retry must bind the same checkpoint.
+    async with get_session_factory()() as reader:
+        current = await reader.get(TransparencyCheckpoint, (wallet, period))
+        return (
+            current is not None
+            and current.signing_input == proof["signing_input"]
+            and current.signature == proof["signature"]
+            and current.witness_signature == witness
+            and current.timestamp_response == timestamp
+        )

@@ -41,9 +41,14 @@ from app.services.tool_diagnostics import (
 )
 from app.services.wallet_status import SPENDABLE_WALLET_STATUSES
 from app.trust import (
+    APPROVAL_STATUS_APPROVED,
+    APPROVAL_STATUS_PENDING,
+    HumanApprovalError,
+    HumanApprovalUnavailableError,
     InvalidIdempotencyKeyError,
     evaluate_wallet_policy,
     get_agent_money,
+    get_human_approval_service,
     get_idempotency_service,
     is_releasable_denial,
     get_permit_service,
@@ -293,9 +298,27 @@ async def preflight_tool(
         reply.decision = "replay"
         return reply
     if permit.requires_human_approval:
-        reply.decision = "approval_required"
-        reply.reason_code = "human_approval_required"
-        return reply
+        try:
+            approval = await get_human_approval_service().preview_approval(
+                wallet_id=wallet_id,
+                permit_id=permit.permit_id,
+                tool_name=body.tool,
+                idempotency_key=key or "",
+                arguments=arguments,
+                estimated_credits=cost,
+            )
+        except (HumanApprovalError, HumanApprovalUnavailableError) as exc:
+            return reply.deny(exc.reason)
+        if approval is None or approval == APPROVAL_STATUS_PENDING:
+            reply.decision = "approval_required"
+            reply.reason_code = (
+                "human_approval_required"
+                if approval is None
+                else "human_approval_pending"
+            )
+            return reply
+        if approval != APPROVAL_STATUS_APPROVED:
+            return reply.deny(f"human_approval_{approval}")
     if remote and reply.duplicate_guard is not None:
         if permit.recipient_domain and not recipient_binding_matches(
             permit.recipient_domain, tool["upstream_origin"]

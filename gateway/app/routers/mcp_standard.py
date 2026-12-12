@@ -72,6 +72,7 @@ import logging
 import time
 from datetime import timedelta
 from decimal import Decimal, InvalidOperation
+from http import HTTPStatus
 from typing import Any
 
 import anyio
@@ -1169,6 +1170,29 @@ def _validate_origin(request: Request) -> None:
     validate_browser_origin(request)
 
 
+class _AuditedTransport(StreamableHTTPServerTransport):
+    """Mark SDK protocol refusals while the response is still typed.
+
+    The SDK can return a JSON-RPC error with HTTP 200 without invoking a
+    tool handler. The audit middleware must know before the first body byte
+    is sent, without buffering or parsing response bodies.
+    """
+
+    def _create_json_response(
+        self,
+        response_message: mcp_types.JSONRPCMessage | None,
+        status_code: HTTPStatus = HTTPStatus.OK,
+        headers: dict[str, str] | None = None,
+    ) -> Response:
+        if (
+            response_message is not None
+            and isinstance(response_message.root, mcp_types.JSONRPCError)
+            and response_message.root.error.code != -32603
+        ):
+            note_refusal()
+        return super()._create_json_response(response_message, status_code, headers)
+
+
 class _SdkTransportResponse(Response):
     """Delegates the whole HTTP exchange to a fresh stateless SDK transport.
 
@@ -1289,7 +1313,7 @@ class _SdkTransportResponse(Response):
         receive: Receive,
         send: Send,
     ) -> None:
-        transport = StreamableHTTPServerTransport(
+        transport = _AuditedTransport(
             mcp_session_id=None,
             is_json_response_enabled=True,
         )

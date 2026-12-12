@@ -57,6 +57,9 @@ async def _outcomes(session: AsyncSession, now: datetime) -> dict[str, int]:
                     func.count().filter(queued, unresolved).label("unresolved"),
                     func.count().filter(review).label("review_required"),
                     func.count()
+                    .filter(latest == "confirmed_effect_mismatch")
+                    .label("confirmed_mismatches"),
+                    func.count()
                     .filter(
                         queued,
                         unresolved,
@@ -71,7 +74,11 @@ async def _outcomes(session: AsyncSession, now: datetime) -> dict[str, int]:
                 .where(
                     col(Attempt.outcome_contract).is_not(None),
                     col(Attempt.dispatched_at).is_not(None),
-                    or_(queued, review),
+                    or_(
+                        queued,
+                        review,
+                        col(Attempt.reconcile_status) == "confirmed_effect_mismatch",
+                    ),
                 )
             )
         )

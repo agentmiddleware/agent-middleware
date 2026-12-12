@@ -31,6 +31,32 @@ async def _denials():
         ).all()
 
 
+async def test_sdk_protocol_refusal_with_http_success(pilot, monkeypatch):
+    client, agent, executor, _ = pilot
+    monkeypatch.setattr(get_settings(), "TRANSPARENCY_ENABLED", True)
+    headers = {
+        **agent["agent_headers"],
+        "Accept": "application/json, text/event-stream",
+    }
+    rpc = {"jsonrpc": "2.0", "id": uuid4().hex}
+    ping = await client.post("/mcp", headers=headers, json={**rpc, "method": "ping"})
+    assert ping.status_code == 200 and "result" in ping.json()
+    assert not await _denials()
+
+    refusal = await client.post(
+        "/mcp", headers=headers, json={**rpc, "method": "resources/list"}
+    )
+    assert refusal.status_code == 200
+    assert refusal.json()["error"]["code"] == -32601
+    [(leaf, event)] = await _denials()
+    assert event.event == "mcp.refusal" and event.endpoint == "/mcp"
+    assert event.wallet_id == leaf.wallet_key == agent["agent_wallet_id"]
+    assert event.key_id == agent["key_id"]
+    assert event.signature and leaf.digest == event.chain_hash
+    assert rpc["id"] not in event.metadata_json
+    assert not executor.calls
+
+
 @pytest.mark.parametrize("path", ["/mcp/messages", "/mcp", "/mcp/tools/{}/invoke"])
 async def test_denials_preceding_governance(clean_database, pilot, path, monkeypatch):
     client, agent, executor, body = pilot

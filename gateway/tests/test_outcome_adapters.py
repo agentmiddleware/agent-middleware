@@ -104,6 +104,15 @@ def test_calendar_marker_preserves_others_and_cannot_be_spoofed():
     )
     with pytest.raises(ValueError, match="invalid_intended_effect"):
         calendar_arguments(enriched, "different")
+    for value in (None, INVOCATION):
+        spoof = {
+            **EVENT,
+            "extendedProperties": {"private": {"amw_invocation_id": value}},
+        }
+        with pytest.raises(ValueError, match="invalid_intended_effect"):
+            calendar_arguments(spoof, OP)
+        with pytest.raises(ValueError, match="invalid_intended_effect"):
+            intended_effect(CALENDAR_CONTRACT, spoof, OP)
     with pytest.raises(ValueError, match="calendar_contract_pending"):
         CalendarAdapter(SecretStr("test"), EVENT["calendar_id"], None)
 
@@ -132,6 +141,10 @@ def test_rejects_incomplete_calendar_effects(args):
         ("extra_summary", "FAIL"),
         ("both_summaries_omitted", "PASS"),
         ("duplicate", "FAIL"),
+        ("later_invocation", "FAIL"),
+        ("missing_invocation", "NO_EVIDENCE"),
+        ("wrong_invocation", "NO_EVIDENCE"),
+        ("unrelated_duplicates", "NO_EVIDENCE"),
         ("lookalike", "NO_EVIDENCE"),
         ("lost_marker", None),
         ("cancelled_duplicate", "PASS"),
@@ -140,6 +153,7 @@ def test_rejects_incomplete_calendar_effects(args):
 async def test_calendar_exact_private_correlation_and_requery(case, verdict):
     seen = []
     first = calendar_arguments({**EVENT, "id": "first", "status": "confirmed"}, OP)
+    first["extendedProperties"]["private"]["amw_invocation_id"] = INVOCATION
     if case == "wrong_end":
         first["end"] = {"dateTime": "2027-01-15T17:30:00Z"}
     second = {**first, "id": "second"}
@@ -162,11 +176,22 @@ async def test_calendar_exact_private_correlation_and_requery(case, verdict):
             if "pageToken" in request.url.params:
                 return httpx.Response(200, json={"items": [second]})
             page = {"items": [first]}
-            if case in ("duplicate", "cancelled_duplicate"):
+            if case in (
+                "duplicate",
+                "cancelled_duplicate",
+                "later_invocation",
+                "unrelated_duplicates",
+            ):
                 page["nextPageToken"] = "more"
             return httpx.Response(200, json=page)
-        event = dict(first if request.url.path.endswith("/first") else second)
-        if case == "lost_marker":
+        event = copy.deepcopy(first if request.url.path.endswith("/first") else second)
+        if case == "missing_invocation":
+            event["extendedProperties"]["private"].pop("amw_invocation_id")
+        elif case in ("wrong_invocation", "unrelated_duplicates") or (
+            case == "later_invocation" and event["id"] == "first"
+        ):
+            event["extendedProperties"]["private"]["amw_invocation_id"] = "different"
+        elif case == "lost_marker":
             event.pop("extendedProperties")
         elif case == "changed_summary":
             event["summary"] = "A different event title"
@@ -214,15 +239,22 @@ async def test_calendar_exact_private_correlation_and_requery(case, verdict):
     )
     if verdict == "NO_EVIDENCE":
         assert observation.evidence_ref is observation.observed_effect_digest is None
-        assert len(seen) == 1
+        if case == "lookalike":
+            assert len(seen) == 1
+        else:
+            assert seen[-1].endswith(
+                "/second" if case == "unrelated_duplicates" else "/first"
+            )
     else:
-        assert observation.evidence_ref == "first"
+        assert observation.evidence_ref == (
+            "second" if case == "later_invocation" else "first"
+        )
     if case == "wrong_end":
         assert (
             observation.observed_effect_digest
             == "3da7422cda718006edbd0852fde0810d134b0d15ee71a420c2ebe6e4f38b903c"
         )
-    if case == "duplicate":
+    if case in ("duplicate", "later_invocation"):
         assert observation.assertion_results[-1]["result"] == "contradicted"
     if case in ("changed_summary", "missing_summary", "extra_summary"):
         assert [
@@ -346,6 +378,10 @@ async def test_stripe_test_only_gets_correlated_completed_refund(case, verdict):
     assert await read_back(**{**q, "effect_contract_ref": CALENDAR_CONTRACT}) is None
     assert not requests
     observation = await read_back(**q)
+    if case == "live":
+        assert [request.url.path for request in requests] == [
+            "/v1/payment_intents/" + PAYMENT["payment_intent"]
+        ]
     if verdict is None:
         assert observation is None
         return
@@ -377,6 +413,7 @@ def test_stripe_registration_and_live_key_refusal():
     ("case", "outcome"),
     [
         ("pass", "confirmed_success"),
+        ("reused_operation", "confirmed_success"),
         ("wrong_effect", "confirmed_effect_mismatch"),
         ("changed_summary", "confirmed_effect_mismatch"),
         ("lookalike", "delivery_uncertain"),
@@ -400,6 +437,7 @@ async def test_calendar_draft_lost_response(
                 arguments["extendedProperties"]["private"]["business_operation_id"]
                 == OP
             )
+            assert "amw_invocation_id" not in arguments["extendedProperties"]["private"]
             return await super().call_tool(arguments, **kwargs)
 
     executor = CalendarExecutor("delivery_uncertain")
@@ -407,7 +445,13 @@ async def test_calendar_draft_lost_response(
 
     def provider(request):
         assert request.method == "GET"
-        event = {**executor.calls[0]["arguments"], "id": ref, "status": "confirmed"}
+        # The partner persisted only the first invocation's event. It copies
+        # the ID from MCP metadata, never from the caller's arguments.
+        call = executor.calls[0]
+        event = {**copy.deepcopy(call["arguments"]), "id": ref, "status": "confirmed"}
+        event["extendedProperties"]["private"]["amw_invocation_id"] = call[
+            "invocation_id"
+        ]
         if case == "lookalike":
             event.pop("extendedProperties")
         elif case == "wrong_effect":
@@ -432,7 +476,9 @@ async def test_calendar_draft_lost_response(
             SecretStr(uuid4().hex), EVENT["calendar_id"], httpx.MockTransport(provider)
         ),
     )
-    try:
+    headers = tenant["agent_headers"]
+
+    async def dispatch():
         permit = await client.post(
             "/v1/permits",
             headers={**BOOTSTRAP_HEADERS, "Idempotency-Key": uuid4().hex},
@@ -456,10 +502,13 @@ async def test_calendar_draft_lost_response(
         )
         body = _call_body(tool_name=tool, **request)
         body["params"]["arguments"] = EVENT
-        headers = tenant["agent_headers"]
         response = await client.post("/mcp/messages", headers=headers, json=body)
         receipt = response.json()["error"]["data"]["receipt"]
         assert receipt["outcome"] == "delivery_uncertain"
+        return request, body, receipt
+
+    try:
+        request, body, receipt = await dispatch()
         assert await reconcile_outcomes() == 1
         proof = await client.get(
             f"/v1/receipts/{receipt['receipt_id']}/outcome", headers=headers
@@ -476,6 +525,25 @@ async def test_calendar_draft_lost_response(
         persisted = await _load_persisted_invocation(**request)
         assert persisted.receipt.ledger_entry_id == persisted.debit.entry_id
         assert persisted.refunds == []
+
+        if case == "reused_operation":
+            second_request, _, second = await dispatch()
+            assert second_request["permit_id"] != request["permit_id"]
+            assert second["receipt_id"] != receipt["receipt_id"]
+            assert executor.dispatch_count == 2
+            assert (
+                executor.calls[0]["invocation_id"] != executor.calls[1]["invocation_id"]
+            )
+            assert await reconcile_outcomes() == 1
+            proof = await client.get(
+                f"/v1/receipts/{second['receipt_id']}/outcome", headers=headers
+            )
+            assert proof.status_code == 200, proof.text
+            second_signed = proof.json()
+            assert second_signed["invocation_id"] == executor.calls[1]["invocation_id"]
+            assert second_signed["outcome"] == "delivery_uncertain"
+            assert second_signed["verdict"] == "NO_EVIDENCE"
+            assert second_signed["evidence_ref"] is None
     finally:
         unregister_read_back(wallet_id=wallet, tool=tool)
         get_service_registry().unregister_local(tool)

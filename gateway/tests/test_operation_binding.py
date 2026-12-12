@@ -22,7 +22,7 @@ from amw import (
     PermitRequest,
     key_set_from_document,
 )
-from app.core.config import get_settings
+from app.core.config import DuplicateGuardMode, get_settings
 from app.core.time import utc_now
 from app.main import app
 from app.services import outcomes, transparency
@@ -220,6 +220,52 @@ async def test_unbound_or_malformed_contract_is_rejected(pilot, client):
             idempotency_key=uuid4().hex,
         )
     assert exc.value.status_code == 422
+    assert not executor.calls
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("field", "jev"),
+    [
+        ("extendedProperties", False),
+        ("private", False),
+        ("business_operation_id", False),
+        (None, False),
+        (None, True),
+    ],
+)
+async def test_calendar_cannot_enrich_past_permit_authority(
+    pilot, client, monkeypatch, field, jev
+):
+    from tests.test_outcome_adapters import EVENT
+
+    sdk, request, executor = pilot
+    (tool,) = request.allowed_tools
+    monkeypatch.setattr(get_settings(), "OUTCOME_TOOLS", {tool: CALENDAR_CONTRACT})
+    if jev:
+        monkeypatch.setattr(
+            get_settings(), "JEV_RISK_GUARD", DuplicateGuardMode.ENFORCE
+        )
+    issue = await client.post(
+        "/v1/permits",
+        headers={**BOOTSTRAP_HEADERS, "Idempotency-Key": uuid4().hex},
+        json={
+            **replace(request, outcome_contract=CALENDAR_CONTRACT).to_payload(),
+            "forbidden_fields": [field] if field else [],
+            "requires_human_approval": field is None and not jev,
+        },
+    )
+    assert issue.status_code == 201, issue.text
+    call = dict(
+        wallet_id=request.subject_wallet_id,
+        permit_id=issue.json()["permit_id"],
+        idempotency_key=uuid4().hex,
+    )
+    reason = "permit_forbidden_field" if field else "operation_binding_invalid"
+    preview = await sdk.preflight_tool(tool, EVENT, **call)
+    assert preview["decision"] == "deny" and preview["reason_code"] == reason
+    with pytest.raises((PermitDeniedError, APIError), match=reason):
+        await sdk.invoke_tool(tool, EVENT, **call)
     assert not executor.calls
 
 

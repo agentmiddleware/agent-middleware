@@ -140,6 +140,26 @@ async def test_leaf_write_and_source_record_rollback_together(
 
 
 @pytest.mark.anyio
+async def test_rollback_before_first_seal_preserves_unsealed_leaf_order(
+    client, clean_database, monkeypatch
+):
+    wallet = (await provision_agent_wallet(client))["agent_wallet_id"]
+    monkeypatch.setattr(get_settings(), "TRANSPARENCY_ENABLED", True)
+    period = log.current_period()
+    writes = iter((period - 1200, period - 600, period - 1800))
+    with monkeypatch.context() as clock:
+        clock.setattr(log, "current_period", lambda: next(writes))
+        for _ in range(3):
+            await _deny(wallet)
+    monkeypatch.setattr(log, "current_period", lambda: period)
+    assert await log.seal_due_batches() == 2
+    first = await log.export_batch(wallet, period - 1200)
+    second = await log.export_batch(wallet, period - 600)
+    assert [leaf["seq"] for leaf in first["leaves"]] == [1]
+    assert [leaf["seq"] for leaf in second["leaves"]] == [2, 3]
+
+
+@pytest.mark.anyio
 async def test_seal_order_and_atomicity(client, clean_database, monkeypatch):
     agent = await provision_agent_wallet(client)
     wallet = agent["agent_wallet_id"]
@@ -239,10 +259,42 @@ async def test_offline_witnessed_batch(client, clean_database, monkeypatch, tmp_
             BOOTSTRAP_HEADERS, {**body, "timestamp_response": body["witness_signature"]}
         )
     ).status_code == 422
-    for _ in range(2):
-        result = await attest(BOOTSTRAP_HEADERS, body)
+    # Hold each caller after its read so both enter verification before
+    # either can persist the evidence. The second UPDATE must lose the race.
+    export = log.export_batch
+    both_read = asyncio.Barrier(2)
+
+    async def simultaneous_read(wallet_id, start):
+        snapshot = await export(wallet_id, start)
+        assert snapshot["witness_signature"] is None
+        await asyncio.wait_for(both_read.wait(), timeout=10)
+        return snapshot
+
+    with monkeypatch.context() as race:
+        race.setattr(log, "export_batch", simultaneous_read)
+        results = await asyncio.gather(
+            *(attest(BOOTSTRAP_HEADERS, body) for _ in range(2))
+        )
+    for result in results:
         assert result.status_code == 200, result.text
+    assert (await attest(BOOTSTRAP_HEADERS, body)).status_code == 200
+
+    # A different, valid TSA response verified from the original snapshot
+    # must still conflict with the attestation already committed.
+    _, alternate = _timestamp(tmp_path, imprint)
+    assert alternate != response
+
+    async def delayed_read(wallet_id, start):
+        return proof.copy()
+
+    with monkeypatch.context() as race:
+        race.setattr(log, "export_batch", delayed_read)
+        conflict = await attest(
+            BOOTSTRAP_HEADERS, {**body, "timestamp_response": alternate}
+        )
+        assert conflict.status_code == 409, conflict.text
     proof = (await client.get(url, headers=owner["agent_headers"])).json()
+    assert proof["timestamp_response"] == response
     assert verify_transparency(proof, keys, receipt=portable, **options)["count"] == 3
     expired = tmp_path / "expired"
     expired.mkdir()

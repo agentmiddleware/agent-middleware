@@ -14,7 +14,7 @@ from sqlalchemy import case, func, or_, select, update as sa_update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
-from app.core.config import get_settings
+from app.core.config import DuplicateGuardMode, get_settings
 from app.core.credits import credit_amount_fits_storage
 from app.core.resilience import (
     WRITE_CONFLICT_MAX_ATTEMPTS,
@@ -1173,6 +1173,27 @@ class PermitService:
                     floor_excess=floor_excess,
                 ),
             )
+
+        # Apply constraints to the provider payload, including any correlation
+        # marker the adapter adds. An exact grant must cover the marker itself.
+        if model.outcome_contract is not None and arguments is not None:
+            from app.services.operation_binding import upstream_arguments
+
+            try:
+                projected = upstream_arguments(model, arguments)
+            except ValueError:
+                return PermitValidation(False, "operation_binding_invalid", model)
+            if projected != arguments:
+                settings = get_settings()
+                if tool_name in settings.MCP_INTENT_POLICIES:
+                    return PermitValidation(False, "intent_binding_mismatch", model)
+                if (
+                    model.action_contract_version is not None
+                    or model.requires_human_approval
+                    or settings.JEV_RISK_GUARD == DuplicateGuardMode.ENFORCE
+                ):
+                    return PermitValidation(False, "operation_binding_invalid", model)
+                arguments = projected
 
         # 3. forbidden_fields
         forbidden = _loads_list(model.forbidden_fields_json or "[]")

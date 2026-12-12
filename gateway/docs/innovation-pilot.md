@@ -64,11 +64,17 @@ intents are independently opt-in. Duplicate enforcement still defaults to
 
 ## Observe and recover
 
-With any pilot switch enabled, bootstrap administrators can read
-`GET /v1/pilot/status`. It returns deployment totals without customer
-identifiers. Investigate overdue dispatches and observations past their
-deadline. Review confirmed mismatches and `operator_review` cases against
-provider records. Submit independently trusted evidence when available.
+Bootstrap administrators can read `GET /v1/pilot/status` with any pilot
+switch enabled or with `MCP_UPSTREAM_DUPLICATE_GUARD=enforce` alone.
+The default `log` setting alone leaves this endpoint disabled. The report
+contains deployment totals without customer identifiers.
+
+Investigate overdue dispatches and observations past their deadline.
+`outcomes.confirmed_mismatches` counts receipts whose latest observation
+confirmed a different effect. `outcomes.unresolved` counts open observations
+where the effect is still unknown. Review confirmed mismatches and
+`operator_review` cases against provider records. Submit independently
+trusted evidence when available.
 Never resend or refund a call solely because observation timed out.
 
 Duplicate counts include persisted denials for new keys and used intents.

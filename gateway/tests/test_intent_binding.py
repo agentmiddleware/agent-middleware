@@ -39,6 +39,7 @@ from app.services.intents import (
 from app.services.jcs import dumps
 from app.services.mcp_dispatch_attempts import (
     DispatchClaimUnavailableError,
+    DispatchIntentRejectedError,
     get_mcp_dispatch_attempt_service,
 )
 from app.services.ownership import CallerIdentity
@@ -46,7 +47,9 @@ from app.services.service_registry import get_service_registry
 from tests.test_mcp_idempotency_key_validation import MCP_HEADERS
 from tests.test_mcp_upstream_governed import (
     FakeUpstreamExecutor,
+    _assert_linked_terminal_state,
     _call_body,
+    _load_persisted_invocation,
     _register_upstream,
     _rest_call_body,
 )
@@ -68,7 +71,7 @@ class _Pilot:
     operation: str
     upstream: FakeUpstreamExecutor
 
-    def sign(self, agent, *, forged_origin=False, **changes):
+    def sign(self, agent, *, forged_origin=False, forged_authorizer=False, **changes):
         now = int(time.time())
         grant = {
             **{
@@ -93,7 +96,8 @@ class _Pilot:
             "nonce": uuid.uuid4().hex,
             **changes,
         }
-        signature = _b64(self.issuer.sign(dumps(grant)))
+        authorizer = self.executor if forged_authorizer else self.issuer
+        signature = _b64(authorizer.sign(dumps(grant)))
         signer = self.issuer if forged_origin else self.executor
         proof = _b64(signer.sign(dumps(["amw-origin-v1", grant, signature])))
         return _b64(
@@ -296,6 +300,25 @@ async def test_intent_signed_origin_and_exact_binding(pilot, client):
 
 
 @pytest.mark.asyncio(loop_scope="session")
+async def test_executor_proof_cannot_replace_authorizer_signature(pilot, client):
+    agent = await pilot.issue(client)
+    valid = _verify(agent)
+    bad = dict(agent, header=pilot.sign(agent, forged_authorizer=True))
+    envelope = json.loads(base64.urlsafe_b64decode(bad["header"] + "=="))
+    pilot.executor.public_key().verify(
+        base64.urlsafe_b64decode(envelope["origin_signature"] + "=="),
+        dumps(["amw-origin-v1", envelope["grant"], envelope["signature"]]),
+    )
+    denied = await _invoke(client, bad)
+    assert denied["error"]["message"] == "intent_invalid"
+    assert not await intent_in_use(valid)
+    assert not pilot.upstream.calls and pilot.upstream.dispatch_count == 0
+    accepted = await _invoke(client, agent)
+    assert accepted["result"]["receipt"]["outcome"] == "success"
+    assert pilot.upstream.dispatch_count == 1 and await intent_in_use(valid)
+
+
+@pytest.mark.asyncio(loop_scope="session")
 async def test_intent_release_only_before_debit_or_claim(pilot, client, monkeypatch):
     a = await pilot.issue(client)
     b = await pilot.issue(client)
@@ -331,13 +354,13 @@ async def test_intent_release_only_before_debit_or_claim(pilot, client, monkeypa
         )
     current = pilot.policy["kid"]
     pilot.policy["kid"] = uuid.uuid4().hex
-    with pytest.raises(DispatchClaimUnavailableError, match="intent_policy_invalid"):
+    with pytest.raises(DispatchIntentRejectedError, match="intent_policy_invalid"):
         await service.claim_dispatch(second.attempt_id)
     pilot.policy["kid"] = current
     with monkeypatch.context() as clock:
         expiry = _verify(b).expires_at
         clock.setattr("app.services.intents.utc_now", lambda: expiry)
-        with pytest.raises(DispatchClaimUnavailableError, match="intent_expired"):
+        with pytest.raises(DispatchIntentRejectedError, match="intent_expired"):
             await service.claim_dispatch(second.attempt_id)
     await service.claim_dispatch(second.attempt_id)
     completed = await service.complete(
@@ -350,6 +373,96 @@ async def test_intent_release_only_before_debit_or_claim(pilot, client, monkeypa
     assert completed.state == "delivery_uncertain" and await intent_in_use(_verify(a))
     refused, _ = await _prepare(a)
     assert refused.reason == "intent_already_used"
+
+
+@pytest.mark.asyncio(loop_scope="session")
+@pytest.mark.parametrize("reason", ["intent_expired", "intent_policy_invalid"])
+async def test_post_debit_rejection_refunds_once_without_dispatch(
+    pilot, client, monkeypatch, reason
+):
+    agent = await pilot.issue(client)
+    intent = _verify(agent)
+    service = get_mcp_dispatch_attempt_service()
+    claim = service.claim_dispatch
+
+    async def reject_at_claim(attempt_id):
+        with monkeypatch.context() as changed:
+            if reason == "intent_expired":
+                changed.setattr(
+                    "app.services.intents.utc_now", lambda: intent.expires_at
+                )
+            else:
+                changed.setitem(pilot.policy, "kid", uuid.uuid4().hex)
+            return await claim(attempt_id)
+
+    monkeypatch.setattr(service, "claim_dispatch", reject_at_claim)
+    first = await _invoke(client, agent)
+    error = first["error"]
+    assert error["message"] == "upstream_pre_dispatch_failed"
+    assert error["data"]["upstream_result"]["error_code"] == reason
+    receipt = error["data"]["receipt"]
+    assert receipt["outcome"] == "failed_refunded"
+    replay = await _invoke(client, agent)
+    assert replay["error"]["data"]["receipt"] == receipt
+    assert len(pilot.upstream.calls) == 1 and pilot.upstream.dispatch_count == 0
+    persisted = await _load_persisted_invocation(
+        wallet_id=agent["agent_wallet_id"],
+        permit_id=agent["permit_id"],
+        idempotency_key=agent["permit_id"],
+    )
+    _assert_linked_terminal_state(
+        persisted,
+        state="returned_error",
+        outcome="failed_refunded",
+        charged=Decimal("0"),
+        refunded=True,
+    )
+    assert persisted.attempt.error_code == reason
+    assert persisted.attempt.dispatch_claim_hash is None
+    assert persisted.attempt.dispatched_at is None
+    async with get_session_factory()() as session:
+        binding = await session.get(IntentBindingModel, intent.intent_hash)
+        assert binding.attempt_id == persisted.attempt.attempt_id
+        assert binding.consumed_at is None
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_racing_claim_after_intent_rejection_prevents_refund(
+    pilot, client, monkeypatch
+):
+    agent = await pilot.issue(client)
+    intent = _verify(agent)
+    service = get_mcp_dispatch_attempt_service()
+    claim = service.claim_dispatch
+    complete = service.complete_pre_dispatch_failure
+
+    async def reject_at_claim(attempt_id):
+        with monkeypatch.context() as changed:
+            changed.setitem(pilot.policy, "kid", uuid.uuid4().hex)
+            return await claim(attempt_id)
+
+    async def claim_before_refund(**kwargs):
+        # A different activation with the pinned policy wins the write fence.
+        await claim(kwargs["attempt_id"])
+        return await complete(**kwargs)
+
+    monkeypatch.setattr(service, "claim_dispatch", reject_at_claim)
+    monkeypatch.setattr(service, "complete_pre_dispatch_failure", claim_before_refund)
+    loser = await _invoke(client, agent)
+    assert loser["error"]["message"] == "idempotency_in_progress"
+    assert pilot.upstream.dispatch_count == 0
+    async with get_session_factory()() as session:
+        binding = await session.get(IntentBindingModel, intent.intent_hash)
+        assert binding.consumed_at is not None
+        attempt = await session.get(McpDispatchAttemptModel, binding.attempt_id)
+        assert attempt.state == "dispatch_claimed" and attempt.dispatch_claim_hash
+        refunds = await session.execute(
+            select(LedgerEntryModel).where(
+                LedgerEntryModel.action == "refund",
+                LedgerEntryModel.correlation_id == attempt.ledger_entry_id,
+            )
+        )
+        assert refunds.scalar_one_or_none() is None
 
 
 async def _invoke(client, agent, *, duplicate=False, arguments=None):
@@ -369,7 +482,7 @@ async def _invoke(client, agent, *, duplicate=False, arguments=None):
     return response.json()
 
 
-async def _preflight(client, agent):
+async def _preflight(client, agent, *, arguments=None):
     response = await client.post(
         "/v1/tools/preflight",
         headers={**agent["agent_headers"], "X-AMW-Intent": agent["header"]},
@@ -377,7 +490,7 @@ async def _preflight(client, agent):
             "tool": _TOOL,
             "wallet_id": agent["agent_wallet_id"],
             "permit_id": agent["permit_id"],
-            "arguments": _ARGS,
+            "arguments": _ARGS if arguments is None else arguments,
             "idempotency_key": agent["permit_id"],
         },
     )
@@ -446,6 +559,38 @@ async def test_changed_signed_operation_cannot_replay_same_key(client, pilot):
     repeated = await _invoke(client, agent)
     assert repeated["result"]["receipt"] == receipt
     assert pilot.upstream.dispatch_count == 1
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_calendar_intent_covers_exact_marker(client, pilot, monkeypatch):
+    from app.services.outcome_adapters import CALENDAR_CONTRACT, calendar_arguments
+    from tests.test_outcome_adapters import EVENT
+
+    monkeypatch.setattr(get_settings(), "OUTCOMES_ENABLED", True)
+    monkeypatch.setattr(get_settings(), "OUTCOME_TOOLS", {_TOOL: CALENDAR_CONTRACT})
+    agent = await pilot.issue(client, outcome_contract=CALENDAR_CONTRACT)
+    agent["header"] = pilot.sign(
+        agent, effect_hash=hashlib.sha256(dumps(EVENT)).hexdigest()
+    )
+    assert (await _preflight(client, agent, arguments=EVENT))[
+        "reason_code"
+    ] == "intent_binding_mismatch"
+    denied = await _invoke(client, agent, arguments=EVENT)
+    assert denied["error"]["message"] == "intent_binding_mismatch"
+    assert not await intent_in_use(_verify(agent, arguments=EVENT))
+    assert not pilot.upstream.calls
+
+    args = calendar_arguments(EVENT, pilot.operation)
+    agent["header"] = pilot.sign(
+        agent, effect_hash=hashlib.sha256(dumps(args)).hexdigest()
+    )
+    monkeypatch.setattr(get_settings(), "MCP_RELEASE_EFFECT_FREE_DENIALS", True)
+    assert (await _preflight(client, agent, arguments=args))[
+        "decision"
+    ] == "would_dispatch"
+    accepted = await _invoke(client, agent, arguments=args)
+    assert "result" in accepted, accepted
+    assert pilot.upstream.calls[0]["arguments"] == args
 
 
 @pytest.mark.asyncio(loop_scope="session")

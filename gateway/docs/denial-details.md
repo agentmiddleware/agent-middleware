@@ -81,6 +81,15 @@ key, creates no approval and contacts no tool. It cannot reserve capacity
 or predict a provider effect. Authentication and request rate limits still
 apply. The gateway repeats admission at invocation time.
 
+For permits requiring human approval, `approval_required` means no request
+exists yet or the reviewer has not decided. Invoke once to create the request.
+On subsequent previews, AMW reads the approval for this wallet, permit, tool
+and idempotency key. It checks the arguments and price before polling
+Sentinel for a pending decision. Preflight never saves a decision or spends
+an approval. A matching, unexpired approval lets the remaining checks run.
+A rejected, expired, consumed or mismatched approval returns `deny`. If the
+approval service is unavailable, retry preflight with the same key.
+
 Governed tools advertise their retry and charge behavior in
 `/mcp/tools.json` under `annotations.replay`. A null
 `upstreamHonorsKey` means unknown. A fresh key may be refused by a permit,

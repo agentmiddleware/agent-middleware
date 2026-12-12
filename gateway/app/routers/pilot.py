@@ -5,14 +5,15 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException
 
 from app.core.auth import AuthContext, get_auth_context
-from app.core.config import Settings, get_settings
+from app.core.config import DuplicateGuardMode, Settings, get_settings
 
 router = APIRouter(prefix="/v1/pilot", tags=["Operations"])
 
 
 def enabled(settings: Settings) -> bool:
     return bool(
-        settings.MCP_RELEASE_EFFECT_FREE_DENIALS
+        settings.MCP_UPSTREAM_DUPLICATE_GUARD == DuplicateGuardMode.ENFORCE
+        or settings.MCP_RELEASE_EFFECT_FREE_DENIALS
         or settings.MCP_INTENT_POLICIES
         or settings.OUTCOMES_ENABLED
         or settings.TRANSPARENCY_ENABLED

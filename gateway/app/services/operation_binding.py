@@ -88,13 +88,14 @@ def bind_attempt(
 
 
 def upstream_arguments(
-    attempt: McpDispatchAttemptModel, arguments: dict[str, Any]
+    binding: PermitModel | McpDispatchAttemptModel, arguments: dict[str, Any]
 ) -> dict[str, Any]:
+    """Compute the same provider arguments at admission and dispatch."""
     if (
-        getattr(attempt, "outcome_contract", None) == CALENDAR_CONTRACT
-        and attempt.business_operation_id
+        getattr(binding, "outcome_contract", None) == CALENDAR_CONTRACT
+        and binding.business_operation_id
     ):
-        return calendar_arguments(arguments, attempt.business_operation_id)
+        return calendar_arguments(arguments, binding.business_operation_id)
     return arguments
 
 

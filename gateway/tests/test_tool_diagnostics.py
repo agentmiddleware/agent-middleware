@@ -7,7 +7,7 @@ from decimal import Decimal
 from uuid import uuid4
 
 import pytest
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport, AsyncClient, ReadTimeout
 from sqlalchemy import func, select
 
 from app.core.config import DuplicateGuardMode, get_settings
@@ -22,6 +22,7 @@ from app.db.models import (
     WalletModel,
 )
 from app.main import app
+from app.services import human_approval
 from app.services.service_registry import get_service_registry
 from app.services.upstream_mcp import UpstreamMcpDeliveryUncertainError
 from b2a_sdk import AgentMiddlewareClient
@@ -30,6 +31,7 @@ from tests.test_action_invocation import (
     action_rows,
     invoke_action,
 )
+from tests.test_human_approval_gate import FakeSentinel, _sentinel_env
 from tests.test_trust_helpers import (
     BOOTSTRAP_HEADERS,
     create_tool_permit,
@@ -314,6 +316,79 @@ async def test_preflight_limits_are_read_only_and_non_public(pilot):
     assert human.json()["decision"] == "approval_required"
     assert before == await _snapshot(params)
     assert not executor.calls
+
+
+async def test_preflight_reads_only_matching_approval_without_spending(
+    pilot, monkeypatch
+):
+    client, agent, executor, body = pilot
+    _sentinel_env(monkeypatch, simulated=False)
+    reviewer = FakeSentinel()
+    service = human_approval.HumanApprovalService()
+    monkeypatch.setattr(human_approval, "_service", service)
+    monkeypatch.setattr(service, "_sentinel", lambda: reviewer)
+    params = body["params"]
+    ctx = params["mcpContext"]
+    headers = agent["agent_headers"]
+    permit = await create_tool_permit(
+        client,
+        wallet_id=ctx["wallet_id"],
+        key_id=agent["key_id"],
+        tool_name=params["name"],
+        requires_human_approval=True,
+        idem_key=uuid4().hex,
+    )
+    ctx["permit_id"] = permit["permit_id"]
+
+    async def preview(**changes):
+        response = await client.post(
+            "/v1/tools/preflight",
+            headers=headers,
+            json={
+                "tool": params["name"],
+                "arguments": params["arguments"],
+                **ctx,
+                **changes,
+            },
+        )
+        assert response.status_code == 200
+        return response.json()
+
+    assert (await preview())["reason_code"] == "human_approval_required"
+    assert not reviewer.created
+    first = await client.post("/mcp/messages", headers=headers, json=body)
+    approval_id = first.json()["error"]["data"]["approval_id"]
+    before = await _snapshot(params)
+    assert (await preview())["reason_code"] == "human_approval_pending"
+    assert reviewer.polls == 1
+    reviewer.status = "approved"
+    assert (await preview(idempotency_key=uuid4().hex))[
+        "decision"
+    ] == "approval_required"
+    changed = await preview(arguments={"message": uuid4().hex})
+    assert changed["reason_code"] == "human_approval_request_mismatch"
+    assert reviewer.polls == 1
+    reviewer.fail_with = ReadTimeout("private approval context")
+    outage = await preview()
+    assert outage["reason_code"] == "human_approval_unavailable"
+    assert "private approval context" not in json.dumps(outage)
+    reviewer.fail_with = None
+    reviewer.status = "rejected"
+    assert (await preview())["reason_code"] == "human_approval_rejected"
+    reviewer.status = "approved"
+    assert (await preview())["decision"] == "would_dispatch"
+    assert await _snapshot(params) == before
+    assert not executor.calls and len(reviewer.created) == 1
+    async with get_session_factory()() as session:
+        row = await session.get(HumanApprovalModel, approval_id)
+        assert row.status == "pending"
+    with monkeypatch.context() as expired:
+        expired.setattr(human_approval, "utc_now", lambda: row.expires_at)
+        assert (await preview())["reason_code"] == "human_approval_expired"
+    final = await client.post("/mcp/messages", headers=headers, json=body)
+    assert final.json()["result"]["receipt"]["approval_id"] == approval_id
+    assert executor.dispatch_count == 1
+    assert (await preview())["decision"] == "replay"
 
 
 async def test_frozen_wallet_and_stored_denial_replay_policy(pilot, monkeypatch):

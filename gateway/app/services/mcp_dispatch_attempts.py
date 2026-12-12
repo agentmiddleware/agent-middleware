@@ -256,6 +256,10 @@ class DispatchClaimUnavailableError(DispatchAttemptConflictError):
     """The one-shot authority to send this invocation is already owned."""
 
 
+class DispatchIntentRejectedError(DispatchAttemptError):
+    """The intent check rolled back this claim. Fence the attempt before refunding."""
+
+
 class DispatchResultRejectedError(DispatchAttemptError):
     """A confirmed upstream result cannot be represented in durable storage."""
 
@@ -1757,7 +1761,7 @@ class McpDispatchAttemptService:
                         except IntentError as exc:
                             # Roll back the claim. No sender may proceed if the
                             # reservation is missing, expired or no longer trusted.
-                            raise DispatchClaimUnavailableError(exc.reason) from exc
+                            raise DispatchIntentRejectedError(exc.reason) from exc
                         claim_written = True
                     await session.refresh(observed)
                     attempt = observed

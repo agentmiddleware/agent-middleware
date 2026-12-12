@@ -50,6 +50,12 @@ also lets a caller correct a refused invocation and reuse its key, including
 after replacing an expired permit. Enable this setting consistently across
 workers after updating them. The setting applies to governed MCP calls.
 
+JEV risk decisions stay bound to the request across rollout changes. A
+pending approval created before this rollout can carry its escalation
+forward only for the same wallet, permit, tool, key, arguments and price.
+An older allow decision keyed only by the caller's retry key cannot
+authorize a corrected request.
+
 A completed denial can release its key only when the gateway verifies the
 signed receipt and its links to the caller and request, finds no debit or
 dispatch claim and no spent approval, and confirms that any prepared remote

@@ -18,7 +18,7 @@ import uuid
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-from sqlalchemy import or_, select, tuple_, update
+from sqlalchemy import case, func, or_, select, tuple_, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col
@@ -230,8 +230,10 @@ def _decide(
         fields.observed_effect_digest,
     )
     if fields.verdict == "NO_EVIDENCE":
-        if fields.observed_effect_digest is not None or any(
-            a.result != "unestablished" for a in fields.assertion_results
+        if (
+            fields.observed_effect_digest is not None
+            or fields.evidence_ref is not None
+            or any(a.result != "unestablished" for a in fields.assertion_results)
         ):
             raise OutcomeError("evidence_assertions_invalid", 422)
     elif fields.verdict == "PASS" and (not verified or not fields.evidence_ref):
@@ -395,14 +397,8 @@ async def _append(
     return await _checked(session, binding, row)
 
 
-def _schedule(
-    binding: _Binding, outcome: OutcomeResponse, now: datetime, *, probe: bool
-) -> None:
+def _status(binding: _Binding, outcome: OutcomeResponse, now: datetime) -> str:
     attempt = binding.attempt
-    if probe:
-        attempt.reconcile_lease_owner = None
-        attempt.reconcile_lease_expires_at = None
-        attempt.reconcile_probe_count += 1
     # A configured API can independently check a signed provider observation.
     # Failure to obtain a stronger observation never undoes a proven effect.
     waiting_for_api = (
@@ -416,18 +412,41 @@ def _schedule(
         and not waiting_for_api
         or outcome.outcome == "operator_review"
     ):
-        attempt.reconcile_status = outcome.outcome
-        attempt.reconciled_at = now
-        attempt.reconcile_next_probe_at = None
-        attempt.reconcile_lease_owner = None
-        attempt.reconcile_lease_expires_at = None
-    else:
-        attempt.reconcile_status = "observing"
-        if probe:
-            backoff = min(60, 2 ** min(6, attempt.reconcile_probe_count - 1))
-            attempt.reconcile_next_probe_at = min(
-                binding.deadline, now + timedelta(minutes=backoff)
+        return outcome.outcome
+    return "observing"
+
+
+async def _schedule(
+    session: AsyncSession,
+    attempt_id: str,
+    *,
+    lease: str | None,
+    probe_count: int,
+    status: str,
+    now: datetime,
+    deadline: datetime,
+) -> None:
+    # SQLite ignores FOR UPDATE. Fence the release itself, including the
+    # schedule-only path, so a stale worker cannot erase a successor's lease.
+    statement = update(Attempt).where(col(Attempt.attempt_id) == attempt_id)
+    values: dict[str, Any] = {"reconcile_status": status}
+    if lease is not None:
+        statement = statement.where(col(Attempt.reconcile_lease_owner) == lease)
+        values["reconcile_probe_count"] = probe_count + 1
+        if status == "observing":
+            backoff = min(60, 2 ** min(6, probe_count))
+            values["reconcile_next_probe_at"] = min(
+                deadline, now + timedelta(minutes=backoff)
             )
+    if status != "observing":
+        values.update(reconciled_at=now, reconcile_next_probe_at=None)
+    if lease is not None or status != "observing":
+        values.update(reconcile_lease_owner=None, reconcile_lease_expires_at=None)
+    released = await session.scalar(
+        statement.values(**values).returning(col(Attempt.attempt_id))
+    )
+    if released is None:
+        raise OutcomeError("outcome_lease_lost")
 
 
 async def _record(
@@ -466,36 +485,48 @@ async def _record(
                 duplicate = await _find(session, binding, digest=digest)
                 if duplicate:
                     return duplicate
-            if latest and latest.outcome in _CONFIRMED:
-                if lease is None:
-                    raise OutcomeError("outcome_evidence_conflict")
-                if (
-                    latest.observation_trust == "provider_readback"
-                    or decision not in _CONFIRMED
-                ):
-                    _schedule(binding, latest, now, probe=True)
-                    return latest
+            if latest and latest.outcome in _CONFIRMED and lease is None:
+                raise OutcomeError("outcome_evidence_conflict")
             if (
                 lease
                 and latest
-                and latest.outcome == decision == "delivery_uncertain"
-                and (trust == "none" or latest.observation_trust == trust)
+                and (
+                    (
+                        latest.outcome in _CONFIRMED
+                        and (
+                            latest.observation_trust == "provider_readback"
+                            or decision not in _CONFIRMED
+                        )
+                    )
+                    or (
+                        latest.outcome == decision == "delivery_uncertain"
+                        and (trust == "none" or latest.observation_trust == trust)
+                    )
+                )
             ):
                 # A probe that learns nothing new advances the schedule only.
-                _schedule(binding, latest, now, probe=True)
-                return latest
-            result = await _append(
+                result = latest
+            else:
+                result = await _append(
+                    session,
+                    binding,
+                    fields,
+                    trust,
+                    decision,
+                    digest,
+                    latest,
+                    now,
+                    key.key_id,
+                )
+            await _schedule(
                 session,
-                binding,
-                fields,
-                trust,
-                decision,
-                digest,
-                latest,
-                now,
-                key.key_id,
+                binding.attempt.attempt_id,
+                lease=lease,
+                probe_count=binding.attempt.reconcile_probe_count,
+                status=_status(binding, result, now),
+                now=now,
+                deadline=binding.deadline,
             )
-            _schedule(binding, result, now, probe=lease is not None)
             return result
 
     return await run_with_write_conflict_retry(
@@ -539,7 +570,7 @@ def _due(now: datetime) -> tuple[Any, ...]:
     )
 
 
-async def _probe(receipt_id: str, attempt_id: str) -> bool:
+async def _probe(receipt_id: str, attempt_id: str, created_at: datetime) -> bool:
     now = utc_now()
     lease = uuid.uuid4().hex
     async with get_session_factory()() as session, session.begin():
@@ -550,10 +581,41 @@ async def _probe(receipt_id: str, attempt_id: str) -> bool:
                 reconcile_lease_owner=lease,
                 reconcile_lease_expires_at=now + timedelta(minutes=1),
             )
-            .returning(col(Attempt.attempt_id))
+            .returning(col(Attempt.reconcile_probe_count))
         )
         if claimed is None:
             return False
+    try:
+        await _observe(receipt_id, attempt_id, lease, now)
+    except Exception as exc:
+        if isinstance(exc, OutcomeError) and exc.reason == "outcome_lease_lost":
+            raise
+        # Invalid authority cannot support a signed outcome. Flag the attempt
+        # for review without minting a revision. Back off transient failures
+        # under the same lease and time bounds as inconclusive observations.
+        invalid = isinstance(exc, OutcomeError) and exc.reason in {
+            "outcome_authority_invalid",
+            "outcome_binding_invalid",
+            "outcome_integrity_invalid",
+            "outcome_not_bound",
+        }
+        now = utc_now()
+        deadline = created_at + OBSERVATION_WINDOW
+        async with get_session_factory()() as session, session.begin():
+            await _schedule(
+                session,
+                attempt_id,
+                lease=lease,
+                probe_count=claimed,
+                status="operator_review" if invalid or now >= deadline else "observing",
+                now=now,
+                deadline=deadline,
+            )
+        raise
+    return True
+
+
+async def _observe(receipt_id: str, attempt_id: str, lease: str, now: datetime) -> None:
     async with get_session_factory()() as session:
         binding = await _binding(session, receipt_id)
     if (
@@ -594,7 +656,6 @@ async def _probe(receipt_id: str, attempt_id: str) -> bool:
         }
     )
     await _record(receipt_id, fields, lease=lease)
-    return True
 
 
 async def reconcile_outcomes(*, limit: int = 100) -> int:
@@ -605,26 +666,31 @@ async def reconcile_outcomes(*, limit: int = 100) -> int:
         or limit < 1
     ):
         return 0
+    now = utc_now()
+    created = col(ReceiptModel.created_at)
     async with get_session_factory()() as session:
         rows = (
             await session.execute(
-                select(col(ReceiptModel.receipt_id), col(Attempt.attempt_id))
+                select(col(ReceiptModel.receipt_id), col(Attempt.attempt_id), created)
                 .join(
                     Attempt,
                     col(ReceiptModel.dispatch_attempt_id) == col(Attempt.attempt_id),
                 )
-                .where(*_due(utc_now()))
+                .where(*_due(now))
+                # Close elapsed observation windows first. A new receipt's
+                # first probe is due at creation, in the same queue as retries.
                 .order_by(
-                    col(Attempt.reconcile_next_probe_at).asc().nullsfirst(),
-                    col(ReceiptModel.created_at),
+                    case((created <= now - OBSERVATION_WINDOW, 0), else_=1),
+                    func.coalesce(col(Attempt.reconcile_next_probe_at), created),
+                    col(ReceiptModel.receipt_id),
                 )
                 .limit(limit)
             )
         ).all()
     processed = 0
-    for receipt_id, attempt_id in rows:
+    for receipt_id, attempt_id, created_at in rows:
         try:
-            processed += int(await _probe(receipt_id, attempt_id))
+            processed += int(await _probe(receipt_id, attempt_id, created_at))
         except Exception as exc:
             # The finite lease allows another sweep to resume after a crash.
             # Never log evidence contents, provider URLs or exception messages.

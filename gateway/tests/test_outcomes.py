@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from contextlib import asynccontextmanager
 from datetime import timedelta, timezone
 import json
 from uuid import uuid4
@@ -20,7 +21,7 @@ from app.db.database import get_session_factory
 from app.db.models import McpDispatchAttemptModel
 from app.db.outcome_models import ReceiptOutcomeModel
 from app.db.transparency_models import TransparencyLeaf
-from app.services import outcome_adapters as adapters, outcomes
+from app.services import outcome_adapters as adapters, outcomes, receipts
 from app.services.service_registry import get_service_registry
 from app.services.signing_keys import (
     canonical_json,
@@ -28,6 +29,7 @@ from app.services.signing_keys import (
     get_signing_key_service,
 )
 from b2a_sdk.outcome_verifier import verify_outcome
+from tests.conftest import requires_sqlite_row_lock_noop
 from tests.test_mcp_upstream_governed import (
     FakeUpstreamExecutor,
     _call_body,
@@ -56,6 +58,14 @@ def _provider_evidence(case, **changes):
 
 @pytest.fixture
 async def case(request, client, clean_database, monkeypatch):
+    async with _dispatch(
+        client, monkeypatch, getattr(request, "param", "success")
+    ) as dispatch:
+        yield dispatch
+
+
+@asynccontextmanager
+async def _dispatch(client, monkeypatch, mode="success"):
     tenant = await provision_agent_wallet(client)
     wallet = tenant["agent_wallet_id"]
     tool = "refund-" + uuid4().hex
@@ -67,11 +77,13 @@ async def case(request, client, clean_database, monkeypatch):
             assert business_operation_id == op
             return await super().call_tool(arguments, **kwargs)
 
-    executor = PilotExecutor(getattr(request, "param", "success"))
+    executor = PilotExecutor(mode)
     _register_upstream(tool, executor)
     settings = get_settings()
     monkeypatch.setattr(settings, "OUTCOMES_ENABLED", True)
-    monkeypatch.setattr(settings, "OUTCOME_TOOLS", {tool: contract})
+    monkeypatch.setattr(
+        settings, "OUTCOME_TOOLS", {**settings.OUTCOME_TOOLS, tool: contract}
+    )
     key = Ed25519PrivateKey.generate()
     signer = {
         "wallet_id": wallet,
@@ -83,7 +95,9 @@ async def case(request, client, clean_database, monkeypatch):
             key.public_key().public_bytes_raw()
         ).decode(),
     }
-    monkeypatch.setattr(settings, "OUTCOME_TRUSTED_SIGNERS", [signer])
+    monkeypatch.setattr(
+        settings, "OUTCOME_TRUSTED_SIGNERS", [*settings.OUTCOME_TRUSTED_SIGNERS, signer]
+    )
     try:
         permit_response = await client.post(
             "/v1/permits",
@@ -109,7 +123,8 @@ async def case(request, client, clean_database, monkeypatch):
         call = _call_body(tool_name=tool, **receipt_query)
         args = {"payment_intent": "pi_" + uuid4().hex, "amount": 100, "currency": "usd"}
         call["params"]["arguments"] = args
-        headers = tenant["agent_headers"]
+        # Keep the per-request correlation field stable for full error-body checks.
+        headers = {**tenant["agent_headers"], "X-Request-ID": uuid4().hex}
         first = await client.post("/mcp/messages", json=call, headers=headers)
         assert executor.dispatch_count == 1, first.text
         row = await _load_persisted_invocation(**receipt_query)
@@ -152,6 +167,7 @@ async def case(request, client, clean_database, monkeypatch):
         }
         replay = await client.post("/mcp/messages", json=call, headers=headers)
         assert replay.status_code == first.status_code
+        assert replay.json() == first.json()
         assert executor.dispatch_count == 1
         after = await _load_persisted_invocation(**receipt_query)
         assert after.receipt.signature == row.receipt.signature
@@ -282,6 +298,35 @@ async def test_reject_cross_wallet_tampering_and_ambiguous_evidence(case, client
 
 
 @pytest.mark.anyio
+async def test_no_evidence_cannot_include_a_reference(case, client):
+    evidence = {
+        **case["evidence"],
+        "verdict": "NO_EVIDENCE",
+        "observed_effect_digest": None,
+        "assertion_results": [
+            {**item, "result": "unestablished"}
+            for item in case["evidence"]["assertion_results"]
+        ],
+    }
+    response = await client.post(case["post"], headers=case["headers"], json=evidence)
+    assert response.status_code == 422
+    assert (await client.get(case["get"], headers=case["headers"])).status_code == 404
+    evidence["evidence_ref"] = None
+    response = await client.post(case["post"], headers=case["headers"], json=evidence)
+    assert response.status_code == 200
+    assert response.json()["outcome"] == "delivery_uncertain"
+
+
+@pytest.mark.anyio
+async def test_revision_selector_bounds(case, client):
+    for number, status in ((2**31 - 1, 404), (2**31, 422), (2**63, 422)):
+        reply = await client.get(
+            case["get"], params={"sequence": number}, headers=case["headers"]
+        )
+        assert reply.status_code == status
+
+
+@pytest.mark.anyio
 async def test_self_report_and_fail_alone_then_proven_wrong_effect(case, client):
     async def submit(evidence):
         reply = await client.post(case["post"], json=evidence, headers=case["headers"])
@@ -389,6 +434,131 @@ async def test_readback_exclusive_leases_and_eventual_success(
     assert confirmed["evidence_ref"] == case["evidence"]["evidence_ref"]
     assert await outcomes.reconcile_outcomes() == 0
     assert len(accesses) == 4
+
+
+async def _attempt(case):
+    async with get_session_factory()() as session:
+        return await session.get(
+            McpDispatchAttemptModel, case["row"].attempt.attempt_id
+        )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("expired", [False, True])
+async def test_first_probes_cannot_starve_due_retries_or_review(
+    case, client, monkeypatch, expired
+):
+    receipt = case["row"].receipt
+    assert await outcomes.reconcile_outcomes(limit=1) == 1
+    due = (await _attempt(case)).reconcile_next_probe_at
+    reads = _install_stripe_observer(case, [_refund(case)])
+    # A waiting first probe is newer than the retry. At the 24h cutoff even
+    # a waiting receipt created just before the retry must yield to review.
+    created = due + timedelta(seconds=-1 if expired else 1)
+    now = receipt.created_at + timedelta(hours=24) if expired else created
+    monkeypatch.setattr(receipts, "utc_now", lambda: created)
+    monkeypatch.setattr(outcomes, "utc_now", lambda: now)
+    async with _dispatch(client, monkeypatch) as newer:
+        assert newer["row"].receipt.created_at == created
+        assert await outcomes.reconcile_outcomes(limit=1) == 1
+        result = await outcomes.get_outcome(receipt.receipt_id)
+        assert result.outcome == ("operator_review" if expired else "confirmed_success")
+        assert len(reads) == (0 if expired else 2)
+        assert (await _attempt(newer)).reconcile_probe_count == 0
+        assert await outcomes.reconcile_outcomes(limit=1) == 1
+        assert (await _attempt(newer)).reconcile_probe_count == 1
+
+
+@pytest.mark.anyio
+async def test_invalid_authority_yields_to_newer_receipts_without_signing(
+    case, client, monkeypatch
+):
+    service = outcomes.get_receipt_service()
+    original = service.signing_input_for_model
+
+    async def invalidated(model, *, session):
+        if model.receipt_id == case["row"].receipt.receipt_id:
+            return None
+        return await original(model, session=session)
+
+    async with _dispatch(client, monkeypatch) as newer:
+        with monkeypatch.context() as patch:
+            patch.setattr(service, "signing_input_for_model", invalidated)
+            assert await outcomes.reconcile_outcomes(limit=1) == 0
+            failed = await _attempt(case)
+            assert failed.reconcile_status == "operator_review"
+            assert failed.reconcile_lease_owner is None
+            assert failed.reconcile_next_probe_at is None
+            assert await outcomes.reconcile_outcomes(limit=1) == 1
+            assert (await _attempt(newer)).reconcile_probe_count == 1
+        assert (
+            await client.get(case["get"], headers=case["headers"])
+        ).status_code == 404
+
+
+@pytest.mark.anyio
+async def test_transient_probe_failures_back_off_until_deadline(case, monkeypatch):
+    async def failed_read(**kwargs):
+        raise RuntimeError("temporary adapter failure")
+
+    monkeypatch.setattr(adapters, "read_back", failed_read)
+    now = utc_now()
+    monkeypatch.setattr(outcomes, "utc_now", lambda: now)
+    for delay in (1, 2):
+        assert await outcomes.reconcile_outcomes() == 0
+        failed = await _attempt(case)
+        assert failed.reconcile_status == "observing"
+        assert failed.reconcile_lease_owner is None
+        assert failed.reconcile_next_probe_at == now + timedelta(minutes=delay)
+        assert await outcomes.reconcile_outcomes() == 0
+        now = failed.reconcile_next_probe_at
+    now = case["row"].receipt.created_at + timedelta(hours=24)
+    assert await outcomes.reconcile_outcomes() == 1
+    assert (await _attempt(case)).reconcile_status == "operator_review"
+
+
+@pytest.mark.anyio
+@requires_sqlite_row_lock_noop
+async def test_expired_probe_cannot_release_successors_lease(case, monkeypatch):
+    assert await outcomes.reconcile_outcomes() == 1
+    now = (await _attempt(case)).reconcile_next_probe_at
+    monkeypatch.setattr(outcomes, "utc_now", lambda: now)
+    first_read = asyncio.Event()
+    second_claimed = asyncio.Event()
+    release_second = asyncio.Event()
+    find = outcomes._find
+    read_back = adapters.read_back
+
+    async def hold_after_owner_check(*args, **kwargs):
+        latest = await find(*args, **kwargs)
+        if not first_read.is_set():
+            first_read.set()
+            await second_claimed.wait()
+        return latest
+
+    async def hold_second_probe(**kwargs):
+        if first_read.is_set():
+            second_claimed.set()
+            await release_second.wait()
+        return await read_back(**kwargs)
+
+    monkeypatch.setattr(outcomes, "_find", hold_after_owner_check)
+    monkeypatch.setattr(adapters, "read_back", hold_second_probe)
+    async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+        first = tasks.create_task(outcomes.reconcile_outcomes())
+        await first_read.wait()
+        now += timedelta(minutes=2)
+        _install_stripe_observer(case, [_refund(case)])
+        second = tasks.create_task(outcomes.reconcile_outcomes())
+        await second_claimed.wait()
+        assert await first == 0
+        assert (await _attempt(case)).reconcile_lease_owner is not None
+        release_second.set()
+        assert await second == 1
+    attempt = await _attempt(case)
+    assert attempt.reconcile_probe_count == 2
+    assert attempt.reconcile_lease_owner is None
+    assert attempt.reconcile_status == "confirmed_success"
 
 
 @pytest.mark.anyio

@@ -33,10 +33,23 @@ reading refunds and looks for the exact correlated effect.
 Calendar read-back is restricted to an injected test transport pending
 partner agreement. The draft preserves the marker at
 `extendedProperties.private.business_operation_id` and queries it through
-`privateExtendedProperty`. The draft assertion names, digest inputs, signing
-conventions, timestamp precision, nullable evidence reference and calendar
-identity are local test choices. Confirm the contract and marker round trip
-with the partner before live integration.
+`privateExtendedProperty`. The permit's forbidden-field rules cover the
+complete outgoing payload, including that marker. For signed intents,
+action permits, required human approval or enforced JEV checks, include
+the marker in the original arguments so the authorized payload stays unchanged.
+
+The upstream Calendar tool must copy AMW's dispatch metadata
+`io.agentmiddleware/invocation_id` into the event's private
+`amw_invocation_id` field. That field is reserved for the tool. Callers
+cannot supply it. The observer checks the stored value on `events.get`.
+An event for the same business operation under another invocation cannot
+confirm this receipt. Multiple events for the operation can establish a
+mismatch only when one belongs to this invocation.
+
+The draft assertion names, digest inputs, signing conventions, timestamp
+precision, nullable evidence reference and calendar identity are local
+test choices. Confirm the contract and marker round trip with the partner
+before live integration.
 
 ## Submit provider evidence
 
@@ -79,7 +92,7 @@ in a new revision.
 
 `GET /v1/receipts/{receipt_id}/outcome` or `get_outcome` returns the latest
 verified revision. Select an earlier revision with the one-based `sequence`
-parameter. Before the first observation the route returns 404. Python
+parameter, up to 2147483647. Before the first observation the route returns 404. Python
 `verify_outcome` checks the gateway's signed outcome against the original
 portable receipt and an independently trusted key set. Its result authenticates
 the gateway's statement. Assess provider truth separately through
@@ -99,6 +112,12 @@ eligible dispatches, including successful gateway calls, with exponential
 backoff up to one hour. At 24 hours from receipt issuance the next sweep
 ends inconclusive polling with `operator_review`. Later trusted evidence can
 still resolve the case. Missing evidence never proves non-delivery.
+
+The worker prioritizes expired cases, then takes the oldest due checks
+across new dispatches and retries. If the gateway cannot authenticate a
+receipt, binding or prior revision, it flags the attempt for operator
+review without signing a new outcome. Check key history and record integrity
+before investigating the provider effect.
 
 Protect the dispatch projection, signed observations and backups as tenant
 data. A projection can contain provider identifiers, times and calendar

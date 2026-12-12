@@ -81,6 +81,9 @@ The database reserves the logical hash in the same transaction as the budget
 and call slot. A competing grant receives `intent_already_used` without
 identifying the first caller. AMW consumes the reservation with its exclusive
 dispatch claim. A policy change or expiry before the claim stops the send.
+If this happens after debit, the gateway refunds only after atomically
+closing the unsent attempt. A concurrent dispatch claim prevents that refund.
+A missing provider response after dispatch never takes this path.
 
 The binding is retained when execution is possible, a debit occurred, an
 approval was consumed, or the result is uncertain. An abandoned, uncharged

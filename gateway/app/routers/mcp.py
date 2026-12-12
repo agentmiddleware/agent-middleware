@@ -71,7 +71,6 @@ from ..services.operation_binding import (
     operation_projection,
     upstream_arguments,
 )
-from ..services.permits import PermitValidation
 from ..services.service_registry import get_service_registry
 from ..services.action_permits import (
     action_execution_identity,
@@ -123,6 +122,7 @@ from ..trust import (
     InvalidIdempotencyKeyError,
     decode_idempotency_key_header,
     McpGovernedAdapter,
+    PermitValidation,
     PermitWriteContendedError,
     PermitError,
     PolicyDecision,

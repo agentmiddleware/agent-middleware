@@ -225,7 +225,7 @@ def pilot(monkeypatch):
 
 
 @pytest.fixture
-async def client():
+async def client(clean_database):
     async with AsyncClient(
         transport=ASGITransport(app=app), base_url="http://test"
     ) as client:

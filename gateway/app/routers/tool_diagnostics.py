@@ -27,7 +27,6 @@ from app.services.action_permits import (
     canonical_action_payload,
     validate_action_request,
 )
-from app.services.idempotency import is_releasable_denial
 from app.services.intents import IntentError, intent_in_use, verify_intent
 from app.services.jcs import dumps
 from app.services.mcp_dispatch_attempts import find_blocking_duplicate
@@ -46,6 +45,7 @@ from app.trust import (
     evaluate_wallet_policy,
     get_agent_money,
     get_idempotency_service,
+    is_releasable_denial,
     get_permit_service,
     get_receipt_service,
     recipient_binding_matches,
@@ -87,7 +87,7 @@ class ToolPreflightResponse(BaseModel):
 
 
 def _caller_wallet(auth: AuthContext) -> str:
-    if not auth.wallet_id or not auth.key_id:
+    if auth.is_bootstrap_admin or not auth.wallet_id or not auth.key_id:
         raise HTTPException(status_code=403, detail="wallet_scoped_key_required")
     return auth.wallet_id
 

@@ -274,6 +274,9 @@ async def test_preflight_limits_are_read_only_and_non_public(pilot):
     headers = agent["agent_headers"]
     route = "/v1/tools/preflight"
     assert (await client.post(route, json=preview)).status_code in {401, 403}
+    bootstrap = await client.post(route, headers=BOOTSTRAP_HEADERS, json=preview)
+    assert bootstrap.status_code == 403
+    assert bootstrap.json()["detail"] == "wallet_scoped_key_required"
     conflict = await client.post(
         route,
         headers={**headers, "Idempotency-Key": uuid4().hex},

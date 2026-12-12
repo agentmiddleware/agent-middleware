@@ -11,7 +11,10 @@ Upgrade all replicas and clients from the same checkout. From the gateway
 directory, check `alembic heads`, back up the database and apply
 `alembic upgrade head` before serving requests. Revisions 059 through 062
 add nullable operation fields, outcome history, wallet log tables and intent
-reservations. The gateway verifies their presence during schema checks.
+reservations. Review the rollback boundaries for [operation bindings](schema-059-rollout.md),
+[outcomes](schema-060-rollout.md), [transparency](schema-061-rollout.md)
+and [intent bindings](schema-062-rollout.md) before upgrading.
+The gateway verifies their presence during schema checks.
 Use PostgreSQL for concurrent workers. Drain older workers before starting
 any pilot. Use consistent settings and pinned key material across replicas.
 

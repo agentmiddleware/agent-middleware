@@ -543,18 +543,6 @@ class ReceiptService:
             raise ReceiptError("receipt_outcome_invalid")
         if outcome in _UNCHARGED_OUTCOMES and credits_charged != Decimal("0"):
             raise ReceiptError("receipt_denied_charge_invalid")
-        # Reuse the existing signed JSON field; no receipt schema/migration.
-        # The audit link also covers denial/refund/reconciliation helpers.
-        if dispatch_attempt_id is not None:
-            from app.services.operation_binding import receipt_commitments
-
-            commitments = await receipt_commitments(dispatch_attempt_id, session)
-            if commitments:
-                constraints_evaluated = {**(constraints_evaluated or {}), **commitments}
-        requested_constraints = constraints_evaluated
-        constraints_evaluated = await self.effective_constraints(
-            constraints_evaluated, audit_event_id, wallet_id, session=session
-        )
         if reason_code is not None:
             if outcome == "success" or not _REASON_CODE_PATTERN.fullmatch(reason_code):
                 raise ReceiptError("receipt_reason_code_invalid")
@@ -605,6 +593,19 @@ class ReceiptService:
             except (CanonicalizationError, TypeError, ValueError) as exc:
                 # Response payloads for new receipts must be JCS-canonicalizable.
                 raise ReceiptError("receipt_canonicalization_invalid") from exc
+
+        # Reuse the existing signed JSON field; no receipt schema/migration.
+        # The audit link also covers denial/refund/reconciliation helpers.
+        if dispatch_attempt_id is not None:
+            from app.services.operation_binding import receipt_commitments
+
+            commitments = await receipt_commitments(dispatch_attempt_id, session)
+            if commitments:
+                constraints_evaluated = {**(constraints_evaluated or {}), **commitments}
+        requested_constraints = constraints_evaluated
+        constraints_evaluated = await self.effective_constraints(
+            constraints_evaluated, audit_event_id, wallet_id, session=session
+        )
 
         action_binding = await self.action_binding_for_permit(
             permit_id, session=session

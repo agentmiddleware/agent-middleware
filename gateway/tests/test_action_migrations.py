@@ -29,6 +29,7 @@ FIELDS = (
     "action_public_tool_id",
     "action_upstream_binding_hash",
 )
+PERMIT_OPERATION_FIELDS = ("business_operation_id", "outcome_contract")
 RECEIPT_PROVENANCE_FIELDS = (
     "enforcement_mode",
     "gateway_build",
@@ -239,7 +240,11 @@ def test_postgres_legacy_roundtrip_and_fail_closed_downgrade():
         {"version_num": head_revision}
     ]
     for table, old in before.items():
-        new_fields = FIELDS + (RECEIPT_PROVENANCE_FIELDS if table == "receipts" else ())
+        new_fields = FIELDS + (
+            RECEIPT_PROVENANCE_FIELDS
+            if table == "receipts"
+            else PERMIT_OPERATION_FIELDS
+        )
         assert sql(f"SELECT * FROM {table}")[0] == {**old, **dict.fromkeys(new_fields)}
     for table in CONTENT_TABLES:
         assert sql(f"SELECT owner_key FROM {table} ORDER BY owner_key") == [
@@ -257,13 +262,31 @@ def test_postgres_legacy_roundtrip_and_fail_closed_downgrade():
     result = migrate(url, "head")
     assert result.returncode == 0, result.stderr
     for table, old in before.items():
-        new_fields = FIELDS + (RECEIPT_PROVENANCE_FIELDS if table == "receipts" else ())
+        new_fields = FIELDS + (
+            RECEIPT_PROVENANCE_FIELDS
+            if table == "receipts"
+            else PERMIT_OPERATION_FIELDS
+        )
         assert sql(f"SELECT * FROM {table}")[0] == {**old, **dict.fromkeys(new_fields)}
         assert sql(
             "SELECT column_name FROM information_schema.columns "
             f"WHERE table_schema='public' AND table_name='{table}' "
             "AND column_name LIKE 'action_%' AND is_nullable='YES' ORDER BY column_name"
         ) == [{"column_name": name} for name in sorted(FIELDS)]
+    # An interrupted write to either pilot column also prevents a downgrade.
+    for field in PERMIT_OPERATION_FIELDS:
+        sql(f"UPDATE permits SET {field}=permit_id")
+        retained_permit = sql("SELECT * FROM permits")
+        result = migrate(url, "058_seal_legacy_audit_chains", "downgrade")
+        assert (
+            result.returncode != 0
+            and "Cannot remove populated operation" in result.stderr
+        )
+        assert sql("SELECT version_num FROM alembic_version") == [
+            {"version_num": head_revision}
+        ]
+        assert sql("SELECT * FROM permits") == retained_permit
+        sql(f"UPDATE permits SET {field}=NULL")
     for authority in AUTHORITIES:
         sql(retained_authority_sql(authority))
         retained = {

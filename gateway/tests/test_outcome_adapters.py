@@ -127,6 +127,10 @@ def test_rejects_incomplete_calendar_effects(args):
     [
         ("matching", "PASS"),
         ("wrong_end", "FAIL"),
+        ("changed_summary", "FAIL"),
+        ("missing_summary", "FAIL"),
+        ("extra_summary", "FAIL"),
+        ("both_summaries_omitted", "PASS"),
         ("duplicate", "FAIL"),
         ("lookalike", "NO_EVIDENCE"),
         ("lost_marker", None),
@@ -164,6 +168,10 @@ async def test_calendar_exact_private_correlation_and_requery(case, verdict):
         event = dict(first if request.url.path.endswith("/first") else second)
         if case == "lost_marker":
             event.pop("extendedProperties")
+        elif case == "changed_summary":
+            event["summary"] = "A different event title"
+        elif case in ("missing_summary", "both_summaries_omitted"):
+            event.pop("summary")
         return httpx.Response(200, json=event)
 
     adapter = CalendarAdapter(
@@ -177,7 +185,10 @@ async def test_calendar_exact_private_correlation_and_requery(case, verdict):
         effect_contract_ref=CALENDAR_CONTRACT,
         adapter=adapter,
     )
-    q = query(CALENDAR_CONTRACT, EVENT)
+    arguments = dict(EVENT)
+    if case in ("extra_summary", "both_summaries_omitted"):
+        arguments.pop("summary")
+    q = query(CALENDAR_CONTRACT, arguments)
     assert await read_back(**{**q, "wallet_id": "another"}) is None
     assert await read_back(**{**q, "tool": "another"}) is None
     assert (
@@ -213,6 +224,12 @@ async def test_calendar_exact_private_correlation_and_requery(case, verdict):
         )
     if case == "duplicate":
         assert observation.assertion_results[-1]["result"] == "contradicted"
+    if case in ("changed_summary", "missing_summary", "extra_summary"):
+        assert [
+            a["assertion_id"]
+            for a in observation.assertion_results
+            if a["result"] == "contradicted"
+        ] == ["summary-equals-intended"]
 
 
 def test_strict_assertions_require_positive_correlated_observation():
@@ -227,6 +244,13 @@ def test_strict_assertions_require_positive_correlated_observation():
     assert not verify_assertions(
         CALENDAR_CONTRACT, "PASS", results[:-1] + results[:1], digest, digest
     )
+    summary = results[CALENDAR_ASSERTIONS.index("summary-equals-intended")]
+    summary["result"] = "contradicted"
+    assert not verify_assertions(CALENDAR_CONTRACT, "FAIL", results, digest, digest)
+    summary["result"] = "satisfied"
+    results[-1]["result"] = "contradicted"
+    assert verify_assertions(CALENDAR_CONTRACT, "FAIL", results, digest, digest)
+    results[-1]["result"] = "satisfied"
     results[2]["result"] = "contradicted"
     assert verify_assertions(CALENDAR_CONTRACT, "FAIL", results, digest, other)
     results[3]["result"] = "unestablished"
@@ -354,6 +378,7 @@ def test_stripe_registration_and_live_key_refusal():
     [
         ("pass", "confirmed_success"),
         ("wrong_effect", "confirmed_effect_mismatch"),
+        ("changed_summary", "confirmed_effect_mismatch"),
         ("lookalike", "delivery_uncertain"),
     ],
 )
@@ -394,6 +419,8 @@ async def test_calendar_draft_lost_response(
             )
             return httpx.Response(200, json={"items": [event]})
         assert request.url.path.endswith("/events/" + ref)
+        if case == "changed_summary":
+            event["summary"] = "A different event title"
         return httpx.Response(200, json=event)
 
     _register_upstream(tool, executor)
@@ -442,7 +469,7 @@ async def test_calendar_draft_lost_response(
         assert signed["outcome"] == outcome
         assert signed["observation_trust"] == "provider_readback"
         assert signed["evidence_ref"] == (None if case == "lookalike" else ref)
-        assert len(signed["assertion_results"]) == 6
+        assert len(signed["assertion_results"]) == len(CALENDAR_ASSERTIONS)
         replay = await client.post("/mcp/messages", headers=headers, json=body)
         assert replay.json()["error"]["data"]["receipt"] == receipt
         assert executor.dispatch_count == 1

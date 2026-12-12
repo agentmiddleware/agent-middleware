@@ -32,7 +32,7 @@ async def _denials():
 
 
 @pytest.mark.parametrize("path", ["/mcp/messages", "/mcp", "/mcp/tools/{}/invoke"])
-async def test_denials_preceding_governance(pilot, path, monkeypatch):
+async def test_denials_preceding_governance(clean_database, pilot, path, monkeypatch):
     client, agent, executor, body = pilot
     params = body["params"]
     headers = {
@@ -57,7 +57,7 @@ async def test_denials_preceding_governance(pilot, path, monkeypatch):
 
 
 async def test_failed_authentication_never_attributes_the_body_wallet(
-    pilot, monkeypatch
+    clean_database, pilot, monkeypatch
 ):
     client, agent, executor, body = pilot
     monkeypatch.setattr(get_settings(), "TRANSPARENCY_ENABLED", True)
@@ -70,7 +70,9 @@ async def test_failed_authentication_never_attributes_the_body_wallet(
     assert not executor.calls
 
 
-async def test_foreign_wallet_rejection_commits_only_to_caller(pilot, monkeypatch):
+async def test_foreign_wallet_rejection_commits_only_to_caller(
+    clean_database, pilot, monkeypatch
+):
     client, agent, executor, body = pilot
     intruder = await provision_agent_wallet(client)
     monkeypatch.setattr(get_settings(), "TRANSPARENCY_ENABLED", True)

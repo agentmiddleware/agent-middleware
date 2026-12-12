@@ -28,6 +28,7 @@ CALENDAR_ASSERTIONS = (
     "end-equals-intended",
     "correlation-marker-equals-operation",
     "intended-calendar",
+    "summary-equals-intended",
     "exactly-one-non-cancelled-correlated-event",
 )
 STRIPE_CONTRACT = "stripe:test-refund@1"
@@ -194,7 +195,7 @@ def verify_assertions(
         verdict == "FAIL"
         and by_id[names[0]] == by_id[names[3]] == "satisfied"
         and "contradicted" in by_id.values()
-        and (not same or by_id[names[5]] == "contradicted")
+        and (not same or by_id[names[-1]] == "contradicted")
     )
 
 
@@ -222,7 +223,11 @@ def _observation(
         else ("amount", "currency", "payment_intent")
     )
     first, second, target = (effect[k] == expected[k] for k in fields)
-    checks = [True, first, second, True, target, len(matches) == 1]
+    checks = [True, first, second, True, target]
+    if calendar:
+        # The digest commits to both the presence and value of the optional summary.
+        checks.append(effect.get("summary") == expected.get("summary"))
+    checks.append(len(matches) == 1)
     digest = sha256_hex(effect)
     if len(matches) != 1:
         digest = sha256_hex({"effects": [matches[k] for k in sorted(matches)]})

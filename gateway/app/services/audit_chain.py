@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import random
+import re
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, cast
@@ -494,6 +496,28 @@ async def append_chained_audit_event(
                     if result.rowcount == 0:
                         raise _HeadConflict()
                 session.add(target)
+                if not target.ok and get_settings().TRANSPARENCY_ENABLED:
+                    from app.services.transparency import append_leaf
+
+                    metadata = json.loads(target.metadata_json or "{}")
+                    action = (
+                        metadata.get("request_hash")
+                        if isinstance(metadata, dict)
+                        else None
+                    )
+                    if not isinstance(action, str) or not re.fullmatch(
+                        "[0-9a-f]{64}", action
+                    ):
+                        action = None
+                    assert target.chain_hash is not None
+                    await append_leaf(
+                        session,
+                        wallet_id=wallet_key,
+                        kind="denial",
+                        record_id=target.event_id,
+                        digest=target.chain_hash,
+                        action_hash=action,
+                    )
             return target
         except (_HeadConflict, IntegrityError, OperationalError) as exc:
             # Classify before spending any of the budget. A fault no retry could

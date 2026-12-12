@@ -349,6 +349,96 @@ async def test_enforce_uses_existing_approval_gate(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("initial", "legacy"), [(False, False), (True, False), (False, True)]
+)
+async def test_pending_escalation_survives_retry_rollout(
+    client, clean_database, registered_tool, mock_jev, monkeypatch, initial, legacy
+):
+    from app.services.jev_guard_metadata import jev_audit_id
+    from tests.test_human_approval_gate import FakeSentinel, _sentinel_env
+
+    settings = _sentinel_env(monkeypatch, simulated=False)
+    monkeypatch.setattr(settings, "JEV_RISK_GUARD", DuplicateGuardMode.ENFORCE)
+    monkeypatch.setattr(settings, "MCP_RELEASE_EFFECT_FREE_DENIALS", initial)
+    sentinel = FakeSentinel()
+    monkeypatch.setattr(mcp.get_human_approval_service(), "_sentinel", lambda: sentinel)
+    agent, permit = await _setup(client)
+    assert not permit["requires_human_approval"]
+    mock_jev.body = _response(injected=0.9)
+    with monkeypatch.context() as before:
+        if legacy:
+            # Issue a genuine legacy checkpoint, signed without a request hash.
+            before.setattr(
+                mcp, "jev_audit_id", lambda *args, **kwargs: jev_audit_id(*args)
+            )
+        first = await _invoke(client, agent, permit)
+    assert first.status_code == 202, first.text
+    approval_id = first.json()["detail"]["approval"]["approval_id"]
+    monkeypatch.setattr(settings, "MCP_RELEASE_EFFECT_FREE_DENIALS", not initial)
+    mock_jev.failure = "exception"
+
+    async def preview(key="jev-invoke"):
+        response = await client.post(
+            "/v1/tools/preflight",
+            headers=agent["agent_headers"],
+            json={
+                "tool": TOOL,
+                "wallet_id": agent["agent_wallet_id"],
+                "permit_id": permit["permit_id"],
+                "arguments": {"message": "hello"},
+                "idempotency_key": key,
+            },
+        )
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    pending = await preview()
+    assert pending["decision"] == "approval_required"
+    assert pending["reason_code"] == "human_approval_pending"
+    assert (await preview("separate-key"))["decision"] == "would_dispatch"
+    retry = await _invoke(client, agent, permit)
+    assert retry.status_code == 202, retry.text
+    assert retry.json()["detail"]["approval"]["approval_id"] == approval_id
+    assert registered_tool == []
+    sentinel.status = "approved"
+    assert (await preview())["decision"] == "would_dispatch"
+    result = await _invoke(client, agent, permit)
+    assert result.status_code == 200, result.text
+    assert result.json()["receipt"]["approval_id"] == approval_id
+    await _assert_metadata(
+        result.json()["receipt"], agent["agent_wallet_id"], verdict="escalate"
+    )
+    assert len(sentinel.created) == len(mock_jev.calls) == 1
+    assert registered_tool == ["hello"]
+
+
+@pytest.mark.anyio
+async def test_unscoped_legacy_pass_cannot_bypass_review(
+    client, clean_database, registered_tool, mock_jev, monkeypatch
+):
+    from app.services.jev_guard_metadata import jev_audit_id
+    from tests.test_human_approval_gate import FakeSentinel, _sentinel_env
+
+    settings = _sentinel_env(monkeypatch, simulated=False)
+    monkeypatch.setattr(settings, "JEV_RISK_GUARD", DuplicateGuardMode.ENFORCE)
+    monkeypatch.setattr(settings, "MCP_RELEASE_EFFECT_FREE_DENIALS", True)
+    sentinel = FakeSentinel()
+    monkeypatch.setattr(mcp.get_human_approval_service(), "_sentinel", lambda: sentinel)
+    agent, permit = await _setup(client, permit_approval=True)
+    with monkeypatch.context() as before:
+        before.setattr(mcp, "jev_audit_id", lambda *args, **kwargs: jev_audit_id(*args))
+        first = await _invoke(client, agent, permit)
+    assert first.status_code == 202
+    mock_jev.body = _response(injected=0.9)
+    retry = await _invoke(client, agent, permit)
+    assert retry.status_code == 202
+    assert len(mock_jev.calls) == 2
+    assert len(sentinel.created) == 1
+    assert registered_tool == []
+
+
+@pytest.mark.anyio
 async def test_log_pending_retry_reuses_verdict(
     client, clean_database, registered_tool, mock_jev, monkeypatch
 ):

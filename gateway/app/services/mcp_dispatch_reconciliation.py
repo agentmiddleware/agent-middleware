@@ -35,6 +35,7 @@ from app.services.audit_log import AuditEvent, record_audit_event
 from app.services.jev_guard_metadata import jev_audit_id, load_jev_guard_metadata
 from app.services.idempotency import (
     ACTION_MCP_IDEMPOTENCY_ENDPOINT,
+    DENIAL_HISTORY_ENDPOINT,
     IdempotencyService,
     get_idempotency_service,
 )
@@ -697,6 +698,10 @@ class McpDispatchReconciliationService:
         attempt = context.attempt
         if attempt.state not in DISPATCH_TERMINAL_STATES:
             raise DispatchAttemptError("dispatch_reconciliation_state_invalid")
+        if context.endpoint == DENIAL_HISTORY_ENDPOINT:
+            # Archived only after compensation, signed receipt and response
+            # are durable. Leave the historical audit and replay bytes intact.
+            return
 
         if attempt.state == "returned_error":
             await self._compensate_returned_error(attempt)
@@ -724,6 +729,7 @@ class McpDispatchReconciliationService:
             receipt=receipt,
         )
         await self._idempotency.complete(
+            expected_record_id=attempt.idempotency_record_id,
             wallet_id=attempt.wallet_id,
             endpoint=context.endpoint,
             idempotency_key=context.idempotency_key,
@@ -908,7 +914,10 @@ class McpDispatchReconciliationService:
         if get_settings().JEV_RISK_GUARD != DuplicateGuardMode.OFF:
             jev = await load_jev_guard_metadata(
                 jev_audit_id(
-                    attempt.wallet_id, context.endpoint, context.idempotency_key
+                    attempt.wallet_id,
+                    context.endpoint,
+                    context.idempotency_key,
+                    request_hash=attempt.request_hash,
                 ),
                 attempt.wallet_id,
             )
@@ -1148,7 +1157,12 @@ class McpDispatchReconciliationService:
         if any(getattr(receipt, key) != value for key, value in expected.items()):
             raise DispatchAttemptError("dispatch_receipt_linkage_conflict")
         signed_constraints = receipt.constraints_evaluated
-        expected_constraints = constraints_evaluated or {}
+        from app.services.operation_binding import operation_commitments
+
+        expected_constraints = {
+            **(constraints_evaluated or {}),
+            **operation_commitments(attempt),
+        }
         try:
             constraints_equal = canonical_json(signed_constraints) == canonical_json(
                 expected_constraints

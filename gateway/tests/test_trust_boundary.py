@@ -65,6 +65,7 @@ SPINE_SERVICE_MODULES = {
 # Core trust routers that must reach the spine through the facade.
 CORE_TRUST_ROUTERS = (
     "app/routers/mcp.py",
+    "app/routers/tool_diagnostics.py",
     "app/routers/permits.py",
     "app/routers/permit_requests.py",
     "app/routers/quotes.py",

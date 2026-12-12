@@ -88,6 +88,40 @@ pip install ./sdk/python
 
 Your `b2a_sdk` imports remain unchanged.
 
+## Preview and reconcile a governed call
+
+With the client and gateway from this checkout, use `preflight_tool()`
+before a call on an explicit permit. The async `AgentMiddlewareClient`
+and blocking `SyncAgentMiddlewareClient` accept the same arguments.
+Pass the same tool name, arguments, `wallet_id`, `permit_id`, and
+`idempotency_key` as `invoke_tool()`. If the operator requires a signed
+intent, pass the same grant in `intent=` to both calls.
+
+Check `preview["decision"]` for `would_dispatch`, `replay`,
+`in_progress`, `approval_required` or `deny`. Check `preview["reason_code"]`
+for the cause. This estimate reserves no credits or authority. It makes
+no request to the provider. A real call checks admission again.
+
+`invoke_tool()` requests diagnostics. Read `result.diagnostics` on success
+or `error.payload["error"]["data"]["diagnostics"]` for a gateway refusal
+when available. Older gateways can omit this snapshot. It reflects the
+current wallet, permit and duplicate guard, including on replay.
+Use `get_invocation_audit(result.receipt.receipt_id)` with the original
+credential for the receipt's verification and ledger checks. Repeated
+acknowledgements of the same dispatch ID identify one claimed send.
+Only provider evidence can confirm the external effect.
+
+For an [outcome-enabled permit](../../gateway/docs/outcome-pilot.md), supply
+`business_operation_id` and `outcome_contract` when creating a single-tool
+permit. Use `get_outcome(receipt_id)` or select an earlier revision with
+`sequence=`. Use `submit_evidence(receipt_id, evidence)` to submit a
+contract-bound observation. Both methods return dictionaries.
+`amw.verify_outcome(outcome, portable_receipt, trusted_keys)` verifies the
+gateway signatures and receipt linkage offline. Inspect
+`result.claims["observation_trust"]` after checking `result.ok`.
+The [wallet log guide](../../gateway/docs/TRANSPARENCY.md) covers independent
+witness verification with `b2a-verify-receipt --log`.
+
 ## Short tool call
 
 `Client.call(tool, args, key=None, permit_id=None, wallet_id=None)` is a

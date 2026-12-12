@@ -146,6 +146,38 @@ class SyncAgentMiddlewareClient:
             )
         )
 
+    def preflight_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        *,
+        wallet_id: str,
+        permit_id: str,
+        idempotency_key: str,
+        intent: str | None = None,
+        business_id: str | None = None,
+        include: list[str] | tuple[str, ...] | None = None,
+        exclude: list[str] | tuple[str, ...] | None = None,
+    ) -> dict[str, Any]:
+        """Preview a call with no reservation or dispatch."""
+        return self._run(
+            self._client.preflight_tool(
+                name,
+                arguments,
+                wallet_id=wallet_id,
+                permit_id=permit_id,
+                idempotency_key=idempotency_key,
+                intent=intent,
+                business_id=business_id,
+                include=include,
+                exclude=exclude,
+            )
+        )
+
+    def get_invocation_audit(self, receipt_id: str) -> dict[str, Any]:
+        """Read this credential's receipt, ledger and dispatch linkage checks."""
+        return self._run(self._client.get_invocation_audit(receipt_id))
+
     @overload
     def invoke_tool(
         self,
@@ -155,6 +187,7 @@ class SyncAgentMiddlewareClient:
         wallet_id: str,
         permit_id: str,
         idempotency_key: str,
+        intent: str | None = None,
     ) -> InvocationResult: ...
 
     @overload
@@ -166,6 +199,7 @@ class SyncAgentMiddlewareClient:
         wallet_id: str,
         permit_id: str,
         idempotency_key: str,
+        intent: str | None = None,
         business_id: str | None = None,
         include: list[str] | tuple[str, ...] | None = None,
         exclude: list[str] | tuple[str, ...] | None = None,
@@ -179,6 +213,7 @@ class SyncAgentMiddlewareClient:
         wallet_id: str,
         permit_id: str,
         idempotency_key: str,
+        intent: str | None = None,
         business_id: str | None = None,
         include: list[str] | tuple[str, ...] | None = None,
         exclude: list[str] | tuple[str, ...] | None = None,
@@ -191,6 +226,7 @@ class SyncAgentMiddlewareClient:
                 wallet_id=wallet_id,
                 permit_id=permit_id,
                 idempotency_key=idempotency_key,
+                intent=intent,
                 business_id=business_id,
                 include=include,
                 exclude=exclude,
@@ -204,6 +240,14 @@ class SyncAgentMiddlewareClient:
     def verify_receipt(self, receipt_id: str) -> ReceiptVerification:
         """Ask the trust plane to verify a receipt signature and linkage."""
         return self._run(self._client.verify_receipt(receipt_id))
+
+    def get_outcome(self, receipt_id: str, *, sequence: int | None = None) -> dict[str, Any]:
+        """Read the latest or a specified signed outcome revision."""
+        return self._run(self._client.get_outcome(receipt_id, sequence=sequence))
+
+    def submit_evidence(self, receipt_id: str, evidence: dict[str, Any]) -> dict[str, Any]:
+        """Submit provider evidence or an agent report for an existing receipt."""
+        return self._run(self._client.submit_evidence(receipt_id, evidence))
 
     def get_evidence(self, receipt_id: str) -> EvidenceBundle:
         """Fetch the buyer-facing verification bundle for a receipt."""

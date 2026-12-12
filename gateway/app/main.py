@@ -54,6 +54,7 @@ from .core.rate_limiter import RateLimitMiddleware, rate_limit_discovery
 from .core.runtime_degradation import warn_if_rate_limiter_memory_only
 from .core.runtime_mode import get_simulation_modes
 from .middleware.head_method import HeadMethodMiddleware
+from .middleware.refusal_audit import RefusalAuditMiddleware
 from .middleware.error_envelope import ErrorEnvelopeMiddleware, error_envelope
 from .middleware.demo_key_cors import DemoKeyCORSMiddleware
 from .middleware.request_body_limit import RequestBodyLimitMiddleware
@@ -104,6 +105,10 @@ from .routers import (
     mcp,
     mcp_public,
     mcp_standard,
+    outcomes,
+    pilot,
+    tool_diagnostics,
+    transparency,
     kyc,
     api_keys,
     dev_keys,
@@ -555,9 +560,11 @@ async def lifespan(app: FastAPI):
             interval_s=TELEMETRY_ANALYSIS_INTERVAL_SECONDS,
         )
 
-    logger.info("app_ready", version=settings.APP_VERSION)
+    from .services.pilot_runtime import pilot_workers
 
-    yield
+    async with pilot_workers(settings):
+        logger.info("app_ready", version=settings.APP_VERSION)
+        yield
 
     logger.info("app_shutdown", phase="starting")
     shutdown_start = time.monotonic()
@@ -672,6 +679,7 @@ app = FastAPI(
 
 # Run inside the rate limiter so its accepted-credential holder is shared
 # with auth; this records at most one event after the routed call completes.
+app.add_middleware(RefusalAuditMiddleware)
 app.add_middleware(APIKeyUsageMiddleware)
 
 # Rate limiting (enforces documented 120 req/min per API key)
@@ -800,6 +808,7 @@ CORE_TRUST_ROUTERS = (
     quotes,
     receipts,
     evidence,
+    tool_diagnostics,
     preflight,
     mcp,
     mcp_standard,
@@ -893,6 +902,9 @@ for router_module in CORE_TRUST_ROUTERS:
         ),
     )
 app.include_router(api_keys.admin_router)
+app.include_router(outcomes.router, include_in_schema=settings.OUTCOMES_ENABLED)
+app.include_router(pilot.router, include_in_schema=pilot.enabled(settings))
+app.include_router(transparency.router, include_in_schema=settings.TRANSPARENCY_ENABLED)
 
 # Self-serve dev keys: the route is triple-gated at runtime (while its
 # ENABLE_DEV_KEY_SELF_PROVISION flag is off it does not match, so it answers

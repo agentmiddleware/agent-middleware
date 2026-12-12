@@ -425,6 +425,9 @@ class LocalPermitValidator:
             payload["forbidden_fields"] = [str(name) for name in forbidden]
         if permit.get("recipient_domain"):
             payload["recipient_domain"] = str(permit["recipient_domain"])
+        for field in ("business_operation_id", "outcome_contract"):
+            if permit.get(field) is not None:
+                payload[field] = permit[field]
         if permit.get("allow_identical_repeats"):
             payload["allow_identical_repeats"] = True
         if permit.get("repeat_window_seconds") is not None:

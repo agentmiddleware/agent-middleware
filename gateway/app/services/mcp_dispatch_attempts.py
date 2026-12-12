@@ -35,6 +35,15 @@ from app.db.models import (
     PermitModel,
     ReceiptModel,
 )
+from app.services.intents import (
+    IntentError,
+    VerifiedIntent,
+    binding_matches,
+    check_binding,
+    execution_reference,
+    reserve_intent,
+    transition_intent,
+)
 from app.services.permits import (
     PermitService,
     PermitValidation,
@@ -191,6 +200,42 @@ _DISPATCH_RECONCILIATION_IDLE_SECONDS = max(
 )
 
 
+async def find_blocking_duplicate(
+    session: AsyncSession,
+    permit: PermitModel,
+    public_tool_id: str,
+    request_hash: str,
+) -> McpDispatchAttemptModel | None:
+    """Read the same candidate set for advisory preflight and atomic admission.
+
+    A prepared attempt can still run. An error returned before dispatch cannot
+    block an older effectful attempt in the same window.
+    """
+    from sqlmodel import col
+
+    window = permit.repeat_window_seconds
+    if window is None:
+        window = get_settings().MCP_UPSTREAM_DUPLICATE_WINDOW_SECONDS
+    attempt = McpDispatchAttemptModel
+    stmt = (
+        select(attempt)
+        .where(
+            col(attempt.permit_id) == permit.permit_id,
+            col(attempt.public_tool_id) == public_tool_id,
+            col(attempt.request_hash) == request_hash,
+            col(attempt.created_at) >= utc_now() - timedelta(seconds=window),
+            col(attempt.state).in_(DISPATCH_ACTIVE_STATES | DISPATCH_TERMINAL_STATES),
+            or_(
+                col(attempt.state) != "returned_error",
+                col(attempt.dispatched_at).is_not(None),
+            ),
+        )
+        .order_by(col(attempt.created_at).desc())
+        .limit(1)
+    )
+    return (await session.execute(stmt)).scalar_one_or_none()
+
+
 class DispatchAttemptError(RuntimeError):
     """Base error for invalid or conflicting dispatch persistence."""
 
@@ -209,6 +254,10 @@ class DispatchPrepareCommitUncertainError(DispatchAttemptConflictError):
 
 class DispatchClaimUnavailableError(DispatchAttemptConflictError):
     """The one-shot authority to send this invocation is already owned."""
+
+
+class DispatchIntentRejectedError(DispatchAttemptError):
+    """The intent check rolled back this claim. Fence the attempt before refunding."""
 
 
 class DispatchResultRejectedError(DispatchAttemptError):
@@ -302,6 +351,29 @@ def _unsupported_upstream_constraints(
     if tool_name is None and permit.max_calls_per_tool_json is not None:
         unsupported.append("max_calls_per_tool")
     return unsupported
+
+
+def _reserved_single_use_tool(
+    permit: PermitModel,
+    attempt: McpDispatchAttemptModel,
+) -> str | None:
+    """Identify a proven atomic call slot after losing a prepare commit ACK."""
+    tool = attempt.public_tool_id
+    if not attempt.call_slot_reserved:
+        return None
+    count = _loads_dict(permit.tool_call_counts_json or "{}").get(tool)
+    if type(count) is not int or count != 1:
+        return None
+    if permit.action_contract_version == 1:
+        return tool
+    if (
+        permit.business_operation_id is not None
+        and permit.business_operation_id == attempt.business_operation_id
+        and permit.outcome_contract == attempt.outcome_contract
+        and _loads_dict(permit.max_calls_per_tool_json or "{}") == {tool: 1}
+    ):
+        return tool
+    return None
 
 
 def _assert_sha256(value: str) -> str:
@@ -542,6 +614,9 @@ class McpDispatchAttemptService:
         request_hash: str,
         credits_authorized: Decimal,
     ) -> McpDispatchAttemptModel:
+        # This low-level legacy path cannot authorize an intent-bound tool.
+        if public_tool_id in get_settings().MCP_INTENT_POLICIES:
+            raise DispatchAttemptError("intent_required")
         request_hash = _assert_sha256(request_hash)
         upstream_origin = _assert_origin(upstream_origin)
         if (
@@ -731,6 +806,7 @@ class McpDispatchAttemptService:
         credits_authorized: Decimal,
         arguments: dict[str, Any] | None = None,
         permit_service: PermitService | None = None,
+        verified_intent: VerifiedIntent | None = None,
     ) -> tuple[PermitValidation, McpDispatchAttemptModel | None]:
         """Atomically reserve permit budget and establish ``prepared``.
 
@@ -828,6 +904,12 @@ class McpDispatchAttemptService:
                             request_hash=request_hash,
                             credits_authorized=credits_authorized,
                         )
+                        if not await binding_matches(
+                            session, existing, verified_intent
+                        ):
+                            raise DispatchPrepareCommitUncertainError(
+                                "dispatch_prepare_intent_invalid"
+                            )
                         if unsupported_constraints:
                             # A row created by an older worker may already hold a
                             # reservation. Do not turn that uncertain rollout
@@ -871,86 +953,10 @@ class McpDispatchAttemptService:
                         duplicate_mode != DuplicateGuardMode.OFF
                         and not permit.allow_identical_repeats
                     ):
-                        # Use permit-specific window if set, else global default
-                        window_seconds = (
-                            permit.repeat_window_seconds
-                            if permit.repeat_window_seconds is not None
-                            else settings.MCP_UPSTREAM_DUPLICATE_WINDOW_SECONDS
+                        blocking_prior = await find_blocking_duplicate(
+                            session, permit, public_tool_id, request_hash
                         )
-                        cutoff = utc_now() - timedelta(seconds=window_seconds)
-                        # States that could block a duplicate if the attempt was
-                        # effectful (actually dispatched). We check all matching attempts,
-                        # not just the newest, because an older effectful attempt should
-                        # block even if newer non-effectful attempts exist.
-                        blocking_states = {
-                            DISPATCH_PREPARED,
-                            *DISPATCH_SENT_STATES,
-                            *DISPATCH_TERMINAL_STATES,
-                        }
-                        priors = (
-                            (
-                                await session.execute(
-                                    select(McpDispatchAttemptModel)
-                                    .where(
-                                        cast(
-                                            ColumnElement[bool],
-                                            McpDispatchAttemptModel.permit_id
-                                            == permit_id,
-                                        ),
-                                        cast(
-                                            ColumnElement[bool],
-                                            McpDispatchAttemptModel.public_tool_id
-                                            == public_tool_id,
-                                        ),
-                                        cast(
-                                            ColumnElement[bool],
-                                            McpDispatchAttemptModel.request_hash
-                                            == request_hash,
-                                        ),
-                                        cast(
-                                            ColumnElement[bool],
-                                            McpDispatchAttemptModel.created_at
-                                            >= cutoff,
-                                        ),
-                                        cast(
-                                            ColumnElement[bool],
-                                            cast(
-                                                Any, McpDispatchAttemptModel.state
-                                            ).in_(blocking_states),
-                                        ),
-                                    )
-                                    .order_by(
-                                        cast(
-                                            Any, McpDispatchAttemptModel.created_at
-                                        ).desc()
-                                    )
-                                )
-                            )
-                            .scalars()
-                            .all()
-                        )
-
-                        # Check if ANY prior attempt in the window was effectful
-                        # (dispatched or terminal effectful state).
-                        blocking_prior = None
-                        blocks = False
-                        for prior in priors:
-                            # An attempt blocks if it's in an effectful state:
-                            # - prepared or dispatched/claimed (may still dispatch)
-                            # - succeeded or delivery_uncertain (known effectful)
-                            # - returned_error AFTER dispatch (was effectful)
-                            # Exclude returned_error that never dispatched (pre-dispatch failure).
-                            if (
-                                prior.state == "returned_error"
-                                and prior.dispatched_at is None
-                            ):
-                                continue  # Non-effectful, does not block
-                            # All other states in blocking_states are effectful
-                            blocking_prior = prior
-                            blocks = True
-                            break
-
-                        if blocks and blocking_prior is not None:
+                        if blocking_prior is not None:
                             msg = (
                                 f"Duplicate request detected: new idempotency key with "
                                 f"identical request hash (permit={permit_id}, "
@@ -1032,6 +1038,41 @@ class McpDispatchAttemptService:
                         updated_counts[public_tool_id] = new_tool_count
                         updated_counts_json = json.dumps(updated_counts)
                         call_slot_reserved = True
+
+                    attempt = McpDispatchAttemptModel(
+                        attempt_id=f"dsp-{uuid.uuid4().hex[:16]}",
+                        idempotency_record_id=idempotency_record_id,
+                        wallet_id=wallet_id,
+                        permit_id=permit_id,
+                        approval_id=approval_id,
+                        key_id=key_id,
+                        public_tool_id=public_tool_id,
+                        upstream_tool_name=upstream_tool_name,
+                        upstream_origin=upstream_origin,
+                        request_hash=request_hash,
+                        credits_authorized=credits_authorized,
+                        state=DISPATCH_PREPARED,
+                        call_slot_reserved=call_slot_reserved,
+                    )
+                    try:
+                        check_binding(
+                            verified_intent,
+                            attempt,
+                            arguments,
+                            permit.business_operation_id,
+                        )
+                    except IntentError as exc:
+                        return PermitValidation(False, exc.reason, permit), None
+                    if permit.business_operation_id is not None:
+                        from app.services.operation_binding import (
+                            OperationBindingError,
+                            bind_attempt,
+                        )
+
+                        try:
+                            bind_attempt(attempt, permit, arguments)
+                        except OperationBindingError as exc:
+                            return PermitValidation(False, exc.reason, permit), None
 
                     # Reserve with the same guarded UPDATE that
                     # PermitService.authorize_and_reserve() uses. The cap
@@ -1201,24 +1242,19 @@ class McpDispatchAttemptService:
                         return budget_denial
                     # Reflect the committed reservation on the returned model.
                     await session.refresh(permit)
-                    attempt = McpDispatchAttemptModel(
-                        attempt_id=f"dsp-{uuid.uuid4().hex[:16]}",
-                        idempotency_record_id=idempotency_record_id,
-                        wallet_id=wallet_id,
-                        permit_id=permit_id,
-                        approval_id=approval_id,
-                        key_id=key_id,
-                        public_tool_id=public_tool_id,
-                        upstream_tool_name=upstream_tool_name,
-                        upstream_origin=upstream_origin,
-                        request_hash=request_hash,
-                        credits_authorized=credits_authorized,
-                        state=DISPATCH_PREPARED,
-                        call_slot_reserved=call_slot_reserved,
-                    )
                     session.add(attempt)
                     await session.flush()
+                    if verified_intent is not None:
+                        await reserve_intent(
+                            session, attempt.attempt_id, verified_intent
+                        )
                 return validation, attempt
+        except IntentError as exc:
+            # A competing grant won or this grant expired. The entire transaction
+            # rolled back, including budget and slot. Reload the persisted permit.
+            async with factory() as denial_session:
+                current_permit = await denial_session.get(PermitModel, permit_id)
+                return PermitValidation(False, exc.reason, current_permit), None
         except DispatchAttemptError:
             raise
         except PermitWriteContendedError:
@@ -1256,6 +1292,12 @@ class McpDispatchAttemptService:
                             raise DispatchPrepareCommitUncertainError(
                                 "dispatch_prepare_commit_uncertain"
                             )
+                        if not await binding_matches(
+                            recovery_session, existing, verified_intent
+                        ):
+                            raise DispatchPrepareCommitUncertainError(
+                                "dispatch_prepare_intent_invalid"
+                            )
                         action_denial = await self._validate_action_owner(
                             session=recovery_session,
                             record=record,
@@ -1281,16 +1323,7 @@ class McpDispatchAttemptService:
                         )
                         if _unsupported_upstream_constraints(
                             permit,
-                            tool_name=(
-                                public_tool_id
-                                if permit.action_contract_version == 1
-                                and existing.call_slot_reserved
-                                and json.loads(
-                                    permit.tool_call_counts_json or "{}"
-                                ).get(public_tool_id)
-                                == 1
-                                else None
-                            ),
+                            tool_name=_reserved_single_use_tool(permit, existing),
                         ):
                             # A row created by an older worker may already hold a
                             # reservation the atomic path cannot re-validate.
@@ -1608,6 +1641,12 @@ class McpDispatchAttemptService:
                         raise DispatchAttemptConflictError(
                             "dispatch_budget_release_invalid"
                         )
+                    if attempt.intent_ref is not None:
+                        if attempt.approval_id is not None:
+                            raise DispatchClaimUnavailableError(
+                                "dispatch_intent_approval_retained"
+                            )
+                        await transition_intent(session, attempt, consume=False)
                     await session.delete(attempt)
                     await session.flush()
 
@@ -1717,6 +1756,12 @@ class McpDispatchAttemptService:
                         .execution_options(synchronize_session=False)
                     )
                     if cast(Any, claimed).rowcount == 1:
+                        try:
+                            await transition_intent(session, observed, consume=True)
+                        except IntentError as exc:
+                            # Roll back the claim. No sender may proceed if the
+                            # reservation is missing, expired or no longer trusted.
+                            raise DispatchIntentRejectedError(exc.reason) from exc
                         claim_written = True
                     await session.refresh(observed)
                     attempt = observed
@@ -1895,6 +1940,24 @@ class McpDispatchAttemptService:
                 await session.refresh(observed)
                 attempt = observed
                 if transitioned:
+                    if (
+                        attempt.intent_ref is not None
+                        and attempt.approval_id is None
+                        and attempt.ledger_entry_id is None
+                        and attempt.credits_charged == 0
+                        and operation_debit is None
+                    ):
+                        owner = await session.get(
+                            IdempotencyRecordModel,
+                            attempt.idempotency_record_id,
+                            with_for_update=True,
+                        )
+                        if (
+                            owner is not None
+                            and owner.ledger_entry_id is None
+                            and owner.endpoint != "/mcp/action/v1"
+                        ):
+                            await transition_intent(session, attempt, consume=False)
                     return attempt
                 if (
                     attempt.state in DISPATCH_SENT_STATES
@@ -2055,6 +2118,11 @@ class McpDispatchAttemptService:
                 now = utc_now()
                 attempt.state = state
                 attempt.result_json = result_json
+                if (
+                    attempt.intent_ref is not None
+                    or attempt.business_operation_id is not None
+                ):
+                    attempt.execution_ref = execution_reference(result_payload)
                 attempt.result_size_bytes = result_size_bytes
                 attempt.response_hash = response_hash
                 attempt.error_code = error_code

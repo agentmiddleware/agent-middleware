@@ -489,6 +489,11 @@ class Settings(BaseSettings):
     RATE_LIMIT_PER_MINUTE: int = 120
     # Deployment-wide anonymous ceiling, as a multiple of RATE_LIMIT_PER_MINUTE.
     RATE_LIMIT_ANONYMOUS_GLOBAL_MULTIPLIER: int = Field(default=20, ge=1)
+    # Deployment-wide ceiling on requests whose credentials were not accepted,
+    # as a multiple of the per-client pre-auth ceiling (ten times
+    # RATE_LIMIT_PER_MINUTE). Over it, requests still reach authentication and
+    # only a refused credential is answered 429.
+    RATE_LIMIT_REJECTED_GLOBAL_MULTIPLIER: int = Field(default=10, ge=1)
 
     # --- LLM / AI Agent Intelligence ---
     # Provider: openai, azure, anthropic, ollama

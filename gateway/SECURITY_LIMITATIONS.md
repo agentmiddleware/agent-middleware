@@ -303,8 +303,36 @@ missing control.
     it found it. Client identity is the ingress peer address (Railway's
     `X-Real-IP` only where the platform marker is present, per the public-MCP
     rule above), so callers sharing one egress address share that bucket, and
-    callers spread across many source addresses get one such bucket each. A
+    callers spread across many source addresses get one such bucket each. The
+    deployment-wide ceiling below bounds what those buckets answer in total. A
     distributed flood is still the edge's job.
+  - **Deployment-wide ceiling.** A second bucket, shared by every client
+    address, counts the same requests: `RATE_LIMIT_REJECTED_GLOBAL_MULTIPLIER`
+    (default 10) times the per-client ceiling, which is 12,000 per minute at
+    the default limit. Before it existed, a flood of invalid keys spread over
+    many addresses had no ceiling at all, only one per address. It is
+    deployment-wide only while the counters are shared through Redis; without
+    `REDIS_URL` each worker or replica has its own. It is reserved before the
+    request runs and handed back when the credentials were accepted, exactly
+    like the per-client bucket, and a request over the ceiling never inflates
+    it.
+  - **Over the ceiling, authentication still runs.** The ceiling never
+    refuses a request before authentication, so a valid key is never locked
+    out by it, whatever else arrived first. When it is spent, a credential the
+    app accepts is served as usual. A request to a route that never
+    authenticates, and a caller denied on scope, are answered as usual too.
+    Only a refused credential (a `401`, or the `403` an unknown key gets) is
+    answered `429` instead, with `X-RateLimit-Limit` set to this ceiling.
+    Clients that treat `403 invalid_api_key` as final can therefore see `429`
+    for the same bad key during a flood.
+  - **What the ceiling does not do.** It caps the refusals and log lines a
+    flood can produce, not the work: a request over the ceiling still pays for
+    the key lookup and verification before it is refused. It does not change
+    how many guesses a caller can make, which is still bounded per address by
+    the per-client bucket and not at all across addresses. Key strength is the
+    defense against distributed guessing, and this ceiling adds none. The
+    per-client bucket also still answers `429` before authentication on an
+    exhausted address, so the shared address case above is unchanged.
   - **Forwarded address contract.** The client address is the connection peer
     as the ASGI server reports it. `docker_entrypoint.sh` starts uvicorn
     without `--forwarded-allow-ips`, so uvicorn trusts forwarding headers only

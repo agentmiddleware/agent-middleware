@@ -41,6 +41,8 @@ test-all:
 test-innovation-pilot:
 	uv run --no-project --isolated --python 3.12 --with-requirements requirements.txt --with-editable '../sdk/python[verify,mcp]' \
 	  python -m pytest -q tests/test_permit_not_found_idempotency_key.py tests/test_effect_free_denials.py \
+	  tests/test_jev_risk_guard.py::test_pending_escalation_survives_retry_rollout \
+	  tests/test_jev_risk_guard.py::test_unscoped_legacy_pass_cannot_bypass_review \
 	  tests/test_operation_binding.py tests/test_outcomes.py tests/test_outcome_adapters.py \
 	  tests/test_tool_diagnostics.py tests/test_refusal_audit.py tests/test_transparency.py \
 	  tests/test_intent_binding.py tests/test_pilot_metrics.py tests/test_innovation_pilot.py

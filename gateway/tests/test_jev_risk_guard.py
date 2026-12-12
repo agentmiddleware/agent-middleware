@@ -377,11 +377,32 @@ async def test_pending_escalation_survives_retry_rollout(
     approval_id = first.json()["detail"]["approval"]["approval_id"]
     monkeypatch.setattr(settings, "MCP_RELEASE_EFFECT_FREE_DENIALS", not initial)
     mock_jev.failure = "exception"
+
+    async def preview(key="jev-invoke"):
+        response = await client.post(
+            "/v1/tools/preflight",
+            headers=agent["agent_headers"],
+            json={
+                "tool": TOOL,
+                "wallet_id": agent["agent_wallet_id"],
+                "permit_id": permit["permit_id"],
+                "arguments": {"message": "hello"},
+                "idempotency_key": key,
+            },
+        )
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    pending = await preview()
+    assert pending["decision"] == "approval_required"
+    assert pending["reason_code"] == "human_approval_pending"
+    assert (await preview("separate-key"))["decision"] == "would_dispatch"
     retry = await _invoke(client, agent, permit)
     assert retry.status_code == 202, retry.text
     assert retry.json()["detail"]["approval"]["approval_id"] == approval_id
     assert registered_tool == []
     sentinel.status = "approved"
+    assert (await preview())["decision"] == "would_dispatch"
     result = await _invoke(client, agent, permit)
     assert result.status_code == 200, result.text
     assert result.json()["receipt"]["approval_id"] == approval_id

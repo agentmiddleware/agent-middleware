@@ -81,8 +81,11 @@ key, creates no approval and contacts no tool. It cannot reserve capacity
 or predict a provider effect. Authentication and request rate limits still
 apply. The gateway repeats admission at invocation time.
 
-For permits requiring human approval, `approval_required` means no request
-exists yet or the reviewer has not decided. Invoke once to create the request.
+For permits requiring human approval or calls with a stored JEV escalation
+in enforce mode, `approval_required` means no request exists yet or the
+reviewer has not decided. Preflight reads an existing risk decision without
+starting a new evaluation. The first invocation can still require review.
+Invoke once to create the request.
 On subsequent previews, AMW reads the approval for this wallet, permit, tool
 and idempotency key. It checks the arguments and price before polling
 Sentinel for a pending decision. Preflight never saves a decision or spends

@@ -29,6 +29,11 @@ from app.services.action_permits import (
 )
 from app.services.intents import IntentError, intent_in_use, verify_intent
 from app.services.jcs import dumps
+from app.services.jev_guard_metadata import (
+    jev_audit_id,
+    load_jev_guard_metadata,
+    load_legacy_jev_escalation,
+)
 from app.services.mcp_dispatch_attempts import find_blocking_duplicate
 from app.services.operation_binding import OperationBindingError, operation_projection
 from app.services.service_registry import get_service_registry
@@ -43,6 +48,7 @@ from app.services.wallet_status import SPENDABLE_WALLET_STATUSES
 from app.trust import (
     APPROVAL_STATUS_APPROVED,
     APPROVAL_STATUS_PENDING,
+    GOVERNED_MCP_IDEMPOTENCY_ENDPOINT,
     HumanApprovalError,
     HumanApprovalUnavailableError,
     InvalidIdempotencyKeyError,
@@ -202,9 +208,13 @@ async def preflight_tool(
             wallet_id=wallet_id, internal_key=identity.idempotency_key
         )
         request_payload = dict(identity.request_payload)
+        approval_key = identity.idempotency_key
+        approval_endpoint = identity.endpoint
     else:
         if not key:
             return reply.deny("idempotency_key_required")
+        approval_key = key
+        approval_endpoint = GOVERNED_MCP_IDEMPOTENCY_ENDPOINT
         prior = await idem.get_governed_mcp_record(
             wallet_id=wallet_id, idempotency_key=key
         )
@@ -297,13 +307,34 @@ async def preflight_tool(
     if prior:
         reply.decision = "replay"
         return reply
-    if permit.requires_human_approval:
+    requires_approval = permit.requires_human_approval
+    if not requires_approval and settings.JEV_RISK_GUARD == DuplicateGuardMode.ENFORCE:
+        # Reuse an escalation for this exact call. Preflight never initiates
+        # a risk evaluation or migrates an older checkpoint.
+        guard = await load_jev_guard_metadata(
+            jev_audit_id(
+                wallet_id, approval_endpoint, approval_key, request_hash=request_hash
+            ),
+            wallet_id,
+        )
+        if guard is None:
+            guard = await load_legacy_jev_escalation(
+                wallet_id=wallet_id,
+                endpoint=approval_endpoint,
+                idempotency_key=approval_key,
+                permit_id=permit.permit_id,
+                tool=body.tool,
+                arguments=arguments,
+                estimated_credits=cost,
+            )
+        requires_approval = guard is not None and guard.get("verdict") == "escalate"
+    if requires_approval:
         try:
             approval = await get_human_approval_service().preview_approval(
                 wallet_id=wallet_id,
                 permit_id=permit.permit_id,
                 tool_name=body.tool,
-                idempotency_key=key or "",
+                idempotency_key=approval_key,
                 arguments=arguments,
                 estimated_credits=cost,
             )

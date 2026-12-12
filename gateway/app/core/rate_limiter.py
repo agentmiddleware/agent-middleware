@@ -498,12 +498,29 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         *,
         force_memory: bool = False,
     ) -> tuple[bool, int]:
+        """Take one unit of a bucket's budget; see ``_reserve_counted``."""
+        exhausted, reset_in, _in_memory = await self._reserve_counted(
+            bucket_key, now, limit, force_memory=force_memory
+        )
+        return exhausted, reset_in
+
+    async def _reserve_counted(
+        self,
+        bucket_key: str,
+        now: float,
+        limit: int,
+        *,
+        force_memory: bool = False,
+    ) -> tuple[bool, int, bool]:
         """Atomically take one unit of a bucket's budget.
 
-        Returns ``(exhausted, reset_in_seconds)``. ``exhausted`` means the unit
-        was not taken and the caller must refuse the request; otherwise the
-        caller holds a reservation it either keeps (the request turned out to
-        be one this bucket counts) or hands back with ``_release``.
+        Returns ``(exhausted, reset_in_seconds, in_memory)``. ``exhausted``
+        means the unit was not taken and the caller must refuse the request;
+        otherwise the caller holds a reservation it either keeps (the request
+        turned out to be one this bucket counts) or hands back with
+        ``_release``. ``in_memory`` says which counter holds the unit: Redis
+        can be missing now and back by the time the unit is handed back, and a
+        unit counted in memory must be released from memory.
 
         Reserving up front is what makes a ceiling hold under concurrency.
         Reading the bucket now and charging it after the response would let
@@ -528,10 +545,10 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                 if len(live) >= limit:
                     if bucket_key in self._requests:
                         self._requests[bucket_key] = live
-                    return True, max(1, int(live[0] + self.window - now) + 1)
+                    return True, max(1, int(live[0] + self.window - now) + 1), True
                 live.append(now)
                 self._requests[bucket_key] = live
-            return False, window_size
+            return False, window_size, True
 
         bucket_start = int(now // window_size) * window_size
         reset_in = max(1, (bucket_start + window_size) - int(now))
@@ -546,8 +563,8 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             except Exception:
                 await self._reset_redis(client)
                 raise
-            return True, reset_in
-        return False, reset_in
+            return True, reset_in, False
+        return False, reset_in, False
 
     async def _release(
         self,
@@ -590,13 +607,19 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
 
     @staticmethod
     async def _give_back(client: redis.Redis, key: str) -> None:
-        """Decrement a counter, dropping the key once it reaches zero.
+        """Decrement a counter, dropping it only if the decrement created it.
 
-        A window that expired between reserve and release would otherwise be
-        recreated at -1 by the decrement alone, with no TTL to remove it.
+        The first increment of a window sets its expiry and a decrement leaves
+        that alone, so a counter that reaches zero simply ages out with its
+        window. A window that expired between reserve and release is recreated
+        at -1 by the decrement alone, with no expiry to remove it, so that case
+        and only that case is deleted. Deleting at zero would race with another
+        request's increment landing between the two commands and discard the
+        unit it just reserved, which matters most on the one counter every
+        address shares.
         """
         remaining = await client.decr(key)
-        if remaining <= 0:
+        if remaining < 0:
             await client.delete(key)
 
     async def _preauth_reserve(
@@ -637,28 +660,30 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         now: float,
         *,
         force_memory: bool = False,
-    ) -> tuple[bool, int | None]:
+    ) -> tuple[bool, int | None, bool]:
         """Take a deployment-wide reservation, but never refuse the request.
 
-        Returns ``(reserved, over_ceiling_reset)``. When the ceiling is spent
-        the unit is not taken (``_reserve`` hands it straight back, so the
-        counter keeps meaning "reservations held") and ``over_ceiling_reset``
-        is the seconds until the window resets. The request is not refused
-        here: it still reaches authentication, so a valid credential is served
-        however many invalid ones arrived first. Only a credential that
-        authentication then refuses is answered 429.
+        Returns ``(reserved, over_ceiling_reset, in_memory)``. When the ceiling
+        is spent the unit is not taken (``_reserve`` hands it straight back, so
+        the counter keeps meaning "reservations held") and
+        ``over_ceiling_reset`` is the seconds until the window resets. The
+        request is not refused here: it still reaches authentication, so a
+        valid credential is served however many invalid ones arrived first.
+        Only a credential that authentication then refuses is answered 429.
+        ``in_memory`` says which counter holds a reserved unit, so it is handed
+        back to the same one even if Redis comes back in between.
         """
         if global_bucket is None:
-            return False, None
-        exhausted, reset_in = await self._reserve(
+            return False, None, False
+        exhausted, reset_in, in_memory = await self._reserve_counted(
             global_bucket,
             now,
             self.preauth_global_limit,
             force_memory=force_memory,
         )
         if exhausted:
-            return False, reset_in
-        return True, None
+            return False, reset_in, in_memory
+        return True, None, in_memory
 
     def _sweep_expired_buckets(self, window_start: float) -> None:
         """Drop in-memory buckets with nothing left inside the window.
@@ -844,6 +869,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                 (
                     global_reserved,
                     over_ceiling_reset,
+                    global_in_memory,
                 ) = await self._preauth_global_reserve(global_bucket, now)
                 global_decided = True
                 for index, (bucket_key, applied_limit) in enumerate(bucket_limits):
@@ -929,12 +955,12 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                     (
                         global_reserved,
                         over_ceiling_reset,
+                        global_in_memory,
                     ) = await self._preauth_global_reserve(
                         global_bucket,
                         now,
                         force_memory=True,
                     )
-                    global_in_memory = global_reserved
                     global_decided = True
                 for index, (bucket_key, applied_limit) in enumerate(bucket_limits):
                     limited, remaining, reset_in = await self._check_limit_in_memory(

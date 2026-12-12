@@ -1193,6 +1193,8 @@ class _SharedRedis:
 
     def __init__(self, *, fail_on: str | None = None) -> None:
         self.counts: dict[str, int] = {}
+        self.decr_calls: list[str] = []
+        self.race_after_decr: str | None = None
         self.fail_on = fail_on
         self.failed = False
 
@@ -1207,8 +1209,13 @@ class _SharedRedis:
         return True
 
     async def decr(self, key: str) -> int:
+        self.decr_calls.append(key)
         self.counts[key] = self.counts.get(key, 0) - 1
-        return self.counts[key]
+        value = self.counts[key]
+        if key == self.race_after_decr:
+            # Another request reserves before this caller's next command.
+            self.counts[key] += 1
+        return value
 
     async def delete(self, key: str) -> int:
         self.counts.pop(key, None)
@@ -1282,3 +1289,66 @@ def test_the_deployment_ceiling_multiplier_has_a_default_and_must_be_positive() 
         with pytest.raises(ValidationError):
             Settings(RATE_LIMIT_REJECTED_GLOBAL_MULTIPLIER=bad)
     assert Settings(RATE_LIMIT_REJECTED_GLOBAL_MULTIPLIER=1)
+
+
+@pytest.mark.anyio
+async def test_a_reservation_taken_from_memory_is_not_handed_back_to_redis(
+    monkeypatch,
+) -> None:
+    """Redis has no client at reserve time and is back before release.
+
+    The unit was counted in memory, so giving it back must not decrement a
+    shared Redis counter that never held it (a decrement can also delete the
+    key, and with it other workers' counts).
+    """
+    from app.core.auth import CREDENTIAL_ACCEPTANCE
+
+    shared = _SharedRedis()
+    redis_up = False
+    limiter = _deployment_limiter(monkeypatch)
+    limiter._redis_url = "redis://shared.test:6379/0"
+
+    async def _get_redis():
+        return shared if redis_up else None
+
+    limiter._get_redis = _get_redis  # type: ignore[method-assign]
+
+    async def accepted(_request: Request):
+        nonlocal redis_up
+        CREDENTIAL_ACCEPTANCE.get().accepted = True
+        redis_up = True  # Redis is back by the time the response is built
+        return PlainTextResponse("ok")
+
+    limiter.app = Starlette(routes=[Route("/v1/ok", accepted)])
+
+    response = await _send(limiter, "/v1/ok", key="accepted-key", client="192.0.2.70")
+
+    assert response.status_code == 200
+    global_name = ":preauth:rejected-credentials:global"
+    assert not [key for key in shared.decr_calls if global_name in key]
+    assert not [key for key in shared.counts if global_name in key]
+    assert _held(limiter, _preauth_global_bucket()) == 0
+
+
+@pytest.mark.anyio
+async def test_giving_back_keeps_a_reservation_that_lands_after_the_decrement() -> None:
+    """A counter that reaches zero is not deleted out from under a new unit."""
+    shared = _SharedRedis()
+    key = "rate_limit:probe-bucket:1"
+    shared.counts[key] = 1
+    shared.race_after_decr = key
+
+    await RateLimitMiddleware._give_back(shared, key)  # type: ignore[arg-type]
+
+    assert shared.counts[key] == 1
+
+
+@pytest.mark.anyio
+async def test_giving_back_drops_a_counter_the_decrement_created() -> None:
+    """A window that expired before release must not leave a -1 with no expiry."""
+    shared = _SharedRedis()
+    key = "rate_limit:probe-bucket:2"
+
+    await RateLimitMiddleware._give_back(shared, key)  # type: ignore[arg-type]
+
+    assert key not in shared.counts

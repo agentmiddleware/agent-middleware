@@ -1,0 +1,647 @@
+"""Single-use origin and cross-authorization tests with gateway-issued permits."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+from dataclasses import dataclass
+from datetime import timedelta
+from decimal import Decimal
+import hashlib
+import json
+import time
+import uuid
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from httpx import ASGITransport, AsyncClient
+import pytest
+from sqlalchemy import event, select
+from sqlalchemy.engine import Engine
+from sqlalchemy.ext.asyncio import AsyncSessionTransaction
+
+from app.core.config import get_settings
+from app.core.time import utc_now
+from app.db.database import get_session_factory
+from app.db.intent_models import IntentBindingModel
+from app.db.models import LedgerEntryModel, McpDispatchAttemptModel, PermitModel
+from app.main import app
+from app.schemas.billing import ServiceCategory
+from app.services.action_permits import ActionToolBinding, upstream_action_binding_hash
+from app.services.agent_money import get_agent_money
+from app.services.idempotency import get_idempotency_service
+from app.services.intents import (
+    IntentError,
+    execution_reference,
+    intent_in_use,
+    logical_intent_hash,
+    verify_intent,
+)
+from app.services.jcs import dumps
+from app.services.mcp_dispatch_attempts import (
+    DispatchClaimUnavailableError,
+    get_mcp_dispatch_attempt_service,
+)
+from app.services.ownership import CallerIdentity
+from app.services.service_registry import get_service_registry
+from tests.test_mcp_idempotency_key_validation import MCP_HEADERS
+from tests.test_mcp_upstream_governed import (
+    FakeUpstreamExecutor,
+    _call_body,
+    _register_upstream,
+    _rest_call_body,
+)
+from tests.test_trust_helpers import BOOTSTRAP_HEADERS, provision_agent_wallet
+
+_TOOL = "test.intent"
+_ARGS = {"message": "hello"}
+
+
+def _b64(data):
+    return base64.urlsafe_b64encode(data).decode().rstrip("=")
+
+
+@dataclass
+class _Pilot:
+    issuer: Ed25519PrivateKey
+    executor: Ed25519PrivateKey
+    policy: dict[str, str]
+    operation: str
+    upstream: FakeUpstreamExecutor
+
+    def sign(self, agent, *, forged_origin=False, **changes):
+        now = int(time.time())
+        grant = {
+            **{
+                k: v
+                for k, v in self.policy.items()
+                if k not in ("public_key", "executor_public_key")
+            },
+            "version": "amw-intent-v1",
+            "alg": "Ed25519",
+            "wallet_id": agent["agent_wallet_id"],
+            "key_id": agent["key_id"],
+            "permit_id": agent["permit_id"],
+            "tool": _TOOL,
+            "effect_hash": hashlib.sha256(dumps(_ARGS)).hexdigest(),
+            "business_operation_id": self.operation,
+            "intent_hash": logical_intent_hash(
+                self.policy["principal"], self.policy["provider_target"], self.operation
+            ),
+            "nbf": now - 60,
+            "exp": now + 120,
+            "maxUses": 1,
+            "nonce": uuid.uuid4().hex,
+            **changes,
+        }
+        signature = _b64(self.issuer.sign(dumps(grant)))
+        signer = self.issuer if forged_origin else self.executor
+        proof = _b64(signer.sign(dumps(["amw-origin-v1", grant, signature])))
+        return _b64(
+            dumps({"grant": grant, "signature": signature, "origin_signature": proof})
+        )
+
+    async def issue(self, client, *, outcome_contract=None):
+        agent = await provision_agent_wallet(client)
+        wallet_id = agent["agent_wallet_id"]
+        wallet = await client.get(
+            f"/v1/billing/wallets/{wallet_id}", headers=BOOTSTRAP_HEADERS
+        )
+        permit = await client.post(
+            "/v1/permits",
+            headers={**BOOTSTRAP_HEADERS, "Idempotency-Key": uuid.uuid4().hex},
+            json={
+                "issuer_wallet_id": wallet_id,
+                "subject_wallet_id": wallet_id,
+                "subject_key_id": agent["key_id"],
+                "allowed_tools": [_TOOL],
+                "scopes": [f"tool:{_TOOL}:invoke", "billing:charge"],
+                "max_credits": wallet.json()["balance"],
+                "business_operation_id": self.operation,
+                "outcome_contract": outcome_contract,
+                "expires_at": (utc_now() + timedelta(minutes=30)).isoformat(),
+            },
+        )
+        assert permit.status_code == 201, permit.text
+        agent["permit_id"] = permit.json()["permit_id"]
+        agent["header"] = self.sign(agent)
+        return agent
+
+    async def issue_action(self, client, *, implicit_default=False):
+        registry = get_service_registry()
+        schema = registry.get_local(_TOOL)["input_schema"]
+        if implicit_default:
+            schema["properties"]["language"] = {"type": "string", "default": "en"}
+        route = {
+            "upstream_origin": self.policy["upstream_origin"],
+            "upstream_tool_name": self.policy["upstream_tool_name"],
+        }
+        binding = {
+            "deployment_authority": self.policy["audience"],
+            "public_tool_id": _TOOL,
+            "schema_id": "message",
+            "schema_version": "1",
+            "input_schema": schema,
+        }
+        registry.register_upstream(
+            service_id=_TOOL,
+            name="Signed action",
+            description="Action contract for the intent pilot",
+            category=ServiceCategory.AGENT_COMMS,
+            executor=self.upstream,
+            input_schema=schema,
+            output_schema=None,
+            credits_per_unit=2,
+            action_binding=ActionToolBinding(
+                **binding,
+                upstream_binding_hash=upstream_action_binding_hash(**binding, **route),
+            ),
+            **route,
+        )
+        agent = await provision_agent_wallet(client)
+        permit = await client.post(
+            "/v1/action-permits",
+            headers={**BOOTSTRAP_HEADERS, "Idempotency-Key": uuid.uuid4().hex},
+            json={
+                "issuer_wallet_id": agent["sponsor_wallet_id"],
+                "subject_wallet_id": agent["agent_wallet_id"],
+                "subject_key_id": agent["key_id"],
+                "tool_name": _TOOL,
+                "arguments": _ARGS,
+                "max_credits": 2,
+                "business_operation_id": self.operation,
+                "expires_at": (utc_now() + timedelta(minutes=30)).isoformat(),
+            },
+        )
+        assert permit.status_code == 201, permit.text
+        agent["permit_id"] = permit.json()["permit_id"]
+        agent["header"] = self.sign(agent)
+        return agent
+
+
+class _Upstream(FakeUpstreamExecutor):
+    async def call_tool(
+        self, arguments, *, invocation_id, idempotency_key, before_dispatch, **context
+    ):
+        self.context = context
+        return await super().call_tool(
+            arguments,
+            invocation_id=invocation_id,
+            idempotency_key=idempotency_key,
+            before_dispatch=before_dispatch,
+        )
+
+
+@pytest.fixture
+def pilot(monkeypatch):
+    issuer = Ed25519PrivateKey.generate()
+    executor = Ed25519PrivateKey.generate()
+    policy = {
+        **{
+            k: uuid.uuid4().hex
+            for k in (
+                "principal",
+                "authorizer",
+                "executor",
+                "audience",
+                "provider_target",
+                "kid",
+                "executor_kid",
+            )
+        },
+        "upstream_origin": "https://partner.example",
+        "upstream_tool_name": "partner.echo",
+        "policy_hash": hashlib.sha256(uuid.uuid4().bytes).hexdigest(),
+        "public_key": _b64(issuer.public_key().public_bytes_raw()),
+        "executor_public_key": _b64(executor.public_key().public_bytes_raw()),
+    }
+    monkeypatch.setattr(get_settings(), "MCP_INTENT_POLICIES", {_TOOL: policy})
+    monkeypatch.setattr(get_settings(), "ENABLE_STANDARD_MCP_ENDPOINT", True)
+    upstream = _Upstream("success")
+    _register_upstream(_TOOL, upstream)
+    try:
+        yield _Pilot(issuer, executor, policy, uuid.uuid4().hex, upstream)
+    finally:
+        get_service_registry().unregister_local(_TOOL)
+
+
+@pytest.fixture
+async def client():
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        yield client
+
+
+def _verify(agent, **changes):
+    kwargs = dict(
+        header=agent["header"],
+        tool_name=_TOOL,
+        wallet_id=agent["agent_wallet_id"],
+        permit_id=agent["permit_id"],
+        key_id=agent["key_id"],
+        arguments=_ARGS,
+    )
+    return verify_intent(**{**kwargs, **changes})
+
+
+async def _prepare(agent):
+    verified = _verify(agent)
+    request = await get_idempotency_service().begin_with_record(
+        wallet_id=agent["agent_wallet_id"],
+        endpoint="/mcp/invoke",
+        idempotency_key=uuid.uuid4().hex,
+        request_payload={"tool": _TOOL, "arguments": _ARGS},
+        operation_kind="upstream_mcp",
+    )
+    return await get_mcp_dispatch_attempt_service().authorize_reserve_and_prepare(
+        idempotency_record_id=request.record_id,
+        wallet_id=agent["agent_wallet_id"],
+        key_id=agent["key_id"],
+        permit_id=agent["permit_id"],
+        public_tool_id=_TOOL,
+        upstream_tool_name="partner.echo",
+        upstream_origin="https://partner.example",
+        request_hash=request.request_hash,
+        credits_authorized=Decimal("1.5"),
+        arguments=_ARGS,
+        verified_intent=verified,
+    )
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_intent_signed_origin_and_exact_binding(pilot, client):
+    agent = await pilot.issue(client)
+    assert not await intent_in_use(_verify(agent))
+    with pytest.raises(IntentError, match="agent_origin_unverified"):
+        _verify(agent, header=pilot.sign(agent, forged_origin=True))
+    for override, reason in (
+        ({"maxUses": True}, "intent_invalid"),
+        ({"maxUses": 2}, "intent_invalid"),
+        ({"exp": int(time.time()) - 1}, "intent_expired"),
+        ({"audience": uuid.uuid4().hex}, "intent_binding_mismatch"),
+        ({"intent_hash": uuid.uuid4().hex}, "intent_binding_mismatch"),
+    ):
+        with pytest.raises(IntentError, match=reason):
+            _verify(agent, header=pilot.sign(agent, **override))
+    for key in ("arguments", "wallet_id", "permit_id", "key_id"):
+        with pytest.raises(IntentError, match="intent_binding_mismatch"):
+            _verify(agent, **{key: {} if key == "arguments" else uuid.uuid4().hex})
+    with pytest.raises(IntentError, match="intent_policy_invalid"):
+        _verify(agent, tool_name=uuid.uuid4().hex)
+    with pytest.raises(IntentError, match="intent_invalid"):
+        _verify(agent, header=_b64(b'{"grant":{},"grant":{}}'))
+    with pytest.raises(IntentError, match="intent_required"):
+        _verify(agent, header=None)
+    assert not await intent_in_use(_verify(agent))
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_intent_release_only_before_debit_or_claim(pilot, client, monkeypatch):
+    a = await pilot.issue(client)
+    b = await pilot.issue(client)
+    service = get_mcp_dispatch_attempt_service()
+    accepted, first = await _prepare(a)
+    assert accepted.allowed and first.intent_ref == _verify(a).intent_hash
+    refused, second = await _prepare(b)
+    assert not refused.allowed and refused.reason == "intent_already_used"
+    assert second is None and refused.permit.spent_credits == 0
+    await service.abandon_effect_free_prepared_attempt(
+        attempt_id=first.attempt_id, expected_updated_at=first.updated_at
+    )
+    assert not await intent_in_use(_verify(a))
+    accepted, second = await _prepare(b)
+    assert accepted.allowed
+    debit = await get_agent_money().charge(
+        wallet_id=b["agent_wallet_id"],
+        service_category=ServiceCategory.AGENT_COMMS,
+        units=Decimal("1"),
+        request_path="/mcp/messages",
+        operation_key=second.idempotency_record_id,
+        caller=CallerIdentity.admin(),
+    )
+    attached = await service.attach_charge(
+        attempt_id=second.attempt_id,
+        ledger_entry_id=debit.entry_id,
+        credits_charged=-debit.amount,
+    )
+    with pytest.raises(DispatchClaimUnavailableError):
+        await service.abandon_effect_free_prepared_attempt(
+            attempt_id=second.attempt_id,
+            expected_updated_at=attached.updated_at,
+        )
+    current = pilot.policy["kid"]
+    pilot.policy["kid"] = uuid.uuid4().hex
+    with pytest.raises(DispatchClaimUnavailableError, match="intent_policy_invalid"):
+        await service.claim_dispatch(second.attempt_id)
+    pilot.policy["kid"] = current
+    with monkeypatch.context() as clock:
+        expiry = _verify(b).expires_at
+        clock.setattr("app.services.intents.utc_now", lambda: expiry)
+        with pytest.raises(DispatchClaimUnavailableError, match="intent_expired"):
+            await service.claim_dispatch(second.attempt_id)
+    await service.claim_dispatch(second.attempt_id)
+    completed = await service.complete(
+        attempt_id=second.attempt_id,
+        state="delivery_uncertain",
+        result_payload={"error": "delivery_uncertain"},
+        error_code="delivery_uncertain",
+        max_result_bytes=1024,
+    )
+    assert completed.state == "delivery_uncertain" and await intent_in_use(_verify(a))
+    refused, _ = await _prepare(a)
+    assert refused.reason == "intent_already_used"
+
+
+async def _invoke(client, agent, *, duplicate=False, arguments=None):
+    headers = [*agent["agent_headers"].items(), ("X-AMW-Intent", agent["header"])]
+    if duplicate:
+        headers.append(("x-amw-intent", agent["header"]))
+    body = _call_body(
+        tool_name=_TOOL,
+        wallet_id=agent["agent_wallet_id"],
+        permit_id=agent["permit_id"],
+        idempotency_key=agent["permit_id"],
+    )
+    if arguments is not None:
+        body["params"]["arguments"] = arguments
+    response = await client.post("/mcp/messages", headers=headers, json=body)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+async def _preflight(client, agent):
+    response = await client.post(
+        "/v1/tools/preflight",
+        headers={**agent["agent_headers"], "X-AMW-Intent": agent["header"]},
+        json={
+            "tool": _TOOL,
+            "wallet_id": agent["agent_wallet_id"],
+            "permit_id": agent["permit_id"],
+            "arguments": _ARGS,
+            "idempotency_key": agent["permit_id"],
+        },
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+@pytest.fixture
+def permit_reads():
+    reads = []
+
+    def detect_permit_lookup(conn, cursor, statement, parameters, context, executemany):
+        if "from permits" in statement.lower():
+            reads.append(True)
+
+    event.listen(Engine, "before_cursor_execute", detect_permit_lookup)
+    try:
+        yield reads
+    finally:
+        event.remove(Engine, "before_cursor_execute", detect_permit_lookup)
+
+
+@pytest.mark.asyncio(loop_scope="session")
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("upstream_origin", "https://different.example"),
+        ("upstream_tool_name", "other.echo"),
+    ],
+)
+async def test_route_mismatch_precedes_permit_lookup(
+    client, pilot, permit_reads, field, value
+):
+    agent = await pilot.issue(client)
+    permit_reads.clear()
+    pilot.policy[field] = value
+    agent["header"] = pilot.sign(agent)
+    assert _verify(agent) is not None
+    agent["agent_headers"]["X-AMW-Diagnostics"] = "1"
+    denied = await _invoke(client, agent)
+    assert denied["error"]["message"] == "intent_binding_mismatch"
+    assert permit_reads == []
+    preflight = await _preflight(client, agent)
+    assert preflight["reason_code"] == "intent_binding_mismatch"
+    assert permit_reads == []
+    assert pilot.upstream.dispatch_count == 0
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_changed_signed_operation_cannot_replay_same_key(client, pilot):
+    agent = await pilot.issue(client)
+    original = await _invoke(client, agent)
+    receipt = original["result"]["receipt"]
+    pilot.operation = uuid.uuid4().hex
+    changed = dict(agent, header=pilot.sign(agent))
+    assert (
+        _verify(changed).business_operation_id != _verify(agent).business_operation_id
+    )
+    denied = await _invoke(client, changed)
+    assert denied["error"]["message"] == "intent_binding_mismatch"
+    assert receipt["receipt_id"] not in json.dumps(denied)
+    assert (await _preflight(client, changed))[
+        "reason_code"
+    ] == "intent_binding_mismatch"
+    assert not await intent_in_use(_verify(changed))
+    repeated = await _invoke(client, agent)
+    assert repeated["result"]["receipt"] == receipt
+    assert pilot.upstream.dispatch_count == 1
+
+
+@pytest.mark.asyncio(loop_scope="session")
+@pytest.mark.usefixtures("action_permit_route")
+async def test_signed_action_requires_explicit_defaults(client, pilot):
+    agent = await pilot.issue_action(client, implicit_default=True)
+    preflight = await _preflight(client, agent)
+    assert preflight["reason_code"] == "intent_binding_mismatch"
+    denied = await _invoke(client, agent)
+    assert denied["error"]["message"] == "intent_binding_mismatch"
+    assert not await intent_in_use(_verify(agent))
+    assert pilot.upstream.dispatch_count == 0
+    arguments = {**_ARGS, "language": "en"}
+    signed = pilot.sign(agent, effect_hash=hashlib.sha256(dumps(arguments)).hexdigest())
+    accepted = await _invoke(client, dict(agent, header=signed), arguments=arguments)
+    assert "result" in accepted, accepted
+    assert pilot.upstream.calls[0]["arguments"] == arguments
+    replay = await _invoke(client, agent)
+    assert replay["error"]["message"] == "intent_binding_mismatch"
+    assert accepted["result"]["receipt"]["receipt_id"] not in json.dumps(replay)
+    assert pilot.upstream.dispatch_count == 1
+
+
+@pytest.mark.asyncio(loop_scope="session")
+@pytest.mark.usefixtures("action_permit_route")
+@pytest.mark.parametrize("action", [False, True])
+@pytest.mark.parametrize("field", ["principal", "provider_target"])
+async def test_policy_rotation_cannot_replay_another_intent(
+    client, pilot, monkeypatch, field, action
+):
+    agent = await pilot.issue_action(client) if action else await pilot.issue(client)
+    original = _verify(agent)
+    first = await _invoke(client, agent)
+    assert "result" in first, first
+    receipt = first["result"]["receipt"]
+    with monkeypatch.context() as rotated:
+        rotated.setitem(pilot.policy, field, uuid.uuid4().hex)
+        changed = dict(agent, header=pilot.sign(agent))
+        current = _verify(changed)
+        assert current.business_operation_id == original.business_operation_id
+        assert current.intent_hash != original.intent_hash
+        denied = await _invoke(client, changed)
+        assert denied["error"]["message"] == "idempotency_key_reused"
+        assert receipt["receipt_id"] not in json.dumps(denied)
+        assert (await _preflight(client, changed))[
+            "reason_code"
+        ] == "idempotency_key_reused"
+        assert not await intent_in_use(current)
+    # Fresh credentials for the original logical intent still replay.
+    renewed = dict(agent, header=pilot.sign(agent))
+    assert renewed["header"] != agent["header"]
+    assert (await _preflight(client, renewed))["decision"] == "replay"
+    assert (await _invoke(client, renewed))["result"]["receipt"] == receipt
+    assert pilot.upstream.dispatch_count == 1
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_origin_precedes_permit_and_same_key_replays(client, pilot, permit_reads):
+    agent = await pilot.issue(client)
+    permit_reads.clear()
+    unknown = dict(agent, permit_id=uuid.uuid4().hex)
+    unknown["header"] = pilot.sign(unknown, forged_origin=True)
+    invalid = await _invoke(client, unknown)
+    assert invalid["error"]["message"] == "agent_origin_unverified"
+    duplicate = await _invoke(client, agent, duplicate=True)
+    assert duplicate["error"]["message"] == "intent_invalid"
+    assert permit_reads == []
+    assert pilot.upstream.dispatch_count == 0
+    execution_ref = uuid.uuid4().hex
+    pilot.upstream.result_payload = {
+        "content": [],
+        "_meta": {"io.agentmiddleware/execution_ref": execution_ref},
+    }
+    first = await _invoke(client, agent)
+    assert "result" in first, first
+    assert permit_reads
+    receipt = first["result"]["receipt"]
+    assert receipt["constraints_evaluated"]["execution_ref"] == execution_ref
+    assert receipt["constraints_evaluated"]["intent_ref"] == _verify(agent).intent_hash
+    repeated = await _invoke(client, agent)
+    assert repeated["result"]["receipt"] == receipt
+    assert pilot.upstream.dispatch_count == 1
+    assert pilot.upstream.context["intent_ref"] == _verify(agent).intent_hash
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_lost_prepare_commit_ack_recovers_exact_binding(
+    client, pilot, monkeypatch
+):
+    agent = await pilot.issue(client)
+    original = AsyncSessionTransaction.__aexit__
+    lost = False
+
+    async def lose_ack(self, exc_type, exc, tb):
+        nonlocal lost
+        result = await original(self, exc_type, exc, tb)
+        if not lost and exc_type is None:
+            lost = True
+            raise RuntimeError("prepare_commit_ack_lost")
+        return result
+
+    monkeypatch.setattr(AsyncSessionTransaction, "__aexit__", lose_ack)
+    validation, attempt = await _prepare(agent)
+    assert lost and validation.allowed
+    assert validation.permit.spent_credits == attempt.credits_authorized
+    async with get_session_factory()() as session:
+        row = await session.get(IntentBindingModel, _verify(agent).intent_hash)
+        assert row.attempt_id == attempt.attempt_id and row.consumed_at is None
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_standard_and_rest_apply_same_origin_gate_and_replay(client, pilot):
+    agent = await pilot.issue(client)
+    headers = {
+        **agent["agent_headers"],
+        "Idempotency-Key": agent["permit_id"],
+        "X-AMW-Intent": pilot.sign(agent, forged_origin=True),
+    }
+    rest = _rest_call_body(
+        tool_name=_TOOL,
+        wallet_id=agent["agent_wallet_id"],
+        permit_id=agent["permit_id"],
+        idempotency_key=agent["permit_id"],
+    )
+    standard = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": _TOOL,
+            "arguments": _ARGS,
+            "_meta": {"io.agentmiddleware/permit_id": agent["permit_id"]},
+        },
+    }
+    url = f"/mcp/tools/{_TOOL}/invoke"
+    refused = await client.post(url, headers=headers, json=rest)
+    assert refused.status_code == 403 and "agent_origin_unverified" in refused.text
+    denied = await client.post(
+        "/mcp", headers={**MCP_HEADERS, **headers}, json=standard
+    )
+    assert denied.json()["error"]["message"] == "agent_origin_unverified"
+    assert pilot.upstream.dispatch_count == 0
+    headers["X-AMW-Intent"] = agent["header"]
+    first = await client.post("/mcp", headers={**MCP_HEADERS, **headers}, json=standard)
+    assert first.status_code == 200 and "result" in first.json(), first.text
+    repeated = await client.post(url, headers=headers, json=rest)
+    assert repeated.status_code == 200, repeated.text
+    assert first.json()["result"]["receipt"]["receipt_id"] in repeated.text
+    assert pilot.upstream.dispatch_count == 1
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_intent_race_across_authorizations(client, pilot):
+    a, b = await pilot.issue(client), await pilot.issue(client)
+    responses = await asyncio.gather(_invoke(client, a), _invoke(client, b))
+    successes = [r["result"] for r in responses if "result" in r]
+    assert len(successes) == 1, responses
+    denial = next(r["error"] for r in responses if "error" in r)
+    assert denial["message"] == "intent_already_used"
+    assert pilot.upstream.dispatch_count == 1
+    async with get_session_factory()() as session:
+        binding = await session.get(IntentBindingModel, _verify(a).intent_hash)
+        assert binding.consumed_at is not None
+        dispatch = await session.get(McpDispatchAttemptModel, binding.attempt_id)
+        assert dispatch.intent_ref == binding.intent_hash
+        assert dispatch.dispatched_at is not None
+        loser = b if dispatch.wallet_id == a["agent_wallet_id"] else a
+        permit = await session.get(PermitModel, loser["permit_id"])
+        assert permit.spent_credits == 0 and not permit.tool_call_counts_json
+        debits = (
+            (
+                await session.execute(
+                    select(LedgerEntryModel).where(
+                        LedgerEntryModel.wallet_id.in_(
+                            [a["agent_wallet_id"], b["agent_wallet_id"]]
+                        ),
+                        LedgerEntryModel.action == "debit",
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(debits) == 1 and debits[0].entry_id == dispatch.ledger_entry_id
+
+
+def test_execution_reference_does_not_capture_urls_or_token_values():
+    def read(ref):
+        return execution_reference({"_meta": {"io.agentmiddleware/execution_ref": ref}})
+
+    ref = hashlib.sha256(uuid.uuid4().bytes).hexdigest()
+    assert read(ref) == ref
+    for bad in (
+        "https://partner.example/?query=" + ref,
+        "Bearer " + ref,
+        "sk_test_" + ref,
+        ref * 3,
+    ):
+        assert read(bad) is None

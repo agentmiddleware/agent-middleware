@@ -152,7 +152,8 @@ class ChunkedResponseStream(httpx.AsyncByteStream):
 
 def _streaming_mcp_client(
     *,
-    oversized_method: str,
+    oversized_method: str | None = None,
+    unavailable_method: str | None = None,
 ) -> tuple[httpx.AsyncClient, list[ChunkedResponseStream]]:
     oversized_streams: list[ChunkedResponseStream] = []
 
@@ -162,6 +163,8 @@ def _streaming_mcp_client(
         method = payload["method"]
         if request_id is None:
             return httpx.Response(202)
+        if method == unavailable_method:
+            return httpx.Response(404, text="private upstream context")
         if method == "initialize":
             result: dict[str, Any] = {
                 "protocolVersion": "2025-06-18",
@@ -885,6 +888,44 @@ async def test_discovery_stops_streaming_before_buffering_oversized_response() -
     assert stream.chunks_yielded < stream.chunk_count
     assert stream.closed is True
     await client.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("method", ["initialize", "tools/call"])
+async def test_http_status_is_independent_of_dispatch_boundary(method: str) -> None:
+    client, _ = _streaming_mcp_client(unavailable_method=method)
+    adapter = UpstreamMcpAdapter(
+        _configuration(
+            MCP_UPSTREAM_URL="https://partner.example/mcp",
+            MCP_UPSTREAM_CALL_TIMEOUT_SECONDS=1,
+        ),
+        http_client=client,
+        resolver=_global_resolver,
+    )
+    _mark_discovered(adapter)
+    dispatched = False
+
+    async def before_dispatch() -> None:
+        nonlocal dispatched
+        dispatched = True
+
+    async with client:
+        with pytest.raises(
+            (UpstreamMcpPreDispatchError, UpstreamMcpDeliveryUncertainError)
+        ) as failure:
+            await adapter.call_tool(
+                {},
+                invocation_id="inv",
+                idempotency_key="idem",
+                before_dispatch=before_dispatch,
+            )
+    assert dispatched == (method == "tools/call")
+    assert failure.value.dispatch_started == dispatched
+    assert failure.value.http_error_code == "upstream_http_404"
+    assert failure.value.code == (
+        "upstream_delivery_uncertain" if dispatched else "upstream_pre_dispatch_failed"
+    )
+    assert "private upstream context" not in str(failure.value)
 
 
 @pytest.mark.anyio

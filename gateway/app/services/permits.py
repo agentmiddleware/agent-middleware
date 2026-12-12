@@ -309,6 +309,8 @@ def permit_model_to_response(model: PermitModel) -> PermitResponse:
             {name: getattr(model, name) for name in ActionPermitFields.model_fields}
         ).model_dump(),
         permit_id=model.permit_id,
+        business_operation_id=model.business_operation_id,
+        outcome_contract=model.outcome_contract,
         issuer_wallet_id=model.issuer_wallet_id,
         subject_wallet_id=model.subject_wallet_id,
         subject_key_id=model.subject_key_id,
@@ -454,6 +456,18 @@ class PermitService:
         subject_key_id: str | None = None,
         permit_id: str | None = None,
     ) -> PermitResponse:
+        if (
+            request.business_operation_id is not None
+            or request.outcome_contract is not None
+        ):
+            from app.services.operation_binding import valid_operation_permit
+
+            if not valid_operation_permit(request):
+                raise PermitCreationRejectedError("outcome_contract_invalid")
+            # A business operation is correlated to exactly one dispatch.
+            request = request.model_copy(
+                update={"max_calls_per_tool": {request.allowed_tools[0]: 1}}
+            )
         if request.max_credits.is_finite() and request.max_credits <= Decimal("0"):
             raise PermitCreationRejectedError("max_credits_must_be_positive")
         if not credit_amount_fits_storage(request.max_credits):
@@ -519,6 +533,8 @@ class PermitService:
             issuer_wallet_id=request.issuer_wallet_id,
             subject_wallet_id=request.subject_wallet_id,
             subject_key_id=effective_key_id,
+            business_operation_id=request.business_operation_id,
+            outcome_contract=request.outcome_contract,
             scopes_json=json.dumps(scopes),
             allowed_tools_json=json.dumps(request.allowed_tools),
             max_credits=request.max_credits,
@@ -2282,6 +2298,9 @@ class PermitService:
             "status": "active",
             "issued_at": model.issued_at,
         }
+        for field in ("business_operation_id", "outcome_contract"):
+            if (value := getattr(model, field, None)) is not None:
+                payload[field] = value
         if model.requires_human_approval:
             payload["requires_human_approval"] = True
         max_calls = _loads_dict(model.max_calls_per_tool_json or "{}")

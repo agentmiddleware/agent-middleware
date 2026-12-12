@@ -217,7 +217,7 @@ class McpGenerator:
         # permit-less calls, and this manifest must not promise guarantees
         # that path does not provide. A require_permit tool is the exception:
         # the router forces the governed path for it even in permissive mode.
-        from ..core.config import get_settings
+        from ..core.config import DuplicateGuardMode, get_settings
 
         settings = get_settings()
         governed = bool(
@@ -239,6 +239,36 @@ class McpGenerator:
             "economicAction": per_call_cost > 0,
             "approvalMayBeRequired": governed,
         }
+        if governed:
+            action = self.registry.get_action_binding(service) is not None
+            remote = service.get("execution_backend") == "upstream_mcp"
+            contract = self.registry.get_tool_contract(service["service_id"])
+            annotations["replay"] = {
+                "sameKey": "replay_recorded_result_after_access_check",
+                "changedRequest": "idempotency_key_reused"
+                if not action
+                else "check_action_binding",
+                "newKey": "same_action_authority" if action else "new_request",
+                "charge": "after_reservation_before_execution",
+                "missingPermitReleasesKey": True,
+                "releaseEffectFreeDenials": settings.MCP_RELEASE_EFFECT_FREE_DENIALS
+                and not action,
+                "uncertainDelivery": "reconcile_without_resend",
+                "duplicateGuard": DuplicateGuardMode(
+                    settings.MCP_UPSTREAM_DUPLICATE_GUARD
+                ).value
+                if remote
+                else "off",
+                "defaultWindowSeconds": settings.MCP_UPSTREAM_DUPLICATE_WINDOW_SECONDS
+                if remote
+                else None,
+                "permitMayOverrideWindow": remote,
+                "upstreamHonorsKey": contract.honors_idempotency_key
+                if remote and contract
+                else None,
+                "preflight": "/v1/tools/preflight",
+                "diagnosticsHeader": {"X-AMW-Diagnostics": "1"},
+            }
         # Advertised only when it is a usable finite price: an "exact" price a
         # client cannot parse is worse than an absent one, and the raw value is
         # kept verbatim so a valid decimal keeps its precision and formatting.

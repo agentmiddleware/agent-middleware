@@ -172,8 +172,24 @@ DISPATCH_REASON_CODES: frozenset[str] = frozenset(
     }
 )
 
+#: Signed intent, origin and outcome binding.
+BINDING_REASON_CODES: frozenset[str] = frozenset(
+    {
+        "agent_origin_unverified",
+        "intent_required",
+        "intent_invalid",
+        "intent_expired",
+        "intent_policy_invalid",
+        "intent_binding_mismatch",
+        "intent_already_used",
+        "outcome_contract_invalid",
+        "operation_binding_invalid",
+    }
+)
+
 REFUSAL_REASON_CODES: frozenset[str] = (
-    PERMIT_STATUS_REASON_CODES
+    BINDING_REASON_CODES
+    | PERMIT_STATUS_REASON_CODES
     | PERMIT_ISSUANCE_REASON_CODES
     | PERMIT_REASON_CODES
     | ACTION_REASON_CODES

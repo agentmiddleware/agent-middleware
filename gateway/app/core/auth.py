@@ -221,7 +221,12 @@ async def get_auth_context(
     """
     # HTTPBearer declares the OpenAPI alternative; raw Authorization stays
     # authoritative so malformed headers cannot fall back to an API key.
+    from app.middleware.refusal_audit import invocation_audit
+
     context = await _resolve_auth_context(api_key, authorization, request)
+    if audit := invocation_audit.get():
+        audit.wallet_id = context.wallet_id
+        audit.key_id = context.key_id
     acceptance = CREDENTIAL_ACCEPTANCE.get()
     if acceptance is not None:
         acceptance.accepted = True

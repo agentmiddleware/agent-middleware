@@ -42,6 +42,34 @@ The dispatch attempt is a small state machine — `prepared → dispatch_claimed
 are absorbing. Historical `dispatched` rows have a null claim hash and remain
 classified as already sent; they are never claimable again.
 
+## Opt-in retries after an effect-free refusal
+
+By default, a signed denial is replayable as described below. A missing permit
+row always releases a new claim. Setting `MCP_RELEASE_EFFECT_FREE_DENIALS=true`
+also lets a caller correct a refused invocation and reuse its key, including
+after replacing an expired permit. Enable this setting consistently across
+workers after updating them. The setting applies to governed MCP calls.
+
+A completed denial can release its key only when the gateway verifies the
+signed receipt and its links to the caller and request, finds no debit or
+dispatch claim and no spent approval, and confirms that any prepared remote
+attempt ended before dispatch with its budget released. The original receipt,
+audit event, and internal record ID remain available. The completed record
+moves outside the active key namespace. A repeated refusal receives a new
+denial receipt, and a successful retry owns the key for future replays.
+
+After enabling the pilot, the first retry of a previously stored signed
+denial by the original credential performs the same checks before comparing
+the new request fingerprint. A changed request is evaluated again, including
+its risk assessment. Unsigned historical errors, pre-canonical transport
+records, accepted single-use action owners, outstanding attempts, and charges
+(including refunded charges) keep their existing protection. Disabling the
+setting leaves previously archived history intact.
+
+The regression cases in `tests/test_effect_free_denials.py` cover all three
+transports, stale writes, concurrent retries, invalid signatures, consumed
+approvals, frozen wallets, refunds and uncertain dispatches.
+
 ## Terminal outcomes
 
 | Outcome | Trigger | Wallet | Gateway observation | HTTP / JSON-RPC | Proven by |

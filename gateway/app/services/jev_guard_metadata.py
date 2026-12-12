@@ -5,17 +5,28 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_settings
 from app.db.database import get_session_factory
 from app.db.models import ControlPlaneAuditEventModel
 from app.services.signing_keys import sha256_hex
 
 
-def jev_audit_id(wallet_id: str, endpoint: str, idempotency_key: str) -> str:
+def jev_audit_id(
+    wallet_id: str,
+    endpoint: str,
+    idempotency_key: str,
+    *,
+    request_hash: str | None = None,
+) -> str:
     identity = {
         "wallet_id": wallet_id,
         "endpoint": endpoint,
         "idempotency_key": idempotency_key,
     }
+    if request_hash and get_settings().MCP_RELEASE_EFFECT_FREE_DENIALS:
+        # Reusing a released key for a different action must not inherit the
+        # previous risk verdict. Identical pending approvals retain theirs.
+        identity["request_hash"] = request_hash
     return f"audit-jev-{sha256_hex(identity)[:40]}"
 
 

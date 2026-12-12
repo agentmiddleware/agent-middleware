@@ -545,6 +545,12 @@ class ReceiptService:
             raise ReceiptError("receipt_denied_charge_invalid")
         # Reuse the existing signed JSON field; no receipt schema/migration.
         # The audit link also covers denial/refund/reconciliation helpers.
+        if dispatch_attempt_id is not None:
+            from app.services.operation_binding import receipt_commitments
+
+            commitments = await receipt_commitments(dispatch_attempt_id, session)
+            if commitments:
+                constraints_evaluated = {**(constraints_evaluated or {}), **commitments}
         requested_constraints = constraints_evaluated
         constraints_evaluated = await self.effective_constraints(
             constraints_evaluated, audit_event_id, wallet_id, session=session
@@ -782,9 +788,11 @@ class ReceiptService:
         signing_keys = get_signing_key_service()
         try:
             if prepared_signing_key_id is None:
-                signature, signature_key_id, _ = await signing_keys.sign_payload(
-                    payload
-                )
+                (
+                    signature,
+                    signature_key_id,
+                    payload_hash,
+                ) = await signing_keys.sign_payload(payload)
             else:
                 if target_session is None:
                     raise ReceiptError("receipt_prepared_signing_key_requires_session")
@@ -792,13 +800,35 @@ class ReceiptService:
                     prepared_signing_key_id,
                     session=target_session,
                 )
-                signature, signature_key_id, _ = signing_keys.sign_payload_with_key_id(
-                    payload,
-                    prepared_signing_key_id,
+                signature, signature_key_id, payload_hash = (
+                    signing_keys.sign_payload_with_key_id(
+                        payload,
+                        prepared_signing_key_id,
+                    )
                 )
         except (CanonicalizationError, TypeError, ValueError) as exc:
             # New signatures are JCS-only; non-I-JSON values must not 500.
             raise ReceiptError("receipt_canonicalization_invalid") from exc
+
+        async def commit_leaf(writer: AsyncSession) -> None:
+            if not get_settings().TRANSPARENCY_ENABLED:
+                return
+            from app.services.transparency import append_leaf
+
+            signed = {
+                **payload,
+                "alg": "Ed25519",
+                "kid": signature_key_id,
+                "payload_hash": payload_hash,
+            }
+            await append_leaf(
+                writer,
+                wallet_id=wallet_id,
+                kind="receipt",
+                record_id=receipt_id,
+                digest=sha256_hex(signed),
+                action_hash=effective_request_hash,
+            )
 
         def build_model() -> ReceiptModel:
             """A fresh ORM instance for this receipt's already-fixed identity.
@@ -878,6 +908,7 @@ class ReceiptService:
                 target_session.add(model)
                 try:
                     await target_session.flush()
+                    await commit_leaf(target_session)
                 except IntegrityError as exc:
                     if _is_receipt_sequence_conflict(exc):
                         raise ReceiptError("receipt_sequence_conflict") from exc
@@ -899,6 +930,7 @@ class ReceiptService:
                 target_session.add(model)
                 try:
                     await target_session.flush()
+                    await commit_leaf(target_session)
                 except IntegrityError as exc:
                     try:
                         factory = get_session_factory()
@@ -914,6 +946,7 @@ class ReceiptService:
                 async with target_session.begin_nested():
                     target_session.add(model)
                     await target_session.flush()
+                    await commit_leaf(target_session)
             except IntegrityError as exc:
                 return await _recover_integrity(target_session, exc)
             return receipt_model_to_response(model)
@@ -948,6 +981,7 @@ class ReceiptService:
                 attempt_model = build_model()
                 owned_session.add(attempt_model)
                 try:
+                    await commit_leaf(owned_session)
                     await owned_session.commit()
                     await owned_session.refresh(attempt_model)
                 except Exception as exc:

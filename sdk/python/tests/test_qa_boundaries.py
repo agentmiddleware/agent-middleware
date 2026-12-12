@@ -21,7 +21,10 @@ def _client(handler) -> AgentMiddlewareClient:
     )
 
 
-@pytest.mark.parametrize("method", ["get_receipt", "verify_receipt", "get_evidence", "get_wallet"])
+@pytest.mark.parametrize(
+    "method",
+    ["get_receipt", "verify_receipt", "get_evidence", "get_wallet", "get_invocation_audit"],
+)
 @pytest.mark.parametrize("unsafe_id", ["../admin", "wallet/../admin", "a%2Fb", "a?b", " "])
 @pytest.mark.asyncio
 async def test_unsafe_identifier_is_rejected_before_io(method: str, unsafe_id: str) -> None:
@@ -42,7 +45,10 @@ async def test_unsafe_identifier_is_rejected_before_io(method: str, unsafe_id: s
     [("name", " "), ("wallet_id", " "), ("permit_id", " ")],
 )
 @pytest.mark.asyncio
-async def test_blank_invoke_binding_is_rejected_before_io(field: str, value: str) -> None:
+@pytest.mark.parametrize("method", ["invoke_tool", "preflight_tool"])
+async def test_blank_invoke_binding_is_rejected_before_io(
+    field: str, value: str, method: str
+) -> None:
     seen: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -58,7 +64,7 @@ async def test_blank_invoke_binding_is_rejected_before_io(field: str, value: str
     arguments[field] = value
     async with _client(handler) as client:
         with pytest.raises(ValueError, match="must not be blank"):
-            await client.invoke_tool(arguments.pop("name"), {}, **arguments)
+            await getattr(client, method)(arguments.pop("name"), {}, **arguments)
     assert seen == []
 
 

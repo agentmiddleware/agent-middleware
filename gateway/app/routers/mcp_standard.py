@@ -77,6 +77,7 @@ from typing import Any
 import anyio
 import mcp.types as mcp_types
 from anyio.abc import TaskStatus
+from app.middleware.refusal_audit import note_refusal
 from fastapi import APIRouter, Depends, HTTPException, Request
 from mcp.server.lowlevel import Server
 from mcp.server.streamable_http import StreamableHTTPServerTransport
@@ -90,6 +91,7 @@ from app.core.auth import AuthContext, get_auth_context
 from app.core.browser_origin import validate_browser_origin
 from app.services.audit_chain import AuditChainContendedError
 from app.services.receipts import ReceiptWriteContendedError
+from app.services.tool_diagnostics import diagnostics_requested, invocation_diagnostics
 from app.services.signing_keys import (
     SigningKeyUnavailableError,
     get_signing_key_service,
@@ -117,6 +119,7 @@ from app.routers.mcp import (
     _handle_tools_call,
     _handle_tools_list,
     _header_idempotency_key_sources,
+    _intent_header,
     _internal_error,
     _json_nesting_depth_exceeds,
     _loads_strict_json,
@@ -771,6 +774,7 @@ async def _governed_tools_call(
     client_idempotency_key: str | None,
     request_id: str | None,
     permit_id: str | None = None,
+    intent_header: str | None = None,
 ) -> dict[str, Any]:
     """Auto-mint the permit, then run the single governed invoke pipeline."""
     if not tool_name:
@@ -782,6 +786,13 @@ async def _governed_tools_call(
             "wallet_scoped_key_required: this endpoint mints permits from the "
             "caller's wallet; authenticate with a wallet-scoped API key",
         )
+
+    if not permit_id and (
+        tool_name in get_settings().MCP_INTENT_POLICIES or intent_header is not None
+    ):
+        # A signed grant must name an existing permit. Never auto-mint one.
+        reason = "intent_required" if not intent_header else "intent_binding_mismatch"
+        raise _mcp_error(-32003, reason, {"reason_code": reason})
 
     # Flag-gated local tools register lazily; a fresh gateway must not
     # require a prior tools/list before they resolve here.
@@ -907,6 +918,7 @@ async def _governed_tools_call(
             request_id=request_id,
             idempotency_key=idempotency_key,
             request_payload=request_payload,
+            intent_header=intent_header,
         )
         if auto_minted and auth.tenant == "demo":
             result["permit_id"] = permit_id
@@ -1062,18 +1074,21 @@ def _build_standard_mcp_server() -> Server:
             raise _mcp_error(-32603, "auth_context_missing")
 
         request_id = str(ctx.request_id) if ctx.request_id is not None else None
+        permit_id = None
         try:
             # Validated before anything is minted or metered: a present-but-
             # unusable key is refused here, and only a truly absent key
             # proceeds to the generated-key path inside _governed_tools_call.
             client_key = _client_idempotency_key(http_request, req.params)
+            permit_id = _action_permit_reference(req.params)
 
             result = await _governed_tools_call(
                 auth=auth,
                 tool_name=req.params.name,
                 arguments=req.params.arguments or {},
                 client_idempotency_key=client_key,
-                permit_id=_action_permit_reference(req.params),
+                intent_header=_intent_header(http_request),
+                permit_id=permit_id,
                 request_id=request_id,
             )
 
@@ -1083,10 +1098,28 @@ def _build_standard_mcp_server() -> Server:
                 meta = dict(payload.get("_meta") or {})
                 meta[_RECEIPT_META_KEY] = receipt
                 payload["_meta"] = meta
+            if diagnostics_requested(http_request):
+                payload.setdefault("_meta", {})[
+                    "io.agentmiddleware/diagnostics"
+                ] = await invocation_diagnostics(
+                    auth, tool=req.params.name, permit_id=permit_id, data=payload
+                )
             return mcp_types.ServerResult(
                 mcp_types.CallToolResult.model_validate(payload)
             )
-        except McpError:
+        except McpError as exc:
+            if exc.error.code != -32603:
+                note_refusal()
+            if diagnostics_requested(http_request):
+                data = dict(exc.error.data or {})
+                data["diagnostics"] = await invocation_diagnostics(
+                    auth,
+                    tool=req.params.name,
+                    permit_id=permit_id,
+                    data=data,
+                    message=exc.error.message,
+                )
+                raise _mcp_error(exc.error.code, exc.error.message, data) from exc
             raise
         except Exception as e:
             # The SDK reports any other exception that escapes a handler as
@@ -1204,6 +1237,7 @@ class _SdkTransportResponse(Response):
                 },
                 status_code=200,
             )
+            note_refusal()
             await error_response(scope, receive, send)
             return
 
@@ -1218,7 +1252,7 @@ class _SdkTransportResponse(Response):
         try:
             parsed = _loads_strict_json(bytes(body))
         except json.JSONDecodeError:
-            pass
+            note_refusal()
         except UnicodeDecodeError:
             refusal = (400, -32700, "Parse error: request body is not valid UTF-8")
         except ValueError as exc:
@@ -1236,6 +1270,7 @@ class _SdkTransportResponse(Response):
                 },
                 status_code=status_code,
             )
+            note_refusal()
             await error_response(scope, receive, send)
             return
 

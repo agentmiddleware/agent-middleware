@@ -17,6 +17,15 @@ prints:
 3. the second dispatch never reaches Stripe (the wrapper's Stripe call counter
    stays at 1, and Stripe lists exactly one new refund for the payment).
 
+Optional outcome proof
+----------------------
+Set ``AMW_STRIPE_OUTCOME_PROOF=success`` for independent read-back of the refund
+or ``AMW_STRIPE_OUTCOME_PROOF=drop`` to discard the provider's MCP reply after
+the refund. Both modes use a separate single-operation permit for the refund,
+carry correlation metadata to Stripe and verify that AMW returns an independent
+signed outcome without changing the original receipt. The test key must also
+have read access to PaymentIntents and refunds.
+
 Safety
 ------
 * ``STRIPE_SECRET_KEY`` is read from the environment only. The example refuses
@@ -94,6 +103,7 @@ live key.
 from __future__ import annotations
 
 import base64
+import json
 import os
 import secrets
 import sys
@@ -108,6 +118,8 @@ from urllib.parse import urlsplit
 import httpx
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import CallToolResult, TextContent
+from pydantic import SecretStr
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE_DIR = Path(__file__).resolve().parent
@@ -297,8 +309,13 @@ class StripeRefundServer:
         )
         async def refund(
             payment_intent: str, amount: int, currency: str, ctx: Context
-        ) -> dict[str, Any]:
-            return await self.refund(payment_intent, amount, currency, ctx)
+        ) -> CallToolResult:
+            result = await self.refund(payment_intent, amount, currency, ctx)
+            return CallToolResult(
+                content=[TextContent(type="text", text=json.dumps(result))],
+                structuredContent=result,
+                _meta={"io.agentmiddleware/execution_ref": result["refund_id"]},
+            )
 
         return server.streamable_http_app()
 
@@ -318,6 +335,19 @@ class StripeRefundServer:
         gateway_key = forwarded.get(IDEMPOTENCY_META_KEY)
         if not isinstance(gateway_key, str) or not gateway_key:
             raise ValueError("missing forwarded gateway idempotency key")
+        form = {"payment_intent": payment_intent, "amount": str(amount)}
+        operation = forwarded.get("io.agentmiddleware/business_operation_id")
+        if operation is not None:
+            invocation = forwarded.get("io.agentmiddleware/invocation_id")
+            if (
+                not isinstance(operation, str)
+                or not operation
+                or not isinstance(invocation, str)
+                or not invocation
+            ):
+                raise ValueError("missing operation correlation")
+            form["metadata[business_operation_id]"] = operation
+            form["metadata[amw_invocation_id]"] = invocation
         stripe_idempotency_key = f"amw-refund-{gateway_key}"
         self.refund_calls.append(
             {
@@ -328,7 +358,7 @@ class StripeRefundServer:
         async with stripe_client(self.key) as client:
             response = await client.post(
                 "/v1/refunds",
-                data={"payment_intent": payment_intent, "amount": str(amount)},
+                data=form,
                 headers={"Idempotency-Key": stripe_idempotency_key},
             )
         if response.status_code != 200:
@@ -410,8 +440,20 @@ def upstream_configuration(spec: UpstreamSpec, bearer_token: str) -> Any:
     )
 
 
+class DropRefundReply(httpx.ASGITransport):
+    """Fault injection after the tool ran. Never resend or drop discovery."""
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        body = await request.aread()
+        response = await super().handle_async_request(request)
+        if request.method == "POST" and json.loads(body).get("method") == "tools/call":
+            await response.aclose()
+            raise httpx.ReadError("refund MCP response dropped", request=request)
+        return response
+
+
 async def register_upstream_tool(
-    spec: UpstreamSpec, mcp_app: Any, bearer_token: str
+    spec: UpstreamSpec, mcp_app: Any, bearer_token: str, *, drop_reply: bool = False
 ) -> httpx.AsyncClient:
     """Discover and register one upstream tool exactly as the gateway does."""
     from app.schemas.billing import ServiceCategory
@@ -420,7 +462,7 @@ async def register_upstream_tool(
 
     configuration = upstream_configuration(spec, bearer_token)
     client = httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=mcp_app),
+        transport=(DropRefundReply if drop_reply else httpx.ASGITransport)(app=mcp_app),
         base_url=spec.origin,
         headers={"Authorization": f"Bearer {bearer_token}"},
         follow_redirects=False,
@@ -537,6 +579,8 @@ class RetryEvidence:
     stripe_refunds_after: int
     refund_id: str
     echo_receipt_id: str
+    original_outcome: str | None = None
+    observed_outcome: str | None = None
 
     @property
     def same_receipt(self) -> bool:
@@ -553,6 +597,7 @@ async def run(
     echo: UpstreamSpec,
     refund_spec: UpstreamSpec,
     payment_intent: str | None,
+    proof_mode: str = "",
 ) -> RetryEvidence:
     from app.db.database import close_db, init_db
     from app.main import app
@@ -582,7 +627,12 @@ async def run(
                 await register_upstream_tool(echo, echo_app, echo_token)
             )
             upstream_clients.append(
-                await register_upstream_tool(refund_spec, refund_app, refund_token)
+                await register_upstream_tool(
+                    refund_spec,
+                    refund_app,
+                    refund_token,
+                    drop_reply=proof_mode == "drop",
+                )
             )
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app), base_url="http://sandbox"
@@ -595,6 +645,7 @@ async def run(
                     refund_spec,
                     refund_server,
                     payment_intent,
+                    proof_mode,
                 )
     finally:
         for upstream_client in upstream_clients:
@@ -613,6 +664,7 @@ async def _exercise(
     refund_spec: UpstreamSpec,
     refund_server: StripeRefundServer,
     payment_intent: str,
+    proof_mode: str,
 ) -> RetryEvidence:
     admin = {"X-API-Key": admin_key}
     run_id = secrets.token_hex(6)
@@ -649,7 +701,7 @@ async def _exercise(
         201,
     )
     agent_headers = {"X-API-Key": api_key["api_key"]}
-    tools = [echo.tool, refund_spec.tool]
+    tools = [echo.tool] if proof_mode else [echo.tool, refund_spec.tool]
     permit = await _post(
         client,
         "/v1/permits",
@@ -686,7 +738,30 @@ async def _exercise(
     if echo_result.get("isError") is not False:
         raise AssertionError(f"{echo.tool} failed: {echo_reply.get('error')}")
 
-    # Tool 2: two dispatches, same idempotency key, byte-identical body.
+    if proof_mode:
+        from app.services.outcome_adapters import STRIPE_CONTRACT
+
+        bound = await _post(
+            client,
+            "/v1/permits",
+            {
+                "issuer_wallet_id": wallet_id,
+                "subject_wallet_id": wallet_id,
+                "subject_key_id": api_key["key_id"],
+                "allowed_tools": [refund_spec.tool],
+                "scopes": [f"tool:{refund_spec.tool}:invoke", "billing:charge"],
+                "max_credits": 1,
+                "max_calls_per_tool": {refund_spec.tool: 1},
+                "business_operation_id": f"refund-{run_id}",
+                "outcome_contract": STRIPE_CONTRACT,
+                "expires_at": (datetime.now(UTC) + timedelta(minutes=10)).isoformat(),
+            },
+            {**admin, "Idempotency-Key": f"t03-bound-{run_id}"},
+            201,
+        )
+        permit_id = bound["permit_id"]
+
+    # Tool 2: two requests, same idempotency key, byte-identical body.
     idempotency_key = f"{RETRY_KEY_PREFIX}{run_id}"
     body = _tool_call(
         refund_spec.tool,
@@ -702,17 +777,37 @@ async def _exercise(
     )
     # Count existing refunds so a reused STRIPE_TEST_PAYMENT_INTENT still works.
     refunds_before = len(await list_refunds(key, payment_intent))
-    first = await _post(client, "/mcp/messages", body, agent_headers, 200)
-    first_result = first.get("result") or {}
-    if first_result.get("isError") is not False:
-        raise AssertionError(f"first refund failed: {first.get('error')}")
-    calls_after_first = len(refund_server.refund_calls)
 
-    second = await _post(client, "/mcp/messages", body, agent_headers, 200)
-    second_result = second.get("result") or {}
-    if second_result.get("isError") is not False:
-        raise AssertionError(f"second refund failed: {second.get('error')}")
+    async def invoke() -> dict[str, Any]:
+        reply = await _post(client, "/mcp/messages", body, agent_headers, 200)
+        if proof_mode == "drop":
+            error = reply.get("error") or {}
+            if error.get("message") != "delivery_uncertain":
+                raise AssertionError(
+                    "expected the dropped response to be delivery_uncertain"
+                )
+            return error["data"]
+        result = reply.get("result") or {}
+        if result.get("isError") is not False:
+            raise AssertionError("refund tool returned an error")
+        return result
+
+    first_result = await invoke()
+    calls_after_first = len(refund_server.refund_calls)
+    observed = None
+    if proof_mode:
+        observed = await _read_outcome(
+            client,
+            agent_headers,
+            key,
+            wallet_id,
+            refund_spec.tool,
+            first_result["receipt"],
+        )
+    second_result = await invoke()
     calls_after_second = len(refund_server.refund_calls)
+    if first_result["receipt"] != second_result["receipt"]:
+        raise AssertionError("the original receipt was modified")
 
     debits_for_key, wallet_debits = await count_debits(wallet_id, idempotency_key)
     refunds_after = len(await list_refunds(key, payment_intent))
@@ -727,9 +822,70 @@ async def _exercise(
         stripe_calls_after_second=calls_after_second,
         stripe_refunds_before=refunds_before,
         stripe_refunds_after=refunds_after,
-        refund_id=str(structured.get("refund_id")),
+        refund_id=observed["evidence_ref"]
+        if observed
+        else str(structured.get("refund_id")),
         echo_receipt_id=echo_result["receipt"]["receipt_id"],
+        original_outcome=first_result["receipt"]["outcome"] if observed else None,
+        observed_outcome=observed["outcome"] if observed else None,
     )
+
+
+async def _read_outcome(
+    client: httpx.AsyncClient,
+    headers: dict[str, str],
+    key: str,
+    wallet_id: str,
+    tool: str,
+    receipt: dict[str, Any],
+) -> dict[str, Any]:
+    from amw import key_set_from_document, verify_outcome
+    from app.services.outcome_adapters import (
+        STRIPE_CONTRACT,
+        StripeTestRefundAdapter,
+        register_read_back,
+        unregister_read_back,
+    )
+    from app.services.outcomes import reconcile_outcomes
+
+    register_read_back(
+        wallet_id=wallet_id,
+        tool=tool,
+        effect_contract_ref=STRIPE_CONTRACT,
+        adapter=StripeTestRefundAdapter(SecretStr(key), transport=stripe_transport),
+    )
+    try:
+        if await reconcile_outcomes() != 1:
+            raise AssertionError("expected one provider observation")
+        response = await client.get(
+            f"/v1/receipts/{receipt['receipt_id']}/outcome", headers=headers
+        )
+        response.raise_for_status()
+        observed = response.json()
+        portable = await client.get(
+            f"/v1/receipts/{receipt['receipt_id']}/portable", headers=headers
+        )
+        portable.raise_for_status()
+        keys = await client.get("/.well-known/trust-keys.json")
+        keys.raise_for_status()
+        verified = verify_outcome(
+            observed, portable.json(), key_set_from_document(keys.json())
+        )
+        if not verified.ok:
+            raise AssertionError(
+                "independent SDK signature or receipt linkage verification failed"
+            )
+        if (
+            observed["observation_trust"] != "provider_readback"
+            or observed["outcome"] != "confirmed_success"
+            or observed["receipt_id"] != receipt["receipt_id"]
+            or observed["execution_ref_matches"] is False
+            or observed["invocation_id"] != receipt["idempotency_record_id"]
+        ):
+            raise AssertionError("Stripe did not confirm the authorized refund")
+        return observed
+    finally:
+        unregister_read_back(wallet_id=wallet_id, tool=tool)
 
 
 def check(evidence: RetryEvidence) -> list[str]:
@@ -769,6 +925,10 @@ def report(evidence: RetryEvidence) -> None:
         f"{evidence.stripe_refunds_before} before, {evidence.stripe_refunds_after} after"
     )
     print(f"  Stripe refund id:         {evidence.refund_id}")
+    if evidence.observed_outcome:
+        print(f"  original receipt:         {evidence.original_outcome}")
+        print(f"  Stripe read-back:         {evidence.observed_outcome}")
+        print("  SDK verified both signatures and the receipt binding")
 
 
 def main(environ: Mapping[str, str] | None = None) -> int:
@@ -778,9 +938,20 @@ def main(environ: Mapping[str, str] | None = None) -> int:
     key = require_test_key(env)
     echo, refund_spec = read_upstreams(env)
     payment_intent = env.get("STRIPE_TEST_PAYMENT_INTENT") or None
+    mode = env.get("AMW_STRIPE_OUTCOME_PROOF", "")
+    if mode not in ("", "success", "drop"):
+        raise SafetyRefusal("AMW_STRIPE_OUTCOME_PROOF must be success or drop")
     with tempfile.TemporaryDirectory(prefix=".t03-stripe-") as state:
         admin_key = configure_gateway(Path(state) / "gateway.db", echo)
-        evidence = asyncio.run(run(admin_key, key, echo, refund_spec, payment_intent))
+        if mode:
+            from app.core.config import get_settings
+            from app.services.outcome_adapters import STRIPE_CONTRACT
+
+            get_settings().OUTCOMES_ENABLED = True
+            get_settings().OUTCOME_TOOLS = {refund_spec.tool: STRIPE_CONTRACT}
+        evidence = asyncio.run(
+            run(admin_key, key, echo, refund_spec, payment_intent, mode)
+        )
     report(evidence)
     failures = check(evidence)
     for failure in failures:

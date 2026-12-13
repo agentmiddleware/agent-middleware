@@ -40,9 +40,11 @@ message. If the key is set but `e2b` is missing, it also exits 2 before any
 sandbox is created. The key is read only from the environment and is never
 printed. Use e2b 2.x: `Sandbox.create` is not available in 1.0.0.
 
-The payload uploaded to each sandbox excludes local secrets, databases, and
-virtualenvs (`.env*`, `*.pem`, `*.key`, `*.db`, `.venv*`, and similar), matching
-`.gitignore`.
+The payload uploaded to each sandbox contains only files committed at HEAD, so
+untracked local files and local edits never leave the machine. The runner needs git and a git
+checkout, and exits 2 without one. On top of that, any path component that
+matches a secret, database or virtualenv pattern (`.env*` including
+`.env.example`, `*.pem`, `*.key`, `*.db`, `.venv*`, and similar) is excluded.
 
 Useful flags:
 

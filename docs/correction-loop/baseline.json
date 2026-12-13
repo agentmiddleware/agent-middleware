@@ -128,13 +128,13 @@
       "gateway/docs/invariant-attack-report.md": 46,
       "gateway/docs/key-management.md": 13,
       "gateway/docs/mcp-tool-metadata-spec.md": 5,
-      "gateway/docs/owasp-agentic-top10-mapping.md": 28,
+      "gateway/docs/owasp-agentic-top10-mapping.md": 27,
       "gateway/docs/partner-api-key-bootstrap.md": 6,
       "gateway/docs/partner-first-tool-runbook.md": 5,
       "gateway/docs/permit-requests.md": 9,
       "gateway/docs/quickstart.md": 36,
       "gateway/docs/related-work.md": 6,
-      "gateway/docs/security-review-kit.md": 17,
+      "gateway/docs/security-review-kit.md": 16,
       "gateway/docs/settlement-rails.md": 36,
       "gateway/docs/signed-quotes.md": 5,
       "gateway/docs/static-dev-api-keys.md": 9,
@@ -174,12 +174,14 @@
     "AMW002": {},
     "AMW003": {
       "examples/dry_run_example.py": 1,
+      "examples/tests/test_permit_stripe_refund_retry.py": 1,
       "gateway/app/core/api_key_usage.py": 1,
       "gateway/app/core/auth.py": 2,
       "gateway/app/core/blob.py": 1,
       "gateway/app/core/durable_state.py": 1,
       "gateway/app/core/product_analytics.py": 4,
       "gateway/app/core/rate_limiter.py": 3,
+      "gateway/app/db/__init__.py": 1,
       "gateway/app/db/database.py": 9,
       "gateway/app/replay/policy_replay.py": 6,
       "gateway/app/routers/demo_keys.py": 1,
@@ -253,6 +255,7 @@
       "gateway/tests/test_cross_tenant_refusal_replay.py": 5,
       "gateway/tests/test_dns_rebinding_pinning.py": 1,
       "gateway/tests/test_duplicate_guard_postgres_concurrency.py": 1,
+      "gateway/tests/test_effect_free_denials.py": 3,
       "gateway/tests/test_examples_smoke.py": 2,
       "gateway/tests/test_failure_lab_diagnostic.py": 1,
       "gateway/tests/test_failure_lab_target_fuse.py": 1,
@@ -324,8 +327,8 @@
     }
   },
   "totals": {
-    "AMW001": 1018,
+    "AMW001": 1016,
     "AMW002": 0,
-    "AMW003": 408
+    "AMW003": 413
   }
 }

@@ -157,3 +157,4 @@ The log is built from this repository's public pull requests: `REVIEW: FAIL` ver
 - The feature map is as current as `gateway/docs/openapi.json`. Its Auth column repeats what that document declares. A route marked `not declared` may still check a credential in code.
 - The retroactive run names any open pull request whose head commit it could not read. Its tables do not cover those.
 - The revert metric counts commits on main whose subject starts with "Revert".
+- `retro.md`, `report.md` and the counts quoted in this document are dated snapshots, taken on 2026-12-12 with main at `bdd480947b77`. `baseline.json` and `feature-map.md` follow the tree, so their totals can differ. When main was merged in at `ecae115896ad`, the baseline held 1,016 dashes and 413 suppression comments: that commit removed 2 dashes and added 5 suppression comments.

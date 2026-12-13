@@ -33,6 +33,33 @@ FORBIDDEN_IMPORTERS = (
 FORBIDDEN_MODULE_PREFIX = "app.routers"
 
 
+def _package_parts_for_file(rel: str) -> list[str] | None:
+    """Map gateway/app/services/foo.py -> ['app', 'services']."""
+    path = Path(rel)
+    if path.parts[:1] != ("gateway",) or len(path.parts) < 3:
+        return None
+    # Drop gateway/ prefix and the module filename.
+    return list(path.with_suffix("").parts[1:-1])
+
+
+def _resolve_from_import(rel: str, module: str | None, level: int) -> str | None:
+    """Resolve ImportFrom to an absolute module path (PEP 328)."""
+    if level == 0:
+        return module
+    pkg_parts = _package_parts_for_file(rel)
+    if pkg_parts is None:
+        return module
+    # level 1 = current package; level 2 = parent; etc.
+    up = level - 1
+    if up > len(pkg_parts):
+        parent: list[str] = []
+    else:
+        parent = pkg_parts[: len(pkg_parts) - up]
+    if module:
+        return ".".join([*parent, *module.split(".")])
+    return ".".join(parent) if parent else None
+
+
 def _is_forbidden_import(module: str | None, name: str | None = None) -> bool:
     if module and (
         module == FORBIDDEN_MODULE_PREFIX
@@ -66,28 +93,28 @@ def _file_violations(path: Path, rel: str) -> list[Violation]:
                         )
                     )
         elif isinstance(node, ast.ImportFrom):
-            module = node.module
-            if module and _is_forbidden_import(module):
+            resolved = _resolve_from_import(rel, node.module, node.level)
+            if resolved and _is_forbidden_import(resolved):
                 found.append(
                     Violation(
                         rule_id=RULE_ID,
                         path=rel,
                         line=getattr(node, "lineno", None),
-                        message=f"{rel}:{node.lineno}: from {module} import ...",
+                        message=f"{rel}:{node.lineno}: from {resolved} import ...",
                         root_cause=ROOT_CAUSE,
                         fix=FIX,
                     )
                 )
                 continue
             for alias in node.names:
-                if _is_forbidden_import(module, alias.name):
+                if _is_forbidden_import(resolved, alias.name):
                     found.append(
                         Violation(
                             rule_id=RULE_ID,
                             path=rel,
                             line=getattr(node, "lineno", None),
                             message=(
-                                f"{rel}:{node.lineno}: from {module or '...'} "
+                                f"{rel}:{node.lineno}: from {resolved or '...'} "
                                 f"import {alias.name}"
                             ),
                             root_cause=ROOT_CAUSE,

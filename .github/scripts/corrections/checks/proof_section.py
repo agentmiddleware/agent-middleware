@@ -38,10 +38,13 @@ AGENT_TITLE_RE = re.compile(
     r"\[(cursor|claude|codex|grok|muse|kimi)\]",
     re.IGNORECASE,
 )
-PLACEHOLDER_RE = re.compile(
-    r"(<!--.*-->|^\s*TODO\s*$|^\s*\.\.\.\s*$|^\s*TBD\s*$)",
-    re.IGNORECASE | re.MULTILINE,
+# Multiline HTML comments (the PR template uses a multi-line <!-- ... -->).
+HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+# Template / boilerplate that is not real proof.
+PLACEHOLDER_LINE_RE = re.compile(
+    r"(?im)^\s*(?:TODO|TBD|\.\.\.|#\s*paste command output here)\s*$"
 )
+EMPTY_FENCE_RE = re.compile(r"```[\w+-]*\s*```", re.DOTALL)
 
 
 def _extract_proof_section(body: str) -> str | None:
@@ -57,7 +60,11 @@ def _extract_proof_section(body: str) -> str | None:
 def _proof_is_empty(section: str | None) -> bool:
     if section is None:
         return True
-    cleaned = PLACEHOLDER_RE.sub("", section)
+    cleaned = HTML_COMMENT_RE.sub("", section)
+    cleaned = PLACEHOLDER_LINE_RE.sub("", cleaned)
+    cleaned = EMPTY_FENCE_RE.sub("", cleaned)
+    # Drop leftover fence markers after placeholder stripping.
+    cleaned = re.sub(r"```+", "", cleaned)
     return cleaned.strip() == ""
 
 

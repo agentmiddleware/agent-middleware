@@ -103,6 +103,19 @@ class LayerBoundaryTests(unittest.TestCase):
             self.assertEqual(len(hits), 1)
             self.assertEqual(hits[0].rule_id, "amw-layer-boundary")
 
+    def test_flags_relative_router_import(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            services = root / "gateway" / "app" / "services"
+            services.mkdir(parents=True)
+            (services / "demo_tenant.py").write_text(
+                "from ..routers.mcp_standard import _auto_permit_ttl_seconds\n",
+                encoding="utf-8",
+            )
+            hits = layer_boundary.find_violations(root)
+            self.assertEqual(len(hits), 1)
+            self.assertIn("app.routers.mcp_standard", hits[0].message)
+
     def test_allows_clean_services(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -119,6 +132,22 @@ class ProofSectionTests(unittest.TestCase):
         os.environ["AMW_PR_BRANCH"] = "cursor/demo-d66d"
         os.environ["AMW_PR_TITLE"] = "demo"
         os.environ["AMW_PR_BODY"] = "## Summary\n\nHi\n\n## Proof\n\n\n"
+        try:
+            hits = proof_section.find_violations(Path("."))
+            self.assertEqual(len(hits), 1)
+            self.assertIn("empty", hits[0].message)
+        finally:
+            for key in ("AMW_PR_BRANCH", "AMW_PR_TITLE", "AMW_PR_BODY"):
+                os.environ.pop(key, None)
+
+    def test_flags_unchanged_pr_template_proof(self) -> None:
+        root = Path(__file__).resolve().parents[4]
+        template = (root / ".github" / "PULL_REQUEST_TEMPLATE.md").read_text(
+            encoding="utf-8"
+        )
+        os.environ["AMW_PR_BRANCH"] = "cursor/demo-d66d"
+        os.environ["AMW_PR_TITLE"] = "demo"
+        os.environ["AMW_PR_BODY"] = template
         try:
             hits = proof_section.find_violations(Path("."))
             self.assertEqual(len(hits), 1)

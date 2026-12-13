@@ -57,7 +57,8 @@ def main(argv: list[str] | None = None) -> int:
                 "Tree baseline is always 0; the check runs against the PR body in CI."
             ),
             "amw-layer-boundary": (
-                "Expected 0 today: services/ and db/ do not import app.routers."
+                "Includes relative imports such as "
+                "gateway/app/services/demo_tenant.py -> app.routers.*"
             ),
         },
     }

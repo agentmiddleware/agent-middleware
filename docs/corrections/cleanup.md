@@ -8,9 +8,11 @@ Baselines: [`baselines.json`](baselines.json).
 
 ## Proposed cleanup order
 
-1. **`amw-layer-boundary` (baseline 0)**  
-   No cleanup needed. Keep the warn-only check so a future inversion fails loudly.
-   Flip to required first once the owner agrees (cheapest win).
+1. **`amw-layer-boundary` (baseline 1)**  
+   Move `_auto_permit_ttl_seconds` (or the shared helper) out of
+   `gateway/app/routers/mcp_standard.py` into `app.services` / `app.core`, then
+   change `gateway/app/services/demo_tenant.py` to import from that module.
+   After that hit is gone, re-baseline to 0 and flip to required (cheapest win).
 
 2. **`amw-proof-section` (baseline 0 for the tree)**  
    No tree cleanup. Adoption is process: agents fill the PR template Proof section.

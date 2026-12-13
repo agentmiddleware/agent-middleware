@@ -349,15 +349,13 @@ def _copy_asset(relative_path: str, output: Path) -> None:
     source = SITE_ROOT / relative_path
     destination = output / relative_path
     if source.is_dir():
-        # Withhold the operator note only. A blanket "*.md" would also silently
-        # drop Markdown from .well-known or proof if either ever gained one, and
-        # it would strip fonts/OFL.txt's neighbours; the license itself is
-        # plain text precisely so it stays published.
+        # Exclude operator notes and local Python caches. Keep the verifier
+        # source, public Markdown files and font licenses in the download.
         shutil.copytree(
             source,
             destination,
             dirs_exist_ok=True,
-            ignore=shutil.ignore_patterns("README.md"),
+            ignore=shutil.ignore_patterns("README.md", "__pycache__", "*.pyc", "*.pyo"),
         )
         return
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -690,23 +688,35 @@ def render_latency_line(transcript: dict) -> str:
     return f'<p class="console-latency">{html.escape(text)}</p>'
 
 
-def published_receipt_issued_date() -> str:
-    """Return the ISO date the published sample receipt was issued.
+def published_receipt_fields() -> tuple[str, dict[str, str]]:
+    """Render the sample from signing_input even if the proof script never runs.
 
-    Read from ``created_at`` inside the receipt's signed ``signing_input``, so
-    the "historical sample" sentence on the pages names the date the bundle
-    itself attests to. A receipt without a parseable issue date is a launch
-    error: the page would otherwise have to guess.
+    Use the same claims as proof.js. Only the offline verifier gives a verdict.
     """
     try:
         bundle = json.loads(LIVE_RECEIPT.read_text(encoding="utf-8"))
-        created_at = json.loads(bundle["signing_input"])["created_at"]
-        issued = datetime.fromisoformat(str(created_at))
+        claims = json.loads(bundle["signing_input"])
+        issued = datetime.fromisoformat(str(claims["created_at"]))
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise LaunchConfigurationError(
             f"site/proof/receipt.json has no readable created_at: {exc}"
         ) from exc
-    return issued.date().isoformat()
+    fields = {}
+    for name in (
+        "receipt_id",
+        "tool",
+        "outcome",
+        "credits_charged",
+        "permit_id",
+        "idempotency_record_id",
+        "created_at",
+        "kid",
+    ):
+        value = claims.get(name)
+        fields[f"@@PROOF_CLAIM_{name.upper()}@@"] = (
+            html.escape(str(value)) if value is not None else "not signed"
+        )
+    return issued.date().isoformat(), fields
 
 
 def _console_output(text: str) -> str:
@@ -924,6 +934,10 @@ def render_site(output: Path, environment: dict[str, str]) -> None:
         raise LaunchConfigurationError(
             "missing required public assets: " + ", ".join(sorted(missing_assets))
         )
+    issued_date, proof_fields = published_receipt_fields()
+    markup_replacements[PROOF_RECEIPT_ISSUED_TOKEN] = issued_date
+    text_replacements[PROOF_RECEIPT_ISSUED_TOKEN] = issued_date
+    markup_replacements.update(proof_fields)
     _require_declared_fonts()
     partials = {
         token: (SITE_ROOT / path).read_text(encoding="utf-8").strip()
@@ -1008,10 +1022,6 @@ def render_site(output: Path, environment: dict[str, str]) -> None:
                 "",
                 rendered,
                 flags=re.MULTILINE,
-            )
-        if PROOF_RECEIPT_ISSUED_TOKEN in rendered:
-            rendered = rendered.replace(
-                PROOF_RECEIPT_ISSUED_TOKEN, published_receipt_issued_date()
             )
         if relative_path.endswith(".html"):
             rendered = render_booking_blocks(rendered, configured=with_booking)

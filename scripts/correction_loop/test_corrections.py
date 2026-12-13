@@ -228,6 +228,46 @@ class ThreadTests(unittest.TestCase):
         )
 
 
+class RuleFileTests(unittest.TestCase):
+    def test_a_written_rule_is_logged_and_a_loop_instruction_is_not(self) -> None:
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+
+            def git(*args: str) -> None:
+                subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        str(root),
+                        "-c",
+                        "user.name=Test",
+                        "-c",
+                        "user.email=test@example.com",
+                        "-c",
+                        "commit.gpgsign=false",
+                        *args,
+                    ],
+                    capture_output=True,
+                    check=True,
+                )
+
+            git("init", "-q", "-b", "main")
+            (root / "AGENTS.md").write_text(
+                "# Guide\n\n"
+                "- Do not force push.\n"
+                "- Before you open a pull request, run "
+                "`python3 scripts/correction_loop/checks.py --base origin/main`.\n"
+            )
+            git("add", "-A")
+            git("commit", "-q", "-m", "Add the guide")
+            rows = corrections.rule_file_rows(root, REPO, corrections.load_patterns())
+        self.assertEqual([row["wrong"] for row in rows], ["Do not force push."])
+        self.assertEqual(
+            (rows[0]["source"], rows[0]["pattern"], rows[0]["pr"]),
+            ("rule_file", "force-push-or-admin-merge", None),
+        )
+
+
 class LogTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = TemporaryDirectory()
@@ -343,6 +383,71 @@ class LogTests(unittest.TestCase):
         code, output = self.run_main(*args, "--pattern", "no-such-pattern")
         self.assertEqual(code, 2)
         self.assertIn("Unknown pattern", output)
+
+    def test_the_same_correction_on_two_pull_requests_is_logged_twice(self) -> None:
+        def add(pr: str, agent: str = "codex", repo: str = REPO) -> tuple[int, str]:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                code = corrections.main(
+                    [
+                        "--root",
+                        str(self.folder),
+                        "--repo",
+                        repo,
+                        "add",
+                        "--agent",
+                        agent,
+                        "--pr",
+                        pr,
+                        "--date",
+                        "2026-11-05",
+                        "--wrong",
+                        "Used an em dash in the README",
+                        "--correction",
+                        "Rewrite the sentence",
+                    ]
+                )
+            return code, out.getvalue()
+
+        self.assertIn("repeated=False", add("123")[1])
+        code, output = add("124")
+        self.assertEqual(code, 0)
+        self.assertIn("repeated=True", output)
+        self.assertIn("Already logged", add("124")[1])
+        self.assertIn("Already logged", add("124", agent="Codex")[1])
+        self.assertNotIn("Already logged", add("124", repo="example/other")[1])
+        saved = [
+            json.loads(path.read_text())
+            for path in (self.folder / "manual").glob("*.json")
+        ]
+        self.assertEqual(
+            sorted((row["repo"], row["pr"]) for row in saved),
+            [("example/other", 124), (REPO, 123), (REPO, 124)],
+        )
+
+    def test_bot_findings_at_the_top_severities_are_high_signal(self) -> None:
+        for severity in ("critical", "p0", "p1", "high"):
+            with self.subTest(severity=severity):
+                self.assertEqual(
+                    corrections.signal_of("review_thread", severity), "high"
+                )
+        for severity in ("major", "p2", "medium", ""):
+            with self.subTest(severity=severity):
+                self.assertEqual(
+                    corrections.signal_of("review_thread", severity), "corroborating"
+                )
+
+    def test_an_unclassified_critical_finding_stays_in_the_log(self) -> None:
+        rows = corrections.finish(
+            [
+                self.row("critical", 1, None, severity="critical"),
+                self.row("p0", 2, None, severity="p0"),
+                self.row("major", 3, None, severity="major"),
+            ]
+        )
+        self.assertEqual(corrections.write_generated(self.folder, rows), 2)
+        kept = sorted(row["id"] for row in corrections.read_log(self.folder))
+        self.assertEqual(kept, ["critical", "p0"])
 
     def test_review_lists_each_pattern_with_its_pull_request_count(self) -> None:
         rows = corrections.finish(

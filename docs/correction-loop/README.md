@@ -137,7 +137,9 @@ Add a rule only for a candidate the maintainer approved.
 
 The log is built from this repository's public pull requests: `REVIEW: FAIL` verdicts, review threads from the review bots, and the rules written into `AGENTS.md` and `.cursor/BUGBOT.md`. It quotes one short line per correction and links to the source.
 
-- Verdicts and written rules are high signal. Bot findings are high signal only at P1, High or Critical severity. Other bot findings count as corroboration.
+- Verdicts and written rules are high signal. Bot findings are high signal only at P0, P1, High or Critical severity. Other bot findings count as corroboration.
+- A rule file line that tells agents how to run this loop's own scripts is an instruction, not a correction, so it is not logged.
+- A correction recorded by hand is identified by repository, pull request, date, agent and text. The same correction on a second pull request is a second entry.
 - Bot findings that match no pattern and are not high severity are counted in the metrics and left out of the file.
 - Patterns are matched by keyword. Read the linked review before you rely on a single row.
 - Every engine posts from one GitHub account. The agent is read from the `Author-Engine` line, the `author-engine` label, or the branch prefix. When none of these names an engine, the row says `unknown`.

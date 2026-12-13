@@ -44,9 +44,10 @@ REPORT_NAME = "report.md"
 PATTERNS_PATH = Path(__file__).with_name("patterns.json")
 DEFAULT_REPO = "agentmiddleware/agent-middleware"
 RULE_FILES = ("AGENTS.md", ".cursor/BUGBOT.md")
+OWN_SCRIPTS = "scripts/correction_loop/"
 REQUIRED_CHECKS = ("CI result", "gitleaks")
 CONVERTED = ("check", "existing-check")
-HIGH_SIGNAL_SEVERITIES = ("blocking", "p1", "high", "rule")
+HIGH_SIGNAL_SEVERITIES = ("blocking", "rule", "critical", "high", "p0", "p1")
 
 ENGINES = (
     "claude",
@@ -330,7 +331,11 @@ def rows_from_pr(pr: dict, repo: str, patterns: list[dict]) -> list[dict]:
 
 
 def rule_file_rows(root: Path, repo: str, patterns: list[dict]) -> list[dict]:
-    """Each prose rule added to an agent rule file is a correction that was written down."""
+    """Each prose rule added to an agent rule file is a correction that was written down.
+
+    A line that tells agents how to run this loop's own scripts is an instruction, not a
+    correction anyone gave, so it is left out.
+    """
     out = checks.git(
         root, "log", "--reverse", "-p", "--format=@@commit %H %cs", "--", *RULE_FILES
     )
@@ -342,6 +347,8 @@ def rule_file_rows(root: Path, repo: str, patterns: list[dict]) -> list[dict]:
         if not line.startswith("+- "):
             continue
         text = line[3:].strip()
+        if OWN_SCRIPTS in text:
+            continue
         key = re.sub(r"\W+", " ", text.lower())[:60]
         if key in seen:
             continue
@@ -771,12 +778,29 @@ def cmd_sync(args: argparse.Namespace) -> int:
     return 0
 
 
+def manual_digest(repo: str, pr: int | None, date: str, agent: str, wrong: str) -> str:
+    """Identity of a hand-logged correction.
+
+    The repository and pull request are part of it, so the same correction given on a
+    second pull request is a second entry and the pattern counts as repeated. Logging
+    the same correction on the same pull request again finds the entry already there.
+    """
+    parts = (
+        repo,
+        "" if pr is None else str(pr),
+        date,
+        agent.lower(),
+        squash(wrong, 200),
+    )
+    return hashlib.sha256("\x1f".join(parts).encode()).hexdigest()[:8]
+
+
 def cmd_add(args: argparse.Namespace) -> int:
     root = args.root.resolve()
     patterns = load_patterns()
     folder = log_dir(root)
     date = args.date or dt.date.today().isoformat()
-    digest = hashlib.sha256(f"{date}{args.agent}{args.wrong}".encode()).hexdigest()[:8]
+    digest = manual_digest(args.repo, args.pr, date, args.agent, args.wrong)
     known = {pattern["id"] for pattern in patterns}
     if args.pattern and args.pattern not in known:
         print(

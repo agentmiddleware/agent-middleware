@@ -28,8 +28,14 @@ FIX = (
     "messages instead of writing comments that justify skipping proof."
 )
 
-PROOF_HEADER_RE = re.compile(r"^##\s+Proof\s*$", re.IGNORECASE | re.MULTILINE)
-NEXT_HEADER_RE = re.compile(r"^##\s+", re.MULTILINE)
+PROOF_HEADER_RE = re.compile(r"^##\s+Proof\s*$", re.IGNORECASE)
+# Only end Proof at the known following PR-template sections (not arbitrary
+# ## subsections or ## lines that appear inside pasted output).
+PROOF_END_HEADER_RE = re.compile(
+    r"^##\s+(Risk and compatibility|Contributor checklist)\s*$",
+    re.IGNORECASE,
+)
+FENCE_OPEN_RE = re.compile(r"^(`{3,})(.*)$")
 AGENT_BRANCH_RE = re.compile(
     r"^(cursor|claude|codex|grok|amw|dependabot)/",
     re.IGNORECASE,
@@ -42,7 +48,11 @@ AGENT_TITLE_RE = re.compile(
 PLACEHOLDER_LINE_RE = re.compile(
     r"(?im)^\s*(?:TODO|TBD|\.\.\.|#\s*paste command output here)\s*$"
 )
-EMPTY_FENCE_RE = re.compile(r"```[\w+-]*\s*```", re.DOTALL)
+# Empty fenced block: optional whitespace before/after a language tag.
+EMPTY_FENCE_RE = re.compile(
+    r"```[^\n`]*\n?\s*```",
+    re.DOTALL,
+)
 
 
 def _strip_html_comments(text: str) -> str:
@@ -68,13 +78,35 @@ def _strip_html_comments(text: str) -> str:
 
 
 def _extract_proof_section(body: str) -> str | None:
-    match = PROOF_HEADER_RE.search(body)
-    if not match:
+    lines = body.splitlines(keepends=True)
+    start_idx: int | None = None
+    for i, line in enumerate(lines):
+        if PROOF_HEADER_RE.match(line.rstrip("\n")):
+            start_idx = i + 1
+            break
+    if start_idx is None:
         return None
-    start = match.end()
-    next_header = NEXT_HEADER_RE.search(body, start)
-    end = next_header.start() if next_header else len(body)
-    return body[start:end]
+
+    in_fence = False
+    fence_marker: str | None = None
+    end_idx = len(lines)
+    for i in range(start_idx, len(lines)):
+        raw = lines[i]
+        stripped = raw.rstrip("\n")
+        fence = FENCE_OPEN_RE.match(stripped)
+        if fence:
+            marker = fence.group(1)
+            if not in_fence:
+                in_fence = True
+                fence_marker = marker
+            elif fence_marker and stripped.startswith(fence_marker):
+                in_fence = False
+                fence_marker = None
+            continue
+        if not in_fence and PROOF_END_HEADER_RE.match(stripped):
+            end_idx = i
+            break
+    return "".join(lines[start_idx:end_idx])
 
 
 def _proof_is_empty(section: str | None) -> bool:

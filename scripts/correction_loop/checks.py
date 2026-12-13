@@ -11,6 +11,7 @@ Run from the repository root:
     python3 scripts/correction_loop/checks.py --rule AMW001
     python3 scripts/correction_loop/checks.py --count    # counts only
     python3 scripts/correction_loop/checks.py --update-baseline
+    python3 scripts/correction_loop/checks.py --base origin/main   # commit rules too
 
 Existing occurrences are recorded per file in docs/correction-loop/baseline.json.
 A file fails only when it holds more occurrences than its baseline, so a rule
@@ -700,6 +701,11 @@ def main(argv: list[str] | None = None) -> int:
         "--base", help="base ref for AMW004 and AMW005, for example origin/main"
     )
     parser.add_argument(
+        "--head",
+        default="HEAD",
+        help="last commit of the pull request for AMW004 and AMW005; HEAD if not given",
+    )
+    parser.add_argument(
         "--pr-body-file", type=Path, help="pull request body for AMW005"
     )
     args = parser.parse_args(argv)
@@ -737,13 +743,14 @@ def main(argv: list[str] | None = None) -> int:
         failures += len(new)
 
     if "AMW004" in selected and args.base:
-        unsigned = scan_commit_sign_off(commits_in_range(root, args.base))
+        unsigned = scan_commit_sign_off(commits_in_range(root, args.base, args.head))
         report("AMW004", unsigned, args.github, sys.stdout)
         failures += len(unsigned)
 
     if "AMW005" in selected and args.pr_body_file and args.base:
         body = args.pr_body_file.read_text(encoding="utf-8")
-        shas = [sha for sha, _ in commits_in_range(root, args.base, merges=True)]
+        in_range = commits_in_range(root, args.base, args.head, merges=True)
+        shas = [sha for sha, _ in in_range]
         missing = scan_pr_evidence(body, shas)
         report("AMW005", missing, args.github, sys.stdout)
         failures += len(missing)

@@ -408,6 +408,47 @@ class CommitSignOffTests(TreeCase):
         )
         self.assertEqual((code, output.strip()), (0, "Correction checks passed."))
 
+    def test_evidence_on_the_runners_own_merge_does_not_count(self) -> None:
+        fork = self.commit("base")
+        self.git("checkout", "-q", "-b", "work")
+        self.write("a.txt", "a\n")
+        head = self.commit("add a\n\nSigned-off-by: Test <test@example.com>")
+        self.git("checkout", "-q", "main")
+        self.write("m.txt", "m\n")
+        base = self.commit("later on main")
+        # What a CI runner checks out: the base branch with the pull request merged in.
+        self.git("merge", "-q", "--no-ff", "-m", "Merge work into main", "work")
+        runner = self.git("rev-parse", "HEAD").strip()
+
+        body = self.root.parent / f"{self.root.name}-body.md"
+        self.addCleanup(body.unlink)
+
+        def check(sha: str, since: str) -> tuple[int, str]:
+            body.write_text(
+                f"## Validation\n\n<!-- amw-evidence commit={sha} exit=0 tree=clean -->\n"
+            )
+            return self.run_main(
+                "--rule",
+                "AMW004",
+                "--rule",
+                "AMW005",
+                "--base",
+                since,
+                "--head",
+                head,
+                "--pr-body-file",
+                str(body),
+            )
+
+        code, output = check(runner, base)
+        self.assertEqual(code, 1)
+        self.assertIn("evidence names no commit of this pull request", output)
+        # Measured from the fork point as well: the unsigned commit that reached main
+        # later is not one of this pull request's commits.
+        for since in (base, fork):
+            code, output = check(head, since)
+            self.assertEqual((code, output.strip()), (0, "Correction checks passed."))
+
     def test_a_trailer_without_an_address_does_not_count(self) -> None:
         found = checks.scan_commit_sign_off(
             [("a" * 40, "subject\n\nSigned-off-by: Test")]

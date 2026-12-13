@@ -41,6 +41,12 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
+          # The runner checks out the merge of the pull request into its base branch.
+          # The first parent of that merge is the base it was made against. Measuring
+          # from there keeps commits that reached the base branch later out of the count.
+          if git rev-parse --verify --quiet 'HEAD^2' > /dev/null; then
+            BASE_SHA="$(git rev-parse 'HEAD^1')"
+          fi
           printf '%s' "$PR_BODY" > "$RUNNER_TEMP/pr-body.md"
           python3 scripts/correction_loop/checks.py --advisory --github \
             --base "$BASE_SHA" --pr-body-file "$RUNNER_TEMP/pr-body.md"

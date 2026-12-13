@@ -369,8 +369,11 @@ async def test_per_ip_issuance_limit_returns_structured_429(
     demo_enabled.DEMO_ISSUE_PER_IP_PER_DAY = 2
     await _issue(client)
     await _issue(client)
-    limited = await client.post(_KEYS_PATH, json={})
+    limited = await client.post(
+        _KEYS_PATH, json={}, headers={"Origin": "https://www.agentmiddleware.dev"}
+    )
     assert limited.status_code == 429
+    assert "retry-after" in limited.headers["access-control-expose-headers"].lower()
     assert limited.json()["detail"] == {
         "error": "demo_issuance_rate_limited",
         "scope": "ip",

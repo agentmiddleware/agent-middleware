@@ -65,7 +65,7 @@ create a Python 3.10+ virtual environment, install it with `pip install -e .`,
 export AMW_API_KEY and AMW_WALLET_ID, and run
 `python examples/permit_echo_retry.py`. The script issues a permit for
 partner.echo, calls it, retries with the same request key, and checks the
-receipt offline. The curl invoke path is not published yet.
+receipt offline. The curl walkthrough at /demo-key/ uses POST /mcp.
 
 ## Published receipt proof
 
@@ -92,7 +92,8 @@ Verify the published receipt offline, as on /proof/:
 
 The gateway signed this receipt while it answered at api.thisisatest.tech, so
 the receipt and the key snapshot name that earlier hostname as the issuer. Keep
-it in --expect-issuer for this sample. Live calls use api.agentmiddleware.dev.
+it in --expect-issuer for this sample. Send live requests to api.agentmiddleware.dev.
+Pin the expected issuer separately from the HTTP address for live verification.
 
 Keyless live calls: curl -sS https://api.agentmiddleware.dev/health and
 https://api.agentmiddleware.dev/.well-known/trust-keys.json. Public API contract:
@@ -143,7 +144,7 @@ https://www.agentmiddleware.dev/llms-full.txt
 
 https://www.agentmiddleware.dev/.well-known/security.txt
 
-Request keys and errors at gateway commit 75278a8 (also deployed b039e0bf):
+Request keys and errors:
 Consequential calls need a persistent caller-owned Request key. Unkeyed
 mutating POST /mcp calls use a derived key for min(retry window 300 s,
 auto Permit TTL 120 s) = 120 s by default, or are refused. After the window,

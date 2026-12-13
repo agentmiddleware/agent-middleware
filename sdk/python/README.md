@@ -111,7 +111,7 @@ credential for the receipt's verification and ledger checks. Repeated
 acknowledgements of the same dispatch ID identify one claimed send.
 Only provider evidence can confirm the external effect.
 
-For an [outcome-enabled permit](../../gateway/docs/outcome-pilot.md), supply
+For an [outcome-enabled permit](https://github.com/agentmiddleware/agent-middleware/blob/main/gateway/docs/outcome-pilot.md), supply
 `business_operation_id` and `outcome_contract` when creating a single-tool
 permit. Use `get_outcome(receipt_id)` or select an earlier revision with
 `sequence=`. Use `submit_evidence(receipt_id, evidence)` to submit a
@@ -119,7 +119,7 @@ contract-bound observation. Both methods return dictionaries.
 `amw.verify_outcome(outcome, portable_receipt, trusted_keys)` verifies the
 gateway signatures and receipt linkage offline. Inspect
 `result.claims["observation_trust"]` after checking `result.ok`.
-The [wallet log guide](../../gateway/docs/TRANSPARENCY.md) covers independent
+The [wallet log guide](https://github.com/agentmiddleware/agent-middleware/blob/main/gateway/docs/TRANSPARENCY.md) covers independent
 witness verification with `b2a-verify-receipt --log`.
 
 ## Short tool call

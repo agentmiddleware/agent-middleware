@@ -423,17 +423,7 @@ html[data-a11y-contrast="high"] .site-nav {
   border-top-color: var(--line);
 }
 
-/* The particle field --------------------------------------------------------
-   One persistent full-page layer painted by /wave.js: fixed behind all
-   content, its state directed by the sections' data-wave presets and its
-   ground color lerping from pure black (hero) into the ink of the sections.
-   The canvas is enhancement: .wave-fallback is a static glow horizon for
-   no-JS/no-WebGL/context-loss, over the body's ink ground.
-
-   The renderer paints into a capped framebuffer (data-pixel-width on the
-   canvas) and the compositor scales it up smoothly. The cap is a GPU budget
-   for large high-density screens, not a pixel-art treatment: the field is
-   meant to read as a soft particle surface, not a mosaic. */
+/* The /concept/ study places its WebGL canvas above a static fallback. */
 
 .wave-fallback {
   position: fixed;
@@ -1718,21 +1708,13 @@ main,
   max-width: 60ch;
   font-size: 0.85rem;
   line-height: 1.6;
-  color: var(--text-dim);
+  color: var(--home-muted);
 }
 
-/* While the waiting room is open the page recedes rather than unmounts, so
-   closing it restores scroll position and focus. Hiding the canvas is
-   also what pauses the particle field: /wave.js unschedules its frame loop
-   when an IntersectionObserver reports the canvas out of view. */
+/* Keep the underlying page at its current scroll position during play. */
 html.arcade-open,
 html.arcade-open body {
   overflow: hidden;
-}
-
-html.arcade-open .wave-canvas,
-html.arcade-open .wave-fallback {
-  display: none;
 }
 
 /* The waiting room is a modal dialog, so the page's own floating controls go
@@ -2433,12 +2415,21 @@ html[data-a11y-motion="reduce"] .arcade-launch:active {
   border-right: 1px solid var(--line);
   padding-right: 1.5rem;
   font-size: 0.9rem;
+  overflow-wrap: anywhere;
+}
+
+.docs-sidebar summary {
+  cursor: pointer;
+  font-weight: 700;
+  min-height: 44px;
+  padding-block: 0.75rem;
 }
 
 .docs-sidebar-home {
-  display: block;
+  display: flex;
+  align-items: center;
+  min-height: 32px;
   margin-bottom: 1.5rem;
-  font-weight: 700;
 }
 
 .docs-sidebar section {
@@ -2475,6 +2466,7 @@ html[data-a11y-motion="reduce"] .arcade-launch:active {
 .docs-content {
   min-width: 0;
   max-width: 74ch;
+  overflow-wrap: anywhere;
 }
 
 .docs-content h1 {
@@ -2540,8 +2532,8 @@ html[data-a11y-motion="reduce"] .arcade-launch:active {
   .docs-sidebar {
     border-right: 0;
     border-bottom: 1px solid var(--line);
-    margin-bottom: 2.5rem;
-    padding: 0 0 1rem;
+    margin-bottom: 1.5rem;
+    padding: 0;
   }
 }
 
@@ -2604,8 +2596,6 @@ body.site-light #main code {
   color: inherit;
 }
 body.site-light #main :focus-visible { outline: 2px solid var(--home-text); }
-body.home-light .wave-fallback,
-body.home-light .wave-canvas { display: none; }
 
 body.site-light .site-nav {
   min-height: 88px;
@@ -2771,7 +2761,7 @@ body.home-light .hero-v2-curl-row {
   border-top: 1px solid var(--home-line);
 }
 body.home-light .hero-v2-curl-row pre { padding: 14px 64px 0 0; line-height: 1.375rem; }
-body.home-light .hero-v2-curl-row button { top: 6px; right: -8px; }
+body.home-light .hero-v2-curl-row button { top: 6px; right: 0; }
 body.home-light .hero-v2-code-note {
   margin: 16px 23px 0;
   max-width: none;
@@ -2872,7 +2862,10 @@ body.home-light .hero-v2-license {
 
 body.home-light .home-key-drawer {
   position: fixed;
-  z-index: 80;
+  left: auto;
+  margin: 0;
+  max-width: none;
+  max-height: none;
   top: 0;
   bottom: 0;
   right: max(0px, calc((100vw - 1440px) / 2));
@@ -2880,12 +2873,15 @@ body.home-light .home-key-drawer {
   height: 100dvh;
   overflow-y: auto;
   padding: 107px 34px 34px;
-  border-left: 0;
+  border: 0;
+  overscroll-behavior: contain;
   background: var(--home-bg);
   color: var(--home-text);
   box-shadow: -12px 0 40px rgba(17, 17, 17, 0.1);
   font-family: "Public Sans", "Segoe UI", system-ui, sans-serif;
 }
+body.home-light .home-key-drawer::backdrop { background: rgb(17 17 17 / 30%); }
+body.home-light:has(.home-key-drawer[open]) { overflow: hidden; }
 body.home-light .home-key-drawer [hidden] { display: none; }
 body.home-light .home-key-drawer-head {
   display: block;
@@ -3030,16 +3026,18 @@ body.home-light .home-v2-steps {
   list-style: none;
 }
 body.home-light .home-v2-steps li {
-  display: grid;
-  grid-template-columns: 24px minmax(0, 1fr);
-  gap: 12px;
-  padding: 16px 0;
+  /* Keep text, links and code in one inline flow beside the checkmark. */
+  position: relative;
+  padding: 16px 0 16px 36px;
   border-top: 1px solid var(--home-line);
   color: var(--home-muted);
   font-size: 0.9375rem;
   line-height: 1.6;
 }
 body.home-light .home-v2-steps li::before {
+  position: absolute;
+  left: 0;
+  top: 16px;
   content: "✓";
   color: var(--home-blue);
   font-weight: 700;
@@ -3112,10 +3110,6 @@ body.site-light:not(.home-light) #main {
 body.site-light:not(.home-light) #main h1,
 body.site-light:not(.home-light) #main h2,
 body.site-light:not(.home-light) #main h3 {
-  overflow-wrap: anywhere;
-}
-
-body.site-light:not(.home-light) #main .docs-content :not(pre) > code {
   overflow-wrap: anywhere;
 }
 

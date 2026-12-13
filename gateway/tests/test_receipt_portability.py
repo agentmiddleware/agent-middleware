@@ -17,6 +17,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
 
+from app.core.config import get_settings, receipt_issuer
 from app.db.database import get_session_factory
 from app.main import app
 from app.schemas.billing import ServiceCategory
@@ -154,6 +155,28 @@ async def test_receipt_verifies_offline_without_credentials(client, clean_databa
     assert Decimal(claims["credits_authorized"]) == Decimal(
         str(receipt["credits_authorized"])
     )
+
+
+@pytest.mark.anyio
+async def test_api_move_preserves_pinned_issuer(client, clean_database, monkeypatch):
+    settings = get_settings()
+    origin = "https://api.agentmiddleware.dev"
+    issuer = "https://api.thisisatest.tech"
+    monkeypatch.setattr(settings, "PUBLIC_URL", origin)
+    monkeypatch.setattr(settings, "RECEIPT_ISSUER", "")
+    assert receipt_issuer() == origin
+    monkeypatch.setattr(settings, "RECEIPT_ISSUER", issuer)
+    manifest = await client.get("/.well-known/agent.json")
+    assert manifest.json()["canonical_api"] == origin
+    provisioned = await provision_agent_wallet(client)
+    _, receipt = await _invoke_governed_tool(client, provisioned)
+    bundle, keys = await _portable_bundle_and_keys(
+        client, provisioned, receipt["receipt_id"]
+    )
+    assert keys["issuer"] == bundle["issuer"] == issuer
+    key_set = key_set_from_document(keys)
+    assert verify_bundle(bundle, key_set, expected_issuer=issuer).ok
+    assert not verify_bundle(bundle, key_set, expected_issuer=origin).ok
 
 
 @pytest.mark.anyio

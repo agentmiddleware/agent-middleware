@@ -1,7 +1,7 @@
 """Slack hub coordinator limiter state tables.
 
-Revision ID: 059_slack_hub_limiter_state
-Revises: 058_seal_legacy_audit_chains
+Revision ID: 063_slack_hub_limiter_state
+Revises: 062_intents
 
 Stores per-thread turn/wall counters, per-agent/workspace rate buckets, and
 per-agent credit budgets. All mutations go through atomic SQL in the
@@ -13,8 +13,8 @@ from typing import Sequence, Union
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "059_slack_hub_limiter_state"
-down_revision: Union[str, None] = "058_seal_legacy_audit_chains"
+revision: str = "063_slack_hub_limiter_state"
+down_revision: Union[str, None] = "062_intents"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

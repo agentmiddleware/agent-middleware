@@ -118,6 +118,8 @@ class PermitRequest:
     scopes: list[str] = field(default_factory=list)
     allowed_tools: list[str] = field(default_factory=list)
     nonce: str | None = None
+    business_operation_id: str | None = None
+    outcome_contract: str | None = None
 
     def to_payload(self) -> JsonObject:
         payload: JsonObject = {
@@ -129,6 +131,10 @@ class PermitRequest:
             "max_credits": str(self.max_credits),
             "expires_at": self.expires_at.isoformat(),
         }
+        if self.business_operation_id is not None:
+            payload["business_operation_id"] = self.business_operation_id
+        if self.outcome_contract is not None:
+            payload["outcome_contract"] = self.outcome_contract
         if self.nonce is not None:
             payload["nonce"] = self.nonce
         return payload
@@ -150,6 +156,8 @@ class ActionPermitRequest:
     arguments: JsonObject
     subject_key_id: str | None = None
     nonce: str | None = None
+    business_operation_id: str | None = None
+    outcome_contract: str | None = None
 
     def to_payload(self) -> JsonObject:
         payload: JsonObject = {
@@ -161,6 +169,10 @@ class ActionPermitRequest:
             "tool_name": self.tool_name,
             "arguments": self.arguments,
         }
+        if self.business_operation_id is not None:
+            payload["business_operation_id"] = self.business_operation_id
+        if self.outcome_contract is not None:
+            payload["outcome_contract"] = self.outcome_contract
         if self.nonce is not None:
             payload["nonce"] = self.nonce
         return payload
@@ -192,6 +204,8 @@ class Permit:
     action_schema_version: str | None = None
     action_public_tool_id: str | None = None
     action_upstream_binding_hash: str | None = None
+    business_operation_id: str | None = None
+    outcome_contract: str | None = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Permit:
@@ -233,6 +247,8 @@ class Permit:
             revoked_at=(_datetime(revoked_at, "revoked_at") if revoked_at is not None else None),
             raw=dict(data),
             action_contract_version=action_version,
+            business_operation_id=_optional_string(data, "business_operation_id"),
+            outcome_contract=_optional_string(data, "outcome_contract"),
             **action_fields,
         )
 
@@ -391,6 +407,12 @@ class InvocationResult:
     structured_content: JsonObject | None
     receipt: Receipt
     raw: JsonObject = field(repr=False)
+
+    @property
+    def diagnostics(self) -> JsonObject | None:
+        """Optional current gateway snapshot, independent of the signed receipt."""
+        value = self.raw.get("diagnostics")
+        return dict(value) if isinstance(value, dict) else None
 
 
 @dataclass(slots=True)

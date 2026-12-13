@@ -22,6 +22,7 @@ import shutil
 import sys
 import tempfile
 from datetime import UTC, datetime, timedelta
+from functools import cache
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import quote, urlparse
@@ -126,6 +127,7 @@ COPY_ASSETS = (
     "fonts.css",
     "analytics.js",
     "posthog.js",
+    "demo-client.js",
     "home-key.js",
     "pilot-fit.js",
     "pilot",
@@ -360,6 +362,15 @@ def _copy_asset(relative_path: str, output: Path) -> None:
         return
     destination.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(source, destination)
+
+
+# HTML asset attributes and the dynamic loader.src assignment in analytics.js.
+# Accept bare URLs and old hand-written versions. The stylesheet tokens that
+# start with @@ are filled separately below.
+_ASSET_REFERENCE = re.compile(
+    r"""(\b(?:src|href|data-arcade-(?:script|style))\s*=\s*)(["'])"""
+    r"""(/(?:[\w-]+/)*[\w.-]+\.(?:js|css))(?:\?v=[\w.-]+)?\2"""
+)
 
 
 FONT_MANIFEST = SITE_ROOT / "fonts.manifest.json"
@@ -935,6 +946,26 @@ def render_site(output: Path, environment: dict[str, str]) -> None:
     for relative_path in COPY_ASSETS:
         _copy_asset(relative_path, output)
 
+    @cache
+    def asset_url(path: str) -> str:
+        asset = output / path[1:]
+        if not asset.is_file():
+            raise LaunchConfigurationError(f"missing referenced asset: {path}")
+        digest = hashlib.sha256(asset.read_bytes()).hexdigest()[:8]
+        return f"{path}?v={digest}"
+
+    def version_reference(match: re.Match[str]) -> str:
+        attribute, delimiter, path = match.groups()
+        return f"{attribute}{delimiter}{asset_url(path)}{delimiter}"
+
+    # Resolve the child URL first. A change to posthog.js must also change
+    # the digest of the analytics.js bytes referenced by every page.
+    loader = output / "analytics.js"
+    loader.write_text(
+        _ASSET_REFERENCE.sub(version_reference, loader.read_text(encoding="utf-8")),
+        encoding="utf-8",
+    )
+
     for relative_path in (*TEXT_ASSETS, *generated_docs):
         rendered = (
             generated_docs[relative_path]
@@ -944,6 +975,7 @@ def render_site(output: Path, environment: dict[str, str]) -> None:
         if relative_path.endswith(".html"):
             for token, partial in partials.items():
                 rendered = rendered.replace(token, partial)
+            rendered = _ASSET_REFERENCE.sub(version_reference, rendered)
             # Dedicated markers survive formatting and added link attributes.
             for token, current_page in {
                 "@@NAV_PILOT_CURRENT@@": "pilot/index.html",

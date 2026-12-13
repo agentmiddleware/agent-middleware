@@ -42,3 +42,22 @@ test("proof page does not claim a matching key when the snapshot has none", asyn
   assert.equal(field.textContent, "not published");
   assert.equal(status.textContent, "not published");
 });
+
+test("documented verification commands expect the issuer the published receipt claims", () => {
+  const documents = [
+    "./proof/index.html",
+    "./docs-src/proof-and-published-receipts.md",
+    "./llm.txt",
+    "./llms.txt",
+    "./llms-full.txt",
+  ];
+  assert.equal(publishedKeys.issuer, publishedBundle.issuer);
+  for (const relative of documents) {
+    const text = readFileSync(new URL(relative, import.meta.url), "utf8");
+    const issuers = [...text.matchAll(/--expect-issuer\s+(https:\/\/[^\s`<]+)/g)].map((match) => match[1]);
+    assert.ok(issuers.length > 0, `${relative} documents no --expect-issuer`);
+    for (const issuer of issuers) {
+      assert.equal(issuer, publishedBundle.issuer, `${relative} expects ${issuer}`);
+    }
+  }
+});

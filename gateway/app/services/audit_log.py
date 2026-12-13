@@ -116,12 +116,34 @@ async def record_audit_event(
     if created_at is not None:
         model_kwargs["created_at"] = to_naive_utc(created_at)
     model = ControlPlaneAuditEventModel(**model_kwargs)
-    from app.services.audit_chain import append_chained_audit_event
+    from app.services.audit_chain import (
+        append_chained_audit_event,
+        persist_unsigned_audit_event,
+        sign_pending_audit_events,
+    )
+    from app.services.signing_keys import SigningKeyError
+
+    # The operator refund retry commits the ledger credit before it records
+    # this event. See retry_refund_reconciliation. A replica that cannot sign
+    # must keep that committed refund visible and leave the event for a later
+    # signer. Other events still fail closed when signing is unavailable:
+    # their callers have not committed an effect that the response must admit.
+    if event == "mcp.refund_reconciliation.resolved":
+        try:
+            await sign_pending_audit_events(wallet_id=wallet_id)
+        except SigningKeyError:
+            persisted = await persist_unsigned_audit_event(model)
+            return _to_event(persisted)
 
     # Sign + persist against the per-wallet chain head, which is advanced by an
     # optimistic conditional UPDATE (with retry) rather than a lock, so
     # concurrent writers cannot fork the hash chain.
-    persisted = await append_chained_audit_event(model)
+    try:
+        persisted = await append_chained_audit_event(model)
+    except SigningKeyError:
+        if event != "mcp.refund_reconciliation.resolved":
+            raise
+        persisted = await persist_unsigned_audit_event(model)
     return _to_event(persisted)
 
 

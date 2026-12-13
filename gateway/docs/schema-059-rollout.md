@@ -1,24 +1,30 @@
-# Schema 059: Slack hub limiter state
+# Schema 059 for business operations and wallet freeze reasons
 
-Migration `059_slack_hub_limiter_state` adds three tables for per-thread turn
-and wall-time state, per-workspace/agent rate windows, and per-agent credit
-budgets. The tables start empty and the limiter updates them atomically.
-The standalone Slack hub uses its own database and its own migration
-`0002_slack_hub_limiter_state`; this gateway migration does not upgrade that
-database.
+`059_business_operations` follows `058_seal_legacy_audit_chains`. It adds
+nullable `freeze_reason` to wallets, and `business_operation_id` and
+`outcome_contract` to permits and dispatch attempts. Attempts also gain
+`intended_effect_json`, `intent_ref` and `execution_ref`. Existing rows keep
+null values. The migration leaves historical signatures and balances intact.
 
 ## Compatibility release
 
-For stamped databases, production boot requires the Alembic revision to match
-the packaged head. A 058-packaged gateway image cannot start after this
-migration advances the database to 059. Qualify a 059-capable image against a
-disposable PostgreSQL upgrade from 058 before applying the migration. These
-release checks have not been run against staging or production.
+Production boot requires the packaged Alembic head to match the database.
+A 058 image cannot restart once 059 is applied. Before migration, qualify
+the candidate image on a disposable PostgreSQL copy upgraded from 058.
+Check for partially applied columns first because 059 adds them unconditionally.
 
-## Rollback after activation
+For the release containing 059 through 063, drain old writers, back up the
+database, run `alembic upgrade head` once and verify the sole head is
+`063_slack_hub_limiter_state` before starting the matching image. Keep pilots
+off initially.
+Verify an existing permit signature and receipt, then check that ordinary
+calls still replay without another debit.
 
-Downgrade drops all three limiter tables and destroys their persisted turn,
-rate-window, and budget state. Stop limiter writes and preserve any state needed
-for recovery before downgrading. Only then can a 058-packaged gateway image run
-against the downgraded schema. Reapplying 059 creates empty tables, so previous
-rate, turn, wall-time, and budget consumption is not reconstructed.
+## Rollback boundary
+
+Stop writers and reverse later revisions first. Downgrade to 058 refuses
+if **any** new field contains a non-null value, including a freeze reason
+written independently of the outcome pilot. If all are null, downgrade
+drops the columns and the 058 image can restart after the revision check.
+Otherwise retain the schema and roll forward with a compatible image.
+Clearing fields would lose operational evidence or invalidate signatures.

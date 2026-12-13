@@ -35,5 +35,7 @@ class DemoKeyCORSMiddleware(BaseHTTPMiddleware):
         else:
             response = await call_next(request)
         response.headers["Access-Control-Allow-Origin"] = origin
+        if "Retry-After" in response.headers:
+            response.headers.append("Access-Control-Expose-Headers", "Retry-After")
         response.headers.add_vary_header("Origin")
         return response

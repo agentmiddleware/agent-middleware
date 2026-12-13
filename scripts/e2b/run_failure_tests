@@ -37,9 +37,10 @@ SCRIPT_PATH = Path(__file__).resolve()
 DEFAULT_REPO_ROOT = SCRIPT_PATH.parents[2]
 
 DEFAULT_CONCURRENCY = 10
-# Sandbox lifetime must cover setup plus one scenario command (and a buffer).
+# Sandbox lifetime must cover setup AND the scenario command (each can use
+# the full command timeout), plus a small buffer.
 DEFAULT_COMMAND_TIMEOUT_S = 600
-DEFAULT_SANDBOX_TIMEOUT_S = 1500
+DEFAULT_SANDBOX_TIMEOUT_S = (2 * DEFAULT_COMMAND_TIMEOUT_S) + 60
 
 # Host SDK: Sandbox.create exists in 2.x; 1.0.0 does not expose it.
 E2B_HOST_DEP = "e2b>=2.0.0,<3"
@@ -47,6 +48,7 @@ E2B_HOST_DEP = "e2b>=2.0.0,<3"
 # Live sandboxes for SIGTERM/SIGINT cleanup when the process is cancelled.
 _LIVE_SANDBOXES: set[Any] = set()
 _LIVE_SANDBOXES_LOCK = threading.Lock()
+_SHUTTING_DOWN = threading.Event()
 
 # Default E2B base template: 2 vCPU, 0.5 GiB RAM (docs.e2b.dev/pricing).
 COST_PER_SECOND_USD = 0.000028 + 0.00000225
@@ -477,20 +479,28 @@ def _unregister_live_sandbox(sandbox: Any) -> None:
         _LIVE_SANDBOXES.discard(sandbox)
 
 
+def _begin_shutdown() -> None:
+    """Stop new sandbox creates and kill anything already tracked."""
+    _SHUTTING_DOWN.set()
+    _kill_live_sandboxes()
+
+
 def _kill_live_sandboxes() -> None:
+    # Snapshot without clearing first so a second pass (or a late register)
+    # can still find sandboxes that were not killed yet.
     with _LIVE_SANDBOXES_LOCK:
         sandboxes = list(_LIVE_SANDBOXES)
-        _LIVE_SANDBOXES.clear()
     for sandbox in sandboxes:
         with contextlib.suppress(Exception):
             sandbox.kill()
+        _unregister_live_sandbox(sandbox)
 
 
 def _install_signal_handlers() -> None:
     """Best-effort cleanup when CI cancels the job (SIGTERM) or the user hits Ctrl-C."""
 
     def _handler(signum: int, _frame: Any) -> None:
-        _kill_live_sandboxes()
+        _begin_shutdown()
         raise SystemExit(128 + signum)
 
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -514,8 +524,34 @@ def run_in_e2b(
     sandbox = None
     sandbox_id: str | None = None
     try:
+        if _SHUTTING_DOWN.is_set():
+            return ScenarioResult(
+                test_id=scenario.test_id,
+                title=scenario.title,
+                tier=scenario.tier,
+                status="ERROR",
+                exit_code=None,
+                duration_s=time.monotonic() - started,
+                error="cancelled before sandbox create",
+            )
         sandbox = Sandbox.create(api_key=api_key, timeout=sandbox_timeout_s)
         _register_live_sandbox(sandbox)
+        if _SHUTTING_DOWN.is_set():
+            # Created after shutdown began: kill immediately and stop.
+            duration = time.monotonic() - started
+            sandbox_id = getattr(sandbox, "sandbox_id", None) or getattr(
+                sandbox, "id", None
+            )
+            return ScenarioResult(
+                test_id=scenario.test_id,
+                title=scenario.title,
+                tier=scenario.tier,
+                status="ERROR",
+                exit_code=None,
+                duration_s=duration,
+                sandbox_id=sandbox_id,
+                error="cancelled after sandbox create",
+            )
         sandbox_id = getattr(sandbox, "sandbox_id", None) or getattr(
             sandbox, "id", None
         )
@@ -712,9 +748,9 @@ def _run_pool(
             with lock:
                 results.append(future.result())
     except BaseException:
+        _begin_shutdown()
         for future in futures:
             future.cancel()
-        _kill_live_sandboxes()
         raise
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
@@ -724,10 +760,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.concurrency < 1:
         die("--concurrency must be at least 1")
-    if args.sandbox_timeout < args.command_timeout + 60:
+    min_sandbox_timeout = (2 * args.command_timeout) + 60
+    if not args.dry_run and args.sandbox_timeout < min_sandbox_timeout:
         die(
-            "--sandbox-timeout must be at least --command-timeout plus 60 seconds "
-            f"(got sandbox={args.sandbox_timeout}, command={args.command_timeout})."
+            "--sandbox-timeout must cover setup plus the scenario command "
+            f"(need at least 2 * --command-timeout + 60 = {min_sandbox_timeout}; "
+            f"got sandbox={args.sandbox_timeout}, command={args.command_timeout})."
         )
 
     layout = resolve_layout(args.repo_root)

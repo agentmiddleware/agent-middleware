@@ -1025,8 +1025,10 @@ async def handle_messages(
                 code=TOOL_FAILURE_JSONRPC_CODE,
             )
         except ToolArgumentsInvalid as e:
-            return _public_jsonrpc_error(
+            return await _public_jsonrpc_error(
                 e,
+                auth,
+                params,
                 request=request,
                 rpc_id=request_id,
                 code=-32602,

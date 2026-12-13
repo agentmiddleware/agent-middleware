@@ -48,7 +48,6 @@ SCENARIO_TIER_RE = re.compile(r'tier\s*=\s*["\'](fast|slow)["\']')
 
 TAR_SKIP_DIR_NAMES = {
     ".git",
-    ".venv",
     "venv",
     "__pycache__",
     ".mypy_cache",
@@ -62,6 +61,9 @@ TAR_SKIP_DIR_NAMES = {
     ".tox",
     ".railway",
 }
+
+# Match .gitignore: .venv/, .venv-local/, .venv*/
+TAR_SKIP_DIR_PREFIXES = (".venv",)
 
 # Basenames and suffixes that must never leave the developer machine.
 # Mirrors .gitignore secret and local-state patterns, plus common key names.
@@ -219,6 +221,10 @@ def _is_sensitive_payload_path(name: str) -> bool:
     path = Path(name)
     parts = path.parts
     if any(part in TAR_SKIP_DIR_NAMES for part in parts):
+        return True
+    if any(
+        part.startswith(prefix) for part in parts for prefix in TAR_SKIP_DIR_PREFIXES
+    ):
         return True
     basename = path.name
     if basename in TAR_SKIP_BASENAMES:
@@ -427,6 +433,26 @@ test -d failure_lab
 """
 
 
+def _command_output(result: Any) -> tuple[int, str, str]:
+    """Normalize E2B CommandResult / CommandExitException to exit + streams."""
+    exit_code = int(getattr(result, "exit_code", 1) or 0)
+    stdout = getattr(result, "stdout", None) or ""
+    stderr = getattr(result, "stderr", None) or ""
+    return exit_code, str(stdout), str(stderr)
+
+
+def _run_sandbox_command(sandbox: Any, command: str, *, timeout: int) -> Any:
+    """Run a sandbox command; keep non-zero exits as results, not ERROR."""
+    # Import lazily so --dry-run and --help never require the e2b package.
+    from e2b import CommandExitException
+
+    try:
+        return sandbox.commands.run(command, timeout=timeout)
+    except CommandExitException as exc:
+        # Current e2b SDK raises on non-zero exit; the exception is a CommandResult.
+        return exc
+
+
 def run_in_e2b(
     layout: LabLayout,
     scenario: Scenario,
@@ -448,23 +474,23 @@ def run_in_e2b(
             sandbox, "id", None
         )
         sandbox.files.write("/home/user/amw-payload.tgz", payload)
-        setup = sandbox.commands.run(
+        setup = _run_sandbox_command(
+            sandbox,
             _sandbox_setup_script(layout),
             timeout=command_timeout_s,
         )
-        if setup.exit_code != 0:
+        setup_code, setup_stdout, setup_stderr = _command_output(setup)
+        if setup_code != 0:
             duration = time.monotonic() - started
             return ScenarioResult(
                 test_id=scenario.test_id,
                 title=scenario.title,
                 tier=scenario.tier,
                 status="ERROR",
-                exit_code=setup.exit_code,
+                exit_code=setup_code,
                 duration_s=duration,
                 sandbox_id=sandbox_id,
-                log_excerpt=((setup.stderr or "") + "\n" + (setup.stdout or ""))[
-                    -2000:
-                ],
+                log_excerpt=(setup_stderr + "\n" + setup_stdout)[-2000:],
                 error="sandbox setup failed",
             )
 
@@ -475,31 +501,34 @@ def run_in_e2b(
         cmd = " ".join(
             shlex_quote(part) for part in failure_lab_command(layout, scenario.test_id)
         )
-        run = sandbox.commands.run(
-            f'set -euo pipefail; export PATH="$HOME/.local/bin:$PATH"; cd {shlex_quote(work)}; {cmd}',
+        run = _run_sandbox_command(
+            sandbox,
+            f'set -euo pipefail; export PATH="$HOME/.local/bin:$PATH"; '
+            f"cd {shlex_quote(work)}; {cmd}",
             timeout=command_timeout_s,
         )
         duration = time.monotonic() - started
-        document = parse_failure_lab_json(run.stdout or "")
+        exit_code, stdout, stderr = _command_output(run)
+        document = parse_failure_lab_json(stdout)
         status, matches, verdict = summarize_lab_document(document)
-        if run.exit_code != 0 and status == "PASS":
+        if exit_code != 0 and status == "PASS":
             status = "FAIL"
             matches = False
-        elif run.exit_code != 0 and document is None:
+        elif exit_code != 0 and document is None:
             status = "FAIL"
-        excerpt = ((run.stderr or "") + "\n" + (run.stdout or ""))[-2000:]
+        excerpt = (stderr + "\n" + stdout)[-2000:]
         return ScenarioResult(
             test_id=scenario.test_id,
             title=scenario.title,
             tier=scenario.tier,
             status=status,
-            exit_code=run.exit_code,
+            exit_code=exit_code,
             duration_s=duration,
             sandbox_id=sandbox_id,
             log_excerpt=excerpt if status != "PASS" else "",
             matches_expectation=matches,
             verdict=verdict,
-            error=None if status == "PASS" else (verdict or f"exit {run.exit_code}"),
+            error=None if status == "PASS" else (verdict or f"exit {exit_code}"),
         )
     except Exception as exc:  # noqa: BLE001 - surface any E2B or runtime fault
         duration = time.monotonic() - started

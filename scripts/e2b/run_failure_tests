@@ -1,0 +1,672 @@
+#!/usr/bin/env python3
+"""Run AMW Preview failure_lab scenarios in isolated E2B sandboxes.
+
+Discovers the fourteen P0 scenarios (T01 through T14) under the local
+failure_lab package, runs each in its own E2B sandbox (or locally with
+--dry-run), and prints a pass or fail summary.
+
+Auth: reads E2B_API_KEY only from the environment. Never logs the key.
+With no key and without --dry-run, exits 2 with a clear message so
+contributors are not broken.
+
+Layouts supported via --repo-root (default: repository root of this file):
+  - agent-middleware monorepo: <root>/gateway/failure_lab
+  - agent-middleware-api style: <root>/failure_lab
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import contextlib
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+SCRIPT_PATH = Path(__file__).resolve()
+DEFAULT_REPO_ROOT = SCRIPT_PATH.parents[2]
+
+DEFAULT_CONCURRENCY = 10
+DEFAULT_SANDBOX_TIMEOUT_S = 900
+DEFAULT_COMMAND_TIMEOUT_S = 600
+
+# Default E2B base template: 2 vCPU, 0.5 GiB RAM (docs.e2b.dev/pricing).
+COST_PER_SECOND_USD = 0.000028 + 0.00000225
+
+SCENARIO_ID_RE = re.compile(r'test_id\s*=\s*["\'](T\d{2})["\']')
+SCENARIO_TITLE_RE = re.compile(r'title\s*=\s*["\']([^"\']+)["\']')
+SCENARIO_TIER_RE = re.compile(r'tier\s*=\s*["\'](fast|slow)["\']')
+
+TAR_SKIP_DIR_NAMES = {
+    ".git",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    "node_modules",
+    "data",
+    "htmlcov",
+    "dist",
+    "build",
+    ".tox",
+}
+
+
+@dataclass(frozen=True)
+class Scenario:
+    test_id: str
+    title: str
+    tier: str
+    source_file: Path
+
+
+@dataclass
+class ScenarioResult:
+    test_id: str
+    title: str
+    tier: str
+    status: str
+    exit_code: int | None
+    duration_s: float
+    sandbox_id: str | None = None
+    log_excerpt: str = ""
+    matches_expectation: bool | None = None
+    verdict: str | None = None
+    error: str | None = None
+
+
+@dataclass
+class LabLayout:
+    """Where failure_lab lives and how to invoke it."""
+
+    repo_root: Path
+    work_dir: Path
+    style: str  # "monorepo" | "api"
+    pack_paths: tuple[Path, ...]
+
+    @property
+    def scenarios_dir(self) -> Path:
+        return self.work_dir / "failure_lab" / "scenarios"
+
+
+def die(message: str, code: int = 2) -> None:
+    sys.stderr.write(f"{message}\n")
+    raise SystemExit(code)
+
+
+def resolve_layout(repo_root: Path) -> LabLayout:
+    root = repo_root.resolve()
+    gateway = root / "gateway"
+    if (gateway / "failure_lab" / "scenarios").is_dir():
+        pack = [gateway]
+        sdk = root / "sdk" / "python"
+        if sdk.is_dir():
+            pack.append(sdk)
+        return LabLayout(
+            repo_root=root,
+            work_dir=gateway,
+            style="monorepo",
+            pack_paths=tuple(pack),
+        )
+    if (root / "failure_lab" / "scenarios").is_dir():
+        pack = [
+            root / "failure_lab",
+            root / "requirements.txt",
+        ]
+        for optional in ("app", "awi_sdk", "requirements.lock", "pyproject.toml"):
+            path = root / optional
+            if path.exists():
+                pack.append(path)
+        return LabLayout(
+            repo_root=root,
+            work_dir=root,
+            style="api",
+            pack_paths=tuple(pack),
+        )
+    die(
+        "Could not find failure_lab scenarios under "
+        f"{gateway / 'failure_lab' / 'scenarios'} or "
+        f"{root / 'failure_lab' / 'scenarios'}. "
+        "Pass --repo-root pointing at agent-middleware or an "
+        "agent-middleware-api style checkout."
+    )
+
+
+def discover_scenarios(layout: LabLayout) -> list[Scenario]:
+    scenarios: list[Scenario] = []
+    for path in sorted(layout.scenarios_dir.glob("t*.py")):
+        text = path.read_text(encoding="utf-8")
+        id_match = SCENARIO_ID_RE.search(text)
+        if not id_match:
+            continue
+        title_match = SCENARIO_TITLE_RE.search(text)
+        tier_match = SCENARIO_TIER_RE.search(text)
+        scenarios.append(
+            Scenario(
+                test_id=id_match.group(1),
+                title=title_match.group(1) if title_match else path.stem,
+                tier=tier_match.group(1) if tier_match else "slow",
+                source_file=path,
+            )
+        )
+    if not scenarios:
+        die(f"No scenarios found in {layout.scenarios_dir}")
+    return scenarios
+
+
+def select_scenarios(
+    all_scenarios: list[Scenario],
+    *,
+    tests: list[str] | None,
+    tier: str | None,
+) -> list[Scenario]:
+    chosen = all_scenarios
+    if tier:
+        chosen = [s for s in chosen if s.tier == tier]
+    if tests:
+        wanted = {t.upper() for t in tests}
+        chosen = [s for s in chosen if s.test_id in wanted]
+        missing = wanted - {s.test_id for s in chosen}
+        if missing:
+            die(f"Unknown scenario id(s): {', '.join(sorted(missing))}")
+    if not chosen:
+        die("No scenarios matched the selection.")
+    return chosen
+
+
+def _tar_filter(tarinfo: tarfile.TarInfo) -> tarfile.TarInfo | None:
+    parts = Path(tarinfo.name).parts
+    if any(part in TAR_SKIP_DIR_NAMES for part in parts):
+        return None
+    if tarinfo.name.endswith(".pyc"):
+        return None
+    return tarinfo
+
+
+def build_payload_tarball(layout: LabLayout) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for path in layout.pack_paths:
+            if not path.exists():
+                continue
+            if layout.style == "monorepo":
+                if path.name == "gateway":
+                    arcname = "gateway"
+                elif path.name == "python" and path.parent.name == "sdk":
+                    arcname = "sdk/python"
+                else:
+                    arcname = path.name
+            else:
+                arcname = path.name
+            tar.add(path, arcname=arcname, filter=_tar_filter)
+    return buf.getvalue()
+
+
+def failure_lab_command(layout: LabLayout, test_id: str) -> list[str]:
+    # Match gateway Makefile / AGENTS.md: uv + requirements, isolated Python.
+    base = [
+        "uv",
+        "run",
+        "--no-project",
+        "--isolated",
+        "--python",
+        "3.12",
+        "--with-requirements",
+        "requirements.txt",
+    ]
+    if layout.style == "monorepo":
+        base.extend(["--with-editable", "../sdk/python[verify]"])
+    base.extend(
+        [
+            "python",
+            "-m",
+            "failure_lab",
+            "run",
+            "--test",
+            test_id,
+            "--source",
+            "ci_run",
+            "--json",
+            "--no-telemetry",
+        ]
+    )
+    return base
+
+
+def parse_failure_lab_json(stdout: str) -> dict[str, Any] | None:
+    text = stdout.strip()
+    if not text:
+        return None
+    # Narration can leak onto stdout in rare cases; take the last JSON object.
+    decoder = json.JSONDecoder()
+    idx = 0
+    last: dict[str, Any] | None = None
+    length = len(text)
+    while idx < length:
+        while idx < length and text[idx].isspace():
+            idx += 1
+        if idx >= length:
+            break
+        try:
+            obj, end = decoder.raw_decode(text, idx)
+        except json.JSONDecodeError:
+            next_brace = text.find("{", idx + 1)
+            if next_brace < 0:
+                break
+            idx = next_brace
+            continue
+        if isinstance(obj, dict):
+            last = obj
+        idx = end
+    return last
+
+
+def summarize_lab_document(
+    document: dict[str, Any] | None,
+) -> tuple[str, bool | None, str | None]:
+    if not document:
+        return "FAIL", None, None
+    scenarios = document.get("scenarios") or []
+    if not scenarios:
+        return "FAIL", None, None
+    row = scenarios[0]
+    verdict = row.get("verdict")
+    matches = row.get("matches_expectation")
+    if matches is True:
+        return "PASS", True, verdict if isinstance(verdict, str) else None
+    if matches is False:
+        return "FAIL", False, verdict if isinstance(verdict, str) else None
+    # Unexpected shape: treat non-zero exit_status as fail when present.
+    exit_status = document.get("exit_status")
+    if exit_status == 0:
+        return "PASS", None, verdict if isinstance(verdict, str) else None
+    return "FAIL", None, verdict if isinstance(verdict, str) else None
+
+
+def run_local(
+    layout: LabLayout,
+    scenario: Scenario,
+    command_timeout_s: int,
+) -> ScenarioResult:
+    started = time.monotonic()
+    cmd = failure_lab_command(layout, scenario.test_id)
+    try:
+        completed = subprocess.run(
+            cmd,
+            cwd=layout.work_dir,
+            capture_output=True,
+            text=True,
+            timeout=command_timeout_s,
+            check=False,
+            env={**os.environ, "FORCE_COLOR": "0"},
+        )
+    except subprocess.TimeoutExpired as exc:
+        duration = time.monotonic() - started
+        excerpt = (exc.stdout or "")[-2000:] if isinstance(exc.stdout, str) else ""
+        return ScenarioResult(
+            test_id=scenario.test_id,
+            title=scenario.title,
+            tier=scenario.tier,
+            status="TIMEOUT",
+            exit_code=None,
+            duration_s=duration,
+            log_excerpt=excerpt,
+            error=f"local command exceeded {command_timeout_s}s",
+        )
+    except FileNotFoundError:
+        duration = time.monotonic() - started
+        return ScenarioResult(
+            test_id=scenario.test_id,
+            title=scenario.title,
+            tier=scenario.tier,
+            status="ERROR",
+            exit_code=None,
+            duration_s=duration,
+            error="uv is required for --dry-run; install from https://docs.astral.sh/uv/",
+        )
+
+    duration = time.monotonic() - started
+    document = parse_failure_lab_json(completed.stdout)
+    status, matches, verdict = summarize_lab_document(document)
+    if completed.returncode != 0 and status == "PASS":
+        # Lab can exit non-zero when documentation mismatches; surface that.
+        status = "FAIL"
+        matches = False
+    elif completed.returncode != 0 and document is None:
+        status = "FAIL"
+
+    excerpt_parts = []
+    if completed.stderr:
+        excerpt_parts.append(completed.stderr[-1500:])
+    if completed.stdout and document is None:
+        excerpt_parts.append(completed.stdout[-1500:])
+    return ScenarioResult(
+        test_id=scenario.test_id,
+        title=scenario.title,
+        tier=scenario.tier,
+        status=status,
+        exit_code=completed.returncode,
+        duration_s=duration,
+        log_excerpt="\n".join(excerpt_parts)[-2000:],
+        matches_expectation=matches,
+        verdict=verdict,
+        error=None if status == "PASS" else (verdict or f"exit {completed.returncode}"),
+    )
+
+
+def _sandbox_setup_script(layout: LabLayout) -> str:
+    if layout.style == "monorepo":
+        work = "/home/user/amw/gateway"
+    else:
+        work = "/home/user/amw"
+    return f"""set -euo pipefail
+export PATH="$HOME/.local/bin:$PATH"
+if ! command -v uv >/dev/null 2>&1; then
+  curl -LsSf https://astral.sh/uv/install.sh | sh
+  export PATH="$HOME/.local/bin:$PATH"
+fi
+mkdir -p /home/user/amw
+tar -xzf /home/user/amw-payload.tgz -C /home/user/amw
+cd {work}
+test -d failure_lab
+"""
+
+
+def run_in_e2b(
+    layout: LabLayout,
+    scenario: Scenario,
+    payload: bytes,
+    *,
+    sandbox_timeout_s: int,
+    command_timeout_s: int,
+    api_key: str,
+) -> ScenarioResult:
+    # Import lazily so --dry-run and --help never require the e2b package.
+    from e2b import Sandbox
+
+    started = time.monotonic()
+    sandbox = None
+    sandbox_id: str | None = None
+    try:
+        sandbox = Sandbox.create(api_key=api_key, timeout=sandbox_timeout_s)
+        sandbox_id = getattr(sandbox, "sandbox_id", None) or getattr(
+            sandbox, "id", None
+        )
+        sandbox.files.write("/home/user/amw-payload.tgz", payload)
+        setup = sandbox.commands.run(
+            _sandbox_setup_script(layout),
+            timeout=command_timeout_s,
+        )
+        if setup.exit_code != 0:
+            duration = time.monotonic() - started
+            return ScenarioResult(
+                test_id=scenario.test_id,
+                title=scenario.title,
+                tier=scenario.tier,
+                status="ERROR",
+                exit_code=setup.exit_code,
+                duration_s=duration,
+                sandbox_id=sandbox_id,
+                log_excerpt=((setup.stderr or "") + "\n" + (setup.stdout or ""))[
+                    -2000:
+                ],
+                error="sandbox setup failed",
+            )
+
+        if layout.style == "monorepo":
+            work = "/home/user/amw/gateway"
+        else:
+            work = "/home/user/amw"
+        cmd = " ".join(
+            shlex_quote(part) for part in failure_lab_command(layout, scenario.test_id)
+        )
+        run = sandbox.commands.run(
+            f'set -euo pipefail; export PATH="$HOME/.local/bin:$PATH"; cd {shlex_quote(work)}; {cmd}',
+            timeout=command_timeout_s,
+        )
+        duration = time.monotonic() - started
+        document = parse_failure_lab_json(run.stdout or "")
+        status, matches, verdict = summarize_lab_document(document)
+        if run.exit_code != 0 and status == "PASS":
+            status = "FAIL"
+            matches = False
+        elif run.exit_code != 0 and document is None:
+            status = "FAIL"
+        excerpt = ((run.stderr or "") + "\n" + (run.stdout or ""))[-2000:]
+        return ScenarioResult(
+            test_id=scenario.test_id,
+            title=scenario.title,
+            tier=scenario.tier,
+            status=status,
+            exit_code=run.exit_code,
+            duration_s=duration,
+            sandbox_id=sandbox_id,
+            log_excerpt=excerpt if status != "PASS" else "",
+            matches_expectation=matches,
+            verdict=verdict,
+            error=None if status == "PASS" else (verdict or f"exit {run.exit_code}"),
+        )
+    except Exception as exc:  # noqa: BLE001 - surface any E2B or runtime fault
+        duration = time.monotonic() - started
+        # Never include exception args that might echo env; stringify type + message carefully.
+        message = f"{type(exc).__name__}: {exc}"
+        if api_key and api_key in message:
+            message = message.replace(api_key, "[redacted]")
+        return ScenarioResult(
+            test_id=scenario.test_id,
+            title=scenario.title,
+            tier=scenario.tier,
+            status="ERROR",
+            exit_code=None,
+            duration_s=duration,
+            sandbox_id=sandbox_id,
+            error=message,
+        )
+    finally:
+        if sandbox is not None:
+            with contextlib.suppress(Exception):
+                sandbox.kill()
+
+
+def shlex_quote(value: str) -> str:
+    return "'" + value.replace("'", "'\"'\"'") + "'"
+
+
+def print_summary(results: list[ScenarioResult], *, dry_run: bool) -> None:
+    mode = "dry-run (local)" if dry_run else "E2B"
+    print(f"AMW Preview failure lab runner ({mode})")
+    print()
+    header = f"{'ID':<6}{'TIER':<7}{'STATUS':<10}{'SECS':>8}  TITLE"
+    print(header)
+    print("-" * len(header))
+    for row in sorted(results, key=lambda r: r.test_id):
+        print(
+            f"{row.test_id:<6}{row.tier:<7}{row.status:<10}{row.duration_s:>8.1f}  {row.title}"
+        )
+        if row.status == "PASS":
+            continue
+        if row.sandbox_id:
+            print(f"      sandbox: {row.sandbox_id}")
+        if row.verdict is not None:
+            print(
+                f"      verdict: {row.verdict} "
+                f"matches_expectation={row.matches_expectation}"
+            )
+        if row.error:
+            print(f"      error:   {row.error}")
+        if row.log_excerpt:
+            print("      log (tail):")
+            for line in row.log_excerpt.strip().splitlines()[-12:]:
+                print(f"        {line}")
+    print()
+    passed = sum(1 for r in results if r.status == "PASS")
+    failed = len(results) - passed
+    total_s = sum(r.duration_s for r in results)
+    print(f"Summary: {passed} passed, {failed} failed, {len(results)} total")
+    print(f"Wall-clock sum of scenario durations: {total_s:.1f}s")
+    if not dry_run:
+        estimate = total_s * COST_PER_SECOND_USD
+        print(
+            f"Rough E2B usage estimate (default 2 vCPU / 0.5 GiB, summed sandbox time): "
+            f"${estimate:.4f}"
+        )
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Run AMW Preview failure_lab scenarios T01-T14, one isolated "
+            "E2B sandbox each (or locally with --dry-run)."
+        )
+    )
+    parser.add_argument(
+        "--repo-root",
+        type=Path,
+        default=DEFAULT_REPO_ROOT,
+        help="Checkout root containing failure_lab (monorepo or api layout).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Run the same selection locally without E2B or E2B_API_KEY.",
+    )
+    parser.add_argument(
+        "--test",
+        action="append",
+        default=[],
+        dest="tests",
+        metavar="ID",
+        help="Scenario id such as T03 (repeatable).",
+    )
+    parser.add_argument("--tier", choices=("fast", "slow"), default=None)
+    parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=DEFAULT_CONCURRENCY,
+        help=f"Max parallel sandboxes or local workers (default {DEFAULT_CONCURRENCY}).",
+    )
+    parser.add_argument(
+        "--sandbox-timeout",
+        type=int,
+        default=DEFAULT_SANDBOX_TIMEOUT_S,
+        help=f"E2B sandbox lifetime in seconds (default {DEFAULT_SANDBOX_TIMEOUT_S}).",
+    )
+    parser.add_argument(
+        "--command-timeout",
+        type=int,
+        default=DEFAULT_COMMAND_TIMEOUT_S,
+        help=f"Per-scenario command timeout in seconds (default {DEFAULT_COMMAND_TIMEOUT_S}).",
+    )
+    parser.add_argument(
+        "--list",
+        action="store_true",
+        help="List discovered scenarios and exit.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if args.concurrency < 1:
+        die("--concurrency must be at least 1")
+
+    layout = resolve_layout(args.repo_root)
+    scenarios = select_scenarios(
+        discover_scenarios(layout),
+        tests=args.tests or None,
+        tier=args.tier,
+    )
+
+    if args.list:
+        print(f"layout={layout.style} work_dir={layout.work_dir}")
+        print(f"{'ID':<6}{'TIER':<7}TITLE")
+        for scenario in scenarios:
+            print(f"{scenario.test_id:<6}{scenario.tier:<7}{scenario.title}")
+        print(f"\n{len(scenarios)} scenario(s)")
+        return 0
+
+    api_key = os.environ.get("E2B_API_KEY", "").strip()
+    if not args.dry_run and not api_key:
+        die(
+            "E2B_API_KEY is not set. Export it to run in E2B sandboxes, "
+            "or pass --dry-run to execute the same selection locally.",
+            code=2,
+        )
+
+    # Never put the key into argv, files, or logs. Threads only receive a local.
+    results: list[ScenarioResult] = []
+    lock = threading.Lock()
+
+    if args.dry_run:
+        print(
+            f"Dry run: {len(scenarios)} scenario(s), concurrency={args.concurrency}, "
+            f"layout={layout.style}",
+            flush=True,
+        )
+
+        def _local(scenario: Scenario) -> ScenarioResult:
+            print(f"  start {scenario.test_id} {scenario.title}", flush=True)
+            result = run_local(layout, scenario, args.command_timeout)
+            print(
+                f"  done  {scenario.test_id} {result.status} ({result.duration_s:.1f}s)",
+                flush=True,
+            )
+            return result
+
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=args.concurrency
+        ) as pool:
+            futures = [pool.submit(_local, scenario) for scenario in scenarios]
+            for future in concurrent.futures.as_completed(futures):
+                with lock:
+                    results.append(future.result())
+    else:
+        print(
+            f"E2B run: {len(scenarios)} sandbox(es), concurrency={args.concurrency}, "
+            f"layout={layout.style}",
+            flush=True,
+        )
+        payload = build_payload_tarball(layout)
+        print(f"  payload bytes={len(payload)}", flush=True)
+
+        def _remote(scenario: Scenario) -> ScenarioResult:
+            print(f"  start {scenario.test_id} {scenario.title}", flush=True)
+            result = run_in_e2b(
+                layout,
+                scenario,
+                payload,
+                sandbox_timeout_s=args.sandbox_timeout,
+                command_timeout_s=args.command_timeout,
+                api_key=api_key,
+            )
+            print(
+                f"  done  {scenario.test_id} {result.status} ({result.duration_s:.1f}s)",
+                flush=True,
+            )
+            return result
+
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=args.concurrency
+        ) as pool:
+            futures = [pool.submit(_remote, scenario) for scenario in scenarios]
+            for future in concurrent.futures.as_completed(futures):
+                with lock:
+                    results.append(future.result())
+
+    print_summary(results, dry_run=args.dry_run)
+    return 0 if all(r.status == "PASS" for r in results) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

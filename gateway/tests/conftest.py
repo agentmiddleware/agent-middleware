@@ -437,6 +437,11 @@ async def setup_database():
 #: new trust-plane table cannot silently escape per-test cleanup.
 CLEAN_DATABASE_TABLES = (
     "approval_gate_approvals",
+    "receipt_outcomes",
+    "intent_bindings",
+    "transparency_leaves",
+    "transparency_checkpoints",
+    "transparency_heads",
     "receipt_resolutions",
     "resolution_chain_heads",
     "receipts",

@@ -25,6 +25,16 @@
 - Tests:
 - Other checks:
 
+## Proof
+
+<!-- Required for agent-authored PRs. Paste the commands you ran and their
+     output (or a short log excerpt / screenshot description). An empty Proof
+     section is flagged by the warn-only amw-proof-section check. -->
+
+```
+# paste command output here
+```
+
 ## Risk and compatibility
 
 <!-- Note migrations, compatibility effects, security implications, or remaining risks. -->
@@ -35,3 +45,4 @@
 - [ ] I updated relevant documentation and examples.
 - [ ] Every commit in this PR is signed off under the Developer Certificate of Origin.
 - [ ] I agree to submit this contribution under the license applicable to the files I changed.
+- [ ] I filled the Proof section with real command output (agents: required).

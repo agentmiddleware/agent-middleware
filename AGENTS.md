@@ -67,3 +67,16 @@ uv build sdk/python --out-dir /tmp/amw-build
 - The main ruleset requires linear history, resolved review threads, a passing `CI result`, and `gitleaks`. [Main ruleset](gateway/docs/PROOF_MATRIX.md)
 - Confirm a single Alembic head with `alembic heads` before migration work. [Partner runbook](gateway/docs/partner-first-tool-runbook.md)
 - Add or update tests for behavior changes. [Pull request template](.github/PULL_REQUEST_TEMPLATE.md)
+
+### Correction-to-check loop (agents)
+
+Repeated corrections become deterministic checks, not more prose. Prefer the
+check error message (root cause + fix) over a comment that justifies a
+workaround (`hack`, `temporary`, `for now`, bare `TODO`, or `# noqa` /
+`type: ignore` without an issue link).
+
+- Log real corrections in [`docs/corrections.jsonl`](docs/corrections.jsonl) ([schema](docs/corrections/SCHEMA.md)).
+- Warn-only checks live under [`.github/scripts/corrections/`](.github/scripts/corrections/) and run in the `Correction checks` workflow.
+- Shared feature names: [`docs/feature-map.md`](docs/feature-map.md).
+- Fill the **Proof** section of the PR template with the exact commands and output you ran. An empty Proof on an agent PR is warned by `amw-proof-section`.
+- Do not mass-fix grandfathered violations in the same PR that adds a rule; follow [`docs/corrections/cleanup.md`](docs/corrections/cleanup.md).

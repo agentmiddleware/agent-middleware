@@ -1,0 +1,14 @@
+{
+  "generated_at": "2026-12-13T03:31:18Z",
+  "repo": "agentmiddleware/agent-middleware",
+  "counts": {
+    "amw-comment-justification": 273,
+    "amw-layer-boundary": 0,
+    "amw-no-em-dash": 442,
+    "amw-proof-section": 0
+  },
+  "notes": {
+    "amw-proof-section": "Tree baseline is always 0; the check runs against the PR body in CI.",
+    "amw-layer-boundary": "Expected 0 today: services/ and db/ do not import app.routers."
+  }
+}

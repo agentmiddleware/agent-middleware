@@ -47,6 +47,9 @@ class Settings(BaseSettings):
     # Set to the deployment's absolute public origin. Keep empty for local
     # instances so receipts and manifests never claim the hosted issuer.
     PUBLIC_URL: str = ""
+    # Preserve an established issuer label across API hostname changes.
+    # Unset deployments continue to use their configured public origin.
+    RECEIPT_ISSUER: str = ""
 
     # --- Public operator identity ---
     # OpenAPI contact metadata is omitted until real, monitored values are set.
@@ -258,6 +261,18 @@ class Settings(BaseSettings):
     # - "log": detect and log duplicates but allow them (observe mode, default)
     # - "enforce": refuse duplicate requests with duplicate_request_new_key
     MCP_UPSTREAM_DUPLICATE_GUARD: DuplicateGuardMode = DuplicateGuardMode.LOG
+    MCP_RELEASE_EFFECT_FREE_DENIALS: bool = False
+    # Empty maps opt no tool into the pilot. Pilot signing keys are independent
+    # of the gateway's own trust-keys document.
+    MCP_INTENT_POLICIES: dict[str, dict[str, str]] = Field(default_factory=dict)
+    OUTCOMES_ENABLED: bool = False
+    OUTCOME_TOOLS: dict[str, str] = Field(default_factory=dict)
+    OUTCOME_TRUSTED_SIGNERS: list[dict[str, str]] = Field(default_factory=list)
+    OUTCOME_STRIPE_TEST_WALLET_ID: str = ""
+    OUTCOME_STRIPE_TEST_KEY: SecretStr | None = None
+    TRANSPARENCY_ENABLED: bool = False
+    TRANSPARENCY_WITNESS_PUBLIC_KEY_B64: str = ""
+    TRANSPARENCY_TSA_CA_FILE: str = ""
     # Probabilistic advisory check; enabling it sends redacted state to TypeSafe.
     JEV_RISK_GUARD: DuplicateGuardMode = DuplicateGuardMode.OFF
     JEV_RISK_GUARD_MODEL: str = "jev-1.13.0"
@@ -602,7 +617,11 @@ def get_settings() -> Settings:
 def public_api_origin() -> str:
     """Absolute public API origin from PUBLIC_URL (empty when unset).
 
-    Returns empty rather than guessing localhost: a manifest or an exported
-    receipt that names the wrong issuer is worse than one that names none.
+    A local instance must never advertise a guessed public address.
     """
     return (get_settings().PUBLIC_URL or "").strip().rstrip("/")
+
+
+def receipt_issuer() -> str:
+    """Stable label for exported evidence, independent of network routing."""
+    return get_settings().RECEIPT_ISSUER.strip().rstrip("/") or public_api_origin()

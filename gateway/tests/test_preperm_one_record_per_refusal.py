@@ -1,12 +1,8 @@
 """One record per refusal: preperm_reject events XOR denial receipts.
 
-Verifies the invariant that each refusal writes exactly one durable record:
-- Unattributable refusals (failed/missing auth, malformed requests, origin
-  failures) write exactly one mcp.preperm_reject event and NO denial receipt.
-- Attributable refusals (authenticated caller with known wallet, e.g.
-  demo_tool_not_allowed, key_tool_not_allowed) write exactly one denial
-  receipt and NO mcp.preperm_reject event when a permit is present, or exactly
-  one mcp.preperm_reject event and NO receipt when no permit is present.
+Verifies that audited shape and tool-allowlist refusals write one
+mcp.preperm_reject event per refusal and no denial receipt. Auth failures are
+audited only when explicitly enabled.
 
 Each refusal is retried to prove the record is written per refusal, not once
 per request.
@@ -35,7 +31,7 @@ from app.main import app
 from app.schemas.billing import ServiceCategory
 from app.services.api_key_service import get_api_key_service
 from app.services.service_registry import get_service_registry
-from tests.test_trust_helpers import provision_agent_wallet
+from tests.test_trust_helpers import create_tool_permit, provision_agent_wallet
 
 
 @pytest.fixture
@@ -342,6 +338,45 @@ async def test_attributable_key_tool_not_allowed_one_event_per_refusal(
             assert event["error"] == "key_tool_not_allowed"
             meta = json.loads(event["metadata_json"] or "{}")
             assert meta["reject_stage"] == "tool_allowlist"
+    finally:
+        get_service_registry().unregister_local(tool_name)
+
+
+@pytest.mark.anyio
+async def test_key_tool_refusal_with_permit_has_audit_without_receipt(
+    client, clean_database, preperm_flags
+):
+    provisioned = await provision_agent_wallet(client)
+    wallet_id = provisioned["agent_wallet_id"]
+    tool_name = "preperm.one.record.key.denied"
+    _register_tool(tool_name)
+    try:
+        key = await get_api_key_service().create_key(
+            wallet_id=wallet_id,
+            allowed_tools=["other.tool.only"],
+        )
+        permit = await create_tool_permit(
+            client,
+            wallet_id=wallet_id,
+            key_id=key["key_id"],
+            tool_name=tool_name,
+        )
+        before_events = await _count_preperm_reject_events(wallet_id=wallet_id)
+        before_receipts = await _count_receipts(wallet_id=wallet_id)
+        payload = _tools_call(tool=tool_name, wallet_id=wallet_id)
+        payload["params"]["mcpContext"]["permit_id"] = permit["permit_id"]
+
+        response = await client.post(
+            "/mcp/messages", json=payload, headers={"X-API-Key": key["api_key"]}
+        )
+
+        assert response.status_code == 200
+        assert response.json()["error"]["message"] == "key_tool_not_allowed"
+        assert "receipt" not in response.json()["error"].get("data", {})
+        assert (
+            await _count_preperm_reject_events(wallet_id=wallet_id) == before_events + 1
+        )
+        assert await _count_receipts(wallet_id=wallet_id) == before_receipts
     finally:
         get_service_registry().unregister_local(tool_name)
 

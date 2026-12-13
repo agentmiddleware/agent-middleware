@@ -2,16 +2,14 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { createContext, runInContext, runInNewContext } from "node:vm";
+import { checkIssuance } from "./demo-key-test-cases.mjs";
+import { createContext, runInContext } from "node:vm";
 
 const script = readFileSync(new URL("./demo-key/demo-key.js", import.meta.url), "utf8");
+const clientScript = readFileSync(new URL("./demo-client.js", import.meta.url), "utf8");
 const captureScript = readFileSync(new URL("./utm-capture.js", import.meta.url), "utf8");
-const commandTemplate = `API=https://api.agentmiddleware.dev
-KEY='YOUR_DEMO_KEY'
-WALLET='YOUR_WALLET_ID'
-curl -fsS "$API/v1/permits"
-curl -fsS "$API/mcp/tools/partner.echo/invoke"
-curl -fsS "$API/v1/receipts/$RECEIPT/portable"`;
+const pageHtml = readFileSync(new URL("./demo-key/index.html", import.meta.url), "utf8");
+const commandTemplate = pageHtml.match(/<code id="demo-commands">([\s\S]*?)<\/code>/)[1];
 
 function makePage(fetchResponse, options = {}) {
   const ids = [
@@ -22,11 +20,15 @@ function makePage(fetchResponse, options = {}) {
     "demo-api-key",
     "demo-wallet-id",
     "demo-budget-credits",
+    "demo-command-block",
     "demo-commands",
+    "copy-demo-commands",
+    "demo-commands-status",
   ];
   const elements = new Map(ids.map((id) => [id, {
-    disabled: false,
+    disabled: id === "copy-demo-commands",
     hidden: true,
+    focus() { this.focused = true; },
     textContent: id === "demo-commands" ? commandTemplate : "",
     value: "",
     listeners: {},
@@ -42,7 +44,8 @@ function makePage(fetchResponse, options = {}) {
     getElementById(id) { return elements.get(id); },
     set cookie(_) { forbidden(); },
   };
-  runInNewContext(script, {
+  const context = createContext({
+    AbortController, setTimeout, clearTimeout,
     document,
     location: {
       search: options.search || "",
@@ -52,16 +55,22 @@ function makePage(fetchResponse, options = {}) {
     URL,
     async fetch(url, options) {
       requests.push([url, options]);
-      return fetchResponse();
+      return fetchResponse(options);
     },
-    navigator: { clipboard: { async writeText(value) { copies.push(value); } } },
+    navigator: { clipboard: { async writeText(value) {
+      if (options.copyFails) throw new Error("clipboard blocked");
+      copies.push(value);
+    } } },
     localStorage: { setItem: forbidden, getItem: forbidden },
     sessionStorage: {
       getItem(key) { return session.has(key) ? session.get(key) : null; },
       setItem(key, value) { session.set(key, String(value)); },
     },
     console: { log: forbidden },
-  }, { filename: "demo-key.js" });
+  });
+  runInContext(captureScript, context, { filename: "utm-capture.js" });
+  runInContext(clientScript, context, { filename: "demo-client.js" });
+  runInContext(script, context, { filename: "demo-key.js" });
   return {
     elements,
     requests,
@@ -74,6 +83,10 @@ function makePage(fetchResponse, options = {}) {
   };
 }
 
+checkIssuance(makePage, {
+  trigger: "get-demo-key", status: "demo-key-status", result: "demo-key-result",
+});
+
 test("issuance uses an empty credential-free POST and renders one key as text", async () => {
   const key = "demo_<img src=x onerror=alert(1)>";
   const page = makePage(async () => ({
@@ -83,23 +96,30 @@ test("issuance uses an empty credential-free POST and renders one key as text", 
     },
   }));
 
+  assert.match(pageHtml, /id="copy-demo-commands"[^>]*disabled/);
+  assert.match(pageHtml, /id="demo-commands-status" role="status"/);
+  await page.click("copy-demo-commands");
+  assert.deepEqual(page.copies, []);
   await page.click("get-demo-key");
   assert.equal(page.requests.length, 1);
   const [url, options] = page.requests[0];
   assert.equal(url, "https://api.agentmiddleware.dev/v1/demo/keys");
   assert.equal(options.method, "POST");
   assert.equal(options.credentials, "omit");
-  assert.deepEqual(Object.keys(options).sort(), ["credentials", "method"]);
+  assert.deepEqual(Object.keys(options).sort(), ["credentials", "method", "signal"]);
   assert.equal(page.elements.get("get-demo-key").disabled, true);
   assert.equal(page.elements.get("demo-key-result").hidden, false);
   assert.equal(page.elements.get("demo-api-key").value, key);
   assert.equal(page.elements.get("demo-wallet-id").textContent, "wallet_demo_1");
   assert.equal(page.elements.get("demo-budget-credits").textContent, "25");
-  assert.equal(page.elements.get("demo-commands").textContent,
+  assert.equal(page.elements.get("demo-commands").textContent, commandTemplate);
+  await page.click("copy-demo-commands");
+  assert.equal(page.elements.get("demo-commands").textContent, commandTemplate);
+  assert.equal(page.copies[0],
     commandTemplate.replace("KEY='YOUR_DEMO_KEY'", `KEY='${key}'`)
       .replace("WALLET='YOUR_WALLET_ID'", "WALLET='wallet_demo_1'"));
   await page.click("copy-demo-key");
-  assert.deepEqual(page.copies, [key]);
+  assert.equal(page.copies[1], key);
   await page.click("get-demo-key");
   assert.equal(page.requests.length, 1);
   assert.equal(page.session.size, 0);
@@ -118,11 +138,25 @@ test("dollar sequences in response values remain literal in commands", async () 
   }));
 
   await page.click("get-demo-key");
+  await page.click("copy-demo-commands");
   assert.equal(
-    page.elements.get("demo-commands").textContent,
+    page.copies[0],
     commandTemplate.replace("KEY='YOUR_DEMO_KEY'", () => `KEY='${key}'`)
       .replace("WALLET='YOUR_WALLET_ID'", () => `WALLET='${wallet}'`),
   );
+});
+
+test("command copy failure retains placeholders and gives manual instructions", async () => {
+  const page = makePage(() => ({
+    status: 201,
+    async json() { return { api_key: randomUUID(), wallet_id: randomUUID(), budget_credits: 25 }; },
+  }), { copyFails: true });
+  await page.click("get-demo-key");
+  await page.click("copy-demo-commands");
+  assert.equal(page.elements.get("demo-commands").textContent, commandTemplate);
+  assert.equal(page.elements.get("demo-command-block").focused, true);
+  assert.match(page.elements.get("demo-commands-status").textContent, /replace the placeholders/);
+  assert.deepEqual(page.copies, []);
 });
 
 test("issuance sends stored UTM overridden by the page URL plus referrer", async () => {
@@ -228,7 +262,7 @@ test("the first external referrer sticks and a same-origin referrer is only post
 
 test("issuance failures show actionable messages and allow retry", async () => {
   const messages = new Map([
-    [403, "This page is not allowed to issue demo keys right now. Try the curl fallback below."],
+    [403, "This page cannot issue demo keys right now. Try the curl fallback below."],
     [404, "The demo is off right now. Please try again later."],
     [429, "Demo key requests are rate limited. Please try again later."],
     [503, "Demo key issuance is temporarily unavailable. Please try again later."],
@@ -252,6 +286,7 @@ test("utm-capture.js and demo-key.js share one classic-script global", () => {
   const session = new Map();
   const listeners = {};
   const context = createContext({
+    AbortController, setTimeout, clearTimeout,
     document: {
       referrer: "https://news.example/item",
       getElementById(id) {
@@ -276,25 +311,23 @@ test("utm-capture.js and demo-key.js share one classic-script global", () => {
     },
   });
   runInContext(captureScript, context, { filename: "utm-capture.js" });
+  runInContext(clientScript, context, { filename: "demo-client.js" });
   runInContext(script, context, { filename: "demo-key.js" });
   assert.equal(typeof listeners["get-demo-key"], "function");
   assert.equal(JSON.parse(session.get("amwDemoKeyUtm")).utm_source, "newsletter");
 });
 
-test("the REST invoke command sends its context as mcp_context", () => {
-  // POST /mcp/tools/{name}/invoke reads ToolCallRequest.mcp_context and
-  // ignores unknown keys, so a camelCase mcpContext would be dropped and the
-  // user's permit and request key would never reach the gateway.
-  const page = readFileSync(new URL("./demo-key/index.html", import.meta.url), "utf8");
-  const commands = page.match(/<code id="demo-commands">([\s\S]*?)<\/code>/)[1];
-  const invoke = commands.match(/INVOKE=\$\(curl[\s\S]*?-d "(.*)"\)/);
-  assert.ok(invoke, "invoke command not found");
-  const body = JSON.parse(invoke[1].replaceAll('\\"', '"'));
-  assert.deepEqual(Object.keys(body).sort(), ["arguments", "mcp_context", "name"]);
-  assert.deepEqual(Object.keys(body.mcp_context).sort(),
-    ["idempotency_key", "permit_id", "wallet_id"]);
-  const model = readFileSync(
-    new URL("../gateway/app/routers/mcp.py", import.meta.url), "utf8");
-  const request = model.match(/class ToolCallRequest\(BaseModel\):([\s\S]*?)\n\n\n/)[1];
-  assert.match(request, /\n    mcp_context: /);
+test("the walkthrough binds an explicit permit and reuses a single MCP request key", () => {
+  assert.match(commandTemplate, /curl -fsS -X POST "\$API\/mcp"/);
+  assert.match(commandTemplate, /Accept: application\/json, text\/event-stream/);
+  assert.match(commandTemplate, /Idempotency-Key: \$CALL_IDEM/);
+  assert.equal(commandTemplate.match(/CALL_IDEM=/g).length, 1);
+  assert.equal(commandTemplate.match(/=\$\(call_echo\)/g).length, 2);
+  assert.match(commandTemplate, /test "\$RECEIPT" = "\$REPLAY"/);
+  const payload = commandTemplate.match(/call_echo\(\) \{[\s\S]*?-d "(.*)" /)[1];
+  const body = JSON.parse(payload.replaceAll('\\"', '"'));
+  assert.equal(body.method, "tools/call");
+  assert.equal(body.params.name, "partner.echo");
+  assert.equal(body.params._meta["io.agentmiddleware/permit_id"], "$PERMIT");
+  assert.doesNotMatch(commandTemplate, /\/mcp\/tools\/.*\/invoke/);
 });

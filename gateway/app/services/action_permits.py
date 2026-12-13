@@ -377,10 +377,29 @@ def action_execution_identity(
             ).encode("utf-8")
         ).hexdigest()
 
+    payload: dict[str, Any] = {
+        **owner,
+        "action_payload_hash": permit.action_payload_hash,
+    }
+    if operation := getattr(permit, "business_operation_id", None):
+        from app.core.config import get_settings
+        from app.services.intents import logical_intent_hash
+
+        # Bind replay to the same principal and provider namespace. Keep the
+        # permit-derived owner key stable when policies change.
+        policy = get_settings().MCP_INTENT_POLICIES.get(binding.public_tool_id)
+        if policy is not None:
+            if not policy.get("principal") or not policy.get("provider_target"):
+                raise ValueError("intent_policy_invalid")
+            payload["intent_ref"] = logical_intent_hash(
+                policy["principal"],
+                policy["provider_target"],
+                operation,
+            )
     return ActionExecutionIdentity(
         endpoint=ACTION_MCP_IDEMPOTENCY_ENDPOINT,
         idempotency_key="act1-" + digest(owner),
-        request_payload={**owner, "action_payload_hash": permit.action_payload_hash},
+        request_payload=payload,
         native_idempotency_key="act1-"
         + digest(
             {

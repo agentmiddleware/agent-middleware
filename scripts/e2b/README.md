@@ -32,27 +32,30 @@ developer setup does not require a permanent install:
 
 ```bash
 export E2B_API_KEY='your key from e2b.dev'
-uv run --with 'e2b>=1.0.0' python scripts/e2b/run_failure_tests
+uv run --with 'e2b>=2.0.0,<3' python scripts/e2b/run_failure_tests
 ```
 
 Without `E2B_API_KEY` and without `--dry-run`, the script exits 2 with a clear
 message. If the key is set but `e2b` is missing, it also exits 2 before any
 sandbox is created. The key is read only from the environment and is never
-printed.
+printed. Use e2b 2.x: `Sandbox.create` is not available in 1.0.0.
 
-The payload uploaded to each sandbox excludes local secrets and databases
-(`.env*`, `*.pem`, `*.key`, `*.db`, and similar), matching `.gitignore`.
+The payload uploaded to each sandbox excludes local secrets, databases, and
+virtualenvs (`.env*`, `*.pem`, `*.key`, `*.db`, `.venv*`, and similar), matching
+`.gitignore`.
 
 Useful flags:
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--concurrency` | 10 | Cap on parallel sandboxes (or local workers) |
-| `--sandbox-timeout` | 900 | E2B sandbox lifetime in seconds |
+| `--sandbox-timeout` | 1500 | E2B sandbox lifetime in seconds |
 | `--command-timeout` | 600 | Per scenario command timeout in seconds |
 | `--repo-root` | this repo | Point at a monorepo or api-style checkout |
 
 Each sandbox is killed in a `finally` block, including on errors and timeouts.
+On SIGTERM or SIGINT the runner also kills any still-tracked sandboxes and
+cancels unfinished worker futures.
 
 ## CI
 
@@ -72,5 +75,4 @@ realistic full run is often on the order of `$0.10` to `$0.50` of usage,
 depending on how long `uv` install takes in each sandbox. The runner prints a
 usage estimate from summed sandbox durations after each E2B run.
 
-AMW Preview holds `$20K` of E2B for Startups credits; keep this workflow manual
-so those credits last.
+Keep this workflow manual so E2B credits last.

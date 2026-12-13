@@ -88,7 +88,7 @@ See [scripts/e2b/README.md](scripts/e2b/README.md).
 ```bash
 ./scripts/e2b/run_failure_tests --dry-run
 export E2B_API_KEY='…'
-uv run --with 'e2b>=1.0.0' python scripts/e2b/run_failure_tests
+uv run --with 'e2b>=2.0.0,<3' python scripts/e2b/run_failure_tests
 ```
 
 The GitHub Action `.github/workflows/e2b-failure-lab.yml` is manual only

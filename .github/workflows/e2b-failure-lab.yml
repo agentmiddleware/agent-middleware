@@ -24,8 +24,10 @@ on:
 permissions: {}
 
 concurrency:
+  # Keep an in-flight run alive so sandboxes can finish their finally/kill path
+  # instead of being SIGTERM'd mid-flight by a newer dispatch.
   group: e2b-failure-lab-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   failure-lab:
@@ -63,26 +65,32 @@ jobs:
           fi
           echo "mode=e2b" >> "$GITHUB_OUTPUT"
 
-      - name: Run failure lab
-        if: steps.gate.outputs.mode == 'dry-run' || steps.gate.outputs.mode == 'e2b'
+      - name: Run failure lab (dry-run)
+        if: steps.gate.outputs.mode == 'dry-run'
+        env:
+          TIER: ${{ inputs.tier }}
+        run: |
+          set -euo pipefail
+          chmod +x scripts/e2b/run_failure_tests
+          args=(--dry-run)
+          if [ -n "${TIER}" ] && [ "${TIER}" != "all" ]; then
+            args+=(--tier "${TIER}")
+          fi
+          # Intentionally omit E2B_API_KEY so dry-run children cannot inherit it.
+          uv run --no-project --python 3.12 python scripts/e2b/run_failure_tests "${args[@]}"
+
+      - name: Run failure lab (E2B)
+        if: steps.gate.outputs.mode == 'e2b'
         env:
           E2B_API_KEY: ${{ secrets.E2B_API_KEY }}
           TIER: ${{ inputs.tier }}
-          MODE: ${{ steps.gate.outputs.mode }}
         run: |
           set -euo pipefail
           chmod +x scripts/e2b/run_failure_tests
           args=()
-          if [ "${MODE}" = "dry-run" ]; then
-            args+=(--dry-run)
-          fi
           if [ -n "${TIER}" ] && [ "${TIER}" != "all" ]; then
             args+=(--tier "${TIER}")
           fi
-          if [ "${MODE}" = "dry-run" ]; then
-            uv run --no-project --python 3.12 python scripts/e2b/run_failure_tests "${args[@]}"
-          else
-            # Host needs the e2b package; each sandbox installs its own uv toolchain.
-            uv run --no-project --python 3.12 --with 'e2b>=1.0.0' \
-              python scripts/e2b/run_failure_tests "${args[@]}"
-          fi
+          # Host needs e2b 2.x (Sandbox.create); each sandbox installs its own uv toolchain.
+          uv run --no-project --python 3.12 --with 'e2b>=2.0.0,<3' \
+            python scripts/e2b/run_failure_tests "${args[@]}"

@@ -23,6 +23,7 @@ import io
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tarfile
@@ -36,8 +37,16 @@ SCRIPT_PATH = Path(__file__).resolve()
 DEFAULT_REPO_ROOT = SCRIPT_PATH.parents[2]
 
 DEFAULT_CONCURRENCY = 10
-DEFAULT_SANDBOX_TIMEOUT_S = 900
+# Sandbox lifetime must cover setup plus one scenario command (and a buffer).
 DEFAULT_COMMAND_TIMEOUT_S = 600
+DEFAULT_SANDBOX_TIMEOUT_S = 1500
+
+# Host SDK: Sandbox.create exists in 2.x; 1.0.0 does not expose it.
+E2B_HOST_DEP = "e2b>=2.0.0,<3"
+
+# Live sandboxes for SIGTERM/SIGINT cleanup when the process is cancelled.
+_LIVE_SANDBOXES: set[Any] = set()
+_LIVE_SANDBOXES_LOCK = threading.Lock()
 
 # Default E2B base template: 2 vCPU, 0.5 GiB RAM (docs.e2b.dev/pricing).
 COST_PER_SECOND_USD = 0.000028 + 0.00000225
@@ -210,6 +219,11 @@ def select_scenarios(
         chosen = [s for s in chosen if s.test_id in wanted]
         missing = wanted - {s.test_id for s in chosen}
         if missing:
+            if tier:
+                die(
+                    f"Scenario id(s) {', '.join(sorted(missing))} are not in "
+                    f"tier '{tier}' (or are unknown)."
+                )
             die(f"Unknown scenario id(s): {', '.join(sorted(missing))}")
     if not chosen:
         die("No scenarios matched the selection.")
@@ -453,6 +467,37 @@ def _run_sandbox_command(sandbox: Any, command: str, *, timeout: int) -> Any:
         return exc
 
 
+def _register_live_sandbox(sandbox: Any) -> None:
+    with _LIVE_SANDBOXES_LOCK:
+        _LIVE_SANDBOXES.add(sandbox)
+
+
+def _unregister_live_sandbox(sandbox: Any) -> None:
+    with _LIVE_SANDBOXES_LOCK:
+        _LIVE_SANDBOXES.discard(sandbox)
+
+
+def _kill_live_sandboxes() -> None:
+    with _LIVE_SANDBOXES_LOCK:
+        sandboxes = list(_LIVE_SANDBOXES)
+        _LIVE_SANDBOXES.clear()
+    for sandbox in sandboxes:
+        with contextlib.suppress(Exception):
+            sandbox.kill()
+
+
+def _install_signal_handlers() -> None:
+    """Best-effort cleanup when CI cancels the job (SIGTERM) or the user hits Ctrl-C."""
+
+    def _handler(signum: int, _frame: Any) -> None:
+        _kill_live_sandboxes()
+        raise SystemExit(128 + signum)
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        with contextlib.suppress(ValueError, OSError):
+            signal.signal(sig, _handler)
+
+
 def run_in_e2b(
     layout: LabLayout,
     scenario: Scenario,
@@ -470,6 +515,7 @@ def run_in_e2b(
     sandbox_id: str | None = None
     try:
         sandbox = Sandbox.create(api_key=api_key, timeout=sandbox_timeout_s)
+        _register_live_sandbox(sandbox)
         sandbox_id = getattr(sandbox, "sandbox_id", None) or getattr(
             sandbox, "id", None
         )
@@ -548,6 +594,7 @@ def run_in_e2b(
         )
     finally:
         if sandbox is not None:
+            _unregister_live_sandbox(sandbox)
             with contextlib.suppress(Exception):
                 sandbox.kill()
 
@@ -587,7 +634,7 @@ def print_summary(results: list[ScenarioResult], *, dry_run: bool) -> None:
     failed = len(results) - passed
     total_s = sum(r.duration_s for r in results)
     print(f"Summary: {passed} passed, {failed} failed, {len(results)} total")
-    print(f"Wall-clock sum of scenario durations: {total_s:.1f}s")
+    print(f"Sum of scenario durations: {total_s:.1f}s")
     if not dry_run:
         estimate = total_s * COST_PER_SECOND_USD
         print(
@@ -649,10 +696,39 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _run_pool(
+    worker: Any,
+    scenarios: list[Scenario],
+    *,
+    concurrency: int,
+    results: list[ScenarioResult],
+    lock: threading.Lock,
+) -> None:
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=concurrency)
+    futures: list[concurrent.futures.Future[ScenarioResult]] = []
+    try:
+        futures = [pool.submit(worker, scenario) for scenario in scenarios]
+        for future in concurrent.futures.as_completed(futures):
+            with lock:
+                results.append(future.result())
+    except BaseException:
+        for future in futures:
+            future.cancel()
+        _kill_live_sandboxes()
+        raise
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.concurrency < 1:
         die("--concurrency must be at least 1")
+    if args.sandbox_timeout < args.command_timeout + 60:
+        die(
+            "--sandbox-timeout must be at least --command-timeout plus 60 seconds "
+            f"(got sandbox={args.sandbox_timeout}, command={args.command_timeout})."
+        )
 
     layout = resolve_layout(args.repo_root)
     scenarios = select_scenarios(
@@ -669,6 +745,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"\n{len(scenarios)} scenario(s)")
         return 0
 
+    if args.dry_run:
+        # Match the documented dry-run contract: do not read E2B_API_KEY.
+        os.environ.pop("E2B_API_KEY", None)
+
     api_key = os.environ.get("E2B_API_KEY", "").strip()
     if not args.dry_run and not api_key:
         die(
@@ -678,17 +758,18 @@ def main(argv: list[str] | None = None) -> int:
         )
     if not args.dry_run:
         # Fail before creating sandboxes when the host lacks the SDK.
-        # Documented invocation: uv run --with 'e2b>=1.0.0' python ...
         try:
             import e2b  # noqa: F401
         except ImportError:
             die(
                 "The e2b package is not installed in this Python environment. "
                 "Use the documented host command:\n"
-                "  uv run --with 'e2b>=1.0.0' python scripts/e2b/run_failure_tests\n"
+                f"  uv run --with '{E2B_HOST_DEP}' python scripts/e2b/run_failure_tests\n"
                 "or pass --dry-run to execute the same selection locally.",
                 code=2,
             )
+
+    _install_signal_handlers()
 
     # Never put the key into argv, files, or logs. Threads only receive a local.
     results: list[ScenarioResult] = []
@@ -710,13 +791,13 @@ def main(argv: list[str] | None = None) -> int:
             )
             return result
 
-        with concurrent.futures.ThreadPoolExecutor(
-            max_workers=args.concurrency
-        ) as pool:
-            futures = [pool.submit(_local, scenario) for scenario in scenarios]
-            for future in concurrent.futures.as_completed(futures):
-                with lock:
-                    results.append(future.result())
+        _run_pool(
+            _local,
+            scenarios,
+            concurrency=args.concurrency,
+            results=results,
+            lock=lock,
+        )
     else:
         print(
             f"E2B run: {len(scenarios)} sandbox(es), concurrency={args.concurrency}, "
@@ -742,13 +823,13 @@ def main(argv: list[str] | None = None) -> int:
             )
             return result
 
-        with concurrent.futures.ThreadPoolExecutor(
-            max_workers=args.concurrency
-        ) as pool:
-            futures = [pool.submit(_remote, scenario) for scenario in scenarios]
-            for future in concurrent.futures.as_completed(futures):
-                with lock:
-                    results.append(future.result())
+        _run_pool(
+            _remote,
+            scenarios,
+            concurrency=args.concurrency,
+            results=results,
+            lock=lock,
+        )
 
     print_summary(results, dry_run=args.dry_run)
     return 0 if all(r.status == "PASS" for r in results) else 1

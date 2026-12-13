@@ -15,7 +15,7 @@ Do not run the test suite as evidence. Drive the surface below and capture what 
    `cd gateway && uv run --no-project --isolated --python 3.12 --with-requirements requirements-dev.txt --with-editable '../sdk/python[verify]' python scripts/quickstart.py --port 8765 --state-dir <scratch>/state`
 2. Ready when `GET http://127.0.0.1:8765/.well-known/agent.json` answers 200 (about 8 seconds).
 3. `POST /v1/dev-keys/self-provision` with `{"agent_id": "..."}` returns `api_key`, `wallet_id`, `key_id` (1000 synthetic dev credits).
-4. `POST /v1/permits` (headers `X-API-Key`, `Idempotency-Key`) with `allowed_tools: ["partner.notes.write"]`, `scopes: ["tool:partner.notes.write:invoke", "billing:charge"]`, `max_credits`, `expires_at`.
+4. `POST /v1/permits` (headers `X-API-Key`, `Idempotency-Key`) with `issuer_wallet_id` and `subject_wallet_id` (both required, both the `wallet_id` from step 3), `subject_key_id` (the `key_id` from step 3, to bind the permit to that key), `allowed_tools: ["partner.notes.write"]`, `scopes: ["tool:partner.notes.write:invoke", "billing:charge"]`, `max_credits`, `expires_at` (ISO 8601). Without the two wallet fields it answers 422.
 5. Call the tool on any of three routes:
    - `POST /mcp/messages`: JSON-RPC `tools/call`, `params.mcpContext` = `{wallet_id, permit_id, idempotency_key}`.
    - `POST /mcp`: same body, and the header `Accept: application/json, text/event-stream` is required (406 without it).

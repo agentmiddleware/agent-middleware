@@ -9525,7 +9525,7 @@
           "issuer": {
             "type": "string",
             "title": "Issuer",
-            "description": "Public origin of the issuing plane; empty when PUBLIC_URL is unset."
+            "description": "Receipt issuer label, defaulting to the configured public origin."
           },
           "alg": {
             "type": "string",

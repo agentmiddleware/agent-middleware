@@ -1,0 +1,415 @@
+{
+  "statuses": {
+    "check": "A rule in scripts/correction_loop/checks.py reports it. Advisory until the maintainer approves it as a required check.",
+    "existing-check": "Already enforced by a required check, a test, or the main ruleset.",
+    "candidate": "A deterministic check looks possible. Waiting for the maintainer to approve it.",
+    "judgment": "Needs a reviewer. No deterministic check is proposed."
+  },
+  "patterns": [
+    {
+      "id": "dashes-in-copy",
+      "name": "Em or en dash in user facing copy",
+      "status": "check",
+      "enforced_by": "AMW001",
+      "match": [
+        "\\bem[- ]?dash",
+        "\\ben[- ]?dash",
+        "prohibited dash",
+        "spaced (?:hyphen|dash)",
+        "\\bdash(?:es)? in\\b"
+      ]
+    },
+    {
+      "id": "sdk-imports-gateway",
+      "name": "Apache-2.0 code depends on the gateway package",
+      "status": "check",
+      "enforced_by": "AMW002",
+      "match": [
+        "SDK (?:now |should not |must not )?(?:depends?|imports?) (?:on |of )?the gateway",
+        "lazy import of the gateway",
+        "import of the gateway package",
+        "module named \"app\\."
+      ]
+    },
+    {
+      "id": "suppression-or-workaround-comment",
+      "name": "Comment silences a checker or excuses a workaround",
+      "status": "check",
+      "enforced_by": "AMW003",
+      "match": [
+        "type: ?ignore",
+        "\\bnoqa\\b",
+        "pragma: no cover",
+        "suppress(?:es|ed|ing)? (?:the |a )?(?:warning|lint|finding|check|error)",
+        "\\bworkaround\\b",
+        "\\bHACK\\b",
+        "\\bTODO\\b",
+        "\\bFIXME\\b"
+      ]
+    },
+    {
+      "id": "commit-not-signed-off",
+      "name": "Commit without a Signed-off-by trailer",
+      "status": "check",
+      "enforced_by": "AMW004",
+      "match": [
+        "sign(?:ed)?[- ]off",
+        "Signed-off-by",
+        "\\bDCO\\b",
+        "git commit -s"
+      ]
+    },
+    {
+      "id": "no-run-evidence",
+      "name": "Claim of a passing run with no attached output",
+      "status": "check",
+      "enforced_by": "AMW005",
+      "match": [
+        "could not be (?:run|verified) locally",
+        "tests? (?:was|were) (?:not run|skipped locally)",
+        "test execution was blocked",
+        "no (?:run )?output attached",
+        "unverified claim"
+      ]
+    },
+    {
+      "id": "branch-not-current",
+      "name": "Branch conflicts with main or is behind it",
+      "status": "existing-check",
+      "enforced_by": "main ruleset: branch must be up to date before merge",
+      "match": [
+        "merge conflict",
+        "conflicts? with (?:current )?(?:origin/)?main",
+        "\\bCONFLICTING\\b",
+        "rebase (?:onto|on) (?:current )?main",
+        "needs a rebase",
+        "branch (?:is )?(?:behind|out of date)",
+        "current with main",
+        "up[- ]to[- ]date branch"
+      ]
+    },
+    {
+      "id": "unresolved-review-threads",
+      "name": "Review threads left open at QA",
+      "status": "existing-check",
+      "enforced_by": "main ruleset: review threads must be resolved",
+      "match": [
+        "unresolved (?:\\w+ ){0,3}threads?",
+        "open (?:\\w+ ){0,3}threads?",
+        "unaddressed threads?",
+        "threads? (?:are |is )?(?:still )?(?:open|unresolved)",
+        "review threads (?:are )?resolved"
+      ]
+    },
+    {
+      "id": "ci-red-or-not-run",
+      "name": "Required CI red or not run on the head commit",
+      "status": "existing-check",
+      "enforced_by": "required checks: CI result, gitleaks, Engine Review Pass",
+      "match": [
+        "CI is red",
+        "CI result (?:and|fails|failed)",
+        "no required CI",
+        "full gateway CI has not run",
+        "only \\d+ light checks",
+        "fails? mypy",
+        "green `?CI result",
+        "QA PASS (?:means|names)"
+      ]
+    },
+    {
+      "id": "force-push-or-admin-merge",
+      "name": "Force push or admin merge",
+      "status": "existing-check",
+      "enforced_by": "main ruleset: no force push to main, linear history. Force pushes to a pull request branch are not checked.",
+      "match": [
+        "force[- ]push",
+        "admin[- ]merge",
+        "admin force"
+      ]
+    },
+    {
+      "id": "secret-or-local-file-committed",
+      "name": "Secret, key, .env file or local database committed",
+      "status": "existing-check",
+      "enforced_by": "required check gitleaks, and the pre-commit secret scan",
+      "match": [
+        "commit(?:ted)? (?:`?\\.env|secrets?|keys?|credentials?|local databases?)",
+        "\\.env files",
+        "secret scan",
+        "gitleaks"
+      ]
+    },
+    {
+      "id": "openapi-drift",
+      "name": "OpenAPI description out of step with the routes",
+      "status": "candidate",
+      "match": [
+        "openapi",
+        "response in the (?:API )?schema",
+        "schema drift"
+      ],
+      "note": "A check exists: gateway/scripts/export_openapi.py --check runs in the trust release gate, which is not a required check."
+    },
+    {
+      "id": "tests-cannot-fail",
+      "name": "Test that cannot fail",
+      "status": "existing-check",
+      "enforced_by": "gateway/tests/test_quality_gate.py and the ruff PT rules",
+      "match": [
+        "tests? (?:can ?not|cannot|can never|never) fails?",
+        "vacuous",
+        "asserts? nothing",
+        "always pass(?:es)?",
+        "tautolog",
+        "does not assert",
+        "no assertions?",
+        "would (?:still )?pass (?:even )?(?:if|when|without)",
+        "passes (?:even )?(?:if|when|without) the (?:fix|change|code)"
+      ]
+    },
+    {
+      "id": "alembic-single-head",
+      "name": "Migration chain must keep a single Alembic head",
+      "status": "existing-check",
+      "enforced_by": "gateway/tests/test_api_chain_port_migrations.py::test_single_head_and_ported_order",
+      "match": [
+        "single (?:alembic )?head",
+        "alembic heads",
+        "multiple heads",
+        "one alembic head"
+      ]
+    },
+    {
+      "id": "synthetic-data",
+      "name": "Invented data where the product must supply the record",
+      "status": "candidate",
+      "enforced_by": null,
+      "match": [
+        "synthetic",
+        "fabricat",
+        "\\binvented\\b",
+        "hand[- ]?written (?:receipt|wallet|record|id|signature)",
+        "real[- ]data",
+        "real data only",
+        "product[- ]generated",
+        "written by hand",
+        "recorded real (?:calls?|data|receipts?|responses?)",
+        "(?:fixtures?|inputs?|data) through the product",
+        "from recorded (?:real )?(?:calls?|runs?)"
+      ],
+      "note": "Needs a written definition of what counts as product-recorded data before a rule can be exact."
+    },
+    {
+      "id": "test-nondeterminism",
+      "name": "Test depends on chance, the clock, or timing",
+      "status": "candidate",
+      "enforced_by": null,
+      "match": [
+        "uuid4",
+        "\\brandom\\.",
+        "flak(?:y|e|iness)",
+        "non-?deterministic",
+        "deterministic values",
+        "time\\.sleep",
+        "wall[- ]clock",
+        "timing[- ]dependent",
+        "depends? on (?:timing|chance|the clock)",
+        "latency flake",
+        "run the tests serially"
+      ]
+    },
+    {
+      "id": "swallowed-error",
+      "name": "Error swallowed or hidden",
+      "status": "candidate",
+      "enforced_by": null,
+      "match": [
+        "swallow",
+        "bare except",
+        "broad except",
+        "except Exception",
+        "silently (?:ignore|drop|skip|fail|pass|continue|return)",
+        "ignores? (?:the )?(?:error|exception|failure)",
+        "mask(?:s|ed)? (?:the )?(?:error|failure|exception)",
+        "hide (?:the )?failures?"
+      ]
+    },
+    {
+      "id": "spec-change-without-rfc",
+      "name": "Normative spec change with no RFC issue",
+      "status": "candidate",
+      "enforced_by": null,
+      "match": [
+        "RFC issue",
+        "normative (?:material|spec)"
+      ]
+    },
+    {
+      "id": "unpinned-version",
+      "name": "Tool or dependency version not pinned",
+      "status": "candidate",
+      "enforced_by": null,
+      "match": [
+        "unpinned",
+        "\\bpin(?:ned)? (?:the |a |an )?(?:action|version|sha|digest|checker|image|tool)",
+        "floating (?:tag|version)",
+        "@latest",
+        "version the requirements declare"
+      ]
+    },
+    {
+      "id": "broken-link",
+      "name": "Broken or wrong link in documentation",
+      "status": "candidate",
+      "enforced_by": null,
+      "match": [
+        "broken link",
+        "dead link",
+        "relative links?",
+        "link (?:points|resolves|target)",
+        "clone URLs?",
+        "NXDOMAIN",
+        "returns 404",
+        "does not resolve"
+      ]
+    },
+    {
+      "id": "docs-out-of-step",
+      "name": "Documentation contradicts or omits the new behavior",
+      "status": "judgment",
+      "enforced_by": null,
+      "match": [
+        "\\bdocs?\\b.{0,80}(?:still says?|contradicts?|does not mention|stale|out of date|outdated)",
+        "(?:document|describe) (?:the|both|each|every|new|newly|how|that|this)",
+        "update the (?:docs?|documentation|readme|runbook|guide|changelog)",
+        "documentation (?:says|claims|still|omits)",
+        "(?:readme|runbook|guide|changelog) (?:still|says|claims|omits)",
+        "stale (?:doc|claim|text|instruction)"
+      ]
+    },
+    {
+      "id": "missing-test",
+      "name": "Behavior change with no test",
+      "status": "judgment",
+      "enforced_by": null,
+      "match": [
+        "add (?:a |an )?(?:regression |negative |unit |focused )?tests?\\b",
+        "missing (?:a |regression )?tests?",
+        "\\buntested\\b",
+        "no test covers",
+        "not covered by (?:a |any )?tests?",
+        "tests? for behavior changes",
+        "require tests"
+      ]
+    },
+    {
+      "id": "idempotency-or-replay",
+      "name": "Retry or replay can repeat an effect",
+      "status": "judgment",
+      "enforced_by": null,
+      "match": [
+        "idempoten",
+        "\\breplay",
+        "double[- ]?(?:charge|debit|spend)",
+        "charged? twice",
+        "duplicate (?:charge|debit|refund|dispatch)",
+        "re-?dispatch"
+      ]
+    },
+    {
+      "id": "tenant-or-ownership-boundary",
+      "name": "Tenant, wallet or ownership boundary not enforced",
+      "status": "judgment",
+      "enforced_by": null,
+      "match": [
+        "cross[- ]tenant",
+        "\\btenant",
+        "ownership",
+        "(?:another|other|foreign) (?:wallet|tenant|agent)",
+        "not owned",
+        "authoriz",
+        "wallet[- ]scoped",
+        "tenant boundaries"
+      ]
+    },
+    {
+      "id": "race-or-concurrency",
+      "name": "Race or concurrency fault",
+      "status": "judgment",
+      "enforced_by": null,
+      "match": [
+        "\\brace\\b",
+        "\\braces\\b",
+        "concurren",
+        "\\batomic",
+        "TOCTOU",
+        "\\block(?:s|ed|ing)?\\b",
+        "in[- ]flight"
+      ]
+    },
+    {
+      "id": "secret-exposure",
+      "name": "Secret or key printed, logged or lost",
+      "status": "judgment",
+      "enforced_by": null,
+      "match": [
+        "(?:secret|api key|token|credential|private key|one-time key).{0,60}(?:log|print|echo|leak|expos|plaintext|lost|argv|process list)",
+        "(?:log|print|echo|leak|expos).{0,60}(?:secret|api key|token|credential|private key)",
+        "never print secret"
+      ]
+    },
+    {
+      "id": "information-leak",
+      "name": "Response reveals state it should hide",
+      "status": "judgment",
+      "enforced_by": null,
+      "match": [
+        "\\bleaks?\\b",
+        "reveals? whether",
+        "enumerat",
+        "distinguish(?:es|able)?",
+        "error code reveals"
+      ]
+    },
+    {
+      "id": "unbounded-resource",
+      "name": "No limit, cap or timeout on a resource",
+      "status": "judgment",
+      "enforced_by": null,
+      "match": [
+        "unbounded",
+        "without (?:a |any )?(?:limit|timeout|bound|cap)",
+        "no (?:limit|timeout|cap|bound)\\b",
+        "\\bcap the\\b",
+        "\\bbound the\\b",
+        "materializ",
+        "memory (?:grow|exhaust)"
+      ]
+    },
+    {
+      "id": "migration-safety",
+      "name": "Migration breaks an existing database or cannot roll back",
+      "status": "judgment",
+      "enforced_by": null,
+      "match": [
+        "alembic",
+        "\\bmigrations?\\b",
+        "downgrade",
+        "backfill"
+      ]
+    },
+    {
+      "id": "ci-workflow-config",
+      "name": "CI workflow or repository script fault",
+      "status": "judgment",
+      "enforced_by": null,
+      "paths": [
+        ".github/*"
+      ],
+      "match": [
+        "."
+      ]
+    }
+  ]
+}

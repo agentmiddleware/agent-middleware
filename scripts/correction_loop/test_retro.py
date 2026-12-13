@@ -1,0 +1,200 @@
+"""The retroactive run must count what a change added, not what was already there."""
+
+import subprocess
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import checks
+import retro
+
+EM = checks.EM_DASH
+
+
+class HistoryCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        self.git("init", "-q", "-b", "main")
+
+        self.write("docs/a.md", f"one {EM} two\n")
+        self.write("docs/b.md", f"p {EM} q {EM} r\n")
+        self.write("sdk/python/src/amw/m.py", "import os\n")
+        self.first = self.commit("Import the project")
+
+        self.write("docs/a.md", f"one {EM} two {EM} three\n")
+        self.write("docs/b.md", f"p, q {EM} r\n")
+        self.write("gateway/app/n.py", "import x  # type: ignore[import]\n")
+        self.write("sdk/python/src/amw/m.py", "import os\nimport app\n")
+        self.second = self.commit(
+            "Add the retry path (#12)\n\nSigned-off-by: Test <test@example.com>"
+        )
+
+        self.git("mv", "docs/a.md", "docs/c.md")
+        self.third = self.commit("Rename the guide (#13)")
+
+    def git(self, *args: str) -> str:
+        return subprocess.run(
+            [
+                "git",
+                "-C",
+                str(self.root),
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                *args,
+            ],
+            capture_output=True,
+            check=True,
+            text=True,
+        ).stdout
+
+    def write(self, path: str, text: str) -> None:
+        target = self.root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+
+    def commit(self, message: str) -> str:
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", message)
+        return self.git("rev-parse", "HEAD").strip()
+
+
+class MeasureTests(HistoryCase):
+    def test_the_first_commit_adds_everything_it_holds(self) -> None:
+        result = retro.measure(self.root, None, self.first)
+        self.assertEqual(
+            result["AMW001"],
+            {"added": 3, "removed": 0, "files": ["docs/a.md", "docs/b.md"]},
+        )
+        self.assertEqual(result["AMW002"]["added"], 0)
+
+    def test_a_change_is_charged_only_for_files_that_grew(self) -> None:
+        result = retro.measure(self.root, self.first, self.second)
+        self.assertEqual(
+            result["AMW001"], {"added": 1, "removed": 1, "files": ["docs/a.md"]}
+        )
+        self.assertEqual(
+            result["AMW002"],
+            {"added": 1, "removed": 0, "files": ["sdk/python/src/amw/m.py"]},
+        )
+        self.assertEqual(
+            result["AMW003"], {"added": 1, "removed": 0, "files": ["gateway/app/n.py"]}
+        )
+
+    def test_a_rename_adds_nothing(self) -> None:
+        result = retro.measure(self.root, self.second, self.third)
+        for rule_id in retro.TREE_RULES:
+            with self.subTest(rule=rule_id):
+                self.assertEqual(
+                    result[rule_id], {"added": 0, "removed": 0, "files": []}
+                )
+
+    def test_added_minus_removed_equals_what_the_tree_holds(self) -> None:
+        commits = retro.main_commits(self.root, "main")
+        entries = [retro.merged_entry(self.root, commit, {}) for commit in commits]
+        tree = checks.run_tree_rules(self.root, retro.TREE_RULES)
+        for rule_id in retro.TREE_RULES:
+            with self.subTest(rule=rule_id):
+                net = sum(
+                    entry["rules"][rule_id]["added"]
+                    - entry["rules"][rule_id]["removed"]
+                    for entry in entries
+                )
+                self.assertEqual(net, len(tree[rule_id]))
+
+
+class HistoryTests(HistoryCase):
+    def test_commits_carry_their_pull_request_and_sign_off(self) -> None:
+        commits = retro.main_commits(self.root, "main")
+        self.assertEqual(
+            [(c["sha"], c["parent"], c["pr"], c["signed_off"]) for c in commits],
+            [
+                (self.first, None, None, False),
+                (self.second, self.first, 12, True),
+                (self.third, self.second, 13, False),
+            ],
+        )
+
+    def test_an_open_pull_request_is_measured_from_where_it_left_main(self) -> None:
+        self.git("checkout", "-q", "-b", "codex/more", self.second)
+        self.write("docs/d.md", f"new {EM} text\n")
+        head = self.commit("Add a page")
+        pr = {
+            "number": 20,
+            "title": "Add a page",
+            "state": "OPEN",
+            "headRefName": "codex/more",
+            "createdAt": "2026-12-01T00:00:00Z",
+            "body": "## Validation\n\n- Tests: the whole gateway suite passed locally, 412 passed\n",
+            "labels": {"nodes": []},
+            "commits": {"nodes": [{"commit": {"oid": head}}]},
+        }
+        entry = retro.open_entry(self.root, pr, "main")
+        assert entry is not None
+        self.assertEqual(
+            entry["rules"]["AMW001"],
+            {"added": 1, "removed": 0, "files": ["docs/d.md"]},
+        )
+        self.assertEqual(
+            (entry["agent"], entry["unsigned_commits"], entry["evidence"]),
+            ("codex", 1, "prose"),
+        )
+        gone = dict(pr, commits={"nodes": [{"commit": {"oid": "f" * 40}}]})
+        self.assertIsNone(retro.open_entry(self.root, gone, "main"))
+
+
+class ReportTests(unittest.TestCase):
+    def entry(self, **extra) -> dict:
+        base = {
+            "kind": "merged",
+            "pr": 12,
+            "sha": "a" * 40,
+            "date": "2026-11-02",
+            "title": "t",
+            "agent": "claude",
+            "rules": {
+                rule_id: {"added": 0, "removed": 0, "files": []}
+                for rule_id in retro.TREE_RULES
+            },
+            "unsigned_commits": 0,
+            "evidence": "fenced-output",
+        }
+        return {**base, **extra}
+
+    def test_each_rule_reports_on_its_own_evidence(self) -> None:
+        clean = self.entry()
+        self.assertEqual(
+            [rule for rule in sorted(checks.RULES) if retro.reported(clean, rule)], []
+        )
+        dirty = self.entry(unsigned_commits=2, evidence="prose")
+        dirty["rules"]["AMW003"] = {"added": 4, "removed": 0, "files": ["x.py"]}
+        self.assertEqual(
+            [rule for rule in sorted(checks.RULES) if retro.reported(dirty, rule)],
+            ["AMW003", "AMW004", "AMW005"],
+        )
+
+    def test_dependabot_is_not_checked(self) -> None:
+        bot = self.entry(agent="dependabot", unsigned_commits=1, evidence="none")
+        self.assertEqual(
+            [rule for rule in sorted(checks.RULES) if retro.reported(bot, rule)], []
+        )
+
+    def test_report_totals_and_open_pull_requests(self) -> None:
+        added = self.entry(pr=30, evidence="none")
+        added["rules"]["AMW001"] = {"added": 5, "removed": 2, "files": ["docs/a.md"]}
+        opened = self.entry(kind="open", pr=40, unsigned_commits=3, evidence="none")
+        text = retro.render([self.entry(), added, opened], "origin/main", "2026-12-12")
+        self.assertIn("| AMW001 `dash-in-copy` | 1/2 (50%) | 5 | 2 |", text)
+        self.assertIn("| AMW005 `pr-evidence` | 1/2 (50%) | | |", text)
+        self.assertIn("| 2026-11 | 2 | 1 | 0 | 0 | 0 | 1 |", text)
+        self.assertIn("| #30 | 2026-11-02 | claude | 5 | `docs/a.md` |", text)
+        self.assertIn("| #40 | claude |  |  |  | 3 | no output |", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

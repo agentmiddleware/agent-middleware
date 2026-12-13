@@ -1,0 +1,349 @@
+"""Each rule must flag the mistake it was written for and leave correct code alone."""
+
+import contextlib
+import io
+import json
+import subprocess
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import checks
+
+EM = checks.EM_DASH
+EN = checks.EN_DASH
+
+
+class TreeCase(unittest.TestCase):
+    """A scratch git repository to run the tree rules against."""
+
+    def setUp(self) -> None:
+        self.temp = TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        self.git("init", "-q", "-b", "main")
+
+    def git(self, *args: str) -> str:
+        return subprocess.run(
+            [
+                "git",
+                "-C",
+                str(self.root),
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                *args,
+            ],
+            capture_output=True,
+            check=True,
+            text=True,
+        ).stdout
+
+    def write(self, path: str, text: str) -> None:
+        target = self.root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+
+    def commit(self, message: str) -> str:
+        self.git("add", "-A")
+        self.git("commit", "-q", "--allow-empty", "-m", message)
+        return self.git("rev-parse", "HEAD").strip()
+
+    def scan(self, rule_id: str) -> list[checks.Finding]:
+        return checks.run_tree_rules(self.root, [rule_id])[rule_id]
+
+    def run_main(self, *args: str) -> tuple[int, str]:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = checks.main(["--root", str(self.root), *args])
+        return code, out.getvalue()
+
+
+class DashInCopyTests(TreeCase):
+    def test_flags_em_dash_en_dash_and_entity_in_docs(self) -> None:
+        self.write(
+            "docs/guide.md",
+            f"One {EM} two\nplain line\nPages 3{EN}4 and &mdash; here\n",
+        )
+        found = [(f.line, f.col, f.detail) for f in self.scan("AMW001")]
+        self.assertEqual(
+            found,
+            [(1, 5, "em dash"), (3, 8, "en dash"), (3, 15, "dash entity &mdash;")],
+        )
+
+    def test_hyphens_and_minus_signs_are_not_dashes(self) -> None:
+        self.write(
+            "docs/guide.md",
+            "A well-known case - with a spaced hyphen, and 3-4 pages.\n",
+        )
+        self.assertEqual(self.scan("AMW001"), [])
+
+    def test_license_text_is_not_copy(self) -> None:
+        self.write("LICENSE", f"Terms {EM} conditions\n")
+        self.write("gateway/LICENSE.md", f"Terms {EM} conditions\n")
+        self.assertEqual(self.scan("AMW001"), [])
+
+    def test_flags_product_strings_but_not_comments_or_tests(self) -> None:
+        self.write(
+            "gateway/app/errors.py",
+            f'# a comment with {EM} is not copy\nMESSAGE = "Denied {EM} no permit"\n',
+        )
+        self.write(
+            "gateway/app/tests/test_errors.py", f'CASE = "Denied {EM} no permit"\n'
+        )
+        self.write("gateway/scripts/tool.py", f'NOTE = "internal {EM} script"\n')
+        found = [(f.path, f.line, f.detail) for f in self.scan("AMW001")]
+        self.assertEqual(found, [("gateway/app/errors.py", 2, "em dash in a string")])
+
+    def test_reports_the_line_inside_a_multiline_string(self) -> None:
+        self.write(
+            "sdk/python/src/amw/help.py", f'TEXT = """first\nsecond {EM} third\n"""\n'
+        )
+        self.assertEqual([f.line for f in self.scan("AMW001")], [2])
+
+    def test_flags_site_script_strings_but_not_comments(self) -> None:
+        self.write(
+            "site/app.js", f'// note {EM} skipped\nconst label = "Pay {EM} now";\n'
+        )
+        self.assertEqual(
+            [(f.path, f.line) for f in self.scan("AMW001")], [("site/app.js", 2)]
+        )
+
+
+class ApacheImportsGatewayTests(TreeCase):
+    def test_flags_every_way_of_importing_the_gateway(self) -> None:
+        self.write(
+            "sdk/python/src/amw/cli.py",
+            "import importlib\n"
+            "import app\n"
+            "from app.replay.cli import main\n"
+            "def lazy():\n"
+            '    return importlib.import_module("app.replay")\n'
+            'legacy = __import__("app.core")\n',
+        )
+        found = [(f.line, f.detail) for f in self.scan("AMW002")]
+        self.assertEqual(
+            sorted(found),
+            [
+                (2, "import app"),
+                (3, "from app.replay.cli import ..."),
+                (5, 'import_module("app.replay")'),
+                (6, '__import__("app.core")'),
+            ],
+        )
+
+    def test_leaves_other_modules_alone(self) -> None:
+        self.write(
+            "integrations/langchain/src/tool.py",
+            "import application\nfrom apps import x\nfrom .app import y\nimport amw.app\n",
+        )
+        self.assertEqual(self.scan("AMW002"), [])
+
+    def test_a_local_app_module_is_not_the_gateway(self) -> None:
+        self.write("integrations/demo/app.py", "VALUE = 1\n")
+        self.write("integrations/demo/run.py", "from app import VALUE\n")
+        self.assertEqual(self.scan("AMW002"), [])
+
+    def test_the_gateway_may_import_itself(self) -> None:
+        self.write("gateway/app/main.py", "from app.core import config\n")
+        self.assertEqual(self.scan("AMW002"), [])
+
+
+class SuppressionCommentTests(TreeCase):
+    def test_flags_comments_that_silence_a_checker(self) -> None:
+        self.write(
+            "gateway/app/a.py",
+            "import x  # type: ignore[import-not-found]\n"
+            "y = 1  # noqa: E501\n"
+            "z = 2  # pragma: no cover\n",
+        )
+        self.write("site/a.js", "// eslint-disable-next-line no-undef\nfoo();\n")
+        self.write("sdk/typescript/src/a.ts", "// @ts-ignore\nconst a = b;\n")
+        found = [(f.path, f.line, f.detail) for f in self.scan("AMW003")]
+        self.assertEqual(
+            found,
+            [
+                ("gateway/app/a.py", 1, "silences a checker"),
+                ("gateway/app/a.py", 2, "silences a checker"),
+                ("gateway/app/a.py", 3, "silences a checker"),
+                ("sdk/typescript/src/a.ts", 1, "silences a checker"),
+                ("site/a.js", 1, "silences a checker"),
+            ],
+        )
+
+    def test_flags_comments_that_defer_work(self) -> None:
+        self.write(
+            "gateway/app/b.py",
+            "# TODO: handle the retry\nvalue = 1  # temporary workaround\n",
+        )
+        self.write(".github/workflows/x.yml", "steps: []  # skip for now\n")
+        found = [(f.path, f.line, f.detail) for f in self.scan("AMW003")]
+        self.assertEqual(
+            found,
+            [
+                (".github/workflows/x.yml", 1, "excuses a workaround or defers work"),
+                ("gateway/app/b.py", 1, "excuses a workaround or defers work"),
+                ("gateway/app/b.py", 2, "excuses a workaround or defers work"),
+            ],
+        )
+
+    def test_strings_urls_and_plain_comments_pass(self) -> None:
+        self.write(
+            "gateway/app/c.py",
+            'HELP = "write TODO items in the tracker, never # noqa"\n'
+            "# Explains why the permit is checked before the debit.\n",
+        )
+        self.write(
+            "site/c.js",
+            'const url = "https://example.com/todo";\n// Renders the receipt.\n',
+        )
+        self.assertEqual(self.scan("AMW003"), [])
+
+
+class BaselineTests(TreeCase):
+    def test_a_file_fails_only_above_its_baseline(self) -> None:
+        self.write("docs/old.md", f"a {EM} b {EM} c\n")
+        self.write("docs/new.md", f"a {EM} b\n")
+        findings = self.scan("AMW001")
+        over = checks.over_baseline(findings, {"docs/old.md": 2})
+        self.assertEqual({f.path for f in over}, {"docs/new.md"})
+        over = checks.over_baseline(findings, {"docs/old.md": 1})
+        self.assertEqual(
+            sorted(f.path for f in over), ["docs/new.md", "docs/old.md", "docs/old.md"]
+        )
+
+    def test_baseline_is_written_then_only_goes_down(self) -> None:
+        self.write("docs/old.md", f"a {EM} b {EM} c\n")
+        self.commit("first")
+        code, _ = self.run_main("--update-baseline")
+        self.assertEqual(code, 0)
+        stored = json.loads((self.root / checks.BASELINE_PATH).read_text())
+        self.assertEqual(stored["rules"]["AMW001"], {"docs/old.md": 2})
+        self.assertEqual(stored["totals"]["AMW001"], 2)
+
+        self.write("docs/old.md", f"a {EM} b {EM} c {EM} d\n")
+        code, output = self.run_main("--update-baseline")
+        self.assertEqual(code, 1)
+        self.assertIn("AMW001 docs/old.md: 2 -> 3", output)
+        stored = json.loads((self.root / checks.BASELINE_PATH).read_text())
+        self.assertEqual(stored["rules"]["AMW001"], {"docs/old.md": 2})
+
+        self.write("docs/old.md", f"a {EM} b, c\n")
+        code, _ = self.run_main("--update-baseline")
+        self.assertEqual(code, 0)
+        stored = json.loads((self.root / checks.BASELINE_PATH).read_text())
+        self.assertEqual(stored["rules"]["AMW001"], {"docs/old.md": 1})
+
+    def test_main_fails_on_a_new_occurrence_and_says_how_to_fix_it(self) -> None:
+        self.write("docs/old.md", f"a {EM} b\n")
+        self.commit("first")
+        self.run_main("--update-baseline")
+        code, output = self.run_main("--rule", "AMW001")
+        self.assertEqual((code, output.strip()), (0, "Correction checks passed."))
+
+        self.write("docs/new.md", f"fresh {EM} text\n")
+        code, output = self.run_main("--rule", "AMW001")
+        self.assertEqual(code, 1)
+        self.assertIn("docs/new.md:1:7: AMW001", output)
+        self.assertNotIn("docs/old.md", output)
+        self.assertIn(checks.RULES["AMW001"].fix, output)
+
+        code, _ = self.run_main("--rule", "AMW001", "--advisory")
+        self.assertEqual(code, 0)
+
+
+class CommitSignOffTests(TreeCase):
+    def test_flags_only_commits_without_the_trailer(self) -> None:
+        self.commit("base")
+        base = self.git("rev-parse", "HEAD").strip()
+        self.write("a.txt", "a\n")
+        unsigned = self.commit("add a")
+        self.write("b.txt", "b\n")
+        self.commit("add b\n\nSigned-off-by: Test <test@example.com>")
+        commits = checks.commits_in_range(self.root, base)
+        self.assertEqual(len(commits), 2)
+        found = checks.scan_commit_sign_off(commits)
+        self.assertEqual(
+            [(f.path, f.detail) for f in found], [(unsigned[:12], "add a")]
+        )
+
+    def test_a_trailer_without_an_address_does_not_count(self) -> None:
+        found = checks.scan_commit_sign_off(
+            [("a" * 40, "subject\n\nSigned-off-by: Test")]
+        )
+        self.assertEqual(len(found), 1)
+
+
+class PullRequestEvidenceTests(unittest.TestCase):
+    HEAD = "1234567890abcdef1234567890abcdef12345678"
+    OTHER = "ffffffffffffffffffffffffffffffffffffffff"
+
+    def details(self, body: str) -> list[str]:
+        return [f.detail for f in checks.scan_pr_evidence(body, [self.HEAD])]
+
+    def block(self, sha: str, exit_code: int = 0, tree: str = "clean") -> str:
+        return f"<!-- amw-evidence commit={sha} exit={exit_code} tree={tree} -->"
+
+    def test_a_body_without_a_validation_section_fails(self) -> None:
+        self.assertEqual(
+            self.details("## Summary\n\nDid a thing.\n"), ["no Validation section"]
+        )
+
+    def test_a_claim_in_prose_is_not_evidence(self) -> None:
+        body = "## Validation\n\n- Tests: 22 passed\n- Other checks: ruff clean\n"
+        self.assertEqual(self.details(body), ["Validation has no evidence block"])
+
+    def test_evidence_for_a_commit_of_the_pull_request_passes(self) -> None:
+        body = f"## Validation\n\n{self.block(self.HEAD)}\n- Exit code: 0\n\n## Risk\n\nNone.\n"
+        self.assertEqual(self.details(body), [])
+        short = f"## Validation\n\n{self.block(self.HEAD[:12])}\n"
+        self.assertEqual(self.details(short), [])
+
+    def test_evidence_outside_the_validation_section_does_not_count(self) -> None:
+        body = (
+            f"## Validation\n\n- Tests: passed\n\n## Risk\n\n{self.block(self.HEAD)}\n"
+        )
+        self.assertEqual(self.details(body), ["Validation has no evidence block"])
+
+    def test_evidence_for_another_commit_fails(self) -> None:
+        body = f"## Validation\n\n{self.block(self.OTHER)}\n"
+        self.assertEqual(
+            self.details(body),
+            [f"evidence names no commit of this pull request: {self.OTHER}"],
+        )
+
+    def test_a_failed_run_is_not_evidence(self) -> None:
+        body = f"## Validation\n\n{self.block(self.HEAD, exit_code=1)}\n"
+        self.assertEqual(self.details(body), [f"evidence for {self.HEAD} exited 1"])
+
+    def test_a_run_with_uncommitted_changes_is_not_evidence(self) -> None:
+        body = f"## Validation\n\n{self.block(self.HEAD, tree='dirty')}\n"
+        self.assertEqual(
+            self.details(body),
+            [
+                (
+                    f"evidence for {self.HEAD} was taken with uncommitted changes; "
+                    "commit, then run it again"
+                )
+            ],
+        )
+
+
+class RuleCatalogTests(unittest.TestCase):
+    def test_every_rule_says_what_is_wrong_and_how_to_fix_the_cause(self) -> None:
+        for rule in checks.RULES.values():
+            with self.subTest(rule=rule.id):
+                self.assertGreater(len(rule.problem), 20)
+                self.assertGreater(len(rule.fix), 60)
+                self.assertIn(rule.kind, {"tree", "commits", "pr"})
+
+    def test_every_tree_rule_has_a_scanner(self) -> None:
+        tree_rules = {rule.id for rule in checks.RULES.values() if rule.kind == "tree"}
+        self.assertEqual(tree_rules, set(checks.TREE_SCANNERS))
+
+
+if __name__ == "__main__":
+    unittest.main()

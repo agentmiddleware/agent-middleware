@@ -66,11 +66,20 @@ test("homepage surfaces and controls use the contrast aware palette", () => {
     ["body.home-light .home-key-field-row button + button", "border-left", "1px solid var(--home-control-line)"],
     ["body.home-light .home-key-field-row button", "color", "var(--home-muted)"],
     ["body.home-light .home-v2-glossary", "background", "var(--home-soft)"],
+    [".footer-arcade-note", "color", "var(--home-muted)"],
   ]) {
     assert.equal(rule(selector)[property], value, `${selector} ${property}`);
   }
   assert.equal(rule('html[data-a11y-contrast="high"] body.home-light .home-key-drawer')["border-left"], "1px solid var(--home-line)");
   assert.equal(rule('html[data-a11y-contrast="high"] body.home-light .home-key-field-row button')["border-left"], "1px solid var(--home-control-line)");
+});
+
+test("only the concept study loads the particle renderer", () => {
+  const home = readFileSync(new URL("./index.html", import.meta.url), "utf8");
+  const concept = readFileSync(new URL("./concept/index.html", import.meta.url), "utf8");
+  assert.doesNotMatch(home, /wave\.js|wave-canvas|wave-fallback|data-wave=/);
+  assert.match(concept, /src="\/wave\.js/);
+  assert.match(concept, /<canvas[^>]*id="wave-canvas"/);
 });
 
 test("site light text, controls, and status colors meet AA on light surfaces", () => {

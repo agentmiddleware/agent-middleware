@@ -47,6 +47,9 @@ class Settings(BaseSettings):
     # Set to the deployment's absolute public origin. Keep empty for local
     # instances so receipts and manifests never claim the hosted issuer.
     PUBLIC_URL: str = ""
+    # Preserve an established issuer label across API hostname changes.
+    # Unset deployments continue to use their configured public origin.
+    RECEIPT_ISSUER: str = ""
 
     # --- Public operator identity ---
     # OpenAPI contact metadata is omitted until real, monitored values are set.
@@ -606,7 +609,11 @@ def get_settings() -> Settings:
 def public_api_origin() -> str:
     """Absolute public API origin from PUBLIC_URL (empty when unset).
 
-    Returns empty rather than guessing localhost: a manifest or an exported
-    receipt that names the wrong issuer is worse than one that names none.
+    A local instance must never advertise a guessed public address.
     """
     return (get_settings().PUBLIC_URL or "").strip().rstrip("/")
+
+
+def receipt_issuer() -> str:
+    """Stable label for exported evidence, independent of network routing."""
+    return get_settings().RECEIPT_ISSUER.strip().rstrip("/") or public_api_origin()

@@ -43,7 +43,7 @@ from mcp.shared.exceptions import McpError
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.responses import Response
 
-from app.core.config import get_settings, public_api_origin
+from app.core.config import get_settings, public_api_origin, receipt_issuer
 from app.core.trust_mode import is_production_like_environment
 from app.core.product_positioning import (
     POSITIONING_DESCRIPTION,
@@ -280,7 +280,7 @@ _TOOLS: list[mcp_types.Tool] = [
                 "issuer": {
                     "type": "string",
                     "description": (
-                        "Public origin of this plane; empty when PUBLIC_URL is unset."
+                        "Receipt issuer label, defaulting to the configured public origin."
                     ),
                 },
                 "alg": {"type": "string"},
@@ -549,7 +549,7 @@ async def _tool_get_trust_plane_info(
         "name": PUBLIC_SERVER_NAME,
         "description": POSITIONING_DESCRIPTION,
         "positioning": get_product_positioning(),
-        "issuer": public_api_origin(),
+        "issuer": receipt_issuer(),
         "alg": "Ed25519",
         "canonicalization": RECEIPT_CANONICALIZATION,
         "keys_available": bool(published),
@@ -565,7 +565,7 @@ async def _tool_get_trust_plane_info(
     kid_list = ", ".join(k["kid"] for k in published) or "none published"
     text = (
         "Transaction-integrity boundary at "
-        f"{structured['issuer'] or '(PUBLIC_URL unset)'}; "
+        f"{public_api_origin() or '(PUBLIC_URL unset)'}; "
         f"published Ed25519 keys: {kid_list}."
     )
     return structured, text

@@ -392,6 +392,19 @@ async def test_stripe_test_only_gets_correlated_completed_refund(case, verdict):
     assert observation.evidence_ref == (None if verdict == "NO_EVIDENCE" else "re_one")
 
 
+@pytest.mark.parametrize("prefix", ["sk_test_", "rk_test_", "rkcs_test_"])
+def test_stripe_supported_test_keys(prefix):
+    StripeTestRefundAdapter(SecretStr(prefix + "x" * 24))
+
+
+@pytest.mark.parametrize(
+    "value", ["rk_live_x", "rkcs_live_x", "rkcs_test_", "rkcs_test_x x", "pk_test_x"]
+)
+def test_stripe_refuses_other_key_formats(value):
+    with pytest.raises(ValueError, match="stripe_test_key_required"):
+        StripeTestRefundAdapter(SecretStr(value))
+
+
 def test_stripe_registration_and_live_key_refusal():
     with pytest.raises(ValueError, match="stripe_test_key_required"):
         StripeTestRefundAdapter(SecretStr("sk_live_" + "x" * 24))

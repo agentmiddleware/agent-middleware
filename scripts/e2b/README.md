@@ -27,13 +27,21 @@ It does not create sandboxes and does not read `E2B_API_KEY`.
 
 ## E2B run
 
+The host needs the `e2b` package. Use `uv run --with` so the documented
+developer setup does not require a permanent install:
+
 ```bash
 export E2B_API_KEY='your key from e2b.dev'
-./scripts/e2b/run_failure_tests
+uv run --with 'e2b>=1.0.0' python scripts/e2b/run_failure_tests
 ```
 
 Without `E2B_API_KEY` and without `--dry-run`, the script exits 2 with a clear
-message. The key is read only from the environment and is never printed.
+message. If the key is set but `e2b` is missing, it also exits 2 before any
+sandbox is created. The key is read only from the environment and is never
+printed.
+
+The payload uploaded to each sandbox excludes local secrets and databases
+(`.env*`, `*.pem`, `*.key`, `*.db`, and similar), matching `.gitignore`.
 
 Useful flags:
 

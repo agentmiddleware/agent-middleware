@@ -60,7 +60,36 @@ TAR_SKIP_DIR_NAMES = {
     "dist",
     "build",
     ".tox",
+    ".railway",
 }
+
+# Basenames and suffixes that must never leave the developer machine.
+# Mirrors .gitignore secret and local-state patterns, plus common key names.
+TAR_SKIP_BASENAMES = {
+    ".env",
+    ".env.local",
+    ".env.production",
+    "credentials",
+    "credentials.json",
+    "secrets",
+    "secrets.json",
+    "id_rsa",
+    "id_dsa",
+    "id_ecdsa",
+    "id_ed25519",
+}
+TAR_SKIP_SUFFIXES = (
+    ".pem",
+    ".key",
+    ".p12",
+    ".pfx",
+    ".db",
+    ".db-shm",
+    ".db-wal",
+    ".sqlite",
+    ".sqlite3",
+    ".log",
+)
 
 
 @dataclass(frozen=True)
@@ -185,11 +214,26 @@ def select_scenarios(
     return chosen
 
 
-def _tar_filter(tarinfo: tarfile.TarInfo) -> tarfile.TarInfo | None:
-    parts = Path(tarinfo.name).parts
+def _is_sensitive_payload_path(name: str) -> bool:
+    """Return True when a path must not be uploaded to an E2B sandbox."""
+    path = Path(name)
+    parts = path.parts
     if any(part in TAR_SKIP_DIR_NAMES for part in parts):
-        return None
-    if tarinfo.name.endswith(".pyc"):
+        return True
+    basename = path.name
+    if basename in TAR_SKIP_BASENAMES:
+        return True
+    # .env, .env.production, .env.anything (but keep .env.example for docs).
+    if basename.startswith(".env") and basename != ".env.example":
+        return True
+    if basename.endswith(".pyc"):
+        return True
+    lowered = basename.lower()
+    return any(lowered.endswith(suffix) for suffix in TAR_SKIP_SUFFIXES)
+
+
+def _tar_filter(tarinfo: tarfile.TarInfo) -> tarfile.TarInfo | None:
+    if _is_sensitive_payload_path(tarinfo.name):
         return None
     return tarinfo
 
@@ -603,6 +647,19 @@ def main(argv: list[str] | None = None) -> int:
             "or pass --dry-run to execute the same selection locally.",
             code=2,
         )
+    if not args.dry_run:
+        # Fail before creating sandboxes when the host lacks the SDK.
+        # Documented invocation: uv run --with 'e2b>=1.0.0' python ...
+        try:
+            import e2b  # noqa: F401
+        except ImportError:
+            die(
+                "The e2b package is not installed in this Python environment. "
+                "Use the documented host command:\n"
+                "  uv run --with 'e2b>=1.0.0' python scripts/e2b/run_failure_tests\n"
+                "or pass --dry-run to execute the same selection locally.",
+                code=2,
+            )
 
     # Never put the key into argv, files, or logs. Threads only receive a local.
     results: list[ScenarioResult] = []

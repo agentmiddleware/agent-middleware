@@ -111,8 +111,14 @@ class UpstreamMcpError(RuntimeError):
 class UpstreamMcpPreDispatchError(UpstreamMcpError):
     """Connection, initialization, or dispatch-checkpoint failure."""
 
-    def __init__(self, code: str = "upstream_pre_dispatch_failed") -> None:
+    def __init__(
+        self,
+        code: str = "upstream_pre_dispatch_failed",
+        *,
+        http_error_code: str | None = None,
+    ) -> None:
         super().__init__(code, dispatch_started=False)
+        self.http_error_code = http_error_code
 
 
 class UpstreamMcpDispatchClaimUnavailableError(UpstreamMcpError):
@@ -133,8 +139,9 @@ class UpstreamMcpConfigurationError(UpstreamMcpPreDispatchError):
 class UpstreamMcpDeliveryUncertainError(UpstreamMcpError):
     """The call began but no trustworthy terminal response was obtained."""
 
-    def __init__(self) -> None:
+    def __init__(self, http_error_code: str | None = None) -> None:
         super().__init__("upstream_delivery_uncertain", dispatch_started=True)
+        self.http_error_code = http_error_code
 
 
 class UpstreamMcpResponseRejectedError(UpstreamMcpError):
@@ -468,6 +475,7 @@ async def validate_upstream_url(
 @dataclass
 class _ResponseGuardState:
     rejection_code: str | None = None
+    http_error_code: str | None = None
     rejected: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
 
     def reject(self, code: str) -> None:
@@ -585,6 +593,12 @@ class _PinnedAsyncTransport(httpx.AsyncBaseTransport):
             extensions=extensions,
         )
         response = await self._transport.handle_async_request(pinned_request)
+        # Keep only a bounded status, never a URL, headers or error body.
+        # A teardown DELETE must not overwrite the invocation's result.
+        if request.method == "POST" and 400 <= response.status_code < 600:
+            self._response_guard.http_error_code = (
+                f"upstream_http_{response.status_code}"
+            )
 
         content_encoding = response.headers.get("content-encoding", "identity")
         if content_encoding.strip().lower() not in {"", "identity"}:
@@ -955,7 +969,9 @@ class UpstreamMcpAdapter:
         """Preserve the single-tool discovery contract."""
         return (await self.discover_tools())[0]
 
-    def _canonicalize_result(self, result: Any) -> UpstreamMcpResult:
+    def _canonicalize_result(
+        self, result: Any, *, include_reference: bool = False
+    ) -> UpstreamMcpResult:
         if not isinstance(result, CallToolResult):
             raise UpstreamMcpResponseRejectedError("upstream_response_invalid")
         try:
@@ -969,6 +985,14 @@ class UpstreamMcpAdapter:
                 "content": dumped.get("content", []),
                 "isError": bool(dumped.get("isError", False)),
             }
+            if include_reference:
+                from app.services.intents import execution_reference
+
+                execution_ref = execution_reference(dumped)
+                if execution_ref is not None:
+                    payload["_meta"] = {
+                        "io.agentmiddleware/execution_ref": execution_ref
+                    }
             if "structuredContent" in dumped:
                 payload["structuredContent"] = dumped["structuredContent"]
             canonical_result_json = canonical_json(
@@ -998,6 +1022,8 @@ class UpstreamMcpAdapter:
         invocation_id: str,
         idempotency_key: str,
         before_dispatch: BeforeDispatch,
+        business_operation_id: str | None = None,
+        intent_ref: str | None = None,
     ) -> UpstreamMcpResult:
         """Call the cached tool once, with an explicit durable dispatch boundary.
 
@@ -1059,12 +1085,26 @@ class UpstreamMcpAdapter:
                                 ),
                                 meta={
                                     "io.agentmiddleware/invocation_id": invocation_id,
+                                    **(
+                                        {
+                                            "io.agentmiddleware/business_operation_id": business_operation_id
+                                        }
+                                        if business_operation_id
+                                        else {}
+                                    ),
+                                    **(
+                                        {"io.agentmiddleware/intent_ref": intent_ref}
+                                        if intent_ref
+                                        else {}
+                                    ),
                                     "io.agentmiddleware/idempotency_key": idempotency_key,
                                 },
                             ),
                             response_guard=response_guard,
                         )
-                    canonical_result = self._canonicalize_result(result)
+                    canonical_result = self._canonicalize_result(
+                        result, include_reference=business_operation_id is not None
+                    )
                 except UpstreamMcpResponseRejectedError as exc:
                     response_rejected = exc
         except UpstreamMcpError:
@@ -1109,7 +1149,9 @@ class UpstreamMcpAdapter:
                 raise UpstreamMcpResponseRejectedError(
                     "upstream_response_invalid"
                 ) from None
-            raise UpstreamMcpPreDispatchError() from None
+            raise UpstreamMcpPreDispatchError(
+                http_error_code=response_guard.http_error_code
+            ) from None
         except Exception:
             if dispatch_claim_unavailable is not None:
                 # Session cleanup must never erase expected claim contention:
@@ -1143,16 +1185,22 @@ class UpstreamMcpAdapter:
                     },
                 )
             elif dispatch_started:
-                raise UpstreamMcpDeliveryUncertainError() from None
+                raise UpstreamMcpDeliveryUncertainError(
+                    response_guard.http_error_code
+                ) from None
             else:
-                raise UpstreamMcpPreDispatchError() from None
+                raise UpstreamMcpPreDispatchError(
+                    http_error_code=response_guard.http_error_code
+                ) from None
 
         if response_rejected is not None:
             raise response_rejected
         if canonical_result is None:
             if dispatch_started:
-                raise UpstreamMcpDeliveryUncertainError()
-            raise UpstreamMcpPreDispatchError()
+                raise UpstreamMcpDeliveryUncertainError(response_guard.http_error_code)
+            raise UpstreamMcpPreDispatchError(
+                http_error_code=response_guard.http_error_code
+            )
         if canonical_result.is_error:
             raise UpstreamMcpReturnedError(canonical_result)
         return canonical_result
@@ -1164,6 +1212,8 @@ class UpstreamMcpAdapter:
         invocation_id: str,
         idempotency_key: str,
         before_dispatch: BeforeDispatch,
+        business_operation_id: str | None = None,
+        intent_ref: str | None = None,
     ) -> UpstreamMcpResult:
         """Invoke once and record bounded transport outcome/latency metrics."""
         started_at = time.perf_counter()
@@ -1174,6 +1224,12 @@ class UpstreamMcpAdapter:
                 invocation_id=invocation_id,
                 idempotency_key=idempotency_key,
                 before_dispatch=before_dispatch,
+                **({"intent_ref": intent_ref} if intent_ref else {}),
+                **(
+                    {"business_operation_id": business_operation_id}
+                    if business_operation_id
+                    else {}
+                ),
             )
         except UpstreamMcpReturnedError:
             outcome = "returned_error"

@@ -53,6 +53,7 @@ logger = logging.getLogger(__name__)
 # records that make retries safe.
 REQUIRED_TRUST_TABLES = frozenset(
     {
+        "wallets",
         "permits",
         "receipts",
         "idempotency_records",
@@ -61,12 +62,62 @@ REQUIRED_TRUST_TABLES = frozenset(
         "audit_chain_heads",
         "signing_keys",
         "human_approvals",
+        "receipt_outcomes",
+        "intent_bindings",
+        "transparency_leaves",
+        "transparency_checkpoints",
+        "transparency_heads",
         "receipt_resolutions",
         "resolution_chain_heads",
         "api_key_usage_events",
     }
 )
 REQUIRED_TRUST_COLUMNS = {
+    "wallets": frozenset({"freeze_reason"}),
+    "receipt_outcomes": frozenset(
+        {
+            "outcome_id",
+            "receipt_id",
+            "sequence",
+            "evidence_digest",
+            "signing_input",
+            "signature",
+        }
+    ),
+    "intent_bindings": frozenset(
+        {
+            "intent_hash",
+            "attempt_id",
+            "consumed_at",
+            "expires_at",
+            "policy_fingerprint",
+            "reserved_at",
+            "authorization_hash",
+        }
+    ),
+    "transparency_leaves": frozenset(
+        {"wallet_key", "period", "seq", "kind", "record_id", "digest", "action_hash"}
+    ),
+    "transparency_checkpoints": frozenset(
+        {
+            "wallet_key",
+            "period",
+            "signing_input",
+            "signature",
+            "witness_signature",
+            "timestamp_response",
+        }
+    ),
+    "transparency_heads": frozenset(
+        {
+            "wallet_key",
+            "last_seq",
+            "last_period",
+            "next_period",
+            "sealed_seq",
+            "previous",
+        }
+    ),
     "api_key_usage_events": frozenset(
         {
             "id",
@@ -81,6 +132,11 @@ REQUIRED_TRUST_COLUMNS = {
     ),
     "mcp_dispatch_attempts": frozenset(
         {
+            "business_operation_id",
+            "outcome_contract",
+            "intended_effect_json",
+            "intent_ref",
+            "execution_ref",
             "dispatch_claim_hash",
             "reconcile_status",
             "reconcile_lease_owner",
@@ -108,6 +164,8 @@ REQUIRED_TRUST_COLUMNS = {
     ),
     "permits": frozenset(
         {
+            "business_operation_id",
+            "outcome_contract",
             "repeat_window_seconds",
             "action_contract_version",
             "action_payload_hash",

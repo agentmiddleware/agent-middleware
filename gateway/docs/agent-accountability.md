@@ -143,10 +143,10 @@ keep verifying. A verifier must not require optional fields it does not see.
   dishonest plane signs dishonest receipts. What the signature buys is
   non-repudiation and tamper-evidence: it cannot later deny having asserted
   this, or alter it retroactively without detection.
-- **Not completeness.** There is no transparency log. Receipts prove what
-  happened, never what did not. The absence of a receipt is not evidence that
-  an action did not occur, and a plane could issue a receipt to one party while
-  omitting it from another's listing.
+- **Completeness requires a separate check.** An issuer could omit a receipt
+  from a listing. The opt-in [wallet log](TRANSPARENCY.md) checks a complete
+  interval against a witnessed checkpoint. Absence from that log cannot
+  establish whether an external action occurred.
 - **Not durability across key revocation.** Verification refuses `disabled`
   keys, so revoking a compromised key retroactively makes every receipt it
   signed unverifiable. That is correct — after a key compromise, genuine and

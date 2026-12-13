@@ -47,7 +47,8 @@ E2B_HOST_DEP = "e2b>=2.0.0,<3"
 
 # Live sandboxes for SIGTERM/SIGINT cleanup when the process is cancelled.
 _LIVE_SANDBOXES: set[Any] = set()
-_LIVE_SANDBOXES_LOCK = threading.Lock()
+# RLock: register/unregister can re-enter from the same thread during cleanup.
+_LIVE_SANDBOXES_LOCK = threading.RLock()
 _SHUTTING_DOWN = threading.Event()
 
 # Default E2B base template: 2 vCPU, 0.5 GiB RAM (docs.e2b.dev/pricing).
@@ -91,6 +92,7 @@ TAR_SKIP_BASENAMES = {
     "id_ecdsa",
     "id_ed25519",
 }
+TAR_SKIP_BASENAMES_LOWER = {name.lower() for name in TAR_SKIP_BASENAMES}
 TAR_SKIP_SUFFIXES = (
     ".pem",
     ".key",
@@ -243,15 +245,15 @@ def _is_sensitive_payload_path(name: str) -> bool:
     ):
         return True
     basename = path.name
-    if basename in TAR_SKIP_BASENAMES:
+    lowered_name = basename.lower()
+    if lowered_name in TAR_SKIP_BASENAMES_LOWER:
         return True
     # .env, .env.production, .env.anything (but keep .env.example for docs).
-    if basename.startswith(".env") and basename != ".env.example":
+    if lowered_name.startswith(".env") and lowered_name != ".env.example":
         return True
-    if basename.endswith(".pyc"):
+    if lowered_name.endswith(".pyc"):
         return True
-    lowered = basename.lower()
-    return any(lowered.endswith(suffix) for suffix in TAR_SKIP_SUFFIXES)
+    return any(lowered_name.endswith(suffix) for suffix in TAR_SKIP_SUFFIXES)
 
 
 def _tar_filter(tarinfo: tarfile.TarInfo) -> tarfile.TarInfo | None:
@@ -451,7 +453,9 @@ test -d failure_lab
 
 def _command_output(result: Any) -> tuple[int, str, str]:
     """Normalize E2B CommandResult / CommandExitException to exit + streams."""
-    exit_code = int(getattr(result, "exit_code", 1) or 0)
+    raw_code = getattr(result, "exit_code", None)
+    # Missing exit_code is a fault, not success.
+    exit_code = 1 if raw_code is None else int(raw_code)
     stdout = getattr(result, "stdout", None) or ""
     stderr = getattr(result, "stderr", None) or ""
     return exit_code, str(stdout), str(stderr)
@@ -487,12 +491,20 @@ def _begin_shutdown() -> None:
 
 def _kill_live_sandboxes() -> None:
     # Snapshot without clearing first so a second pass (or a late register)
-    # can still find sandboxes that were not killed yet.
-    with _LIVE_SANDBOXES_LOCK:
+    # can still find sandboxes that were not killed yet. Non-blocking acquire
+    # keeps a SIGTERM handler from deadlocking if a worker holds the lock.
+    acquired = _LIVE_SANDBOXES_LOCK.acquire(blocking=False)
+    if not acquired:
+        return
+    try:
         sandboxes = list(_LIVE_SANDBOXES)
+    finally:
+        _LIVE_SANDBOXES_LOCK.release()
     for sandbox in sandboxes:
-        with contextlib.suppress(Exception):
+        try:
             sandbox.kill()
+        except Exception as exc:  # noqa: BLE001 - best-effort cleanup
+            sys.stderr.write(f"sandbox kill failed: {type(exc).__name__}: {exc}\n")
         _unregister_live_sandbox(sandbox)
 
 
@@ -593,10 +605,9 @@ def run_in_e2b(
         exit_code, stdout, stderr = _command_output(run)
         document = parse_failure_lab_json(stdout)
         status, matches, verdict = summarize_lab_document(document)
-        if exit_code != 0 and status == "PASS":
-            status = "FAIL"
-            matches = False
-        elif exit_code != 0 and document is None:
+        if exit_code != 0:
+            if status == "PASS":
+                matches = False
             status = "FAIL"
         excerpt = (stderr + "\n" + stdout)[-2000:]
         return ScenarioResult(
@@ -631,8 +642,10 @@ def run_in_e2b(
     finally:
         if sandbox is not None:
             _unregister_live_sandbox(sandbox)
-            with contextlib.suppress(Exception):
+            try:
                 sandbox.kill()
+            except Exception as exc:  # noqa: BLE001 - best-effort cleanup
+                sys.stderr.write(f"sandbox kill failed: {type(exc).__name__}: {exc}\n")
 
 
 def shlex_quote(value: str) -> str:

@@ -2255,10 +2255,13 @@ async def _execute_registered_tool_inner(
 
     # Arguments are checked against the advertised inputSchema here: after the
     # missing-permit gate, the permit scope checks (_deny_tool_outside_permit)
-    # and the wallet policy decision, so a caller without authority for the
-    # tool still gets its denial and cannot probe the schema. It is before the
-    # permit budget check at the real cost, the IGA gate, human approval, the
-    # risk guard, the reservation, the quote consume and the debit. An action
+    # and the tool invocation decision, so a caller without authority for the
+    # tool still gets its denial. The wallet policy bundle (allowed tools,
+    # cost and daily limits) is evaluated later, so a call that fails both
+    # reads invalid_arguments; the advertised schema is public, so this
+    # reveals nothing. It is before the permit budget check at the real cost,
+    # the IGA gate, the wallet policy bundle, human approval, the risk guard,
+    # the reservation, the quote consume and the debit. An action
     # call is skipped because its arguments were already validated against the
     # action binding above. An upstream tool is skipped because its schema is
     # third-party text.

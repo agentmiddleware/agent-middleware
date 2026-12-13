@@ -138,10 +138,10 @@ states this limit. What they leave behind differs by reason:
   record nothing. The call answers JSON-RPC `-32602` (REST `400`) with
   `invalid_arguments` and a `violations` list of failing paths and JSON
   Schema keywords, never values. The check runs after the missing-permit
-  gate, the permit scope checks and the wallet policy decision, so a caller
-  without authority for the tool cannot use it to probe a schema. It runs
-  before the permit budget check at the real cost, the IGA gate, human
-  approval, the risk guard, any reservation, quote consume or debit, so there
+  gate, the permit scope checks and the tool invocation decision, so a caller
+  without authority for the tool still gets that denial. It runs before the
+  permit budget check at the real cost, the IGA gate, the wallet policy
+  bundle (allowed tools, cost and daily limits), human approval, the risk guard, any reservation, quote consume or debit, so there
   is no ledger entry and no receipt. Arguments nested deeper than 64 levels
   are refused with the keyword `maxDepth`, and, only for a schema that mentions
   `uniqueItems: true` anywhere, arguments over 5,000 values or with a string

@@ -370,6 +370,43 @@ async def test_a_permit_for_another_tool_is_denied_ahead_of_validation(
     assert counted_tool.effects == []
 
 
+@pytest.mark.anyio
+async def test_wallet_policy_bundle_is_evaluated_after_the_argument_check(
+    client, clean_database, counted_tool
+):
+    """The wallet policy bundle (allowed tools, cost and daily limits) runs
+    after the argument check. A wallet whose bundle excludes the tool still
+    reads ``invalid_arguments`` for a bad call, and the same wallet gets its
+    policy denial once the arguments are corrected. The advertised schema is
+    public in the tool list, so the order leaks nothing."""
+    provisioned = await provision_agent_wallet(client)
+    permit = await _permit(client, provisioned)
+    created = await client.post(
+        "/v1/policies",
+        json={
+            "wallet_id": provisioned["agent_wallet_id"],
+            "name": "Excludes the tool",
+            "allowed_tools": ["argcheck.other"],
+        },
+        headers={"X-API-Key": "test-key"},
+    )
+    assert created.status_code == 201, created.text
+
+    bad = await client.post(
+        "/mcp/messages",
+        **_messages_call(provisioned, permit, {"text": 5}, "argcheck-policy-1"),
+    )
+    assert bad.json()["error"]["code"] == -32602
+    assert bad.json()["error"]["data"]["error"] == "invalid_arguments"
+
+    good = await client.post(
+        "/mcp/messages",
+        **_messages_call(provisioned, permit, {"text": "ok"}, "argcheck-policy-2"),
+    )
+    assert good.json()["error"]["code"] == -32003
+    assert counted_tool.effects == []
+
+
 def test_violations_name_paths_and_keywords_only():
     schema = {
         "type": "object",

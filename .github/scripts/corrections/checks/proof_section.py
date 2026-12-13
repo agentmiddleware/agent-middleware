@@ -29,13 +29,17 @@ FIX = (
 )
 
 PROOF_HEADER_RE = re.compile(r"^##\s+Proof\s*$", re.IGNORECASE)
-# Only end Proof at the known following PR-template sections (not arbitrary
-# ## subsections or ## lines that appear inside pasted output).
-PROOF_END_HEADER_RE = re.compile(
-    r"^##\s+(Risk and compatibility|Contributor checklist)\s*$",
+# Any other PR-template H2 ends Proof. Matched even inside an unclosed fence so
+# later template sections cannot be swallowed as "proof".
+TEMPLATE_SECTION_RE = re.compile(
+    r"^##\s+("
+    r"Summary|Related issues|Area and license|Spec changes|Validation|"
+    r"Risk and compatibility|Contributor checklist"
+    r")\s*$",
     re.IGNORECASE,
 )
 FENCE_OPEN_RE = re.compile(r"^(`{3,})(.*)$")
+HEADING_LINE_RE = re.compile(r"(?m)^##\s+.*$")
 AGENT_BRANCH_RE = re.compile(
     r"^(cursor|claude|codex|grok|amw|dependabot)/",
     re.IGNORECASE,
@@ -93,6 +97,10 @@ def _extract_proof_section(body: str) -> str | None:
     for i in range(start_idx, len(lines)):
         raw = lines[i]
         stripped = raw.rstrip("\n")
+        # Known template H2s always end Proof, even if a fence was left open.
+        if TEMPLATE_SECTION_RE.match(stripped):
+            end_idx = i
+            break
         fence = FENCE_OPEN_RE.match(stripped)
         if fence:
             marker = fence.group(1)
@@ -102,10 +110,6 @@ def _extract_proof_section(body: str) -> str | None:
             elif fence_marker and stripped.startswith(fence_marker):
                 in_fence = False
                 fence_marker = None
-            continue
-        if not in_fence and PROOF_END_HEADER_RE.match(stripped):
-            end_idx = i
-            break
     return "".join(lines[start_idx:end_idx])
 
 
@@ -117,6 +121,8 @@ def _proof_is_empty(section: str | None) -> bool:
     cleaned = EMPTY_FENCE_RE.sub("", cleaned)
     # Drop leftover fence markers after placeholder stripping.
     cleaned = re.sub(r"```+", "", cleaned)
+    # Headings alone (for example a lone ## Commands with no output) are not proof.
+    cleaned = HEADING_LINE_RE.sub("", cleaned)
     return cleaned.strip() == ""
 
 

@@ -193,6 +193,35 @@ class ProofSectionTests(unittest.TestCase):
             for key in ("AMW_PR_BRANCH", "AMW_PR_TITLE", "AMW_PR_BODY"):
                 os.environ.pop(key, None)
 
+    def test_unclosed_fence_still_ends_at_template_header(self) -> None:
+        os.environ["AMW_PR_BRANCH"] = "cursor/demo-d66d"
+        os.environ["AMW_PR_TITLE"] = "demo"
+        os.environ["AMW_PR_BODY"] = (
+            "## Proof\n\n```\n\n## Risk and compatibility\n\nnone\n"
+            "## Contributor checklist\n\n- [ ] x\n"
+        )
+        try:
+            hits = proof_section.find_violations(Path("."))
+            self.assertEqual(len(hits), 1)
+            self.assertIn("empty", hits[0].message)
+        finally:
+            for key in ("AMW_PR_BRANCH", "AMW_PR_TITLE", "AMW_PR_BODY"):
+                os.environ.pop(key, None)
+
+    def test_empty_proof_does_not_absorb_related_issues(self) -> None:
+        os.environ["AMW_PR_BRANCH"] = "cursor/demo-d66d"
+        os.environ["AMW_PR_TITLE"] = "demo"
+        os.environ["AMW_PR_BODY"] = (
+            "## Proof\n\n\n## Related issues\n\nCloses #1 with lots of text\n"
+        )
+        try:
+            hits = proof_section.find_violations(Path("."))
+            self.assertEqual(len(hits), 1)
+            self.assertIn("empty", hits[0].message)
+        finally:
+            for key in ("AMW_PR_BRANCH", "AMW_PR_TITLE", "AMW_PR_BODY"):
+                os.environ.pop(key, None)
+
     def test_ignores_human_branch(self) -> None:
         os.environ["AMW_PR_BRANCH"] = "feature/human-work"
         os.environ["AMW_PR_TITLE"] = "docs update"

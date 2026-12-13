@@ -11,6 +11,7 @@ import httpx
 import pytest
 
 from b2a_sdk import PermitRequest, SyncAgentMiddlewareClient
+from b2a_sdk.errors import APIError
 
 
 def _permit_payload() -> dict:
@@ -227,3 +228,34 @@ def test_sync_client_close_inside_event_loop_can_be_retried() -> None:
         client.close()  # idempotent even inside a running event loop
 
     asyncio.run(inside_closed())
+
+
+def test_sync_preflight_and_audit_reject_unbound_responses() -> None:
+    """Transport fault injection must not turn an empty response into a grant."""
+    paths = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        if request.url.path == "/v1/tools/preflight":
+            assert request.headers["idempotency-key"] == "client-request"
+            assert request.headers["X-AMW-Intent"] == "invalid"
+            assert "intent" not in json.loads(request.content)
+        return httpx.Response(200, json={})
+
+    with SyncAgentMiddlewareClient(
+        api_key="test-key",
+        base_url="http://test",
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        with pytest.raises(APIError, match="invalid_tool_preflight"):
+            client.preflight_tool(
+                "partner.search",
+                {},
+                wallet_id="missing",
+                permit_id="missing",
+                idempotency_key="client-request",
+                intent="invalid",
+            )
+        with pytest.raises(APIError, match="invalid_invocation_audit"):
+            client.get_invocation_audit("missing")
+    assert paths == ["/v1/tools/preflight", "/v1/audit/invocations/missing"]

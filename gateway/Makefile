@@ -1,4 +1,4 @@
-.PHONY: quickstart quickstart-check live-loop-proof demo-ambiguous-retry demo-ambiguous-retry-check failure-lab failure-lab-check test test-all test-proof coverage prove-trust-plane prove-trust-plane-postgres prove-crash-recovery demo-trust-plane demo-trust-plane-check dogfood-trust-plane dogfood-trust-plane-check red-team-trust-plane red-team-trust-plane-check agent-ops-war-room agent-ops-war-room-check check-doc-references check-railway-iac trust-coverage-gate trust-release-gate trust-conformance-live adversarial-battery-live failure-lab-suite failure-lab-all failure-lab-evidence failure-lab-list failure-lab-explore failure-lab-integration-check failure-lab-diagnostic failure-lab-verify-bundle
+.PHONY: quickstart quickstart-check live-loop-proof demo-ambiguous-retry demo-ambiguous-retry-check failure-lab failure-lab-check test test-all test-proof test-innovation-pilot coverage prove-trust-plane prove-trust-plane-postgres prove-crash-recovery demo-trust-plane demo-trust-plane-check dogfood-trust-plane dogfood-trust-plane-check red-team-trust-plane red-team-trust-plane-check agent-ops-war-room agent-ops-war-room-check check-doc-references check-railway-iac trust-coverage-gate trust-release-gate trust-conformance-live adversarial-battery-live failure-lab-suite failure-lab-all failure-lab-evidence failure-lab-list failure-lab-explore failure-lab-integration-check failure-lab-diagnostic failure-lab-verify-bundle
 
 
 
@@ -36,6 +36,16 @@ test:
 
 test-all:
 	uv run --with-requirements requirements.txt pytest tests/ -q
+
+# Provider transports are test doubles. Never reads provider credentials.
+test-innovation-pilot:
+	uv run --no-project --isolated --python 3.12 --with-requirements requirements.txt --with-editable '../sdk/python[verify,mcp]' \
+	  python -m pytest -q tests/test_permit_not_found_idempotency_key.py tests/test_effect_free_denials.py \
+	  tests/test_jev_risk_guard.py::test_pending_escalation_survives_retry_rollout \
+	  tests/test_jev_risk_guard.py::test_unscoped_legacy_pass_cannot_bypass_review \
+	  tests/test_operation_binding.py tests/test_outcomes.py tests/test_outcome_adapters.py \
+	  tests/test_tool_diagnostics.py tests/test_refusal_audit.py tests/test_transparency.py \
+	  tests/test_intent_binding.py tests/test_pilot_metrics.py tests/test_innovation_pilot.py
 
 test-proof:
 	uv run --with-requirements requirements.txt pytest tests/ -q -m proof

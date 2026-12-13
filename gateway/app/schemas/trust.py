@@ -85,7 +85,26 @@ class ActionPermitFields(BaseModel):
         return self
 
 
-class PermitCreateRequest(ActionPermitFields):
+class OperationFields(BaseModel):
+    """Optional, signed single-operation binding for pilot tools."""
+
+    # Absent fields stay out of both historical idempotency fingerprints and
+    # existing clients' permit response envelopes, even on explicit null.
+    business_operation_id: str | None = Field(
+        default=None,
+        max_length=128,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+        exclude_if=lambda value: value is None,
+    )
+    outcome_contract: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=128,
+        exclude_if=lambda value: value is None,
+    )
+
+
+class PermitCreateRequest(ActionPermitFields, OperationFields):
     issuer_wallet_id: str
     subject_wallet_id: str
     subject_key_id: str | None = None
@@ -126,7 +145,7 @@ class PermitCreateRequest(ActionPermitFields):
         return value
 
 
-class ActionPermitCreateRequest(BaseModel):
+class ActionPermitCreateRequest(OperationFields):
     """Trusted issuer selects one action; signed binding is server-derived."""
 
     model_config = {"extra": "forbid"}
@@ -140,7 +159,7 @@ class ActionPermitCreateRequest(BaseModel):
     arguments: dict[str, Any]
 
 
-class PermitResponse(ActionPermitFields):
+class PermitResponse(ActionPermitFields, OperationFields):
     permit_id: str
     issuer_wallet_id: str
     subject_wallet_id: str

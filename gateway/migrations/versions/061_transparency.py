@@ -1,0 +1,59 @@
+"""Wallet transparency commitments and independently witnessed batch heads."""
+
+from alembic import op
+import sqlalchemy as sa
+
+revision = "061_transparency"
+down_revision = "060_outcomes"
+branch_labels = None
+depends_on = None
+
+
+def upgrade() -> None:
+    if sa.inspect(op.get_bind()).has_table("transparency_heads"):
+        return
+    op.create_table(
+        "transparency_heads",
+        sa.Column("wallet_key", sa.String(64), primary_key=True),
+        sa.Column("last_seq", sa.BigInteger(), nullable=False),
+        sa.Column("last_period", sa.BigInteger(), nullable=False),
+        sa.Column("next_period", sa.BigInteger(), nullable=False),
+        sa.Column("sealed_seq", sa.BigInteger(), nullable=False),
+        sa.Column("previous", sa.String(64)),
+    )
+    op.create_index(
+        "ix_transparency_heads_next_period", "transparency_heads", ["next_period"]
+    )
+    op.create_table(
+        "transparency_leaves",
+        sa.Column("wallet_key", sa.String(64), primary_key=True),
+        sa.Column("seq", sa.BigInteger(), primary_key=True),
+        sa.Column("period", sa.BigInteger(), nullable=False),
+        sa.Column("kind", sa.String(16), nullable=False),
+        sa.Column("record_id", sa.String(128), nullable=False),
+        sa.Column("digest", sa.String(64), nullable=False),
+        sa.Column("action_hash", sa.String(64)),
+        sa.UniqueConstraint(
+            "wallet_key", "kind", "record_id", name="uq_transparency_record"
+        ),
+    )
+    op.create_index(
+        "ix_transparency_batch", "transparency_leaves", ["wallet_key", "period", "seq"]
+    )
+    op.create_table(
+        "transparency_checkpoints",
+        sa.Column("wallet_key", sa.String(64), primary_key=True),
+        sa.Column("period", sa.BigInteger(), primary_key=True),
+        sa.Column("signing_input", sa.Text(), nullable=False),
+        sa.Column("signature", sa.String(88), nullable=False),
+        sa.Column("witness_signature", sa.String(88)),
+        sa.Column("timestamp_response", sa.Text()),
+    )
+
+
+def downgrade() -> None:
+    if op.get_bind().scalar(sa.text("SELECT 1 FROM transparency_heads LIMIT 1")):
+        raise RuntimeError("061 downgrade refused while transparency records exist")
+    op.drop_table("transparency_checkpoints")
+    op.drop_table("transparency_leaves")
+    op.drop_table("transparency_heads")

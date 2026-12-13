@@ -258,6 +258,18 @@ class Settings(BaseSettings):
     # - "log": detect and log duplicates but allow them (observe mode, default)
     # - "enforce": refuse duplicate requests with duplicate_request_new_key
     MCP_UPSTREAM_DUPLICATE_GUARD: DuplicateGuardMode = DuplicateGuardMode.LOG
+    MCP_RELEASE_EFFECT_FREE_DENIALS: bool = False
+    # Empty maps opt no tool into the pilot. Pilot signing keys are independent
+    # of the gateway's own trust-keys document.
+    MCP_INTENT_POLICIES: dict[str, dict[str, str]] = Field(default_factory=dict)
+    OUTCOMES_ENABLED: bool = False
+    OUTCOME_TOOLS: dict[str, str] = Field(default_factory=dict)
+    OUTCOME_TRUSTED_SIGNERS: list[dict[str, str]] = Field(default_factory=list)
+    OUTCOME_STRIPE_TEST_WALLET_ID: str = ""
+    OUTCOME_STRIPE_TEST_KEY: SecretStr | None = None
+    TRANSPARENCY_ENABLED: bool = False
+    TRANSPARENCY_WITNESS_PUBLIC_KEY_B64: str = ""
+    TRANSPARENCY_TSA_CA_FILE: str = ""
     # Probabilistic advisory check; enabling it sends redacted state to TypeSafe.
     JEV_RISK_GUARD: DuplicateGuardMode = DuplicateGuardMode.OFF
     JEV_RISK_GUARD_MODEL: str = "jev-1.13.0"

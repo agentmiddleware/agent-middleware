@@ -42,6 +42,7 @@ class GovernedRequest:
     endpoint: str = "/mcp/messages"
     request_id: str | None = None
     request_payload: dict[str, Any] | None = None
+    intent_header: str | None = field(default=None, repr=False)
 
 
 class GovernedRequestInvalid(ValueError):
@@ -218,6 +219,7 @@ class McpGovernedAdapter(GovernedInvocationAdapter):
             quote_id=request.quote_id,
             idempotency_key=request.idempotency_key,
             request_payload=request.request_payload,
+            intent_header=request.intent_header,
         )
 
         receipt = raw.get("receipt") if isinstance(raw, dict) else None

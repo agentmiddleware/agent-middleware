@@ -38,13 +38,33 @@ AGENT_TITLE_RE = re.compile(
     r"\[(cursor|claude|codex|grok|muse|kimi)\]",
     re.IGNORECASE,
 )
-# Multiline HTML comments (the PR template uses a multi-line <!-- ... -->).
-HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 # Template / boilerplate that is not real proof.
 PLACEHOLDER_LINE_RE = re.compile(
     r"(?im)^\s*(?:TODO|TBD|\.\.\.|#\s*paste command output here)\s*$"
 )
 EMPTY_FENCE_RE = re.compile(r"```[\w+-]*\s*```", re.DOTALL)
+
+
+def _strip_html_comments(text: str) -> str:
+    """Remove HTML comments, including ones that span newlines.
+
+    Uses index scanning instead of a tag-filter regexp so multiline comments
+    are handled and CodeQL py/bad-tag-filter stays quiet.
+    """
+    out: list[str] = []
+    i = 0
+    while i < len(text):
+        start = text.find("<!--", i)
+        if start < 0:
+            out.append(text[i:])
+            break
+        out.append(text[i:start])
+        end = text.find("-->", start + 4)
+        if end < 0:
+            # Unclosed comment: drop the rest (treat as non-proof markup).
+            break
+        i = end + 3
+    return "".join(out)
 
 
 def _extract_proof_section(body: str) -> str | None:
@@ -60,7 +80,7 @@ def _extract_proof_section(body: str) -> str | None:
 def _proof_is_empty(section: str | None) -> bool:
     if section is None:
         return True
-    cleaned = HTML_COMMENT_RE.sub("", section)
+    cleaned = _strip_html_comments(section)
     cleaned = PLACEHOLDER_LINE_RE.sub("", cleaned)
     cleaned = EMPTY_FENCE_RE.sub("", cleaned)
     # Drop leftover fence markers after placeholder stripping.

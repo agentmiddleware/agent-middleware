@@ -54,6 +54,11 @@ make quickstart
 
 Read [Security Limitations](gateway/SECURITY_LIMITATIONS.md) before relying on the gateway for a consequential action.
 
+The [staging pilot guide](gateway/docs/innovation-pilot.md) covers opt-in
+retries after effect-free refusals, independent outcome checks, wallet log
+verification and signed intent across wallets. It also explains how to
+preview a governed call and reconcile a receipt with its ledger entry.
+
 ## Repo map
 
 This repository holds the reference gateway, protocol spec, SDKs,

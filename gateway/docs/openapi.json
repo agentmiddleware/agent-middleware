@@ -3246,6 +3246,143 @@
         }
       }
     },
+    "/v1/tools/preflight": {
+      "post": {
+        "tags": [
+          "Tool diagnostics"
+        ],
+        "summary": "Preflight Tool",
+        "description": "Evaluate an explicit governed call without reserving authority or calling a tool.\n\nAn estimate is not a grant. The real invocation repeats all checks, including\nits atomic balance, velocity, approval, duplicate and intent checks.",
+        "operationId": "preflight_tool_v1_tools_preflight_post",
+        "security": [
+          {
+            "APIKeyHeader": []
+          },
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ToolPreflightRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolPreflightResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/audit/invocations/{receipt_id}": {
+      "get": {
+        "tags": [
+          "Tool diagnostics"
+        ],
+        "summary": "Invocation Audit",
+        "description": "Only the invoking wallet and credential may read this projection.",
+        "operationId": "invocation_audit_v1_audit_invocations__receipt_id__get",
+        "security": [
+          {
+            "APIKeyHeader": []
+          },
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "receipt_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Receipt Id"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Invocation Audit V1 Audit Invocations  Receipt Id  Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/launch/preflight": {
       "post": {
         "tags": [
@@ -8052,6 +8189,32 @@
       },
       "PermitCreateRequest": {
         "properties": {
+          "business_operation_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128,
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Business Operation Id"
+          },
+          "outcome_contract": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Outcome Contract"
+          },
           "action_contract_version": {
             "anyOf": [
               {
@@ -8585,6 +8748,32 @@
       },
       "PermitResponse": {
         "properties": {
+          "business_operation_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128,
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Business Operation Id"
+          },
+          "outcome_contract": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Outcome Contract"
+          },
           "action_contract_version": {
             "anyOf": [
               {
@@ -10840,6 +11029,18 @@
               }
             ],
             "title": "Permit Id"
+          },
+          "diagnostics": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Diagnostics"
           }
         },
         "type": "object",
@@ -10848,6 +11049,155 @@
         ],
         "title": "ToolCallResponse",
         "description": "MCP tool call response."
+      },
+      "ToolPreflightRequest": {
+        "properties": {
+          "tool": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Tool"
+          },
+          "arguments": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Arguments"
+          },
+          "permit_id": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Permit Id"
+          },
+          "wallet_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Wallet Id"
+          },
+          "idempotency_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Idempotency Key"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "tool",
+          "permit_id"
+        ],
+        "title": "ToolPreflightRequest"
+      },
+      "ToolPreflightResponse": {
+        "properties": {
+          "advisory": {
+            "type": "boolean",
+            "const": true,
+            "title": "Advisory",
+            "default": true
+          },
+          "tool": {
+            "type": "string",
+            "title": "Tool"
+          },
+          "permit_id": {
+            "type": "string",
+            "title": "Permit Id"
+          },
+          "wallet_id": {
+            "type": "string",
+            "title": "Wallet Id"
+          },
+          "decision": {
+            "type": "string",
+            "enum": [
+              "deny",
+              "would_dispatch",
+              "replay",
+              "approval_required",
+              "in_progress"
+            ],
+            "title": "Decision",
+            "default": "deny"
+          },
+          "reason_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason Code"
+          },
+          "estimated_credits": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Estimated Credits"
+          },
+          "wallet": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Wallet"
+          },
+          "permit": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Permit"
+          },
+          "duplicate_guard": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duplicate Guard"
+          }
+        },
+        "type": "object",
+        "required": [
+          "tool",
+          "permit_id",
+          "wallet_id"
+        ],
+        "title": "ToolPreflightResponse"
       },
       "ValidationError": {
         "properties": {

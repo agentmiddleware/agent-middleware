@@ -17,6 +17,9 @@ from .models import (
     BillingAlertModel,
 )
 
+# Register pilot tables for both Alembic metadata and ephemeral SQLite.
+from . import intent_models, outcome_models, transparency_models  # noqa: F401
+
 __all__ = [
     "get_engine",
     "get_session_factory",

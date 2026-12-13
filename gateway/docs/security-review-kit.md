@@ -89,8 +89,9 @@ the containment around one is a finding.**
 - Offline verification trusts the issuing origin for key distribution. A
   compromised origin can serve a key set that validates forged receipts. No
   out-of-band pinning.
-- Audit chains are tamper-*evident*, not immutable — a database administrator
-  can delete rows. No external anchoring or transparency log.
+- A database administrator can delete audit rows. The optional
+  [wallet log](TRANSPARENCY.md) requires a separate witness and timestamp
+  authority for independent checks. Both are external dependencies.
 - Isolation is application-layer only: no row-level security, no external
   IdP/KMS, single-tenant vendor-managed pilot.
 - A receipt proves what happened, never what did not. Absence of a receipt is

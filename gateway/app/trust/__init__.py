@@ -74,6 +74,7 @@ from .idempotency import (
     InvalidIdempotencyKeyError,
     decode_idempotency_key_header,
     get_idempotency_service,
+    is_releasable_denial,
     resolve_client_idempotency_key,
     validate_client_idempotency_key,
 )
@@ -274,6 +275,7 @@ __all__ = [
     "InvalidIdempotencyKeyError",
     "decode_idempotency_key_header",
     "get_idempotency_service",
+    "is_releasable_denial",
     "resolve_client_idempotency_key",
     "validate_client_idempotency_key",
     # audit

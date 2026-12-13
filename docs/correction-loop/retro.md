@@ -8,17 +8,17 @@ A tree rule reports a change when a file it touched holds more occurrences after
 
 | Rule | Changes it would have reported | Occurrences added | Occurrences removed |
 | --- | ---: | ---: | ---: |
-| AMW001 `dash-in-copy` | 6/327 (1%) | 1134 | 58 |
+| AMW001 `dash-in-copy` | 6/327 (1%) | 1076 | 58 |
 | AMW002 `apache-code-imports-gateway` | 0/327 (0%) | 0 | 0 |
 | AMW003 `suppression-comment` | 56/327 (17%) | 418 | 10 |
 | AMW004 `commit-sign-off` | 96/327 (29%) | | |
-| AMW005 `pr-evidence` | 287/327 (87%) | | |
+| AMW005 `pr-evidence` | 286/327 (87%) | | |
 
 ### By month
 
 | Month | Changes | AMW001 | AMW002 | AMW003 | AMW004 | AMW005 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 2026-10 | 207 | 4 | 0 | 38 | 89 | 183 |
+| 2026-10 | 207 | 4 | 0 | 38 | 89 | 182 |
 | 2026-11 | 74 | 2 | 0 | 7 | 4 | 61 |
 | 2026-12 | 46 | 0 | 0 | 11 | 3 | 43 |
 
@@ -27,7 +27,7 @@ A tree rule reports a change when a file it touched holds more occurrences after
 | Agent | Changes | AMW001 | AMW002 | AMW003 | AMW004 | AMW005 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | unknown (metacode/) | 70 | 1 | 0 | 16 | 32 | 69 |
-| claude | 55 | 0 | 0 | 13 | 0 | 54 |
+| claude | 55 | 0 | 0 | 13 | 0 | 53 |
 | unknown (agent/) | 38 | 0 | 0 | 5 | 37 | 37 |
 | dependabot | 31 | 0 | 0 | 0 | 0 | 0 |
 | unknown (fix/) | 24 | 0 | 0 | 2 | 7 | 24 |
@@ -62,7 +62,7 @@ A tree rule reports a change when a file it touched holds more occurrences after
 | Change | Date | Agent | Added | First files |
 | --- | --- | --- | ---: | --- |
 | `c63f8551fe` | 2026-10-03 | unknown | 973 | `examples/README.md`, `gateway/DEMO_SCRIPT.md`, `gateway/DESIGN_PARTNER_GUIDE.md` |
-| #200 | 2026-10-24 | unknown (site/) | 122 | `site/README.md`, `site/arcade-boot.js`, `site/arcade.js` |
+| #200 | 2026-10-24 | unknown (site/) | 64 | `site/README.md`, `site/fonts/OFL.txt`, `site/fonts/README.md` |
 | #400 | 2026-11-17 | cursor | 33 | `spec/remote-effect-replay.md` |
 | #84 | 2026-10-17 | unknown (metacode/) | 3 | `examples/README.md` |
 | #295 | 2026-11-03 | codex | 2 | `gateway/app/services/signing_keys.py` |
@@ -92,7 +92,7 @@ A tree rule reports a change when a file it touched holds more occurrences after
 | #393 | codex |  |  |  | 1 | no output |
 | #425 | unknown (fleet-1124-w3/) |  |  |  |  | no output |
 | #428 | unknown (ramp/) |  |  | 1 |  | no output |
-| #438 | dependabot |  |  | 1 | 2 |  |
+| #438 | dependabot | not checked | not checked | not checked | not checked | not checked |
 | #446 | cursor | 1 |  | 1 | 2 | no output |
 | #447 | cursor |  |  |  |  | no output |
 | #449 | cursor |  |  |  | 7 | no output |
@@ -116,4 +116,4 @@ A tree rule reports a change when a file it touched holds more occurrences after
 | #487 | codex |  |  | 5 |  | no output |
 | #488 | cursor |  |  |  |  | no output |
 
-Tree rule cells count new occurrences. AMW004 counts commits with no sign off. An empty cell means the rule reports nothing.
+Tree rule cells count new occurrences. AMW004 counts commits with no sign off. An empty cell means the rule reports nothing. Dependabot pull requests are not checked.

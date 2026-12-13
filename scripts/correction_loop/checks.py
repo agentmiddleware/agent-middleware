@@ -167,7 +167,7 @@ WORKAROUND = re.compile(
     r"|\bquick fix\b|\buntil that lands\b",
     re.IGNORECASE,
 )
-JS_COMMENT = re.compile(r"(?<![:\"'`\w])//(.*)$|/\*(.*?)(?:\*/|$)")
+FENCE_LINE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 HASH_COMMENT = re.compile(r"(?:^|\s)#(?!!)(.*)$")
 
 HTML_DASH_ENTITY = re.compile(
@@ -263,6 +263,57 @@ def python_comments(source: str) -> Iterable[tuple[int, int, str]]:
         return
 
 
+def split_js(source: str) -> tuple[list[str], list[tuple[int, int, str]]]:
+    """Split JavaScript or TypeScript into code and comments.
+
+    Returns the source lines with every comment blanked out, so columns still line up,
+    and each comment as (line, column, text), one entry per line of a block comment.
+    Text inside a string or a template literal is code, so `//` there starts no comment.
+    Regular expression literals and templates nested inside `${}` are not parsed.
+    """
+    code: list[str] = []
+    comments: list[tuple[int, int, str]] = []
+    line, line_start, quote, i = 1, 0, "", 0
+    while i < len(source):
+        char, after = source[i], source[i + 1 : i + 2]
+        if quote:
+            step = 2 if char == "\\" and after else 1
+            if step == 1 and (char == quote or (char == "\n" and quote != "`")):
+                quote = ""
+        elif char == "/" and after == "/" and source[i - 1 : i] != ":":
+            end = source.find("\n", i)
+            end = len(source) if end == -1 else end
+            comments.append((line, i - line_start, source[i:end]))
+            code.append(" " * (end - i))
+            i = end
+            continue
+        elif char == "/" and after == "*":
+            end = source.find("*/", i + 2)
+            end = len(source) if end == -1 else end + 2
+            for extra, piece in enumerate(source[i:end].split("\n")):
+                indent = len(piece) - len(piece.lstrip())
+                if piece.strip():
+                    column = i - line_start if extra == 0 else indent
+                    comments.append((line + extra, column, piece.strip()))
+            code.append(re.sub(r"[^\n]", " ", source[i:end]))
+            if "\n" in source[i:end]:
+                line += source.count("\n", i, end)
+                line_start = source.rindex("\n", i, end) + 1
+            i = end
+            continue
+        else:
+            step = 1
+            if char in "'\"`":
+                quote = char
+        chunk = source[i : i + step]
+        code.append(chunk)
+        if "\n" in chunk:
+            line += 1
+            line_start = i + chunk.index("\n") + 1
+        i += step
+    return "".join(code).split("\n"), comments
+
+
 def scan_dash_in_copy(root: Path, files: list[str]) -> list[Finding]:
     findings: list[Finding] = []
     for path in files:
@@ -297,9 +348,8 @@ def scan_dash_in_copy(root: Path, files: list[str]) -> list[Finding]:
             text = read_text(root, path)
             if text is None:
                 continue
-            for number, line in enumerate(text.splitlines(), start=1):
-                code = JS_COMMENT.sub("", line)
-                for col, what in dash_positions(code):
+            for number, line in enumerate(split_js(text)[0], start=1):
+                for col, what in dash_positions(line):
                     findings.append(Finding("AMW001", path, number, col + 1, what))
     return findings
 
@@ -392,13 +442,10 @@ def scan_suppression_comments(root: Path, files: list[str]) -> list[Finding]:
                 if kind:
                     findings.append(Finding("AMW003", path, line, col + 1, kind))
         else:
-            for number, line in enumerate(text.splitlines(), start=1):
-                for match in JS_COMMENT.finditer(line):
-                    kind = comment_kind(match.group(0))
-                    if kind:
-                        findings.append(
-                            Finding("AMW003", path, number, match.start() + 1, kind)
-                        )
+            for number, col, comment in split_js(text)[1]:
+                kind = comment_kind(comment)
+                if kind:
+                    findings.append(Finding("AMW003", path, number, col + 1, kind))
     return findings
 
 
@@ -444,17 +491,34 @@ def scan_commit_sign_off(commits: list[tuple[str, str]]) -> list[Finding]:
 
 
 def validation_section(body: str) -> str:
-    """Return the text under the first Validation or Verification heading."""
+    """Return the text under the first Validation or Verification heading.
+
+    The section runs to the next heading of the same level or a higher one. A deeper
+    heading belongs to it. So does everything inside a code fence, where a line of
+    captured output may start with a hash sign.
+    """
     heading = re.compile(
-        r"^#{1,3}[ \t]*(?:Validation|Verification|How verified|Test plan|Tests)\b[^\n]*\n",
+        r"^(#{1,3})[ \t]*(?:Validation|Verification|How verified|Test plan|Tests)\b[^\n]*\n",
         re.IGNORECASE | re.MULTILINE,
     )
     match = heading.search(body)
     if not match:
         return ""
-    rest = body[match.end() :]
-    following = re.search(r"^#{1,3}[ \t]+\S", rest, re.MULTILINE)
-    return rest[: following.start()] if following else rest
+    closing = re.compile(rf"#{{1,{len(match.group(1))}}}[ \t]+\S")
+    kept: list[str] = []
+    fence = ""
+    for line in body[match.end() :].splitlines(keepends=True):
+        marker = FENCE_LINE.match(line)
+        if marker and not fence:
+            fence = marker.group(1)
+        elif marker and fence:
+            run, rest = marker.groups()
+            if run[0] == fence[0] and len(run) >= len(fence) and not rest.strip():
+                fence = ""
+        elif not fence and closing.match(line):
+            break
+        kept.append(line)
+    return "".join(kept)
 
 
 def scan_pr_evidence(body: str, pr_commits: list[str]) -> list[Finding]:
@@ -572,7 +636,8 @@ def write_baseline(
         rules[rule_id] = current
     if raised:
         return raised
-    baseline["commit"] = git(root, "rev-parse", "HEAD").strip()
+    # No commit id is stored: one read on a pull request branch is gone after a squash merge.
+    baseline.pop("commit", None)
     baseline["totals"] = {
         rule_id: sum(files.values()) for rule_id, files in sorted(rules.items())
     }

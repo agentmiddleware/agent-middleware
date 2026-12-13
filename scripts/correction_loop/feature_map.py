@@ -26,12 +26,18 @@ UNTAGGED = "Untagged"
 
 
 def auth_label(operation: dict, default: list | None) -> str:
-    """Describe who may call the operation, from its security requirement."""
+    """Describe who may call the operation, as the document declares it.
+
+    An operation with no requirement of its own and no document-wide one is "not
+    declared". That is not the same as open: a check made in code does not appear in
+    the document. An empty list, or an empty requirement, is the document saying that
+    no credential is needed. Schemes inside one requirement are all needed together.
+    """
     security = operation.get("security", default)
-    if not security:
-        return "none"
-    schemes = sorted({name for requirement in security for name in requirement})
-    return " or ".join(schemes)
+    if security is None:
+        return "not declared"
+    ways = {" and ".join(sorted(requirement)) or "none" for requirement in security}
+    return " or ".join(sorted(ways, key=lambda way: (way == "none", way))) or "none"
 
 
 def status_codes(operation: dict) -> tuple[str, str]:
@@ -104,6 +110,13 @@ def render(spec: dict, server: dict) -> str:
             "The map is as current as the committed OpenAPI document. "
             "`gateway/scripts/export_openapi.py --check` compares that document with the running "
             "app. It runs in the trust release gate, which is not a required check."
+        ),
+        "",
+        (
+            "The Auth column repeats what the OpenAPI document declares. `not declared` means "
+            "the document states no security requirement for that route. It does not mean the "
+            "route is open, because a check made in code does not appear in the document. "
+            "`none` means the document says that no credential is needed."
         ),
         "",
         "## How a caller reaches AMW",

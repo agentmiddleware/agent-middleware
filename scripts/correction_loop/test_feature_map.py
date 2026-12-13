@@ -62,10 +62,27 @@ class RenderTests(unittest.TestCase):
             self.text,
         )
 
-    def test_a_route_without_security_or_tag_is_public_and_untagged(self) -> None:
+    def test_a_route_without_security_or_tag_is_undeclared_and_untagged(self) -> None:
         self.assertIn("### Untagged (1)", self.text)
         self.assertIn(
-            "| GET | `/health` | health_get | none | 200 | none listed |", self.text
+            "| GET | `/health` | health_get | not declared | 200 | none listed |",
+            self.text,
+        )
+        self.assertIn("`not declared` means", self.text)
+
+    def test_auth_says_what_the_document_declares_and_no_more(self) -> None:
+        label = feature_map.auth_label
+        self.assertEqual(label({}, None), "not declared")
+        self.assertEqual(label({}, [{"APIKeyHeader": []}]), "APIKeyHeader")
+        self.assertEqual(label({"security": []}, [{"APIKeyHeader": []}]), "none")
+        self.assertEqual(label({"security": [{}]}, None), "none")
+        self.assertEqual(
+            label({"security": [{"APIKeyHeader": []}, {}]}, None),
+            "APIKeyHeader or none",
+        )
+        self.assertEqual(
+            label({"security": [{"HTTPBearer": [], "APIKeyHeader": []}]}, None),
+            "APIKeyHeader and HTTPBearer",
         )
 
     def test_header_counts_operations_and_names_how_to_connect(self) -> None:

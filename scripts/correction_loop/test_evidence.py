@@ -130,6 +130,42 @@ class RunTests(unittest.TestCase):
         self.assertIn("new.txt", err)
         self.assertIn("Commit them", err)
 
+    def test_a_modified_file_is_named_in_full(self) -> None:
+        (self.root / "a.txt").write_text("changed\n")
+        self.assertEqual(evidence.tree_state(), (self.sha, ["a.txt"]))
+        _, _, err = self.run_script(sys.executable, "-c", "print('ok')")
+        self.assertIn(": a.txt.", err)
+
+    def test_a_command_that_writes_into_the_tree_does_not_prove_the_commit(
+        self,
+    ) -> None:
+        code, block, err = self.run_script(
+            sys.executable, "-c", "open('made.txt', 'w').write('x')"
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(checks.EVIDENCE.findall(block), [(self.sha, "0", "dirty")])
+        self.assertIn("made.txt", err)
+        self.assertIn("while it ran", err)
+
+    def test_a_command_that_moves_head_does_not_prove_the_commit(self) -> None:
+        code, block, err = self.run_script(
+            "git",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "second",
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(checks.EVIDENCE.findall(block), [(self.sha, "0", "dirty")])
+        self.assertIn(f"from {self.sha[:12]} to ", err)
+
     def test_out_writes_the_same_block_to_a_file(self) -> None:
         elsewhere = TemporaryDirectory()
         self.addCleanup(elsewhere.cleanup)

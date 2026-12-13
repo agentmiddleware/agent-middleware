@@ -66,7 +66,7 @@ Run the checks before you open a pull request:
 python3 scripts/correction_loop/checks.py --base origin/main
 ```
 
-Attach run evidence to a pull request. Commit first, then paste the block this prints under the Validation heading:
+Attach run evidence to a pull request. Commit first, then paste the block this prints under the Validation heading. The block is marked as not clean when files differ from the commit before the run, and also when the command itself changes files or moves the checkout:
 
 ```bash
 python3 scripts/correction_loop/evidence.py -- uv run --directory gateway python -m pytest tests/test_permits.py -q
@@ -88,11 +88,11 @@ python3 -m unittest discover -s scripts/correction_loop -p 'test_*.py'
 
 | Rule | Reports | Came from |
 | --- | --- | --- |
-| AMW001 `dash-in-copy` | An em dash or en dash in docs, site copy, `server.json`, or a string in product code | House rule since October 22. Reviewers still corrected it on 7 pull requests. 973 of the 1,076 on main came with the first import |
+| AMW001 `dash-in-copy` | An em dash or en dash in docs, site copy, `server.json`, or a string in product code | House rule since October 22. Reviewers still corrected it on 7 pull requests. 973 of the 1,018 on main came with the first import |
 | AMW002 `apache-code-imports-gateway` | Apache-2.0 code under `sdk/`, `integrations/`, `verifier/` or `spec/` that imports the gateway package `app` | Pull request 211, where the SDK imported `app.replay.cli` |
 | AMW003 `suppression-comment` | A comment that silences a checker (`type: ignore`, `noqa`, `eslint-disable`) or defers work (`TODO`, "for now") | The same pull request, where the suggested fix was to silence the type checker. 56 of 327 commits on main added one or more |
 | AMW004 `commit-sign-off` | A commit in the pull request with no `Signed-off-by` line | Corrected on 5 pull requests. 96 of 327 commits on main have no sign off |
-| AMW005 `pr-evidence` | A pull request whose Validation section has no evidence block for one of its commits | Of 347 pull requests not opened by Dependabot, 236 described their tests in prose only, 105 had no Validation section, and 6 attached output |
+| AMW005 `pr-evidence` | A pull request whose Validation section has no evidence block for one of its commits | Of 347 pull requests not opened by Dependabot, 235 described their tests in prose only, 104 had no Validation section, and 8 attached output |
 
 Each rule prints what is wrong and how to fix the cause. For example:
 
@@ -137,6 +137,8 @@ Add a rule only for a candidate the maintainer approved.
 
 The log is built from this repository's public pull requests: `REVIEW: FAIL` verdicts, review threads from the review bots, and the rules written into `AGENTS.md` and `.cursor/BUGBOT.md`. It quotes one short line per correction and links to the source.
 
+- A `REVIEW: FAIL` verdict gives one row for each known pattern it states, and at most one more row for a reason no pattern covers. That row is the sentence that names a blocker, or else states a problem, or else draws a contrast. Sentences that only give context are left out.
+- A pattern repeats when it was corrected on two or more pull requests. Pull requests are told apart by repository and number. A written rule shows that a correction mattered, so it is logged, but it is not counted as a second occurrence.
 - Verdicts and written rules are high signal. Bot findings are high signal only at P0, P1, High or Critical severity. Other bot findings count as corroboration.
 - A rule file line that tells agents how to run this loop's own scripts is an instruction, not a correction, so it is not logged.
 - A correction recorded by hand is identified by repository, pull request, date, agent and text. The same correction on a second pull request is a second entry.
@@ -151,5 +153,7 @@ The log is built from this repository's public pull requests: `REVIEW: FAIL` ver
 - An evidence block is a record, not a proof. Nothing stops an agent from typing one by hand. CI stays the proof. The block makes the claim specific: one commit, one command, one exit code, and the output.
 - AMW001 does not check for a hyphen with spaces used as a dash, which `.cursor/BUGBOT.md` also forbids. A hyphen with spaces is too common in lists and tables to match safely.
 - AMW003 reports every new suppression comment. How strict this should be is the maintainer's decision.
-- The feature map is as current as `gateway/docs/openapi.json`.
+- AMW001 and AMW003 read JavaScript and TypeScript with a small scanner that knows strings, template literals and comments. It does not parse regular expression literals or a template nested inside `${}`, so a quote or a comment marker inside one of those can be misread for the rest of that line or template.
+- The feature map is as current as `gateway/docs/openapi.json`. Its Auth column repeats what that document declares. A route marked `not declared` may still check a credential in code.
+- The retroactive run names any open pull request whose head commit it could not read. Its tables do not cover those.
 - The revert metric counts commits on main whose subject starts with "Revert".

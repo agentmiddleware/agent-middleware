@@ -4,10 +4,10 @@
       "by_month": {
         "2026-10": {
           "agent_prs": 195,
-          "corrections": 756,
-          "evidence_fenced-output": 2,
+          "corrections": 775,
+          "evidence_fenced-output": 3,
           "evidence_none": 73,
-          "evidence_prose": 120,
+          "evidence_prose": 119,
           "merged_prs": 184,
           "merged_required_green": 181,
           "pattern:alembic-single-head": 2,
@@ -43,9 +43,9 @@
         },
         "2026-11": {
           "agent_prs": 86,
-          "corrections": 189,
-          "evidence_fenced-output": 3,
-          "evidence_none": 19,
+          "corrections": 191,
+          "evidence_fenced-output": 4,
+          "evidence_none": 18,
           "evidence_prose": 64,
           "merged_prs": 65,
           "merged_required_green": 65,
@@ -93,14 +93,14 @@
       "corrections": {
         "classified": 524,
         "converted": 67,
-        "high_signal": 240,
-        "in_log": 578,
-        "logged": 1171,
-        "repeated": 517
+        "high_signal": 261,
+        "in_log": 599,
+        "logged": 1192,
+        "repeated": 513
       },
       "pull_requests_read": 387,
       "rule_occurrences": {
-        "AMW001": 1076,
+        "AMW001": 1018,
         "AMW002": 0,
         "AMW003": 408
       },

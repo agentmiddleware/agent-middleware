@@ -113,6 +113,62 @@ class DashInCopyTests(TreeCase):
         )
 
 
+class ScriptLexerTests(TreeCase):
+    SOURCE = (
+        f'const a = "Use // x {EM} y";\n'
+        f"const b = `see https://example.com/a\nthen {EM} wait`;\n"
+        f"/* block {EM} comment\n   second {EM} line TODO */\n"
+        f"const c = 'it\\'s {EM} fine'; // HACK {EM} note\n"
+        'const d = "Use // TODO here";\n'
+    )
+
+    def test_a_comment_marker_inside_a_string_starts_no_comment(self) -> None:
+        self.write("site/app.js", self.SOURCE)
+        lines = self.SOURCE.split("\n")
+        self.assertEqual(
+            [(f.line, f.col) for f in self.scan("AMW001")],
+            [
+                (1, lines[0].index(EM) + 1),
+                (3, lines[2].index(EM) + 1),
+                (6, lines[5].index(EM) + 1),
+            ],
+        )
+
+    def test_comments_are_found_on_every_line_of_a_block(self) -> None:
+        self.write("site/app.js", self.SOURCE)
+        self.assertEqual(
+            [(f.line, f.detail) for f in self.scan("AMW003")],
+            [
+                (5, "excuses a workaround or defers work"),
+                (6, "excuses a workaround or defers work"),
+            ],
+        )
+
+    def test_code_keeps_its_columns_and_comments_keep_their_lines(self) -> None:
+        code, comments = checks.split_js("a(); // one\n/* two\n   three */ b();\n")
+        self.assertEqual(code, ["a();       ", "      ", "            b();", ""])
+        self.assertEqual(
+            comments, [(1, 5, "// one"), (2, 0, "/* two"), (3, 3, "three */")]
+        )
+
+    def test_a_template_literal_stays_code_across_its_lines(self) -> None:
+        code, comments = checks.split_js(
+            "const t = `first\nsecond // TODO text\nthird`; // real\n"
+        )
+        self.assertEqual(code[1], "second // TODO text")
+        self.assertEqual(comments, [(3, 8, "// real")])
+
+    def test_a_url_outside_a_string_starts_no_comment(self) -> None:
+        line = "<a>see https://example.com/a</a> // real"
+        code, comments = checks.split_js(line + "\n")
+        self.assertEqual(comments, [(1, line.index("// real"), "// real")])
+        self.assertEqual(code[0].rstrip(), "<a>see https://example.com/a</a>")
+
+    def test_an_unclosed_quote_ends_with_its_line(self) -> None:
+        _, comments = checks.split_js("const a = 'oops\n// TODO next\n")
+        self.assertEqual(comments, [(2, 0, "// TODO next")])
+
+
 class ApacheImportsGatewayTests(TreeCase):
     def test_flags_every_way_of_importing_the_gateway(self) -> None:
         self.write(
@@ -223,6 +279,7 @@ class BaselineTests(TreeCase):
         stored = json.loads((self.root / checks.BASELINE_PATH).read_text())
         self.assertEqual(stored["rules"]["AMW001"], {"docs/old.md": 2})
         self.assertEqual(stored["totals"]["AMW001"], 2)
+        self.assertEqual(sorted(stored), ["rules", "totals"])
 
         self.write("docs/old.md", f"a {EM} b {EM} c {EM} d\n")
         code, output = self.run_main("--update-baseline")
@@ -382,6 +439,24 @@ class PullRequestEvidenceTests(unittest.TestCase):
         self.assertEqual(self.details(body), [])
         short = f"## Validation\n\n{self.block(self.HEAD[:12])}\n"
         self.assertEqual(self.details(short), [])
+
+    def test_a_deeper_heading_stays_inside_the_validation_section(self) -> None:
+        body = (
+            f"## Validation\n\n### Unit tests\n\n{self.block(self.HEAD)}\n\n## Risk\n"
+        )
+        self.assertEqual(self.details(body), [])
+        shallower = (
+            f"### Validation\n\n- Tests: passed\n\n## Risk\n\n{self.block(self.HEAD)}\n"
+        )
+        self.assertEqual(self.details(shallower), ["Validation has no evidence block"])
+
+    def test_a_hash_line_in_captured_output_does_not_end_the_section(self) -> None:
+        body = (
+            "## Validation\n\n"
+            "Output:\n\n````text\n# Coverage report\n```\n## Totals\n````\n\n"
+            f"{self.block(self.HEAD)}\n\n## Risk\n"
+        )
+        self.assertEqual(self.details(body), [])
 
     def test_evidence_outside_the_validation_section_does_not_count(self) -> None:
         body = (

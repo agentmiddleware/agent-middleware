@@ -1,9 +1,14 @@
 """The retroactive run must count what a change added, not what was already there."""
 
+import contextlib
+import io
+import json
+import os
 import subprocess
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import mock
 
 import checks
 import retro
@@ -147,6 +152,45 @@ class HistoryTests(HistoryCase):
         gone = dict(pr, commits={"nodes": [{"commit": {"oid": "f" * 40}}]})
         self.assertIsNone(retro.open_entry(self.root, gone, "main"))
 
+    def test_the_saved_report_names_an_open_pull_request_it_could_not_read(
+        self,
+    ) -> None:
+        pr = {
+            "number": 21,
+            "title": "Add a page",
+            "state": "OPEN",
+            "headRefName": "codex/gone",
+            "createdAt": "2026-12-01T00:00:00Z",
+            "body": "",
+            "labels": {"nodes": []},
+            "commits": {"nodes": [{"commit": {"oid": "f" * 40}}]},
+        }
+        with TemporaryDirectory() as out:
+            cache = Path(out) / "prs.jsonl"
+            cache.write_text(json.dumps(pr) + "\n")
+            with (
+                mock.patch.dict(os.environ, {"AMW_CORRECTION_LOG_DIR": out}),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                code = retro.main(
+                    [
+                        "--root",
+                        str(self.root),
+                        "--branch",
+                        "main",
+                        "--from-cache",
+                        str(cache),
+                        "--json",
+                    ]
+                )
+            self.assertEqual(code, 0)
+            text = (Path(out) / retro.RETRO_MD).read_text()
+            saved = json.loads((Path(out) / retro.RETRO_JSON).read_text())
+        self.assertIn("and 0 of 1 open pull requests.", text)
+        self.assertIn("Not measured: #21.", text)
+        self.assertEqual(saved["open_not_measured"], [21])
+
 
 class ReportTests(unittest.TestCase):
     def entry(self, **extra) -> dict:
@@ -194,6 +238,35 @@ class ReportTests(unittest.TestCase):
         self.assertIn("| 2026-11 | 2 | 1 | 0 | 0 | 0 | 1 |", text)
         self.assertIn("| #30 | 2026-11-02 | claude | 5 | `docs/a.md` |", text)
         self.assertIn("| #40 | claude |  |  |  | 3 | no output |", text)
+
+    def test_a_dependabot_pull_request_shows_as_not_checked_in_every_column(
+        self,
+    ) -> None:
+        bot = self.entry(
+            kind="open", pr=41, agent="dependabot", unsigned_commits=1, evidence="none"
+        )
+        bot["rules"]["AMW001"] = {"added": 3, "removed": 0, "files": ["docs/a.md"]}
+        text = retro.render([self.entry(), bot], "origin/main", "2026-12-12")
+        cells = " | ".join(["not checked"] * len(checks.RULES))
+        self.assertIn(f"| #41 | dependabot | {cells} |", text)
+
+    def test_open_pull_requests_that_could_not_be_measured_are_named(self) -> None:
+        opened = self.entry(kind="open", pr=40)
+        text = retro.render(
+            [self.entry(), opened], "origin/main", "2026-12-12", skipped=[52, 47]
+        )
+        self.assertIn("and 1 of 3 open pull requests.", text)
+        self.assertIn("Not measured: #47, #52.", text)
+        complete = retro.render([self.entry(), opened], "origin/main", "2026-12-12")
+        self.assertIn("and 1 open pull requests.", complete)
+        self.assertNotIn("Not measured", complete)
+
+    def test_a_run_that_measured_no_open_pull_request_still_names_the_skipped(
+        self,
+    ) -> None:
+        text = retro.render([self.entry()], "origin/main", "2026-12-12", skipped=[9])
+        self.assertIn("and 0 of 1 open pull requests.", text)
+        self.assertIn("Not measured: #9.", text)
 
 
 if __name__ == "__main__":

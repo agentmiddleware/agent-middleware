@@ -185,6 +185,74 @@ class VerdictTests(unittest.TestCase):
             [(None, "The retry loop never backs off.")],
         )
 
+    def test_a_reason_no_pattern_covers_is_kept_beside_the_known_ones(self) -> None:
+        body = (
+            "REVIEW: FAIL amw-qa 1234567\n\n"
+            "The branch has a merge conflict with main in BREAK-REPORT.md.\n"
+            "The retry loop never backs off.\n"
+            "The cache also never expires.\n"
+        )
+        rows = self.rows(body)
+        self.assertEqual(
+            sorted((row["pattern"] or "", row["wrong"]) for row in rows),
+            [
+                ("", "The retry loop never backs off."),
+                (
+                    "branch-not-current",
+                    "The branch has a merge conflict with main in BREAK-REPORT.md.",
+                ),
+            ],
+        )
+        self.assertEqual(len({row["id"] for row in rows}), 2)
+
+    def test_a_named_blocker_is_preferred_to_a_problem_and_a_problem_to_a_contrast(
+        self,
+    ) -> None:
+        known = "The branch has a merge conflict with main in BREAK-REPORT.md.\n"
+        contrast = "The helper validates the path, but the file is read another way.\n"
+        problem = "The retry loop never backs off.\n"
+        blocker = "Blocking: deletions at the boundary verify as valid.\n"
+
+        def unknown(*sentences: str) -> list[str]:
+            body = "REVIEW: FAIL amw-qa 1234567\n\n" + known + "".join(sentences)
+            return [row["wrong"] for row in self.rows(body) if not row["pattern"]]
+
+        self.assertEqual(unknown(contrast), [contrast.strip()])
+        self.assertEqual(unknown(contrast, problem), [problem.strip()])
+        self.assertEqual(unknown(contrast, problem, blocker), [blocker.strip()])
+
+    def test_a_check_that_no_longer_passes_is_a_reason(self) -> None:
+        body = (
+            "REVIEW: FAIL amw-qa 1234567\n\n"
+            "The branch has a merge conflict with main in BREAK-REPORT.md.\n"
+            "The bundle no longer verifies with the SDK.\n"
+        )
+        self.assertEqual(
+            [row["wrong"] for row in self.rows(body) if not row["pattern"]],
+            ["The bundle no longer verifies with the SDK."],
+        )
+
+    def test_context_beside_a_known_reason_is_not_a_reason(self) -> None:
+        body = (
+            "REVIEW: FAIL amw-qa 1234567\n\n"
+            "QA FAIL at 1234567.\n"
+            "The branch has a merge conflict with main in BREAK-REPORT.md.\n"
+            "Head is still 1234567.\n"
+            "What still blocks:\n"
+            "Nit: the helper name is wrong.\n"
+            "The old name is wrong too, which is not a blocker.\n"
+            "The suite ran on Python 3.12.\n"
+            "Integration tests need the extra, so they rely on CI.\n"
+            "Length is still enforced by the gateway.\n"
+            "Every receipt verifies, and a flipped byte fails.\n"
+            "`operation_kind` is `unresolved` for upstream tools.\n"
+            "test_refuses_redirect_to_blocked_host (no longer skipped).\n"
+            "The docstring already says the default is off, so I don't treat this as blocking by itself.\n"
+        )
+        self.assertEqual(
+            [row["pattern"] for row in self.rows(body)], ["branch-not-current"]
+        )
+
 
 class ThreadTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -319,6 +387,46 @@ class LogTests(unittest.TestCase):
             {"a": False, "b": False, "c": True, "d": True, "e": False},
         )
 
+    def test_written_rules_do_not_make_a_pattern_repeat(self) -> None:
+        rows = corrections.finish(
+            [
+                self.row(
+                    "rule-1", None, "force-push-or-admin-merge", source="rule_file"
+                ),
+                self.row(
+                    "rule-2", None, "force-push-or-admin-merge", source="rule_file"
+                ),
+                self.row("a", 1, "dashes-in-copy"),
+                self.row("rule-3", None, "dashes-in-copy", source="rule_file"),
+                self.row("m1", None, "synthetic-data", source="manual"),
+                self.row("m2", None, "synthetic-data", source="manual"),
+            ]
+        )
+        self.assertEqual(
+            {row["id"]: row["repeated"] for row in rows},
+            {
+                "rule-1": False,
+                "rule-2": False,
+                "a": False,
+                "rule-3": False,
+                "m1": True,
+                "m2": True,
+            },
+        )
+
+    def test_the_same_number_in_two_repositories_is_two_pull_requests(self) -> None:
+        rows = corrections.finish(
+            [
+                self.row("a", 7, "dashes-in-copy"),
+                self.row("b", 7, "dashes-in-copy", repo="example/other"),
+            ]
+        )
+        self.assertTrue(all(row["repeated"] for row in rows))
+        text = corrections.render_review(rows, corrections.load_patterns(), None, {})
+        line = next(row for row in text.splitlines() if "`dashes-in-copy`" in row)
+        cells = [cell.strip() for cell in line.strip("|").split("|")]
+        self.assertEqual(cells[3:6], ["2", "0", "2"])
+
     def test_unclassified_low_severity_findings_are_left_out_of_the_log(self) -> None:
         rows = corrections.finish(
             [
@@ -383,6 +491,23 @@ class LogTests(unittest.TestCase):
         code, output = self.run_main(*args, "--pattern", "no-such-pattern")
         self.assertEqual(code, 2)
         self.assertIn("Unknown pattern", output)
+
+    def test_two_hand_logged_corrections_with_no_pull_request_repeat(self) -> None:
+        def add(wrong: str) -> str:
+            return self.run_main(
+                "add",
+                "--agent",
+                "codex",
+                "--date",
+                "2026-11-05",
+                "--wrong",
+                wrong,
+                "--correction",
+                "Rewrite the sentence",
+            )[1]
+
+        self.assertIn("repeated=False", add("Used an em dash in the README"))
+        self.assertIn("repeated=True", add("Put an em dash in the guide"))
 
     def test_the_same_correction_on_two_pull_requests_is_logged_twice(self) -> None:
         def add(pr: str, agent: str = "codex", repo: str = REPO) -> tuple[int, str]:
@@ -510,6 +635,39 @@ class MetricsTests(unittest.TestCase):
                 corrections.unsigned_commits(Path(temp), "main"),
                 {"commits": 3, "unsigned": 2},
             )
+
+    def test_a_snapshot_names_the_branch_it_measured_not_the_checkout(self) -> None:
+        with TemporaryDirectory() as temp:
+
+            def git(*args: str) -> str:
+                return subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        temp,
+                        "-c",
+                        "user.name=Test",
+                        "-c",
+                        "user.email=test@example.com",
+                        "-c",
+                        "commit.gpgsign=false",
+                        *args,
+                    ],
+                    capture_output=True,
+                    check=True,
+                    text=True,
+                ).stdout.strip()
+
+            git("init", "-q", "-b", "main")
+            git("commit", "-q", "--allow-empty", "-m", "one")
+            on_main = git("rev-parse", "HEAD")
+            git("checkout", "-q", "-b", "claude/work")
+            git("commit", "-q", "--allow-empty", "-m", "two")
+            snap = corrections.snapshot(
+                Path(temp), [], [], corrections.load_patterns(), "main"
+            )
+            self.assertEqual(snap["commit"], on_main)
+            self.assertEqual(snap["sign_off"], {"commits": 1, "unsigned": 1})
 
     def test_evidence_kinds(self) -> None:
         sha = "1234567890abcdef"

@@ -26,6 +26,7 @@ import re
 import subprocess
 import sys
 from collections import Counter, defaultdict
+from collections.abc import Iterable
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -249,17 +250,26 @@ def link(entry: dict) -> str:
     return f"#{entry['pr']}" if entry["pr"] else f"`{entry['sha'][:10]}`"
 
 
-def render(entries: list[dict], branch: str, taken: str) -> str:
+def render(
+    entries: list[dict], branch: str, taken: str, skipped: Iterable[int] = ()
+) -> str:
+    """Write the report. `skipped` names the open pull requests that were not measured."""
     merged = [entry for entry in entries if entry["kind"] == "merged"]
     opened = [entry for entry in entries if entry["kind"] == "open"]
+    missing = sorted(skipped)
     rule_ids = sorted(checks.RULES)
+    measured = (
+        f"{len(opened)} of {len(opened) + len(missing)}"
+        if missing
+        else str(len(opened))
+    )
     lines = [
         "# Retroactive run",
         "",
         (
             f"What each rule would have reported on past work. Taken {taken} from `{branch}`: "
             f"{len(merged)} commits on main ({merged[0]['date']} to {merged[-1]['date']}) "
-            f"and {len(opened)} open pull requests."
+            f"and {measured} open pull requests."
         ),
         "",
         (
@@ -342,6 +352,14 @@ def render(entries: list[dict], branch: str, taken: str) -> str:
             )
 
     lines += ["", "## Open pull requests", ""]
+    if missing:
+        lines += [
+            (
+                f"Not measured: {', '.join(f'#{number}' for number in missing)}. "
+                "The head commit of each could not be read, so nothing below covers them."
+            ),
+            "",
+        ]
     if not opened:
         lines.append("None measured.")
     else:
@@ -350,7 +368,9 @@ def render(entries: list[dict], branch: str, taken: str) -> str:
         for entry in sorted(opened, key=lambda entry: entry["pr"]):
             cells = []
             for rule_id in rule_ids:
-                if rule_id == "AMW004":
+                if entry["agent"] == "dependabot":
+                    cells.append("not checked")
+                elif rule_id == "AMW004":
                     cells.append(
                         str(entry["unsigned_commits"])
                         if entry["unsigned_commits"]
@@ -367,7 +387,8 @@ def render(entries: list[dict], branch: str, taken: str) -> str:
             "",
             (
                 "Tree rule cells count new occurrences. AMW004 counts commits with no sign off. "
-                "An empty cell means the rule reports nothing."
+                "An empty cell means the rule reports nothing. Dependabot pull requests "
+                "are not checked."
             ),
         ]
     return "\n".join(lines) + "\n"
@@ -429,11 +450,16 @@ def main(argv: list[str] | None = None) -> int:
     folder.mkdir(parents=True, exist_ok=True)
     taken = dt.date.today().isoformat()
     (folder / RETRO_MD).write_text(
-        render(entries, args.branch, taken), encoding="utf-8"
+        render(entries, args.branch, taken, skipped), encoding="utf-8"
     )
     print(f"Wrote {folder / RETRO_MD}: {len(entries)} changes measured")
     if args.json:
-        payload = {"taken": taken, "branch": args.branch, "entries": entries}
+        payload = {
+            "taken": taken,
+            "branch": args.branch,
+            "entries": entries,
+            "open_not_measured": sorted(skipped),
+        }
         (folder / RETRO_JSON).write_text(
             json.dumps(payload, indent=1, sort_keys=True) + "\n"
         )

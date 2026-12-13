@@ -10,6 +10,8 @@ This is what AMW does as an API caller sees it: every documented route, who may 
 
 The map is as current as the committed OpenAPI document. `gateway/scripts/export_openapi.py --check` compares that document with the running app. It runs in the trust release gate, which is not a required check.
 
+The Auth column repeats what the OpenAPI document declares. `not declared` means the document states no security requirement for that route. It does not mean the route is open, because a check made in code does not appear in the document. `none` means the document says that no credential is needed.
+
 ## How a caller reaches AMW
 
 - MCP over streamable-http: `https://api.agentmiddleware.dev/mcp`, headers: `X-API-Key` (required)
@@ -94,11 +96,11 @@ The map is as current as the committed OpenAPI document. `gateway/scripts/export
 
 | Method | Path | What the caller gets | Auth | Success | Documented errors |
 | --- | --- | --- | --- | --- | --- |
-| GET | `/mcp/tools.json` | Mcp Tools Manifest | none | 200 | 401, 422 |
+| GET | `/mcp/tools.json` | Mcp Tools Manifest | not declared | 200 | 401, 422 |
 | POST | `/mcp/messages` | Deprecated: legacy MCP JSON-RPC messages (use POST /mcp) (deprecated) | APIKeyHeader or HTTPBearer | 200 | 422 |
 | POST | `/mcp/tools/{service_id}/invoke` | Invoke a registered MCP tool (deprecated) | APIKeyHeader or HTTPBearer | 200 | 422 |
-| GET | `/mcp/tools` | List all available MCP tools (paginated) | none | 200 | 422 |
-| GET | `/mcp/tools/{service_id}` | Get a specific MCP tool definition | none | 200 | 422 |
+| GET | `/mcp/tools` | List all available MCP tools (paginated) | not declared | 200 | 422 |
+| GET | `/mcp/tools/{service_id}` | Get a specific MCP tool definition | not declared | 200 | 422 |
 
 ### MCP Standard Endpoint (1)
 
@@ -110,7 +112,7 @@ The map is as current as the committed OpenAPI document. `gateway/scripts/export
 
 | Method | Path | What the caller gets | Auth | Success | Documented errors |
 | --- | --- | --- | --- | --- | --- |
-| POST | `/mcp/public` | Public read-only MCP endpoint (official MCP SDK, stateless Streamable HTTP, JSON responses, no authentication) | none | 200 | none listed |
+| POST | `/mcp/public` | Public read-only MCP endpoint (official MCP SDK, stateless Streamable HTTP, JSON responses, no authentication) | not declared | 200 | none listed |
 
 ### API Key Management (7)
 
@@ -147,33 +149,33 @@ The map is as current as the committed OpenAPI document. `gateway/scripts/export
 
 | Method | Path | What the caller gets | Auth | Success | Documented errors |
 | --- | --- | --- | --- | --- | --- |
-| GET | `/v1/discover` | Agent Discovery Manifest | none | 200 | none listed |
+| GET | `/v1/discover` | Agent Discovery Manifest | not declared | 200 | none listed |
 | GET | `/v1/discover/tools` | List Available MCP Tools | APIKeyHeader | 200 | none listed |
-| GET | `/.well-known/agent.json` | Agent Discovery Manifest | none | 200 | none listed |
-| GET | `/.well-known/trust-keys.json` | Transaction-Evidence Public Signing Keys | none | 200 | none listed |
-| GET | `/.well-known/jwks.json` | Transaction-Evidence JWKS (JSON Web Key Set) | none | 200 | none listed |
-| GET | `/.well-known/mcp/tools.json` | MCP Tools Manifest | none | 200 | none listed |
+| GET | `/.well-known/agent.json` | Agent Discovery Manifest | not declared | 200 | none listed |
+| GET | `/.well-known/trust-keys.json` | Transaction-Evidence Public Signing Keys | not declared | 200 | none listed |
+| GET | `/.well-known/jwks.json` | Transaction-Evidence JWKS (JSON Web Key Set) | not declared | 200 | none listed |
+| GET | `/.well-known/mcp/tools.json` | MCP Tools Manifest | not declared | 200 | none listed |
 
 ### Static (10)
 
 | Method | Path | What the caller gets | Auth | Success | Documented errors |
 | --- | --- | --- | --- | --- | --- |
-| GET | `/llm.txt` | Legacy LLM-Readable Instructions Alias | none | 200 | none listed |
-| GET | `/llms.txt` | LLM-Readable Instructions | none | 200 | none listed |
-| GET | `/WEDGE.md` | Transaction-integrity boundary | none | 200 | none listed |
-| GET | `/SECURITY_LIMITATIONS.md` | Security limitations | none | 200 | none listed |
-| GET | `/DESIGN_PARTNER_GUIDE.md` | Design partner guide | none | 200 | none listed |
-| GET | `/docs/partner-api-key-bootstrap.md` | Partner API key bootstrap | none | 200 | none listed |
-| GET | `/docs/agent-accountability.md` | Agent accountability | none | 200 | none listed |
-| GET | `/docs/concepts/request-keys` | Request keys | none | 200 | none listed |
-| GET | `/docs/static-dev-api-keys.md` | Static dev API keys | none | 200 | none listed |
-| GET | `/dashboard` | Public operator evidence index | none | 200 | 404 |
+| GET | `/llm.txt` | Legacy LLM-Readable Instructions Alias | not declared | 200 | none listed |
+| GET | `/llms.txt` | LLM-Readable Instructions | not declared | 200 | none listed |
+| GET | `/WEDGE.md` | Transaction-integrity boundary | not declared | 200 | none listed |
+| GET | `/SECURITY_LIMITATIONS.md` | Security limitations | not declared | 200 | none listed |
+| GET | `/DESIGN_PARTNER_GUIDE.md` | Design partner guide | not declared | 200 | none listed |
+| GET | `/docs/partner-api-key-bootstrap.md` | Partner API key bootstrap | not declared | 200 | none listed |
+| GET | `/docs/agent-accountability.md` | Agent accountability | not declared | 200 | none listed |
+| GET | `/docs/concepts/request-keys` | Request keys | not declared | 200 | none listed |
+| GET | `/docs/static-dev-api-keys.md` | Static dev API keys | not declared | 200 | none listed |
+| GET | `/dashboard` | Public operator evidence index | not declared | 200 | 404 |
 
 ### Documentation & Discovery (1)
 
 | Method | Path | What the caller gets | Auth | Success | Documented errors |
 | --- | --- | --- | --- | --- | --- |
-| GET | `/docs/index` | Structured documentation index | none | 200 | none listed |
+| GET | `/docs/index` | Structured documentation index | not declared | 200 | none listed |
 
 ### Demo (1)
 
@@ -185,8 +187,8 @@ The map is as current as the committed OpenAPI document. `gateway/scripts/export
 
 | Method | Path | What the caller gets | Auth | Success | Documented errors |
 | --- | --- | --- | --- | --- | --- |
-| GET | `/` | API root, service index and operator evidence negotiation | none | 200 | none listed |
-| GET | `/health` | Liveness check | none | 200 | 503 |
-| GET | `/health/ready` | Readiness check | none | 200 | none listed |
-| GET | `/health/dependencies` | Dependency health check | none | 200 | none listed |
+| GET | `/` | API root, service index and operator evidence negotiation | not declared | 200 | none listed |
+| GET | `/health` | Liveness check | not declared | 200 | 503 |
+| GET | `/health/ready` | Readiness check | not declared | 200 | none listed |
+| GET | `/health/dependencies` | Dependency health check | not declared | 200 | none listed |
 | GET | `/health/duplicate-guard` | Duplicate guard observability (admin-only) | APIKeyHeader or HTTPBearer | 200 | 422 |

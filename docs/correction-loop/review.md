@@ -1,7 +1,7 @@
 # Correction review
 
-Corrections in this review: 578 (whole log).
-With a pattern: 524. Without one: 54.
+Corrections in this review: 599 (whole log).
+With a pattern: 524. Without one: 75.
 
 A pattern repeats when it shows up on two or more pull requests.
 
@@ -13,7 +13,7 @@ A pattern repeats when it shows up on two or more pull requests.
 | Normative spec change with no RFC issue (`spec-change-without-rfc`) | candidate |  | 5 | 1 | 4 | 2026-10-22 | 2026-12-08 |  |
 | Broken or wrong link in documentation (`broken-link`) | candidate |  | 4 | 1 | 4 | 2026-10-17 | 2026-10-26 |  |
 | Test depends on chance, the clock, or timing (`test-nondeterminism`) | candidate |  | 3 | 1 | 2 | 2026-10-24 | 2026-10-25 |  |
-| Em or en dash in user facing copy (`dashes-in-copy`) | check | AMW001 | 14 | 7 | 7 | 2026-10-22 | 2026-11-18 | 1076 |
+| Em or en dash in user facing copy (`dashes-in-copy`) | check | AMW001 | 14 | 7 | 7 | 2026-10-22 | 2026-11-18 | 1018 |
 | Commit without a Signed-off-by trailer (`commit-not-signed-off`) | check | AMW004 | 7 | 7 | 5 | 2026-10-22 | 2026-10-24 | 96 of 327 commits |
 | Claim of a passing run with no attached output (`no-run-evidence`) | check | AMW005 | 2 | 2 | 2 | 2026-10-24 | 2026-11-05 |  |
 | Apache-2.0 code depends on the gateway package (`sdk-imports-gateway`) | check | AMW002 | 1 | 1 | 1 | 2026-10-24 | 2026-10-24 | 0 |
@@ -47,32 +47,32 @@ A pattern repeats when it shows up on two or more pull requests.
 
 Read these when you look for the next pattern. Add a pattern to `scripts/correction_loop/patterns.json` when two or more belong together.
 
-- 2026-10-22 #187 (claude, codex-review): Wire status lookups into the running reconciler
-- 2026-10-22 #187 (claude, codex-review): Apply the normal response guards to lookup results
-- 2026-10-22 #188 (unknown (fix/), codex-review): Preserve pending human-approval responses
-- 2026-10-22 rule-d74b1db1 (all, maintainer): Use one branch per issue.
-- 2026-10-22 rule-ebbdffbb (all, maintainer): Never touch the archived `agent-middleware-api` repository.
-- 2026-10-23 rule-2a8c163e (all, maintainer): Keep changes small and on one branch per issue. Do not touch the archived `agent-middleware-api` repository.
-- 2026-10-24 #216 (muse, bugbot): Pause payload breaks input_required clients
-- 2026-10-24 #216 (muse, bugbot): Sync store breaks the async engine
-- 2026-10-24 #45 (unknown (metacode/), bugbot): Failed top-up retries stay stuck
-- 2026-10-24 #58 (unknown (metacode/), codex-review): Validate redirect destinations before the browser follows them
-- 2026-10-24 #58 (unknown (metacode/), bugbot): Allowed HTTP redirects are always aborted
-- 2026-10-24 #72 (unknown (metacode/), codex-review): Propagate the HTTP request through legacy auth dependencies
-- 2026-10-25 #215 (unknown (g1/), bugbot): Relative paths bypass permit folders
-- 2026-10-25 #215 (unknown (g1/), bugbot): Teardown errors hide successful writes
-- 2026-10-25 #235 (muse, codex-review): Provide a PostgreSQL driver compatible with the synchronous engine
-- 2026-10-25 #235 (muse, bugbot): Postgres read-only fence never succeeds
-- 2026-10-25 #235 (muse, bugbot): Sync engine lacks Postgres driver
 - 2026-10-25 #28 (unknown (metacode/), bugbot): Missing head error is retryable
+- 2026-10-25 #71 (unknown (metacode/), amw-qa): balance mock changed "7.5"→7.5: string balances are now rejected, but no test asserts that a string, bool or NaN balance raises.
 - 2026-10-26 #219 (kimi, amw-qa): FAIL (gate): PR's own condition "Do not merge until https://api.agentmiddleware.dev/health returns 200", QA probe got HTTP 000 at review time.
+- 2026-10-26 #219 (kimi, deepseek): Blocking: the advertised endpoint does not exist
+- 2026-10-26 #232 (hermes, deepseek): `assert record is not None` in `gateway/app/routers/mcp_standard.py:511` is a production assert; the guard above makes it safe, but it is not a control-flow guarantee under `python -O`.
+- 2026-10-26 #234 (hermes, deepseek): This is the exact mechanism the prior review found missing, so the rollout note is now wrong about the fix.
+- 2026-10-26 #234 (hermes, deepseek): Any database already stamped at 048, including the prior head `f5634837` and an api-chain 050 database that shares the revision id, never executes this block.
+- 2026-10-26 #235 (muse, deepseek): Blocker: writable in-memory SQLite engine.** `gateway/scripts/amw_dup_new_key.py:252-253` returns `create_engine("sqlite:///:memory:")`, directly contradicting the read-only contract at `gateway/sc...
+- 2026-10-26 #243 (grok, amw-qa): bootstrap.py:46 (Minor): a short `os.write` isn't checked, and a partial file isn't removed.
 - 2026-10-26 #245 (hermes, codex-review): Allow the new dotenv entries through Settings validation
 - 2026-10-26 #254 (hermes, bugbot): Rehash breaks keys during rolling deploys
+- 2026-10-26 #28 (unknown (metacode/), muse): Blocking: the legacy exemption in `_first_sequence_break` lets deletions at the legacy-to-seq-signed boundary verify as valid when `created_after` is used.
+- 2026-10-26 #60 (unknown (metacode/), deepseek): The zero-execution regression test does not cover the zero-execution guard**, `gateway/tests/test_failure_lab_report.py:143-167`
+- 2026-10-27 #232 (hermes, deepseek): The response is `permit_signature_invalid`, so the action permit-scope path never runs.
+- 2026-10-27 #232 (hermes, deepseek): Releasing the claim (claim 1):** `test_unresolved_tool_failure_is_not_replayed_after_fix[not_executable|not_registered]` fails on 916ce1cd.
+- 2026-10-27 #232 (hermes, amw-qa): The action-permit short-circuit calls _deny_tool_outside_permit only when service is missing.
+- 2026-10-27 #232 (hermes, amw-qa): Cursor Bugbot, mcp.py:1461: the blocker above, unresolved.
+- 2026-10-27 #232 (hermes, deepseek): Claim 1, for a valid permit owned by the calling wallet:** `test_action_permit_denial_identical_for_registry_state` fails at 468a36fc, which returns `action_tool_binding_required`.
 - 2026-10-27 #243 (grok, amw-qa): Still blocking: gateway/docs/constant-test-loop.md:121-122 runs `gh secret set ...
+- 2026-10-27 #264 (unknown (fix/), pi): It does not mention the new rule (more than 7 days without a non-empty key_id returns 422 key_id_required_for_long_window) or the 503 usage_report_timeout response.
 - 2026-10-27 #265 (grok, codex-review): Stop all serving writers before restoring the database
 - 2026-11-03 #295 (codex, codex-review): Preserve verification of receipts signed before the JCS change
 - 2026-11-03 #295 (codex, codex-review): Keep the downloadable offline verifier self-contained
 - 2026-11-03 #295 (codex, bugbot): Audit signatures fail after hash rebuild
+- 2026-11-05 #308 (dependabot, codex): The declared Python minimums permit 3.15, but CI tests only 3.11 through 3.14.
+- 2026-11-05 #311 (dependabot, codex): Independently, `test_mcp_major_bound_preserved` explicitly rejects the newly permitted `2.0.0`, so the existing packaging check will fail.
 - 2026-11-18 #402 (cursor, bugbot): Temp notes path type error
 - 2026-11-18 #402 (cursor, bugbot): Dogfood tool never gets registered
 - 2026-11-29 #393 (codex, bugbot): Permit spent drops twice after refund

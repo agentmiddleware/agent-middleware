@@ -10,6 +10,9 @@ the block: it names the commit that was tested and the exit code.
 
 Commit your change first. A block taken with uncommitted changes says so, and
 AMW005 does not accept it, because it describes code that is in no commit.
+The tree is read again when the command ends, so a command that edits files,
+leaves new files behind or moves the checkout to another commit is reported
+the same way.
 
 The block holds the last lines of the command's output exactly as printed.
 Read it before you paste it into a public pull request.
@@ -34,14 +37,22 @@ BACKTICKS = re.compile(r"`+")
 def git(*args: str) -> str:
     return subprocess.run(
         ["git", *args], capture_output=True, check=True, text=True
-    ).stdout.strip()
+    ).stdout
 
 
 def tree_state() -> tuple[str, list[str]]:
-    """Return the head sha and the files that differ from it, untracked files included."""
-    sha = git("rev-parse", "HEAD")
+    """Return the head sha and the files that differ from it, untracked files included.
+
+    A status line is two status letters, a space, then the path. The first letter is a
+    space for a file that is modified but not staged, so the output is not stripped.
+    """
+    sha = git("rev-parse", "HEAD").strip()
     changed = [line[3:] for line in git("status", "--porcelain").splitlines() if line]
     return sha, changed
+
+
+def listed(paths: list[str]) -> str:
+    return ", ".join(paths[:5]) + (" and more" if len(paths) > 5 else "")
 
 
 def run(command: list[str]) -> tuple[int, list[str], float]:
@@ -126,8 +137,11 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("give the command to run after --")
 
     sha, changed = tree_state()
-    tree = "dirty" if changed else "clean"
     exit_code, lines, seconds = run(command)
+    sha_after, changed_after = tree_state()
+    written = [path for path in changed_after if path not in changed]
+    moved = sha_after != sha
+    tree = "dirty" if changed or written or moved else "clean"
     block = render(
         command,
         sha,
@@ -141,11 +155,23 @@ def main(argv: list[str] | None = None) -> int:
     sys.stdout.write(block)
     if args.out:
         args.out.write_text(block, encoding="utf-8")
-    if tree == "dirty":
-        listed = ", ".join(changed[:5]) + (" and more" if len(changed) > 5 else "")
+    if changed:
         print(
-            f"Not evidence for a commit: these files are not in {sha[:12]}: {listed}. "
+            f"Not evidence for a commit: these files are not in {sha[:12]}: {listed(changed)}. "
             "Commit them, or remove or ignore them, then run it again.",
+            file=sys.stderr,
+        )
+    if moved:
+        print(
+            f"Not evidence for a commit: the checkout moved from {sha[:12]} to "
+            f"{sha_after[:12]} while it ran. Run it again when nothing else is changing "
+            "the checkout.",
+            file=sys.stderr,
+        )
+    if written:
+        print(
+            f"Not evidence for a commit: these files changed while it ran: {listed(written)}. "
+            "Commit or ignore what the command writes, then run it again.",
             file=sys.stderr,
         )
     return exit_code

@@ -1,5 +1,4 @@
 {
-  "commit": "bdd480947b777b8cfd8d881aecedcac227c91a80",
   "rules": {
     "AMW001": {
       "examples/README.md": 5,
@@ -168,11 +167,8 @@
       "sdk/python/src/b2a_sdk/verify_cli.py": 1,
       "sdk/python/src/b2a_sdk/x402.py": 4,
       "site/README.md": 51,
-      "site/arcade-boot.js": 2,
-      "site/arcade.js": 51,
       "site/fonts/OFL.txt": 2,
       "site/fonts/README.md": 1,
-      "site/wave.js": 5,
       "spec/remote-effect-replay.md": 33
     },
     "AMW002": {},
@@ -328,7 +324,7 @@
     }
   },
   "totals": {
-    "AMW001": 1076,
+    "AMW001": 1018,
     "AMW002": 0,
     "AMW003": 408
   }

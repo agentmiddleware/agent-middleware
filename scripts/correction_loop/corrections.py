@@ -119,6 +119,25 @@ CLEARED = re.compile(
     r"|\bstays? (?:denied|unchanged|the same)\b|\bnon-blocking\b|\bnot blocking\b|\bno new\b",
     re.IGNORECASE,
 )
+FLAGGED = re.compile(
+    r"\bblock(?:s|ing|er)?\b|\bunresolved\b|\bunaddressed\b|\bmust\b", re.IGNORECASE
+)
+PROBLEM = re.compile(
+    r"\bis red\b|\b(?:has )?not run\b|\bmissing\b|\bnever\b|\bno tests?\b"
+    r"|\bno longer (?:verif\w+|pass\w*|works?|runs?|holds?|match\w*)\b"
+    r"|\b(?:does|do|did|is|are|was) not\b|\b(?:doesn|isn|aren|wasn|didn)['\u2019]t\b"
+    r"|\bcannot\b|\bcan['\u2019]t\b|\bfails?\b|\bwrong(?:ly)?\b|\bincorrect(?:ly)?\b"
+    r"|\bbroken\b|\bregress",
+    re.IGNORECASE,
+)
+CONTRAST = re.compile(r"\bbut\b|\bhowever\b", re.IGNORECASE)
+ASIDE = re.compile(
+    r"^(?:QA\s+)?(?:FAIL|PASS)\b|^Head\b|^(?:Delta\s+)?re-?review\b|^Nit\b"
+    r"|\breturned (?:FAIL|PASS)\b|\bnot an? block(?:er|ing)\b|(?<!no longer )(?<!never )\bverifies\b"
+    r"|(?:\bnot|n['\u2019]t) treat (?:this|it) as blocking\b|\bintended\b",
+    re.IGNORECASE,
+)
+CODE_SPAN = re.compile(r"`[^`]*`")
 CODEX_TITLE = re.compile(r"</sub></sub>\s*(.+?)\*\*", re.DOTALL)
 CODEX_PRIORITY = re.compile(r"!\[(P\d) Badge\]")
 BUGBOT_TITLE = re.compile(r"^###\s+(.+)$", re.MULTILINE)
@@ -139,6 +158,30 @@ def is_reason(sentence: str) -> bool:
     if BLOCKING.search(sentence):
         return True
     return not CLEARED.search(sentence)
+
+
+def unknown_reason(stated: list[str], patterns: list[dict]) -> str | None:
+    """The sentence that best states a problem no pattern covers, if there is one.
+
+    A verdict is prose, so most of its sentences are context. A headline, a lead-in,
+    an aside and a report of a check that passed are never taken. Of the rest, a
+    sentence that names a blocker wins, then one that uses a problem word, then one
+    that draws a contrast. Words such as "still" and "needs" are too common in context
+    to count on their own, and a word inside a code span is a name, not a judgment.
+    """
+    candidates = [
+        sentence
+        for sentence in stated
+        if not classify_all(sentence, None, patterns)
+        and not ASIDE.search(sentence)
+        and not CLEARED.search(sentence)
+        and not sentence.endswith(":")
+    ]
+    for signal in (FLAGGED, PROBLEM, CONTRAST):
+        for sentence in candidates:
+            if signal.search(CODE_SPAN.sub(" ", sentence)):
+                return sentence
+    return None
 
 
 def load_patterns() -> list[dict]:
@@ -268,7 +311,11 @@ def verdict_rows(pr: dict, review: dict, repo: str, patterns: list[dict]) -> lis
     for sentence in stated:
         for pattern_id in classify_all(sentence, None, patterns):
             reasons.setdefault(pattern_id, sentence)
-    if not reasons:
+    if reasons:
+        other = unknown_reason(stated, patterns)
+        if other:
+            reasons[None] = other
+    else:
         flagged = [sentence for sentence in stated if BLOCKING.search(sentence)]
         open_ones = [sentence for sentence in flagged if not CLEARED.search(sentence)]
         reasons[None] = (
@@ -375,12 +422,25 @@ def rule_file_rows(root: Path, repo: str, patterns: list[dict]) -> list[dict]:
     return rows
 
 
+def occurrence(row: dict) -> tuple[str, object] | None:
+    """Where a correction was given: a pull request, or a hand-logged entry with none.
+
+    A written rule is not an occurrence. It shows that a correction mattered enough to
+    write down, not that it was given again.
+    """
+    if row.get("pr"):
+        return (row["repo"], row["pr"])
+    if row["source"] == "manual":
+        return (row["repo"], row["id"])
+    return None
+
+
 def finish(rows: list[dict]) -> list[dict]:
     """Fill the derived fields and put the log in a stable order."""
     where: dict[str, set] = defaultdict(set)
     for row in rows:
-        if row.get("pattern"):
-            where[row["pattern"]].add(row["pr"] if row.get("pr") else row["id"])
+        if row.get("pattern") and occurrence(row):
+            where[row["pattern"]].add(occurrence(row))
     for row in rows:
         row["signal"] = signal_of(row["source"], row.get("severity") or "")
         row["repeated"] = bool(row.get("pattern")) and len(where[row["pattern"]]) >= 2
@@ -523,7 +583,7 @@ def snapshot(
     converted = [row for row in classified if status.get(row["pattern"]) in CONVERTED]
     return {
         "taken": dt.date.today().isoformat(),
-        "commit": checks.git(root, "rev-parse", "HEAD").strip(),
+        "commit": checks.git(root, "rev-parse", branch).strip(),
         "pull_requests_read": len(prs),
         "corrections": {
             "logged": len(rows),
@@ -547,6 +607,11 @@ def load_metrics(folder: Path) -> dict:
         if path.is_file()
         else {"snapshots": []}
     )
+
+
+def pull_requests(rows: list[dict]) -> set[tuple[str, int]]:
+    """The distinct pull requests behind the rows. A number alone is not unique."""
+    return {(row["repo"], row["pr"]) for row in rows if row.get("pr")}
 
 
 def share(part: int, whole: int) -> str:
@@ -580,14 +645,14 @@ def render_review(
     order = {"candidate": 0, "check": 1, "judgment": 2, "existing-check": 3}
 
     def sort_key(pattern: dict):
-        prs = {row["pr"] for row in groups.get(pattern["id"], []) if row.get("pr")}
+        prs = pull_requests(groups.get(pattern["id"], []))
         return (order[pattern["status"]], -len(prs))
 
     for pattern in sorted(patterns, key=sort_key):
         group = groups.get(pattern["id"], [])
         if not group:
             continue
-        prs = {row["pr"] for row in group if row.get("pr")}
+        prs = pull_requests(group)
         high = sum(1 for row in group if row["signal"] == "high")
         dates = sorted(row["date"] for row in group)
         enforced = pattern.get("enforced_by") or ""

@@ -20,13 +20,18 @@ arguments and still be different operations. Use a distinct key for each.
 Keep the key, tool, full arguments, wallet, and permit stable across a retry.
 Once the first call has completed, a retry with the same key returns the original receipt instead of dispatching again.
 While it is still running, the gateway can return `idempotency_in_progress`.
-A key reused with different arguments is refused as `idempotency_key_reused`:
-MCP REST invoke returns HTTP 409 with `detail` set to that string; legacy
-`/mcp/messages` and standard `/mcp` return a JSON-RPC error with code
-`-32603` and that message. On standard `/mcp`, changing the tool can conflict
-earlier during auto-permit minting with JSON-RPC code `-32003` and the same
-message. Billing charge uses HTTP 409 with `detail.error` set to the code;
-permit creation uses HTTP 409 with string `detail`.
+
+Treat `idempotency_key_reused` as a terminal conflict. Stop and fix the
+caller. A fresh key starts a new request. Check the JSON-RPC
+`error.message` or the REST error body because other failures share these codes.
+
+- Changing the arguments for the same tool returns JSON-RPC `-32603` on
+  `POST /mcp` and legacy `POST /mcp/messages`.
+- Changing the tool on `POST /mcp` can conflict earlier during automatic
+  Permit creation. That conflict returns JSON-RPC `-32003`.
+- REST `POST /mcp/tools/{id}/invoke` and billing charge return HTTP 409 with
+  `detail.error` set to `idempotency_key_reused`. Permit creation returns
+  HTTP 409 with `detail` set to that string.
 
 When the caller supplies no key to a mutating tool, standard `/mcp` and the
 legacy `/mcp/messages` demo auto-permit path derive an `mcp-retry-` key from

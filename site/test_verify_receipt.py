@@ -2,6 +2,8 @@
 
 import importlib.util
 import json
+import re
+import shlex
 from pathlib import Path
 
 import pytest
@@ -12,6 +14,32 @@ spec = importlib.util.spec_from_file_location(
 )
 verifier = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(verifier)
+
+SITE = PROOF.parent
+DOCUMENTED_COMMAND = re.compile(
+    r"python3 verify_receipt\.py(?:[\s\\]+--[a-z-]+[\s\\]+[^\s`<\\]+)+"
+)
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        "proof/index.html",
+        "docs-src/proof-and-published-receipts.md",
+        "llm.txt",
+        "llms.txt",
+        "llms-full.txt",
+    ],
+)
+def test_documented_command_verifies_the_published_receipt(document, monkeypatch):
+    """The command a reader copies must exit 0 against the files it downloads."""
+    commands = DOCUMENTED_COMMAND.findall((SITE / document).read_text(encoding="utf-8"))
+    assert commands, f"{document} documents no standalone verifier command"
+    monkeypatch.chdir(PROOF)
+    for command in commands:
+        argv = shlex.split(command.replace("\\\n", " "))[2:]
+        assert "--expect-issuer" in argv
+        assert verifier.main(argv) == verifier.EXIT_VERIFIED, command
 
 
 @pytest.mark.parametrize("claim", ["alg", "canonicalization"])

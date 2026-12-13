@@ -11,16 +11,14 @@ Preview
 
 The [Receipt format v0.1](https://github.com/agentmiddleware/agent-middleware/blob/main/spec/receipt-v0.1.md) is a draft interoperability spec. Its version is the document version. The current gateway's portable response has a separate `schema_version` field set to `1.0`.
 
-Install the [Python SDK](/docs/python-sdk/) with its `verify` extra. Export your Receipt with a wallet key, then fetch the public key set:
-
-Before running this snippet, run `export AMW_API_KEY='YOUR_WALLET_KEY'` with the placeholder replaced by your wallet key.
+Install the [Python SDK](/docs/python-sdk/) with its `verify` extra. Set `AMW_API_KEY` to your wallet key and `AMW_EXPECTED_ISSUER` to the issuer confirmed by your operator through a trusted channel. Configure the issuer independently of the API URL. Replace `YOUR_RECEIPT_ID` with the ID from your Call.
 
 ```bash
-API_URL='YOUR_API_URL'
-curl -sS -H "X-API-Key: $AMW_API_KEY" \
+API_URL='https://api.agentmiddleware.dev'
+curl -fsS -H "X-API-Key: $AMW_API_KEY" \
   "$API_URL/v1/receipts/YOUR_RECEIPT_ID/portable" > receipt.json
-curl -sS "$API_URL/.well-known/trust-keys.json" > trust-keys.json
-b2a-verify-receipt --bundle receipt.json --keys trust-keys.json
+curl -fsS "$API_URL/.well-known/trust-keys.json" > trust-keys.json
+amw verify --bundle receipt.json --keys trust-keys.json --expect-issuer "$AMW_EXPECTED_ISSUER"
 ```
 
 The bundle carries `signing_input`, `signature`, and `kid`. For a plain Ed25519 signature, verify over the exact UTF-8 bytes of `signing_input`; do not serialize the parsed payload again. A tagged `Ed25519-sha256-envelope` signature instead signs a canonical hash envelope. The Python verifier above handles both forms. Read claims from the signed input. The signed payload names the Permit, wallet, tool, outcome, cost, request and response hashes, and any available gateway linkage. A key set can include active, retired, and disabled keys; disabled keys cannot verify a Receipt.

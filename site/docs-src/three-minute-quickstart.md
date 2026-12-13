@@ -7,14 +7,14 @@ description: Get a free hosted sandbox key, run the demo Call and retry, and ver
 
 # Three minute quickstart
 
-Use the hosted AMW sandbox to make one `partner.echo` Call, retry it with the same Request key, and check its Receipt. You need Python 3 and `git`.
+Use the hosted AMW sandbox to make one `partner.echo` Call, retry it with the same Request key, and check its Receipt. You need Python 3.10 or later and `git`.
 
 ## Get a demo key
 
 Get a free demo key with the button on [the demo key page](https://www.agentmiddleware.dev/demo-key/) or run:
 
 ```bash
-curl -s -X POST https://api.thisisatest.tech/v1/demo/keys
+curl -fsS -X POST https://api.agentmiddleware.dev/v1/demo/keys
 ```
 
 Save `api_key` and `wallet_id` from the response. Never paste the key into an issue or chat.
@@ -36,6 +36,8 @@ python examples/permit_echo_retry.py
 
 ## What success looks like
 
-The retry shows the same Receipt id because a retry with the same key returns the original receipt instead of dispatching again. The example then verifies the Receipt offline. Read [Receipts](/docs/receipts/) for what that verification establishes and see the separate [published sample proof](https://www.agentmiddleware.dev/proof/).
+Look for the same Receipt ID twice. The example retries the completed Call with the same Request key and arguments, then verifies the Receipt offline. Running the script again generates a new Request key and starts a new action.
+
+Read [Receipts](/docs/receipts/) for what that verification establishes and see the separate [published sample proof](https://www.agentmiddleware.dev/proof/).
 
 For the gateway checkout and local server, see [Run locally](/docs/run-locally/).

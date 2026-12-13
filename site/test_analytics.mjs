@@ -101,7 +101,7 @@ test("homepage demo key button emits one event with the exact allowed properties
   assert.match(homeHtml, /<button[^>]*id="home-key-trigger"[^>]*data-analytics-event="demo_key_click"[^>]*data-cta-id="home-key-trigger"[^>]*>/);
   const page = analyticsPage({ pathname: "/" });
   assert.equal(page.loaded.length, 1);
-  assert.equal(page.loaded[0].src, "/posthog.js?v=posthog-2");
+  assert.equal(page.loaded[0].src, "/posthog.js");
   assert.equal(page.loaded[0].async, true);
   page.load();
   page.ready();

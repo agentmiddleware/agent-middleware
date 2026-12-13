@@ -29,7 +29,8 @@ have read access to PaymentIntents and refunds.
 Safety
 ------
 * ``STRIPE_SECRET_KEY`` is read from the environment only. The example refuses
-  to run (exit 3) unless it starts with ``sk_test_`` or ``rk_test_``. The key is
+  to run (exit 3) unless it is a test secret (``sk_test_``), restricted test
+  key (``rk_test_``), or claimable sandbox key (``rkcs_test_``). The key is
   never printed or logged, and it is never used as an MCP bearer credential.
 * The refund tool accepts only ``amount=100`` and ``currency=usd``.
 * The gateway's idempotency key is forwarded to Stripe as its
@@ -105,6 +106,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import secrets
 import sys
 import tempfile
@@ -124,7 +126,7 @@ from pydantic import SecretStr
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE_DIR = Path(__file__).resolve().parent
 
-TEST_KEY_PREFIXES = ("sk_test_", "rk_test_")
+TEST_KEY_PATTERN = re.compile(r"(?:sk|rk|rkcs)_test_[A-Za-z0-9_]+")
 SAFETY_REFUSAL_EXIT = 3
 STRIPE_API = "https://api.stripe.com"
 REFUND_AMOUNT = 100
@@ -155,13 +157,8 @@ def require_test_key(environ: Mapping[str, str]) -> str:
     key = environ.get("STRIPE_SECRET_KEY", "")
     if not key:
         raise SafetyRefusal("STRIPE_SECRET_KEY is not set")
-    if not key.startswith(TEST_KEY_PREFIXES):
-        raise SafetyRefusal(
-            "STRIPE_SECRET_KEY is not a test mode key "
-            "(it must start with sk_test_ or rk_test_)"
-        )
-    if key != key.strip() or any(ord(char) < 33 for char in key):
-        raise SafetyRefusal("STRIPE_SECRET_KEY contains whitespace")
+    if TEST_KEY_PATTERN.fullmatch(key) is None:
+        raise SafetyRefusal("STRIPE_SECRET_KEY is not a Stripe test mode key")
     return key
 
 
@@ -246,7 +243,9 @@ async def create_test_payment_intent(key: str) -> str:
                 "amount": str(REFUND_AMOUNT),
                 "currency": REFUND_CURRENCY,
                 "payment_method": "pm_card_visa",
-                "payment_method_types[]": "card",
+                # Endive no longer accepts payment_method_types on creation.
+                # Confirm the fixed test card without an interactive redirect.
+                "off_session": "true",
                 "confirm": "true",
                 "description": "Agent Middleware T-03 test mode refund example",
             },

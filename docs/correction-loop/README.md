@@ -106,7 +106,7 @@ AMW001 dash-in-copy: 1 to fix.
 
 ## Baseline and cleanup
 
-`baseline.json` holds, for each rule, how many occurrences each file had when the rule was added. A file is reported only when it holds more than its baseline. A new file has a baseline of zero.
+`baseline.json` holds, for each rule, how many occurrences each file had when the rule was added. A file is reported only when it holds more than its baseline. A new file has a baseline of zero. A renamed file keeps the baseline of its old path: renames are read from git, from the commit that last changed `baseline.json`. Update the baseline in the pull request that renames the file so the new path is recorded.
 
 To clean up, pick one file or folder, fix its occurrences, and lower the baseline in the same pull request:
 

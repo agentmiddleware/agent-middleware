@@ -15,7 +15,8 @@ Run from the repository root:
 Existing occurrences are recorded per file in docs/correction-loop/baseline.json.
 A file fails only when it holds more occurrences than its baseline, so a rule
 stops new cases first and the old ones are cleaned up one pull request at a
-time. The baseline can only go down unless --allow-increase is passed.
+time. The baseline can only go down unless --allow-increase is passed. A renamed
+file keeps the baseline of its old path.
 """
 
 from __future__ import annotations
@@ -415,10 +416,15 @@ def git(root: Path, *args: str) -> str:
 
 
 def commits_in_range(
-    root: Path, base: str, head: str = "HEAD"
+    root: Path, base: str, head: str = "HEAD", merges: bool = False
 ) -> list[tuple[str, str]]:
-    """Return (sha, message) for non-merge commits in base..head."""
-    out = git(root, "log", "--no-merges", "--format=%H%x1f%B%x1e", f"{base}..{head}")
+    """Return (sha, message) for the commits in base..head.
+
+    Merge commits are left out unless asked for. Nobody signs off a merge of the base
+    branch, but run evidence taken on one still belongs to the pull request.
+    """
+    only = [] if merges else ["--no-merges"]
+    out = git(root, "log", *only, "--format=%H%x1f%B%x1e", f"{base}..{head}")
     commits = []
     for record in out.split("\x1e"):
         record = record.strip("\n")
@@ -513,6 +519,29 @@ def count_by_file(findings: list[Finding]) -> dict[str, int]:
     return dict(sorted(Counter(finding.path for finding in findings).items()))
 
 
+def renames_since_baseline(root: Path) -> dict[str, str]:
+    """Map each file renamed since the baseline was last committed to its old path."""
+    try:
+        commit = git(root, "log", "-1", "--format=%H", "--", BASELINE_PATH).strip()
+        if not commit:
+            return {}
+        out = git(root, "diff", "--name-status", "-M", "-z", "--diff-filter=R", commit)
+    except (OSError, subprocess.CalledProcessError):
+        return {}
+    fields = [field for field in out.split("\0") if field]
+    return {fields[i + 2]: fields[i + 1] for i in range(0, len(fields) - 2, 3)}
+
+
+def follow_renames(allowed: dict[str, int], renamed: dict[str, str]) -> dict[str, int]:
+    """Give a renamed file the baseline its old path had. A moved file adds nothing."""
+    moved = {
+        new: allowed[old]
+        for new, old in renamed.items()
+        if new not in allowed and old in allowed
+    }
+    return {**allowed, **moved}
+
+
 def over_baseline(findings: list[Finding], allowed: dict[str, int]) -> list[Finding]:
     """Keep the findings of files that hold more occurrences than their baseline."""
     counts = Counter(finding.path for finding in findings)
@@ -530,16 +559,16 @@ def write_baseline(
     """Record current per-file counts. Refuse to raise a count unless allowed."""
     baseline = load_baseline(root)
     rules = baseline.setdefault("rules", {})
+    renamed = renames_since_baseline(root)
     raised = []
     for rule_id, findings in results.items():
         current = count_by_file(findings)
         previous = rules.get(rule_id)
         if previous is not None and not allow_increase:
+            known = follow_renames(previous, renamed)
             for path, count in current.items():
-                if count > previous.get(path, 0):
-                    raised.append(
-                        f"{rule_id} {path}: {previous.get(path, 0)} -> {count}"
-                    )
+                if count > known.get(path, 0):
+                    raised.append(f"{rule_id} {path}: {known.get(path, 0)} -> {count}")
         rules[rule_id] = current
     if raised:
         return raised
@@ -634,9 +663,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     baseline = {} if args.no_baseline else load_baseline(root).get("rules", {})
+    renamed = renames_since_baseline(root) if baseline else {}
     failures = 0
     for rule_id in tree_rules:
-        new = over_baseline(results[rule_id], baseline.get(rule_id, {}))
+        allowed = follow_renames(baseline.get(rule_id, {}), renamed)
+        new = over_baseline(results[rule_id], allowed)
         report(rule_id, new, args.github, sys.stdout)
         failures += len(new)
 
@@ -647,7 +678,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if "AMW005" in selected and args.pr_body_file and args.base:
         body = args.pr_body_file.read_text(encoding="utf-8")
-        shas = [sha for sha, _ in commits_in_range(root, args.base)]
+        shas = [sha for sha, _ in commits_in_range(root, args.base, merges=True)]
         missing = scan_pr_evidence(body, shas)
         report("AMW005", missing, args.github, sys.stdout)
         failures += len(missing)

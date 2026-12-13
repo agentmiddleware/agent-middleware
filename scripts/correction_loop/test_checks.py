@@ -255,6 +255,50 @@ class BaselineTests(TreeCase):
         self.assertEqual(code, 0)
 
 
+class RenameTests(TreeCase):
+    PAGE = "# Page\n\nfirst line of text\nsecond line of text\nlast line of text\n"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.write("docs/old.md", self.PAGE + f"a {EM} b {EM} c\n")
+        self.commit("first")
+        self.run_main("--update-baseline")
+        self.commit("record the baseline")
+        self.git("mv", "docs/old.md", "docs/moved.md")
+        self.commit("rename the page")
+
+    def test_a_renamed_file_keeps_its_baseline(self) -> None:
+        self.assertEqual(
+            checks.renames_since_baseline(self.root), {"docs/moved.md": "docs/old.md"}
+        )
+        code, output = self.run_main("--rule", "AMW001")
+        self.assertEqual((code, output.strip()), (0, "Correction checks passed."))
+
+    def test_a_renamed_file_still_fails_above_its_baseline(self) -> None:
+        self.write("docs/moved.md", self.PAGE + f"a {EM} b {EM} c\nmore {EM} text\n")
+        code, output = self.run_main("--rule", "AMW001")
+        self.assertEqual(code, 1)
+        self.assertIn("docs/moved.md", output)
+        self.assertIn("AMW001 dash-in-copy: 3 to fix.", output)
+
+    def test_the_baseline_can_be_rewritten_after_a_rename(self) -> None:
+        code, _ = self.run_main("--update-baseline")
+        self.assertEqual(code, 0)
+        stored = json.loads((self.root / checks.BASELINE_PATH).read_text())
+        self.assertEqual(stored["rules"]["AMW001"], {"docs/moved.md": 2})
+
+    def test_a_new_file_does_not_borrow_another_file_baseline(self) -> None:
+        self.write("docs/other.md", f"fresh {EM} text\n")
+        code, output = self.run_main("--rule", "AMW001")
+        self.assertEqual(code, 1)
+        self.assertIn("docs/other.md", output)
+        self.assertNotIn("docs/moved.md", output)
+
+    def test_a_folder_that_is_not_a_repository_has_no_renames(self) -> None:
+        with TemporaryDirectory() as temp:
+            self.assertEqual(checks.renames_since_baseline(Path(temp)), {})
+
+
 class CommitSignOffTests(TreeCase):
     def test_flags_only_commits_without_the_trailer(self) -> None:
         self.commit("base")
@@ -269,6 +313,43 @@ class CommitSignOffTests(TreeCase):
         self.assertEqual(
             [(f.path, f.detail) for f in found], [(unsigned[:12], "add a")]
         )
+
+    def test_evidence_taken_on_a_merge_commit_counts(self) -> None:
+        self.commit("base")
+        self.git("checkout", "-q", "-b", "work")
+        self.write("a.txt", "a\n")
+        added = self.commit("add a\n\nSigned-off-by: Test <test@example.com>")
+        self.git("checkout", "-q", "main")
+        self.write("m.txt", "m\n")
+        later = self.commit("later on main")
+        self.git("checkout", "-q", "work")
+        self.git("merge", "-q", "--no-ff", "-m", "Merge main into work", "main")
+        merge = self.git("rev-parse", "HEAD").strip()
+
+        plain = [sha for sha, _ in checks.commits_in_range(self.root, "main")]
+        self.assertEqual(plain, [added])
+        every = [
+            sha for sha, _ in checks.commits_in_range(self.root, "main", merges=True)
+        ]
+        self.assertEqual(sorted(every), sorted([added, merge]))
+        self.assertNotIn(later, every)
+
+        body = self.root.parent / f"{self.root.name}-body.md"
+        self.addCleanup(body.unlink)
+        body.write_text(
+            f"## Validation\n\n<!-- amw-evidence commit={merge} exit=0 tree=clean -->\n"
+        )
+        code, output = self.run_main(
+            "--rule",
+            "AMW004",
+            "--rule",
+            "AMW005",
+            "--base",
+            "main",
+            "--pr-body-file",
+            str(body),
+        )
+        self.assertEqual((code, output.strip()), (0, "Correction checks passed."))
 
     def test_a_trailer_without_an_address_does_not_count(self) -> None:
         found = checks.scan_commit_sign_off(

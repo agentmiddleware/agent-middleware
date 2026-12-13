@@ -39,12 +39,15 @@ jobs:
           # Passed through the environment so the body is never parsed as shell.
           PR_BODY: ${{ github.event.pull_request.body }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          # The runner checks out the merge of the pull request into its base branch.
-          # The first parent of that merge is the base it was made against. Measuring
-          # from there keeps commits that reached the base branch later out of the count.
-          if git rev-parse --verify --quiet 'HEAD^2' > /dev/null; then
+          # The runner checks out GitHub's merge of the pull request into its base
+          # branch. That merge has the pull request head as its second parent and the
+          # base it was made against as its first. Measuring from the first parent keeps
+          # commits that reached the base branch later out of the count. Any other
+          # checkout, such as a head that is itself a merge commit, keeps the event base.
+          if [ "$(git rev-parse --verify --quiet 'HEAD^2' || true)" = "$HEAD_SHA" ]; then
             BASE_SHA="$(git rev-parse 'HEAD^1')"
           fi
           printf '%s' "$PR_BODY" > "$RUNNER_TEMP/pr-body.md"

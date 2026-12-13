@@ -22,6 +22,7 @@ class HistoryCase(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
         self.git("init", "-q", "-b", "main")
+        self.git("config", "core.hooksPath", "/dev/null")
 
         self.write("docs/a.md", f"one {EM} two\n")
         self.write("docs/b.md", f"p {EM} q {EM} r\n")
@@ -70,6 +71,10 @@ class HistoryCase(unittest.TestCase):
 
 
 class MeasureTests(HistoryCase):
+    def test_a_file_git_cannot_read_stops_the_measurement(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "docs/gone.md"):
+            retro.count_at(self.root, self.first, ["docs/gone.md"])
+
     def test_the_first_commit_adds_everything_it_holds(self) -> None:
         result = retro.measure(self.root, None, self.first)
         self.assertEqual(

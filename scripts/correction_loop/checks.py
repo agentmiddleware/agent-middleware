@@ -180,6 +180,9 @@ WORKAROUND = re.compile(
     re.IGNORECASE,
 )
 FENCE_LINE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+# A browser ends a comment at --!> as well as at -->.
+HTML_COMMENT = re.compile(r"<!--.*?--!?>", re.DOTALL)
+INLINE_CODE = re.compile(r"`[^`\r\n]*`")
 # A line of Markdown ends at a line feed, a carriage return, or the two together.
 # str.splitlines() also breaks at form feeds and other separators, which do not
 # end a line on GitHub.
@@ -199,7 +202,8 @@ SIGN_OFF_MISPLACED = (
     "message, so git does not read it as a trailer"
 )
 EVIDENCE = re.compile(
-    r"<!--\s*amw-evidence\s+commit=([0-9a-f]{7,40})\s+exit=(\d+)(?:\s+tree=(clean|dirty))?\s*-->"
+    r" {0,3}<!--\s*amw-evidence\s+commit=([0-9a-f]{7,40})\s+exit=(-?\d+)"
+    r"(?:\s+tree=(clean|dirty))?\s*-->[ \t\r\n]*\Z"
 )
 
 
@@ -220,8 +224,9 @@ def tracked_files(root: Path) -> list[str]:
             capture_output=True,
             check=True,
         ).stdout.decode("utf-8", "surrogateescape")
+        # A file in a merge conflict is listed once per stage.
         return sorted(
-            path for path in out.split("\0") if path and (root / path).is_file()
+            {path for path in out.split("\0") if path and (root / path).is_file()}
         )
     except (OSError, subprocess.CalledProcessError):
         found = []
@@ -416,21 +421,21 @@ def imported_gateway_modules(source: str) -> Iterable[tuple[int, int, str]]:
                 yield node.lineno, node.col_offset, f'{name}("{first.value}")'
 
 
-def has_local_app_module(root: Path, path: str) -> bool:
-    """True when the importing file sits next to its own `app` module or package."""
-    folder = (root / path).parent
-    return (folder / "app.py").is_file() or (folder / "app" / "__init__.py").is_file()
-
-
 def scan_apache_imports_gateway(root: Path, files: list[str]) -> list[Finding]:
     findings: list[Finding] = []
     for path in files:
         if not path.endswith(".py") or not path.startswith(APACHE_ROOTS):
             continue
         text = read_text(root, path)
-        if text is None or has_local_app_module(root, path):
+        folder = (root / path).parent
+        # A local `app` package is what `app` names there, submodules and all.
+        if text is None or (folder / "app" / "__init__.py").is_file():
             continue
+        # A sibling app.py is a module, so it cannot provide a submodule of `app`.
+        module_beside = (folder / "app.py").is_file()
         for line, col, what in imported_gateway_modules(text):
+            if module_beside and f"{GATEWAY_PACKAGE}." not in what:
+                continue
             findings.append(Finding("AMW002", path, line, col + 1, what))
     return findings
 
@@ -577,22 +582,36 @@ def validation_section(body: str) -> str:
     """Return the text under the first Validation or Verification heading.
 
     The section runs to the next heading of the same level or a higher one. A deeper
-    heading belongs to it. Nothing inside a code fence is a heading: a line of captured
-    output may start with a hash sign, and an example may show this very heading.
+    heading belongs to it. Nothing inside a code fence or an HTML comment is a heading:
+    a line of captured output may start with a hash sign, and an example or a template
+    note may show this very heading.
     """
     heading = re.compile(
-        r"(#{1,3})[ \t]*(?:Validation|Verification|How verified|Test plan|Tests)\b",
+        r" {0,3}(#{1,3})[ \t]*(?:Validation|Verification|How verified|Test plan|Tests)\b",
         re.IGNORECASE,
     )
+    lines = list(fenced(body))
+    # Fenced lines and inline code can hold the opener of a comment without opening one.
+    markup = "".join(
+        " " * len(line)
+        if in_fence
+        else INLINE_CODE.sub(lambda code: " " * len(code.group()), line)
+        for line, in_fence in lines
+    )
+    hidden = [comment.span() for comment in HTML_COMMENT.finditer(markup)]
     closing: re.Pattern[str] | None = None
     kept: list[str] = []
-    for line, in_fence in fenced(body):
+    position = 0
+    for line, in_fence in lines:
+        quoted = in_fence or any(start < position < end for start, end in hidden)
+        position += len(line)
         if closing is None:
-            match = None if in_fence else heading.match(line)
+            match = None if quoted else heading.match(line)
             if match:
-                closing = re.compile(rf"#{{1,{len(match.group(1))}}}[ \t]+\S")
+                level = len(match.group(1))
+                closing = re.compile(rf" {{0,3}}#{{1,{level}}}[ \t]+\S")
             continue
-        if not in_fence and closing.match(line):
+        if not quoted and closing.match(line):
             break
         kept.append(line)
     return "".join(kept)
@@ -601,11 +620,12 @@ def validation_section(body: str) -> str:
 def evidence_blocks(section: str) -> list[tuple[str, str, str]]:
     """Return (commit, exit code, tree) for each evidence marker outside a code fence.
 
-    `evidence.py` prints the marker above the fence that holds the output. A marker
-    inside a fence is an example or captured output, not a run.
+    `evidence.py` prints the marker on its own line, above the fence that holds the
+    output. A marker inside a fence is an example or captured output, and one that
+    shares its line with other text is a mention. Neither is a run.
     """
-    plain = "".join(line for line, in_fence in fenced(section) if not in_fence)
-    return EVIDENCE.findall(plain)
+    found = (EVIDENCE.match(line) for line, in_fence in fenced(section) if not in_fence)
+    return [marker.groups(default="") for marker in found if marker]
 
 
 def scan_pr_evidence(body: str, pr_commits: list[str]) -> list[Finding]:
@@ -690,13 +710,20 @@ def renames_since_baseline(root: Path) -> dict[str, str]:
 
 
 def follow_renames(allowed: dict[str, int], renamed: dict[str, str]) -> dict[str, int]:
-    """Give a renamed file the baseline its old path had. A moved file adds nothing."""
+    """Give a renamed file the baseline its old path had. A moved file adds nothing.
+
+    The allowance moves with the file, so a new file at the old path starts with none.
+    """
     moved = {
         new: allowed[old]
         for new, old in renamed.items()
         if new not in allowed and old in allowed
     }
-    return {**allowed, **moved}
+    spent = {renamed[new] for new in moved}
+    return {
+        **{path: count for path, count in allowed.items() if path not in spent},
+        **moved,
+    }
 
 
 def over_baseline(findings: list[Finding], allowed: dict[str, int]) -> list[Finding]:
@@ -872,6 +899,12 @@ def main(argv: list[str] | None = None) -> int:
         "--pr-body-file", type=Path, help="pull request body for AMW005"
     )
     args = parser.parse_args(argv)
+    # A rule asked for by name must not be skipped and then reported as passed.
+    named = args.rule or []
+    if "AMW004" in named and not args.base:
+        parser.error("AMW004 needs --base")
+    if "AMW005" in named and not (args.base and args.pr_body_file):
+        parser.error("AMW005 needs --base and --pr-body-file")
 
     root = args.root.resolve()
     selected = args.rule or sorted(RULES)

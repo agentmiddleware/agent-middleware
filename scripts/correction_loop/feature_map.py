@@ -108,7 +108,7 @@ def render(spec: dict, server: dict) -> str:
         "",
         (
             "The map is as current as the committed OpenAPI document. "
-            "`gateway/scripts/export_openapi.py --check` compares that document with the running "
+            "`python3 gateway/scripts/export_openapi.py --check` compares that document with the running "
             "app. It runs in the trust release gate, which is not a required check."
         ),
         "",

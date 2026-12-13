@@ -179,8 +179,8 @@ CODEX_PRIORITY = re.compile(r"!\[(P\d) Badge\]")
 BUGBOT_TITLE = re.compile(r"^###\s+(.+)$", re.MULTILINE)
 BUGBOT_SEVERITY = re.compile(r"\*\*(\w+) Severity\*\*")
 CODERABBIT_SEVERITY = re.compile(r"\b(Critical|Major|Minor|Trivial)\b")
-HTML_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
-HTML_COMMENT_END = re.compile(r"-->")
+HTML_COMMENT = checks.HTML_COMMENT
+HTML_COMMENT_END = re.compile(r"--!?>")
 DETAILS = re.compile(r"<details>.*?</details>", re.DOTALL)
 FENCE = re.compile(r"```.*?```", re.DOTALL)
 
@@ -542,7 +542,9 @@ def rows_from_pr(pr: dict, repo: str, patterns: list[dict]) -> list[dict]:
     return rows
 
 
-def rule_file_rows(root: Path, repo: str, patterns: list[dict]) -> list[dict]:
+def rule_file_rows(
+    root: Path, repo: str, patterns: list[dict], revision: str = "HEAD"
+) -> list[dict]:
     """Each prose rule added to an agent rule file is a correction that was written down.
 
     A line that tells agents how to run this loop's own scripts is an instruction, not a
@@ -556,6 +558,7 @@ def rule_file_rows(root: Path, repo: str, patterns: list[dict]) -> list[dict]:
         "-p",
         "--no-color",
         "--format=@@commit %H %cs",
+        revision,
         "--",
         *RULE_FILES,
     )
@@ -637,7 +640,7 @@ def read_log(folder: Path) -> list[dict]:
     if path.is_file():
         rows = [
             json.loads(line)
-            for line in path.read_text(encoding="utf-8").splitlines()
+            for line in path.read_text(encoding="utf-8").split("\n")
             if line
         ]
     return finish(rows + read_manual(folder))
@@ -687,7 +690,7 @@ def evidence_kind(body: str) -> str:
     section = checks.validation_section(section)
     if checks.evidence_blocks(section):
         return "evidence-block"
-    if "```" in section:
+    if any(in_fence for _, in_fence in checks.fenced(section)):
         return "fenced-output"
     return "prose" if len(section.strip()) >= 40 else "none"
 
@@ -838,7 +841,7 @@ def render_review(
             f"Without one: {len(window) - sum(len(g) for g in groups.values())}."
         ),
         "",
-        "A pattern repeats when it shows up on two or more pull requests.",
+        "A pattern repeats when it shows up in two or more places: pull requests, or entries logged by hand that name none.",
         *([measured] if measured else []),
         "",
         "| Pattern | Status | Enforced by, or note | Corrections | High signal | Pull requests | First | Last | On main |",
@@ -913,7 +916,11 @@ def render_report(metrics: dict) -> str:
         "",
         "| Metric | Baseline | Latest |",
         "| --- | --- | --- |",
-        row("Corrections logged", lambda s: s["corrections"]["logged"]),
+        row("Corrections read", lambda s: s["corrections"]["logged"]),
+        row(
+            "Corrections kept in the log",
+            lambda s: s["corrections"].get("in_log", "not measured"),
+        ),
         row("High signal corrections", lambda s: s["corrections"]["high_signal"]),
         row(
             "Corrections converted (a check or an existing check covers the pattern)",
@@ -947,7 +954,7 @@ def render_report(metrics: dict) -> str:
             ),
         ),
         row(
-            "Merged pull requests with required checks green at the head",
+            "Merged pull requests with CI result and gitleaks green at the head",
             lambda s: share(total(s, "merged_required_green"), total(s, "merged_prs")),
         ),
     ]
@@ -1014,7 +1021,11 @@ def cmd_sync(args: argparse.Namespace) -> int:
         if args.save_cache:
             args.save_cache.write_text("\n".join(json.dumps(pr) for pr in prs) + "\n")
     folder = log_dir(root)
-    rows = read_manual(folder) + rule_file_rows(root, args.repo, patterns)
+    # One commit for every reading from git, so a fetch during the run changes nothing.
+    commit = checks.git(
+        root, "rev-parse", "--verify", f"{args.branch}^{{commit}}"
+    ).strip()
+    rows = read_manual(folder) + rule_file_rows(root, args.repo, patterns, commit)
     truncated = []
     for pr in prs:
         rows.extend(rows_from_pr(pr, args.repo, patterns))
@@ -1026,10 +1037,10 @@ def cmd_sync(args: argparse.Namespace) -> int:
         if declared.get("totalCount", 0) > len(declared.get("nodes", [])):
             truncated.append(pr["number"])
     rows = finish(rows)
-    kept = write_generated(folder, rows)
     metrics = load_metrics(folder)
-    snap = snapshot(root, rows, prs, patterns, args.branch)
+    snap = snapshot(root, rows, prs, patterns, commit)
     snap["truncated_pull_requests"] = sorted(set(truncated))
+    kept = write_generated(folder, rows)
     snap["corrections"]["in_log"] = kept + len(read_manual(folder))
     if metrics["snapshots"] and metrics["snapshots"][-1]["taken"] == snap["taken"]:
         metrics["snapshots"][-1] = snap
@@ -1153,7 +1164,9 @@ def main(argv: list[str] | None = None) -> int:
         help="rebuild the log from GitHub review history and take a metrics snapshot",
     )
     sync.add_argument(
-        "--branch", default="origin/main", help="branch to count reverts on"
+        "--branch",
+        default="origin/main",
+        help="branch the written rules and the git counts are read from",
     )
     sync.add_argument(
         "--from-cache", type=Path, help="read pull requests from a saved file"

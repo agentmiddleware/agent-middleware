@@ -3,7 +3,7 @@
 Corrections in this review: 740 (whole log).
 With a pattern: 634. Without one: 106.
 
-A pattern repeats when it shows up on two or more pull requests.
+A pattern repeats when it shows up in two or more places: pull requests, or entries logged by hand that name none.
 The last column is what main held at `bdd480947b77`, measured on 2026-12-13.
 
 | Pattern | Status | Enforced by, or note | Corrections | High signal | Pull requests | First | Last | On main |
@@ -11,7 +11,7 @@ The last column is what main held at `bdd480947b77`, measured on 2026-12-13.
 | Invented data where the product must supply the record (`synthetic-data`) | candidate | Needs a written definition of what counts as product-recorded data before a rule can be exact. | 52 | 49 | 35 | 2026-10-22 | 2026-12-08 |  |
 | Error swallowed or hidden (`swallowed-error`) | candidate |  | 11 | 2 | 10 | 2026-10-04 | 2026-11-04 |  |
 | Test depends on chance, the clock, or timing (`test-nondeterminism`) | candidate |  | 11 | 9 | 8 | 2026-10-24 | 2026-10-27 |  |
-| OpenAPI description out of step with the routes (`openapi-drift`) | candidate | A check exists: gateway/scripts/export_openapi.py --check runs in the trust release gate, which is not a required check. | 11 | 2 | 7 | 2026-10-05 | 2026-10-27 |  |
+| OpenAPI description out of step with the routes (`openapi-drift`) | candidate | A check exists: python3 gateway/scripts/export_openapi.py --check runs in the trust release gate, which is not a required check. | 11 | 2 | 7 | 2026-10-05 | 2026-10-27 |  |
 | Normative spec change with no RFC issue (`spec-change-without-rfc`) | candidate |  | 5 | 1 | 4 | 2026-10-22 | 2026-12-08 |  |
 | Broken or wrong link in documentation (`broken-link`) | candidate |  | 6 | 3 | 4 | 2026-10-17 | 2026-10-26 |  |
 | Em or en dash in user facing copy (`dashes-in-copy`) | check | AMW001 | 14 | 7 | 7 | 2026-10-22 | 2026-11-18 | 1018 |

@@ -23,6 +23,7 @@ class TreeCase(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
         self.git("init", "-q", "-b", "main")
+        self.git("config", "core.hooksPath", "/dev/null")
 
     def git(self, *args: str) -> str:
         return subprocess.run(
@@ -193,6 +194,19 @@ class ApacheImportsGatewayTests(TreeCase):
                 (6, '__import__("app.core")'),
             ],
         )
+
+    def test_a_sibling_app_module_cannot_hide_a_gateway_submodule(self) -> None:
+        self.write("sdk/tool/app.py", "name = 1\n")
+        self.write(
+            "sdk/tool/main.py", "from app import name\nfrom app.replay import run\n"
+        )
+        self.assertEqual(
+            [(f.line, f.detail) for f in self.scan("AMW002")],
+            [(2, "from app.replay import ...")],
+        )
+        # A local package can have submodules of its own.
+        self.write("sdk/tool/app/__init__.py", "")
+        self.assertEqual(self.scan("AMW002"), [])
 
     def test_leaves_other_modules_alone(self) -> None:
         self.write(
@@ -438,6 +452,21 @@ class RevisionTests(TreeCase):
         self.assertEqual(paths(second), ["docs/later.md"])
 
 
+class TrackedFileTests(TreeCase):
+    def test_a_file_in_a_merge_conflict_is_listed_once(self) -> None:
+        self.write("page.md", "one\n")
+        self.commit("first")
+        self.git("checkout", "-q", "-b", "other")
+        self.write("page.md", "two\n")
+        self.commit("second")
+        self.git("checkout", "-q", "main")
+        self.write("page.md", "three\n")
+        self.commit("third")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.git("merge", "-q", "other")
+        self.assertEqual(checks.tracked_files(self.root), ["page.md"])
+
+
 class RenameTests(TreeCase):
     PAGE = "# Page\n\nfirst line of text\nsecond line of text\nlast line of text\n"
 
@@ -456,6 +485,15 @@ class RenameTests(TreeCase):
         )
         code, output = self.run_main("--rule", "AMW001")
         self.assertEqual((code, output.strip()), (0, "Correction checks passed."))
+
+    def test_a_recreated_file_does_not_share_the_moved_baseline(self) -> None:
+        self.write("docs/old.md", self.PAGE + f"a {EM} b {EM} c\n")
+        code, output = self.run_main("--rule", "AMW001")
+        self.assertEqual(code, 1, output)
+        self.assertIn("docs/old.md", output)
+        self.assertNotIn("docs/moved.md", output)
+        code, _ = self.run_main("--update-baseline")
+        self.assertEqual(code, 1)
 
     def test_a_renamed_file_still_fails_above_its_baseline(self) -> None:
         self.write("docs/moved.md", self.PAGE + f"a {EM} b {EM} c\nmore {EM} text\n")
@@ -767,6 +805,65 @@ class PullRequestEvidenceTests(unittest.TestCase):
     def test_evidence_on_a_last_line_with_no_line_break_is_read(self) -> None:
         body = f"## Validation\n\n{self.block(self.HEAD)}"
         self.assertEqual(self.details(body), [])
+
+    def test_a_marker_that_shares_its_line_is_only_mentioned(self) -> None:
+        block = self.block(self.HEAD)
+        for mention in (
+            f"`{block}`",
+            f"The block starts with {block} and I did not run it.",
+            f"{block} and I did not run it.",
+            f"- {block}",
+            f"> {block}",
+            f"    {block}",
+        ):
+            body = f"## Validation\n\n{mention}\n\n## Risk\n"
+            self.assertEqual(
+                self.details(body), ["Validation has no evidence block"], mention
+            )
+        # Up to three spaces before it are still ordinary text.
+        self.assertEqual(self.details(f"## Validation\n\n   {block}\n"), [])
+
+    def test_a_heading_inside_a_comment_is_not_a_heading(self) -> None:
+        block = self.block(self.HEAD)
+        hidden = f"<!--\n## Validation\n\n{block}\n-->\n\n## Validation\n\nPending.\n"
+        self.assertEqual(self.details(hidden), ["Validation has no evidence block"])
+        example = f"<!--\n## Validation\nexample\n-->\n\n## Validation\n\n{block}\n"
+        self.assertEqual(self.details(example), [])
+        # Inline code and fenced output that hold the opener hide nothing.
+        for opener in ("Use `<!--` to open one.", "```\n<!--\n```"):
+            body = f"{opener}\n\n## Validation\n\n{block}\n"
+            self.assertEqual(self.details(body), [], opener)
+
+    def test_an_indented_heading_opens_and_closes_the_section(self) -> None:
+        block = self.block(self.HEAD)
+        self.assertEqual(self.details(f"   ## Validation\n\n{block}\n"), [])
+        outside = f"## Validation\n\nPending.\n\n   ## Risk\n\n{block}\n"
+        self.assertEqual(self.details(outside), ["Validation has no evidence block"])
+
+    def test_the_halves_of_a_marker_are_not_joined_across_a_fence(self) -> None:
+        body = (
+            f"## Validation\n\n<!-- amw-evidence commit={self.HEAD} exit=0\n"
+            "```\nx\n```\n tree=clean -->\n"
+        )
+        self.assertEqual(self.details(body), ["Validation has no evidence block"])
+
+    def test_a_rule_asked_for_by_name_needs_its_inputs(self) -> None:
+        for arguments in (["--rule", "AMW004"], ["--rule", "AMW005", "--base", "main"]):
+            errors = io.StringIO()
+            with (
+                contextlib.redirect_stderr(errors),
+                self.assertRaises(SystemExit) as end,
+            ):
+                checks.main(arguments)
+            self.assertEqual(end.exception.code, 2)
+            self.assertIn("needs --base", errors.getvalue())
+
+    def test_a_run_ended_by_a_signal_fails(self) -> None:
+        passed, ended = self.block(self.HEAD), self.block(self.HEAD, exit_code=-15)
+        self.assertEqual(
+            self.details(f"## Validation\n\n{passed}\n\n{ended}\n"),
+            [f"evidence for {self.HEAD} exited -15"],
+        )
 
     def test_a_fence_is_closed_by_a_run_of_its_own_kind(self) -> None:
         block = self.block(self.HEAD)

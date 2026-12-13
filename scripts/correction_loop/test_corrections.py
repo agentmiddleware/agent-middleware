@@ -587,6 +587,18 @@ class VerdictTests(unittest.TestCase):
             reviewers(f"```\nlog\n```\n{verdict}\n```\n{longer}\n{longer}\n```\n"),
             {"codex"},
         )
+        # A browser also ends a comment at --!>.
+        self.assertEqual(
+            reviewers(
+                "<!-- note --!>\n\n" + verdict + "\nThe arrow --> closes nothing.\n"
+            ),
+            {"codex"},
+        )
+        self.assertEqual(self.rows(f"<!--\nREVIEW: FAIL codex {sha}\n--!>\n"), [])
+        self.assertEqual(
+            corrections.strip_noise("a <!-- one --!> b <!-- two --> c").split(),
+            ["a", "b", "c"],
+        )
         # What is hidden does not move the text after it to the start of a line.
         self.assertEqual(self.rows(f"<!-- note -->REVIEW: FAIL codex {sha}\n"), [])
         self.assertEqual(
@@ -824,6 +836,8 @@ class RuleFileTests(unittest.TestCase):
                 )
 
             git("init", "-q", "-b", "main")
+
+            git("config", "core.hooksPath", "/dev/null")
             # A coloured patch would start each line with an escape code.
             git("config", "color.ui", "always")
             (root / "AGENTS.md").write_text(
@@ -1205,6 +1219,8 @@ class MetricsTests(unittest.TestCase):
                 )
 
             git("init", "-q", "-b", "main")
+
+            git("config", "core.hooksPath", "/dev/null")
             git("commit", "-q", "--allow-empty", "-m", "one")
             git("commit", "-q", "--allow-empty", "-s", "-m", "two")
             git("commit", "-q", "--allow-empty", "-m", "three")
@@ -1235,6 +1251,10 @@ class MetricsTests(unittest.TestCase):
             root, folder = Path(temp) / "repo", Path(temp) / "log"
             root.mkdir()
             subprocess.run(["git", "init", "-q", "-b", "main", str(root)], check=True)
+            subprocess.run(
+                ["git", "-C", str(root), "config", "core.hooksPath", "/dev/null"],
+                check=True,
+            )
             subprocess.run(
                 [
                     "git",
@@ -1284,6 +1304,54 @@ class MetricsTests(unittest.TestCase):
             self.assertEqual(snap["pull_requests_read"], 4)
             self.assertIn("cut off for: [2, 3, 4]", err.getvalue())
 
+    def test_sync_reads_the_written_rules_of_the_branch_it_measures(self) -> None:
+        with TemporaryDirectory() as temp:
+            root, folder = Path(temp) / "repo", Path(temp) / "log"
+            root.mkdir()
+
+            def git(*args: str) -> None:
+                subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        str(root),
+                        "-c",
+                        "user.name=Test",
+                        "-c",
+                        "user.email=test@example.com",
+                        "-c",
+                        "commit.gpgsign=false",
+                        *args,
+                    ],
+                    capture_output=True,
+                    check=True,
+                )
+
+            git("init", "-q", "-b", "main")
+
+            git("config", "core.hooksPath", "/dev/null")
+            (root / "AGENTS.md").write_text("- Do not force push.\n")
+            git("add", "AGENTS.md")
+            git("commit", "-q", "-m", "one")
+            git("checkout", "-q", "-b", "claude/work")
+            (root / "AGENTS.md").write_text(
+                "- Do not force push.\n- Do not use admin merge.\n"
+            )
+            git("commit", "-q", "-am", "two")
+            cache = Path(temp) / "prs.jsonl"
+            cache.write_text("")
+            with (
+                mock.patch.dict(os.environ, {"AMW_CORRECTION_LOG_DIR": str(folder)}),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                code = corrections.main(
+                    ["--root", str(root), "--repo", REPO, "sync"]
+                    + ["--from-cache", str(cache), "--branch", "main"]
+                )
+            self.assertEqual(code, 0)
+            rules = [row["wrong"] for row in corrections.read_log(folder)]
+            self.assertEqual(rules, ["Do not force push."])
+
     def test_a_snapshot_names_the_branch_it_measured_not_the_checkout(self) -> None:
         with TemporaryDirectory() as temp:
 
@@ -1307,6 +1375,8 @@ class MetricsTests(unittest.TestCase):
                 ).stdout.strip()
 
             git("init", "-q", "-b", "main")
+
+            git("config", "core.hooksPath", "/dev/null")
             git("commit", "-q", "--allow-empty", "-m", "one")
             on_main = git("rev-parse", "HEAD")
             git("checkout", "-q", "-b", "claude/work")
@@ -1342,6 +1412,8 @@ class MetricsTests(unittest.TestCase):
                 ).stdout.strip()
 
             git("init", "-q", "-b", "main")
+
+            git("config", "core.hooksPath", "/dev/null")
             (root / "docs").mkdir()
             (root / "docs" / "page.md").write_text(f"a {dash} b\n", encoding="utf-8")
             git("add", "-A")
@@ -1381,6 +1453,14 @@ class MetricsTests(unittest.TestCase):
         self.assertEqual(
             corrections.evidence_kind(
                 f"## Validation\n\n<!-- amw-evidence commit={sha} exit=0 tree=clean -->\n"
+            ),
+            "evidence-block",
+        )
+        # A whole block, as evidence.py writes it: the run follows the marker.
+        self.assertEqual(
+            corrections.evidence_kind(
+                f"## Validation\n\n<!-- amw-evidence commit={sha} exit=0 tree=clean -->\n"
+                "- Command: `make test`\n\n```text\n22 passed\n```\n"
             ),
             "evidence-block",
         )
@@ -1433,6 +1513,57 @@ class MetricsTests(unittest.TestCase):
         )
         self.assertEqual(corrections.checks_at_head(pull_request()), {})
 
+    def test_output_is_a_fence_of_either_kind_and_not_inline_code(self) -> None:
+        for output in ("~~~text\nRan 163 tests\n~~~", "````\nRan 163 tests\n````"):
+            body = f"## Validation\n\n{output}\n"
+            self.assertEqual(corrections.evidence_kind(body), "fenced-output", output)
+        inline = (
+            "## Validation\n\nReran ```unittest``` here and every test of it passed.\n"
+        )
+        self.assertEqual(corrections.evidence_kind(inline), "prose")
+
+    def test_a_path_with_a_line_separator_stays_one_record(self) -> None:
+        with TemporaryDirectory() as temp:
+            folder = Path(temp)
+            row = {
+                "repo": REPO,
+                "pr": 1,
+                "id": "pr-1-thread-1",
+                "date": "2026-12-01",
+                "source": "review_thread",
+                "severity": "major",
+                "path": "a\u2028b.py",
+                "pattern": None,
+                "signal": "high",
+            }
+            self.assertEqual(corrections.write_generated(folder, [row]), 1)
+            self.assertEqual(
+                [kept["path"] for kept in corrections.read_log(folder)],
+                ["a\u2028b.py"],
+            )
+
+    def test_a_failed_measurement_leaves_the_log_as_it_was(self) -> None:
+        with TemporaryDirectory() as temp:
+            folder = Path(temp) / "log"
+            folder.mkdir()
+            (folder / corrections.LOG_NAME).write_text("the last log\n")
+            cache = Path(temp) / "prs.jsonl"
+            cache.write_text("")
+            with (
+                mock.patch.dict(os.environ, {"AMW_CORRECTION_LOG_DIR": str(folder)}),
+                mock.patch.object(
+                    corrections, "snapshot", side_effect=RuntimeError("no branch")
+                ),
+                mock.patch.object(corrections.checks, "git", return_value=""),
+                self.assertRaises(RuntimeError),
+            ):
+                corrections.main(
+                    ["--root", temp, "--repo", REPO, "sync", "--from-cache", str(cache)]
+                )
+            self.assertEqual(
+                (folder / corrections.LOG_NAME).read_text(), "the last log\n"
+            )
+
     def test_report_compares_the_first_snapshot_with_the_latest(self) -> None:
         def snap(taken: str, logged: int, dashes: int) -> dict:
             return {
@@ -1457,13 +1588,17 @@ class MetricsTests(unittest.TestCase):
 
         first, latest = snap("2026-12-12", 100, 1077), snap("2027-01-12", 130, 900)
         latest["sign_off"] = {"commits": 400, "unsigned": 96}
+        latest["corrections"]["in_log"] = 70
         text = corrections.render_report({"snapshots": [first, latest]})
         self.assertIn(
             "| AMW004 commit-sign-off: commits on main with no sign off "
             "| not measured | 96/400 (24%) |",
             text,
         )
-        self.assertIn("| Corrections logged | 100 | 130 |", text)
+        # Every correction read is counted here. The log file keeps only some of them.
+        self.assertIn("| Corrections read | 100 | 130 |", text)
+        self.assertIn("| Corrections kept in the log | not measured | 70 |", text)
+        self.assertIn("with CI result and gitleaks green at the head |", text)
         self.assertIn(
             "| AMW001 dash-in-copy: occurrences on the branch | 1077 | 900 |", text
         )

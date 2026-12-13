@@ -4,7 +4,8 @@ Baseline taken 2026-12-13 at `bdd480947b77`. Latest taken 2026-12-13 at `bdd4809
 
 | Metric | Baseline | Latest |
 | --- | --- | --- |
-| Corrections logged | 1333 | 1333 |
+| Corrections read | 1333 | 1333 |
+| Corrections kept in the log | 740 | 740 |
 | High signal corrections | 402 | 402 |
 | Corrections converted (a check or an existing check covers the pattern) | 79/1333 (5%) | 79/1333 (5%) |
 | Corrections whose pattern repeated | 629 | 629 |
@@ -12,7 +13,7 @@ Baseline taken 2026-12-13 at `bdd480947b77`. Latest taken 2026-12-13 at `bdd4809
 | Review findings per agent pull request | 3.05 | 3.05 |
 | Review findings a check could catch, per agent pull request | 0.23 | 0.23 |
 | Agent pull requests with attached run output | 8/347 (2%) | 8/347 (2%) |
-| Merged pull requests with required checks green at the head | 289/292 (98%) | 289/292 (98%) |
+| Merged pull requests with CI result and gitleaks green at the head | 289/292 (98%) | 289/292 (98%) |
 | AMW004 commit-sign-off: commits on main with no sign off | 98/327 (29%) | 98/327 (29%) |
 | AMW001 dash-in-copy: occurrences on the branch | 1018 | 1018 |
 | AMW002 apache-code-imports-gateway: occurrences on the branch | 0 | 0 |

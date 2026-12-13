@@ -8,7 +8,7 @@ This is what AMW does as an API caller sees it: every documented route, who may 
 2. In the pull request, name the rows your change touches.
 3. After the change, regenerate the OpenAPI document and this map. A row you did not mean to change is a regression.
 
-The map is as current as the committed OpenAPI document. `gateway/scripts/export_openapi.py --check` compares that document with the running app. It runs in the trust release gate, which is not a required check.
+The map is as current as the committed OpenAPI document. `python3 gateway/scripts/export_openapi.py --check` compares that document with the running app. It runs in the trust release gate, which is not a required check.
 
 The Auth column repeats what the OpenAPI document declares. `not declared` means the document states no security requirement for that route. It does not mean the route is open, because a check made in code does not appear in the document. `none` means the document says that no credential is needed.
 

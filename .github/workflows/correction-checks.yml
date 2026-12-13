@@ -3,7 +3,8 @@
 #
 # Advisory. This workflow is not part of "CI result" and is not a required
 # check. New occurrences show up as warnings on the pull request and in the
-# job summary; the job itself fails only when the checks' own tests fail.
+# job summary; the job itself fails only when the checks' own tests or the
+# tooling fail.
 # Making any rule required is a separate, explicit decision by the maintainer.
 name: Correction checks
 

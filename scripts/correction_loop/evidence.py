@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run a command and print a block that proves it ran, ready for a pull request.
 
-    python3 scripts/correction_loop/evidence.py -- uv run pytest gateway/tests/test_permits.py
+    python3 scripts/correction_loop/evidence.py -- python3 -m unittest discover -s scripts/correction_loop -p 'test_*.py'
 
 The command's output streams to the terminal as it runs. When it ends, a
 Markdown block is printed on standard output. Paste that block under the
@@ -14,7 +14,7 @@ The tree is read again when the command ends, so a command that edits files,
 leaves new files behind or moves the checkout to another commit is reported
 the same way.
 
-The block holds the last lines of the command's output exactly as printed.
+The block holds the last lines of the command's output, each cut at 400 characters.
 Read it before you paste it into a public pull request.
 """
 
@@ -90,6 +90,18 @@ def fence_for(lines: list[str]) -> str:
     return "`" * max(3, longest + 1)
 
 
+def inline_command(command: list[str]) -> str:
+    """The command as one line of inline code that its own text cannot close.
+
+    A line break in an argument would put its text outside the code, where a line
+    such as a heading would change the page around the block.
+    """
+    joined = shlex.join(command).replace("\r", "\\r").replace("\n", "\\n")
+    longest = max((len(run) for run in BACKTICKS.findall(joined)), default=0)
+    ticks = "`" * (longest + 1)
+    return f"{ticks}{joined}{ticks}"
+
+
 def render(
     command: list[str],
     sha: str,
@@ -110,7 +122,7 @@ def render(
     )
     parts = [
         f"<!-- amw-evidence commit={sha} exit={exit_code} tree={tree} -->",
-        f"- Command: `{shlex.join(command)}`",
+        f"- Command: {inline_command(command)}",
         f"- Commit: `{sha[:12]}` (working tree {tree_note})",
         f"- Exit code: {exit_code}",
         f"- Ran: {when.strftime('%Y-%m-%dT%H:%M:%SZ')}, {seconds:.1f} s",

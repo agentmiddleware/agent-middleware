@@ -98,7 +98,7 @@ def count_at(root: Path, rev: str, paths: list[str]) -> dict[str, Counter]:
         for path in paths:
             blob = git_bytes(root, "show", f"{rev}:{path}")
             if blob is None:
-                continue
+                raise RuntimeError(f"git could not read {rev}:{path}")
             target = scratch / path
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(blob)

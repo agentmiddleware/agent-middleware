@@ -149,7 +149,7 @@
         "response in the (?:API )?schema",
         "schema drift"
       ],
-      "note": "A check exists: gateway/scripts/export_openapi.py --check runs in the trust release gate, which is not a required check."
+      "note": "A check exists: python3 gateway/scripts/export_openapi.py --check runs in the trust release gate, which is not a required check."
     },
     {
       "id": "tests-cannot-fail",

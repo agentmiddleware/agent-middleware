@@ -1,6 +1,6 @@
 # Correction loop
 
-When a reviewer gives a coding agent the same correction twice, the correction becomes a check. A check runs on every pull request, so the mistake stops at the agent's own run and never reaches review again.
+When a reviewer gives a coding agent the same correction twice, the correction is a candidate for a check. A check warns the agent at its own run, and on each pull request except Dependabot's, so the mistake can be fixed before review.
 
 Nothing here is a required check. Every rule is advisory until the maintainer approves it.
 
@@ -22,7 +22,7 @@ Nothing here is a required check. Every rule is advisory until the maintainer ap
 | `corrections.jsonl` | The log built from review history, one correction per line | `corrections.py sync` |
 | `manual/*.json` | Corrections recorded by hand, one file each | `corrections.py add` |
 | `review.md` | The log grouped by pattern, with candidates for a check | `corrections.py review --write` |
-| `metrics.json` | One snapshot per sync day. The first snapshot is the baseline | `corrections.py sync` |
+| `metrics.json` | One snapshot per sync day. The first snapshot is the baseline. In it, `logged` counts every correction read and `in_log` those in the log file and `manual/` | `corrections.py sync` |
 | `report.md` | The latest snapshot compared with the baseline | `corrections.py report --write` |
 | `retro.md` | What each rule would have reported on every past commit and open pull request | `retro.py` |
 | `baseline.json` | Existing occurrences per rule and file | `checks.py --update-baseline` |
@@ -38,7 +38,7 @@ Record a correction when it is given:
 python3 scripts/correction_loop/corrections.py add --agent claude --pr 123 --wrong "Used an em dash in the README" --correction "Rewrite the sentence so it needs no dash"
 ```
 
-Rebuild the log from GitHub review history and take a metrics snapshot. This needs the GitHub CLI signed in with read access:
+Rebuild the log from GitHub review history and take a metrics snapshot. This needs the GitHub CLI signed in with read access. The written rules and the counts from git are read from `--branch`, `origin/main` by default:
 
 ```bash
 python3 scripts/correction_loop/corrections.py sync
@@ -66,10 +66,10 @@ Run the checks before you open a pull request:
 python3 scripts/correction_loop/checks.py --base origin/main
 ```
 
-Attach run evidence to a pull request. Commit first, then paste the block this prints under the Validation heading. The block is marked as not clean when files differ from the commit before the run, and also when the command itself changes files or moves the checkout:
+Attach run evidence to a pull request. Commit first, then paste the block this prints under the Validation heading. The block is marked as not clean when files differ from the commit before the run, and also when the command itself changes files or moves the checkout. It compares what git sees before and after, so a command that changes a file and puts it back is not seen:
 
 ```bash
-python3 scripts/correction_loop/evidence.py -- uv run --directory gateway python -m pytest tests/test_permits.py -q
+python3 scripts/correction_loop/evidence.py -- python3 -m unittest discover -s scripts/correction_loop -p 'test_*.py'
 ```
 
 Regenerate the feature map after a route changes:
@@ -94,7 +94,7 @@ python3 -m unittest discover -s scripts/correction_loop -p 'test_*.py'
 | AMW004 `commit-sign-off` | A commit in the pull request with no `Signed-off-by` trailer, read the way git reads trailers: from the last paragraph of the message | Corrected on 7 pull requests. 98 of 327 commits on main have no sign off trailer |
 | AMW005 `pr-evidence` | A pull request whose Validation section has no evidence block for one of its commits | Of 347 pull requests not opened by Dependabot, 235 described their tests in prose only, 104 had no Validation section, and 8 attached output |
 
-AMW005 looks for the Validation heading and the evidence marker outside code fences. A heading or a marker inside a fence is an example or captured output. A line that starts with backticks and has more backticks after them is inline code, not a fence. `evidence.py` prints the marker above the fence that holds the output.
+AMW005 looks for the Validation heading and the evidence marker outside code fences. A heading or a marker inside a fence is an example or captured output. A line that starts with backticks and has more backticks after them is inline code, not a fence. `evidence.py` prints the marker on its own line, above the fence that holds the output. A marker that shares its line with other text, as in a sentence or in inline code, is a mention, not a run.
 
 Each rule prints what is wrong and how to fix the cause. For example:
 
@@ -144,12 +144,13 @@ The log is built from this repository's public pull requests: `REVIEW: FAIL` and
 - A marker inside a comment, a folded section or a code fence of either kind is quoted, and an indented one is code. Neither is a verdict. The three are found by simple rules, not by a Markdown renderer: whichever opens first holds until its first closer, and a comment or a section that is never closed is left as text. So a review can be read differently from its page when it writes a comment mark or a `details` tag in inline code and the closing one further down, when sections are nested or a closing tag stands inside a fence or a comment, or when one is never closed.
 - The marker is cut from the text before the reasons are read, at the start of a line: a whole one in any case, or `REVIEW:` and a verdict in capitals with or without an engine. Words after it stay. A marker that is quoted with `>`, listed or set in bold is read as ordinary text.
 - A failing verdict gives one row for each known pattern it states, and at most one more row for a reason no pattern covers. That row is the sentence that names a blocker, or else states a problem, or else draws a contrast. Sentences that only give context are left out.
-- A pattern repeats when it was corrected on two or more pull requests. Pull requests are told apart by repository and number. A written rule shows that a correction mattered, so it is logged, but it is not counted as a second occurrence.
+- A pattern repeats when it was corrected on two or more pull requests. Pull requests are told apart by repository and number, and an entry logged by hand that names none counts on its own. A written rule shows that a correction mattered, so it is logged, but it is not counted as a second occurrence.
 - Verdicts and written rules are high signal. Bot findings are high signal only at P0, P1, High or Critical severity. Other bot findings count as corroboration.
 - A rule file line that tells agents how to run this loop's own scripts is an instruction, not a correction, so it is not logged.
 - A correction recorded by hand is identified by repository, pull request, date, agent and text. The same correction on a second pull request is a second entry.
 - Bot findings that match no pattern and are not high severity are counted in the metrics and left out of the file.
-- Patterns are matched by keyword. Read the linked review before you rely on a single row.
+- Patterns are matched by keyword. Read the linked review before you rely on a single row. For a review thread only the title and the first 200 characters of the explanation are matched, so a word that appears later does not count.
+- The sentence recorded for a verdict reason that fits no pattern is also picked by keyword. In some reviews it is context and not the objection itself.
 - Every engine posts from one GitHub account, so the agent is read from the signals the `Engine Review Pass` check reads, in its order. A branch prefix the gate accepts as an engine decides. Any other branch is read from `Author-Engine` lines: in its commits that are not merges first, then in the pull request body, then from an `author-engine` label. A declaration is matched with the gate's own pattern. Two engines that share a pull request are both named, as in `codex+gemini`. When nothing names an engine, the row says `unknown`.
 - The log names an author where the gate would stop, so it differs from the gate in these ways. A `ci/` prefix stands as the author at the gate. It names no engine, so the log reads what such a branch declares. The gate rejects a branch name with no prefix at all. The log reads what such a branch declares. The gate trims white space from a branch prefix, and the log takes the prefix as it is. The gate fails when its sources disagree or name an engine it does not list. The log uses the first source that declares anything, as written. And a branch that declares nothing is named after its prefix when that is `devin`, `kilo` or `qwen`, engines the gate does not list.
 - A metrics snapshot names a commit of main and counts the rules on that commit's files, read from git. Work in the checkout that is not on main does not change it. The review's last column comes from the latest snapshot.
@@ -159,6 +160,12 @@ The log is built from this repository's public pull requests: `REVIEW: FAIL` and
 ## Limits
 
 - An evidence block is a record, not a proof. Nothing stops an agent from typing one by hand. CI stays the proof. The block makes the claim specific: one commit, one command, one exit code, and the output.
+- AMW001 reads Python strings only under `gateway/app`, `gateway/failure_lab`, `sdk/python/src` and `integrations/*/src`, and not in tests. Python elsewhere is not read, for example `integrations/framework_integrations` and `verifier`.
+- AMW003 reads TOML, YAML, shell and config files line by line, so a hash sign inside a quoted value reads as a comment.
+- AMW001 and AMW003 take `//` right after a colon in JavaScript for part of a URL, so a comment written straight after `case 1:` is missed.
+- A count of one commit writes its files out as a checkout would, so the git attributes of this clone apply, uncommitted ones included.
+- A review thread counts as a finding whoever opened it. Engine reviews are posted from the maintainer's account, so a status note opened there as a new thread is counted too.
+- Written rules are told apart by their first 60 characters, so an edited rule is not counted twice, and two rules that start alike count once.
 - AMW001 does not check for a hyphen with spaces used as a dash, which `.cursor/BUGBOT.md` also forbids. A hyphen with spaces is too common in lists and tables to match safely.
 - AMW003 reports every new suppression comment. How strict this should be is the maintainer's decision.
 - AMW004 reads the trailer block that ends a commit message, as git does. A `Signed-off-by` line higher up is reported, and the report says the line is there. 2 commits on main have that shape, and 6 commits on 4 open pull requests. Those 6 are web commits: the line reads `Signed-off-by: GitHub <noreply@github.com>` and a co-author line follows it after a blank line. Whether such a line should count is the maintainer's decision before this rule becomes required.

@@ -27,7 +27,7 @@ class RenderTests(unittest.TestCase):
 
     def test_block_is_what_the_pull_request_check_reads(self) -> None:
         block = self.render(["2 passed"])
-        self.assertEqual(checks.EVIDENCE.findall(block), [(SHA, "0", "clean")])
+        self.assertEqual(checks.evidence_blocks(block), [(SHA, "0", "clean")])
         self.assertEqual(
             checks.scan_pr_evidence(f"## Validation\n\n{block}", [SHA]), []
         )
@@ -68,6 +68,7 @@ class RunTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
         self.git("init", "-q", "-b", "main")
+        self.git("config", "core.hooksPath", "/dev/null")
         (self.root / "a.txt").write_text("a\n")
         self.git("add", "-A")
         self.git("commit", "-q", "-m", "first")
@@ -104,7 +105,7 @@ class RunTests(unittest.TestCase):
     def test_passing_command_gives_a_block_for_the_head_commit(self) -> None:
         code, block, _ = self.run_script(sys.executable, "-c", "print('2 passed')")
         self.assertEqual(code, 0)
-        self.assertEqual(checks.EVIDENCE.findall(block), [(self.sha, "0", "clean")])
+        self.assertEqual(checks.evidence_blocks(block), [(self.sha, "0", "clean")])
         self.assertIn("2 passed", block)
 
     def test_failing_command_keeps_its_exit_code_and_its_error_output(self) -> None:
@@ -114,8 +115,17 @@ class RunTests(unittest.TestCase):
             "import sys; print('boom', file=sys.stderr); sys.exit(3)",
         )
         self.assertEqual(code, 3)
-        self.assertEqual(checks.EVIDENCE.findall(block), [(self.sha, "3", "clean")])
+        self.assertEqual(checks.evidence_blocks(block), [(self.sha, "3", "clean")])
         self.assertIn("boom", block)
+
+    def test_a_command_stays_on_one_line_inside_code(self) -> None:
+        argument = "print('`x`')\r\n## Risk"
+        _, block, _ = self.run_script(sys.executable, "-c", argument)
+        shown = [line for line in block.split("\n") if line.startswith("- Command:")]
+        self.assertEqual(len(shown), 1)
+        self.assertTrue(shown[0].startswith("- Command: ``"), shown[0])
+        self.assertTrue(shown[0].endswith("\\r\\n## Risk'``"), shown[0])
+        self.assertNotIn("\n## Risk", block)
 
     def test_a_missing_command_is_reported_as_a_failed_run(self) -> None:
         code, block, _ = self.run_script("no-such-command-amw")
@@ -128,7 +138,7 @@ class RunTests(unittest.TestCase):
         self.assertEqual(self.git("status", "--porcelain"), "")
         code, block, err = self.run_script(sys.executable, "-c", "print('ok')")
         self.assertEqual(code, 0)
-        self.assertEqual(checks.EVIDENCE.findall(block), [(self.sha, "0", "dirty")])
+        self.assertEqual(checks.evidence_blocks(block), [(self.sha, "0", "dirty")])
         self.assertIn("new.txt", err)
 
     def test_a_file_written_by_the_command_counts_when_git_hides_untracked_files(
@@ -139,14 +149,14 @@ class RunTests(unittest.TestCase):
             sys.executable, "-c", "open('left-behind.txt', 'w').write('x')"
         )
         self.assertEqual(code, 0)
-        self.assertEqual(checks.EVIDENCE.findall(block), [(self.sha, "0", "dirty")])
+        self.assertEqual(checks.evidence_blocks(block), [(self.sha, "0", "dirty")])
         self.assertIn("left-behind.txt", err)
 
     def test_untracked_and_modified_files_make_the_tree_dirty(self) -> None:
         (self.root / "new.txt").write_text("n\n")
         code, block, err = self.run_script(sys.executable, "-c", "print('ok')")
         self.assertEqual(code, 0)
-        self.assertEqual(checks.EVIDENCE.findall(block), [(self.sha, "0", "dirty")])
+        self.assertEqual(checks.evidence_blocks(block), [(self.sha, "0", "dirty")])
         self.assertIn("new.txt", err)
         self.assertIn("Commit them", err)
 
@@ -163,7 +173,7 @@ class RunTests(unittest.TestCase):
             sys.executable, "-c", "open('made.txt', 'w').write('x')"
         )
         self.assertEqual(code, 0)
-        self.assertEqual(checks.EVIDENCE.findall(block), [(self.sha, "0", "dirty")])
+        self.assertEqual(checks.evidence_blocks(block), [(self.sha, "0", "dirty")])
         self.assertIn("made.txt", err)
         self.assertIn("while it ran", err)
 
@@ -183,7 +193,7 @@ class RunTests(unittest.TestCase):
             "second",
         )
         self.assertEqual(code, 0)
-        self.assertEqual(checks.EVIDENCE.findall(block), [(self.sha, "0", "dirty")])
+        self.assertEqual(checks.evidence_blocks(block), [(self.sha, "0", "dirty")])
         self.assertIn(f"from {self.sha[:12]} to ", err)
 
     def test_out_writes_the_same_block_to_a_file(self) -> None:

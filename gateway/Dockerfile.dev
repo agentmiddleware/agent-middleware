@@ -10,7 +10,7 @@ ENV PYTHONUNBUFFERED=1 \
     PYTHONPATH=/sdk/python/src
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    gcc \
+    gcc openssl \
     && rm -rf /var/lib/apt/lists/*
 
 COPY sdk/python /sdk/python

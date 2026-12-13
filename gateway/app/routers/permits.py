@@ -38,10 +38,12 @@ from app.trust import (
     PermitAccessDeniedError,
     PermitCreationRejectedError,
     PermitError,
+    SigningKeyUnavailableError,
     get_agent_money,
     get_idempotency_service,
     get_permit_service,
     get_receipt_service,
+    get_signing_key_service,
     permit_model_to_response,
 )
 
@@ -50,6 +52,28 @@ action_router = APIRouter(prefix="/v1/action-permits", tags=["Trust Permits"])
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/v1/permits", tags=["Trust Permits"])
+
+
+async def _require_signing_key_ready() -> None:
+    """Refuse issuance, typed, while this replica's signing key cannot sign.
+
+    A permit is signed before it is stored. With the configured key retired,
+    disabled or bound to other key material, signing raised a bare
+    ``SigningKeyError`` that left the route as a 500, and the idempotency
+    record it had begun stayed in progress, so the same key was refused with
+    409 after the key could sign again (issue #486). Checked before the
+    idempotency record is begun, as the billing charge route does: nothing is
+    written, and the caller may retry the same key on a replica whose key can
+    sign. The underlying reason is logged by ``assert_ready_to_sign``.
+    """
+
+    try:
+        await get_signing_key_service().assert_ready_to_sign()
+    except SigningKeyUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"error": exc.reason},
+        ) from exc
 
 
 def _authorize_permit_inspection(
@@ -155,6 +179,7 @@ async def create_permit(
     idempotency_key = resolve_idempotency_key_lines(
         idempotency_key_lines, required=True
     )
+    await _require_signing_key_ready()
     idem = get_idempotency_service()
     # Nullable action fields must not change historical envelope issuance hashes.
     request_payload = request.model_dump(
@@ -361,6 +386,7 @@ async def issue_action_permit(
     idempotency_key = resolve_idempotency_key_lines(
         idempotency_key_lines, required=True
     )
+    await _require_signing_key_ready()
     idem = get_idempotency_service()
     identity: dict[str, Any] = dict(
         wallet_id=request.issuer_wallet_id,

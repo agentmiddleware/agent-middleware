@@ -273,7 +273,12 @@ routes and on the billing charge route) and nothing is recorded, so the caller
 can retry the same idempotency key on a replica whose key can sign. On the
 billing charge route the check also runs before an idempotent replay, so a key
 whose charge already completed gets the same 503 from this replica and its
-recorded answer from a replica whose key can sign. The underlying reason is
+recorded answer from a replica whose key can sign. Permit issuance
+(`POST /v1/permits`, and `POST /v1/action-permits` where it is mounted) runs
+the same check before it begins the idempotency record and answers HTTP 503
+`signing_key_unavailable` the same way: no permit and no idempotency record is
+written, and a completed issuance is replayed only from a replica whose key can
+sign. The underlying reason is
 logged once, as a `signing_key_unavailable cause=...` warning from
 `app.services.signing_keys`.
 

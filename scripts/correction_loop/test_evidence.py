@@ -122,6 +122,26 @@ class RunTests(unittest.TestCase):
         self.assertEqual(code, 127)
         self.assertIn("exit=127", block)
 
+    def test_untracked_files_count_when_git_is_set_to_hide_them(self) -> None:
+        self.git("config", "status.showUntrackedFiles", "no")
+        (self.root / "new.txt").write_text("n\n")
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        code, block, err = self.run_script(sys.executable, "-c", "print('ok')")
+        self.assertEqual(code, 0)
+        self.assertEqual(checks.EVIDENCE.findall(block), [(self.sha, "0", "dirty")])
+        self.assertIn("new.txt", err)
+
+    def test_a_file_written_by_the_command_counts_when_git_hides_untracked_files(
+        self,
+    ) -> None:
+        self.git("config", "status.showUntrackedFiles", "no")
+        code, block, err = self.run_script(
+            sys.executable, "-c", "open('left-behind.txt', 'w').write('x')"
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(checks.EVIDENCE.findall(block), [(self.sha, "0", "dirty")])
+        self.assertIn("left-behind.txt", err)
+
     def test_untracked_and_modified_files_make_the_tree_dirty(self) -> None:
         (self.root / "new.txt").write_text("n\n")
         code, block, err = self.run_script(sys.executable, "-c", "print('ok')")

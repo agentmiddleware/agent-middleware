@@ -1,8 +1,8 @@
 # Retroactive run
 
-What each rule would have reported on past work. Taken 2026-12-12 from `origin/main`: 327 commits on main (2026-10-03 to 2026-12-08) and 26 open pull requests.
+What each rule would have reported on past work. Taken 2026-12-13 from `bdd480947b77`: 327 commits on main (2026-10-03 to 2026-12-08) and 26 open pull requests.
 
-A tree rule reports a change when a file it touched holds more occurrences after the change than before. AMW004 reports a commit with no sign off. AMW005 did not exist, so no pull request has its evidence block; the column counts pull requests that attached no run output of any kind. Dependabot pull requests are not checked, as in the workflow.
+A tree rule reports a change when a file it touched holds more occurrences after the change than before. AMW004 reports a commit with no sign off. AMW005 did not exist when this work merged, so the column counts pull requests that attached no run output of any kind. An open pull request that carries an evidence block is checked as the rule checks it. Dependabot pull requests are not checked, as in the workflow.
 
 ## Merged work
 
@@ -11,7 +11,7 @@ A tree rule reports a change when a file it touched holds more occurrences after
 | AMW001 `dash-in-copy` | 6/327 (1%) | 1076 | 58 |
 | AMW002 `apache-code-imports-gateway` | 0/327 (0%) | 0 | 0 |
 | AMW003 `suppression-comment` | 56/327 (17%) | 418 | 10 |
-| AMW004 `commit-sign-off` | 96/327 (29%) | | |
+| AMW004 `commit-sign-off` | 98/327 (29%) | | |
 | AMW005 `pr-evidence` | 286/327 (87%) | | |
 
 ### By month
@@ -19,15 +19,15 @@ A tree rule reports a change when a file it touched holds more occurrences after
 | Month | Changes | AMW001 | AMW002 | AMW003 | AMW004 | AMW005 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | 2026-10 | 207 | 4 | 0 | 38 | 89 | 182 |
-| 2026-11 | 74 | 2 | 0 | 7 | 4 | 61 |
-| 2026-12 | 46 | 0 | 0 | 11 | 3 | 43 |
+| 2026-11 | 74 | 2 | 0 | 7 | 5 | 61 |
+| 2026-12 | 46 | 0 | 0 | 11 | 4 | 43 |
 
 ### By agent
 
 | Agent | Changes | AMW001 | AMW002 | AMW003 | AMW004 | AMW005 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | unknown (metacode/) | 70 | 1 | 0 | 16 | 32 | 69 |
-| claude | 55 | 0 | 0 | 13 | 0 | 53 |
+| claude | 54 | 0 | 0 | 12 | 1 | 52 |
 | unknown (agent/) | 38 | 0 | 0 | 5 | 37 | 37 |
 | dependabot | 31 | 0 | 0 | 0 | 0 | 0 |
 | unknown (fix/) | 24 | 0 | 0 | 2 | 7 | 24 |
@@ -35,7 +35,7 @@ A tree rule reports a change when a file it touched holds more occurrences after
 | unknown | 12 | 1 | 0 | 3 | 2 | 8 |
 | hermes | 12 | 1 | 0 | 4 | 0 | 12 |
 | cursor | 12 | 1 | 0 | 2 | 0 | 11 |
-| grok | 9 | 0 | 0 | 0 | 3 | 9 |
+| grok | 9 | 0 | 0 | 0 | 4 | 9 |
 | unknown (ci/) | 7 | 0 | 0 | 0 | 4 | 7 |
 | muse | 6 | 0 | 0 | 2 | 0 | 6 |
 | unknown (split/) | 4 | 0 | 0 | 2 | 0 | 4 |
@@ -54,7 +54,8 @@ A tree rule reports a change when a file it touched holds more occurrences after
 | unknown (test/) | 1 | 0 | 0 | 0 | 0 | 1 |
 | unknown (site/) | 1 | 1 | 0 | 0 | 0 | 1 |
 | gemini | 1 | 0 | 0 | 0 | 0 | 1 |
-| unknown (amw/) | 1 | 0 | 0 | 1 | 0 | 1 |
+| codex+gemini | 1 | 0 | 0 | 1 | 0 | 1 |
+| claude+cursor | 1 | 0 | 0 | 1 | 0 | 1 |
 | unknown (ramp/) | 1 | 0 | 0 | 0 | 0 | 1 |
 
 ### AMW001: changes that added the most
@@ -77,7 +78,7 @@ A tree rule reports a change when a file it touched holds more occurrences after
 | #216 | 2026-10-24 | muse | 23 | `gateway/app/services/approval_gate.py`, `gateway/tests/conftest.py`, `gateway/tests/test_approval_gate.py` |
 | #47 | 2026-10-17 | unknown (metacode/) | 13 | `gateway/tests/test_core_db_qa.py` |
 | #187 | 2026-10-22 | claude | 9 | `gateway/tests/test_mcp_dispatch_status_lookup.py` |
-| #450 | 2026-12-05 | unknown (amw/) | 8 | `gateway/tests/test_tool_contract_registry.py` |
+| #450 | 2026-12-05 | codex+gemini | 8 | `gateway/tests/test_tool_contract_registry.py` |
 | #211 | 2026-10-24 | hermes | 7 | `gateway/app/replay/policy_replay.py`, `gateway/tests/test_policy_replay.py` |
 | #48 | 2026-10-24 | unknown (metacode/) | 6 | `integrations/autogen-agent-middleware/tests/test_terms_and_schemas.py`, `integrations/crewai-agent-middleware/tests/test_terms_and_sync.py`, `integrations/framework_integrations/tests/test_tool_factories.py` |
 | #52 | 2026-10-17 | unknown (metacode/) | 5 | `gateway/tests/test_spec_conformance.py` |
@@ -95,19 +96,19 @@ A tree rule reports a change when a file it touched holds more occurrences after
 | #438 | dependabot | not checked | not checked | not checked | not checked | not checked |
 | #446 | cursor | 1 |  | 1 | 2 | no output |
 | #447 | cursor |  |  |  |  | no output |
-| #449 | cursor |  |  |  | 7 | no output |
+| #449 | cursor |  |  |  | 10 | no output |
 | #451 | cursor |  |  |  |  |  |
-| #452 | unknown (amw/) | 13 |  | 20 |  | no output |
+| #452 | cursor | 13 |  | 20 |  | no output |
 | #453 | cursor |  |  |  |  | no output |
-| #454 | unknown (amw/) | 13 |  | 24 |  | no output |
-| #456 | cursor |  |  | 19 | 9 | no output |
+| #454 | cursor | 13 |  | 24 | 1 | no output |
+| #456 | cursor |  |  | 19 | 10 | no output |
 | #457 | codex |  |  |  | 1 | no output |
 | #458 | codex | 1 |  | 2 | 4 | no output |
 | #459 | claude |  |  |  |  | no output |
 | #461 | claude |  |  | 1 |  | no output |
 | #465 | codex |  |  | 1 | 1 | no output |
 | #467 | claude |  |  | 2 | 1 | no output |
-| #480 | unknown (fix/) |  |  |  | 1 | no output |
+| #480 | unknown (fix/) |  |  |  | 2 | no output |
 | #481 | unknown (docs/) |  |  |  | 2 | no output |
 | #482 | claude |  |  |  |  | no output |
 | #483 | claude |  |  |  |  | no output |

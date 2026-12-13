@@ -62,6 +62,24 @@ class RenderTests(unittest.TestCase):
             self.text,
         )
 
+    def test_every_method_the_api_description_allows_is_listed(self) -> None:
+        self.assertEqual(
+            sorted(feature_map.METHODS),
+            ["delete", "get", "head", "options", "patch", "post", "put", "trace"],
+        )
+        spec = json.loads(json.dumps(SPEC))
+        spec["paths"]["/v1/permits"]["trace"] = {
+            "tags": ["Trust Permits"],
+            "summary": "Echo the request",
+            "responses": {"200": {}},
+        }
+        text = feature_map.render(spec, SERVER)
+        self.assertNotEqual(text, self.text)
+        self.assertIn(
+            "| TRACE | `/v1/permits` | Echo the request | not declared | 200 | none listed |",
+            text,
+        )
+
     def test_a_route_without_security_or_tag_is_undeclared_and_untagged(self) -> None:
         self.assertIn("### Untagged (1)", self.text)
         self.assertIn(

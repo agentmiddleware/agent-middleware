@@ -3,6 +3,7 @@
 import contextlib
 import io
 import json
+import shlex
 import subprocess
 import unittest
 from pathlib import Path
@@ -35,6 +36,8 @@ class TreeCase(unittest.TestCase):
                 "user.email=test@example.com",
                 "-c",
                 "commit.gpgsign=false",
+                "-c",
+                "color.ui=false",
                 *args,
             ],
             capture_output=True,
@@ -268,7 +271,78 @@ class BaselineTests(TreeCase):
         self.assertEqual({f.path for f in over}, {"docs/new.md"})
         over = checks.over_baseline(findings, {"docs/old.md": 1})
         self.assertEqual(
-            sorted(f.path for f in over), ["docs/new.md", "docs/old.md", "docs/old.md"]
+            [(f.path, f.line, f.count) for f in over],
+            [("docs/new.md", 1, 1), ("docs/old.md", 0, 1)],
+        )
+
+    def test_a_file_over_its_baseline_reports_how_far_over_it_is(self) -> None:
+        self.write("docs/old.md", f"a {EM} b {EM} c {EM} d {EM} e\n")
+        over = checks.over_baseline(self.scan("AMW001"), {"docs/old.md": 2})
+        self.assertEqual(
+            [(f.path, f.line, f.col, f.count) for f in over], [("docs/old.md", 0, 0, 2)]
+        )
+        self.assertEqual(over[0].detail, "4 here, 2 in the baseline: 2 over")
+        self.assertEqual(
+            checks.over_baseline(self.scan("AMW001"), {"docs/old.md": 4}), []
+        )
+
+    def test_the_command_the_report_names_shows_what_the_branch_added(self) -> None:
+        self.write("docs/old.md", f"a {EM} b\nc {EM} d\n")
+        self.commit("first")
+        self.git("checkout", "-q", "-b", "work")
+        self.write("docs/old.md", f"a {EM} b\nc {EM} d\nmine {EM} here\n")
+        self.commit("add a line")
+        # The base moves on and fixes a line the branch never touched.
+        self.git("checkout", "-q", "main")
+        self.write("docs/old.md", f"a b\nc {EM} d\n")
+        self.commit("fix a line on main")
+        self.git("checkout", "-q", "work")
+        self.write(
+            "docs/old.md", f"a {EM} b\nc {EM} d\nmine {EM} here\nand {EM} this\n"
+        )
+
+        command = checks.BRANCH_DIFF.replace("<base>", "main")
+        shown = self.git(*shlex.split(command.replace("<file>", "docs/old.md"))[1:])
+        changed = [
+            line
+            for line in shown.splitlines()
+            if line[:1] in "+-" and line[:3] not in ("+++", "---")
+        ]
+        # The branch's own lines, committed or not, and nothing the base did.
+        self.assertEqual(changed, [f"+mine {EM} here", f"+and {EM} this"])
+
+    def test_main_counts_how_far_a_file_is_over_its_baseline(self) -> None:
+        self.write("docs/old.md", f"a {EM} b {EM} c\n")
+        self.commit("first")
+        self.run_main("--update-baseline")
+        self.write("docs/old.md", f"a {EM} b {EM} c\nmore {EM} text {EM} here\n")
+        self.write("docs/new.md", f"fresh {EM} text\n")
+        code, output = self.run_main("--rule", "AMW001")
+        self.assertEqual(code, 1)
+        self.assertIn(
+            "docs/old.md: AMW001 Em dash or en dash in user facing copy. "
+            "(4 here, 2 in the baseline: 2 over)",
+            output,
+        )
+        self.assertNotIn("docs/old.md:1:", output)
+        self.assertIn("docs/new.md:1:7: AMW001", output)
+        # One counted file with two over, and one new file with one: three in all.
+        self.assertIn("AMW001 dash-in-copy: 3 to fix.", output)
+        self.assertIn("Correction checks found 3 problem(s).", output)
+        # The count says how far the file is over. It does not say who added what.
+        self.assertIn("  Where: a file with a baseline is counted as a whole", output)
+        self.assertIn("run: git diff --merge-base <base> -- <file> (", output)
+        self.assertIn(
+            "renamed: git diff --merge-base -M <base> -- <old path> <file>)", output
+        )
+        self.assertNotIn("your change", output)
+
+        _, annotated = self.run_main("--rule", "AMW001", "--github")
+        self.assertIn(
+            "::warning file=docs/old.md,title=AMW001 dash-in-copy::"
+            "Em dash or en dash in user facing copy. "
+            "(4 here, 2 in the baseline: 2 over) ",
+            annotated,
         )
 
     def test_baseline_is_written_then_only_goes_down(self) -> None:
@@ -306,10 +380,62 @@ class BaselineTests(TreeCase):
         self.assertEqual(code, 1)
         self.assertIn("docs/new.md:1:7: AMW001", output)
         self.assertNotIn("docs/old.md", output)
+        self.assertNotIn("  Where:", output)
         self.assertIn(checks.RULES["AMW001"].fix, output)
 
         code, _ = self.run_main("--rule", "AMW001", "--advisory")
         self.assertEqual(code, 0)
+
+
+class RevisionTests(TreeCase):
+    def test_the_rules_can_read_one_commit_instead_of_the_checkout(self) -> None:
+        self.write("docs/page.md", f"a {EM} b\n")
+        self.write("sdk/client.py", "from app.core import settings\n")
+        first = self.commit("first")
+        self.write("docs/page.md", f"a {EM} b {EM} c\n")
+        second = self.commit("second")
+        self.write("docs/page.md", f"a {EM} b {EM} c {EM} d\n")
+        self.write("docs/untracked.md", f"new {EM} text\n")
+
+        def count(rev: str, rule_id: str = "AMW001") -> int:
+            return len(checks.run_tree_rules_at(self.root, rev, [rule_id])[rule_id])
+
+        self.assertEqual(len(self.scan("AMW001")), 4)
+        self.assertEqual((count(first), count(second), count("HEAD")), (1, 2, 2))
+        self.assertEqual(count(first, "AMW002"), 1)
+        self.assertEqual(
+            [
+                f.path
+                for f in checks.run_tree_rules_at(self.root, first, ["AMW001"])[
+                    "AMW001"
+                ]
+            ],
+            ["docs/page.md"],
+        )
+        # Reading a commit leaves the checkout and its index as they were.
+        self.assertEqual(
+            self.git("status", "--porcelain", "--untracked-files=all").splitlines(),
+            [" M docs/page.md", "?? docs/untracked.md"],
+        )
+
+    def test_a_revision_that_does_not_exist_is_an_error(self) -> None:
+        self.commit("first")
+        with self.assertRaises(subprocess.CalledProcessError):
+            checks.run_tree_rules_at(self.root, "no-such-branch", ["AMW001"])
+
+    def test_a_commit_is_read_with_its_own_files_not_the_ones_at_head(self) -> None:
+        self.write("docs/gone.md", f"a {EM} b\n")
+        first = self.commit("first")
+        self.git("rm", "-q", "docs/gone.md")
+        self.write("docs/later.md", f"c {EM} d\n")
+        second = self.commit("second")
+
+        def paths(rev: str) -> list[str]:
+            found = checks.run_tree_rules_at(self.root, rev, ["AMW001"])["AMW001"]
+            return [finding.path for finding in found]
+
+        self.assertEqual(paths(first), ["docs/gone.md"])
+        self.assertEqual(paths(second), ["docs/later.md"])
 
 
 class RenameTests(TreeCase):
@@ -336,7 +462,34 @@ class RenameTests(TreeCase):
         code, output = self.run_main("--rule", "AMW001")
         self.assertEqual(code, 1)
         self.assertIn("docs/moved.md", output)
-        self.assertIn("AMW001 dash-in-copy: 3 to fix.", output)
+        self.assertIn("AMW001 dash-in-copy: 1 to fix.", output)
+
+    def test_the_command_the_report_names_for_a_renamed_file_shows_what_was_added(
+        self,
+    ) -> None:
+        base = self.git("rev-parse", "HEAD~1").strip()
+        self.write("docs/moved.md", self.PAGE + f"a {EM} b {EM} c\nmore {EM} text\n")
+        _, output = self.run_main("--rule", "AMW001")
+        self.assertIn(checks.BRANCH_DIFF, output)
+        self.assertIn(checks.RENAMED_DIFF, output)
+
+        def added(command: str) -> list[str]:
+            for name, value in (
+                ("<base>", base),
+                ("<old path>", "docs/old.md"),
+                ("<file>", "docs/moved.md"),
+            ):
+                command = command.replace(name, value)
+            shown = self.git(*shlex.split(command)[1:])
+            return [
+                line[1:]
+                for line in shown.splitlines()
+                if line.startswith("+") and not line.startswith("+++")
+            ]
+
+        self.assertEqual(added(checks.RENAMED_DIFF), [f"more {EM} text"])
+        # Asked for the new path only, git shows the whole file as added.
+        self.assertEqual(len(added(checks.BRANCH_DIFF)), 7)
 
     def test_the_baseline_can_be_rewritten_after_a_rename(self) -> None:
         code, _ = self.run_main("--update-baseline")
@@ -371,6 +524,30 @@ class CommitSignOffTests(TreeCase):
             [(f.path, f.detail) for f in found], [(unsigned[:12], "add a")]
         )
 
+    def test_a_control_byte_in_a_message_does_not_split_the_commit(self) -> None:
+        self.commit("base")
+        base = self.git("rev-parse", "HEAD").strip()
+        self.write("a.txt", "a\n")
+        odd = self.commit(
+            "add a \x1e with \x1f bytes\n\nSigned-off-by: Test <test@example.com>"
+        )
+        self.write("b.txt", "b\n")
+        plain = self.commit("add b \x1e and nothing else")
+        commits = checks.commits_in_range(self.root, base)
+        self.assertEqual(
+            [(c.sha, c.signed_off) for c in commits], [(plain, False), (odd, True)]
+        )
+        self.assertEqual(
+            commits[1].message,
+            "add a \x1e with \x1f bytes\n\nSigned-off-by: Test <test@example.com>",
+        )
+        # The finding names the first line, whatever bytes that line holds.
+        found = checks.scan_commit_sign_off(commits)
+        self.assertEqual(
+            [(f.path, f.detail) for f in found],
+            [(plain[:12], "add b \x1e and nothing else")],
+        )
+
     def test_evidence_taken_on_a_merge_commit_counts(self) -> None:
         self.commit("base")
         self.git("checkout", "-q", "-b", "work")
@@ -383,11 +560,9 @@ class CommitSignOffTests(TreeCase):
         self.git("merge", "-q", "--no-ff", "-m", "Merge main into work", "main")
         merge = self.git("rev-parse", "HEAD").strip()
 
-        plain = [sha for sha, _ in checks.commits_in_range(self.root, "main")]
+        plain = [c.sha for c in checks.commits_in_range(self.root, "main")]
         self.assertEqual(plain, [added])
-        every = [
-            sha for sha, _ in checks.commits_in_range(self.root, "main", merges=True)
-        ]
+        every = [c.sha for c in checks.commits_in_range(self.root, "main", merges=True)]
         self.assertEqual(sorted(every), sorted([added, merge]))
         self.assertNotIn(later, every)
 
@@ -450,10 +625,40 @@ class CommitSignOffTests(TreeCase):
             self.assertEqual((code, output.strip()), (0, "Correction checks passed."))
 
     def test_a_trailer_without_an_address_does_not_count(self) -> None:
-        found = checks.scan_commit_sign_off(
-            [("a" * 40, "subject\n\nSigned-off-by: Test")]
+        self.commit("base")
+        base = self.git("rev-parse", "HEAD").strip()
+        self.write("a.txt", "a\n")
+        nameless = self.commit("add a\n\nSigned-off-by: Test")
+        found = checks.scan_commit_sign_off(checks.commits_in_range(self.root, base))
+        self.assertEqual([f.path for f in found], [nameless[:12]])
+        self.assertFalse(checks.signed_off("Test"))
+        self.assertFalse(checks.signed_off(""))
+        self.assertTrue(checks.signed_off("Test <test@example.com>"))
+        self.assertTrue(
+            checks.signed_off("Test" + checks.TRAILER_GAP + "Other <other@example.com>")
         )
-        self.assertEqual(len(found), 1)
+
+    def test_a_sign_off_above_the_trailer_block_does_not_count(self) -> None:
+        self.commit("base")
+        base = self.git("rev-parse", "HEAD").strip()
+        self.write("a.txt", "a\n")
+        # The shape a squash merge leaves: the sign off, a rule, then the co-author.
+        above = self.commit(
+            "add a\n\nSigned-off-by: Test <test@example.com>\n\n---------\n\n"
+            "Co-authored-by: Other <other@example.com>"
+        )
+        self.write("b.txt", "b\n")
+        self.commit(
+            "add b\n\nCo-authored-by: Other <other@example.com>\n"
+            "Signed-off-by: Test <test@example.com>"
+        )
+        commits = checks.commits_in_range(self.root, base)
+        self.assertEqual([c.signed_off for c in commits], [True, False])
+        found = checks.scan_commit_sign_off(commits)
+        self.assertEqual(
+            [(f.path, f.detail) for f in found],
+            [(above[:12], "add a; " + checks.SIGN_OFF_MISPLACED)],
+        )
 
 
 class PullRequestEvidenceTests(unittest.TestCase):
@@ -504,6 +709,94 @@ class PullRequestEvidenceTests(unittest.TestCase):
             f"## Validation\n\n- Tests: passed\n\n## Risk\n\n{self.block(self.HEAD)}\n"
         )
         self.assertEqual(self.details(body), ["Validation has no evidence block"])
+
+    def test_a_fenced_example_is_not_the_validation_section(self) -> None:
+        body = (
+            "## Summary\n\nPaste a block like this one:\n\n"
+            f"```markdown\n## Validation\n\n{self.block(self.HEAD)}\n```\n\n"
+            "## Validation\n\nPending.\n"
+        )
+        self.assertEqual(checks.validation_section(body).strip(), "Pending.")
+        self.assertEqual(self.details(body), ["Validation has no evidence block"])
+        tilde = body.replace("```", "~~~")
+        self.assertEqual(self.details(tilde), ["Validation has no evidence block"])
+        only_fenced = f"## Summary\n\n```markdown\n## Validation\n\n{self.block(self.HEAD)}\n```\n"
+        self.assertEqual(self.details(only_fenced), ["no Validation section"])
+
+    def test_inline_code_at_the_start_of_a_line_does_not_open_a_fence(self) -> None:
+        block = self.block(self.HEAD)
+        for span in (
+            "```retry()``` now backs off.",
+            "```pytest -q```",
+            "```js `x` is the new call.",
+        ):
+            above = f"## Summary\n\n{span}\n\n## Validation\n\n{block}\n\n## Risk\n"
+            self.assertEqual(self.details(above), [], span)
+            inside = f"## Validation\n\n{span}\n\n{block}\n\n## Risk\n"
+            self.assertEqual(self.details(inside), [], span)
+        # The fence after the span is still a fence, so what it quotes does not count.
+        quoted = (
+            f"## Summary\n\n```x``` is fixed.\n\n```\n## Validation\n{block}\n```\n"
+        )
+        self.assertEqual(self.details(quoted), ["no Validation section"])
+        # A tilde fence may carry backticks after it and is still a fence.
+        tilde = f"## Summary\n\n~~~ `x`\n## Validation\n{block}\n~~~\n"
+        self.assertEqual(self.details(tilde), ["no Validation section"])
+
+    def test_a_line_ends_at_a_line_break_and_nowhere_else(self) -> None:
+        block = self.block(self.HEAD)
+        for gap in ("\x0c", "\u2028", "\x1e", "\x85"):
+            # Not a new line, so the backticks after it open no fence.
+            body = f"## Summary\n\nSee below{gap}```\n\n## Validation\n\n{block}\n"
+            self.assertEqual(self.details(body), [], repr(gap))
+            # Not a new line, so the heading after it is not a heading.
+            run_on = f"## Summary\n\nSee below{gap}## Validation\n\n{block}\n"
+            self.assertEqual(self.details(run_on), ["no Validation section"], repr(gap))
+        for ending in ("\r\n", "\r"):
+            body = f"## Validation\n\n```text\n{block}\n```\n\n## Risk\n"
+            self.assertEqual(
+                self.details(body.replace("\n", ending)),
+                ["Validation has no evidence block"],
+                repr(ending),
+            )
+            beside = f"## Validation\n\n{block}\n\n## Risk\n"
+            self.assertEqual(
+                self.details(beside.replace("\n", ending)), [], repr(ending)
+            )
+
+    def test_evidence_on_a_last_line_with_no_line_break_is_read(self) -> None:
+        body = f"## Validation\n\n{self.block(self.HEAD)}"
+        self.assertEqual(self.details(body), [])
+
+    def test_a_fence_is_closed_by_a_run_of_its_own_kind(self) -> None:
+        block = self.block(self.HEAD)
+        for opened, other in (("```", "~~~"), ("~~~", "```")):
+            body = f"## Validation\n\n{opened}\n{other}\n{block}\n{opened}\n"
+            self.assertEqual(
+                self.details(body), ["Validation has no evidence block"], opened
+            )
+
+    def test_only_spaces_and_tabs_may_follow_the_run_that_closes_a_fence(self) -> None:
+        block = self.block(self.HEAD)
+        for tail in ("", " ", "\t", " \t "):
+            body = f"## Validation\n\n```\ncaptured output\n```{tail}\n\n{block}\n"
+            # The line break is not part of what follows the run, whichever it is.
+            for ending in ("\n", "\r\n", "\r"):
+                found = self.details(body.replace("\n", ending))
+                self.assertEqual(found, [], repr((tail, ending)))
+        # Any other character is text, a no-break space included, so the fence runs on.
+        for tail in ("\u00a0", "\u2003", "\x0c", " x"):
+            body = f"## Validation\n\n```\ncaptured output\n```{tail}\n\n{block}\n"
+            self.assertEqual(
+                self.details(body), ["Validation has no evidence block"], repr(tail)
+            )
+
+    def test_a_marker_inside_a_code_fence_is_not_evidence(self) -> None:
+        body = f"## Validation\n\n```text\n{self.block(self.HEAD)}\n```\n"
+        self.assertEqual(self.details(body), ["Validation has no evidence block"])
+        self.assertEqual(checks.evidence_blocks(body), [])
+        beside = f"## Validation\n\n```text\n2 passed\n```\n\n{self.block(self.HEAD)}\n"
+        self.assertEqual(self.details(beside), [])
 
     def test_evidence_for_another_commit_fails(self) -> None:
         body = f"## Validation\n\n{self.block(self.OTHER)}\n"

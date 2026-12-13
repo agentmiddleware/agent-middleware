@@ -147,16 +147,12 @@ def main_commits(root: Path, branch: str) -> list[dict]:
         "log",
         "--reverse",
         "--first-parent",
-        "--format=%H%x1f%P%x1f%cs%x1f%B%x1e",
+        f"--format=%H%x00%P%x00%cs%x00{checks.SIGN_OFF_TRAILERS}%x00%B%x00",
         branch,
     )
     commits = []
-    for record in out.split("\x1e"):
-        record = record.strip("\n")
-        if not record:
-            continue
-        sha, parents, date, message = record.split("\x1f", 3)
-        subject = message.strip().splitlines()[0] if message.strip() else ""
+    for sha, parents, date, trailers, message in checks.log_records(out, 5):
+        subject = message.strip().split("\n", 1)[0]
         number = PR_NUMBER.search(subject)
         commits.append(
             {
@@ -164,7 +160,7 @@ def main_commits(root: Path, branch: str) -> list[dict]:
                 "parent": parents.split()[0] if parents else None,
                 "date": date,
                 "subject": subject,
-                "signed_off": bool(checks.SIGN_OFF.search(message)),
+                "signed_off": checks.signed_off(trailers),
                 "pr": int(number.group(1)) if number else None,
             }
         )
@@ -198,7 +194,8 @@ def open_entry(root: Path, pr: dict, branch: str) -> dict | None:
     if not base:
         return None
     unsigned = checks.scan_commit_sign_off(checks.commits_in_range(root, base, head))
-    return {
+    body = pr.get("body") or ""
+    entry = {
         "kind": "open",
         "pr": pr["number"],
         "sha": head,
@@ -207,8 +204,15 @@ def open_entry(root: Path, pr: dict, branch: str) -> dict | None:
         "agent": corrections.agent_of(pr),
         "rules": measure(root, base, head),
         "unsigned_commits": len(unsigned),
-        "evidence": corrections.evidence_kind(pr.get("body") or ""),
+        "evidence": corrections.evidence_kind(body),
     }
+    if entry["evidence"] == "evidence-block":
+        # A real block can be checked the way AMW005 checks it: against the commits of
+        # the pull request, its merges of main included.
+        in_range = checks.commits_in_range(root, base, head, merges=True)
+        shas = [commit.sha for commit in in_range]
+        entry["evidence_problems"] = len(checks.scan_pr_evidence(body, shas))
+    return entry
 
 
 def fetch_heads(root: Path, shas: list[str]) -> None:
@@ -242,6 +246,8 @@ def reported(entry: dict, rule_id: str) -> bool:
     if rule_id == "AMW004":
         return entry["unsigned_commits"] > 0
     if rule_id == "AMW005":
+        if "evidence_problems" in entry:
+            return entry["evidence_problems"] > 0
         return entry["evidence"] in ("none", "prose")
     return entry["rules"][rule_id]["added"] > 0
 
@@ -274,9 +280,10 @@ def render(
         "",
         (
             "A tree rule reports a change when a file it touched holds more occurrences after the "
-            "change than before. AMW004 reports a commit with no sign off. AMW005 did not exist, so "
-            "no pull request has its evidence block; the column counts pull requests that attached "
-            "no run output of any kind. Dependabot pull requests are not checked, as in the workflow."
+            "change than before. AMW004 reports a commit with no sign off. AMW005 did not exist when "
+            "this work merged, so the column counts pull requests that attached no run output of any "
+            "kind. An open pull request that carries an evidence block is checked as the rule checks "
+            "it. Dependabot pull requests are not checked, as in the workflow."
         ),
         "",
         "## Merged work",
@@ -375,6 +382,10 @@ def render(
                         str(entry["unsigned_commits"])
                         if entry["unsigned_commits"]
                         else ""
+                    )
+                elif rule_id == "AMW005" and "evidence_problems" in entry:
+                    cells.append(
+                        "evidence not accepted" if reported(entry, rule_id) else ""
                     )
                 elif rule_id == "AMW005":
                     cells.append("no output" if reported(entry, rule_id) else "")

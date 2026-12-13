@@ -125,6 +125,30 @@ class HistoryTests(HistoryCase):
             ],
         )
 
+    def test_a_sign_off_above_the_trailer_block_is_not_a_sign_off(self) -> None:
+        self.write("docs/e.md", "text\n")
+        fourth = self.commit(
+            "Squashed (#14)\n\nSigned-off-by: Test <test@example.com>\n\n---------\n\n"
+            "Co-authored-by: Other <other@example.com>"
+        )
+        last = retro.main_commits(self.root, "main")[-1]
+        self.assertEqual(
+            (last["sha"], last["pr"], last["signed_off"], last["subject"]),
+            (fourth, 14, False, "Squashed (#14)"),
+        )
+
+    def test_a_control_byte_in_a_message_does_not_split_the_commit(self) -> None:
+        self.write("docs/f.md", "text\n")
+        odd = self.commit(
+            "Add a page \x1e with \x1f bytes (#14)\n\n"
+            "Signed-off-by: Test <test@example.com>"
+        )
+        commits = retro.main_commits(self.root, "main")
+        self.assertEqual(
+            [c["sha"] for c in commits], [self.first, self.second, self.third, odd]
+        )
+        self.assertEqual((commits[-1]["signed_off"], commits[-1]["pr"]), (True, 14))
+
     def test_an_open_pull_request_is_measured_from_where_it_left_main(self) -> None:
         self.git("checkout", "-q", "-b", "codex/more", self.second)
         self.write("docs/d.md", f"new {EM} text\n")
@@ -149,8 +173,102 @@ class HistoryTests(HistoryCase):
             (entry["agent"], entry["unsigned_commits"], entry["evidence"]),
             ("codex", 1, "prose"),
         )
+        self.assertNotIn("evidence_problems", entry)
         gone = dict(pr, commits={"nodes": [{"commit": {"oid": "f" * 40}}]})
         self.assertIsNone(retro.open_entry(self.root, gone, "main"))
+
+    def test_an_evidence_block_on_an_open_pull_request_is_checked_for_real(
+        self,
+    ) -> None:
+        self.git("checkout", "-q", "-b", "codex/more", self.second)
+        self.write("docs/d.md", "new text\n")
+        head = self.commit("Add a page")
+
+        def entry_for(marker: str) -> dict:
+            pr = {
+                "number": 20,
+                "title": "Add a page",
+                "state": "OPEN",
+                "headRefName": "codex/more",
+                "createdAt": "2026-12-01T00:00:00Z",
+                "body": f"## Validation\n\n{marker}\n",
+                "labels": {"nodes": []},
+                "commits": {"nodes": [{"commit": {"oid": head}}]},
+            }
+            entry = retro.open_entry(self.root, pr, "main")
+            assert entry is not None
+            return entry
+
+        passed = entry_for(f"<!-- amw-evidence commit={head} exit=0 tree=clean -->")
+        self.assertEqual(
+            (passed["evidence"], passed["evidence_problems"]), ("evidence-block", 0)
+        )
+        self.assertFalse(retro.reported(passed, "AMW005"))
+        failed = entry_for(f"<!-- amw-evidence commit={head} exit=1 tree=clean -->")
+        self.assertEqual(
+            (failed["evidence"], failed["evidence_problems"]), ("evidence-block", 1)
+        )
+        self.assertTrue(retro.reported(failed, "AMW005"))
+        other = entry_for(
+            f"<!-- amw-evidence commit={self.first} exit=0 tree=clean -->"
+        )
+        self.assertEqual(other["evidence_problems"], 1)
+        self.assertTrue(retro.reported(other, "AMW005"))
+
+    def test_evidence_for_an_earlier_commit_of_the_pull_request_is_accepted(
+        self,
+    ) -> None:
+        self.git("checkout", "-q", "-b", "codex/more", self.second)
+        self.write("docs/d.md", "new text\n")
+        earlier = self.commit("Add a page")
+        self.write("docs/e.md", "more text\n")
+        head = self.commit("Add another page")
+        pr = {
+            "number": 20,
+            "title": "Add two pages",
+            "state": "OPEN",
+            "headRefName": "codex/more",
+            "createdAt": "2026-12-01T00:00:00Z",
+            "body": (
+                "## Validation\n\n"
+                f"<!-- amw-evidence commit={earlier} exit=0 tree=clean -->\n"
+            ),
+            "labels": {"nodes": []},
+            "commits": {"nodes": [{"commit": {"oid": head}}]},
+        }
+        entry = retro.open_entry(self.root, pr, "main")
+        assert entry is not None
+        self.assertEqual(entry["evidence_problems"], 0)
+        self.assertFalse(retro.reported(entry, "AMW005"))
+
+    def test_evidence_taken_on_a_merge_of_main_belongs_to_the_pull_request(
+        self,
+    ) -> None:
+        self.git("checkout", "-q", "-b", "codex/more", self.second)
+        self.write("docs/d.md", "new text\n")
+        self.commit("Add a page")
+        self.git("merge", "-q", "--no-ff", "main", "-m", "Merge main")
+        merge = self.git("rev-parse", "HEAD").strip()
+        pr = {
+            "number": 20,
+            "title": "Add a page",
+            "state": "OPEN",
+            "headRefName": "codex/more",
+            "createdAt": "2026-12-01T00:00:00Z",
+            "body": (
+                "## Validation\n\n"
+                f"<!-- amw-evidence commit={merge} exit=0 tree=clean -->\n"
+            ),
+            "labels": {"nodes": []},
+            "commits": {"nodes": [{"commit": {"oid": merge}}]},
+        }
+        entry = retro.open_entry(self.root, pr, "main")
+        assert entry is not None
+        self.assertEqual(
+            (entry["evidence"], entry["evidence_problems"]), ("evidence-block", 0)
+        )
+        # The merge itself is nobody's to sign off, so only the one commit counts.
+        self.assertEqual(entry["unsigned_commits"], 1)
 
     def test_the_saved_report_names_an_open_pull_request_it_could_not_read(
         self,
@@ -221,6 +339,14 @@ class ReportTests(unittest.TestCase):
             [rule for rule in sorted(checks.RULES) if retro.reported(dirty, rule)],
             ["AMW003", "AMW004", "AMW005"],
         )
+
+    def test_a_checked_evidence_block_decides_over_the_kind_of_evidence(self) -> None:
+        failed = self.entry(kind="open", evidence="evidence-block", evidence_problems=1)
+        self.assertTrue(retro.reported(failed, "AMW005"))
+        passed = self.entry(kind="open", evidence="evidence-block", evidence_problems=0)
+        self.assertFalse(retro.reported(passed, "AMW005"))
+        text = retro.render([self.entry(), failed], "origin/main", "2026-12-12")
+        self.assertIn("| #12 | claude |  |  |  |  | evidence not accepted |", text)
 
     def test_dependabot_is_not_checked(self) -> None:
         bot = self.entry(agent="dependabot", unsigned_commits=1, evidence="none")

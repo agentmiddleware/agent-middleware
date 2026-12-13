@@ -45,9 +45,11 @@ def tree_state() -> tuple[str, list[str]]:
 
     A status line is two status letters, a space, then the path. The first letter is a
     space for a file that is modified but not staged, so the output is not stripped.
+    Untracked files are asked for by name: a checkout can be set to leave them out.
     """
     sha = git("rev-parse", "HEAD").strip()
-    changed = [line[3:] for line in git("status", "--porcelain").splitlines() if line]
+    status = git("status", "--porcelain", "--untracked-files=normal")
+    changed = [line[3:] for line in status.splitlines() if line]
     return sha, changed
 
 

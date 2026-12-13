@@ -36,6 +36,8 @@ from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import NamedTuple
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BASELINE_PATH = "docs/correction-loop/baseline.json"
@@ -56,11 +58,20 @@ class Rule:
 
 @dataclass(frozen=True)
 class Finding:
+    """One thing to fix. `count` is above 1 when a finding stands for several."""
+
     rule: str
     path: str
     line: int
     col: int
     detail: str
+    count: int = 1
+
+
+class Commit(NamedTuple):
+    sha: str
+    message: str
+    signed_off: bool
 
 
 RULES: dict[str, Rule] = {
@@ -169,12 +180,24 @@ WORKAROUND = re.compile(
     re.IGNORECASE,
 )
 FENCE_LINE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+# A line of Markdown ends at a line feed, a carriage return, or the two together.
+# str.splitlines() also breaks at form feeds and other separators, which do not
+# end a line on GitHub.
+LINE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+")
 HASH_COMMENT = re.compile(r"(?:^|\s)#(?!!)(.*)$")
 
 HTML_DASH_ENTITY = re.compile(
     r"&(?:mdash|ndash|#0*821[12]|#x0*201[34]);", re.IGNORECASE
 )
-SIGN_OFF = re.compile(r"^Signed-off-by: .+ <.+>$", re.MULTILINE)
+# Git reads the Signed-off-by trailers of a commit; this is what one must hold.
+SIGN_OFF = re.compile(r".+ <.+>")
+TRAILER_GAP = "\x1d"
+SIGN_OFF_TRAILERS = "%(trailers:key=Signed-off-by,valueonly,separator=%x1d)"
+SIGN_OFF_LINE = re.compile(r"^Signed-off-by: .+ <.+>$", re.MULTILINE)
+SIGN_OFF_MISPLACED = (
+    "it has a Signed-off-by line, but not in the trailer block that ends the "
+    "message, so git does not read it as a trailer"
+)
 EVIDENCE = re.compile(
     r"<!--\s*amw-evidence\s+commit=([0-9a-f]{7,40})\s+exit=(\d+)(?:\s+tree=(clean|dirty))?\s*-->"
 )
@@ -463,69 +486,132 @@ def git(root: Path, *args: str) -> str:
     ).stdout
 
 
+def signed_off(trailers: str) -> bool:
+    """Say whether the Signed-off-by trailers git found name a person and an address.
+
+    `trailers` is what the SIGN_OFF_TRAILERS format prints for one commit. Git reads
+    trailers from the last paragraph of a message and nowhere else. A Signed-off-by
+    line higher up is not one: `git commit -s` never puts it there.
+    """
+    return any(
+        SIGN_OFF.fullmatch(value.strip()) for value in trailers.split(TRAILER_GAP)
+    )
+
+
+def log_records(out: str, fields: int) -> list[list[str]]:
+    """Split `git log` output whose format ends every field with %x00.
+
+    A commit message can hold any byte but that one, so no message can be taken for
+    the end of a field. Git starts each commit after the first on a new line.
+    """
+    parts = out.split("\0")[:-1]
+    if len(parts) % fields:
+        raise ValueError(f"git log printed {len(parts)} fields, not rows of {fields}")
+    return [
+        [parts[start].lstrip("\n"), *parts[start + 1 : start + fields]]
+        for start in range(0, len(parts), fields)
+    ]
+
+
+def commit_log(root: Path, *revisions: str) -> list[Commit]:
+    """Return the commits `git log` lists for the given revisions and options."""
+    out = git(root, "log", f"--format=%H%x00{SIGN_OFF_TRAILERS}%x00%B%x00", *revisions)
+    return [
+        Commit(sha, message.rstrip("\n"), signed_off(trailers))
+        for sha, trailers, message in log_records(out, 3)
+    ]
+
+
 def commits_in_range(
     root: Path, base: str, head: str = "HEAD", merges: bool = False
-) -> list[tuple[str, str]]:
-    """Return (sha, message) for the commits in base..head.
+) -> list[Commit]:
+    """Return the commits in base..head.
 
     Merge commits are left out unless asked for. Nobody signs off a merge of the base
     branch, but run evidence taken on one still belongs to the pull request.
     """
     only = [] if merges else ["--no-merges"]
-    out = git(root, "log", *only, "--format=%H%x1f%B%x1e", f"{base}..{head}")
-    commits = []
-    for record in out.split("\x1e"):
-        record = record.strip("\n")
-        if record:
-            sha, _, message = record.partition("\x1f")
-            commits.append((sha, message))
-    return commits
+    return commit_log(root, *only, f"{base}..{head}")
 
 
-def scan_commit_sign_off(commits: list[tuple[str, str]]) -> list[Finding]:
+def scan_commit_sign_off(commits: list[Commit]) -> list[Finding]:
     findings = []
-    for sha, message in commits:
-        if not SIGN_OFF.search(message):
-            subject = message.strip().splitlines()[0] if message.strip() else ""
-            findings.append(Finding("AMW004", sha[:12], 0, 0, subject[:80]))
+    for commit in commits:
+        if not commit.signed_off:
+            message = commit.message.strip()
+            detail = message.split("\n", 1)[0][:80]
+            if SIGN_OFF_LINE.search(message):
+                detail += "; " + SIGN_OFF_MISPLACED
+            findings.append(Finding("AMW004", commit.sha[:12], 0, 0, detail))
     return findings
+
+
+def fenced(text: str, start: int = 0) -> Iterable[tuple[str, bool]]:
+    """Yield each line from `start` on and whether it belongs to a code fence.
+
+    The two fence lines belong to the fence. A fence that is never closed runs to the
+    end of the text, as it does when the text is rendered.
+    """
+    fence = ""
+    for found in LINE.finditer(text, start):
+        line = found.group()
+        marker = FENCE_LINE.match(line)
+        if not fence:
+            # Backticks after an opening run of backticks make the line inline code.
+            opens = marker and not (
+                "`" in marker.group(2) and marker.group(1)[0] == "`"
+            )
+            fence = marker.group(1) if opens else ""
+            yield line, bool(fence)
+            continue
+        yield line, True
+        if marker:
+            run, rest = marker.groups()
+            # Only spaces and tabs may follow the run that closes a fence.
+            closes = run[0] == fence[0] and len(run) >= len(fence)
+            if closes and not rest.strip(" \t\r\n"):
+                fence = ""
 
 
 def validation_section(body: str) -> str:
     """Return the text under the first Validation or Verification heading.
 
     The section runs to the next heading of the same level or a higher one. A deeper
-    heading belongs to it. So does everything inside a code fence, where a line of
-    captured output may start with a hash sign.
+    heading belongs to it. Nothing inside a code fence is a heading: a line of captured
+    output may start with a hash sign, and an example may show this very heading.
     """
     heading = re.compile(
-        r"^(#{1,3})[ \t]*(?:Validation|Verification|How verified|Test plan|Tests)\b[^\n]*\n",
-        re.IGNORECASE | re.MULTILINE,
+        r"(#{1,3})[ \t]*(?:Validation|Verification|How verified|Test plan|Tests)\b",
+        re.IGNORECASE,
     )
-    match = heading.search(body)
-    if not match:
-        return ""
-    closing = re.compile(rf"#{{1,{len(match.group(1))}}}[ \t]+\S")
+    closing: re.Pattern[str] | None = None
     kept: list[str] = []
-    fence = ""
-    for line in body[match.end() :].splitlines(keepends=True):
-        marker = FENCE_LINE.match(line)
-        if marker and not fence:
-            fence = marker.group(1)
-        elif marker and fence:
-            run, rest = marker.groups()
-            if run[0] == fence[0] and len(run) >= len(fence) and not rest.strip():
-                fence = ""
-        elif not fence and closing.match(line):
+    for line, in_fence in fenced(body):
+        if closing is None:
+            match = None if in_fence else heading.match(line)
+            if match:
+                closing = re.compile(rf"#{{1,{len(match.group(1))}}}[ \t]+\S")
+            continue
+        if not in_fence and closing.match(line):
             break
         kept.append(line)
     return "".join(kept)
 
 
+def evidence_blocks(section: str) -> list[tuple[str, str, str]]:
+    """Return (commit, exit code, tree) for each evidence marker outside a code fence.
+
+    `evidence.py` prints the marker above the fence that holds the output. A marker
+    inside a fence is an example or captured output, not a run.
+    """
+    plain = "".join(line for line, in_fence in fenced(section) if not in_fence)
+    return EVIDENCE.findall(plain)
+
+
 def scan_pr_evidence(body: str, pr_commits: list[str]) -> list[Finding]:
     """Check that the body carries an evidence block for a commit in the pull request."""
     section = validation_section(body)
-    blocks = EVIDENCE.findall(section)
+    blocks = evidence_blocks(section)
     if not section.strip():
         return [Finding("AMW005", "pull request body", 0, 0, "no Validation section")]
     if not blocks:
@@ -580,6 +666,12 @@ def load_baseline(root: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+# What shows the lines a branch added to a file, whatever its base has done since.
+# Asked for one path only, git shows a renamed file whole.
+BRANCH_DIFF = "git diff --merge-base <base> -- <file>"
+RENAMED_DIFF = "git diff --merge-base -M <base> -- <old path> <file>"
+
+
 def count_by_file(findings: list[Finding]) -> dict[str, int]:
     return dict(sorted(Counter(finding.path for finding in findings).items()))
 
@@ -608,14 +700,72 @@ def follow_renames(allowed: dict[str, int], renamed: dict[str, str]) -> dict[str
 
 
 def over_baseline(findings: list[Finding], allowed: dict[str, int]) -> list[Finding]:
-    """Keep the findings of files that hold more occurrences than their baseline."""
+    """Keep what each file holds beyond its baseline.
+
+    A file with no baseline is new to the rule, so each occurrence in it is new and is
+    reported where it stands. A file with a baseline also holds the old occurrences, and
+    the baseline counts them without recording their lines. Such a file gets one finding
+    that says how far over its baseline it is. That is a count of the whole file: it
+    does not say which change added the occurrences.
+    """
     counts = Counter(finding.path for finding in findings)
-    return [f for f in findings if counts[f.path] > allowed.get(f.path, 0)]
+    kept: list[Finding] = []
+    summed: set[str] = set()
+    for finding in findings:
+        here, known = counts[finding.path], allowed.get(finding.path, 0)
+        if here <= known:
+            continue
+        if not known:
+            kept.append(finding)
+        elif finding.path not in summed:
+            summed.add(finding.path)
+            over = here - known
+            detail = f"{here} here, {known} in the baseline: {over} over"
+            kept.append(Finding(finding.rule, finding.path, 0, 0, detail, over))
+    return kept
+
+
+def total(findings: list[Finding]) -> int:
+    return sum(finding.count for finding in findings)
 
 
 def run_tree_rules(root: Path, rule_ids: list[str]) -> dict[str, list[Finding]]:
     files = tracked_files(root)
     return {rule_id: TREE_SCANNERS[rule_id](root, files) for rule_id in rule_ids}
+
+
+def run_tree_rules_at(
+    root: Path, revision: str, rule_ids: list[str]
+) -> dict[str, list[Finding]]:
+    """Run the tree rules on the files of one commit instead of on the checkout.
+
+    The commit is written out to a scratch folder through an index of its own, so
+    edits, staged changes and untracked files in the checkout play no part in the
+    result. Git writes the files the way a checkout would: attributes and filters set
+    for this clone apply, and a symbolic link is read through, as in a working tree.
+    """
+    with TemporaryDirectory() as temp:
+        scratch = Path(temp) / "tree"
+        env = {**os.environ, "GIT_INDEX_FILE": str(Path(temp) / "index")}
+        for command in (
+            ("read-tree", revision),
+            ("checkout-index", "--all", f"--prefix={scratch}{os.sep}"),
+        ):
+            subprocess.run(
+                ["git", "-C", str(root), *command],
+                capture_output=True,
+                check=True,
+                env=env,
+            )
+        listed = subprocess.run(
+            ["git", "-C", str(root), "ls-tree", "-r", "-z", "--name-only", revision],
+            capture_output=True,
+            check=True,
+        ).stdout.decode("utf-8", "surrogateescape")
+        files = sorted(
+            path for path in listed.split("\0") if path and (scratch / path).is_file()
+        )
+        return {rule_id: TREE_SCANNERS[rule_id](scratch, files) for rule_id in rule_ids}
 
 
 def write_baseline(
@@ -665,6 +815,11 @@ def format_finding(finding: Finding, github: bool) -> str:
             f"::warning file={finding.path},line={finding.line},{title}::"
             f"{rule.problem} ({finding.detail}) {rule.fix}"
         )
+    if rule.kind == "tree":
+        return (
+            f"::warning file={finding.path},{title}::"
+            f"{rule.problem} ({finding.detail}) {rule.fix}"
+        )
     return f"::warning {title}::{text} {rule.fix}"
 
 
@@ -674,8 +829,16 @@ def report(rule_id: str, findings: list[Finding], github: bool, out) -> None:
     rule = RULES[rule_id]
     for finding in findings:
         print(format_finding(finding, github), file=out)
-    print(f"\n{rule.id} {rule.name}: {len(findings)} to fix.", file=out)
+    print(f"\n{rule.id} {rule.name}: {total(findings)} to fix.", file=out)
     print(f"  Why: {rule.problem}", file=out)
+    if rule.kind == "tree" and any(finding.line == 0 for finding in findings):
+        print(
+            "  Where: a file with a baseline is counted as a whole, so no lines are "
+            "listed and the count does not say which change went over. To see what "
+            f"your branch added, run: {BRANCH_DIFF} (for a file the branch renamed: "
+            f"{RENAMED_DIFF})",
+            file=out,
+        )
     print(f"  Fix: {rule.fix}\n", file=out)
 
 
@@ -740,7 +903,7 @@ def main(argv: list[str] | None = None) -> int:
         allowed = follow_renames(baseline.get(rule_id, {}), renamed)
         new = over_baseline(results[rule_id], allowed)
         report(rule_id, new, args.github, sys.stdout)
-        failures += len(new)
+        failures += total(new)
 
     if "AMW004" in selected and args.base:
         unsigned = scan_commit_sign_off(commits_in_range(root, args.base, args.head))
@@ -750,7 +913,7 @@ def main(argv: list[str] | None = None) -> int:
     if "AMW005" in selected and args.pr_body_file and args.base:
         body = args.pr_body_file.read_text(encoding="utf-8")
         in_range = commits_in_range(root, args.base, args.head, merges=True)
-        shas = [sha for sha, _ in in_range]
+        shas = [commit.sha for commit in in_range]
         missing = scan_pr_evidence(body, shas)
         report("AMW005", missing, args.github, sys.stdout)
         failures += len(missing)

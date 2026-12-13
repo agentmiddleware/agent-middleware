@@ -21,7 +21,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 OPENAPI_PATH = "gateway/docs/openapi.json"
 SERVER_PATH = "server.json"
 MAP_PATH = "docs/correction-loop/feature-map.md"
-METHODS = ("get", "post", "put", "patch", "delete", "head", "options")
+METHODS = ("get", "post", "put", "patch", "delete", "head", "options", "trace")
 UNTAGGED = "Untagged"
 
 

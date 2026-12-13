@@ -68,6 +68,18 @@
 
   function build() {
     if (document.getElementById("amw-a11y-panel")) return;
+    // The native disclosure is usable without scripts. Default it to open
+    // only when the sidebar sits alongside the article, not above it.
+    var docsIndex = document.querySelector(".docs-sidebar details");
+    if (docsIndex && window.matchMedia) {
+      var stacked = window.matchMedia("(max-width: 760px)");
+      function updateIndex() {
+        docsIndex.open = !stacked.matches;
+      }
+      updateIndex();
+      if (stacked.addEventListener) stacked.addEventListener("change", updateIndex);
+    }
+
     var toggle = document.createElement("button");
     toggle.type = "button";
     toggle.className = "amw-a11y-toggle";

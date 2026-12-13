@@ -465,6 +465,40 @@ class HumanApprovalService:
             await session.commit()
             return cast(Any, result).rowcount == 1
 
+    async def preview_approval(
+        self,
+        *,
+        wallet_id: str,
+        permit_id: str,
+        tool_name: str,
+        idempotency_key: str,
+        arguments: dict[str, Any],
+        estimated_credits: Any,
+    ) -> str | None:
+        """Read the exact invoke's approval without creating, updating or spending it."""
+        available, reason = human_approval_available()
+        if not available:
+            raise HumanApprovalError(reason or "human_approval_not_configured")
+        model = await self._load(
+            wallet_id=wallet_id,
+            permit_id=permit_id,
+            tool_name=tool_name,
+            idempotency_key=idempotency_key,
+        )
+        if model is None:
+            return None
+        self._reauthorize(
+            model,
+            req_hash=invoke_request_hash(tool_name, arguments, estimated_credits),
+            production_like=is_production_like_environment(get_settings().ENVIRONMENT),
+        )
+        # _load returns a detached row. A read may poll Sentinel for an
+        # outstanding decision, but only invoke persists and consumes it.
+        check = await self._refresh(model, persist=False)
+        if check.status == APPROVAL_STATUS_APPROVED and utc_now() >= check.expires_at:
+            return APPROVAL_STATUS_EXPIRED
+        return check.status
+
     async def ensure_approval(
         self,
         *,
@@ -684,7 +718,9 @@ class HumanApprovalService:
         model.sentinel_action_id = str(action_id)
         return payload
 
-    async def _refresh(self, model: HumanApprovalModel) -> ApprovalCheck:
+    async def _refresh(
+        self, model: HumanApprovalModel, *, persist: bool = True
+    ) -> ApprovalCheck:
         """Re-evaluate a stored approval: local expiry first, then Sentinel."""
         if model.status != APPROVAL_STATUS_PENDING:
             return self._check(model)
@@ -693,7 +729,8 @@ class HumanApprovalService:
             # Sentinel never expires approvals server-side, so enforce the
             # window locally before spending a poll. Conditional update won't
             # clobber a concurrently-approved/consumed row.
-            await self._expire_if_stale(model)
+            if persist:
+                await self._expire_if_stale(model)
             model.status = APPROVAL_STATUS_EXPIRED
             model.reason = "approval_window_elapsed"
             return self._check(model)
@@ -710,7 +747,7 @@ class HumanApprovalService:
             raise HumanApprovalUnavailableError() from exc
 
         self._apply_decision(model, payload)
-        if model.status != APPROVAL_STATUS_PENDING:
+        if persist and model.status != APPROVAL_STATUS_PENDING:
             # Record the decision with a conditional update guarded on
             # status='pending'. A blind write would rewrite every column and
             # could revive a row a concurrent retry already advanced to

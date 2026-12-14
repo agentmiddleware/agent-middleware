@@ -13,6 +13,7 @@ import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -32,6 +33,7 @@ REFUSAL = {
         "docs": "/docs",
     }
 }
+RELEASE_SHA = "106835ec0ff107411481ac73aefb688f06dacb0c"
 AGENT_FIRST = {"start_here": "/.well-known/agent.json"}
 
 pytestmark = pytest.mark.skipif(
@@ -40,31 +42,59 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _handler(production_like, catalog_status, requests):
+def _handler(production_like, catalog_status, requests, overrides):
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
-            path = self.path.split("?", 1)[0]
+            # A proxy receives an absolute URL. An origin receives a path.
+            path = urlsplit(self.path).path
             requests.append((path, self.headers.get("X-API-Key")))
             status = 200
             if path == "/health/dependencies":
                 body = {
                     "status": "healthy",
                     "version": "1.3.0",
+                    "commit_sha": RELEASE_SHA,
+                    "build_provenance": "stamped",
                     "unhealthy": [],
+                    "runtime_degradation": {"degraded": False},
+                    "dependencies": {
+                        name: {"status": "up"}
+                        for name in ("postgres", "signing_key", "redis", "upstream_mcp")
+                    },
                     "enable_proof_surfaces": False,
                 }
                 if production_like != "absent":
                     body["production_like"] = production_like
+                body["diagnostic"] = "private-diagnostic"
+            elif path == "/health/ready":
+                body = {
+                    "status": "ready",
+                    "checks": {
+                        "database": {"status": "up"},
+                        "signing_key": {"status": "up"},
+                        "state_store": {"status": "up"},
+                        "mqtt": {"status": "not_used"},
+                    },
+                }
             elif path in CATALOGS:
                 status = catalog_status
                 body = REFUSAL if status == 401 else {"agent_first": AGENT_FIRST}
             elif path == "/.well-known/agent.json":
                 body = {"agent_first": AGENT_FIRST}
-            elif path in {"/health", "/openapi.json", "/llm.txt"}:
+            elif path == "/health":
+                body = {
+                    "commit_sha": RELEASE_SHA,
+                    "build_provenance": "stamped",
+                    "status": "healthy",
+                }
+            elif path in {"/openapi.json", "/llm.txt"}:
                 body = {}
             else:
                 status, body = 404, {"detail": "Not Found"}
-            payload = json.dumps(body).encode()
+            if path in overrides:
+                status, changes = overrides[path]
+                body = body | changes if isinstance(changes, dict) else changes
+            payload = body if isinstance(body, bytes) else json.dumps(body).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
@@ -81,12 +111,15 @@ def _handler(production_like, catalog_status, requests):
 def stand_in():
     servers = []
 
-    def start(*, production_like, catalog_status):
+    def start(*, production_like, catalog_status, overrides=None):
         requests = []
         server = ThreadingHTTPServer(
-            ("127.0.0.1", 0), _handler(production_like, catalog_status, requests)
+            ("127.0.0.1", 0),
+            _handler(production_like, catalog_status, requests, overrides or {}),
         )
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+        ).start()
         servers.append(server)
         return f"http://127.0.0.1:{server.server_address[1]}", requests
 
@@ -96,13 +129,15 @@ def stand_in():
         server.server_close()
 
 
-def _run(api_url):
+def _run(api_url, **extra_env):
     env = {
         key: value
         for key, value in os.environ.items()
         if key.lower() not in {"http_proxy", "https_proxy", "all_proxy"}
     }
     env.update(API_URL=api_url, NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
+    env.pop("AMW_EXPECTED_COMMIT", None)
+    env.update(extra_env)
     return subprocess.run(
         ["bash", str(SCRIPT)],
         env=env,
@@ -123,9 +158,58 @@ def test_production_like_service_passes_with_locked_catalogs(stand_in):
         assert f"  401  {name}  {path}" in result.stdout
     assert "SKIP" in result.stdout
     assert "/v1/discover requires an API key" in result.stdout
+    assert "private-diagnostic" not in result.stdout + result.stderr
+    assert [path for path, _ in requests].count("/health/ready") == 1
     # One status probe per catalog and no anonymous body read of discovery.
     assert [path for path, _ in requests].count("/v1/discover") == 1
     assert all(api_key is None for _, api_key in requests)
+
+
+@pytest.mark.parametrize(
+    ("path", "status", "changes"),
+    [
+        ("/health/dependencies", 503, {}),
+        ("/health/dependencies", 302, {}),
+        ("/health/dependencies", 200, b"private-diagnostic"),
+        ("/health/dependencies", 200, {"status": "degraded"}),
+        ("/health/dependencies", 200, {"status": None}),
+        ("/health/dependencies", 200, {"dependencies": {}}),
+        ("/health/dependencies", 200, {"runtime_degradation": {}}),
+        ("/health/dependencies", 200, {"unhealthy": ["postgres"]}),
+        ("/health/dependencies", 200, {"runtime_degradation": {"degraded": True}}),
+        (
+            "/health/dependencies",
+            200,
+            {"dependencies": {"postgres": {"status": "down"}}},
+        ),
+        ("/health/ready", 503, {}),
+        ("/health/ready", 200, b"private-diagnostic"),
+        ("/health/ready", 200, []),
+        ("/health/ready", 200, {"status": "not_ready"}),
+        ("/health/ready", 200, {"checks": {}}),
+        ("/health/ready", 200, {"checks": {"signing_key": {"status": "down"}}}),
+    ],
+)
+def test_production_health_fails_closed(stand_in, path, status, changes):
+    api_url, _ = stand_in(
+        production_like=True,
+        catalog_status=401,
+        overrides={path: (status, changes)},
+    )
+
+    result = _run(api_url)
+
+    assert result.returncode == 1
+    assert path in result.stdout
+    assert "private-diagnostic" not in result.stdout + result.stderr
+
+
+def test_preflight_rejects_embedded_credentials_without_disclosure(stand_in):
+    api_url, requests = stand_in(production_like=True, catalog_status=401)
+    result = _run(api_url.replace("://", "://user:private-diagnostic@"))
+    assert result.returncode == 1
+    assert "private-diagnostic" not in result.stdout + result.stderr
+    assert requests == []
 
 
 def test_production_like_service_fails_when_a_catalog_is_public(stand_in):
@@ -138,8 +222,13 @@ def test_production_like_service_fails_when_a_catalog_is_public(stand_in):
         assert f"200 (expected 401)  {name}  {path}" in result.stdout
 
 
-def test_local_service_keeps_public_catalogs_and_agent_first_check(stand_in):
-    api_url, _ = stand_in(production_like=False, catalog_status=200)
+@pytest.mark.parametrize("status", ["healthy", "degraded"])
+def test_local_service_keeps_public_catalogs_and_agent_first_check(stand_in, status):
+    api_url, requests = stand_in(
+        production_like=False,
+        catalog_status=200,
+        overrides={"/health/dependencies": (200, {"status": status})},
+    )
 
     result = _run(api_url)
 
@@ -147,6 +236,8 @@ def test_local_service_keeps_public_catalogs_and_agent_first_check(stand_in):
     for path, name in CATALOGS.items():
         assert f"  200  {name}  {path}" in result.stdout
     assert "agree on agent_first" in result.stdout
+    assert ("Warning" in result.stdout) is (status == "degraded")
+    assert all(path != "/health/ready" for path, _ in requests)
 
 
 def test_local_service_fails_when_catalogs_are_locked(stand_in):
@@ -158,6 +249,17 @@ def test_local_service_fails_when_catalogs_are_locked(stand_in):
     assert "401 (expected 200)  Discover index  /v1/discover" in result.stdout
 
 
+def test_local_service_fails_on_mismatched_agent_first(stand_in):
+    api_url, _ = stand_in(
+        production_like=False,
+        catalog_status=200,
+        overrides={"/v1/discover": (200, {"agent_first": {}})},
+    )
+    result = _run(api_url)
+    assert result.returncode == 1
+    assert "could not verify agent_first" in result.stdout
+
+
 @pytest.mark.parametrize("production_like", ["absent", None, "true"])
 def test_unreadable_production_posture_fails(stand_in, production_like):
     api_url, _ = stand_in(production_like=production_like, catalog_status=401)
@@ -166,6 +268,20 @@ def test_unreadable_production_posture_fails(stand_in, production_like):
 
     assert result.returncode == 1
     assert "does not report production_like as true or false" in result.stdout
+
+
+@pytest.mark.parametrize("production_like", [True, False])
+def test_non_loopback_uses_configured_proxy(stand_in, production_like):
+    proxy_url, requests = stand_in(
+        production_like=production_like, catalog_status=401 if production_like else 200
+    )
+    result = _run("http://amw.invalid", http_proxy=proxy_url)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    paths = [path for path, _ in requests]
+    assert paths.count("/health/dependencies") == 1
+    assert paths.count("/health/ready") == int(production_like)
+    assert paths.count("/v1/discover") == (1 if production_like else 2)
 
 
 def test_preflight_ignores_ambient_proxy(stand_in):
@@ -230,3 +346,23 @@ def test_preflight_ignores_ambient_proxy(stand_in):
     assert proxy_hits == []
     assert any(path == "/health/dependencies" for path, _key in origin_requests)
     assert "agree on agent_first" in result.stdout
+
+
+@pytest.mark.parametrize("path", ["/health", "/health/dependencies"])
+@pytest.mark.parametrize(
+    "fields", [{"commit_sha": "different"}, {"build_provenance": "unknown"}]
+)
+def test_release_checks_both_stamps(stand_in, path, fields):
+    url, _ = stand_in(
+        production_like=True, catalog_status=401, overrides={path: (200, fields)}
+    )
+    assert _run(url, AMW_EXPECTED_COMMIT=RELEASE_SHA).returncode == 1
+
+
+def test_release_requires_production_like_and_full_revision(stand_in):
+    url, _ = stand_in(production_like=True, catalog_status=401)
+    assert _run(url, AMW_EXPECTED_COMMIT=RELEASE_SHA).returncode == 0
+    assert _run(url, AMW_EXPECTED_COMMIT="").returncode == 1
+    assert _run(url, AMW_EXPECTED_COMMIT=RELEASE_SHA[:7]).returncode == 1
+    local, _ = stand_in(production_like=False, catalog_status=200)
+    assert _run(local, AMW_EXPECTED_COMMIT=RELEASE_SHA).returncode == 1

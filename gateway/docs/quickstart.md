@@ -409,8 +409,12 @@ Everything above used raw JSON-RPC so you could see each moving part. The
 same server also speaks standard MCP (Streamable HTTP, official SDK) at
 `POST $API_URL/mcp` — point MCP Inspector or any standards-compliant client
 at it with your `X-API-Key` header. Standard clients cannot send permit
-context, so the server mints a bounded, single-tool, short-lived permit per
-call from your wallet; pass an `Idempotency-Key` header (or the
+context. This quickstart process sets
+`MCP_AUTO_MINT_SELF_ISSUED_PERMIT=true`, so the server mints a bounded,
+single-tool, short-lived permit per call from your wallet. A gateway that
+leaves that flag off (the default) refuses the call with
+`self_issued_permit_auto_mint_disabled` until you pass a `permit_id` or opt
+in. Pass an `Idempotency-Key` header (or the
 `io.agentmiddleware/idempotency_key` entry in `params._meta`) to make retries
 safe. The key must be a non-blank string of at most 128 characters; a key
 that is present but unusable is refused before anything is minted or charged,

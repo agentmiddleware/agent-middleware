@@ -60,7 +60,7 @@
   });
 
   const loader = document.createElement("script");
-  loader.src = "/posthog.js?v=posthog-2";
+  loader.src = "/posthog.js";
   loader.async = true;
   loader.onerror = function () {
     queue.length = 0;

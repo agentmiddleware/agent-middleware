@@ -31,7 +31,7 @@ ENV PYTHONUNBUFFERED=1 \
 
 # Install system dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    gcc \
+    gcc openssl \
     && rm -rf /var/lib/apt/lists/*
 
 # Install Python dependencies, then the in-repo SDK those imports require.

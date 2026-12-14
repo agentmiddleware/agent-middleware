@@ -568,6 +568,7 @@ async def _start_worker(
     )
     if action_mode:
         environment["ENABLE_STANDARD_MCP_ENDPOINT"] = "true"
+        environment["MCP_AUTO_MINT_SELF_ISSUED_PERMIT"] = "true"
     try:
         process = subprocess.Popen(
             [

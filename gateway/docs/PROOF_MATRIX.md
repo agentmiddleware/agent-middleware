@@ -16,6 +16,7 @@ the claims the project deliberately does not make, see
 
 | Command | Proves | Backend |
 |---|---|---|
+| `make test-innovation-pilot` | [Staged pilots](innovation-pilot.md) covering refusal retries, independent read-back, signed revisions, log verification and cross-wallet duplicate prevention | Throwaway SQLite, simulated providers, local witness and TSA |
 | `make prove-trust-plane` | The full trust loop plus replay and tamper detection — see the breakdown below | Throwaway SQLite |
 | `make prove-trust-plane-postgres` | Alias for the guarded process/crash proof below | Dedicated, migrated PostgreSQL |
 | `make red-team-trust-plane` | Ten distinct attacks are each denied with a specific reason code and none produces a debit | Throwaway SQLite |
@@ -265,9 +266,8 @@ Being explicit about the boundary is what makes the proofs worth anything.
   occurred, or that the upstream applied the effect only once.
 - **Audit chains are tamper-evident, not immutable.** An administrator who can
   alter both the database and its chain metadata is inside the trust boundary.
-  Append-only storage and external anchoring are not implemented.
-- **Receipt signatures are independently verifiable; the rest of verification
-  is still first-party.** A receipt exported via
+  External verification requires a separate witnessed checkpoint.
+- **Receipt signatures are independently verifiable.** A receipt exported via
   `GET /v1/receipts/{receipt_id}/portable` can be checked by anyone against the
   unauthenticated `/.well-known/trust-keys.json`, using
   the Agent Middleware (AMW) `amw` verifier, which imports none of this
@@ -277,12 +277,12 @@ Being explicit about the boundary is what makes the proofs worth anything.
     issuing origin, so an attacker controlling that origin can serve a key set
     that validates forged receipts. Out-of-band key pinning is not
     implemented.
-  - **No transparency log.** Receipts prove what happened, never what did not.
-    A plane can issue a receipt to one party and omit it from another's
-    listing, and no verifier can detect that.
+  - **Listings can omit receipts.** The [wallet log](TRANSPARENCY.md) is
+    disabled by default. Its local tests cover independent signatures, RFC
+    3161 timestamps and tampering with a batch. They establish no live
+    witness deployment or guarantee of external non-delivery.
   - **`/v1/audit/verify-chain` and the evidence bundle remain first-party.**
-    Those are computed by the operator over the operator's database; only the
-    receipt signature travels.
+    The operator computes these checks over its own database.
 
   See [agent-accountability.md](agent-accountability.md) for the full list of
   what a receipt does and does not prove.

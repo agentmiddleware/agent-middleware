@@ -2,7 +2,14 @@
 
 Static, human-buyer-first marketing and proof surface for the governed MCP
 trust-plane wedge. The public site is `https://www.agentmiddleware.dev/`; the
-canonical API is `https://api.thisisatest.tech/`.
+canonical API is `https://api.agentmiddleware.dev/`.
+
+Before publishing a hostname change, deploy the gateway with
+`PUBLIC_URL=https://api.agentmiddleware.dev` for MCP and discovery and
+`RECEIPT_ISSUER=https://api.thisisatest.tech` to keep the existing hosted
+issuer label. Check discovery, the trust key snapshot and an authorized MCP
+replay before releasing the demo client and site. Keep the original issuer
+on archived proofs. Obtain trusted verification keys independently.
 
 The intended buyer is a platform engineering, AI infrastructure, or security
 team operating internal MCP tools. Machine discovery remains available below
@@ -76,13 +83,26 @@ example remain readable without JavaScript. The $35 example is conditional on
 100,000 actions, 0.1% duplicates, 80% reduction, and $2,800 total monthly cost;
 it is neither a universal threshold nor a service quote.
 
-The checked-in Node suites cover site JavaScript behavior:
+## Tests and local preview
+
+Run the site checks from the repository root. The Node suites build the
+site in a temporary directory and test its JavaScript. The Python tests
+verify the published receipt commands and exercise the UI in Chromium.
 
 ```bash
-node --test site/test_*.mjs
+node --test 'site/test_*.mjs'
+uv run --no-project --isolated --python 3.12 \
+  --with pytest --with "cryptography>=50.0.0" --with playwright \
+  bash -ec 'python -m playwright install chromium
+            python -m pytest site/test_verify_receipt.py site/browser_smoke.py -q'
 ```
 
-Run this command from the repository root. CI runs the same command on Node 22 and 24 in the `Site tests` job of [ci.yml](../.github/workflows/ci.yml), and `CI result` waits for it.
+[Site tests](../.github/workflows/ci.yml) runs the Node suites on Node 22
+and 24 and the Python checks once on the Node 22 runner. Changes to
+`site/docs-src/*.md` trigger the job even on a documentation-only pull request.
+`CI result` waits for both runners.
+
+To preview the generated site locally, supply the launch contacts.
 
 ```bash
 cd site
@@ -96,25 +116,28 @@ Open `http://127.0.0.1:8765/`.
 
 ## Public surfaces
 
-- `/` — a free demo key button and one Python quickstart for `partner.echo`.
-  The key panel opens on the page, keeps the key and wallet masked until
-  revealed, and fills both export lines in the copyable setup block. The
-  governed loop recording appears once in collapsed details. The persistent
-  particle field (`/wave.js`) remains decorative and respects reduced motion
-  and high contrast preferences. The waiting room arcade is still hidden
-  until it can run.
+- `/docs/pilot-operations/` is the pilot operational handbook: readiness gates,
+  monitoring, incident response, and incident/reconciliation report templates.
+  Edit `docs-src/pilot-operations.md`; the navigation manifest, generated docs
+  index, and machine-readable docs index expose it. The handbook remains a
+  draft until operators supply deployment evidence and approval.
+- `/` offers a free demo key and a Python quickstart for `partner.echo`.
+  The panel masks the key and wallet until the visitor chooses Reveal.
+  The visible setup block keeps its placeholders. Copy fills in both export
+  lines on the clipboard. The waiting room arcade loads on demand.
+- `/docs/` uses a native disclosure for the documentation index. On narrow
+  screens it starts collapsed. Skip to content focuses the article directly.
 - `/proof/` — portable receipt, matching key snapshot, and offline command
 - `/pilot/` — paid pilot scope, intake questions, and economic fit calculator
 - `/compare/` — named competitor comparison, build-vs-buy, and fit/compliance FAQ
-- `/demo-key/` — one-time demo credential display and terminal steps for the
-  permit → `partner.echo` → portable receipt loop with synthetic credits;
-  this is the fallback when homepage JavaScript is unavailable
-- `/concept/` — unlisted landing-page design study (noindex, absent from the
-  sitemap, never linked from the funnel): the single-fold treatment the
-  homepage hero was promoted from, kept as the archived study. It shares
-  `/wave.js` with the homepage; the renderer honors the a11y widget's
-  reduced-motion and high-contrast preferences and degrades to a static CSS
-  backdrop without JavaScript or WebGL
+- `/demo-key/` shows the issued credentials and a terminal fallback. The
+  commands create an explicit permit, call `partner.echo` twice through
+  `POST /mcp` with the same request key, compare receipt IDs and fetch the
+  portable receipt. Only Copy commands inserts credentials into the script.
+- `/concept/` is an unlisted design study excluded from the sitemap and
+  search results. Only this page loads `/wave.js`. The renderer honors
+  reduced motion and high contrast preferences and falls back to a static
+  CSS backdrop without JavaScript or WebGL.
 - `/404.html` — branded not-found page with links back into the site
 - `/.well-known/agent.json` — marketing-origin pointer to API discovery
 - `/.well-known/security.txt` — vulnerability-report contact (RFC 9116)
@@ -160,25 +183,15 @@ configured. `connect-src` permits only `https://us.i.posthog.com` for PostHog.
 The CSP blocks executable inline `<script>` elements. Put executable code in a
 same-origin file instead.
 
-The shared CSS and JS assets are served with `max-age=604800`, so cache busting is a **manual
-query token**: script references carry a version such as
-`/analytics.js?v=posthog-2`. When you
-change any of those files (including `/wave.js`, `/arcade-boot.js`,
-`/arcade.js`, and `/arcade.css`), bump the token in
-`index.html`, `proof/index.html`, `compare/index.html`, `concept/index.html`,
-`demo-key/index.html`, `pilot/index.html`, `try/index.html`,
-`404.html`, and `build_docs.py`, or returning visitors
-keep the old bytes for up to a week. HTML itself carries no long-lived
-`Cache-Control` rule and revalidates on every request. The concept page's own
-stylesheet and the shared stylesheet use content hashes generated by the
-builder. When `posthog.js` changes, bump its loader URL in `analytics.js` too.
+Shared CSS and JavaScript can stay cached for a week. HTML revalidates on
+each request. Use root-relative paths such as `/demo-client.js` for new
+scripts. The builder sets `?v=` to the first eight hexadecimal digits of
+the shipped file's SHA-256 digest and replaces old version strings.
+The arcade launcher receives the same treatment for its script and style.
+The builder updates the PostHog client URL inside `analytics.js` before
+hashing the loader, so changing the client updates both URLs.
 
-The pilot calculator uses its own `?v=pilot-2` token and the default revalidating
-cache policy; bump its token when `pilot-fit.js` changes.
-
-The demo key page's script uses its own `?v=demo-key-5` token; bump it when
-`demo-key/demo-key.js` changes. `utm-capture.js` uses `?v=utm-2`; bump it when
-that file changes. It is loaded on every page, including 404, so a landing URL's
+`utm-capture.js` loads on every page, including 404, so a landing URL's
 `utm_*` parameters survive a later click to `/demo-key/`.
 
 Explicit `/proof` → `/proof/`, `/compare` → `/compare/`, and
@@ -214,9 +227,8 @@ someone presses START, hovers or focuses the control, or arrives on a
 `?arcade=` deep link. The arcade is by far the heaviest asset on the site
 (~145 KB gzipped), and nobody needs it until they ask for it. Once loaded,
 `arcade.js` owns the launcher as it did when it loaded eagerly; the
-bootstrap steps aside. The asset URLs live on the launcher's `data-arcade-script`
-and `data-arcade-style` attributes so they carry the page's cache token like
-every other reference.
+bootstrap steps aside. The builder versions the launcher's `data-arcade-script`
+and `data-arcade-style` URLs independently.
 
 The cabinets are declared in one `CABINETS` table, each with an `id`, a `name`,
 a `genre`, a `family`, a tagline, a controls line and a `pad` layout. Every one
@@ -370,10 +382,6 @@ Rules it is built to:
 - **Progressive enhancement.** The launcher ships with `hidden` and is revealed
   only once `arcade.js` runs, so a visitor without JavaScript never sees a
   control that does nothing.
-- **The particle field pauses.** Opening the arcade sets `display: none` on
-  `.wave-canvas`. `/wave.js` already unschedules its frame loop when an
-  `IntersectionObserver` reports that canvas out of view, so the renderer stops
-  on open and resumes on close without either file importing the other.
 - **Accessibility.** The overlay is a focus-trapped `role="dialog"` with
   `aria-modal`, Escape closes it, focus returns to the launcher, and the page
   behind it goes `inert`. Reduced motion drops the decorative parts — the boot

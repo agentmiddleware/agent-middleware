@@ -369,6 +369,136 @@ class RouterImportTests(TreeCase):
             ],
         )
 
+    def test_an_import_call_is_known_by_its_binding_not_its_name(self) -> None:
+        self.write(
+            "gateway/app/services/demo.py",
+            "import importlib as il\n"
+            "from importlib import import_module as load\n"
+            "class Registry:\n"
+            "    def import_module(self, name):\n"
+            "        return name\n"
+            'a = load("app.routers")\n'
+            'b = il.import_module("app.routers.mcp")\n'
+            'c = Registry().import_module("app.routers")\n'
+            'd = registry.import_module("app.routers")\n',
+        )
+        path = "gateway/app/services/demo.py"
+        # A method that shares the name imports nothing.
+        self.assertEqual(
+            self.found(),
+            [
+                (path, 6, 'import_module("app.routers")'),
+                (path, 7, 'import_module("app.routers.mcp")'),
+            ],
+        )
+
+    def test_the_builtin_import_is_known_through_its_modules_too(self) -> None:
+        self.write(
+            "gateway/app/services/demo.py",
+            "import builtins\n"
+            "import importlib.util\n"
+            "from builtins import __import__ as load\n"
+            'a = builtins.__import__("app.routers")\n'
+            'b = importlib.__import__("app.routers.mcp")\n'
+            'c = load("app.routers")\n'
+            'd = loader.__import__("app.routers")\n',
+        )
+        path = "gateway/app/services/demo.py"
+        self.assertEqual(
+            self.found(),
+            [
+                (path, 4, '__import__("app.routers")'),
+                (path, 5, '__import__("app.routers.mcp")'),
+                (path, 6, '__import__("app.routers")'),
+            ],
+        )
+
+    def test_an_absolute_name_is_reported_whatever_it_is_anchored_to(self) -> None:
+        self.write(
+            "gateway/app/services/demo.py",
+            "import importlib\n"
+            'a = importlib.import_module("app.routers", some.package)\n'
+            'b = __import__("app.routers", namespace)\n'
+            'c = __import__("app", namespace, None, ["routers"])\n',
+        )
+        path = "gateway/app/services/demo.py"
+        # Only a name with leading dots, or a level, counts from its anchor.
+        self.assertEqual(
+            self.found(),
+            [
+                (path, 2, 'import_module("app.routers")'),
+                (path, 3, '__import__("app.routers")'),
+                (path, 4, '__import__("app.routers")'),
+            ],
+        )
+
+    def test_importlib_counts_dots_from_the_package_it_is_given(self) -> None:
+        self.write(
+            "gateway/app/services/demo.py",
+            "import importlib\n"
+            'a = importlib.import_module("...routers", __name__)\n'
+            'b = importlib.import_module("..routers", __name__)\n'
+            'c = importlib.import_module("..routers", some.package)\n'
+            'd = importlib.import_module("..routers")\n',
+        )
+        self.write(
+            "gateway/app/trust/__init__.py",
+            'import importlib\ne = importlib.import_module("..routers", __name__)\n',
+        )
+        # __name__ is app.services.demo, one part longer than __package__. In an
+        # __init__ file the two are the same. A package that cannot be read, or that
+        # is missing, is left alone: Python refuses the second and the first is a guess.
+        self.assertEqual(
+            self.found(),
+            [
+                ("gateway/app/services/demo.py", 2, 'import_module("app.routers")'),
+                ("gateway/app/trust/__init__.py", 2, 'import_module("app.routers")'),
+            ],
+        )
+
+    def test_a_relative_dunder_import_counts_from_the_globals_it_is_given(
+        self,
+    ) -> None:
+        self.write(
+            "gateway/app/services/demo.py",
+            'a = __import__("routers", {"__package__": "app"}, fromlist=["*"], level=1)\n'
+            'b = __import__("routers", {"__package__": "app.services"}, level=1)\n'
+            'c = __import__("routers", namespace, fromlist=["*"], level=2)\n'
+            'd = __import__("routers", level=2)\n'
+            'e = __import__("routers", {"__package__": "app", **other}, level=1)\n'
+            'f = __import__("routers", {**other, "__package__": "app"}, level=1)\n',
+        )
+        path = "gateway/app/services/demo.py"
+        # What is spread in after `__package__` may replace it, so `e` cannot be read.
+        self.assertEqual(
+            self.found(),
+            [
+                (path, 1, '__import__("app.routers")'),
+                (path, 6, '__import__("app.routers")'),
+            ],
+        )
+
+    def test_tests_kept_beside_the_code_may_import_routers(self) -> None:
+        self.write(
+            "gateway/app/services/tests/test_router.py", "from app import routers\n"
+        )
+        self.write("gateway/app/services/test_mcp.py", "from app.routers import mcp\n")
+        self.write("gateway/app/services/conftest.py", "from app.routers import mcp\n")
+        # "test_" inside a longer name does not make a module a test.
+        self.write(
+            "gateway/app/services/latest_prices.py", "from app.routers import mcp\n"
+        )
+        self.assertEqual(
+            self.found(),
+            [
+                (
+                    "gateway/app/services/latest_prices.py",
+                    1,
+                    "from app.routers import ...",
+                )
+            ],
+        )
+
     def test_routers_and_the_entry_point_may_import_routers(self) -> None:
         self.write(
             "gateway/app/routers/mcp.py",

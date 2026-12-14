@@ -37,10 +37,16 @@ SCRIPT_PATH = Path(__file__).resolve()
 DEFAULT_REPO_ROOT = SCRIPT_PATH.parents[2]
 
 DEFAULT_CONCURRENCY = 10
-# Sandbox lifetime must cover setup AND the scenario command (each can use
-# the full command timeout), plus a small buffer.
+# Sandbox lifetime must cover setup, the scenario command, and one OOM retry
+# (each can use the full command timeout), plus a small buffer.
 DEFAULT_COMMAND_TIMEOUT_S = 600
-DEFAULT_SANDBOX_TIMEOUT_S = (2 * DEFAULT_COMMAND_TIMEOUT_S) + 60
+# Linux OOM killer and similar hard kills use SIGKILL (128 + 9).
+OOM_EXIT_CODE = 137
+# One retry absorbs transient pressure on the default ~0.5 GiB sandbox (T01).
+OOM_COMMAND_RETRIES = 1
+DEFAULT_SANDBOX_TIMEOUT_S = (
+    (2 + OOM_COMMAND_RETRIES) * DEFAULT_COMMAND_TIMEOUT_S
+) + 60
 
 # Host SDK: Sandbox.create exists in 2.x; 1.0.0 does not expose it.
 E2B_HOST_DEP = "e2b>=2.0.0,<3"
@@ -82,11 +88,6 @@ COST_PER_SECOND_USD = 0.000028 + 0.00000225
 # failure_lab Verdict values (gateway/failure_lab/scenarios/base.py). Anything
 # else, including padded or lower-case text, is treated as a malformed report.
 KNOWN_VERDICTS = {"PASS", "FAIL", "OBSERVED", "NOT_APPLICABLE", "NOT_RUN", "ERROR"}
-
-# Linux OOM killer and similar hard kills use SIGKILL (128 + 9).
-OOM_EXIT_CODE = 137
-# One retry absorbs transient pressure on the default ~0.5 GiB sandbox (T01).
-OOM_COMMAND_RETRIES = 1
 
 SCENARIO_ID_RE = re.compile(r'test_id\s*=\s*["\'](T\d{2})["\']')
 SCENARIO_TITLE_RE = re.compile(r'title\s*=\s*["\']([^"\']+)["\']')
@@ -523,8 +524,13 @@ def _command_result(
     """
     status, matches, verdict = summarize_lab_document(document, test_id)
     if verdict not in KNOWN_VERDICTS:
-        if exit_code != 0:
+        # Empty stdout after SIGKILL yields verdict=None. Prefer the exit code
+        # then. Keep summarize_lab_document diagnostics (wrong id, unknown
+        # verdict, multi-row report) when those are present.
+        if exit_code != 0 and verdict is None:
             return "FAIL", None, None, _exit_status_error(exit_code)
+        if exit_code != 0 and verdict:
+            return "FAIL", None, None, f"{verdict}; {_exit_status_error(exit_code)}"
         return "FAIL", None, None, verdict or "no scenario report"
     if exit_code != 0:
         return "FAIL", matches, verdict, _exit_status_error(exit_code)
@@ -1065,11 +1071,13 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.concurrency < 1:
         die("--concurrency must be at least 1")
-    min_sandbox_timeout = (2 * args.command_timeout) + 60
+    min_sandbox_timeout = ((2 + OOM_COMMAND_RETRIES) * args.command_timeout) + 60
     if not args.dry_run and args.sandbox_timeout < min_sandbox_timeout:
         die(
-            "--sandbox-timeout must cover setup plus the scenario command "
-            f"(need at least 2 * --command-timeout + 60 = {min_sandbox_timeout}; "
+            "--sandbox-timeout must cover setup, the scenario command, and one "
+            "OOM retry "
+            f"(need at least (2 + {OOM_COMMAND_RETRIES}) * --command-timeout "
+            f"+ 60 = {min_sandbox_timeout}; "
             f"got sandbox={args.sandbox_timeout}, command={args.command_timeout})."
         )
 

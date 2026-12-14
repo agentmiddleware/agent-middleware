@@ -78,7 +78,7 @@ Useful flags:
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--concurrency` | 10 | Cap on parallel sandboxes (or local workers) |
-| `--sandbox-timeout` | 1260 | E2B sandbox lifetime in seconds (setup + scenario) |
+| `--sandbox-timeout` | 1860 | E2B sandbox lifetime in seconds (setup + scenario + one OOM retry) |
 | `--command-timeout` | 600 | Per scenario command timeout in seconds |
 | `--sandbox-template` | E2B base | Template id or alias (use a larger one if ~0.5 GiB is tight) |
 | `--repo-root` | this repo | Point at a monorepo or api-style checkout |

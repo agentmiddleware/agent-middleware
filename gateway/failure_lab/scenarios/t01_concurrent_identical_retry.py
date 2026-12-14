@@ -86,6 +86,99 @@ def _visible_tally(attempts: list[AttemptOutcome]) -> dict[str, int]:
     return dict(sorted(StatusTally(a.client_visible_state for a in attempts).items()))
 
 
+async def receipt_timing_note(entry: ConfigurationResult) -> str:
+    """Read once at suite end. A later sweep can finish work after T01 stopped observing.
+
+    Keep this diagnostic outside the verdict, counts and signed evidence. Never
+    trigger reconciliation or submit another call just to obtain a receipt.
+    """
+    unavailable = f"T01 {entry.configuration} final receipt timing unavailable"
+    try:
+        wallet = (entry.gateway or {}).get("wallet_id")
+        key = entry.extra.get("idempotency_key")
+        statuses = entry.extra.get("attempt_statuses")
+        if (
+            entry.verdict == Verdict.ERROR
+            or entry.error is not None
+            or not isinstance(wallet, str)
+            or not wallet
+            or not isinstance(key, str)
+            or not key
+            or not isinstance(statuses, dict)
+        ):
+            return unavailable + " (incomplete measurement)."
+        async with asyncio.timeout(2):
+            return await _read_receipt_timing(
+                entry, wallet, key, statuses.get("timeout", 0)
+            )
+    except Exception as exc:  # noqa: BLE001 - preserve the original measurement and verdict
+        return unavailable + f" ({type(exc).__name__})."
+
+
+async def _read_receipt_timing(
+    entry: ConfigurationResult, wallet: str, key: str, timeouts: int
+) -> str:
+    from sqlalchemy import select
+
+    from app.db.database import get_session_factory
+    from app.db.models import (
+        IdempotencyRecordModel,
+        McpDispatchAttemptModel,
+        ReceiptModel,
+    )
+    from app.services.idempotency import GOVERNED_MCP_IDEMPOTENCY_ENDPOINT
+
+    counters = entry.counters
+    prefix = (
+        f"T01 {entry.configuration} at measurement (caller p95 {counters.latency_p95_ms} ms, "
+        f"timeouts {timeouts}, "
+        f"dispatches {counters.gateway_dispatches}, debits {counters.gateway_debits}, "
+        f"receipts {counters.receipts}). "
+    )
+    query = (
+        select(
+            IdempotencyRecordModel.created_at,
+            McpDispatchAttemptModel.completed_at,
+            ReceiptModel.created_at,
+            ReceiptModel.receipt_id,
+        )
+        .select_from(IdempotencyRecordModel)
+        .join(
+            McpDispatchAttemptModel,
+            McpDispatchAttemptModel.idempotency_record_id
+            == IdempotencyRecordModel.record_id,
+        )
+        .join(
+            ReceiptModel,
+            ReceiptModel.dispatch_attempt_id == McpDispatchAttemptModel.attempt_id,
+        )
+        .where(
+            IdempotencyRecordModel.wallet_id == wallet,
+            IdempotencyRecordModel.endpoint == GOVERNED_MCP_IDEMPOTENCY_ENDPOINT,
+            IdempotencyRecordModel.idempotency_key == key,
+            McpDispatchAttemptModel.wallet_id == wallet,
+            ReceiptModel.wallet_id == wallet,
+            ReceiptModel.idempotency_record_id == IdempotencyRecordModel.record_id,
+        )
+    )
+    factory = get_session_factory()
+    async with factory() as session:
+        row = (await session.execute(query)).one_or_none()
+
+    if row is None:
+        return prefix + "No linked receipt visible at suite end."
+    started, completed, issued, receipt_id = row
+    when = (
+        "observed during measurement"
+        if any(r["receipt_id"] == receipt_id for r in entry.receipts)
+        else "first observed after measurement"
+    )
+    note = f"Receipt {when}. Key to receipt {(issued - started).total_seconds():.3f} s"
+    if completed is not None:
+        note += f", dispatch completion to receipt {(issued - completed).total_seconds():.3f} s"
+    return prefix + note + "."
+
+
 class ConcurrentIdenticalRetry(Scenario):
     """Send one accepted operation concurrently N times and count everything.
 
@@ -812,18 +905,15 @@ class ConcurrentIdenticalRetry(Scenario):
                 f"Collapsing the storm is a blocking wait paid by every caller: "
                 f"p95 was {p95} ms at concurrency "
                 f"{extra['concurrency']}. A client whose patience is shorter than "
-                "that gets no information even though the gateway's own state is "
-                "consistent."
+                "that can time out before learning the outcome."
             )
         if p95 is not None and p95 >= FRAMEWORK_DEFAULT_TIMEOUT_SECONDS * 1000:
             risks.append(
                 f"At concurrency {extra['concurrency']} the 95th-percentile caller "
                 f"waited {p95} ms, longer than the framework's default client patience "
-                f"of {FRAMEWORK_DEFAULT_TIMEOUT_SECONDS} s. A caller holding to that "
-                "default would have been left with no information about an operation "
-                "the gateway had dispatched, debited and receipted. The guarantee "
-                "measured here is about the gateway's dispatch and debit, not about "
-                "any caller learning the outcome."
+                f"of {FRAMEWORK_DEFAULT_TIMEOUT_SECONDS} s. A timeout alone does not "
+                "establish whether a debit, dispatch or receipt was recorded. "
+                "Preserve the original key across retries and restarts."
             )
         return self.result(
             target,

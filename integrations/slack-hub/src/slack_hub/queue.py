@@ -7,17 +7,25 @@ database. Both honor lease expiry and ``available_at``.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Protocol
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from slack_hub.clock import Clock, SystemClock
 from slack_hub.db import Dispatch
 from slack_hub.hub_errors import HubError
 from slack_hub.ids import new_id
+
+# The existing nullable expiry lets a committed provider claim survive a crash.
+# Only an expiring, unclaimed lease is eligible for automatic takeover.
+UNKNOWN_OUTCOME = "provider_outcome_unknown"
+
+
+def _lost_lease() -> HubError:
+    return HubError("state_conflict", detail="dispatch lease expired or was replaced")
 
 
 @dataclass
@@ -44,6 +52,10 @@ class DurableQueue(Protocol):
     ) -> Job: ...
 
     async def lease(self, owner: str, n: int, lease_seconds: int) -> list[Job]: ...
+
+    async def claim(self, job: Job, *, session: AsyncSession) -> Job | None:
+        """Exchange one valid lease for the exclusive right to call the provider."""
+        ...
 
     async def complete(self, job: Job, *, session: AsyncSession | None = None) -> None: ...
 
@@ -98,7 +110,7 @@ class InMemoryQueue:
 
     def plant(self, job: Job) -> None:
         """Test helper: insert a job that did not come from the coordinator."""
-        self._jobs.append(job)
+        self._jobs.append(replace(job))
 
     async def enqueue(
         self,
@@ -121,7 +133,7 @@ class InMemoryQueue:
             available_at=available_at,
             attempts_made=0,
         )
-        self._jobs.append(job)
+        self._jobs.append(replace(job))
         return job
 
     def _due(self, now: datetime) -> list[Job]:
@@ -144,13 +156,45 @@ class InMemoryQueue:
         expires = now + timedelta(seconds=lease_seconds)
         for job in chosen:
             job.status = "leased"
-            job.lease_owner = owner
+            job.lease_owner = f"{owner}:{new_id('lease')}"
             job.lease_expires_at = expires
-        return list(chosen)
+        # A future lease must not silently change an earlier worker's ticket.
+        return [replace(job) for job in chosen]
+
+    def _owned(self, job: Job) -> Job:
+        for current in self._jobs:
+            if (
+                current.dispatch_id == job.dispatch_id
+                and current.task_id == job.task_id
+                and current.status == "leased"
+                and current.lease_owner is not None
+                and current.lease_owner == job.lease_owner
+                and current.lease_expires_at == job.lease_expires_at
+                and (
+                    current.lease_expires_at is None or current.lease_expires_at > self.clock.now()
+                )
+            ):
+                return current
+        raise _lost_lease()
+
+    async def claim(self, job: Job, *, session: AsyncSession) -> Job | None:
+        del session
+        if job.lease_expires_at is None:
+            return None
+        try:
+            current = self._owned(job)
+        except HubError:
+            return None
+        current.lease_owner = new_id("claim")
+        current.lease_expires_at = None
+        current.last_error_code = UNKNOWN_OUTCOME
+        return replace(current)
 
     async def complete(self, job: Job, *, session: AsyncSession | None = None) -> None:
         del session
+        job = self._owned(job)
         job.status = "succeeded"
+        job.last_error_code = None
         job.lease_owner = None
         job.lease_expires_at = None
 
@@ -163,6 +207,7 @@ class InMemoryQueue:
         session: AsyncSession | None = None,
     ) -> None:
         del session
+        job = self._owned(job)
         job.status = "queued"
         job.available_at = self.clock.now() + timedelta(seconds=delay)
         job.attempts_made += 1
@@ -178,6 +223,7 @@ class InMemoryQueue:
         session: AsyncSession | None = None,
     ) -> None:
         del session
+        job = self._owned(job)
         job.status = "dead"
         job.attempts_made += 1
         job.last_error_code = error_code
@@ -186,6 +232,7 @@ class InMemoryQueue:
 
     async def deny(self, job: Job, error_code: str, *, session: AsyncSession | None = None) -> None:
         del session
+        job = self._owned(job)
         job.status = "denied"
         job.last_error_code = error_code
         job.lease_owner = None
@@ -269,29 +316,67 @@ class PostgresQueue:
                         Dispatch.lease_expires_at <= now,
                     ),
                 )
-                stmt = select(Dispatch).where(due).order_by(Dispatch.available_at).limit(n)
+                stmt = (
+                    select(Dispatch.dispatch_id).where(due).order_by(Dispatch.available_at).limit(n)
+                )
                 bind = session.bind
                 if bind is not None and bind.dialect.name == "postgresql":
                     stmt = stmt.with_for_update(skip_locked=True)
-                rows = (await session.scalars(stmt)).all()
+                ids = (await session.scalars(stmt)).all()
                 expires = now + timedelta(seconds=lease_seconds)
                 jobs: list[Job] = []
-                for row in rows:
-                    row.status = "leased"
-                    row.lease_owner = owner
-                    row.lease_expires_at = expires
-                    row.updated_at = now
-                    jobs.append(_job_from_row(row))
-                await session.flush()
+                for dispatch_id in ids:
+                    # SQLite lacks SKIP LOCKED. Repeat the predicate in the write
+                    # so competing selections cannot return the same lease.
+                    row = await session.scalar(
+                        update(Dispatch)
+                        .where(Dispatch.dispatch_id == dispatch_id, due)
+                        .values(
+                            status="leased",
+                            lease_owner=f"{owner}:{new_id('lease')}",
+                            lease_expires_at=expires,
+                            updated_at=now,
+                        )
+                        .returning(Dispatch)
+                        .execution_options(synchronize_session=False)
+                    )
+                    if row is not None:
+                        jobs.append(_job_from_row(row))
                 return jobs
 
-    async def _load(self, session: AsyncSession, dispatch_id: str) -> Dispatch:
-        row = await session.get(Dispatch, dispatch_id)
-        if row is None:
-            raise HubError(
-                "task_not_found", detail="dispatch is gone", details={"dispatch_id": dispatch_id}
+    def _owned(self, job: Job):
+        valid = (
+            Dispatch.lease_expires_at.is_(None)
+            if job.lease_expires_at is None
+            else Dispatch.lease_expires_at > self.clock.now()
+        )
+        return and_(
+            Dispatch.dispatch_id == job.dispatch_id,
+            Dispatch.task_id == job.task_id,
+            Dispatch.status == "leased",
+            Dispatch.lease_owner.is_not(None),
+            Dispatch.lease_owner == job.lease_owner,
+            valid,
+        )
+
+    async def claim(self, job: Job, *, session: AsyncSession) -> Job | None:
+        if job.lease_expires_at is None:
+            return None
+        # Rotate the token again so even two copies of the same leased ticket
+        # cannot both send. The caller commits this row with the task transition.
+        row = await session.scalar(
+            update(Dispatch)
+            .where(self._owned(job))
+            .values(
+                lease_owner=new_id("claim"),
+                lease_expires_at=None,
+                last_error_code=UNKNOWN_OUTCOME,
+                updated_at=self.clock.now(),
             )
-        return row
+            .returning(Dispatch)
+            .execution_options(synchronize_session=False, populate_existing=True)
+        )
+        return _job_from_row(row) if row is not None else None
 
     async def complete(self, job: Job, *, session: AsyncSession | None = None) -> None:
         await self._mutate(job, session, status="succeeded", increment=False, error_code=None)
@@ -337,25 +422,24 @@ class PostgresQueue:
         available_at: datetime | None = None,
     ) -> None:
         async def apply(target: AsyncSession) -> None:
-            row = await self._load(target, job.dispatch_id)
-            now = self.clock.now()
-            row.status = status
-            row.lease_owner = None
-            row.lease_expires_at = None
-            row.updated_at = now
-            if error_code is not None:
-                row.last_error_code = error_code
+            statement = (
+                update(Dispatch)
+                .where(self._owned(job))
+                .values(
+                    status=status,
+                    lease_owner=None,
+                    lease_expires_at=None,
+                    updated_at=self.clock.now(),
+                    last_error_code=error_code,
+                )
+                .execution_options(synchronize_session=False)
+            )
             if increment:
-                row.attempts_made = int(row.attempts_made or 0) + 1
+                statement = statement.values(attempts_made=Dispatch.attempts_made + 1)
             if available_at is not None:
-                row.available_at = available_at
-            job.status = status
-            job.attempts_made = row.attempts_made
-            job.last_error_code = row.last_error_code
-            job.available_at = row.available_at
-            job.lease_owner = None
-            job.lease_expires_at = None
-            await target.flush()
+                statement = statement.values(available_at=available_at)
+            if await target.scalar(statement.returning(Dispatch.dispatch_id)) is None:
+                raise _lost_lease()
 
         if session is not None:
             await apply(session)

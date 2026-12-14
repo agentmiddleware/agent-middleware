@@ -317,16 +317,48 @@ def _tar_filter(tarinfo: tarfile.TarInfo) -> tarfile.TarInfo | None:
     return tarinfo
 
 
+def _lexical_repo_relative(repo_root: Path, path: Path) -> str | None:
+    """Repo-relative path without following symlinks."""
+    root = repo_root.resolve()
+    abs_path = path if path.is_absolute() else root / path
+    try:
+        return abs_path.relative_to(root).as_posix()
+    except ValueError:
+        return None
+
+
+def _pack_path_traverses_symlink(repo_root: Path, path: Path) -> bool:
+    """True when path or any component under repo_root is a symlink.
+
+    Pack paths must be regular committed directories or files. A symlink pack
+    path (or one that reaches its target through a symlink) can make
+    path.resolve() archive a different tree, then rename members under the
+    original pack name and bypass the sensitive-name filter.
+    """
+    root = repo_root.resolve()
+    abs_path = path if path.is_absolute() else root / path
+    try:
+        parts = abs_path.relative_to(root).parts
+    except ValueError:
+        return True
+    cursor = root
+    for part in parts:
+        cursor = cursor / part
+        if cursor.is_symlink():
+            return True
+    return False
+
+
 def _committed_files(repo_root: Path, path: Path) -> list[tuple[str, int, bytes]] | None:
     """(repo relative path, mode, content) of files committed at HEAD under path.
 
     Reads blobs from the HEAD commit, never from the working tree or index, so
-    local edits and staged changes are never uploaded. Returns None when git is
-    unavailable or the directory is not a git checkout.
+    local edits and staged changes are never uploaded. Uses the lexical pack
+    path (no symlink follow). Returns None when git is unavailable or the
+    directory is not a git checkout.
     """
-    try:
-        rel = path.resolve().relative_to(repo_root.resolve()).as_posix()
-    except ValueError:
+    rel = _lexical_repo_relative(repo_root, path)
+    if rel is None:
         return None
     spec = "HEAD" if rel in ("", ".") else f"HEAD:{rel}"
     try:
@@ -360,11 +392,19 @@ def build_payload_tarball(layout: LabLayout) -> bytes:
 
     Local edits, staged changes and untracked local files such as scratch
     notes, credentials or databases are never uploaded; the name and suffix
-    filter applies on top.
+    filter applies on top. Pack paths must not be symlinks or resolve through
+    one. Sensitive filters apply to the committed git path before renaming.
     """
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
         for path in layout.pack_paths:
+            if _pack_path_traverses_symlink(layout.repo_root, path):
+                die(
+                    "Refusing to pack "
+                    f"{path}: pack path or a path component is a symlink "
+                    "(or resolves through one). Upload only regular committed "
+                    "directories and files."
+                )
             if not path.exists():
                 continue
             if layout.style == "monorepo":
@@ -385,12 +425,16 @@ def build_payload_tarball(layout: LabLayout) -> bytes:
                     f"sandbox payload from an unverified directory walk ({path}). "
                     "Run from a git checkout with git installed."
                 )
+            pack_prefix = _lexical_repo_relative(layout.repo_root, path)
             for repo_rel, mode, content in sorted(committed, key=lambda item: item[0]):
+                # Filter the committed git path before renaming into the member.
+                if _is_sensitive_payload_path(repo_rel):
+                    continue
                 inner = repo_rel
                 if path.is_dir():
-                    prefix = path.resolve().relative_to(layout.repo_root.resolve()).as_posix()
+                    prefix = pack_prefix or ""
                     if prefix not in ("", "."):
-                        inner = repo_rel[len(prefix) + 1:]
+                        inner = repo_rel[len(prefix) + 1 :]
                     member = f"{arcname}/{inner}"
                 else:
                     member = arcname

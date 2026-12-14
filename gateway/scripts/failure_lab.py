@@ -187,6 +187,10 @@ def configure_environment() -> None:
     os.environ["ENVIRONMENT"] = "local"
     os.environ["TRUST_MODE_ENABLED"] = "true"
     os.environ["ALLOW_LEGACY_UNPERMITTED_MCP"] = "false"
+    # Dispatch reads the application's cached settings. Pin the default-auto
+    # experiment before importing the app, including any per-tool overrides.
+    os.environ["MCP_UPSTREAM_DUPLICATE_GUARD"] = "auto"
+    os.environ["MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES"] = ""
     os.environ["ENABLE_PROOF_SURFACES"] = "false"
     os.environ["TRUST_SIGNING_KEY_ID"] = "lab-ed25519"
     os.environ["TRUST_SIGNING_PRIVATE_KEY_B64"] = LAB_PRIVATE_KEY_B64

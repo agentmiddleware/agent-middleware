@@ -12,6 +12,7 @@ no credential material.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -42,6 +43,15 @@ def lab_run(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
             str(LATENCY_SAMPLES),
         ],
         cwd=ROOT,
+        # Both inherited settings would permit a duplicate after a restart.
+        # The fixed experiment must isolate its policy from the host.
+        env={
+            **os.environ,
+            "MCP_UPSTREAM_DUPLICATE_GUARD": "log",
+            "MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES": json.dumps(
+                {"vendor.payout.send": "log"}
+            ),
+        },
         check=False,
         capture_output=True,
         text=True,

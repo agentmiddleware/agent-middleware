@@ -25,7 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from slack_hub.audit import append_audit, audit_public_dict, verify_chain
 from slack_hub.clock import Clock, SystemClock
-from slack_hub.db import AuditEvent, Base, make_engine, make_session_factory
+from slack_hub.db import AuditEvent, Base, Task, make_engine, make_session_factory
 from slack_hub.dispatcher import Dispatcher, _loop
 from slack_hub.fallback.inbound import handle_fallback
 from slack_hub.hub_errors import HubError
@@ -714,18 +714,11 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
 
     @app.post("/v1/tasks/{task_id}/turns")
     async def post_turn(task_id: str, request: Request) -> JSONResponse:
-        # HIGH 3: Auth and tenant resolution BEFORE body parsing
-        bot_id = _bot_from_token(request, deps.settings)
-
-        # Load task and check tenant boundary BEFORE parsing body
+        # Authenticate and check access before reading even a malformed body.
+        bot_id, tenant_id = _bot_from_token(request, deps.settings)
         async with deps.session_factory() as session:
-            task = await load_task(session, task_id)
-            # Worker tokens don't carry tenant - verify bot is assigned
-            if task.assigned_bot_id != bot_id:
-                # HIGH 3: Cross-tenant or wrong-bot returns exactly 404
-                raise HubError("not_found", detail="task not found")
+            await _worker_task(session, task_id, bot_id, tenant_id)
 
-        # Now safe to parse body (422 errors OK after auth)
         raw = await request.json()
         if not isinstance(raw, dict):
             raise HubError("validation_error", detail="JSON object required")
@@ -745,7 +738,10 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
 
         async with deps.session_factory() as session:
             async with session.begin():
-                task = await load_task(session, task_id)
+                # The installation or assignment may have changed during body parsing.
+                if _bot_from_token(request, deps.settings) != (bot_id, tenant_id):
+                    raise HubError("unauthorized", detail="worker binding changed")
+                task = await _worker_task(session, task_id, bot_id, tenant_id, lock=True)
                 try:
                     turn = await write_worker_turn(
                         session,
@@ -935,15 +931,45 @@ async def _require_tenant_token(
         return api_token_row.amw_tenant_id
 
 
-def _bot_from_token(request: Request, settings: HubSettings) -> str:
-    token = request.headers.get("x-hub-bot-token") or ""
-    if not token:
-        raise HubError("unauthorized", detail="worker token is missing")
-    for bot_id in settings.hub_worker_bots:
-        configured = settings.worker_token(bot_id)
-        if configured and secure_compare(token, configured):
-            return bot_id
-    raise HubError("unauthorized", detail="worker token is invalid")
+def _bot_from_token(request: Request, settings: HubSettings) -> tuple[str, str]:
+    values = request.headers.getlist("x-hub-bot-token")
+    if len(values) != 1 or not values[0].strip():
+        raise HubError("unauthorized", detail="a single worker token is required")
+    matches = [
+        (bot_id, bot.amw_tenant_id)
+        for bot_id, bot in settings.hub_worker_bots.items()
+        if secure_compare(values[0], settings.worker_token(bot_id))
+    ]
+    if len(matches) != 1:
+        raise HubError("unauthorized", detail="worker token is invalid")
+    bot_id, tenant_id = matches[0]
+    if not tenant_id or not tenant_id.strip():
+        raise HubError("unauthorized", detail="worker token is invalid")
+    return bot_id, tenant_id
+
+
+async def _worker_task(
+    session: AsyncSession, task_id: str, bot_id: str, tenant_id: str, *, lock: bool = False
+) -> Task:
+    from sqlalchemy import select
+
+    from slack_hub.db import Installation
+
+    query = (
+        select(Task)
+        .join(Installation, Installation.slack_team_id == Task.slack_team_id)
+        .where(
+            Task.task_id == task_id,
+            Task.amw_tenant_id == tenant_id,
+            Task.assigned_bot_id == bot_id,
+            Installation.amw_tenant_id == tenant_id,
+            Installation.revoked_at.is_(None),
+        )
+    )
+    task = await session.scalar(query.with_for_update() if lock else query)
+    if task is None:
+        raise HubError("not_found", detail="task not found")
+    return task
 
 
 _TENANT_BODY_FIELDS = ("tenant_id", "org_id", "amw_tenant_id", "slack_team_id", "team_id")

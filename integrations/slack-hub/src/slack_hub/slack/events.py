@@ -120,9 +120,16 @@ def normalize_command_text(text: str) -> str:
     return _LEADING_MENTION.sub("", text or "").strip()
 
 
-async def _task_for_thread(session: AsyncSession, channel_id: str, thread_ts: str) -> Task | None:
+async def _task_for_thread(
+    session: AsyncSession, channel_id: str, thread_ts: str, *, team_id: str, tenant_id: str
+) -> Task | None:
     return await session.scalar(
-        select(Task).where(Task.channel_id == channel_id, Task.thread_ts == thread_ts)
+        select(Task).where(
+            Task.slack_team_id == team_id,
+            Task.amw_tenant_id == tenant_id,
+            Task.channel_id == channel_id,
+            Task.thread_ts == thread_ts,
+        )
     )
 
 
@@ -231,14 +238,16 @@ async def handle_event_callback(
         from slack_hub.db import get_tenant_id
 
         try:
-            await get_tenant_id(session, team_id)
+            amw_tenant_id = await get_tenant_id(session, team_id)
         except HubError as exc:
             if exc.code == "installation_not_found":
                 row.outcome = "ignored"
                 return {"ok": True, "ignored": "installation_not_found"}
             raise
 
-        task = await _task_for_thread(session, channel_id, thread_ts)
+        task = await _task_for_thread(
+            session, channel_id, thread_ts, team_id=team_id, tenant_id=amw_tenant_id
+        )
         if task is None or task.assigned_bot_id != worker_key:
             row.outcome = "ignored"
             await _deny_audit(session, clock, None, "not_allowlisted", worker_key, actor_type="bot")
@@ -325,7 +334,7 @@ async def handle_event_callback(
         from slack_hub.db import get_tenant_id
 
         try:
-            await get_tenant_id(session, team_id)
+            amw_tenant_id = await get_tenant_id(session, team_id)
         except HubError as exc:
             if exc.code == "installation_not_found":
                 row.outcome = "ignored"
@@ -334,7 +343,9 @@ async def handle_event_callback(
 
         name = command.group(1).lower()
         named_id = command.group(2)
-        task = await _task_for_thread(session, channel_id, thread_ts)
+        task = await _task_for_thread(
+            session, channel_id, thread_ts, team_id=team_id, tenant_id=amw_tenant_id
+        )
         if task is None or (named_id and named_id != task.task_id):
             row.outcome = "ignored"
             return {"ok": True, "ignored": "not_allowlisted"}

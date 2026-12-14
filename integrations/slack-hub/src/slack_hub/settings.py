@@ -62,6 +62,8 @@ class WorkerBot(BaseModel):
     slack_bot_id: str
     requires_approval: bool = False
     token_env: str
+    # Scope the HTTP worker credential independently of the Slack bot identity.
+    amw_tenant_id: str | None = None
 
 
 class OrgRule(BaseModel):

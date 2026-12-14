@@ -55,6 +55,7 @@ def hub_settings() -> HubSettings:
                 "slack_bot_id": "B_WORKER",
                 "requires_approval": False,
                 "token_env": "HUB_WORKER_TOKEN_WORKER_BOT",
+                "amw_tenant_id": "tenant-test",
             }
         },
         hub_fallback_keys={"hub-test": "HUB_FALLBACK_SECRET_TEST"},
@@ -121,14 +122,6 @@ async def session(factory: async_sessionmaker[AsyncSession]) -> AsyncSession:
 def test_settings() -> HubSettings:
     """Provide test settings."""
     return hub_settings()
-
-
-@pytest.fixture
-def fake_queue():
-    """Provide a fake queue for tests."""
-    from slack_hub.queue import FakeQueue
-
-    return FakeQueue()
 
 
 @pytest.fixture

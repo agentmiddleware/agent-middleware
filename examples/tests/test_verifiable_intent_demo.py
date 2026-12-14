@@ -23,14 +23,14 @@ sys.modules[_spec.name] = vi_compact
 _spec.loader.exec_module(vi_compact)
 
 ALLOWED = {
-    "id": "merchant-demo-books",
-    "name": "Demo Books Merchant",
-    "website": "https://books.example.test",
+    "id": "192.0.2.10",
+    "name": "192.0.2.10",
+    "website": "https://192.0.2.10/",
 }
 OTHER = {
-    "id": "merchant-demo-gadgets",
-    "name": "Demo Gadgets Merchant",
-    "website": "https://gadgets.example.test",
+    "id": "192.0.2.11",
+    "name": "192.0.2.11",
+    "website": "https://192.0.2.11/",
 }
 
 
@@ -107,6 +107,28 @@ def test_vi_rejects_replacement_signed_with_untrusted_key() -> None:
     )
     assert not result.satisfied
     assert any("trusted user key" in item for item in result.violations)
+
+
+def test_vi_rejects_empty_merchant_id_when_allowlist_has_ids() -> None:
+    signed = _intent()
+    fulfillment = vi_compact.Fulfillment(
+        merchant={"id": "", "name": ALLOWED["name"], "website": ALLOWED["website"]},
+        payment_amount={"amount": 2999, "currency": "USD"},
+    )
+    result = vi_compact.check_constraints(signed, fulfillment)
+    assert not result.satisfied
+    assert any("not in allowed merchants" in item for item in result.violations)
+
+
+def test_vi_rejects_non_integer_amount() -> None:
+    signed = _intent()
+    fulfillment = vi_compact.Fulfillment(
+        merchant=ALLOWED,
+        payment_amount={"amount": 2999.9, "currency": "USD"},  # type: ignore[dict-item]
+    )
+    result = vi_compact.check_constraints(signed, fulfillment)
+    assert not result.satisfied
+    assert any("must be an integer" in item for item in result.violations)
 
 
 def test_verifiable_intent_demo_runs_without_network() -> None:

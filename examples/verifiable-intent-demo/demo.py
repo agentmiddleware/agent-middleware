@@ -32,16 +32,16 @@ EXAMPLE_DIR = Path(__file__).resolve().parent
 OUTPUT_DIR = EXAMPLE_DIR / "output"
 TOOL = "demo.checkout.complete"
 
-# Demo merchant identifiers (synthetic, local only).
+# Local merchant identifiers use RFC 5737 documentation addresses.
 ALLOWED_MERCHANT = {
-    "id": "merchant-demo-books",
-    "name": "Demo Books Merchant",
-    "website": "https://books.example.test",
+    "id": "192.0.2.10",
+    "name": "192.0.2.10",
+    "website": "https://192.0.2.10/",
 }
 OTHER_MERCHANT = {
-    "id": "merchant-demo-gadgets",
-    "name": "Demo Gadgets Merchant",
-    "website": "https://gadgets.example.test",
+    "id": "192.0.2.11",
+    "name": "192.0.2.11",
+    "website": "https://192.0.2.11/",
 }
 
 sys.path.insert(0, str(EXAMPLE_DIR))
@@ -121,6 +121,10 @@ class CheckoutGate:
         vi_signed_intent: dict[str, Any],
         order_id: str,
     ) -> dict[str, Any]:
+        if isinstance(amount_cents, bool) or not isinstance(amount_cents, int):
+            raise ViAuthorizationError("vi_amount_cents_not_integer")
+        if not merchant_id:
+            raise ViAuthorizationError("vi_merchant_id_required")
         signed = SignedIntent.from_dict(vi_signed_intent)
         fulfillment = Fulfillment(
             merchant={
@@ -128,7 +132,7 @@ class CheckoutGate:
                 "name": merchant_name,
                 "website": merchant_website,
             },
-            payment_amount={"amount": int(amount_cents), "currency": currency},
+            payment_amount={"amount": amount_cents, "currency": currency},
             payee={
                 "id": merchant_id,
                 "name": merchant_name,
@@ -144,7 +148,7 @@ class CheckoutGate:
             "intent_id": intent_id,
             "order_id": order_id,
             "merchant_id": merchant_id,
-            "amount_cents": int(amount_cents),
+            "amount_cents": amount_cents,
             "currency": currency,
             "vi_satisfied": check.satisfied,
             "vi_checked": list(check.checked),
@@ -172,7 +176,7 @@ class CheckoutGate:
             {
                 "order_id": order_id,
                 "merchant_id": merchant_id,
-                "amount_cents": int(amount_cents),
+                "amount_cents": amount_cents,
                 "confirmation": confirmation,
             }
         )
@@ -184,7 +188,7 @@ class CheckoutGate:
             "intent_id": intent_id,
             "order_id": order_id,
             "merchant_id": merchant_id,
-            "amount_cents": int(amount_cents),
+            "amount_cents": amount_cents,
             "currency": currency,
             "simulated": True,
         }
@@ -262,7 +266,7 @@ async def run(admin_key: str) -> dict[str, Any]:
     from app.services.service_registry import get_service_registry
 
     signed_intent, _user_key = issue_intent(
-        prompt_summary="Buy a demo notebook from Demo Books Merchant under 50.00 USD",
+        prompt_summary="Buy from merchant 192.0.2.10 under 50.00 USD",
         allowed_merchants=[ALLOWED_MERCHANT],
         currency="USD",
         min_amount=100,
@@ -497,15 +501,15 @@ def main() -> int:
     print("AMW status: Preview")
     print("Checkout: simulated local stub (no card data, no network payment calls)")
     print(
-        f"User intent: {intent_id} allows {ALLOWED_MERCHANT['name']} "
+        f"User intent: {intent_id} allows merchant {ALLOWED_MERCHANT['id']} "
         "up to 5000 USD cents"
     )
     print()
     print("Cases:")
-    print("  ALLOW  ORD-1001 amount=2999 cents merchant=Demo Books Merchant")
+    print("  ALLOW  ORD-1001 amount=2999 cents merchant=192.0.2.10")
     print("  RETRY  same request key, merchant stub still dispatched once")
     print("  BLOCK  ORD-1002 amount=7500 cents (over intent max)")
-    print("  BLOCK  ORD-1003 merchant=Demo Gadgets Merchant (not allowed)")
+    print("  BLOCK  ORD-1003 merchant=192.0.2.11 (not allowed)")
     print()
     _print_receipt("Allow receipt", result["allow_receipt"], intent_id)
     _print_receipt("Retry receipt", result["retry_receipt"], intent_id)

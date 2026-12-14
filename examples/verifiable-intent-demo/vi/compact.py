@@ -291,8 +291,10 @@ def _merchant_matches(candidate: dict[str, Any], target: dict[str, Any]) -> bool
         return False
     c_id = candidate.get("id")
     t_id = target.get("id")
-    if c_id and t_id:
-        return c_id == t_id
+    # If either side carries an id, both must present the same non-empty id.
+    # An empty fulfillment id must not fall through to name/website matching.
+    if c_id or t_id:
+        return bool(c_id) and bool(t_id) and c_id == t_id
     return (
         candidate.get("name") == target.get("name")
         and bool(candidate.get("name"))

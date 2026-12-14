@@ -8,12 +8,12 @@ bash examples/verifiable-intent-demo/run.sh
 
 ## What you see
 
-A user issues a compact Verifiable Intent (VI) mandate that allows one demo merchant up to 50.00 USD (5000 cents). An agent then calls a simulated checkout tool through an in process Agent Middleware (AMW) gateway.
+A user issues a compact Verifiable Intent (VI) mandate that allows merchant `192.0.2.10` (RFC 5737) up to 50.00 USD (5000 cents). An agent then calls a simulated checkout tool through an in process Agent Middleware (AMW) gateway.
 
-1. ALLOW: 29.99 USD at Demo Books Merchant succeeds, AMW writes a success receipt, and the merchant stub runs once.
+1. ALLOW: 29.99 USD at `192.0.2.10` succeeds, AMW writes a success receipt, and the merchant stub runs once.
 2. RETRY: the same request key returns the original receipt and does not dispatch the merchant stub again.
 3. BLOCK: 75.00 USD exceeds the intent max. AMW records a failed_refunded receipt and the merchant stub does not run.
-4. BLOCK: Demo Gadgets Merchant is outside the allowlist. Same receipt outcome, still no merchant dispatch.
+4. BLOCK: merchant `192.0.2.11` is outside the allowlist. Same receipt outcome, still no merchant dispatch.
 
 Receipts printed at the end include the intent id (from the tool arguments), the AMW policy or tool outcome, the request hash, the request key used for allow/retry, and offline Ed25519 verification of the portable allow receipt.
 
@@ -25,13 +25,13 @@ Receipt ids vary per run. A real id is `rcpt-` plus 16 hex characters.
 Verifiable Intent + Agent Middleware checkout demo
 AMW status: Preview
 Checkout: simulated local stub (no card data, no network payment calls)
-User intent: vi-intent-<hex> allows Demo Books Merchant up to 5000 USD cents
+User intent: vi-intent-<hex> allows merchant 192.0.2.10 up to 5000 USD cents
 
 Cases:
-  ALLOW  ORD-1001 amount=2999 cents merchant=Demo Books Merchant
+  ALLOW  ORD-1001 amount=2999 cents merchant=192.0.2.10
   RETRY  same request key, merchant stub still dispatched once
   BLOCK  ORD-1002 amount=7500 cents (over intent max)
-  BLOCK  ORD-1003 merchant=Demo Gadgets Merchant (not allowed)
+  BLOCK  ORD-1003 merchant=192.0.2.11 (not allowed)
 
 Allow receipt:
   receipt_id: rcpt-<16-hex-chars>

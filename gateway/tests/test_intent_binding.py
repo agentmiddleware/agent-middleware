@@ -385,7 +385,7 @@ async def test_post_debit_rejection_refunds_once_without_dispatch(
     service = get_mcp_dispatch_attempt_service()
     claim = service.claim_dispatch
 
-    async def reject_at_claim(attempt_id):
+    async def reject_at_claim(attempt_id, *, forwarded_idempotency_key=None):
         with monkeypatch.context() as changed:
             if reason == "intent_expired":
                 changed.setattr(
@@ -393,7 +393,10 @@ async def test_post_debit_rejection_refunds_once_without_dispatch(
                 )
             else:
                 changed.setitem(pilot.policy, "kid", uuid.uuid4().hex)
-            return await claim(attempt_id)
+            return await claim(
+                attempt_id,
+                forwarded_idempotency_key=forwarded_idempotency_key,
+            )
 
     monkeypatch.setattr(service, "claim_dispatch", reject_at_claim)
     first = await _invoke(client, agent)
@@ -436,10 +439,13 @@ async def test_racing_claim_after_intent_rejection_prevents_refund(
     claim = service.claim_dispatch
     complete = service.complete_pre_dispatch_failure
 
-    async def reject_at_claim(attempt_id):
+    async def reject_at_claim(attempt_id, *, forwarded_idempotency_key=None):
         with monkeypatch.context() as changed:
             changed.setitem(pilot.policy, "kid", uuid.uuid4().hex)
-            return await claim(attempt_id)
+            return await claim(
+                attempt_id,
+                forwarded_idempotency_key=forwarded_idempotency_key,
+            )
 
     async def claim_before_refund(**kwargs):
         # A different activation with the pinned policy wins the write fence.

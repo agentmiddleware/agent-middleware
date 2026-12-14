@@ -30,6 +30,12 @@ from app.schemas.trust import RefundReconciliationItem
 from app.schemas.trust import ReceiptResponse
 from app.services.permits import get_permit_service
 from app.services.receipts import get_receipt_service
+from app.services.refund_ownership import (
+    UNSIGNED_RECEIPT_KEY,
+    UNSIGNED_RECEIPT_VERSION,
+    _unsigned_marker,
+    lock_refund_checkpoint,
+)
 from app.services.signing_keys import (
     SigningKeyError,
     get_signing_key_service,
@@ -41,33 +47,6 @@ logger = logging.getLogger(__name__)
 
 RECONCILIATION_KIND = "mcp_failed_refund"
 RECONCILIATION_VERSION = 1
-
-# Top-level key of a stored response whose failed_unrefunded receipt could not
-# be signed yet. It holds the inputs a replica with a usable key needs to sign
-# that receipt later (``sign_unsigned_pending``). It is never replayed to a
-# caller: replay reads only named keys of the stored response.
-UNSIGNED_RECEIPT_KEY = "unsigned_receipt"
-UNSIGNED_RECEIPT_VERSION = 1
-
-
-def _unsigned_marker(record: IdempotencyRecordModel) -> dict[str, Any] | None:
-    """Return the unsigned-receipt marker of ``record``'s stored response."""
-    if record.response_json is None:
-        return None
-    try:
-        payload = json.loads(record.response_json)
-    except (json.JSONDecodeError, TypeError):
-        return None
-    if not isinstance(payload, dict):
-        return None
-    marker = payload.get(UNSIGNED_RECEIPT_KEY)
-    if (
-        not isinstance(marker, dict)
-        or marker.get("version") != UNSIGNED_RECEIPT_VERSION
-        or not isinstance(marker.get("inputs"), dict)
-    ):
-        return None
-    return marker
 
 
 class RefundReconciliationError(RuntimeError):
@@ -582,6 +561,11 @@ class RefundReconciliationService:
             async with factory() as session:
                 async with session.begin():
                     record = await validated_checkpoint(session, lock=True)
+                    if session.get_bind().dialect.name == "sqlite":
+                        # SQLite ignores FOR UPDATE. Reserve the writer slot
+                        # before reading refund state and recheck the record.
+                        await lock_refund_checkpoint(session, record.record_id)
+                        record = await validated_checkpoint(session, lock=True)
                     landed, released = await self._refund_and_release_state(
                         session, inputs, lock_attempt=True
                     )

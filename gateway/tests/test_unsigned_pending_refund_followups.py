@@ -20,6 +20,7 @@ refund, receipt and record is written by the gateway.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from decimal import Decimal
 import json
@@ -51,6 +52,7 @@ from app.services.permits import get_permit_service
 from app.services.refund_reconciliation import (
     UNSIGNED_RECEIPT_KEY,
     RefundReconciliationError,
+    RefundReconciliationService,
     get_refund_reconciliation_service,
 )
 from app.services.service_registry import get_service_registry
@@ -354,6 +356,89 @@ async def test_no_unsigned_pending_refund_is_stored_for_a_charge_already_refunde
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("signed_before_resume", [False, True])
+async def test_stale_reconciler_cannot_take_an_operator_refund(
+    client: AsyncClient,
+    clean_database: None,
+    monkeypatch: pytest.MonkeyPatch,
+    signed_before_resume: bool,
+) -> None:
+    """Start the competing refund after the writer has observed no refund."""
+    original = RefundReconciliationService._refund_and_release_state
+    refund = AgentMoney.refund_charge
+    started = asyncio.Event()
+    resume = asyncio.Event()
+    competitor = None
+
+    async def competing_refund(self, **kwargs):
+        started.set()
+        if signed_before_resume:
+            await asyncio.wait_for(resume.wait(), timeout=10)
+        return await refund(self, **kwargs)
+
+    async def pause_after_read(session, inputs, *, lock_attempt=False):
+        nonlocal competitor
+        result = await original(session, inputs, lock_attempt=lock_attempt)
+        if lock_attempt and competitor is None:
+            assert result == (False, False)
+            competitor = asyncio.create_task(
+                get_mcp_dispatch_reconciliation_service().reconcile_attempt(
+                    inputs["dispatch_attempt_id"]
+                )
+            )
+            await asyncio.wait_for(started.wait(), timeout=5)
+        return result
+
+    monkeypatch.setattr(AgentMoney, "refund_charge", competing_refund)
+    monkeypatch.setattr(
+        RefundReconciliationService,
+        "_refund_and_release_state",
+        staticmethod(pause_after_read),
+    )
+    case = await _upstream_refund_failure(
+        client, suffix="stale-writer", refund_fault="refund", key_lost="after_audit"
+    )
+    try:
+        assert competitor is not None
+        assert UNSIGNED_RECEIPT_KEY in json.loads(
+            (await _record(case["record_id"])).response_json or "{}"
+        )
+        service = get_refund_reconciliation_service()
+        if signed_before_resume:
+            await _set_signing_key_status(case["key_id"], "active")
+            assert await service.sign_unsigned_pending() == (1, 0)
+            assert UNSIGNED_RECEIPT_KEY not in json.loads(
+                (await _record(case["record_id"])).response_json or "{}"
+            )
+            resume.set()
+        await asyncio.wait_for(competitor, timeout=10)
+        assert await _wallet_state(case["wallet_id"]) == (
+            case["balance_before"] - Decimal("2"),
+            case["refunds_before"],
+        )
+        assert await _spent(case["permit_id"]) == Decimal("2")
+        if not signed_before_resume:
+            assert await _receipts_of(case["attempt_id"]) == []
+            await _set_signing_key_status(case["key_id"], "active")
+            assert await service.sign_unsigned_pending() == (1, 0)
+        (receipt,) = await _receipts_of(case["attempt_id"])
+        item, already = await service.retry(receipt.receipt_id)
+        assert item.status == "resolved" and already is False
+        assert await _wallet_state(case["wallet_id"]) == (
+            case["balance_before"],
+            case["refunds_before"] + 1,
+        )
+        assert await _spent(case["permit_id"]) == 0
+        assert case["executor"].dispatch_count == 1
+    finally:
+        resume.set()
+        if competitor is not None and not competitor.done():
+            competitor.cancel()
+            await asyncio.gather(competitor, return_exceptions=True)
+        get_service_registry().unregister_local(case["tool_name"])
+
+
+@pytest.mark.anyio
 async def test_a_reservation_still_held_keeps_the_unsigned_pending_refund(
     client: AsyncClient, clean_database: None
 ) -> None:
@@ -366,8 +451,7 @@ async def test_a_reservation_still_held_keeps_the_unsigned_pending_refund(
     an operator retry and is stored. Signed, that retry refunds nothing more
     and releases the reservation once.
 
-    The dispatch sweep is not run between the call and the retry: what it does
-    to a checkpointed refund whose reservation is held is issue #434.
+    The sweep must leave an unsigned item to the signer and operator retry.
     """
     case = await _upstream_refund_failure(
         client,
@@ -384,6 +468,10 @@ async def test_a_reservation_still_held_keeps_the_unsigned_pending_refund(
         attempt = await _attempt(case["attempt_id"])
         assert attempt.debit_refunded_at is not None
         assert attempt.budget_released_at is None
+        dispatch = get_mcp_dispatch_attempt_service()
+        assert await dispatch.list_unreleased_budget_attempts(idle_seconds=0) == []
+        await _sweep(case["attempt_id"])
+        assert (await _attempt(case["attempt_id"])).budget_released_at is None
         assert await _wallet_state(case["wallet_id"]) == (
             case["balance_before"],
             case["refunds_before"] + 1,

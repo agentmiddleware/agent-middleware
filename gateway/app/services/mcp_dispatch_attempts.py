@@ -51,7 +51,7 @@ from app.services.permits import (
     get_permit_service,
 )
 from app.services.signing_keys import canonical_json, sha256_hex
-from app.services.refund_reconciliation import UNSIGNED_RECEIPT_KEY
+from app.services.refund_ownership import UNSIGNED_RECEIPT_KEY
 
 logger = logging.getLogger(__name__)
 
@@ -487,6 +487,24 @@ def _matching_operation_debit(*, linked_by_entry_id: bool) -> ColumnElement[bool
     return cast(
         ColumnElement[bool],
         exists(select(cast(Any, LedgerEntryModel.entry_id)).where(*predicates)),
+    )
+
+
+def _dispatch_owns_checkpoint() -> ColumnElement[bool]:
+    """Exclude unsigned pending refunds before applying either sweep's limit.
+
+    Each alternative stands alone so that a NULL response keeps the attempt
+    listed. A signed refund can still need the budget-only sweep (#434).
+    """
+    return or_(
+        cast(Any, IdempotencyRecordModel.response_json).is_(None),
+        cast(Any, IdempotencyRecordModel.response_reference).is_not(None),
+        cast(Any, IdempotencyRecordModel.ledger_entry_id).is_(None),
+        not_(
+            cast(Any, IdempotencyRecordModel.response_json).contains(
+                f'"{UNSIGNED_RECEIPT_KEY}"', autoescape=True
+            )
+        ),
     )
 
 
@@ -2272,29 +2290,7 @@ class McpDispatchAttemptService:
                             ColumnElement[bool],
                             cast(Any, ReceiptModel.receipt_id).is_(None),
                         ),
-                        # A pending refund recorded without a receipt ID
-                        # (RefundReconciliationService.create_pending) is
-                        # owned by sign_unsigned_pending and the operator
-                        # retry, exactly as a signed failed_unrefunded receipt
-                        # is: compensating it here as well could refund money
-                        # that the unsigned item still lists as owed. Only a
-                        # charged record with no receipt reference can be such
-                        # an item, so no other attempt is left out, whatever
-                        # text its stored response contains. Each test stands
-                        # alone so that a NULL response_json keeps the attempt
-                        # listed.
-                        or_(
-                            cast(Any, IdempotencyRecordModel.response_json).is_(None),
-                            cast(Any, IdempotencyRecordModel.response_reference).is_not(
-                                None
-                            ),
-                            cast(Any, IdempotencyRecordModel.ledger_entry_id).is_(None),
-                            not_(
-                                cast(
-                                    Any, IdempotencyRecordModel.response_json
-                                ).contains(f'"{UNSIGNED_RECEIPT_KEY}"', autoescape=True)
-                            ),
-                        ),
+                        _dispatch_owns_checkpoint(),
                     )
                     .order_by(
                         cast(ColumnElement[Any], McpDispatchAttemptModel.updated_at)
@@ -2417,6 +2413,14 @@ class McpDispatchAttemptService:
                 (
                     await session.execute(
                         select(McpDispatchAttemptModel)
+                        .join(
+                            IdempotencyRecordModel,
+                            cast(
+                                ColumnElement[bool],
+                                IdempotencyRecordModel.record_id
+                                == McpDispatchAttemptModel.idempotency_record_id,
+                            ),
+                        )
                         .where(
                             cast(
                                 ColumnElement[bool],
@@ -2432,6 +2436,7 @@ class McpDispatchAttemptService:
                                 ColumnElement[bool],
                                 McpDispatchAttemptModel.updated_at < cutoff,
                             ),
+                            _dispatch_owns_checkpoint(),
                             _releasable_budget_reservation(),
                         )
                         .order_by(

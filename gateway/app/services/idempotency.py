@@ -579,9 +579,18 @@ class IdempotencyService:
     ) -> IdempotencyReplay:
         """Wait boundedly for an identical concurrent request to finalize."""
         deadline = time.monotonic() + timeout_seconds
+        # Repeated reads from many waiters can starve the request writing
+        # the result. Keep the first two polls fast, then back off to 200 ms
+        # without shortening a caller's longer interval or extending the wait.
+        interval = poll_interval_seconds
+        max_interval = max(interval, 0.2)
+        first_poll = True
         while time.monotonic() < deadline:
             await session.rollback()
-            await asyncio.sleep(poll_interval_seconds)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            await asyncio.sleep(min(remaining, interval))
             session.expire_all()
             existing = (
                 await session.execute(
@@ -599,6 +608,13 @@ class IdempotencyService:
             try:
                 replay = _replay_from_record(existing, request_hash)
             except IdempotencyInProgressError:
+                # The last sleep used the entire remaining budget. Do not
+                # schedule another read for a fractional clock remainder.
+                if remaining <= interval:
+                    break
+                if not first_poll:
+                    interval = min(max_interval, interval * 2)
+                first_poll = False
                 continue
             assert replay is not None
             return replay

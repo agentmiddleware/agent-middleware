@@ -201,6 +201,14 @@ to receipt creation when the linked records exist. T04 can run a
 reconciliation sweep on the shared lab database. A receipt first seen
 after T01 leaves its original counts and verdict unchanged.
 
+When identical requests wait for an operation in progress, the gateway
+reads its stored result after 50 ms, then after another 50 ms by default.
+If the operation is still pending, the next delay is 100 ms, followed by
+200 ms between checks. The final sleep is limited to the remaining wait
+budget. This reduces database reads during a burst. A waiting caller may
+observe a completed result up to 150 ms later between polls than with a
+fixed 50 ms interval. Completed replays still return on the first read.
+
 On a timeout, keep the original operation key across retries and restarts.
 Check the recorded outcome before issuing a new operation.
 

@@ -213,7 +213,7 @@ class RefundReconciliationService:
         request_hash: str | None = None,
         _from_unsigned: bool = False,
     ) -> tuple[ReceiptResponse | None, dict[str, Any]]:
-        """Atomically insert the signed receipt and durable pending work item.
+        """Atomically insert the receipt ID and durable pending work item.
 
         When the receipt cannot be signed (any ``SigningKeyError`` that is not
         the one restart reason, for example a key retired or disabled after
@@ -528,8 +528,8 @@ class RefundReconciliationService:
         of the response payload as it was handed in, so signing later can
         refuse a payload the JSON round trip changed instead of signing a
         different hash. The record is completed with status 500, so a replay
-        of the same key returns the same pending answer and never runs the
-        tool again.
+        of the same key never runs the tool again; it is refused or given
+        the stored answer (docs/failure-semantics.md).
         """
         factory = get_session_factory()
 
@@ -581,16 +581,30 @@ class RefundReconciliationService:
         Keyset order on ``(created_at, record_id)``, so a caller that advances
         past every record it has seen never reads the same one twice in a pass,
         whether or not that record could be signed.
+
+        An unsigned pending refund is only ever recorded on a charged record
+        with no receipt reference (``create_pending`` validates that checkpoint
+        first), so the page asks for exactly that before it looks at the stored
+        text. The text alone is not enough: a caller chooses text that other
+        stored responses repeat, for example the tool name in a ``Tool not
+        found`` denial, which the shipped trust flags record at no charge. The
+        match is escaped because ``_`` is a LIKE wildcard.
+
+        The lower bound on ``created_at`` repeats what the keyset condition
+        already implies. It lets the database seek into the ``created_at``
+        index instead of reading it from the oldest record on every page.
         """
         created = cast(Any, IdempotencyRecordModel.created_at)
         record_id = cast(Any, IdempotencyRecordModel.record_id)
         conditions = [
             cast(Any, IdempotencyRecordModel.response_reference).is_(None),
+            cast(Any, IdempotencyRecordModel.ledger_entry_id).is_not(None),
             cast(Any, IdempotencyRecordModel.response_json).contains(
-                f'"{UNSIGNED_RECEIPT_KEY}"'
+                f'"{UNSIGNED_RECEIPT_KEY}"', autoescape=True
             ),
         ]
         if after is not None:
+            conditions.append(created >= after[0])
             conditions.append(
                 or_(
                     created > after[0],
@@ -1059,6 +1073,15 @@ class RefundReconciliationService:
                     item.ledger_entry_id,
                     with_for_update=True,
                 )
+                # Locked before the permit, the order
+                # release_dispatch_budget_once takes them in (attempt, then
+                # permit), so this retry and the sweep cannot deadlock.
+                attempt = await self._dispatch_attempt_for_item(
+                    session,
+                    record=record,
+                    receipt=receipt,
+                    item=item,
+                )
                 permit = await session.get(
                     PermitModel,
                     item.permit_id,
@@ -1127,7 +1150,22 @@ class RefundReconciliationService:
                     raise RefundReconciliationError(
                         "refund_reconciliation_state_conflict"
                     )
-                if permit.spent_credits < item.credits:
+                # A governed upstream call's reservation is keyed by its
+                # dispatch attempt, and the live path, the dispatch reconciler
+                # and the budget-only sweep all give it back through
+                # release_dispatch_budget_once, which sets budget_released_at.
+                # When one of them already did, this retry must not decrement
+                # again: that second release is what let a permit admit one
+                # call's cost past max_credits (issue #434). It also must not
+                # refuse the item as a budget conflict, or an item whose
+                # reservation is already back would stay pending for good.
+                release_reservation = (
+                    attempt is None or attempt.budget_released_at is None
+                )
+                release_credits = (
+                    item.credits if attempt is None else attempt.credits_authorized
+                )
+                if release_reservation and permit.spent_credits < release_credits:
                     raise RefundReconciliationError(
                         "refund_reconciliation_budget_conflict"
                     )
@@ -1160,27 +1198,69 @@ class RefundReconciliationService:
                         correlation_id=item.ledger_entry_id,
                     )
                     session.add(refund)
-                # Release the permit reservation with a clamped relative UPDATE
-                # for the same reason: ``permits.py`` guarantees that every
-                # ``spent_credits`` write is decided by the database, and that
-                # guarantee is only as good as its weakest caller. This one sat
-                # outside that module and wrote back a value read earlier.
-                await session.execute(
-                    sa_update(PermitModel)
-                    .where(
-                        cast(
-                            ColumnElement[bool],
-                            PermitModel.permit_id == permit.permit_id,
+                if attempt is not None and release_reservation:
+                    # The same once-only gate as release_dispatch_budget_once,
+                    # in this transaction: exactly one caller can flip
+                    # budget_released_at from NULL, on every engine (FOR
+                    # UPDATE is a no-op on SQLite). Setting it here is what
+                    # stops a later sweep or reconcile from releasing this
+                    # reservation a second time.
+                    released_at = utc_now()
+                    claimed = await session.execute(
+                        sa_update(McpDispatchAttemptModel)
+                        .where(
+                            cast(
+                                ColumnElement[bool],
+                                McpDispatchAttemptModel.attempt_id
+                                == attempt.attempt_id,
+                            ),
+                            cast(
+                                ColumnElement[bool],
+                                cast(
+                                    Any, McpDispatchAttemptModel.budget_released_at
+                                ).is_(None),
+                            ),
                         )
+                        .values(budget_released_at=released_at, updated_at=released_at)
+                        .execution_options(synchronize_session=False)
                     )
-                    .values(
-                        spent_credits=clamped_decrement(
-                            PermitModel.spent_credits, item.credits
-                        ),
-                        updated_at=utc_now(),
+                    if (cast(Any, claimed).rowcount or 0) == 1:
+                        # Give back exactly what release_dispatch_budget_once
+                        # gives back, through the same code: the credits and,
+                        # for an attempt that never dispatched, its
+                        # max_calls_per_tool slot. Once budget_released_at is
+                        # set no other path releases this attempt, so a slot
+                        # skipped here would stay consumed for good. A
+                        # contended slot update raises and rolls the whole
+                        # retry back, claim included; the item stays pending.
+                        await get_permit_service().release_claimed_dispatch_reservation(
+                            session, attempt, now=released_at
+                        )
+                elif release_reservation:
+                    # A local tool call has no dispatch attempt; the operator
+                    # retry is its only release. Release the permit
+                    # reservation with a clamped relative
+                    # UPDATE for the same reason: ``permits.py`` guarantees
+                    # that every ``spent_credits`` write is decided by the
+                    # database, and that guarantee is only as good as its
+                    # weakest caller. This one sat outside that module and
+                    # wrote back a value read earlier.
+                    await session.execute(
+                        sa_update(PermitModel)
+                        .where(
+                            cast(
+                                ColumnElement[bool],
+                                PermitModel.permit_id == permit.permit_id,
+                            )
+                        )
+                        .values(
+                            spent_credits=clamped_decrement(
+                                PermitModel.spent_credits, item.credits
+                            ),
+                            updated_at=utc_now(),
+                        )
+                        .execution_options(synchronize_session=False)
                     )
-                    .execution_options(synchronize_session=False)
-                )
                 await session.refresh(permit)
                 resolved_at = utc_now().isoformat()
                 state = cast(dict[str, Any], payload["refund_reconciliation"])
@@ -1197,6 +1277,53 @@ class RefundReconciliationService:
                     payload=payload,
                 )
             return resolved, False
+
+    @staticmethod
+    async def _dispatch_attempt_for_item(
+        session: AsyncSession,
+        *,
+        record: IdempotencyRecordModel,
+        receipt: ReceiptModel,
+        item: RefundReconciliationItem,
+    ) -> McpDispatchAttemptModel | None:
+        """Lock the dispatch attempt that holds this item's reservation, if any.
+
+        A local tool call has no dispatch attempt; its reservation is released
+        only by the operator retry, as before. A governed upstream call has
+        exactly one, bound to the same idempotency record, and the receipt
+        names it. Any disagreement between the two fails closed.
+        """
+        attempt = (
+            await session.execute(
+                select(McpDispatchAttemptModel)
+                .where(
+                    cast(
+                        ColumnElement[bool],
+                        McpDispatchAttemptModel.idempotency_record_id
+                        == record.record_id,
+                    )
+                )
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if attempt is None:
+            if receipt.dispatch_attempt_id is not None:
+                raise RefundReconciliationError("refund_reconciliation_linkage_invalid")
+            return None
+        if (
+            (
+                receipt.dispatch_attempt_id is not None
+                and receipt.dispatch_attempt_id != attempt.attempt_id
+            )
+            or attempt.permit_id != item.permit_id
+            or attempt.wallet_id != item.wallet_id
+            or (
+                attempt.ledger_entry_id is not None
+                and attempt.ledger_entry_id != item.ledger_entry_id
+            )
+        ):
+            raise RefundReconciliationError("refund_reconciliation_linkage_invalid")
+        return attempt
 
     async def _apply_refund(
         self,

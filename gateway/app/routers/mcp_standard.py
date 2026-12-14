@@ -10,12 +10,20 @@ evidence pipeline. Configured upstream tools additionally use the at-most-one
 gateway dispatch and explicit outcome/uncertainty state machine.
 
 Standard clients cannot supply the wallet/permit context the governed adapter
-requires, so ``tools/call`` mints a bounded, signed, single-tool, short-lived
-permit on behalf of the caller's wallet (derived from its API key) and then
-delegates to the same governed invoke path as ``/mcp/messages``. The full
-permit -> meter -> receipt -> audit loop applies unchanged; only the minting
-step moves server-side. Bootstrap/admin keys have no wallet and are refused:
-there is no wallet to encumber, and this endpoint must never bypass metering.
+requires. When self-issued auto-mint is enabled for the caller, ``tools/call``
+mints a bounded, signed, single-tool, short-lived permit on behalf of the
+caller's wallet (derived from its API key) and then delegates to the same
+governed invoke path as ``/mcp/messages``. Auto-mint is off by default
+(``MCP_AUTO_MINT_SELF_ISSUED_PERMIT``). A tenant label in
+``MCP_AUTO_MINT_SELF_ISSUED_PERMIT_TENANTS`` or a key id in
+``MCP_AUTO_MINT_SELF_ISSUED_PERMIT_KEY_IDS`` opts that caller in. The demo
+tenant keeps minting. A caller that is not opted in and did not pass a
+permit id is refused with ``self_issued_permit_auto_mint_disabled`` before
+any permit is written. The key's ``allowed_tools`` list is enforced for
+every tenant before that mint. The full permit -> meter -> receipt -> audit
+loop applies unchanged when a permit is minted or supplied. Bootstrap/admin
+keys have no wallet and are refused: there is no wallet to encumber, and
+this endpoint must never bypass metering.
 
 Wallet policy decides the shape of the auto-minted permit. When an active
 policy bundle for the caller's wallet sets ``human_approval_required``, the
@@ -64,11 +72,13 @@ import logging
 import time
 from datetime import timedelta
 from decimal import Decimal, InvalidOperation
+from http import HTTPStatus
 from typing import Any
 
 import anyio
 import mcp.types as mcp_types
 from anyio.abc import TaskStatus
+from app.middleware.refusal_audit import note_refusal
 from fastapi import APIRouter, Depends, HTTPException, Request
 from mcp.server.lowlevel import Server
 from mcp.server.streamable_http import StreamableHTTPServerTransport
@@ -82,6 +92,11 @@ from app.core.auth import AuthContext, get_auth_context
 from app.core.browser_origin import validate_browser_origin
 from app.services.audit_chain import AuditChainContendedError
 from app.services.receipts import ReceiptWriteContendedError
+from app.services.tool_diagnostics import diagnostics_requested, invocation_diagnostics
+from app.services.signing_keys import (
+    SigningKeyUnavailableError,
+    get_signing_key_service,
+)
 from app.services.billing_engine import LedgerWriteContendedError
 from app.core.config import get_settings
 from app.core.time import utc_now
@@ -105,6 +120,7 @@ from app.routers.mcp import (
     _handle_tools_call,
     _handle_tools_list,
     _header_idempotency_key_sources,
+    _intent_header,
     _internal_error,
     _json_nesting_depth_exceeds,
     _loads_strict_json,
@@ -174,9 +190,83 @@ _IDEMPOTENCY_KEY_REQUIRED_DATA: dict[str, Any] = {
     },
 }
 
+_SELF_ISSUED_AUTO_MINT_DISABLED_DATA: dict[str, Any] = {
+    "error": "self_issued_permit_auto_mint_disabled",
+    "reason_code": "self_issued_permit_auto_mint_disabled",
+    "remediation": {
+        "type": "obtain_permit_or_opt_in",
+        "obtain_permit": "POST /v1/permits",
+        "detail": (
+            "Pass a permit_id for a permit that allows this tool, or opt in "
+            "to self-issued auto-mint. Set MCP_AUTO_MINT_SELF_ISSUED_PERMIT"
+            "=true, add the tenant to MCP_AUTO_MINT_SELF_ISSUED_PERMIT_TENANTS, "
+            "or add the key id to MCP_AUTO_MINT_SELF_ISSUED_PERMIT_KEY_IDS. "
+            "The demo tenant already auto-mints."
+        ),
+    },
+}
+
+_KEY_TOOL_NOT_ALLOWED_DATA: dict[str, Any] = {
+    "error": "key_tool_not_allowed",
+    "reason_code": "key_tool_not_allowed",
+    "remediation": {
+        "type": "use_allowed_tool",
+        "detail": (
+            "This API key's allowed_tools list does not include the requested tool."
+        ),
+    },
+}
+
 
 def _mcp_error(code: int, message: str, data: dict[str, Any] | None = None) -> McpError:
     return McpError(mcp_types.ErrorData(code=code, message=message, data=data))
+
+
+def self_issued_auto_mint_enabled(auth: AuthContext) -> bool:
+    """Whether ``/mcp`` may mint a self-issued single-tool permit.
+
+    The demo tenant keeps the historical behavior. Every other caller is
+    off unless the global default is on, the key id is listed, or the
+    tenant label is listed.
+    """
+    if auth.tenant == "demo":
+        return True
+    settings = get_settings()
+    if settings.MCP_AUTO_MINT_SELF_ISSUED_PERMIT:
+        return True
+    if auth.key_id and auth.key_id in settings.mcp_auto_mint_self_issued_permit_key_ids:
+        return True
+    if auth.tenant and auth.tenant in settings.mcp_auto_mint_self_issued_permit_tenants:
+        return True
+    return False
+
+
+def _enforce_self_issued_auto_mint(
+    auth: AuthContext, tool_name: str, *, map_mcp_errors: bool
+) -> None:
+    """Refuse a permit-less ``/mcp`` call that may not mint.
+
+    The key allowlist applies to every non-demo tenant here. Demo keeps its
+    own ``demo_tool_not_allowed`` check inside the mint. An explicit
+    ``permit_id`` never reaches this helper.
+    """
+    if (
+        auth.tenant != "demo"
+        and auth.allowed_tools is not None
+        and tool_name not in auth.allowed_tools
+    ):
+        if map_mcp_errors:
+            raise _mcp_error(-32003, "key_tool_not_allowed", _KEY_TOOL_NOT_ALLOWED_DATA)
+        raise PermitError("key_tool_not_allowed")
+    if self_issued_auto_mint_enabled(auth):
+        return
+    if map_mcp_errors:
+        raise _mcp_error(
+            -32003,
+            "self_issued_permit_auto_mint_disabled",
+            _SELF_ISSUED_AUTO_MINT_DISABLED_DATA,
+        )
+    raise PermitError("self_issued_permit_auto_mint_disabled")
 
 
 def _permit_error(
@@ -524,6 +614,7 @@ async def _mint_auto_permit(
     wallet_id = auth.wallet_id
     if not wallet_id:  # narrowed by the caller; fail closed regardless
         raise _mcp_error(-32003, "wallet_scoped_key_required")
+    _enforce_self_issued_auto_mint(auth, tool_name, map_mcp_errors=map_mcp_errors)
     settings = get_settings()
     ttl_seconds = _auto_permit_ttl_seconds(
         tenant=auth.tenant, requires_human_approval=requires_human_approval
@@ -684,6 +775,7 @@ async def _governed_tools_call(
     client_idempotency_key: str | None,
     request_id: str | None,
     permit_id: str | None = None,
+    intent_header: str | None = None,
 ) -> dict[str, Any]:
     """Auto-mint the permit, then run the single governed invoke pipeline."""
     if not tool_name:
@@ -695,6 +787,13 @@ async def _governed_tools_call(
             "wallet_scoped_key_required: this endpoint mints permits from the "
             "caller's wallet; authenticate with a wallet-scoped API key",
         )
+
+    if not permit_id and (
+        tool_name in get_settings().MCP_INTENT_POLICIES or intent_header is not None
+    ):
+        # A signed grant must name an existing permit. Never auto-mint one.
+        reason = "intent_required" if not intent_header else "intent_binding_mismatch"
+        raise _mcp_error(-32003, reason, {"reason_code": reason})
 
     # Flag-gated local tools register lazily; a fresh gateway must not
     # require a prior tools/list before they resolve here.
@@ -713,6 +812,12 @@ async def _governed_tools_call(
         and not permit_id
     ):
         raise _mcp_error(-32003, "action_permit_required")
+
+    # Before any lock, mint, or approval page: a missing permit fails closed
+    # unless this caller is opted in (demo always is). The key allowlist is
+    # enforced here for every non-demo tenant.
+    if permit_id is None:
+        _enforce_self_issued_auto_mint(auth, tool_name, map_mcp_errors=True)
 
     # Wallet policy shapes the permit this surface mints. A policy demanding a
     # human decision is materialized as an approval-gated permit rather than
@@ -739,6 +844,15 @@ async def _governed_tools_call(
                 },
             },
         )
+
+    # Refuse before the auto-mint (which signs a permit) and before anything
+    # is begun or charged when this replica's signing key cannot sign. The
+    # governed pipeline checks again at its own entry; this one keeps the mint
+    # from failing first under a less precise error.
+    try:
+        await get_signing_key_service().assert_ready_to_sign()
+    except SigningKeyUnavailableError as exc:
+        raise _mcp_error(-32005, SigningKeyUnavailableError.reason) from exc
 
     auto_minted = permit_id is None
     # Unkeyed mutating calls get a deterministic retry slot so a lost-response
@@ -805,6 +919,7 @@ async def _governed_tools_call(
             request_id=request_id,
             idempotency_key=idempotency_key,
             request_payload=request_payload,
+            intent_header=intent_header,
         )
         if auto_minted and auth.tenant == "demo":
             result["permit_id"] = permit_id
@@ -846,6 +961,10 @@ async def _governed_tools_call(
         # non-retryable type, so what arrives is a refusal that ran nothing and
         # whose idempotency record has already been released.
         raise _mcp_error(-32005, ReceiptWriteContendedError.reason) from e
+    except SigningKeyUnavailableError as e:
+        # Raised only before anything is begun or charged (the governed entry
+        # check), so the same key may be retried on a replica that can sign.
+        raise _mcp_error(-32005, SigningKeyUnavailableError.reason) from e
     except PermitWriteContendedError as e:
         # The first guarded write on the way in, and the one this ladder was
         # missing: a contended permit reserve fell past every branch here into
@@ -956,18 +1075,21 @@ def _build_standard_mcp_server() -> Server:
             raise _mcp_error(-32603, "auth_context_missing")
 
         request_id = str(ctx.request_id) if ctx.request_id is not None else None
+        permit_id = None
         try:
             # Validated before anything is minted or metered: a present-but-
             # unusable key is refused here, and only a truly absent key
             # proceeds to the generated-key path inside _governed_tools_call.
             client_key = _client_idempotency_key(http_request, req.params)
+            permit_id = _action_permit_reference(req.params)
 
             result = await _governed_tools_call(
                 auth=auth,
                 tool_name=req.params.name,
                 arguments=req.params.arguments or {},
                 client_idempotency_key=client_key,
-                permit_id=_action_permit_reference(req.params),
+                intent_header=_intent_header(http_request),
+                permit_id=permit_id,
                 request_id=request_id,
             )
 
@@ -977,10 +1099,28 @@ def _build_standard_mcp_server() -> Server:
                 meta = dict(payload.get("_meta") or {})
                 meta[_RECEIPT_META_KEY] = receipt
                 payload["_meta"] = meta
+            if diagnostics_requested(http_request):
+                payload.setdefault("_meta", {})[
+                    "io.agentmiddleware/diagnostics"
+                ] = await invocation_diagnostics(
+                    auth, tool=req.params.name, permit_id=permit_id, data=payload
+                )
             return mcp_types.ServerResult(
                 mcp_types.CallToolResult.model_validate(payload)
             )
-        except McpError:
+        except McpError as exc:
+            if exc.error.code != -32603:
+                note_refusal()
+            if diagnostics_requested(http_request):
+                data = dict(exc.error.data or {})
+                data["diagnostics"] = await invocation_diagnostics(
+                    auth,
+                    tool=req.params.name,
+                    permit_id=permit_id,
+                    data=data,
+                    message=exc.error.message,
+                )
+                raise _mcp_error(exc.error.code, exc.error.message, data) from exc
             raise
         except Exception as e:
             # The SDK reports any other exception that escapes a handler as
@@ -1028,6 +1168,29 @@ def _validate_origin(request: Request) -> None:
     Non-browser MCP clients send no Origin header and pass through.
     """
     validate_browser_origin(request)
+
+
+class _AuditedTransport(StreamableHTTPServerTransport):
+    """Mark SDK protocol refusals while the response is still typed.
+
+    The SDK can return a JSON-RPC error with HTTP 200 without invoking a
+    tool handler. The audit middleware must know before the first body byte
+    is sent, without buffering or parsing response bodies.
+    """
+
+    def _create_json_response(
+        self,
+        response_message: mcp_types.JSONRPCMessage | None,
+        status_code: HTTPStatus = HTTPStatus.OK,
+        headers: dict[str, str] | None = None,
+    ) -> Response:
+        if (
+            response_message is not None
+            and isinstance(response_message.root, mcp_types.JSONRPCError)
+            and response_message.root.error.code != -32603
+        ):
+            note_refusal()
+        return super()._create_json_response(response_message, status_code, headers)
 
 
 class _SdkTransportResponse(Response):
@@ -1098,6 +1261,7 @@ class _SdkTransportResponse(Response):
                 },
                 status_code=200,
             )
+            note_refusal()
             await error_response(scope, receive, send)
             return
 
@@ -1112,7 +1276,7 @@ class _SdkTransportResponse(Response):
         try:
             parsed = _loads_strict_json(bytes(body))
         except json.JSONDecodeError:
-            pass
+            note_refusal()
         except UnicodeDecodeError:
             refusal = (400, -32700, "Parse error: request body is not valid UTF-8")
         except ValueError as exc:
@@ -1130,6 +1294,7 @@ class _SdkTransportResponse(Response):
                 },
                 status_code=status_code,
             )
+            note_refusal()
             await error_response(scope, receive, send)
             return
 
@@ -1148,7 +1313,7 @@ class _SdkTransportResponse(Response):
         receive: Receive,
         send: Send,
     ) -> None:
-        transport = StreamableHTTPServerTransport(
+        transport = _AuditedTransport(
             mcp_session_id=None,
             is_json_response_enabled=True,
         )

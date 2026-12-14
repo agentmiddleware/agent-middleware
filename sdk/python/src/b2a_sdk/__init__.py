@@ -5,6 +5,8 @@ from __future__ import annotations
 import warnings
 from typing import TYPE_CHECKING
 
+from .actions import ActionToolBinding, action_payload_hash
+
 # Dependency-minimal surface, imported eagerly: errors, models, and the offline
 # receipt verifier need only the standard library plus ``cryptography`` (loaded
 # lazily inside the verifier itself). Keeping these free of the HTTP stack is
@@ -26,6 +28,7 @@ from .models import (
     ACPCheckoutRequest,
     ACPCheckoutResponse,
     ACPLineItem,
+    ActionPermitRequest,
     EvidenceBundle,
     InvocationResult,
     Permit,
@@ -34,6 +37,7 @@ from .models import (
     ReceiptVerification,
     ToolDefinition,
 )
+from .outcome_verifier import verify_outcome
 from .receipt_verifier import (
     VerificationError,
     VerificationResult,
@@ -47,6 +51,7 @@ from .resolution_verifier import (
     verify_resolution,
     verify_resolution_chain,
 )
+from .transparency import IncompleteProofError, prepare_witness_message, verify_transparency
 
 __version__ = "0.5.1"
 
@@ -106,6 +111,8 @@ __all__ = [
     "ACPCheckoutRequest",
     "ACPCheckoutResponse",
     "ACPLineItem",
+    "ActionPermitRequest",
+    "ActionToolBinding",
     "APIError",
     "AgentMiddlewareClient",
     "AgentMiddlewareError",
@@ -118,6 +125,7 @@ __all__ = [
     "EvidenceBundle",
     "GovernedEdgeSession",
     "IdempotencyConflictError",
+    "IncompleteProofError",
     "InsufficientFundsError",
     "InvocationResult",
     "LocalDecision",
@@ -136,6 +144,7 @@ __all__ = [
     "VerificationResult",
     "VerificationStatus",
     "X402Client",
+    "action_payload_hash",
     "billable",
     "combined",
     "monitored",
@@ -144,8 +153,11 @@ __all__ = [
     "parse_402_response",
     "request_key",
     "verify_bundle",
+    "verify_outcome",
     "verify_resolution",
     "verify_resolution_chain",
+    "verify_transparency",
+    "prepare_witness_message",
 ]
 
 warnings.warn("b2a_sdk is deprecated; import amw instead", DeprecationWarning, stacklevel=1)

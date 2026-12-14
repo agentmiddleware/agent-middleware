@@ -60,6 +60,7 @@
     <script defer src="/analytics.js?v=posthog-2"></script>
     <script defer src="/utm-capture.js?v=utm-2"></script>
     <script defer src="/a11y.js?v=gateway-19"></script>
+    <script defer src="/demo-client.js"></script>
     <script defer src="/try/try.js?v=try-2"></script>
   </head>
   <body class="site-light">
@@ -72,7 +73,8 @@
         <p>Get a key, then use the quickstart to create a permit, call a tool, and check its receipt. This key uses synthetic credits in the demo tenant.</p>
       </div>
 
-      <section class="key-panel" aria-label="Get your test key">
+      <p id="try-key-fallback"><a href="/demo-key/#demo-key-terminal">Get a free test key with curl</a>, then follow the <a href="/docs/three-minute-quickstart/">quickstart</a>.</p>
+      <section class="key-panel" id="try-key-panel" aria-label="Get your test key" hidden>
         <label for="try-email">Email (optional)</label>
         <input id="try-email" class="email-input" type="email" autocomplete="email" aria-describedby="try-email-help try-email-error" />
         <p id="try-email-help" class="email-help">Add your email if you want updates from us about AMW. Leave it blank to continue without sharing an email.</p>

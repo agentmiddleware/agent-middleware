@@ -129,7 +129,6 @@ UNPUBLISHED_DISTRIBUTIONS = (
     "crewai-agent-middleware",
     "autogen-agent-middleware",
     "openai-agent-middleware",
-    "amw-sdk",
 )
 
 #: Paths excluded from the docs sweep: vendored/marketing site content, and the

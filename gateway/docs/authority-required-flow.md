@@ -65,7 +65,10 @@ default `true` — `app/core/config.py`), and specified in
 - **Auto-minted authority.** `POST /mcp` mints a bounded single-tool permit
   from the caller's wallet inside its own idempotency scope, so a retried key
   resolves to the same permit (`app/routers/mcp_standard.py`,
-  `_mint_auto_permit`). The agent never sees the permit unless it asks.
+  `_mint_auto_permit`), when the caller is the demo tenant or has opted in
+  (`MCP_AUTO_MINT_SELF_ISSUED_PERMIT` and the tenant and key-id lists).
+  Everyone else must pass a `permit_id`. The agent never sees the permit
+  unless it asks.
 - **Structured `authority_required` errors.** Three emitters, all in
   `app/routers/mcp_standard.py`: budget exceeds balance (JSON-RPC `-32004`
   with `remediation.request_authority: POST /v1/permit-requests`), missing

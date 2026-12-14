@@ -65,7 +65,8 @@ intents are independently opt-in. Duplicate enforcement still defaults to
 ## Observe and recover
 
 Bootstrap administrators can read `GET /v1/pilot/status` with any pilot
-switch enabled or with `MCP_UPSTREAM_DUPLICATE_GUARD=enforce` alone.
+switch enabled or with either duplicate enforcement mode (`enforce` or
+`protect_pending`) alone.
 The default `log` setting alone leaves this endpoint disabled. The report
 contains deployment totals without customer identifiers.
 

@@ -29,16 +29,20 @@ metadata.
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable, Callable
 from datetime import timedelta
 from decimal import Decimal
-from typing import Any
+from typing import Any, cast
 
 from pydantic import ValidationError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
+from app.core.resilience import run_with_write_conflict_retry
 from app.core.time import utc_now
+from app.db.database import get_session_factory
 from app.schemas.acp import ACPCheckoutRequest, ACPCheckoutResponse, ACPLineItem
-from app.schemas.trust import PermitCreateRequest
+from app.schemas.trust import PermitCreateRequest, ReceiptResponse
 from app.services.audit_log import record_audit_event
 from app.services.idempotency import (
     IdempotencyBegin,
@@ -48,7 +52,7 @@ from app.services.idempotency import (
 )
 from app.services.ownership import CallerIdentity
 from app.services.permits import PermitError, get_permit_service
-from app.services.receipts import get_receipt_service
+from app.services.receipts import ReceiptWriteContendedError, get_receipt_service
 from app.services.signing_keys import sha256_hex
 from app.services.stripe_integration import get_stripe_integration
 
@@ -187,6 +191,49 @@ def translate_to_permit_bounds(
         # Beyond the Numeric(20, 8) budget column: more whole digits than any
         # wallet balance holds, or an exchange rate finer than 8 decimals.
         raise PermitError("acp_permit_bounds_invalid") from exc
+
+
+async def _commit_checkout_receipt(
+    record_id: str,
+    issue: Callable[[AsyncSession], Awaitable[ReceiptResponse]],
+) -> ReceiptResponse:
+    """Share one transaction across receipt checks, signing and insertion.
+
+    Only the receipt restarts on contention. The charge, charge checkpoint and
+    signed audit event have all completed before this transaction starts.
+    """
+    factory = get_session_factory()
+
+    async def write_once() -> ReceiptResponse:
+        async with factory() as session:
+            receipt = await issue(session)
+            await session.commit()
+            return receipt
+
+    try:
+        return cast(
+            ReceiptResponse,
+            await run_with_write_conflict_retry(
+                write_once,
+                on_exhausted=lambda exc: ReceiptWriteContendedError(
+                    "receipt_write_contended"
+                ),
+            ),
+        )
+    except Exception:
+        # A lost commit acknowledgement must not undo a settled reservation.
+        # Require the durable idempotency link, then let the receipt service
+        # check the full payload and signature again in a fresh transaction.
+        existing = await get_receipt_service().get_receipt_by_idempotency_record_id(
+            record_id
+        )
+        if existing is None:
+            raise
+        async with factory() as session:
+            adopted = await issue(session)
+            if adopted.receipt_id != existing.receipt_id:
+                raise
+            return adopted
 
 
 class ACPCommerceAdapter:
@@ -633,31 +680,36 @@ class ACPCommerceAdapter:
             # ledger entry exists (the adapter never mints or debits
             # credits). The idempotency record link makes the receipt itself
             # replay-safe.
-            receipt = await get_receipt_service().create_receipt(
-                permit_id=permit.permit_id,
-                wallet_id=agent_wallet_id,
-                key_id=key_id,
-                tool=ACP_CHECKOUT_TOOL,
-                request_payload={
-                    "intent_id": request.intent_id,
-                    "merchant_domain": request.merchant_domain,
-                    "line_items_digest": line_items_digest(request.line_items),
-                    "client_total": request.client_total,
-                },
-                response_payload={
-                    "order_id": order_id,
-                    "stripe_payment_intent_id": charge.get("payment_intent_id"),
-                    "payment_status": charge.get("status"),
-                    "derived_total": derived_total,
-                    "currency": currency,
-                },
-                ledger_entry_id=None,
-                credits_authorized=credits,
-                credits_charged=credits,
-                outcome="success",
-                audit_event_id=event.event_id,
-                idempotency_record_id=begun.record_id,
-            )
+            async def issue_receipt(session: AsyncSession) -> ReceiptResponse:
+                return await get_receipt_service().create_receipt(
+                    session=session,
+                    prepared_signing_key_id=event.signature_key_id,
+                    permit_id=permit.permit_id,
+                    wallet_id=agent_wallet_id,
+                    key_id=key_id,
+                    tool=ACP_CHECKOUT_TOOL,
+                    request_payload={
+                        "intent_id": request.intent_id,
+                        "merchant_domain": request.merchant_domain,
+                        "line_items_digest": idem_payload["line_items_digest"],
+                        "client_total": request.client_total,
+                    },
+                    response_payload={
+                        "order_id": order_id,
+                        "stripe_payment_intent_id": charge.get("payment_intent_id"),
+                        "payment_status": charge.get("status"),
+                        "derived_total": derived_total,
+                        "currency": currency,
+                    },
+                    ledger_entry_id=None,
+                    credits_authorized=credits,
+                    credits_charged=credits,
+                    outcome="success",
+                    audit_event_id=event.event_id,
+                    idempotency_record_id=begun.record_id,
+                )
+
+            receipt = await _commit_checkout_receipt(begun.record_id, issue_receipt)
 
         except ACPBridgeError as exc:
             await _record_rollback_evidence("acp_settlement_record_failed", exc)

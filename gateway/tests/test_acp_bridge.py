@@ -1289,3 +1289,87 @@ async def test_acp_rebind_prevented_by_mark_charged(client, spt_stub, clean_data
     # Stripe was called only once (for the first checkout); the second attempt
     # was rejected by idempotency conflict before reaching Stripe.
     assert len(spt_stub) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("fault", ["write_conflict", "lost_commit_ack"])
+async def test_acp_receipt_retry_preserves_single_settlement(
+    spt_stub, monkeypatch, crash_recovery_ctx, fault
+):
+    from sqlalchemy.exc import OperationalError
+
+    service = get_receipt_service()
+    issue = service.create_receipt
+    attempts = []
+
+    async def inject_fault(**fields):
+        session = fields["session"]
+        attempts.append(session)
+        receipt = await issue(**fields)
+        if len(attempts) == 1:
+            commit = session.commit
+
+            async def fail_commit():
+                if fault == "write_conflict":
+                    raise OperationalError(
+                        "COMMIT", (), RuntimeError("database is locked")
+                    )
+                await commit()
+                raise RuntimeError("lost commit acknowledgement")
+
+            monkeypatch.setattr(session, "commit", fail_commit)
+        return receipt
+
+    monkeypatch.setattr(service, "create_receipt", inject_fault)
+    adapter = crash_recovery_ctx["adapter"]
+    kwargs = crash_recovery_ctx["kwargs"]
+    request = ACPCheckoutRequest.model_validate(checkout_body("intent-receipt-retry"))
+    settled = await adapter.execute_checkout(request, **kwargs)
+    assert await adapter.execute_checkout(request, **kwargs) == settled
+    assert len(attempts) == 2 and attempts[0] is not attempts[1]
+    assert len(spt_stub) == 1
+    events = await list_audit_events(request_id=settled.order_id)
+    assert [event.event_id for event in events] == [settled.audit_event_id]
+    permit = await get_permit_service().get_permit(settled.permit_id)
+    assert permit.spent_credits == permit.max_credits
+    receipts, total = await service.list_receipts(permit_id=settled.permit_id)
+    assert total == 1
+    assert receipts[0].audit_event_id == settled.audit_event_id
+    assert receipts[0].receipt_id == settled.receipt_id
+    valid, _, _ = await service.verify_receipt(settled.receipt_id)
+    assert valid
+
+
+@pytest.mark.anyio
+async def test_acp_rechecks_signing_key_after_audit(
+    spt_stub, monkeypatch, crash_recovery_ctx
+):
+    from app.services import acp_bridge
+    from app.services.signing_keys import get_signing_key_service
+
+    record = acp_bridge.record_audit_event
+
+    async def retire_after_audit(**fields):
+        event = await record(**fields)
+        if event.event == "acp_checkout_settled":
+            await get_signing_key_service().retire_key_metadata(event.signature_key_id)
+        return event
+
+    monkeypatch.setattr(acp_bridge, "record_audit_event", retire_after_audit)
+    adapter = crash_recovery_ctx["adapter"]
+    kwargs = crash_recovery_ctx["kwargs"]
+    request = ACPCheckoutRequest.model_validate(checkout_body("intent-rotated-signer"))
+    with pytest.raises(ACPBridgeError, match="acp_settlement_record_failed"):
+        await adapter.execute_checkout(request, **kwargs)
+    assert len(spt_stub) == 1
+    wallet_id = kwargs["agent_wallet_id"]
+    permits, count = await get_permit_service().list_permits(wallet_id=wallet_id)
+    assert count == 1 and permits[0].spent_credits == 0
+    _, count = await get_receipt_service().list_receipts(wallet_id=wallet_id)
+    assert count == 0
+    begun = await get_idempotency_service().get_record(
+        wallet_id=wallet_id,
+        endpoint=ACP_CHECKOUT_ENDPOINT,
+        idempotency_key=request.intent_id,
+    )
+    assert begun.ledger_entry_id and begun.response_json is None

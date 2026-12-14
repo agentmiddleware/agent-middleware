@@ -4,6 +4,8 @@ on:
   schedule:
     - cron: '*/5 * * * *'
   workflow_dispatch:
+  push:
+    branches: [main]
 
 concurrency:
   group: uptime-api
@@ -11,12 +13,35 @@ concurrency:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - name: Report gaps between scheduled probes
+        # Never suppress the endpoint checks when Actions history is unavailable.
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          path="repos/$GITHUB_REPOSITORY/actions/workflows/uptime-api.yml/runs"
+          previous=$(gh api "$path?event=schedule&status=completed&per_page=10" \
+            --jq '[.workflow_runs[] | select(.conclusion == "success" or .conclusion == "failure") | .run_started_at] | max // empty')
+          echo '### Schedule coverage' >> "$GITHUB_STEP_SUMMARY"
+          if [ -z "$previous" ]; then
+            echo "::warning::No recent completed scheduled probe found"
+            echo "No recent completed scheduled probe found." >> "$GITHUB_STEP_SUMMARY"
+          else
+            elapsed=$(( $(date -u +%s) - $(date -ud "$previous" +%s) ))
+            echo "Previous scheduled run started ${elapsed}s ago." >> "$GITHUB_STEP_SUMMARY"
+            if (( elapsed > 900 )); then
+              echo "::warning::Scheduled probe gap exceeds 15 minutes (${elapsed}s). Check the independent timer."
+              echo "Availability during unsampled intervals is unknown." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+
       - name: Check /health endpoint
         id: health
         run: |

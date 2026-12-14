@@ -176,7 +176,7 @@ The gateway rechecks it at call time. Both async and synchronous clients
 support these methods. Tool permits remain suitable for reusable tool and
 budget authority when the arguments may vary within that authority.
 
-AMW is a pre-revenue Preview, and the gateway is Fair Source, FSL-1.1-ALv2.
+AMW is a Preview, and the gateway is Fair Source, FSL-1.1-ALv2.
 Live action-permit issuance remains frozen; the normal application does not
 mount `/v1/action-permits`. Start with the
 [typed-action guide](../../gateway/docs/concepts/typed-actions.md) and

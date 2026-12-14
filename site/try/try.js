@@ -1,4 +1,5 @@
 (function () {
+  if (typeof demoClient === "undefined") return;
   const issueButton = document.getElementById("get-try-key");
   const status = document.getElementById("try-key-status");
   const result = document.getElementById("try-key-result");
@@ -63,4 +64,7 @@
 
   document.getElementById("copy-try-key").addEventListener("click", () => copyValue(keyInput, "API key"));
   document.getElementById("copy-try-wallet").addEventListener("click", () => copyValue(walletInput, "Wallet ID"));
+
+  document.getElementById("try-key-fallback").hidden = true;
+  document.getElementById("try-key-panel").hidden = false;
 })();

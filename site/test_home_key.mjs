@@ -14,6 +14,7 @@ const heroTemplate = heroCode[1].replaceAll("&amp;", "&");
 
 function makePage(fetchResponse, { copyFails = false, capture = true, search = "", referrer = "", session: stored = {} } = {}) {
   const ids = [
+    "home-key-fallback", "home-copy-help",
     "home-key-trigger", "home-key-panel", "home-key-close", "home-key-status",
     "home-key-title", "home-key-result", "home-key-error",
     "home-key-value", "home-wallet-value", "home-key-reveal", "home-wallet-reveal",

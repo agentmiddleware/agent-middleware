@@ -4,12 +4,17 @@ Modeled on the chain idea in ``gateway/app/trust/audit_chain.py``: each row
 stores the previous row hash and a hash of its own canonical JSON. This is a
 hash chain. It is not a signature, and it does not verify agent origin.
 Application code inserts rows. It has no update or delete path.
+
+Each append follows the tail visible in its transaction. Parallel PostgreSQL
+writers can still read the same predecessor. Serializing them requires a
+separate integration decision about transaction boundaries and lock ordering.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import re
 from datetime import UTC, datetime
 from typing import Any
 
@@ -19,7 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from slack_hub.db import AuditEvent
 from slack_hub.ids import new_id
 
-_TAIL = "audit_tail"
+_AUDIT_ID = re.compile(r"aud_([0-9a-f]{12})[0-9a-f]{16}")
 
 
 def _canon_dt(value: datetime) -> str:
@@ -83,14 +88,20 @@ def payload_for_row(
     }
 
 
-async def _tail(session: AsyncSession) -> str | None:
-    cached = session.info.get(_TAIL)
-    if cached is not None:
-        return cached["hash"]
-    stmt = select(AuditEvent.row_hash).order_by(AuditEvent.audit_id.desc()).limit(1)
-    current = await session.scalar(stmt)
-    session.info[_TAIL] = {"hash": current}
-    return current
+def _next_audit_id(previous: str | None) -> str:
+    """Keep the 64 random bits and advance only the logical millisecond if needed."""
+    candidate = new_id("aud")
+    if previous is None:
+        return candidate
+    match = _AUDIT_ID.fullmatch(previous)
+    if match is None:
+        raise ValueError("noncanonical audit tail ID")
+    if candidate > previous:
+        return candidate
+    next_tick = int(match[1], 16) + 1
+    if next_tick >= 1 << 48:
+        raise OverflowError("audit ID time field exhausted")
+    return f"aud_{next_tick:012x}{candidate[-16:]}"
 
 
 async def append_audit(
@@ -109,8 +120,17 @@ async def append_audit(
     details: dict[str, Any] | None = None,
 ) -> AuditEvent:
     """Insert one audit row linked to the previous row hash. Same transaction as the caller."""
-    prev = await _tail(session)
-    audit_id = new_id("aud")
+    # Read the indexed tail within the current transaction on every append. A session
+    # can span rollbacks, savepoints and intervening commits from other writers.
+    tail = (
+        await session.execute(
+            select(AuditEvent.audit_id, AuditEvent.row_hash)
+            .order_by(AuditEvent.audit_id.desc())
+            .limit(1)
+        )
+    ).first()
+    previous_id, prev = tail if tail is not None else (None, None)
+    audit_id = _next_audit_id(previous_id)
     body = payload_for_row(
         audit_id=audit_id,
         task_id=task_id,
@@ -143,7 +163,6 @@ async def append_audit(
         row_hash=hash_audit_payload(body),
     )
     session.add(row)
-    session.info[_TAIL] = {"hash": row.row_hash}
     await session.flush()
     return row
 

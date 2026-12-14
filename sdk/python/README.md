@@ -111,7 +111,7 @@ credential for the receipt's verification and ledger checks. Repeated
 acknowledgements of the same dispatch ID identify one claimed send.
 Only provider evidence can confirm the external effect.
 
-For an [outcome-enabled permit](../../gateway/docs/outcome-pilot.md), supply
+For an [outcome-enabled permit](https://github.com/agentmiddleware/agent-middleware/blob/main/gateway/docs/outcome-pilot.md), supply
 `business_operation_id` and `outcome_contract` when creating a single-tool
 permit. Use `get_outcome(receipt_id)` or select an earlier revision with
 `sequence=`. Use `submit_evidence(receipt_id, evidence)` to submit a
@@ -119,7 +119,7 @@ contract-bound observation. Both methods return dictionaries.
 `amw.verify_outcome(outcome, portable_receipt, trusted_keys)` verifies the
 gateway signatures and receipt linkage offline. Inspect
 `result.claims["observation_trust"]` after checking `result.ok`.
-The [wallet log guide](../../gateway/docs/TRANSPARENCY.md) covers independent
+The [wallet log guide](https://github.com/agentmiddleware/agent-middleware/blob/main/gateway/docs/TRANSPARENCY.md) covers independent
 witness verification with `b2a-verify-receipt --log`.
 
 ## Short tool call
@@ -179,8 +179,8 @@ budget authority when the arguments may vary within that authority.
 AMW is a Preview, and the gateway is Fair Source, FSL-1.1-ALv2.
 Live action-permit issuance remains frozen; the normal application does not
 mount `/v1/action-permits`. Start with the
-[typed-action guide](../../gateway/docs/concepts/typed-actions.md) and
-[runnable fixture](../../examples/typed-action/README.md), which creates its
+[typed-action guide](https://github.com/agentmiddleware/agent-middleware/blob/main/gateway/docs/concepts/typed-actions.md) and
+[runnable fixture](https://github.com/agentmiddleware/agent-middleware/blob/main/examples/typed-action/README.md), which creates its
 records locally and demonstrates a retry returning the original receipt ID.
 The remote effect is deduplicated only if the tool honors the forwarded key.
 The gateway does not yet verify signed agent origin before permit evaluation.

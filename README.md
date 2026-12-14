@@ -4,7 +4,8 @@
 
 Agent Middleware requires a signed permit for risky agent tool calls. For each accepted request key, the gateway dispatches a configured upstream call at most once and debits at most once. Anyone can check a finalized receipt offline.
 
-**Status:** Preview, solo maintainer. We are looking for design
+**Status:** Preview, pre release, solo maintained. There are no
+production deployments to point to. We are looking for design
 partners with one real consequential tool. Install the gateway from source.
 The [Python SDK](sdk/python/README.md) is available on [PyPI](https://pypi.org/project/amw-sdk/) as `amw-sdk`.
 

@@ -64,6 +64,10 @@ jobs:
           # Pull request checkout is the merge commit; its first parent is the base.
           fetch-depth: 2
           persist-credentials: false
+      - name: Test uptime probes offline
+        run: |
+          python3 -m unittest discover -s scripts/ops -p test_uptime_probe.py
+          bash scripts/ci/uptime-api-json-acceptance.sh
       - id: d
         run: python3 .github/scripts/detect_projects.py
       - id: filter
@@ -309,13 +313,18 @@ jobs:
       - name: Offline verifier vectors
         if: matrix.project == 'sdk/python' && matrix.python-version == '3.12'
         run: uv run --no-sync python ../../verifier/check_vectors.py
-      - name: Collect SDK source distribution tests
+      - name: Run SDK source distribution tests
         if: matrix.project == 'sdk/python' && matrix.python-version == '3.12'
         run: |
           uv build --sdist --out-dir "$RUNNER_TEMP/amw-sdist"
-          tar -xzf "$RUNNER_TEMP"/amw-sdist/amw_sdk-*.tar.gz -C "$RUNNER_TEMP/amw-sdist"
-          test ! -e "$RUNNER_TEMP"/amw-sdist/amw_sdk-*/tests/test_receipt_vectors.py
-          uv run --no-sync pytest --collect-only -qq "$RUNNER_TEMP"/amw-sdist/amw_sdk-*/tests
+          cd "$RUNNER_TEMP/amw-sdist"
+          tar -xzf amw_sdk-*.tar.gz
+          cd amw_sdk-*/
+          test ! -e tests/test_receipt_vectors.py
+          test ! -e tests/test_spec_vectors.py
+          # Keep the editable checkout out of the installed package's tests.
+          uv run --no-project --isolated --with ".[dev,mcp]" \
+            --with "pytest==${PYTEST_VERSION}" python -I -m pytest -q tests
 
   judge-e2e:
     name: M1 external judge / gateway

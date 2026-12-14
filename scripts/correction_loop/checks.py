@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Deterministic checks that take the place of repeated review corrections.
 
-Each rule here started as a correction that reviewers kept giving by hand.
-A rule reports where the problem is and how to fix its cause, so the next
-agent fixes the cause and does not patch around the report.
+Most rules here started as a correction that reviewers kept giving by hand.
+AMW006 came from an import audit. A rule reports where the problem is and how
+to fix its cause, so the next agent fixes the cause and does not patch around
+the report.
 
 Run from the repository root:
 
@@ -141,6 +142,21 @@ RULES: dict[str, Rule] = {
                 "'22 passed' is a claim, not evidence. Run it again after you push."
             ),
         ),
+        Rule(
+            id="AMW006",
+            name="module-imports-router",
+            pattern="module-imports-router",
+            kind="tree",
+            problem="Gateway module outside `app/routers` imports from a router.",
+            fix=(
+                "Routers are the gateway's HTTP layer and import the packages below "
+                "them. A module below that imports a router back is tied to the "
+                "transport and can close an import cycle. Move what the import needs "
+                "out of the router into `app/services` or `app/core`, and import it "
+                "from there in both places. A lazy import inside a function, "
+                "importlib, or `# type: ignore` is not a fix and is still reported."
+            ),
+        ),
     )
 }
 
@@ -165,6 +181,11 @@ TEST_MARKERS = ("/tests/", "/test/", "test_", ".test.", "conftest.py")
 
 APACHE_ROOTS = ("sdk/", "integrations/", "verifier/", "spec/")
 GATEWAY_PACKAGE = "app"
+
+GATEWAY_APP = "gateway/app/"
+ROUTERS_PACKAGE = f"{GATEWAY_PACKAGE}.routers"
+# The routers themselves, and the entry point that mounts them.
+ROUTER_IMPORTERS = ("gateway/app/routers/", "gateway/app/main.py")
 
 COMMENT_SCAN_GLOBS = ("*.py", "*.js", "*.mjs", "*.ts", "*.tsx")
 HASH_COMMENT_GLOBS = ("*.toml", "*.yml", "*.yaml", "*.sh", "*.ini", "*.cfg")
@@ -441,6 +462,94 @@ def scan_apache_imports_gateway(root: Path, files: list[str]) -> list[Finding]:
     return findings
 
 
+def imported_router_modules(source: str, path: str) -> Iterable[tuple[int, int, str]]:
+    """Yield each import of `app.routers` in a gateway module, however it is spelled."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return
+    # gateway/app/services/demo.py and gateway/app/services/__init__.py are both in
+    # the package app.services, which is what one leading dot names.
+    package = path.removeprefix("gateway/").split("/")[:-1]
+
+    def is_router(module: str) -> bool:
+        return module == ROUTERS_PACKAGE or module.startswith(ROUTERS_PACKAGE + ".")
+
+    def absolute(name: str, level: int, base: list[str]) -> str | None:
+        """Resolve a name with `level` leading dots. None when it leaves the tree."""
+        if not level:
+            return name
+        kept = len(base) - (level - 1)
+        if kept <= 0:
+            return None
+        return ".".join([*base[:kept], *(name.split(".") if name else [])])
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if is_router(alias.name):
+                    yield node.lineno, node.col_offset, f"import {alias.name}"
+        elif isinstance(node, ast.ImportFrom):
+            module = absolute(node.module or "", node.level, package)
+            if module is None:
+                continue
+            if is_router(module):
+                yield node.lineno, node.col_offset, f"from {module} import ..."
+            elif module == GATEWAY_PACKAGE and any(
+                alias.name == "routers" for alias in node.names
+            ):
+                yield node.lineno, node.col_offset, "from app import routers"
+        elif isinstance(node, ast.Call) and node.args:
+            func = node.func
+            name = (
+                func.attr
+                if isinstance(func, ast.Attribute)
+                else getattr(func, "id", "")
+            )
+            first = node.args[0]
+            if (
+                name not in {"import_module", "__import__"}
+                or not isinstance(first, ast.Constant)
+                or not isinstance(first.value, str)
+            ):
+                continue
+            # import_module("..routers.mcp", __package__) is a relative import too.
+            # A package written out as a string is what the dots count from.
+            anchor = node.args[1] if len(node.args) > 1 else None
+            for keyword in node.keywords:
+                if keyword.arg == "package":
+                    anchor = keyword.value
+            base = package
+            if (
+                name == "import_module"
+                and isinstance(anchor, ast.Constant)
+                and isinstance(anchor.value, str)
+                and anchor.value
+            ):
+                base = anchor.value.split(".")
+            bare = first.value.lstrip(".")
+            module = absolute(bare, len(first.value) - len(bare), base)
+            if module and is_router(module):
+                yield node.lineno, node.col_offset, f'{name}("{module}")'
+
+
+def scan_router_imports(root: Path, files: list[str]) -> list[Finding]:
+    findings: list[Finding] = []
+    for path in files:
+        if (
+            not path.endswith(".py")
+            or not path.startswith(GATEWAY_APP)
+            or path.startswith(ROUTER_IMPORTERS)
+        ):
+            continue
+        text = read_text(root, path)
+        if text is None:
+            continue
+        for line, col, what in imported_router_modules(text, path):
+            findings.append(Finding("AMW006", path, line, col + 1, what))
+    return findings
+
+
 def comment_kind(comment: str) -> str | None:
     if SUPPRESSION.search(comment):
         return "silences a checker"
@@ -483,6 +592,7 @@ TREE_SCANNERS: dict[str, Callable[[Path, list[str]], list[Finding]]] = {
     "AMW001": scan_dash_in_copy,
     "AMW002": scan_apache_imports_gateway,
     "AMW003": scan_suppression_comments,
+    "AMW006": scan_router_imports,
 }
 
 

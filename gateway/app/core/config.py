@@ -15,13 +15,14 @@ class DuplicateGuardMode(str, Enum):
     """Cross-key duplicate detection enforcement mode.
 
     ``auto`` is the configured default: read-only tools are logged, every
-    other tool is enforced. ``off``, ``log``, and ``enforce`` apply to every
-    tool that has no per-tool override.
+    other tool is enforced. Explicit modes apply to every tool without
+    an override. ``protect_pending`` only blocks unresolved attempts.
     """
 
     OFF = "off"
     LOG = "log"
     ENFORCE = "enforce"
+    PROTECT_PENDING = "protect_pending"
     AUTO = "auto"
 
 
@@ -29,9 +30,8 @@ def parse_duplicate_guard_overrides(raw: str) -> dict[str, DuplicateGuardMode]:
     """Parse ``MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES``.
 
     The value is a JSON object of public tool id to ``log`` or ``enforce``.
-    An empty string means no overrides. ``off`` and ``auto`` are not accepted
-    per tool: those are global modes. A future registry contract can fill
-    this map; this parser does not depend on one.
+    An empty string means no overrides. ``off``, ``auto`` and ``protect_pending``
+    are global modes only.
     """
     text = (raw or "").strip()
     if not text:
@@ -72,7 +72,7 @@ def effective_duplicate_guard_mode(
     """Mode that applies to one tool.
 
     A per-tool override wins, including over a global ``off``. Otherwise a
-    configured ``off``, ``log``, or ``enforce`` applies to every tool.
+    configured ``off``, ``log``, ``protect_pending`` or ``enforce`` applies directly.
     ``auto`` (the default) logs a tool the operator registry marks
     ``read_only`` and enforces every other tool. Callers must pass
     ``read_only=False`` for an unknown or unannotated tool.
@@ -336,6 +336,7 @@ class Settings(BaseSettings):
     #   Unknown or unannotated tools are not read-only (fail safe).
     # - "off": disabled (new-key retries with identical request hashes are allowed)
     # - "log": detect and log duplicates but allow them, for every tool
+    # - "protect_pending": refuse active and uncertain repeats only
     # - "enforce": refuse duplicate requests with duplicate_request_new_key,
     #   for every tool
     # Per-tool overrides (JSON object of public tool id -> "log"|"enforce")
@@ -371,13 +372,15 @@ class Settings(BaseSettings):
 
     @field_validator("JEV_RISK_GUARD")
     @classmethod
-    def _reject_auto_risk_guard(cls, value: DuplicateGuardMode) -> DuplicateGuardMode:
-        # ``auto`` is a duplicate-guard mode only. The risk guard escalates on
-        # ``enforce`` and skips ``off``, so ``auto`` would send state to the
-        # advisory service without ever opening the approval gate.
-        if value is DuplicateGuardMode.AUTO:
+    def validate_risk_guard_mode(cls, mode: DuplicateGuardMode) -> DuplicateGuardMode:
+        # The risk adviser has neither a tool classification nor a dispatch state.
+        if mode not in (
+            DuplicateGuardMode.OFF,
+            DuplicateGuardMode.LOG,
+            DuplicateGuardMode.ENFORCE,
+        ):
             raise ValueError("JEV_RISK_GUARD must be one of off, log, enforce")
-        return value
+        return mode
 
     TYPESAFE_API_KEY: SecretStr = SecretStr("")
     # Optional PostHog product tracking (docs/product-analytics.md). Blank
@@ -391,7 +394,7 @@ class Settings(BaseSettings):
     TYPESAFE_BASE_URL: str = "https://api.typesafe.ai"
     # Default repeat detection window in seconds. Duplicates outside this window
     # are not detected.
-    MCP_UPSTREAM_DUPLICATE_WINDOW_SECONDS: int = 86400  # 24 hours
+    MCP_UPSTREAM_DUPLICATE_WINDOW_SECONDS: int = Field(default=86400, gt=0, le=31536000)
     # Enable only after all workers can verify and enforce repeat-window permits.
     # Disabling issuance never disables validation of already-issued permits.
     ENABLE_PERMIT_REPEAT_WINDOW_ISSUANCE: bool = False

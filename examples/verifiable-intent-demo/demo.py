@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 import json
 import os
 import secrets
@@ -37,7 +38,20 @@ def _output_dir() -> Path:
     override = os.environ.get("VI_DEMO_OUTPUT_DIR", "").strip()
     if override:
         return Path(override)
-    return EXAMPLE_DIR / "output"
+    candidate = EXAMPLE_DIR / "output"
+    try:
+        candidate.mkdir(parents=True, exist_ok=True)
+        probe = candidate / ".write_probe"
+        probe.write_text("ok\n", encoding="utf-8")
+        probe.unlink()
+        return candidate
+    except OSError:
+        return Path(tempfile.mkdtemp(prefix="vi-demo-output-"))
+
+
+def _state_parent() -> str | None:
+    override = os.environ.get("VI_DEMO_STATE_DIR", "").strip()
+    return override or None
 
 
 # Local merchant identifiers use RFC 5737 documentation addresses.
@@ -111,6 +125,7 @@ def configure_sandbox(database: Path) -> str:
             "VELOCITY_DAILY_LIMIT": "10000000",
             "VELOCITY_ALERT_THRESHOLD": "1000000",
             "VELOCITY_FREEZE_THRESHOLD": "1000000",
+            "API_KEY_HEADER": "X-API-Key",
         }
     )
     return admin_key
@@ -129,8 +144,8 @@ class CheckoutGate:
         trusted_holder_jwk: dict[str, str],
         expected_intent_id: str,
     ) -> None:
-        # Pin the user key and intent id outside agent-controlled tool args.
-        self.trusted_holder_jwk = trusted_holder_jwk
+        # Pin a private copy of the user key and intent id outside tool args.
+        self.trusted_holder_jwk = copy.deepcopy(trusted_holder_jwk)
         self.expected_intent_id = expected_intent_id
         self.merchant_dispatches: list[dict[str, Any]] = []
         self.decisions: list[dict[str, Any]] = []
@@ -162,6 +177,9 @@ class CheckoutGate:
         if isinstance(amount_cents, bool) or not isinstance(amount_cents, int):
             decision["vi_violations"].append("amount_cents is not an integer")
             raise ViAuthorizationError("vi_amount_cents_not_integer")
+        if amount_cents < 0:
+            decision["vi_violations"].append("amount_cents must be nonnegative")
+            raise ViAuthorizationError("vi_amount_cents_negative")
         if not merchant_id:
             decision["vi_violations"].append("merchant_id is required")
             raise ViAuthorizationError("vi_merchant_id_required")
@@ -169,7 +187,7 @@ class CheckoutGate:
             decision["vi_violations"].append("currency is required")
             raise ViAuthorizationError("vi_currency_required")
         try:
-            signed = SignedIntent.from_dict(vi_signed_intent)
+            signed = SignedIntent.from_dict(copy.deepcopy(vi_signed_intent))
         except (TypeError, ValueError, KeyError) as exc:
             decision["vi_violations"].append(f"invalid signed intent: {exc}")
             raise ViAuthorizationError("vi_signed_intent_invalid") from exc
@@ -189,7 +207,7 @@ class CheckoutGate:
         check = check_constraints(
             signed,
             fulfillment,
-            trusted_holder_jwk=self.trusted_holder_jwk,
+            trusted_holder_jwk=copy.deepcopy(self.trusted_holder_jwk),
         )
         decision["vi_satisfied"] = check.satisfied
         decision["vi_checked"] = list(check.checked)
@@ -516,7 +534,7 @@ def _print_receipt(label: str, receipt: dict[str, Any], intent_id: str) -> None:
 
 
 def main() -> int:
-    with tempfile.TemporaryDirectory(prefix=".vi-demo-", dir=EXAMPLE_DIR) as state:
+    with tempfile.TemporaryDirectory(prefix="vi-demo-", dir=_state_parent()) as state:
         admin_key = configure_sandbox(Path(state) / "gateway.db")
         result = asyncio.run(run(admin_key))
 

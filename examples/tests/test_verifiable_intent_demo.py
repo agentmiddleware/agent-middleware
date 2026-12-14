@@ -149,7 +149,10 @@ def test_vi_rejects_mandate_with_extra_field() -> None:
     )
     result = vi_compact.verify_signed_intent(bypassed)
     assert not result.satisfied
-    assert any("digest mismatch" in item for item in result.violations)
+    assert any(
+        "digest mismatch" in item or "invalid signed mandate payload" in item
+        for item in result.violations
+    )
 
 
 def test_vi_rejects_mandate_with_missing_field() -> None:
@@ -183,7 +186,10 @@ def test_vi_rejects_changed_timestamp_format() -> None:
     )
     result = vi_compact.verify_signed_intent(bypassed)
     assert not result.satisfied
-    assert any("digest mismatch" in item for item in result.violations)
+    assert any(
+        "digest mismatch" in item or "invalid signed mandate payload" in item
+        for item in result.violations
+    )
 
 
 def test_vi_rejects_replacement_signed_with_untrusted_key() -> None:
@@ -300,11 +306,184 @@ def test_vi_rejects_non_canonical_base64url_signature() -> None:
         assert any("ES256 signature invalid" in item for item in result.violations)
 
 
+def test_vi_toctou_mandate_payload_mutation_between_verify_steps() -> None:
+    """Mutating mandate_payload after signature verify must not widen limits."""
+    signed = _intent()
+    original_verify = vi_compact._es256_verify
+
+    def mutate_after_verify(payload, signature_b64, public_jwk):
+        ok = original_verify(payload, signature_b64, public_jwk)
+        signed.mandate_payload["payment_constraints"][0]["max"] = 99999
+        signed.mandate.payment_constraints[0]["max"] = 99999
+        signed.mandate_payload["checkout_constraints"][0]["allowed"] = [dict(OTHER)]
+        signed.mandate.checkout_constraints[0]["allowed"] = [dict(OTHER)]
+        return ok
+
+    vi_compact._es256_verify = mutate_after_verify  # type: ignore[assignment]
+    try:
+        over = vi_compact.Fulfillment(
+            merchant=ALLOWED,
+            payment_amount={"amount": 7500, "currency": "USD"},
+        )
+        over_result = vi_compact.check_constraints(signed, over)
+        assert not over_result.satisfied
+        assert any("exceeds maximum" in item for item in over_result.violations)
+
+        wrong = vi_compact.Fulfillment(
+            merchant=OTHER,
+            payment_amount={"amount": 1999, "currency": "USD"},
+        )
+        wrong_result = vi_compact.check_constraints(signed, wrong)
+        # After the in-place mutation the next call re-canonicalizes the live
+        # payload and should fail closed (digest mismatch or merchant deny).
+        assert not wrong_result.satisfied
+    finally:
+        vi_compact._es256_verify = original_verify  # type: ignore[assignment]
+
+
+def test_vi_rejects_negative_amount_at_issuance_and_check() -> None:
+    try:
+        vi_compact.issue_intent(
+            prompt_summary="Negative max",
+            allowed_merchants=[ALLOWED],
+            currency="USD",
+            min_amount=0,
+            max_amount=-1,
+        )
+        raise AssertionError("expected negative max_amount rejection")
+    except ValueError as exc:
+        assert "nonnegative" in str(exc)
+
+    try:
+        vi_compact.issue_intent(
+            prompt_summary="Negative min",
+            allowed_merchants=[ALLOWED],
+            currency="USD",
+            min_amount=-5,
+            max_amount=100,
+        )
+        raise AssertionError("expected negative min_amount rejection")
+    except ValueError as exc:
+        assert "nonnegative" in str(exc)
+
+    signed = _intent()
+    fulfillment = vi_compact.Fulfillment(
+        merchant=ALLOWED,
+        payment_amount={"amount": -1, "currency": "USD"},
+    )
+    result = vi_compact.check_constraints(signed, fulfillment)
+    assert not result.satisfied
+    assert any("nonnegative" in item for item in result.violations)
+
+
+def test_vi_rejects_non_p256_private_key() -> None:
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    wrong_curve = ec.generate_private_key(ec.SECP384R1())
+    try:
+        vi_compact.issue_intent(
+            prompt_summary="Wrong curve",
+            allowed_merchants=[ALLOWED],
+            currency="USD",
+            min_amount=100,
+            max_amount=5000,
+            private_key=wrong_curve,
+        )
+        raise AssertionError("expected non-P-256 rejection")
+    except TypeError as exc:
+        assert "P-256" in str(exc)
+
+
+def _load_demo_module():
+    name = "vi_demo_checkout_gate"
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, _DEMO_DIR / "demo.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_checkout_gate_pins_jwk_copy_against_exported_mutation() -> None:
+    """Exported tool-arg JWK edits must not change the gate's trusted signer."""
+    demo = _load_demo_module()
+    signed, _key = vi_compact.issue_intent(
+        prompt_summary="JWK pin",
+        allowed_merchants=[ALLOWED],
+        currency="USD",
+        min_amount=100,
+        max_amount=5000,
+    )
+    gate = demo.CheckoutGate(
+        trusted_holder_jwk=signed.holder_jwk,
+        expected_intent_id=signed.mandate.intent_id,
+    )
+    exported = signed.to_dict()
+    exported["holder_jwk"]["x"] = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    exported["holder_jwk"]["y"] = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+    signed.holder_jwk["x"] = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+
+    # Gate still trusts the original pin; a forged signer in tool args is denied.
+    forged, _forged_key = vi_compact.issue_intent(
+        prompt_summary="Forged signer",
+        allowed_merchants=[ALLOWED],
+        currency="USD",
+        min_amount=100,
+        max_amount=5000,
+    )
+    try:
+        gate.complete(
+            merchant_id=ALLOWED["id"],
+            merchant_name=ALLOWED["name"],
+            merchant_website=ALLOWED["website"],
+            amount_cents=2999,
+            currency="USD",
+            intent_id=forged.mandate.intent_id,
+            vi_signed_intent=forged.to_dict(),
+            order_id="ORD-FORGED",
+        )
+        raise AssertionError("expected forged signer denial")
+    except demo.ViAuthorizationError:
+        pass
+    assert gate.merchant_dispatches == []
+    assert gate.trusted_holder_jwk["x"] != exported["holder_jwk"]["x"]
+    assert gate.trusted_holder_jwk["x"] != signed.holder_jwk["x"]
+
+    # Original signed intent still accepted when presented with a fresh export.
+    original = _intent()
+    # Re-pin against a known good intent for the allow path.
+    gate2 = demo.CheckoutGate(
+        trusted_holder_jwk=original.holder_jwk,
+        expected_intent_id=original.mandate.intent_id,
+    )
+    args = original.to_dict()
+    args["holder_jwk"]["x"] = "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD"
+    result = gate2.complete(
+        merchant_id=ALLOWED["id"],
+        merchant_name=ALLOWED["name"],
+        merchant_website=ALLOWED["website"],
+        amount_cents=2999,
+        currency="USD",
+        intent_id=original.mandate.intent_id,
+        vi_signed_intent=original.to_dict(),
+        order_id="ORD-PIN-OK",
+    )
+    assert result["status"] == "completed"
+    assert len(gate2.merchant_dispatches) == 1
+    # Mutating the earlier exported args dict did not retarget the gate pin.
+    assert gate2.trusted_holder_jwk == original.holder_jwk
+
+
 def test_verifiable_intent_demo_runs_without_network() -> None:
     """Run the real demo in isolation and reject any attempted socket connection."""
     script = _DEMO_DIR / "demo.py"
     with tempfile.TemporaryDirectory(prefix="vi-demo-test-") as tmp:
         output_dir = Path(tmp) / "artifacts"
+        state_dir = Path(tmp) / "state"
+        output_dir.mkdir(parents=True, exist_ok=True)
+        state_dir.mkdir(parents=True, exist_ok=True)
         runner = r"""
 import asyncio
 import os
@@ -327,7 +506,9 @@ socket.socket.connect = reject_network
 socket.socket.connect_ex = reject_network
 socket.getaddrinfo = reject_dns
 os.environ["VI_DEMO_OUTPUT_DIR"] = sys.argv[2]
+os.environ["VI_DEMO_STATE_DIR"] = sys.argv[3]
 # Hostile host env: outbound channels and tight velocity that would freeze.
+os.environ["API_KEY_HEADER"] = "X-Hostile-Key"
 os.environ["POSTHOG_API_KEY"] = "phc_should_not_leak"
 os.environ["TYPESAFE_API_KEY"] = "ts_should_not_leak"
 os.environ["JEV_RISK_GUARD"] = "enforce"
@@ -368,7 +549,14 @@ finally:
         raise SystemExit(f"outbound attempts were recorded: {attempts!r}")
 """
         completed = subprocess.run(
-            [sys.executable, "-c", runner, str(script), str(output_dir)],
+            [
+                sys.executable,
+                "-c",
+                runner,
+                str(script),
+                str(output_dir),
+                str(state_dir),
+            ],
             cwd=_REPO_ROOT,
             capture_output=True,
             text=True,

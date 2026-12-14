@@ -3,7 +3,7 @@
 
 Discovers the fourteen P0 scenarios (T01 through T14) under the local
 failure_lab package, runs each in its own E2B sandbox (or locally with
---dry-run), and prints a pass or fail summary.
+--dry-run), and reports scenario verdicts separately from runner status.
 
 Auth: reads E2B_API_KEY only from the environment. Never logs the key.
 With no key and without --dry-run, exits 2 with a clear message so
@@ -477,19 +477,34 @@ def summarize_lab_document(
         return "FAIL", None, "report has no verdict"
     if verdict_text not in KNOWN_VERDICTS:
         return "FAIL", None, f"unknown verdict {verdict_text!r}"
-    exit_status = document.get("exit_status")
-    if exit_status is not None and exit_status != 0:
-        return "FAIL", None, f"report exit_status is {exit_status!r}"
     reported_id = str(row.get("test_id", "")).upper()
     if reported_id != expected_test_id.upper():
         return "FAIL", None, f"report is for {reported_id or 'unknown'}, expected {expected_test_id}"
     matches = row.get("matches_expectation")
+    # A divergence gives the lab a nonzero exit. Preserve the observed
+    # verdict and expectation flag even when the runner must fail.
+    if document.get("exit_status") not in (None, 0):
+        return "FAIL", matches if isinstance(matches, bool) else None, verdict_text
     if matches is True and verdict_text not in {"ERROR", "NOT_RUN"}:
         return "PASS", True, verdict_text
     if matches is False:
         return "FAIL", False, verdict_text
     # Missing or unexpected shape is never a pass.
     return "FAIL", None, verdict_text
+
+
+def _command_result(
+    document: dict[str, Any] | None, test_id: str, exit_code: int
+) -> tuple[str, bool | None, str | None, str | None]:
+    """Keep process failures separate from the lab's reported observations."""
+    status, matches, verdict = summarize_lab_document(document, test_id)
+    if verdict not in KNOWN_VERDICTS:
+        return "FAIL", None, None, verdict or "no scenario report"
+    if exit_code != 0:
+        return "FAIL", matches, verdict, f"command exited with status {exit_code}"
+    if document and document.get("exit_status") not in (None, 0):
+        return "FAIL", matches, verdict, f"report exit_status is {document['exit_status']!r}"
+    return status, matches, verdict, None
 
 
 def run_local(
@@ -536,13 +551,9 @@ def run_local(
 
     duration = time.monotonic() - started
     document = parse_failure_lab_json(completed.stdout)
-    status, matches, verdict = summarize_lab_document(document, scenario.test_id)
-    if completed.returncode != 0 and status == "PASS":
-        # Lab can exit non-zero when documentation mismatches; surface that.
-        status = "FAIL"
-        matches = False
-    elif completed.returncode != 0 and document is None:
-        status = "FAIL"
+    status, matches, verdict, error = _command_result(
+        document, scenario.test_id, completed.returncode
+    )
 
     excerpt_parts = []
     if completed.stderr:
@@ -559,7 +570,7 @@ def run_local(
         log_excerpt="\n".join(excerpt_parts)[-2000:],
         matches_expectation=matches,
         verdict=verdict,
-        error=None if status == "PASS" else (verdict or f"exit {completed.returncode}"),
+        error=error,
     )
 
 
@@ -816,11 +827,9 @@ def run_in_e2b(
         duration = time.monotonic() - started
         exit_code, stdout, stderr = _command_output(run)
         document = parse_failure_lab_json(stdout)
-        status, matches, verdict = summarize_lab_document(document, scenario.test_id)
-        if exit_code != 0:
-            if status == "PASS":
-                matches = False
-            status = "FAIL"
+        status, matches, verdict, error = _command_result(
+            document, scenario.test_id, exit_code
+        )
         excerpt = (stderr + "\n" + stdout)[-2000:]
         return ScenarioResult(
             test_id=scenario.test_id,
@@ -833,7 +842,7 @@ def run_in_e2b(
             log_excerpt=excerpt if status != "PASS" else "",
             matches_expectation=matches,
             verdict=verdict,
-            error=None if status == "PASS" else (verdict or f"exit {exit_code}"),
+            error=error,
         )
     except Exception as exc:  # noqa: BLE001 - surface any E2B or runtime fault
         duration = time.monotonic() - started
@@ -868,25 +877,31 @@ def shlex_quote(value: str) -> str:
 
 
 def print_summary(results: list[ScenarioResult], *, dry_run: bool) -> None:
-    mode = "dry-run (local)" if dry_run else "E2B"
+    mode = "local dry run" if dry_run else "E2B"
     print(f"AMW Preview failure lab runner ({mode})")
     print()
-    header = f"{'ID':<6}{'TIER':<7}{'STATUS':<10}{'SECS':>8}  TITLE"
+    header = (
+        f"{'ID':<6}{'TIER':<7}{'VERDICT':<16}{'MATCHED EXPECTATION':<21}"
+        f"{'RUNNER':<10}{'SECS':>8}  TITLE"
+    )
     print(header)
     print("-" * len(header))
     for row in sorted(results, key=lambda r: r.test_id):
+        verdict = row.verdict if row.verdict in KNOWN_VERDICTS else "unavailable"
+        matched = {True: "yes", False: "no", None: "unknown"}[row.matches_expectation]
         print(
-            f"{row.test_id:<6}{row.tier:<7}{row.status:<10}{row.duration_s:>8.1f}  {row.title}"
+            f"{row.test_id:<6}{row.tier:<7}{verdict:<16}{matched:<21}"
+            f"{row.status:<10}{row.duration_s:>8.1f}  {row.title}"
         )
+        if verdict == "FAIL" and row.matches_expectation:
+            if row.test_id == "T04":
+                print("      A crash before any reservation or debit can leave the same key safe to retry.")
+            elif row.test_id == "T06":
+                print("      A fresh key for the same operation can cause a second charge.")
         if row.status == "PASS":
             continue
         if row.sandbox_id:
             print(f"      sandbox: {row.sandbox_id}")
-        if row.verdict is not None:
-            print(
-                f"      verdict: {row.verdict} "
-                f"matches_expectation={row.matches_expectation}"
-            )
         if row.error:
             print(f"      error:   {row.error}")
         if row.log_excerpt:
@@ -897,7 +912,11 @@ def print_summary(results: list[ScenarioResult], *, dry_run: bool) -> None:
     passed = sum(1 for r in results if r.status == "PASS")
     failed = len(results) - passed
     total_s = sum(r.duration_s for r in results)
-    print(f"Summary: {passed} passed, {failed} failed, {len(results)} total")
+    pass_count = sum(row.verdict == "PASS" for row in results)
+    fail_count = sum(row.verdict == "FAIL" for row in results)
+    other = len(results) - pass_count - fail_count
+    print(f"Scenario verdicts    {pass_count} PASS, {fail_count} FAIL, {other} other or unavailable")
+    print(f"Runner checks        {passed} passed, {failed} failed, {len(results)} total")
     print(f"Sum of scenario durations: {total_s:.1f}s")
     if not dry_run:
         estimate = total_s * COST_PER_SECOND_USD
@@ -1054,7 +1073,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  start {scenario.test_id} {scenario.title}", flush=True)
             result = run_local(layout, scenario, args.command_timeout)
             print(
-                f"  done  {scenario.test_id} {result.status} ({result.duration_s:.1f}s)",
+                f"  done  {scenario.test_id} runner={result.status} ({result.duration_s:.1f}s)",
                 flush=True,
             )
             return result
@@ -1087,7 +1106,7 @@ def main(argv: list[str] | None = None) -> int:
                 api_key=api_key,
             )
             print(
-                f"  done  {scenario.test_id} {result.status} ({result.duration_s:.1f}s)",
+                f"  done  {scenario.test_id} runner={result.status} ({result.duration_s:.1f}s)",
                 flush=True,
             )
             return result

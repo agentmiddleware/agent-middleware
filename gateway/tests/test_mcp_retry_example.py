@@ -15,6 +15,7 @@ from app.main import app
 from app.services import dogfood_tool
 from app.services.service_registry import get_service_registry
 from tests.test_examples_smoke import _load_retry_module
+from tests.test_mcp_trust_mode import strict_trust_mode  # noqa: F401 - fixture
 from tests.test_standard_mcp_endpoint import (
     MCP_HEADERS,
     _ledger_debits,
@@ -22,6 +23,8 @@ from tests.test_standard_mcp_endpoint import (
     _rpc,
 )
 from tests.test_trust_helpers import create_tool_permit, provision_agent_wallet
+
+pytestmark = [pytest.mark.anyio, pytest.mark.usefixtures("strict_trust_mode")]
 
 NOTES = dogfood_tool.DOGFOOD_TOOL_ID
 ECHO = "partner.echo"
@@ -61,7 +64,6 @@ async def _issue(client, agent, tool):
     return permit["permit_id"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(("tool", "field"), [(NOTES, "text"), (ECHO, "message")])
 @pytest.mark.parametrize("explicit", [True, False])
 async def test_example_replays_one_signed_receipt(
@@ -123,7 +125,6 @@ async def test_example_replays_one_signed_receipt(
         assert echo_calls == [params["arguments"][field]]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("fault", ["denial", "permit", "receipt", "first", "retry"])
 async def test_example_rejects_unsuccessful_or_mismatched_results(
     gateway, monkeypatch, fault

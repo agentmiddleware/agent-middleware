@@ -108,7 +108,11 @@ def test_saved_demo_credentials_and_interrupted_calls(page):
         expect(main).to_contain_text("creates a new request key and can debit")
         expect(main.locator('a[href="/docs/calls-and-request-keys/"]')).to_be_visible()
 
-    expect(page.get_by_role("link", name="--resume FILE")).to_be_visible()
+    recovery = page.get_by_role("link", name="recover an interrupted run")
+    expect(recovery).to_be_visible()
+    expect(recovery).to_have_attribute(
+        "href", "https://github.com/agentmiddleware/amw-demo#recover-an-interrupted-run"
+    )
     page.get_by_role("link", name="skip to the example").click()
     expect(page.locator("#run-the-example")).to_be_in_viewport()
     page.goto(ORIGIN + "/try/")

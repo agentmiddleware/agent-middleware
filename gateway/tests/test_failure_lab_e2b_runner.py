@@ -2,7 +2,10 @@
 
 import json
 import runpy
+import signal
 import subprocess
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -129,3 +132,121 @@ def test_default_sandbox_timeout_covers_oom_retry():
     command = runner["DEFAULT_COMMAND_TIMEOUT_S"]
     retries = runner["OOM_COMMAND_RETRIES"]
     assert runner["DEFAULT_SANDBOX_TIMEOUT_S"] == ((2 + retries) * command) + 60
+
+
+class _FakeSandbox:
+    def __init__(self, sandbox_id: str, kills: list[str]) -> None:
+        self.sandbox_id = sandbox_id
+        self._kills = kills
+
+    def kill(self) -> None:
+        self._kills.append(self.sandbox_id)
+
+
+def test_second_signal_between_flag_and_thread_still_kills(monkeypatch):
+    """Two back-to-back shutdown requests must still run the kill pass.
+
+    On the buggy path, _begin_shutdown set _KILL_PASS_STARTED and then started
+    a cleanup thread. A second signal between those steps saw the flag and
+    returned; if the first Thread.start never resumed, tracked sandboxes leaked.
+    With the fix, the handler only wakes a startup watcher. Simulate the race by
+    delivering a second shutdown as soon as the kill pass begins, and assert
+    every tracked sandbox is still killed exactly once.
+    """
+    runner = runpy.run_path(str(RUNNER))
+    kills: list[str] = []
+    for sandbox_id in ("sbx-a", "sbx-b"):
+        runner["_LIVE_SANDBOXES"].add(_FakeSandbox(sandbox_id, kills))
+
+    real_kill = runner["_kill_live_sandboxes"]
+    injected = {"done": False}
+
+    def _kill_with_second_signal(*args, **kwargs):
+        if not injected["done"]:
+            injected["done"] = True
+            # Second SIGTERM/SIGINT while the first kill pass is starting.
+            runner["_begin_shutdown"]()
+        return real_kill(*args, **kwargs)
+
+    # runpy.run_path returns a shallow copy; patch the function's real globals.
+    monkeypatch.setitem(
+        runner["_shutdown_watcher"].__globals__,
+        "_kill_live_sandboxes",
+        _kill_with_second_signal,
+    )
+    runner["_install_signal_handlers"]()
+    runner["_begin_shutdown"]()
+
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and sorted(kills) != ["sbx-a", "sbx-b"]:
+        time.sleep(0.01)
+    assert sorted(kills) == ["sbx-a", "sbx-b"]
+    assert kills.count("sbx-a") == 1
+    assert kills.count("sbx-b") == 1
+    assert runner["_KILL_PASS_STARTED"].is_set()
+    assert injected["done"] is True
+
+
+def test_signal_handler_does_not_start_threads_or_take_locks(monkeypatch):
+    """Handler must stay async-signal-safe: no Thread.start, no lock acquire."""
+    runner = runpy.run_path(str(RUNNER))
+    runner["_install_signal_handlers"]()
+    handler = signal.getsignal(signal.SIGTERM)
+    assert callable(handler)
+
+    thread_names: list[str] = []
+    real_start = threading.Thread.start
+
+    def _track_start(self, *args, **kwargs):
+        thread_names.append(self.name)
+        return real_start(self, *args, **kwargs)
+
+    monkeypatch.setattr(threading.Thread, "start", _track_start)
+    lock = runner["_LIVE_SANDBOXES_LOCK"]
+    assert lock.acquire(blocking=False)
+
+    done = threading.Event()
+    raised: list[BaseException] = []
+
+    def _call_handler() -> None:
+        try:
+            handler(signal.SIGTERM, None)
+        except SystemExit as exc:
+            raised.append(exc)
+        finally:
+            done.set()
+
+    try:
+        caller = threading.Thread(target=_call_handler, name="handler-caller")
+        # Use real start so tracking does not recurse on the caller thread.
+        real_start(caller)
+        assert done.wait(timeout=2.0), "signal handler hung while lock held"
+    finally:
+        lock.release()
+
+    assert any(isinstance(exc, SystemExit) for exc in raised)
+    assert "e2b-kill-pass" not in thread_names
+
+
+def test_double_shutdown_request_runs_kill_pass_once():
+    """Install watcher, request shutdown twice, every sandbox is killed once."""
+    runner = runpy.run_path(str(RUNNER))
+    kills: list[str] = []
+    for sandbox_id in ("sbx-1", "sbx-2", "sbx-3"):
+        runner["_LIVE_SANDBOXES"].add(_FakeSandbox(sandbox_id, kills))
+
+    runner["_install_signal_handlers"]()
+    runner["_begin_shutdown"]()
+    runner["_begin_shutdown"]()
+
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and sorted(kills) != [
+        "sbx-1",
+        "sbx-2",
+        "sbx-3",
+    ]:
+        time.sleep(0.01)
+    assert sorted(kills) == ["sbx-1", "sbx-2", "sbx-3"]
+    assert kills.count("sbx-1") == 1
+    assert kills.count("sbx-2") == 1
+    assert kills.count("sbx-3") == 1

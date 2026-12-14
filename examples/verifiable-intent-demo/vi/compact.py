@@ -239,11 +239,24 @@ def issue_intent(
 
 
 def verify_signed_intent(
-    signed: SignedIntent, *, now: int | None = None
+    signed: SignedIntent,
+    *,
+    trusted_holder_jwk: dict[str, str] | None = None,
+    now: int | None = None,
 ) -> ConstraintCheckResult:
-    """Verify the ES256 signature and basic temporal bounds on the intent."""
+    """Verify the ES256 signature and basic temporal bounds on the intent.
+
+    When ``trusted_holder_jwk`` is supplied, the mandate must present that
+    exact public key. Callers should pin the user key outside agent-controlled
+    tool arguments so a replacement mandate cannot swap in its own key.
+    """
     result = ConstraintCheckResult()
     current = int(time.time()) if now is None else now
+    if trusted_holder_jwk is not None and signed.holder_jwk != trusted_holder_jwk:
+        result.satisfied = False
+        result.violations.append("holder_jwk does not match trusted user key")
+        return result
+    verify_jwk = trusted_holder_jwk or signed.holder_jwk
     signing_input = canonical_json(signed.mandate.to_dict())
     digest = hashlib.sha256(signing_input).hexdigest()
     if digest != signed.signing_input_sha256:
@@ -254,7 +267,7 @@ def verify_signed_intent(
         result.satisfied = False
         result.violations.append(f"unsupported alg: {signed.alg}")
         return result
-    if not _es256_verify(signing_input, signed.signature, signed.holder_jwk):
+    if not _es256_verify(signing_input, signed.signature, verify_jwk):
         result.satisfied = False
         result.violations.append("ES256 signature invalid")
         return result
@@ -268,6 +281,8 @@ def verify_signed_intent(
         return result
     result.checked.append("intent_signature")
     result.checked.append("intent_validity_window")
+    if trusted_holder_jwk is not None:
+        result.checked.append("trusted_holder_jwk")
     return result
 
 
@@ -287,10 +302,13 @@ def _merchant_matches(candidate: dict[str, Any], target: dict[str, Any]) -> bool
 
 
 def check_constraints(
-    signed: SignedIntent, fulfillment: Fulfillment
+    signed: SignedIntent,
+    fulfillment: Fulfillment,
+    *,
+    trusted_holder_jwk: dict[str, str] | None = None,
 ) -> ConstraintCheckResult:
     """Check fulfillment against intent constraints (constraints.md section 4)."""
-    result = verify_signed_intent(signed)
+    result = verify_signed_intent(signed, trusted_holder_jwk=trusted_holder_jwk)
     if not result.satisfied:
         return result
 

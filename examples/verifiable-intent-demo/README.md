@@ -56,4 +56,5 @@ VI repository: https://github.com/agent-intent/verifiable-intent
 * AMW is in Preview.
 * The checkout tool is a local simulated stub. No real payments, no card data, and no network calls to Mastercard or any payment network.
 * Verifiable Intent is a draft specification (v0.1). This example implements a compact form of the L2 constraint vocabulary for a short demo, not a production credential stack.
+* The demo pins the user public key and intent id in the local checkout gate, outside agent controlled tool arguments. It still omits the full VI credential chain.
 * This project is not affiliated with or endorsed by Mastercard or Google.

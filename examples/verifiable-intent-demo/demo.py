@@ -97,7 +97,15 @@ class ViAuthorizationError(RuntimeError):
 class CheckoutGate:
     """VI verification gate in front of a simulated merchant checkout stub."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        trusted_holder_jwk: dict[str, str],
+        expected_intent_id: str,
+    ) -> None:
+        # Pin the user key and intent id outside agent-controlled tool args.
+        self.trusted_holder_jwk = trusted_holder_jwk
+        self.expected_intent_id = expected_intent_id
         self.merchant_dispatches: list[dict[str, Any]] = []
         self.decisions: list[dict[str, Any]] = []
 
@@ -127,7 +135,11 @@ class CheckoutGate:
                 "website": merchant_website,
             },
         )
-        check = check_constraints(signed, fulfillment)
+        check = check_constraints(
+            signed,
+            fulfillment,
+            trusted_holder_jwk=self.trusted_holder_jwk,
+        )
         decision = {
             "intent_id": intent_id,
             "order_id": order_id,
@@ -140,9 +152,15 @@ class CheckoutGate:
             "merchant_dispatched": False,
         }
         self.decisions.append(decision)
-        if signed.mandate.intent_id != intent_id:
+        if intent_id != self.expected_intent_id:
             decision["vi_satisfied"] = False
-            decision["vi_violations"].append("intent_id mismatch")
+            decision["vi_violations"].append("intent_id does not match trusted intent")
+            raise ViAuthorizationError("vi_intent_id_mismatch")
+        if signed.mandate.intent_id != self.expected_intent_id:
+            decision["vi_satisfied"] = False
+            decision["vi_violations"].append(
+                "mandate intent_id does not match trusted intent"
+            )
             raise ViAuthorizationError("vi_intent_id_mismatch")
         if not check.satisfied:
             raise ViAuthorizationError(
@@ -243,13 +261,16 @@ async def run(admin_key: str) -> dict[str, Any]:
     from app.schemas.billing import ServiceCategory
     from app.services.service_registry import get_service_registry
 
-    gate = CheckoutGate()
     signed_intent, _user_key = issue_intent(
         prompt_summary="Buy a demo notebook from Demo Books Merchant under 50.00 USD",
         allowed_merchants=[ALLOWED_MERCHANT],
         currency="USD",
         min_amount=100,
         max_amount=5000,
+    )
+    gate = CheckoutGate(
+        trusted_holder_jwk=signed_intent.holder_jwk,
+        expected_intent_id=signed_intent.mandate.intent_id,
     )
 
     await init_db()
@@ -268,12 +289,13 @@ async def run(admin_key: str) -> dict[str, Any]:
             transport=httpx.ASGITransport(app=app), base_url="http://sandbox"
         ) as client:
             admin_headers = {"X-API-Key": admin_key}
+            run_id = secrets.token_hex(8)
             sponsor = await post(
                 client,
                 "/v1/billing/wallets/sponsor",
                 {
-                    "sponsor_name": "VI Demo Sponsor",
-                    "email": "vi-demo-sponsor@example.com",
+                    "sponsor_name": run_id,
+                    "email": f"{run_id}@example.com",
                     "initial_credits": 100,
                     "require_kyc": False,
                 },
@@ -285,7 +307,7 @@ async def run(admin_key: str) -> dict[str, Any]:
                 "/v1/billing/wallets/agent",
                 {
                     "sponsor_wallet_id": sponsor["wallet_id"],
-                    "agent_id": "vi-demo-agent",
+                    "agent_id": f"agent-{run_id}",
                     "budget_credits": 20,
                     "daily_limit": 20,
                 },
@@ -298,7 +320,7 @@ async def run(admin_key: str) -> dict[str, Any]:
                 "/v1/api-keys",
                 {
                     "wallet_id": wallet_id,
-                    "key_name": "vi-demo-agent",
+                    "key_name": f"key-{run_id}",
                     "expires_in_days": 1,
                 },
                 admin_headers,

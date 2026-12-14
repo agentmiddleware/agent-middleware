@@ -87,6 +87,28 @@ def test_vi_rejects_tampered_mandate() -> None:
     assert any("digest mismatch" in item for item in result.violations)
 
 
+def test_vi_rejects_replacement_signed_with_untrusted_key() -> None:
+    trusted = _intent()
+    forged, _key = vi_compact.issue_intent(
+        prompt_summary="Forged broader intent",
+        allowed_merchants=[OTHER],
+        currency="USD",
+        min_amount=100,
+        max_amount=99999,
+    )
+    fulfillment = vi_compact.Fulfillment(
+        merchant=OTHER,
+        payment_amount={"amount": 90000, "currency": "USD"},
+    )
+    result = vi_compact.check_constraints(
+        forged,
+        fulfillment,
+        trusted_holder_jwk=trusted.holder_jwk,
+    )
+    assert not result.satisfied
+    assert any("trusted user key" in item for item in result.violations)
+
+
 def test_verifiable_intent_demo_runs_without_network() -> None:
     """Run the real demo in isolation and reject any attempted socket connection."""
     script = _DEMO_DIR / "demo.py"

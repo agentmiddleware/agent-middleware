@@ -161,7 +161,7 @@ python examples/mcp_tool_example.py --serve
 
 ---
 
-### `verifiable-intent-demo/` — Verifiable Intent + AMW checkout (Preview)
+### `verifiable-intent-demo/`: Verifiable Intent + AMW checkout (Preview)
 
 Self contained demo of Agent Middleware in front of a simulated merchant
 checkout authorized with a compact Verifiable Intent (VI) mandate. Shows allow,

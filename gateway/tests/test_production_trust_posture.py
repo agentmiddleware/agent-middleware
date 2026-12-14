@@ -283,11 +283,12 @@ async def test_anonymous_tool_catalogs_are_401_in_production(
 @pytest.mark.production_trust
 @pytest.mark.anyio
 async def test_unknown_key_cannot_read_tool_catalog(client, production_trust_flags):
-    resp = await client.get(
-        "/mcp/tools.json", headers={"X-API-Key": "bogusbogus-not-a-real-key"}
-    )
-    assert resp.status_code == 403
-    assert resp.json()["detail"]["error"] == "invalid_api_key"
+    for path in ("/mcp/tools.json", "/v1/discover"):
+        resp = await client.get(
+            path, headers={"X-API-Key": "bogusbogus-not-a-real-key"}
+        )
+        assert resp.status_code == 403, path
+        assert resp.json()["detail"]["error"] == "invalid_api_key", path
 
 
 @pytest.mark.production_trust

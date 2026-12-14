@@ -1564,7 +1564,6 @@ async def _demo_tool_denial_receipt(
     endpoint: str,
     transport: str,
     request_id: str | None,
-    transport_key: str | None,
 ) -> dict[str, Any] | None:
     """Find the calling demo key's sign-up authority, without minting any.
 
@@ -1628,7 +1627,7 @@ async def _demo_tool_denial_receipt(
             endpoint=endpoint,
             transport=transport,
             request_id=request_id,
-            transport_key=transport_key,
+            transport_key=None,
             demo_issue_denial=True,
         )
     except ReceiptError as exc:
@@ -1742,6 +1741,13 @@ async def _action_request_denial_receipt(
                         raise ReceiptError("receipt_prev_unverified")
         # A sequence race must not append another audit event for this request.
         if audit is None:
+            metadata: dict[str, Any] = {
+                "evidence_scope": "request_denial",
+                "permit_id": permit_id,
+                "request_hash": sha256_hex(denied_request),
+            }
+            if not demo_issue_denial:
+                metadata["transport_idempotency_key"] = transport_key
             audit = await _audit_mcp_invocation(
                 decision=decision,
                 endpoint=endpoint,
@@ -1749,12 +1755,7 @@ async def _action_request_denial_receipt(
                 ok=False,
                 error=reason,
                 effects_committed=False,
-                extra_metadata={
-                    "evidence_scope": "request_denial",
-                    "permit_id": permit_id,
-                    "transport_idempotency_key": transport_key,
-                    "request_hash": sha256_hex(denied_request),
-                },
+                extra_metadata=metadata,
             )
         receipt = await get_receipt_service().create_receipt(
             permit_id=permit_id,
@@ -2052,7 +2053,6 @@ async def _execute_registered_tool_inner(
                 endpoint=endpoint,
                 transport=transport,
                 request_id=request_id,
-                transport_key=idempotency_key,
             )
             if demo_denial_receipt is None:
                 # One record per refusal: an attributable refusal is recorded
@@ -5825,7 +5825,6 @@ async def _maybe_mint_demo_permit(request: GovernedRequest) -> str | None:
             endpoint=request.endpoint,
             transport=request.transport,
             request_id=request.request_id,
-            transport_key=request.idempotency_key,
         )
         if receipt is None:
             # One record per refusal: only an unattributable refusal gets the

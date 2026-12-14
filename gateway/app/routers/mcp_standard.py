@@ -813,7 +813,6 @@ async def _governed_tools_call(
                 endpoint="/mcp",
                 transport="jsonrpc",
                 request_id=request_id,
-                transport_key=client_idempotency_key,
             )
         except AuditChainContendedError as evidence_error:
             raise _mcp_error(-32005, "audit_chain_head_contention") from evidence_error

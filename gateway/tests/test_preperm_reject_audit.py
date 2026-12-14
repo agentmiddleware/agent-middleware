@@ -510,6 +510,52 @@ async def test_17_key_and_demo_tool_not_allowed(
 
 
 @pytest.mark.anyio
+async def test_demo_without_signup_permit_records_redacted_allowlist_denial(
+    client, clean_database, demo_settings, monkeypatch
+):
+    # Excluding partner.echo prevents the demo key from getting a sign-up permit.
+    monkeypatch.setattr(demo_settings, "DEMO_ALLOWED_TOOLS", "partner.other")
+    demo = await client.post("/v1/demo/keys", json={})
+    assert demo.status_code == 201, demo.text
+    key = demo.json()
+    assert key["permit_id"] is None
+
+    tool = "preperm.demo.denied"
+    _register_tool(tool)
+    try:
+        before_receipts = await _receipt_count()
+        denied = await client.post(
+            "/mcp/messages",
+            json=_tools_call(
+                tool=tool,
+                wallet_id=key["wallet_id"],
+                arguments={"message": FAKE_ARG_VALUE},
+                idempotency_key=FAKE_IDEMPOTENCY_KEY,
+            ),
+            headers={"X-API-Key": key["api_key"], "Signature": FAKE_SIGNATURE},
+        )
+        assert denied.status_code == 200, denied.text
+        error = denied.json()["error"]
+        assert error["message"] == "demo_tool_not_allowed"
+        assert "receipt" not in (error.get("data") or {})
+        assert await _receipt_count() == before_receipts
+        [event] = await _load_preperm_rows()
+        assert event.error == "demo_tool_not_allowed"
+        assert event.wallet_id == key["wallet_id"]
+        assert event.key_id == key["key_id"]
+        assert json.loads(event.metadata_json)["reject_stage"] == "tool_allowlist"
+        _assert_no_secrets(
+            await _dump_event_text(event),
+            key["api_key"],
+            FAKE_ARG_VALUE,
+            FAKE_IDEMPOTENCY_KEY,
+            FAKE_SIGNATURE,
+        )
+    finally:
+        get_service_registry().unregister_local(tool)
+
+
+@pytest.mark.anyio
 async def test_18_existing_paths_stay_mcp_invoke_only(
     client, clean_database, preperm_flags, strict_trust_mode
 ):

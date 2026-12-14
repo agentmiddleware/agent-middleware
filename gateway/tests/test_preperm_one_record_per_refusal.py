@@ -41,7 +41,7 @@ from tests.test_action_invocation import (
     assert_action_accounting,
     invoke_action,
 )
-from tests.test_trust_helpers import provision_agent_wallet
+from tests.test_trust_helpers import create_tool_permit, provision_agent_wallet
 
 action_runtime = _action_runtime
 
@@ -350,6 +350,45 @@ async def test_attributable_key_tool_not_allowed_one_event_per_refusal(
             assert event["error"] == "key_tool_not_allowed"
             meta = json.loads(event["metadata_json"] or "{}")
             assert meta["reject_stage"] == "tool_allowlist"
+    finally:
+        get_service_registry().unregister_local(tool_name)
+
+
+@pytest.mark.anyio
+async def test_key_tool_refusal_with_permit_has_audit_without_receipt(
+    client, clean_database, preperm_flags
+):
+    provisioned = await provision_agent_wallet(client)
+    wallet_id = provisioned["agent_wallet_id"]
+    tool_name = "preperm.one.record.key.denied"
+    _register_tool(tool_name)
+    try:
+        key = await get_api_key_service().create_key(
+            wallet_id=wallet_id,
+            allowed_tools=["other.tool.only"],
+        )
+        permit = await create_tool_permit(
+            client,
+            wallet_id=wallet_id,
+            key_id=key["key_id"],
+            tool_name=tool_name,
+        )
+        before_events = await _count_preperm_reject_events(wallet_id=wallet_id)
+        before_receipts = await _count_receipts(wallet_id=wallet_id)
+        payload = _tools_call(tool=tool_name, wallet_id=wallet_id)
+        payload["params"]["mcpContext"]["permit_id"] = permit["permit_id"]
+
+        response = await client.post(
+            "/mcp/messages", json=payload, headers={"X-API-Key": key["api_key"]}
+        )
+
+        assert response.status_code == 200
+        assert response.json()["error"]["message"] == "key_tool_not_allowed"
+        assert "receipt" not in response.json()["error"].get("data", {})
+        assert (
+            await _count_preperm_reject_events(wallet_id=wallet_id) == before_events + 1
+        )
+        assert await _count_receipts(wallet_id=wallet_id) == before_receipts
     finally:
         get_service_registry().unregister_local(tool_name)
 

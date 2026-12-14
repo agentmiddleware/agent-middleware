@@ -415,7 +415,7 @@ async def test_later_auto_permit_cannot_replace_missing_signup_authority(
 
 
 @pytest.mark.parametrize("surface", SURFACES)
-@pytest.mark.parametrize("supplied_permit", ["own", "foreign"])
+@pytest.mark.parametrize("supplied_permit", ["own", "foreign", "absent"])
 async def test_pipeline_denial_uses_callers_signup_permit(
     client,
     clean_database,
@@ -434,17 +434,30 @@ async def test_pipeline_denial_uses_callers_signup_permit(
     other = await _demo_key(client)
     monkeypatch.setattr(demo_settings, "DEMO_ALLOWED_TOOLS", "partner.echo")
     before = await _financial_snapshot()
+    permit_id = {
+        "own": demo["permit_id"],
+        "foreign": other["permit_id"],
+        "absent": None,
+    }[supplied_permit]
+    request_key = "demo-denial-private-retry-key"
     body = _denial(
         await _invoke(
-            client,
-            demo,
-            surface,
-            permit_id=(demo if supplied_permit == "own" else other)["permit_id"],
+            client, demo, surface, permit_id=permit_id, request_key=request_key
         ),
         surface,
     )
     assert body["receipt"]["permit_id"] == demo["permit_id"]
     assert body["receipt"]["wallet_id"] == demo["wallet_id"]
+    async with get_session_factory()() as session:
+        receipt = await session.get(ReceiptModel, body["receipt"]["receipt_id"])
+        assert receipt is not None
+        event = await session.get(ControlPlaneAuditEventModel, receipt.audit_event_id)
+    assert event is not None and event.event == "mcp.invoke"
+    assert event.error == "demo_tool_not_allowed"
+    metadata = json.loads(event.metadata_json)
+    assert metadata["request_hash"] == receipt.request_hash
+    assert request_key not in event.metadata_json
+    assert "transport_idempotency_key" not in metadata
     assert await _financial_snapshot() == before
     assert echo_tools == []
 

@@ -14,7 +14,7 @@ from sqlalchemy import case, func, or_, select, update as sa_update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
-from app.core.config import get_settings
+from app.core.config import DuplicateGuardMode, get_settings
 from app.core.credits import credit_amount_fits_storage
 from app.core.resilience import (
     WRITE_CONFLICT_MAX_ATTEMPTS,
@@ -309,6 +309,8 @@ def permit_model_to_response(model: PermitModel) -> PermitResponse:
             {name: getattr(model, name) for name in ActionPermitFields.model_fields}
         ).model_dump(),
         permit_id=model.permit_id,
+        business_operation_id=model.business_operation_id,
+        outcome_contract=model.outcome_contract,
         issuer_wallet_id=model.issuer_wallet_id,
         subject_wallet_id=model.subject_wallet_id,
         subject_key_id=model.subject_key_id,
@@ -454,6 +456,18 @@ class PermitService:
         subject_key_id: str | None = None,
         permit_id: str | None = None,
     ) -> PermitResponse:
+        if (
+            request.business_operation_id is not None
+            or request.outcome_contract is not None
+        ):
+            from app.services.operation_binding import valid_operation_permit
+
+            if not valid_operation_permit(request):
+                raise PermitCreationRejectedError("outcome_contract_invalid")
+            # A business operation is correlated to exactly one dispatch.
+            request = request.model_copy(
+                update={"max_calls_per_tool": {request.allowed_tools[0]: 1}}
+            )
         if request.max_credits.is_finite() and request.max_credits <= Decimal("0"):
             raise PermitCreationRejectedError("max_credits_must_be_positive")
         if not credit_amount_fits_storage(request.max_credits):
@@ -519,6 +533,8 @@ class PermitService:
             issuer_wallet_id=request.issuer_wallet_id,
             subject_wallet_id=request.subject_wallet_id,
             subject_key_id=effective_key_id,
+            business_operation_id=request.business_operation_id,
+            outcome_contract=request.outcome_contract,
             scopes_json=json.dumps(scopes),
             allowed_tools_json=json.dumps(request.allowed_tools),
             max_credits=request.max_credits,
@@ -1158,6 +1174,27 @@ class PermitService:
                 ),
             )
 
+        # Apply constraints to the provider payload, including any correlation
+        # marker the adapter adds. An exact grant must cover the marker itself.
+        if model.outcome_contract is not None and arguments is not None:
+            from app.services.operation_binding import upstream_arguments
+
+            try:
+                projected = upstream_arguments(model, arguments)
+            except ValueError:
+                return PermitValidation(False, "operation_binding_invalid", model)
+            if projected != arguments:
+                settings = get_settings()
+                if tool_name in settings.MCP_INTENT_POLICIES:
+                    return PermitValidation(False, "intent_binding_mismatch", model)
+                if (
+                    model.action_contract_version is not None
+                    or model.requires_human_approval
+                    or settings.JEV_RISK_GUARD == DuplicateGuardMode.ENFORCE
+                ):
+                    return PermitValidation(False, "operation_binding_invalid", model)
+                arguments = projected
+
         # 3. forbidden_fields
         forbidden = _loads_list(model.forbidden_fields_json or "[]")
         if forbidden and arguments:
@@ -1727,100 +1764,9 @@ class PermitService:
                         # Another caller claimed it first; its transaction owns
                         # the single decrement.
                         return False
-                    # If this attempt holds a call slot, release it by decrementing
-                    # the tool_call_counts_json counter. This happens in the same
-                    # transaction as the budget release, so it's once-only.
-                    permit_update_values: dict[str, Any] = {
-                        "spent_credits": case(
-                            (
-                                cast(
-                                    ColumnElement[bool],
-                                    PermitModel.spent_credits
-                                    - attempt.credits_authorized
-                                    < Decimal("0"),
-                                ),
-                                Decimal("0"),
-                            ),
-                            else_=PermitModel.spent_credits
-                            - attempt.credits_authorized,
-                        ),
-                        "updated_at": now,
-                    }
-
-                    original_counts_json = None
-                    if attempt.call_slot_reserved:
-                        # Only release call slot if attempt never dispatched.
-                        # A dispatched attempt consumed its slot even if it later
-                        # errored and was refunded - the slot was used.
-                        if attempt.dispatched_at is None:
-                            # Pre-dispatch failure: release the call slot
-                            permit = await session.get(PermitModel, attempt.permit_id)
-                            if permit is not None:
-                                original_counts_json = permit.tool_call_counts_json
-                                current_counts = _loads_dict(
-                                    original_counts_json or "{}"
-                                )
-                                tool_name = attempt.public_tool_id
-                                if tool_name in current_counts:
-                                    current_count = current_counts[tool_name]
-                                    if (
-                                        isinstance(current_count, int)
-                                        and current_count > 0
-                                    ):
-                                        updated_counts = dict(current_counts)
-                                        updated_counts[tool_name] = current_count - 1
-                                        permit_update_values[
-                                            "tool_call_counts_json"
-                                        ] = json.dumps(updated_counts)
-
-                    # Atomic clamped decrement so a concurrent reservation on the
-                    # same permit is not clobbered by a read-modify-write here.
-                    # Add CAS on tool_call_counts_json when releasing a slot to
-                    # prevent concurrent releases from clobbering each other.
-                    where_conditions = [
-                        cast(
-                            ColumnElement[bool],
-                            PermitModel.permit_id == attempt.permit_id,
-                        )
-                    ]
-                    if (
-                        attempt.call_slot_reserved
-                        and "tool_call_counts_json" in permit_update_values
-                    ):
-                        # Add optimistic lock: only succeed if counts haven't changed
-                        if original_counts_json is None:
-                            where_conditions.append(
-                                cast(
-                                    ColumnElement[bool],
-                                    cast(Any, PermitModel.tool_call_counts_json).is_(
-                                        None
-                                    ),
-                                )
-                            )
-                        else:
-                            where_conditions.append(
-                                cast(
-                                    ColumnElement[bool],
-                                    PermitModel.tool_call_counts_json
-                                    == original_counts_json,
-                                )
-                            )
-
-                    released = await session.execute(
-                        sa_update(PermitModel)
-                        .where(*where_conditions)
-                        .values(**permit_update_values)
-                        .execution_options(synchronize_session=False)
+                    await self.release_claimed_dispatch_reservation(
+                        session, attempt, now=now
                     )
-                    if (cast(Any, released).rowcount or 0) == 0:
-                        # CAS failed - either permit doesn't exist or counts changed.
-                        # Check if permit exists to distinguish the cases.
-                        check_permit = await session.get(PermitModel, attempt.permit_id)
-                        if check_permit is None:
-                            raise PermitError("permit_not_found")
-                        # Permit exists but CAS failed - counts changed concurrently.
-                        # Raise a retryable error so _run_with_write_retry retries.
-                        raise PermitWriteContendedError()
                     # budget_released_at was already set by the guarded claim
                     # above; refresh the identity-mapped instance so callers
                     # holding it observe the committed value.
@@ -1830,6 +1776,116 @@ class PermitService:
                 return True
 
         return await self._run_with_write_retry(_once)
+
+    async def release_claimed_dispatch_reservation(
+        self,
+        session: AsyncSession,
+        attempt: McpDispatchAttemptModel,
+        *,
+        now: datetime,
+    ) -> None:
+        """Give back one dispatch attempt's reservation inside ``session``.
+
+        The caller must already own the attempt's once-only claim: in this same
+        transaction it flipped ``budget_released_at`` from NULL. This is the
+        single place that decides what a release gives back, so every claimant
+        (``release_dispatch_budget_once`` and the operator refund retry) gives
+        back the same thing: ``credits_authorized`` from ``spent_credits``,
+        clamped at zero, and the per-tool call slot when the attempt reserved
+        one and never dispatched.
+
+        Raises ``PermitWriteContendedError`` when the call-slot compare and
+        swap misses; the caller's transaction must then roll back whole, claim
+        included.
+        """
+        # If this attempt holds a call slot, release it by decrementing
+        # the tool_call_counts_json counter. This happens in the same
+        # transaction as the budget release, so it's once-only.
+        permit_update_values: dict[str, Any] = {
+            "spent_credits": case(
+                (
+                    cast(
+                        ColumnElement[bool],
+                        PermitModel.spent_credits - attempt.credits_authorized
+                        < Decimal("0"),
+                    ),
+                    Decimal("0"),
+                ),
+                else_=PermitModel.spent_credits - attempt.credits_authorized,
+            ),
+            "updated_at": now,
+        }
+
+        original_counts_json = None
+        if attempt.call_slot_reserved:
+            # Only release call slot if attempt never dispatched.
+            # A dispatched attempt consumed its slot even if it later
+            # errored and was refunded - the slot was used.
+            if attempt.dispatched_at is None:
+                # Pre-dispatch failure: release the call slot. Read the
+                # counts fresh: the caller's session may already hold this
+                # permit from before its claim.
+                permit = await session.get(
+                    PermitModel, attempt.permit_id, populate_existing=True
+                )
+                if permit is not None:
+                    original_counts_json = permit.tool_call_counts_json
+                    current_counts = _loads_dict(original_counts_json or "{}")
+                    tool_name = attempt.public_tool_id
+                    if tool_name in current_counts:
+                        current_count = current_counts[tool_name]
+                        if type(current_count) is int and current_count > 0:
+                            updated_counts = dict(current_counts)
+                            updated_counts[tool_name] = current_count - 1
+                            permit_update_values["tool_call_counts_json"] = json.dumps(
+                                updated_counts
+                            )
+
+        # Atomic clamped decrement so a concurrent reservation on the
+        # same permit is not clobbered by a read-modify-write here.
+        # Add CAS on tool_call_counts_json when releasing a slot to
+        # prevent concurrent releases from clobbering each other.
+        where_conditions = [
+            cast(
+                ColumnElement[bool],
+                PermitModel.permit_id == attempt.permit_id,
+            )
+        ]
+        if (
+            attempt.call_slot_reserved
+            and "tool_call_counts_json" in permit_update_values
+        ):
+            # Add optimistic lock: only succeed if counts haven't changed
+            if original_counts_json is None:
+                where_conditions.append(
+                    cast(
+                        ColumnElement[bool],
+                        cast(Any, PermitModel.tool_call_counts_json).is_(None),
+                    )
+                )
+            else:
+                where_conditions.append(
+                    cast(
+                        ColumnElement[bool],
+                        PermitModel.tool_call_counts_json == original_counts_json,
+                    )
+                )
+
+        released = await session.execute(
+            sa_update(PermitModel)
+            .where(*where_conditions)
+            .values(**permit_update_values)
+            .execution_options(synchronize_session=False)
+        )
+        if (cast(Any, released).rowcount or 0) == 0:
+            # CAS failed - either permit doesn't exist or counts changed.
+            # Check if permit exists to distinguish the cases.
+            check_permit = await session.get(PermitModel, attempt.permit_id)
+            if check_permit is None:
+                raise PermitError("permit_not_found")
+            # Permit exists but CAS failed - counts changed concurrently.
+            # Raise a retryable error so _run_with_write_retry retries.
+            raise PermitWriteContendedError()
 
     async def _consumed_credits(self, session: Any, permit_id: str) -> Decimal:
         """Credits a permit's receipts prove it actually consumed.
@@ -2263,6 +2319,9 @@ class PermitService:
             "status": "active",
             "issued_at": model.issued_at,
         }
+        for field in ("business_operation_id", "outcome_contract"):
+            if (value := getattr(model, field, None)) is not None:
+                payload[field] = value
         if model.requires_human_approval:
             payload["requires_human_approval"] = True
         max_calls = _loads_dict(model.max_calls_per_tool_json or "{}")

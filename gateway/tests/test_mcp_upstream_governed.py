@@ -2324,6 +2324,89 @@ async def test_governed_upstream_replay_remains_bound_to_permit_api_key(
 
 
 @pytest.mark.anyio
+async def test_governed_upstream_replay_after_revocation_returns_stored_receipt(
+    client: AsyncClient,
+    clean_database: None,
+) -> None:
+    """Replay does not re-check revocation (failure-semantics.md, replay
+    contract): a call made before the revoke replays its stored result and
+    receipt without a new dispatch or charge, while a new key is refused."""
+    provisioned = await provision_agent_wallet(client)
+    tool_name = "partner-upstream-replay-after-revoke"
+    idempotency_key = "partner-upstream-replay-after-revoke-1"
+    executor = FakeUpstreamExecutor("success")
+    _register_upstream(tool_name, executor)
+    try:
+        permit = await create_tool_permit(
+            client,
+            wallet_id=provisioned["agent_wallet_id"],
+            key_id=provisioned["key_id"],
+            tool_name=tool_name,
+            idem_key="partner-upstream-replay-after-revoke-permit",
+        )
+        body = _call_body(
+            tool_name=tool_name,
+            wallet_id=provisioned["agent_wallet_id"],
+            permit_id=permit["permit_id"],
+            idempotency_key=idempotency_key,
+        )
+        first = await client.post(
+            "/mcp/messages",
+            json=body,
+            headers=provisioned["agent_headers"],
+        )
+        assert first.status_code == 200
+        receipt_id = first.json()["result"]["receipt"]["receipt_id"]
+        assert receipt_id
+
+        revoked = await client.post(
+            f"/v1/permits/{permit['permit_id']}/revoke",
+            headers=provisioned["agent_headers"],
+        )
+        assert revoked.status_code == 200
+
+        replay = await client.post(
+            "/mcp/messages",
+            json=body,
+            headers=provisioned["agent_headers"],
+        )
+        assert replay.status_code == 200
+        assert "error" not in replay.json()
+        assert replay.json()["result"]["receipt"]["receipt_id"] == receipt_id
+        assert executor.dispatch_count == 1
+
+        fresh = await client.post(
+            "/mcp/messages",
+            json=_call_body(
+                tool_name=tool_name,
+                wallet_id=provisioned["agent_wallet_id"],
+                permit_id=permit["permit_id"],
+                idempotency_key="partner-upstream-replay-after-revoke-2",
+            ),
+            headers=provisioned["agent_headers"],
+        )
+        assert fresh.status_code == 200
+        assert fresh.json()["error"]["message"] == "permit_revoked"
+        assert executor.dispatch_count == 1
+
+        persisted = await _load_persisted_invocation(
+            wallet_id=provisioned["agent_wallet_id"],
+            permit_id=permit["permit_id"],
+            idempotency_key=idempotency_key,
+        )
+        _assert_linked_terminal_state(
+            persisted,
+            state="succeeded",
+            outcome="success",
+            charged=Decimal("2"),
+            refunded=False,
+        )
+        assert persisted.receipt.receipt_id == receipt_id
+    finally:
+        get_service_registry().unregister_local(tool_name)
+
+
+@pytest.mark.anyio
 async def test_governed_upstream_conflicting_payload_reuse_never_redispatches(
     client: AsyncClient,
     clean_database: None,

@@ -47,6 +47,9 @@ class Settings(BaseSettings):
     # Set to the deployment's absolute public origin. Keep empty for local
     # instances so receipts and manifests never claim the hosted issuer.
     PUBLIC_URL: str = ""
+    # Preserve an established issuer label across API hostname changes.
+    # Unset deployments continue to use their configured public origin.
+    RECEIPT_ISSUER: str = ""
 
     # --- Public operator identity ---
     # OpenAPI contact metadata is omitted until real, monitored values are set.
@@ -182,6 +185,18 @@ class Settings(BaseSettings):
     def demo_allowed_tools_list(self) -> list[str]:
         return [t.strip() for t in self.DEMO_ALLOWED_TOOLS.split(",") if t.strip()]
 
+    @staticmethod
+    def _csv_tokens(raw: str) -> frozenset[str]:
+        return frozenset(part.strip() for part in raw.split(",") if part.strip())
+
+    @property
+    def mcp_auto_mint_self_issued_permit_tenants(self) -> frozenset[str]:
+        return self._csv_tokens(self.MCP_AUTO_MINT_SELF_ISSUED_PERMIT_TENANTS)
+
+    @property
+    def mcp_auto_mint_self_issued_permit_key_ids(self) -> frozenset[str]:
+        return self._csv_tokens(self.MCP_AUTO_MINT_SELF_ISSUED_PERMIT_KEY_IDS)
+
     # --- Enterprise IGA bridge (OIDC -> PolicyBundle) ---
     # JSON object mapping a trusted enterprise OIDC issuer URL to its pinned
     # verification material, e.g.
@@ -246,6 +261,18 @@ class Settings(BaseSettings):
     # - "log": detect and log duplicates but allow them (observe mode, default)
     # - "enforce": refuse duplicate requests with duplicate_request_new_key
     MCP_UPSTREAM_DUPLICATE_GUARD: DuplicateGuardMode = DuplicateGuardMode.LOG
+    MCP_RELEASE_EFFECT_FREE_DENIALS: bool = False
+    # Empty maps opt no tool into the pilot. Pilot signing keys are independent
+    # of the gateway's own trust-keys document.
+    MCP_INTENT_POLICIES: dict[str, dict[str, str]] = Field(default_factory=dict)
+    OUTCOMES_ENABLED: bool = False
+    OUTCOME_TOOLS: dict[str, str] = Field(default_factory=dict)
+    OUTCOME_TRUSTED_SIGNERS: list[dict[str, str]] = Field(default_factory=list)
+    OUTCOME_STRIPE_TEST_WALLET_ID: str = ""
+    OUTCOME_STRIPE_TEST_KEY: SecretStr | None = None
+    TRANSPARENCY_ENABLED: bool = False
+    TRANSPARENCY_WITNESS_PUBLIC_KEY_B64: str = ""
+    TRANSPARENCY_TSA_CA_FILE: str = ""
     # Probabilistic advisory check; enabling it sends redacted state to TypeSafe.
     JEV_RISK_GUARD: DuplicateGuardMode = DuplicateGuardMode.OFF
     JEV_RISK_GUARD_MODEL: str = "jev-1.13.0"
@@ -305,13 +332,22 @@ class Settings(BaseSettings):
 
     # --- Standard MCP endpoint (POST /mcp) ---
     # Spec-compliant stateless Streamable HTTP surface for standard MCP
-    # clients. tools/call mints a bounded single-tool permit from the
-    # caller's wallet before entering the governed invoke path, so the
-    # permit -> meter -> receipt -> audit loop is unchanged. On by default
-    # (owner decision); it always requires an API key. Set false to stop
-    # serving and advertising it.
+    # clients. When self-issued auto-mint is enabled for the caller,
+    # tools/call mints a bounded single-tool permit from the caller's wallet
+    # before entering the governed invoke path, so the permit -> meter ->
+    # receipt -> audit loop is unchanged. On by default (owner decision); it
+    # always requires an API key. Set false to stop serving and advertising it.
     ENABLE_STANDARD_MCP_ENDPOINT: bool = True
     STANDARD_MCP_PERMIT_TTL_SECONDS: int = 120
+    # Self-issued single-tool permit on POST /mcp when the caller did not
+    # pass a permit id. Off by default for every tenant except demo, which
+    # keeps minting under the demo caps. Opt in with the global flag, by
+    # listing tenant labels, or by listing API key ids. A caller that is
+    # not opted in is refused with self_issued_permit_auto_mint_disabled
+    # and must send a permit id (POST /v1/permits) or opt in.
+    MCP_AUTO_MINT_SELF_ISSUED_PERMIT: bool = False
+    MCP_AUTO_MINT_SELF_ISSUED_PERMIT_TENANTS: str = ""
+    MCP_AUTO_MINT_SELF_ISSUED_PERMIT_KEY_IDS: str = ""
 
     # Unkeyed tools/call retry safety (SEL-484 / G1, MCP issue #3394).
     # A mutating call without a client idempotency key gets a deterministic
@@ -573,7 +609,11 @@ def get_settings() -> Settings:
 def public_api_origin() -> str:
     """Absolute public API origin from PUBLIC_URL (empty when unset).
 
-    Returns empty rather than guessing localhost: a manifest or an exported
-    receipt that names the wrong issuer is worse than one that names none.
+    A local instance must never advertise a guessed public address.
     """
     return (get_settings().PUBLIC_URL or "").strip().rstrip("/")
+
+
+def receipt_issuer() -> str:
+    """Stable label for exported evidence, independent of network routing."""
+    return get_settings().RECEIPT_ISSUER.strip().rstrip("/") or public_api_origin()

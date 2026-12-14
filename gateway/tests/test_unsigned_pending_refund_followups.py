@@ -536,19 +536,10 @@ async def test_a_key_disabled_before_the_terminal_audit_leaves_it_to_the_reconci
 
 
 @pytest.mark.anyio
-async def test_a_key_retired_before_the_terminal_audit_still_signs_the_pending_refund(
-    client: AsyncClient, clean_database: None
+async def test_a_retired_key_stays_retired_during_refund_recovery(
+    client: AsyncClient, clean_database: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A ``retired`` key row is not a lost key at this head.
-
-    The signing service sets a ``retired`` row of its own key back to
-    ``active`` when it next signs, so the audit event and the
-    ``failed_unrefunded`` receipt are signed as usual and the charge waits
-    for an operator retry.
-
-    This follows the signing service. Where a retired key refuses to sign, the
-    call ends as in the ``disabled`` test above.
-    """
+    """Only a replacement key can sign after the original key retires."""
     case = await _upstream_refund_failure(
         client,
         suffix="before-audit-retired",
@@ -557,24 +548,34 @@ async def test_a_key_retired_before_the_terminal_audit_still_signs_the_pending_r
         key_status="retired",
     )
     try:
-        reconciliation = case["error"]["data"]["refund_reconciliation"]
-        assert reconciliation["status"] == "pending"
-        assert "receipt_status" not in reconciliation
-        (receipt,) = await _receipts_of(case["attempt_id"])
-        assert receipt.outcome == "failed_unrefunded"
-        assert reconciliation["receipt_id"] == receipt.receipt_id
+        assert "refund_reconciliation" not in json.dumps(case["error"])
+        assert (await _record(case["record_id"])).response_json is None
+        assert await _receipts_of(case["attempt_id"]) == []
+
+        await _sweep(case["attempt_id"])
+        assert await _receipts_of(case["attempt_id"]) == []
         async with get_session_factory()() as session:
             key = await session.get(SigningKeyModel, case["key_id"])
-            assert key is not None and key.status == "active"
+            assert key is not None and key.status == "retired"
 
-        service = get_refund_reconciliation_service()
-        item, already = await service.retry(receipt.receipt_id)
-        assert item.status == "resolved" and already is False
+        signing_keys = get_signing_key_service()
+        monkeypatch.setattr(signing_keys, "_key_id", signing_keys._key_id)
+        monkeypatch.setattr(signing_keys, "_private_key", None)
+        replacement = await signing_keys.ensure_active_key()
+        assert replacement.key_id != case["key_id"]
+        await _sweep(case["attempt_id"])
+        (receipt,) = await _receipts_of(case["attempt_id"])
+        assert receipt.outcome == "failed_refunded"
+        assert receipt.signature_key_id == replacement.key_id
+        assert (
+            await _record(case["record_id"])
+        ).response_reference == receipt.receipt_id
         assert await _wallet_state(case["wallet_id"]) == (
             case["balance_before"],
             case["refunds_before"] + 1,
         )
         assert await _spent(case["permit_id"]) == 0
+        assert case["executor"].dispatch_count == 1
     finally:
         get_service_registry().unregister_local(case["tool_name"])
 

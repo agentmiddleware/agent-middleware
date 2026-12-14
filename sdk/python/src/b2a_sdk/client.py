@@ -14,11 +14,13 @@ import re
 import uuid
 import warnings
 from contextlib import asynccontextmanager
+from copy import deepcopy
 from typing import Any, overload
 from urllib.parse import urlsplit
 
 import httpx
 
+from .actions import ActionToolBinding, action_payload_hash
 from .errors import (
     APIError,
     AuthenticationError,
@@ -32,6 +34,7 @@ from .errors import (
 from .models import (
     ACPCheckoutRequest,
     ACPCheckoutResponse,
+    ActionPermitRequest,
     EvidenceBundle,
     InvocationResult,
     Permit,
@@ -416,6 +419,70 @@ class AgentMiddlewareClient:
         except ValueError as exc:
             raise APIError(f"invalid_permit_response: {exc}", payload=payload) from exc
 
+    async def create_action_permit(
+        self,
+        request: ActionPermitRequest,
+        *,
+        idempotency_key: str,
+    ) -> Permit:
+        """Request an action permit with a binding derived by the gateway.
+
+        This does not enable frozen live issuance or bypass issuer authority.
+        """
+        key = self._validate_idempotency_key(idempotency_key)
+        payload = await self._request_json(
+            "POST",
+            "/v1/action-permits",
+            wallet_id=request.issuer_wallet_id,
+            headers={"Idempotency-Key": key},
+            json=request.to_payload(),
+        )
+        try:
+            permit = Permit.from_dict(payload)
+            if permit.action_contract_version != 1:
+                raise ValueError("action_permit_required")
+            return permit
+        except ValueError as exc:
+            raise APIError(f"invalid_permit_response: {exc}", payload=payload) from exc
+
+    async def invoke_action(
+        self,
+        binding: ActionToolBinding,
+        arguments: dict[str, Any],
+        *,
+        wallet_id: str,
+        permit: Permit,
+        idempotency_key: str,
+    ) -> InvocationResult:
+        """Check the bound payload locally, then invoke the governed tool.
+
+        A changed payload raises ``ValueError('action_payload_mismatch')``
+        before transport. This convenience check does not verify a signature;
+        the gateway independently evaluates the permit and configured binding.
+        Reuse the same key for retries. The remote effect is deduplicated only
+        if the tool honors the forwarded key.
+        """
+        if type(permit.action_contract_version) is not int or permit.action_contract_version != 1:
+            raise ValueError("action_permit_required")
+        if (
+            permit.subject_wallet_id != wallet_id
+            or permit.action_public_tool_id != binding.public_tool_id
+            or permit.action_upstream_binding_hash != binding.upstream_binding_hash
+            or permit.action_schema_id != binding.schema_id
+            or permit.action_schema_version != binding.schema_version
+        ):
+            raise ValueError("action_binding_mismatch")
+        snapshot = deepcopy(arguments)
+        if action_payload_hash(binding, wallet_id, snapshot) != permit.action_payload_hash:
+            raise ValueError("action_payload_mismatch")
+        return await self.invoke_tool(
+            binding.public_tool_id,
+            snapshot,
+            wallet_id=wallet_id,
+            permit_id=permit.permit_id,
+            idempotency_key=idempotency_key,
+        )
+
     def _raise_mcp_error(
         self,
         error: dict[str, Any],
@@ -475,6 +542,66 @@ class AgentMiddlewareClient:
             raise AuthorizationError(reason, status_code=403, payload=envelope)
         raise APIError(reason, payload=envelope)
 
+    async def preflight_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        *,
+        wallet_id: str,
+        permit_id: str,
+        idempotency_key: str,
+        intent: str | None = None,
+        business_id: str | None = None,
+        include: list[str] | tuple[str, ...] | None = None,
+        exclude: list[str] | tuple[str, ...] | None = None,
+    ) -> dict[str, Any]:
+        """Preview admission using the invocation key, without holding budget or dispatching."""
+        for label, value in (("tool", name), ("wallet_id", wallet_id), ("permit_id", permit_id)):
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{label} must not be blank")
+        key = self._validate_idempotency_key(
+            request_key(name, arguments, business_id=business_id, include=include, exclude=exclude)
+            if idempotency_key == "auto"
+            else idempotency_key
+        )
+        payload = await self._request_json(
+            "POST",
+            "/v1/tools/preflight",
+            wallet_id=wallet_id,
+            headers={
+                "Idempotency-Key": key,
+                **({"X-AMW-Intent": intent} if intent is not None else {}),
+            },
+            json={
+                "tool": name,
+                "arguments": arguments,
+                "wallet_id": wallet_id,
+                "permit_id": permit_id,
+            },
+        )
+        if (
+            payload.get("advisory") is not True
+            or payload.get("wallet_id") != wallet_id
+            or payload.get("permit_id") != permit_id
+            or payload.get("tool") != name
+            or payload.get("decision")
+            not in ("would_dispatch", "deny", "in_progress", "approval_required", "replay")
+        ):
+            raise APIError("invalid_tool_preflight", payload=payload)
+        return payload
+
+    async def get_invocation_audit(self, receipt_id: str) -> dict[str, Any]:
+        """Read this credential's receipt, ledger and dispatch linkage checks."""
+        safe_id = require_path_segment(receipt_id, "receipt_id")
+        payload = await self._request_json("GET", f"/v1/audit/invocations/{safe_id}")
+        if (
+            payload.get("receipt_id") != receipt_id
+            or not isinstance(payload.get("valid"), bool)
+            or not isinstance(payload.get("verification"), dict)
+        ):
+            raise APIError("invalid_invocation_audit", payload=payload)
+        return payload
+
     @overload
     async def invoke_tool(
         self,
@@ -484,6 +611,7 @@ class AgentMiddlewareClient:
         wallet_id: str,
         permit_id: str,
         idempotency_key: str,
+        intent: str | None = None,
     ) -> InvocationResult: ...
 
     @overload
@@ -495,6 +623,7 @@ class AgentMiddlewareClient:
         wallet_id: str,
         permit_id: str,
         idempotency_key: str,
+        intent: str | None = None,
         business_id: str | None = None,
         include: list[str] | tuple[str, ...] | None = None,
         exclude: list[str] | tuple[str, ...] | None = None,
@@ -508,6 +637,7 @@ class AgentMiddlewareClient:
         wallet_id: str,
         permit_id: str,
         idempotency_key: str,
+        intent: str | None = None,
         business_id: str | None = None,
         include: list[str] | tuple[str, ...] | None = None,
         exclude: list[str] | tuple[str, ...] | None = None,
@@ -545,7 +675,11 @@ class AgentMiddlewareClient:
             "POST",
             "/mcp/messages",
             wallet_id=wallet_id,
-            headers={"Idempotency-Key": key},
+            headers={
+                "Idempotency-Key": key,
+                "X-AMW-Diagnostics": "1",
+                **({"X-AMW-Intent": intent} if intent is not None else {}),
+            },
             json=request_payload,
         )
         error = envelope.get("error")
@@ -628,6 +762,42 @@ class AgentMiddlewareClient:
             receipt=receipt,
             raw=payload,
         )
+
+    @staticmethod
+    def _check_outcome(
+        receipt_id: str, payload: dict[str, Any], sequence: int | None = None
+    ) -> dict[str, Any]:
+        if (
+            payload.get("receipt_id") != receipt_id
+            or payload.get("version") != "outcome-v1"
+            or (sequence is not None and payload.get("sequence") != sequence)
+            or not all(
+                isinstance(payload.get(k), str) and payload[k]
+                for k in ("signing_input", "signature", "outcome", "observation_trust", "kid")
+            )
+        ):
+            raise APIError("invalid_outcome_response", payload=payload)
+        return payload
+
+    async def get_outcome(self, receipt_id: str, *, sequence: int | None = None) -> dict[str, Any]:
+        """Read a signed outcome revision. Use verify_outcome to check it offline."""
+        safe_id = require_path_segment(receipt_id, "receipt_id")
+        if sequence is not None and (type(sequence) is not int or sequence < 1):
+            raise ValueError("sequence must be a positive integer")
+        payload = await self._request_json(
+            "GET",
+            f"/v1/receipts/{safe_id}/outcome",
+            params={} if sequence is None else {"sequence": sequence},
+        )
+        return self._check_outcome(receipt_id, payload, sequence)
+
+    async def submit_evidence(self, receipt_id: str, evidence: dict[str, Any]) -> dict[str, Any]:
+        """Submit an observation without invoking the provider again."""
+        safe_id = require_path_segment(receipt_id, "receipt_id")
+        payload = await self._request_json(
+            "POST", f"/v1/receipts/{safe_id}/evidence", json=evidence
+        )
+        return self._check_outcome(receipt_id, payload)
 
     async def get_evidence(self, receipt_id: str) -> EvidenceBundle:
         """Fetch the buyer-facing verification bundle for a receipt."""

@@ -41,6 +41,7 @@ from .core.health import (
     build_public_dependency_report,
     check_redis_liveness,
     check_database_readiness,
+    check_signing_key_readiness,
     check_mqtt_readiness,
     gather_dependency_report,
 )
@@ -53,6 +54,7 @@ from .core.rate_limiter import RateLimitMiddleware, rate_limit_discovery
 from .core.runtime_degradation import warn_if_rate_limiter_memory_only
 from .core.runtime_mode import get_simulation_modes
 from .middleware.head_method import HeadMethodMiddleware
+from .middleware.refusal_audit import RefusalAuditMiddleware
 from .middleware.error_envelope import ErrorEnvelopeMiddleware, error_envelope
 from .middleware.demo_key_cors import DemoKeyCORSMiddleware
 from .middleware.request_body_limit import RequestBodyLimitMiddleware
@@ -103,6 +105,10 @@ from .routers import (
     mcp,
     mcp_public,
     mcp_standard,
+    outcomes,
+    pilot,
+    tool_diagnostics,
+    transparency,
     kyc,
     api_keys,
     dev_keys,
@@ -174,6 +180,24 @@ _SIGNING_KEY_REMEDIATION = {
         "without surrounding quotes or whitespace. See docs/key-management.md."
     ),
 }
+
+
+# Seconds between passes of the /v1/telemetry anomaly detector.
+TELEMETRY_ANALYSIS_INTERVAL_SECONDS = 60
+
+
+def telemetry_analysis_enabled(cfg=settings) -> bool:
+    """Whether this boot runs the /v1/telemetry anomaly detection loop.
+
+    The loop serves the telemetry proof surface, so it runs only where that
+    router is mounted (ENABLE_PROOF_SURFACES) and its event store exists
+    (DATABASE_URL). ENVIRONMENT=test never starts it.
+    """
+    return bool(
+        cfg.ENABLE_PROOF_SURFACES
+        and cfg.DATABASE_URL
+        and (cfg.ENVIRONMENT or "").strip().lower() != "test"
+    )
 
 
 @asynccontextmanager
@@ -521,9 +545,26 @@ async def lifespan(app: FastAPI):
         startup_time_s=time.monotonic() - startup_time,
     )
 
-    logger.info("app_ready", version=settings.APP_VERSION)
+    # Last startup step, so a failed boot never leaves the loop running.
+    telemetry_pm = None
+    if telemetry_analysis_enabled(settings):
+        from .core.dependencies import get_autonomous_pm
 
-    yield
+        telemetry_pm = get_autonomous_pm()
+        await telemetry_pm.start_background_analysis(
+            interval_seconds=TELEMETRY_ANALYSIS_INTERVAL_SECONDS
+        )
+        logger.info(
+            "app_startup",
+            phase="telemetry_analysis_started",
+            interval_s=TELEMETRY_ANALYSIS_INTERVAL_SECONDS,
+        )
+
+    from .services.pilot_runtime import pilot_workers
+
+    async with pilot_workers(settings):
+        logger.info("app_ready", version=settings.APP_VERSION)
+        yield
 
     logger.info("app_shutdown", phase="starting")
     shutdown_start = time.monotonic()
@@ -539,6 +580,10 @@ async def lifespan(app: FastAPI):
         except asyncio.CancelledError:
             pass
         logger.info("app_shutdown", phase="cleanup_task_stopped")
+
+    if telemetry_pm is not None:
+        await telemetry_pm.stop_background_analysis()
+        logger.info("app_shutdown", phase="telemetry_analysis_stopped")
 
     await close_db()
     await close_durable_state()
@@ -634,6 +679,7 @@ app = FastAPI(
 
 # Run inside the rate limiter so its accepted-credential holder is shared
 # with auth; this records at most one event after the routed call completes.
+app.add_middleware(RefusalAuditMiddleware)
 app.add_middleware(APIKeyUsageMiddleware)
 
 # Rate limiting (enforces documented 120 req/min per API key)
@@ -762,6 +808,7 @@ CORE_TRUST_ROUTERS = (
     quotes,
     receipts,
     evidence,
+    tool_diagnostics,
     preflight,
     mcp,
     mcp_standard,
@@ -855,18 +902,23 @@ for router_module in CORE_TRUST_ROUTERS:
         ),
     )
 app.include_router(api_keys.admin_router)
+app.include_router(outcomes.router, include_in_schema=settings.OUTCOMES_ENABLED)
+app.include_router(pilot.router, include_in_schema=pilot.enabled(settings))
+app.include_router(transparency.router, include_in_schema=settings.TRANSPARENCY_ENABLED)
 
-# Self-serve dev keys: the handler is triple-gated at runtime (its own
-# ENABLE_DEV_KEY_SELF_PROVISION flag answers 404, production-like environments
-# fail closed with 403, and cross-origin browser calls are refused), so the
-# route stays mounted for local flag flips — but it is only *advertised* in
-# the OpenAPI schema when the local opt-in flag is actually on. Production
-# cannot set the flag (validate_trust_mode_guardrails refuses to boot), so
-# the public spec never carries the path.
+# Self-serve dev keys: the route is triple-gated at runtime (while its
+# ENABLE_DEV_KEY_SELF_PROVISION flag is off it does not match, so it answers
+# like an unknown path; production-like environments fail closed with 403;
+# cross-origin browser calls are refused), so the route stays mounted for
+# local flag flips. It is only *advertised* in the OpenAPI schema when the
+# local opt-in flag is actually on. Production cannot set the flag
+# (validate_trust_mode_guardrails refuses to boot), so the public spec never
+# carries the path. Demo key issuance follows the same pattern under
+# ENABLE_DEMO_TENANT; its admin funnel report stays mounted and documented.
 app.include_router(
     dev_keys.router, include_in_schema=settings.ENABLE_DEV_KEY_SELF_PROVISION
 )
-app.include_router(demo_keys.router)
+app.include_router(demo_keys.router, include_in_schema=settings.ENABLE_DEMO_TENANT)
 app.include_router(demo_keys.admin_router)
 
 # Stripe webhooks answer only signed Stripe traffic; a deployment with no
@@ -1352,6 +1404,10 @@ async def health_ready():
 
     checks["database"] = await check_database_readiness()
     if checks["database"]["status"] != "up":
+        all_healthy = False
+
+    checks["signing_key"] = await check_signing_key_readiness()
+    if checks["signing_key"]["status"] != "up":
         all_healthy = False
 
     return JSONResponse(

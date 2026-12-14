@@ -105,10 +105,22 @@ wires one. There is no environment setting. A deployment calls
 `app.services.mcp_dispatch_reconciliation` in its own startup code. The
 production cleanup singleton reads that registry on every sweep, so
 registering before or after the singleton exists both work. Tests and custom
-callers can pass `status_lookups` to the constructor instead.
+callers can pass `status_lookups` to the constructor instead. A reference
+read-only client, `register_reference_status_lookup` in
+`app.services.reference_status_lookup`, is opt-in (importing it registers
+nothing) and issues `GET {origin}/amw/dispatch-status/{invocation_id}` with
+`Accept: application/json`, `Accept-Encoding: identity`, and an optional
+bearer token. A `Content-Encoding` other than identity is refused, and the
+byte cap applies to the raw body. `completed` supplies the MCP result only
+when that result's serialized JSON does not contain the status token. HTTP
+404 or `not_found` stays `delivery_uncertain` with no refund, and the partner
+must honor the forwarded idempotency key.
 
-For a stale `dispatch_claimed` attempt, the reconciler asks the lookup before it
-writes the terminal state. The lookup gets an immutable query: attempt id,
+The lookup is asked about a stale `dispatch_claimed` attempt before
+`delivery_uncertain` is written. A signed `delivery_uncertain` receipt that
+already exists is never rewritten, and the lookup is not asked about that
+attempt. The reconciler asks the lookup before it writes the terminal state.
+The lookup gets an immutable query: attempt id,
 forwarded invocation id, stored idempotency key, forwarded idempotency key,
 origin, tool, and request hash. The gateway never resends the call on this
 path and does not hand the lookup the executor. The lookup itself is operator
@@ -176,8 +188,10 @@ The resolution goes through the same guarded terminal transition as the live
 finalizer. If a live owner or another sweep lands first, this sweep adopts that
 terminal state, so the attempt resolves exactly once. Because the outcome is
 decided before the first receipt is signed, no receipt is ever rewritten.
-Attempts that already hold a signed `delivery_uncertain` receipt, and
-historical `dispatched` rows, are never offered to the lookup.
+Attempts that already hold a signed `delivery_uncertain` receipt are left
+alone: that receipt is never rewritten. Historical `dispatched` rows are
+never offered to the lookup either. The lookup runs only while the attempt
+is still `dispatch_claimed`, before `delivery_uncertain` is written.
 
 Known limitation: action-permit calls forward a derived native idempotency key
 that the attempt row does not record. For those calls,

@@ -188,6 +188,7 @@ class InMemoryQueue:
         current.lease_owner = new_id("claim")
         current.lease_expires_at = None
         current.last_error_code = UNKNOWN_OUTCOME
+        current.attempts_made += 1
         return replace(current)
 
     async def complete(self, job: Job, *, session: AsyncSession | None = None) -> None:
@@ -210,7 +211,8 @@ class InMemoryQueue:
         job = self._owned(job)
         job.status = "queued"
         job.available_at = self.clock.now() + timedelta(seconds=delay)
-        job.attempts_made += 1
+        if job.lease_expires_at is not None:
+            job.attempts_made += 1
         job.last_error_code = error_code
         job.lease_owner = None
         job.lease_expires_at = None
@@ -225,7 +227,8 @@ class InMemoryQueue:
         del session
         job = self._owned(job)
         job.status = "dead"
-        job.attempts_made += 1
+        if job.lease_expires_at is not None:
+            job.attempts_made += 1
         job.last_error_code = error_code
         job.lease_owner = None
         job.lease_expires_at = None
@@ -371,6 +374,7 @@ class PostgresQueue:
                 lease_owner=new_id("claim"),
                 lease_expires_at=None,
                 last_error_code=UNKNOWN_OUTCOME,
+                attempts_made=Dispatch.attempts_made + 1,
                 updated_at=self.clock.now(),
             )
             .returning(Dispatch)
@@ -434,7 +438,8 @@ class PostgresQueue:
                 )
                 .execution_options(synchronize_session=False)
             )
-            if increment:
+            # Claimed jobs have already counted this attempt before provider I/O.
+            if increment and job.lease_expires_at is not None:
                 statement = statement.values(attempts_made=Dispatch.attempts_made + 1)
             if available_at is not None:
                 statement = statement.values(available_at=available_at)

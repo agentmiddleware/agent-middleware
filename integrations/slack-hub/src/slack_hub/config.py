@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from math import isfinite
 
 
 def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
@@ -27,8 +28,8 @@ def _env_float(name: str, default: float, *, minimum: float = 0.0) -> float:
         value = float(raw)
     except ValueError as exc:
         raise ValueError(f"{name} must be a number, got {raw!r}") from exc
-    if value < minimum:
-        raise ValueError(f"{name} must be >= {minimum}, got {value}")
+    if not isfinite(value) or value < minimum:
+        raise ValueError(f"{name} must be finite and >= {minimum}, got {value}")
     return value
 
 
@@ -47,12 +48,17 @@ class SlackHubLimiterConfig:
     default_budget_credits: float = 1000.0
 
 
-def load_limiter_config() -> SlackHubLimiterConfig:
-    """Load limiter settings from process environment."""
+def load_limiter_config(
+    defaults: SlackHubLimiterConfig | None = None,
+) -> SlackHubLimiterConfig:
+    """Explicit limiter settings override the coordinator defaults."""
+    defaults = defaults or SlackHubLimiterConfig()
     return SlackHubLimiterConfig(
-        max_turns=_env_int("SLACK_HUB_MAX_TURNS", 20),
-        max_wall_seconds=_env_int("SLACK_HUB_MAX_WALL_SECONDS", 600),
-        rate_limit=_env_int("SLACK_HUB_RATE_LIMIT", 60),
-        rate_window_seconds=_env_int("SLACK_HUB_RATE_WINDOW_SECONDS", 60),
-        default_budget_credits=_env_float("SLACK_HUB_DEFAULT_BUDGET_CREDITS", 1000.0),
+        max_turns=_env_int("SLACK_HUB_MAX_TURNS", defaults.max_turns),
+        max_wall_seconds=_env_int("SLACK_HUB_MAX_WALL_SECONDS", defaults.max_wall_seconds),
+        rate_limit=_env_int("SLACK_HUB_RATE_LIMIT", defaults.rate_limit),
+        rate_window_seconds=_env_int("SLACK_HUB_RATE_WINDOW_SECONDS", defaults.rate_window_seconds),
+        default_budget_credits=_env_float(
+            "SLACK_HUB_DEFAULT_BUDGET_CREDITS", defaults.default_budget_credits
+        ),
     )

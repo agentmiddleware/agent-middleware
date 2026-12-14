@@ -74,7 +74,9 @@ class GrokProvider:
         if isinstance(choices, list) and choices:
             message = choices[0].get("message") if isinstance(choices[0], dict) else None
             if isinstance(message, dict):
-                content = str(message.get("content") or "")
+                content = message.get("content")
+        if not isinstance(content, str) or not content.strip():
+            return ProviderResult("uncertain", "", Decimal("0"), error_code="provider_error")
         receipt = payload.get("receipt_id") if isinstance(payload, dict) else None
         receipt_id = receipt if isinstance(receipt, str) else None
         return ProviderResult(

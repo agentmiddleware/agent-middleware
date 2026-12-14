@@ -20,7 +20,7 @@ from slack_hub.tasks import cancel_task, create_task
 from tests.hub.conftest import NOW, hub_settings
 
 
-async def _queued(factory, memory=False):
+async def _queued(factory, memory=False, *, key="dispatch-ownership"):
     clock = FrozenClock(NOW)
     queue = InMemoryQueue(clock) if memory else PostgresQueue(factory, clock)
     dispatcher = Dispatcher(
@@ -40,7 +40,7 @@ async def _queued(factory, memory=False):
             queue=queue,
             permits=dispatcher.permits,
             clock=clock,
-            idempotency_key="dispatch-ownership",
+            idempotency_key=key,
             org_id="T_TEST",
             channel_id="C_CONNECT",
             requester_user_id="U_REQUESTER",

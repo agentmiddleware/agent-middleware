@@ -21,7 +21,7 @@ from slack_hub.clock import Clock, SystemClock
 from slack_hub.db import Task, TranscriptPost, Turn
 from slack_hub.hub_errors import HubError
 from slack_hub.ids import is_receipt_id, new_id
-from slack_hub.limits import FixtureLimiter, LimitKind, LimitRequest
+from slack_hub.limits import FixtureLimiter, LimitKind, LimitRequest, PerfLimiterAdapter
 from slack_hub.policy import PolicyInput, check
 from slack_hub.providers.base import Provider, ProviderResult, TurnView
 from slack_hub.queue import DurableQueue, Job
@@ -136,8 +136,10 @@ class Dispatcher:
         # hold for reconciliation. Never repeat a possibly successful call.
         try:
             result = await self.provider.run(task, views)
-        except HubError as exc:
-            log.warning("dispatch_outcome_unknown", dispatch_id=job.dispatch_id, code=exc.code)
+        except Exception as exc:
+            # Once sent, an invalid response cannot prove non-delivery.
+            code = exc.code if isinstance(exc, HubError) else type(exc).__name__
+            log.warning("dispatch_outcome_unknown", dispatch_id=job.dispatch_id, code=code)
             return
         if result.status in {"timeout", "uncertain"}:
             log.warning(
@@ -205,16 +207,18 @@ class Dispatcher:
                 max_turns=task.max_turns,
                 deadline_at=task.deadline_at,
             )
-        limit = await self.limiter.check_and_consume(
-            LimitRequest(
-                org_id=task.org_id,
-                bot_id=task.assigned_bot_id,
-                task_id=task.task_id,
-                thread_key=f"{task.channel_id}:{task.thread_ts or task.task_id}",
-                cost_credits=DISPATCH_COST,
-                now=now,
-            )
+        request = LimitRequest(
+            org_id=task.org_id,
+            bot_id=task.assigned_bot_id,
+            task_id=task.task_id,
+            thread_key=f"{task.channel_id}:{task.thread_ts or task.task_id}",
+            cost_credits=DISPATCH_COST,
+            now=now,
         )
+        if isinstance(self.limiter, PerfLimiterAdapter):
+            limit = await self.limiter.check_and_consume(request, session=session)
+        else:
+            limit = await self.limiter.check_and_consume(request)
         await append_audit(
             session,
             at=now,
@@ -384,7 +388,7 @@ class Dispatcher:
         code: str,
     ) -> None:
         now = self.clock.now()
-        next_attempt = job.attempts_made + 1
+        next_attempt = job.attempts_made
         if next_attempt < MAX_ATTEMPTS:
             delay = backoff_seconds(next_attempt, self.rng)
             await self.queue.retry(job, delay, code, session=session)

@@ -119,53 +119,61 @@ class SlackHubLimiter:
     def config(self) -> SlackHubLimiterConfig:
         return self._config
 
-    async def check_and_consume(self, request: DispatchLimitRequest) -> LimitCheckResult:
-        """Atomically reserve capacity for one dispatch or raise a typed error.
+    async def check_and_consume(
+        self, request: DispatchLimitRequest, *, session: AsyncSession | None = None
+    ) -> LimitCheckResult:
+        """Consume atomically with the caller's dispatch or in an owned transaction."""
+        if session is not None:
+            # The adapter turns a typed denial into a task transition. Undo
+            # partial counter writes before the outer transaction continues.
+            async with session.begin_nested():
+                return await self._consume(session, request)
 
-        On success the counters have already been incremented. On failure no
-        counter for this attempt is left mutated (the transaction rolls back).
-        """
+        async with self._session_factory() as owned:
+            async with owned.begin():
+                return await self._consume(owned, request)
+
+    async def _consume(
+        self, session: AsyncSession, request: DispatchLimitRequest
+    ) -> LimitCheckResult:
         if request.cost_credits < 0:
             raise ValueError("cost_credits must be >= 0")
         now = _as_utc_naive(request.now or datetime.now(UTC))
         window_start = self._window_start(now)
         cost = Decimal(request.cost_credits)
 
-        async with self._session_factory() as session:
-            assert isinstance(session, AsyncSession)
-            async with session.begin():
-                dialect = session.bind.dialect.name if session.bind is not None else ""
-                if dialect == "postgresql":
-                    # Serialize concurrent consumers for the same agent/workspace
-                    # even when the rate row does not exist yet.
-                    await session.execute(
-                        text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
-                        {"lock_key": (f"slack-hub:{request.workspace_id}:{request.agent_id}")},
-                    )
+        dialect = session.bind.dialect.name if session.bind is not None else ""
+        if dialect == "postgresql":
+            # Serialize concurrent consumers for the same agent/workspace
+            # even when the rate row does not exist yet.
+            await session.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
+                {"lock_key": (f"slack-hub:{request.workspace_id}:{request.agent_id}")},
+            )
 
-                rate_count = await self._consume_rate(
-                    session,
-                    workspace_id=request.workspace_id,
-                    agent_id=request.agent_id,
-                    thread_id=request.thread_id,
-                    window_start=window_start,
-                    now=now,
-                )
-                turn_count, chain_started_at = await self._consume_turns_and_wall(
-                    session,
-                    workspace_id=request.workspace_id,
-                    agent_id=request.agent_id,
-                    thread_id=request.thread_id,
-                    now=now,
-                    dialect=dialect,
-                )
-                spent, maximum = await self._consume_budget(
-                    session,
-                    workspace_id=request.workspace_id,
-                    agent_id=request.agent_id,
-                    thread_id=request.thread_id,
-                    cost=cost,
-                )
+        rate_count = await self._consume_rate(
+            session,
+            workspace_id=request.workspace_id,
+            agent_id=request.agent_id,
+            thread_id=request.thread_id,
+            window_start=window_start,
+            now=now,
+        )
+        turn_count, chain_started_at = await self._consume_turns_and_wall(
+            session,
+            workspace_id=request.workspace_id,
+            agent_id=request.agent_id,
+            thread_id=request.thread_id,
+            now=now,
+            dialect=dialect,
+        )
+        spent, maximum = await self._consume_budget(
+            session,
+            workspace_id=request.workspace_id,
+            agent_id=request.agent_id,
+            thread_id=request.thread_id,
+            cost=cost,
+        )
 
         return LimitCheckResult(
             turn_count=turn_count,

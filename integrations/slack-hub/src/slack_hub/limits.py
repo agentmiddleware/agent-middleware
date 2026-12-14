@@ -16,9 +16,10 @@ from enum import StrEnum
 from typing import Protocol
 
 import structlog
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from slack_hub.clock import Clock, SystemClock
-from slack_hub.config import SlackHubLimiterConfig
+from slack_hub.config import SlackHubLimiterConfig, load_limiter_config
 from slack_hub.settings import HubSettings
 
 log = structlog.get_logger(__name__)
@@ -182,12 +183,14 @@ class FixtureLimiter:
 
 def limiter_config_from_settings(settings: HubSettings) -> SlackHubLimiterConfig:
     """Map hub settings onto the Postgres limiter config."""
-    return SlackHubLimiterConfig(
-        max_turns=settings.hub_default_max_turns,
-        max_wall_seconds=settings.hub_default_deadline_seconds,
-        rate_limit=settings.hub_rate_per_minute,
-        rate_window_seconds=60,
-        default_budget_credits=float(settings.hub_default_budget_credits),
+    # Per-task credits are already enforced by policy. Never initialize
+    # the agent's shared lifetime ceiling with a single task's allowance.
+    return load_limiter_config(
+        SlackHubLimiterConfig(
+            max_turns=settings.hub_default_max_turns,
+            max_wall_seconds=settings.hub_default_deadline_seconds,
+            rate_limit=settings.hub_rate_per_minute,
+        )
     )
 
 
@@ -210,7 +213,9 @@ class PerfLimiterAdapter:
         )
         self._errors = errors_mod
 
-    async def check_and_consume(self, req: LimitRequest) -> LimitDecision:
+    async def check_and_consume(
+        self, req: LimitRequest, *, session: AsyncSession | None = None
+    ) -> LimitDecision:
         request = self._request_cls(
             workspace_id=req.org_id,
             agent_id=req.bot_id,
@@ -219,7 +224,10 @@ class PerfLimiterAdapter:
             now=req.now,
         )
         try:
-            result = await self._impl.check_and_consume(request)
+            if session is None:
+                result = await self._impl.check_and_consume(request)
+            else:
+                result = await self._impl.check_and_consume(request, session=session)
         except self._errors.TurnsLimitExceeded as exc:
             return _denied(LimitKind.TURN, "turn_limit_exceeded", None, exc)
         except self._errors.WallTimeLimitExceeded as exc:

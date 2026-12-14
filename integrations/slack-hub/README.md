@@ -35,6 +35,22 @@ Over-limit dispatches raise a typed error (HTTP 429 with Retry-After header) and
 | `SLACK_HUB_RATE_WINDOW_SECONDS` | `60` | Rate window length |
 | `SLACK_HUB_DEFAULT_BUDGET_CREDITS` | `1000` | Default agent credit budget |
 
+These are the standalone limiter defaults. The coordinator uses
+`HUB_DEFAULT_MAX_TURNS`, `HUB_DEFAULT_DEADLINE_SECONDS` and
+`HUB_RATE_PER_MINUTE` as fallbacks for turns, duration and rate respectively.
+Explicit `SLACK_HUB_*` settings in the table take precedence.
+
+`HUB_DEFAULT_BUDGET_CREDITS` gives a task its default allowance.
+`SLACK_HUB_DEFAULT_BUDGET_CREDITS` initializes the separate lifetime ceiling
+for a new agent. An existing agent keeps its stored ceiling and spend across
+workspaces. Changing a default never silently refills a budget. Review any
+unexpectedly low preexisting ceiling before rollout.
+
+The dispatcher commits rate, turns and lifetime spend with its durable claim
+before provider I/O. A denial or a failed claim rolls back those counters.
+If a response is lost or unreadable, follow the
+[dispatch recovery guide](docs/dispatch-recovery.md).
+
 ## Run
 
 Build context is the repository root:

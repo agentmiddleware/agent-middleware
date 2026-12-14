@@ -150,6 +150,18 @@ async def record_preperm_reject(
         return
 
     try:
+        # A governed allowlist denial replaces the transparency fallback.
+        # Preserve its binding without overriding caller-supplied evidence.
+        context = invocation_audit.get()
+        if (
+            reject_stage == "tool_allowlist"
+            and context is not None
+            and context.request_hash is not None
+            and request_hash is None
+            and raw_body is None
+        ):
+            request_hash = context.request_hash
+            request_hash_kind = "governed_request"
         metadata = build_preperm_reject_metadata(
             reject_stage=reject_stage,
             transport=transport,
@@ -173,7 +185,7 @@ async def record_preperm_reject(
         )
         # The signed event also adds a denial leaf under transparency. Only
         # suppress the generic fallback once that write actually succeeded.
-        if context := invocation_audit.get():
+        if context is not None:
             context.recorded = True
     except Exception as exc:
         # Includes AuditChainContendedError and any store failure. The refusal

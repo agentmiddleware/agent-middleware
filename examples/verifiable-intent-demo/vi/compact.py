@@ -20,6 +20,8 @@ Simplifications (documented in the example README Limitations):
 from __future__ import annotations
 
 import base64
+import binascii
+import copy
 import hashlib
 import json
 import secrets
@@ -37,6 +39,20 @@ from cryptography.hazmat.primitives.asymmetric.utils import (
 
 ALLOWED_MERCHANTS = "mandate.checkout.allowed_merchants"
 AMOUNT_RANGE = "mandate.payment.amount_range"
+
+_MANDATE_REQUIRED_KEYS = frozenset(
+    {
+        "intent_id",
+        "mode",
+        "prompt_summary",
+        "checkout_constraints",
+        "payment_constraints",
+        "iat",
+        "exp",
+        "vct_checkout",
+        "vct_payment",
+    }
+)
 
 
 def _b64url_encode(data: bytes) -> str:
@@ -94,17 +110,45 @@ def _es256_sign(payload: bytes, private_key: ec.EllipticCurvePrivateKey) -> str:
 def _es256_verify(
     payload: bytes, signature_b64: str, public_jwk: dict[str, str]
 ) -> bool:
-    raw = _b64url_decode(signature_b64)
-    if len(raw) != 64:
-        return False
-    r = int.from_bytes(raw[:32], "big")
-    s = int.from_bytes(raw[32:], "big")
-    der = encode_dss_signature(r, s)
+    """Return False for any malformed encoding or cryptographic failure."""
     try:
+        if not isinstance(signature_b64, str):
+            return False
+        raw = _b64url_decode(signature_b64)
+        if len(raw) != 64:
+            return False
+        r = int.from_bytes(raw[:32], "big")
+        s = int.from_bytes(raw[32:], "big")
+        der = encode_dss_signature(r, s)
         _public_key_from_jwk(public_jwk).verify(der, payload, ec.ECDSA(hashes.SHA256()))
-    except (InvalidSignature, KeyError, ValueError):
+    except (
+        InvalidSignature,
+        KeyError,
+        ValueError,
+        TypeError,
+        binascii.Error,
+        OverflowError,
+    ):
         return False
     return True
+
+
+def _require_str(value: Any, field_name: str) -> str:
+    if not isinstance(value, str):
+        raise TypeError(f"{field_name} must be a string")
+    return value
+
+
+def _require_int(value: Any, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{field_name} must be an integer")
+    return value
+
+
+def _require_list(value: Any, field_name: str) -> list[Any]:
+    if not isinstance(value, list):
+        raise TypeError(f"{field_name} must be a list")
+    return value
 
 
 @dataclass
@@ -124,6 +168,39 @@ class IntentMandate:
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> IntentMandate:
+        """Parse a mandate object with no type coercion or default fill-in.
+
+        Unknown fields, missing required fields, and invalid field types are
+        rejected so a modified wire object cannot round-trip into the signed
+        shape silently.
+        """
+        if not isinstance(raw, dict):
+            raise TypeError("mandate must be an object")
+        keys = set(raw.keys())
+        missing = _MANDATE_REQUIRED_KEYS - keys
+        if missing:
+            raise ValueError(f"mandate missing fields: {sorted(missing)}")
+        extra = keys - _MANDATE_REQUIRED_KEYS
+        if extra:
+            raise ValueError(f"mandate has unknown fields: {sorted(extra)}")
+        return cls(
+            intent_id=_require_str(raw["intent_id"], "intent_id"),
+            mode=_require_str(raw["mode"], "mode"),
+            prompt_summary=_require_str(raw["prompt_summary"], "prompt_summary"),
+            checkout_constraints=_require_list(
+                raw["checkout_constraints"], "checkout_constraints"
+            ),
+            payment_constraints=_require_list(
+                raw["payment_constraints"], "payment_constraints"
+            ),
+            iat=_require_int(raw["iat"], "iat"),
+            exp=_require_int(raw["exp"], "exp"),
+            vct_checkout=_require_str(raw["vct_checkout"], "vct_checkout"),
+            vct_payment=_require_str(raw["vct_payment"], "vct_payment"),
+        )
+
 
 @dataclass
 class SignedIntent:
@@ -132,10 +209,13 @@ class SignedIntent:
     alg: str
     signature: str
     signing_input_sha256: str
+    # Exact mandate object that was (or must be) signed. Verification uses this
+    # received payload, never a rebuilt dataclass dump.
+    mandate_payload: dict[str, Any]
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "mandate": self.mandate.to_dict(),
+            "mandate": copy.deepcopy(self.mandate_payload),
             "holder_jwk": self.holder_jwk,
             "alg": self.alg,
             "signature": self.signature,
@@ -144,26 +224,27 @@ class SignedIntent:
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> SignedIntent:
-        mandate_raw = raw["mandate"]
-        mandate = IntentMandate(
-            intent_id=str(mandate_raw["intent_id"]),
-            mode=str(mandate_raw["mode"]),
-            prompt_summary=str(mandate_raw["prompt_summary"]),
-            checkout_constraints=list(mandate_raw["checkout_constraints"]),
-            payment_constraints=list(mandate_raw["payment_constraints"]),
-            iat=int(mandate_raw["iat"]),
-            exp=int(mandate_raw["exp"]),
-            vct_checkout=str(
-                mandate_raw.get("vct_checkout", "mandate.checkout.open.1")
-            ),
-            vct_payment=str(mandate_raw.get("vct_payment", "mandate.payment.open.1")),
-        )
+        if not isinstance(raw, dict):
+            raise TypeError("signed intent must be an object")
+        mandate_raw = raw.get("mandate")
+        if not isinstance(mandate_raw, dict):
+            raise TypeError("mandate must be an object")
+        # Freeze the received mandate JSON before any conversion so verification
+        # can bind the signature to the bytes as sent.
+        mandate_payload = copy.deepcopy(mandate_raw)
+        mandate = IntentMandate.from_dict(mandate_payload)
+        holder_jwk = raw.get("holder_jwk")
+        if not isinstance(holder_jwk, dict):
+            raise TypeError("holder_jwk must be an object")
         return cls(
             mandate=mandate,
-            holder_jwk=dict(raw["holder_jwk"]),
-            alg=str(raw["alg"]),
-            signature=str(raw["signature"]),
-            signing_input_sha256=str(raw["signing_input_sha256"]),
+            holder_jwk={str(k): str(v) for k, v in holder_jwk.items()},
+            alg=_require_str(raw.get("alg"), "alg"),
+            signature=_require_str(raw.get("signature"), "signature"),
+            signing_input_sha256=_require_str(
+                raw.get("signing_input_sha256"), "signing_input_sha256"
+            ),
+            mandate_payload=mandate_payload,
         )
 
 
@@ -226,7 +307,8 @@ def issue_intent(
         iat=now,
         exp=now + lifetime_seconds,
     )
-    signing_input = canonical_json(mandate.to_dict())
+    mandate_payload = mandate.to_dict()
+    signing_input = canonical_json(mandate_payload)
     signature = _es256_sign(signing_input, key)
     signed = SignedIntent(
         mandate=mandate,
@@ -234,6 +316,7 @@ def issue_intent(
         alg="ES256",
         signature=signature,
         signing_input_sha256=hashlib.sha256(signing_input).hexdigest(),
+        mandate_payload=mandate_payload,
     )
     return signed, key
 
@@ -246,9 +329,10 @@ def verify_signed_intent(
 ) -> ConstraintCheckResult:
     """Verify the ES256 signature and basic temporal bounds on the intent.
 
-    When ``trusted_holder_jwk`` is supplied, the mandate must present that
-    exact public key. Callers should pin the user key outside agent-controlled
-    tool arguments so a replacement mandate cannot swap in its own key.
+    The digest and signature bind to ``signed.mandate_payload`` (the received
+    mandate JSON), not a rebuilt dataclass dump. Callers that pin
+    ``trusted_holder_jwk`` keep the user key outside agent-controlled tool
+    arguments so a replacement mandate cannot swap in its own key.
     """
     result = ConstraintCheckResult()
     current = int(time.time()) if now is None else now
@@ -257,7 +341,8 @@ def verify_signed_intent(
         result.violations.append("holder_jwk does not match trusted user key")
         return result
     verify_jwk = trusted_holder_jwk or signed.holder_jwk
-    signing_input = canonical_json(signed.mandate.to_dict())
+    # Verify the received mandate JSON as sent, before conversion effects.
+    signing_input = canonical_json(signed.mandate_payload)
     digest = hashlib.sha256(signing_input).hexdigest()
     if digest != signed.signing_input_sha256:
         result.satisfied = False
@@ -386,8 +471,16 @@ def _check_amount_range(
             f"Invalid amount: must be an integer, got {type(amount_raw).__name__}"
         )
         return
-    currency = constraint.get("currency", "USD")
-    fulfillment_currency = payment_amount.get("currency", currency)
+    currency = constraint.get("currency")
+    if not isinstance(currency, str) or not currency:
+        result.satisfied = False
+        result.violations.append("Constraint currency must be a non-empty string")
+        return
+    fulfillment_currency = payment_amount.get("currency")
+    if not isinstance(fulfillment_currency, str) or not fulfillment_currency:
+        result.satisfied = False
+        result.violations.append("Missing currency in fulfillment payment_amount")
+        return
     if fulfillment_currency != currency:
         result.satisfied = False
         result.violations.append(

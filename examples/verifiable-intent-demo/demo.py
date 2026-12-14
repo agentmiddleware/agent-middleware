@@ -29,8 +29,15 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
 EXAMPLE_DIR = Path(__file__).resolve().parent
-OUTPUT_DIR = EXAMPLE_DIR / "output"
 TOOL = "demo.checkout.complete"
+
+
+def _output_dir() -> Path:
+    override = os.environ.get("VI_DEMO_OUTPUT_DIR", "").strip()
+    if override:
+        return Path(override)
+    return EXAMPLE_DIR / "output"
+
 
 # Local merchant identifiers use RFC 5737 documentation addresses.
 ALLOWED_MERCHANT = {
@@ -69,6 +76,8 @@ def configure_sandbox(database: Path) -> str:
         Encoding.Raw, PrivateFormat.Raw, NoEncryption()
     )
     admin_key = secrets.token_urlsafe(32)
+    # Clear outbound integrations so a host env with PostHog or TypeSafe keys
+    # cannot leak demo wallet ids, emails, or checkout payloads.
     os.environ.update(
         {
             "DATABASE_URL": f"sqlite+aiosqlite:///{database}",
@@ -85,6 +94,10 @@ def configure_sandbox(database: Path) -> str:
             "TRUST_SIGNING_KEY_ID": "vi-demo-ed25519",
             "TRUST_SIGNING_PRIVATE_KEY_B64": base64.b64encode(signing_seed).decode(),
             "RATE_LIMIT_PER_MINUTE": "1000000",
+            "POSTHOG_API_KEY": "",
+            "POSTHOG_HOST": "",
+            "JEV_RISK_GUARD": "off",
+            "TYPESAFE_API_KEY": "",
         }
     )
     return admin_key
@@ -121,11 +134,32 @@ class CheckoutGate:
         vi_signed_intent: dict[str, Any],
         order_id: str,
     ) -> dict[str, Any]:
+        decision = {
+            "intent_id": intent_id,
+            "order_id": order_id,
+            "merchant_id": merchant_id,
+            "amount_cents": amount_cents,
+            "currency": currency,
+            "vi_satisfied": False,
+            "vi_checked": [],
+            "vi_violations": [],
+            "merchant_dispatched": False,
+        }
+        self.decisions.append(decision)
         if isinstance(amount_cents, bool) or not isinstance(amount_cents, int):
+            decision["vi_violations"].append("amount_cents is not an integer")
             raise ViAuthorizationError("vi_amount_cents_not_integer")
         if not merchant_id:
+            decision["vi_violations"].append("merchant_id is required")
             raise ViAuthorizationError("vi_merchant_id_required")
-        signed = SignedIntent.from_dict(vi_signed_intent)
+        if not isinstance(currency, str) or not currency:
+            decision["vi_violations"].append("currency is required")
+            raise ViAuthorizationError("vi_currency_required")
+        try:
+            signed = SignedIntent.from_dict(vi_signed_intent)
+        except (TypeError, ValueError, KeyError) as exc:
+            decision["vi_violations"].append(f"invalid signed intent: {exc}")
+            raise ViAuthorizationError("vi_signed_intent_invalid") from exc
         fulfillment = Fulfillment(
             merchant={
                 "id": merchant_id,
@@ -144,18 +178,9 @@ class CheckoutGate:
             fulfillment,
             trusted_holder_jwk=self.trusted_holder_jwk,
         )
-        decision = {
-            "intent_id": intent_id,
-            "order_id": order_id,
-            "merchant_id": merchant_id,
-            "amount_cents": amount_cents,
-            "currency": currency,
-            "vi_satisfied": check.satisfied,
-            "vi_checked": list(check.checked),
-            "vi_violations": list(check.violations),
-            "merchant_dispatched": False,
-        }
-        self.decisions.append(decision)
+        decision["vi_satisfied"] = check.satisfied
+        decision["vi_checked"] = list(check.checked)
+        decision["vi_violations"] = list(check.violations)
         if intent_id != self.expected_intent_id:
             decision["vi_satisfied"] = False
             decision["vi_violations"].append("intent_id does not match trusted intent")
@@ -266,7 +291,7 @@ async def run(admin_key: str) -> dict[str, Any]:
     from app.services.service_registry import get_service_registry
 
     signed_intent, _user_key = issue_intent(
-        prompt_summary="Buy from merchant 192.0.2.10 under 50.00 USD",
+        prompt_summary="Buy from merchant 192.0.2.10 at most 50.00 USD",
         allowed_merchants=[ALLOWED_MERCHANT],
         currency="USD",
         min_amount=100,
@@ -483,17 +508,18 @@ def main() -> int:
         result = asyncio.run(run(admin_key))
 
     intent_id = result["intent"]["mandate"]["intent_id"]
-    OUTPUT_DIR.mkdir(exist_ok=True)
-    (OUTPUT_DIR / "intent.json").write_text(
+    output_dir = _output_dir()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "intent.json").write_text(
         json.dumps(result["intent"], indent=2) + "\n"
     )
-    (OUTPUT_DIR / "receipt-bundle.json").write_text(
+    (output_dir / "receipt-bundle.json").write_text(
         json.dumps(result["portable"], indent=2) + "\n"
     )
-    (OUTPUT_DIR / "trust-keys.json").write_text(
+    (output_dir / "trust-keys.json").write_text(
         json.dumps(result["keys"], indent=2) + "\n"
     )
-    (OUTPUT_DIR / "decisions.json").write_text(
+    (output_dir / "decisions.json").write_text(
         json.dumps(result["decisions"], indent=2) + "\n"
     )
 
@@ -502,7 +528,7 @@ def main() -> int:
     print("Checkout: simulated local stub (no card data, no network payment calls)")
     print(
         f"User intent: {intent_id} allows merchant {ALLOWED_MERCHANT['id']} "
-        "up to 5000 USD cents"
+        "at most 5000 USD cents"
     )
     print()
     print("Cases:")
@@ -519,7 +545,7 @@ def main() -> int:
     print(f"Merchant stub dispatches: {result['merchant_dispatch_count']}")
     print("Offline Ed25519 receipt verification: verified")
     print(f"Request key for allow/retry: {result['request_key']}")
-    print("Artifacts: examples/verifiable-intent-demo/output/")
+    print(f"Artifacts: {output_dir}")
     return 0
 
 

@@ -8,7 +8,7 @@ bash examples/verifiable-intent-demo/run.sh
 
 ## What you see
 
-A user issues a compact Verifiable Intent (VI) mandate that allows merchant `192.0.2.10` (RFC 5737) up to 50.00 USD (5000 cents). An agent then calls a simulated checkout tool through an in process Agent Middleware (AMW) gateway.
+A user issues a compact Verifiable Intent (VI) mandate that allows merchant `192.0.2.10` (RFC 5737) at most 50.00 USD (5000 cents). An agent then calls a simulated checkout tool through an in process Agent Middleware (AMW) gateway.
 
 1. ALLOW: 29.99 USD at `192.0.2.10` succeeds, AMW writes a success receipt, and the merchant stub runs once.
 2. RETRY: the same request key returns the original receipt and does not dispatch the merchant stub again.
@@ -25,7 +25,7 @@ Receipt ids vary per run. A real id is `rcpt-` plus 16 hex characters.
 Verifiable Intent + Agent Middleware checkout demo
 AMW status: Preview
 Checkout: simulated local stub (no card data, no network payment calls)
-User intent: vi-intent-<hex> allows merchant 192.0.2.10 up to 5000 USD cents
+User intent: vi-intent-<hex> allows merchant 192.0.2.10 at most 5000 USD cents
 
 Cases:
   ALLOW  ORD-1001 amount=2999 cents merchant=192.0.2.10

@@ -6,10 +6,13 @@ script (allow, block over limit, block wrong merchant, retry once).
 
 from __future__ import annotations
 
+import copy
 import importlib.util
 import json
+import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -57,6 +60,16 @@ def test_vi_allows_amount_within_limit() -> None:
     assert "mandate.checkout.allowed_merchants" in result.checked
 
 
+def test_vi_allows_exact_max_amount() -> None:
+    signed = _intent()
+    fulfillment = vi_compact.Fulfillment(
+        merchant=ALLOWED,
+        payment_amount={"amount": 5000, "currency": "USD"},
+    )
+    result = vi_compact.check_constraints(signed, fulfillment)
+    assert result.satisfied
+
+
 def test_vi_blocks_amount_over_limit() -> None:
     signed = _intent()
     fulfillment = vi_compact.Fulfillment(
@@ -82,7 +95,66 @@ def test_vi_blocks_wrong_merchant() -> None:
 def test_vi_rejects_tampered_mandate() -> None:
     signed = _intent()
     signed.mandate.payment_constraints[0]["max"] = 99999
+    signed.mandate_payload["payment_constraints"][0]["max"] = 99999
     result = vi_compact.verify_signed_intent(signed)
+    assert not result.satisfied
+    assert any("digest mismatch" in item for item in result.violations)
+
+
+def test_vi_rejects_mandate_with_extra_field() -> None:
+    signed = _intent()
+    raw = signed.to_dict()
+    raw["mandate"]["extra_claim"] = "injected"
+    try:
+        vi_compact.SignedIntent.from_dict(raw)
+        raise AssertionError("expected unknown field rejection")
+    except ValueError as exc:
+        assert "unknown fields" in str(exc)
+
+    # Even if construction bypasses from_dict, the received payload must fail.
+    bypassed = vi_compact.SignedIntent(
+        mandate=signed.mandate,
+        holder_jwk=signed.holder_jwk,
+        alg=signed.alg,
+        signature=signed.signature,
+        signing_input_sha256=signed.signing_input_sha256,
+        mandate_payload=raw["mandate"],
+    )
+    result = vi_compact.verify_signed_intent(bypassed)
+    assert not result.satisfied
+    assert any("digest mismatch" in item for item in result.violations)
+
+
+def test_vi_rejects_mandate_with_missing_field() -> None:
+    signed = _intent()
+    raw = signed.to_dict()
+    del raw["mandate"]["vct_checkout"]
+    try:
+        vi_compact.SignedIntent.from_dict(raw)
+        raise AssertionError("expected missing field rejection")
+    except ValueError as exc:
+        assert "missing fields" in str(exc)
+
+
+def test_vi_rejects_changed_timestamp_format() -> None:
+    signed = _intent()
+    raw = signed.to_dict()
+    raw["mandate"]["iat"] = str(raw["mandate"]["iat"])
+    try:
+        vi_compact.SignedIntent.from_dict(raw)
+        raise AssertionError("expected timestamp type rejection")
+    except TypeError as exc:
+        assert "iat must be an integer" in str(exc)
+
+    bypassed = vi_compact.SignedIntent(
+        mandate=signed.mandate,
+        holder_jwk=signed.holder_jwk,
+        alg=signed.alg,
+        signature=signed.signature,
+        signing_input_sha256=signed.signing_input_sha256,
+        mandate_payload=raw["mandate"],
+    )
+    result = vi_compact.verify_signed_intent(bypassed)
     assert not result.satisfied
     assert any("digest mismatch" in item for item in result.violations)
 
@@ -131,48 +203,117 @@ def test_vi_rejects_non_integer_amount() -> None:
     assert any("must be an integer" in item for item in result.violations)
 
 
+def test_vi_rejects_missing_currency() -> None:
+    signed = _intent()
+    fulfillment = vi_compact.Fulfillment(
+        merchant=ALLOWED,
+        payment_amount={"amount": 2999},
+    )
+    result = vi_compact.check_constraints(signed, fulfillment)
+    assert not result.satisfied
+    assert any("Missing currency" in item for item in result.violations)
+
+
+def test_vi_rejects_malformed_signature_encoding() -> None:
+    signed = _intent()
+    broken = copy.deepcopy(signed)
+    broken.signature = "%%%not-base64%%%"
+    result = vi_compact.verify_signed_intent(broken)
+    assert not result.satisfied
+    assert any("ES256 signature invalid" in item for item in result.violations)
+
+
+def test_vi_rejects_wrong_es256_signature() -> None:
+    signed = _intent()
+    other, _key = vi_compact.issue_intent(
+        prompt_summary="Other intent",
+        allowed_merchants=[ALLOWED],
+        currency="USD",
+        min_amount=100,
+        max_amount=5000,
+    )
+    swapped = vi_compact.SignedIntent(
+        mandate=signed.mandate,
+        holder_jwk=signed.holder_jwk,
+        alg=signed.alg,
+        signature=other.signature,
+        signing_input_sha256=signed.signing_input_sha256,
+        mandate_payload=copy.deepcopy(signed.mandate_payload),
+    )
+    result = vi_compact.verify_signed_intent(swapped)
+    assert not result.satisfied
+    assert any("ES256 signature invalid" in item for item in result.violations)
+
+
+def test_vi_rejects_truncated_es256_signature() -> None:
+    signed = _intent()
+    truncated = copy.deepcopy(signed)
+    truncated.signature = signed.signature[:8]
+    result = vi_compact.verify_signed_intent(truncated)
+    assert not result.satisfied
+    assert any("ES256 signature invalid" in item for item in result.violations)
+
+
 def test_verifiable_intent_demo_runs_without_network() -> None:
     """Run the real demo in isolation and reject any attempted socket connection."""
     script = _DEMO_DIR / "demo.py"
-    runner = """
+    with tempfile.TemporaryDirectory(prefix="vi-demo-test-") as tmp:
+        output_dir = Path(tmp) / "artifacts"
+        runner = """
+import os
 import runpy
 import socket
 import sys
 
+attempts = []
+
 def reject_network(*args, **kwargs):
-    raise AssertionError("verifiable intent demo attempted network access")
+    attempts.append((args, kwargs))
+    raise OSError("verifiable intent demo attempted network access")
 
 socket.create_connection = reject_network
 socket.socket.connect = reject_network
 socket.socket.connect_ex = reject_network
-runpy.run_path(sys.argv[1], run_name="__main__")
+os.environ["VI_DEMO_OUTPUT_DIR"] = sys.argv[2]
+os.environ["POSTHOG_API_KEY"] = "phc_should_not_leak"
+os.environ["TYPESAFE_API_KEY"] = "ts_should_not_leak"
+os.environ["JEV_RISK_GUARD"] = "enforce"
+try:
+    runpy.run_path(sys.argv[1], run_name="__main__")
+finally:
+    print(f"OUTBOUND_ATTEMPTS={len(attempts)}")
+    if attempts:
+        raise SystemExit("outbound connection attempts were recorded")
 """
-    completed = subprocess.run(
-        [sys.executable, "-c", runner, str(script)],
-        cwd=_REPO_ROOT,
-        capture_output=True,
-        text=True,
-        timeout=120,
-        check=False,
-    )
-    assert completed.returncode == 0, completed.stdout + completed.stderr
-    out = completed.stdout
-    assert "Verifiable Intent + Agent Middleware checkout demo" in out
-    assert "Merchant stub dispatches: 1" in out
-    assert "Offline Ed25519 receipt verification: verified" in out
-    assert "outcome: success" in out
-    assert "outcome: failed_refunded" in out
-    assert "ALLOW  ORD-1001" in out
-    assert "BLOCK  ORD-1002" in out
-    assert "BLOCK  ORD-1003" in out
+        completed = subprocess.run(
+            [sys.executable, "-c", runner, str(script), str(output_dir)],
+            cwd=_REPO_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+            env=os.environ.copy(),
+        )
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+        out = completed.stdout
+        assert "OUTBOUND_ATTEMPTS=0" in out
+        assert "Verifiable Intent + Agent Middleware checkout demo" in out
+        assert "Merchant stub dispatches: 1" in out
+        assert "Offline Ed25519 receipt verification: verified" in out
+        assert "outcome: success" in out
+        assert "outcome: failed_refunded" in out
+        assert "ALLOW  ORD-1001" in out
+        assert "BLOCK  ORD-1002" in out
+        assert "BLOCK  ORD-1003" in out
+        assert "at most 5000 USD cents" in out
 
-    decisions = json.loads(
-        (_DEMO_DIR / "output" / "decisions.json").read_text(encoding="utf-8")
-    )
-    assert len(decisions) == 3
-    assert decisions[0]["vi_satisfied"] is True
-    assert decisions[0]["merchant_dispatched"] is True
-    assert decisions[1]["vi_satisfied"] is False
-    assert decisions[1]["merchant_dispatched"] is False
-    assert decisions[2]["vi_satisfied"] is False
-    assert decisions[2]["merchant_dispatched"] is False
+        decisions = json.loads(
+            (output_dir / "decisions.json").read_text(encoding="utf-8")
+        )
+        assert len(decisions) == 3
+        assert decisions[0]["vi_satisfied"] is True
+        assert decisions[0]["merchant_dispatched"] is True
+        assert decisions[1]["vi_satisfied"] is False
+        assert decisions[1]["merchant_dispatched"] is False
+        assert decisions[2]["vi_satisfied"] is False
+        assert decisions[2]["merchant_dispatched"] is False

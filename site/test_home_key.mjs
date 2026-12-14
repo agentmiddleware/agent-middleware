@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { checkIssuance } from "./demo-key-test-cases.mjs";
 import { createContext, runInContext } from "node:vm";
 
 const script = readFileSync(new URL("./home-key.js", import.meta.url), "utf8");
+const clientScript = readFileSync(new URL("./demo-client.js", import.meta.url), "utf8");
 const captureScript = readFileSync(new URL("./utm-capture.js", import.meta.url), "utf8");
 const homeHtml = readFileSync(new URL("./index.html", import.meta.url), "utf8");
 const heroCode = homeHtml.match(/<pre id="home-hero-python"[^>]*><code>([\s\S]*?)<\/code><\/pre>/);
@@ -12,8 +14,9 @@ const heroTemplate = heroCode[1].replaceAll("&amp;", "&");
 
 function makePage(fetchResponse, { copyFails = false, capture = true, search = "", referrer = "", session: stored = {} } = {}) {
   const ids = [
+    "home-key-fallback", "home-copy-help",
     "home-key-trigger", "home-key-panel", "home-key-close", "home-key-status",
-    "home-key-title", "home-key-result", "home-key-error", "home-key-error-message",
+    "home-key-title", "home-key-result", "home-key-error",
     "home-key-value", "home-wallet-value", "home-key-reveal", "home-wallet-reveal",
     "home-key-copy", "home-wallet-copy", "home-key-copy-both", "home-key-budget",
     "home-key-retry", "home-key-email", "home-hero-python-copy",
@@ -21,8 +24,10 @@ function makePage(fetchResponse, { copyFails = false, capture = true, search = "
   ];
   const elements = new Map(ids.map((id) => [id, {
     id,
-    hidden: ["home-key-trigger", "home-key-panel", "home-key-result", "home-key-error",
-      "home-key-retry", "home-key-email"].includes(id),
+    hidden: ["home-key-trigger", "home-key-result", "home-key-error", "home-key-email"].includes(id),
+    open: false,
+    showModal() { this.open = true; },
+    close() { this.open = false; },
     disabled: id === "home-hero-python-copy",
     textContent: id === "home-hero-python" ? heroTemplate :
       id === "home-hero-curl" ? "curl -s -X POST https://api.agentmiddleware.dev/v1/demo/keys" :
@@ -44,6 +49,7 @@ function makePage(fetchResponse, { copyFails = false, capture = true, search = "
   const session = new Map(Object.entries(stored));
   const forbidden = () => { throw new Error("key must not be stored or logged"); };
   const context = createContext({
+    AbortController, setTimeout, clearTimeout,
     document: {
       referrer,
       getElementById(id) { return elements.get(id); },
@@ -54,7 +60,7 @@ function makePage(fetchResponse, { copyFails = false, capture = true, search = "
     URLSearchParams,
     async fetch(url, options) {
       requests.push([url, options]);
-      return fetchResponse();
+      return fetchResponse(options);
     },
     navigator: {
       clipboard: {
@@ -73,6 +79,7 @@ function makePage(fetchResponse, { copyFails = false, capture = true, search = "
     window: { va: forbidden },
   });
   if (capture) runInContext(captureScript, context, { filename: "utm-capture.js" });
+  runInContext(clientScript, context, { filename: "demo-client.js" });
   runInContext(script, context, { filename: "home-key.js" });
   return {
     elements,
@@ -95,6 +102,10 @@ function issuedResponse(apiKey = "b2a_" + "test", walletId = "agt-test", credits
     },
   };
 }
+
+checkIssuance(makePage, {
+  trigger: "home-key-trigger", retry: "home-key-retry", status: "home-key-status", result: "home-key-result",
+});
 
 test("hero Python copy requires an issued demo key and wallet", async () => {
   assert.match(heroTemplate, /export AMW_API_KEY='YOUR_DEMO_KEY'\nexport AMW_WALLET_ID='YOUR_WALLET_ID'\npython examples\/permit_echo_retry\.py$/);
@@ -119,27 +130,27 @@ test("homepage shows no recorded receipt", () => {
   assert.doesNotMatch(homeHtml, /hero-v2-output|Recorded local run/);
   assert.doesNotMatch(homeHtml, /rcpt-[0-9a-f]{16}/);
   assert.ok(homeHtml.includes("<h1>Let agents retry safely.</h1>\n            <p class=\"hero-v2-audience\">For developers whose AI agents call real tools and APIs, and who need every call permitted, logged and safe to retry.</p>"));
-  assert.ok(homeHtml.includes("<p>tool <code>trust-plane-echo</code>, budget, expiry.</p>"));
+  assert.ok(homeHtml.includes("<p>tool <code>partner.echo</code>, budget, expiry.</p>"));
   assert.doesNotMatch(homeHtml, /Same receipt\. The tool did not run again\.|order-123/);
-  assert.match(homeHtml, /<p>accepted request key, at most one gateway dispatch and debit; the gateway returns a signed receipt<\/p>/);
-  assert.match(homeHtml, /<p>the same request key returns its linked receipt<\/p>/);
+  assert.match(homeHtml, /at most one gateway dispatch and one debit/);
+  assert.match(homeHtml, /same key and payload to retrieve the finalized receipt/);
   assert.doesNotMatch(homeHtml, /rcpt-9daf745e477d45ab/);
-  assert.doesNotMatch(homeHtml, /partner\.echo/);
+  assert.doesNotMatch(homeHtml, /trust-plane-echo|Each action runs once/);
   assert.doesNotMatch(homeHtml, /rcpt_[A-Za-z0-9]+/);
 });
 
-test("idle, loading, and success issue one empty POST and fill the live quickstart", async () => {
+test("issuance keeps placeholders visible and fills the quickstart only on copy", async () => {
   let resolveResponse;
   const page = makePage(() => new Promise((resolve) => { resolveResponse = resolve; }));
   const get = (id) => page.elements.get(id);
   assert.equal(get("home-key-trigger").hidden, false);
-  assert.equal(get("home-key-panel").hidden, true);
+  assert.equal(get("home-key-panel").open, false);
   assert.equal(get("home-hero-python-copy").disabled, true);
   assert.equal(page.requests.length, 0);
 
   const pending = page.click("home-key-trigger");
-  assert.equal(get("home-key-panel").hidden, false);
-  assert.equal(get("home-key-trigger").disabled, true);
+  assert.equal(get("home-key-panel").open, true);
+  assert.equal(get("home-key-trigger").disabled, false);
   assert.equal(get("home-key-trigger").textContent, "Getting your key");
   assert.equal(get("home-key-status").textContent, "Getting your key");
   await get("home-key-retry").listeners.click();
@@ -148,14 +159,14 @@ test("idle, loading, and success issue one empty POST and fill the live quicksta
   assert.equal(url, "https://api.agentmiddleware.dev/v1/demo/keys");
   assert.equal(request.method, "POST");
   assert.equal(request.credentials, "omit");
-  assert.deepEqual(Object.keys(request).sort(), ["credentials", "method"]);
+  assert.deepEqual(Object.keys(request).sort(), ["credentials", "method", "signal"]);
 
   const key = "b2a_test_'$&<img>";
   resolveResponse(issuedResponse(key, "agt-test", "1000"));
   await pending;
   assert.equal(get("home-key-title").textContent, "Your demo key is ready");
   assert.equal(get("home-key-status").textContent, "Your demo key is ready");
-  assert.equal(get("home-key-panel").focusCount, 1);
+  assert.equal(get("home-key-close").focusCount, 1);
   assert.equal(get("home-key-result").hidden, false);
   assert.equal(get("home-key-error").hidden, true);
   assert.equal(get("home-key-value").type, "password");
@@ -164,20 +175,22 @@ test("idle, loading, and success issue one empty POST and fill the live quicksta
   assert.equal(get("home-wallet-value").value, "agt-test");
   assert.equal(get("home-key-budget").textContent, "1000");
   assert.equal(get("home-hero-python-copy").disabled, false);
-  assert.equal(get("home-hero-python").textContent,
+  assert.equal(get("home-hero-python").textContent, heroTemplate);
+  await page.click("home-key-close");
+  assert.equal(get("home-hero-python").textContent, heroTemplate);
+  await page.click("home-hero-python-copy");
+  assert.equal(page.copies[0],
     heroTemplate.replace("export AMW_API_KEY='YOUR_DEMO_KEY'", () => "export AMW_API_KEY='b2a_test_'\"'\"'$&<img>'")
       .replace("export AMW_WALLET_ID='YOUR_WALLET_ID'", "export AMW_WALLET_ID='agt-test'"));
-  await page.click("home-hero-python-copy");
-  assert.equal(page.copies[0], get("home-hero-python").textContent);
+  assert.equal(get("home-hero-python").textContent, heroTemplate);
   assert.equal(get("home-hero-copy-status").textContent, "Commands copied.");
   assert.match(page.copies[0], /export AMW_WALLET_ID='agt-test'\npython examples\/permit_echo_retry\.py$/);
   assert.equal(page.copies[0].includes("YOUR_DEMO_KEY"), false);
   assert.equal(get("home-key-trigger").disabled, false);
-  await page.click("home-key-close");
-  assert.equal(get("home-key-panel").hidden, true);
+  assert.equal(get("home-key-panel").open, false);
   assert.equal(get("home-key-trigger").focusCount, 1);
   await page.click("home-key-trigger");
-  assert.equal(get("home-key-panel").hidden, false);
+  assert.equal(get("home-key-panel").open, true);
   assert.equal(page.requests.length, 1);
 });
 
@@ -220,7 +233,7 @@ test("issuance still works if the attribution script does not load", async () =>
   const page = makePage(() => issuedResponse(), { capture: false });
   await page.click("home-key-trigger");
   assert.equal(page.requests.length, 1);
-  assert.deepEqual(Object.keys(page.requests[0][1]).sort(), ["credentials", "method"]);
+  assert.deepEqual(Object.keys(page.requests[0][1]).sort(), ["credentials", "method", "signal"]);
   assert.equal(page.elements.get("home-key-result").hidden, false);
 });
 
@@ -254,10 +267,7 @@ test("network and service failures show retry and a later request can succeed", 
     const page = makePage(() => count++ === 0 ? fail() : issuedResponse());
     const get = (id) => page.elements.get(id);
     await page.click("home-key-trigger");
-    assert.equal(get("home-key-status").textContent,
-      "We could not create a key right now. Try again in a minute.");
-    assert.equal(get("home-key-error-message").textContent,
-      "We could not create a key right now. Try again in a minute.");
+    assert.match(get("home-key-status").textContent, /try again/i);
     assert.equal(get("home-key-error").hidden, false);
     assert.equal(get("home-key-retry").hidden, false);
     assert.equal(get("home-key-email").hidden, true);
@@ -269,11 +279,11 @@ test("network and service failures show retry and a later request can succeed", 
 });
 
 test("failed issuance focuses the visible action when open or trigger when closed", async () => {
-  for (const [status, action] of [[503, "home-key-retry"], [429, "home-key-email"]]) {
+  for (const [status, action] of [[503, "home-key-retry"], [429, "home-key-retry"]]) {
     const page = makePage(() => ({ status }));
     const get = (id) => page.elements.get(id);
     await page.click("home-key-trigger");
-    assert.equal(get("home-key-panel").hidden, false);
+    assert.equal(get("home-key-panel").open, true);
     assert.equal(get(action).hidden, false);
     assert.equal(get(action).focusCount, 1);
     assert.equal(get("home-key-trigger").focusCount, 0);
@@ -285,27 +295,57 @@ test("failed issuance focuses the visible action when open or trigger when close
   await page.click("home-key-close");
   resolveResponse({ status: 503 });
   await pending;
-  assert.equal(page.elements.get("home-key-panel").hidden, true);
+  assert.equal(page.elements.get("home-key-panel").open, false);
   assert.equal(page.elements.get("home-key-trigger").focusCount, 1);
   assert.equal(page.elements.get("home-key-retry").focusCount, 0);
 });
 
-test("rate limit and disabled responses show email without another issuance", async () => {
-  for (const code of [403, 404, 429]) {
+test("unavailable and forbidden responses offer email and manual retry", async () => {
+  for (const [code, reason] of [[403, /cannot issue/], [404, /demo is off/]]) {
     const page = makePage(() => ({ status: code }));
     const get = (id) => page.elements.get(id);
     await page.click("home-key-trigger");
-    assert.equal(get("home-key-status").textContent,
-      "Demo keys are paused right now. Email us and we will send one.");
-    assert.equal(get("home-key-error-message").textContent,
-      "Demo keys are paused right now. Email us and we will send one.");
+    assert.match(get("home-key-status").textContent, reason);
     assert.equal(get("home-key-error").hidden, false);
-    assert.equal(get("home-key-retry").hidden, true);
+    assert.equal(get("home-key-retry").disabled, false);
     assert.equal(get("home-key-email").hidden, false);
-    await page.click("home-key-close");
-    await page.click("home-key-trigger");
-    assert.equal(page.requests.length, 1);
+    await page.click("home-key-retry");
+    assert.equal(page.requests.length, 2);
   }
+});
+
+test("a closed rate limited drawer accepts a new request only after the interval", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const page = makePage(() => ({ status: 429, headers: { get: () => "1" } }));
+  await page.click("home-key-trigger");
+  await page.click("home-key-close");
+  await page.click("home-key-trigger");
+  assert.equal(page.requests.length, 1);
+  await page.click("home-key-close");
+  t.mock.timers.tick(1000);
+  assert.equal(page.requests.length, 1);
+  await page.click("home-key-trigger");
+  assert.equal(page.requests.length, 2);
+});
+
+test("both close and Escape mask revealed fields and return focus", async () => {
+  const page = makePage(() => issuedResponse());
+  const get = (id) => page.elements.get(id);
+  for (const action of ["close", "cancel"]) {
+    await page.click("home-key-trigger");
+    await page.click("home-key-reveal");
+    await page.click("home-wallet-reveal");
+    if (action === "cancel") get("home-key-panel").listeners.cancel({ preventDefault() {} });
+    else await page.click("home-key-close");
+    assert.equal(get("home-key-panel").open, false);
+    assert.equal(get("home-key-value").type, "password");
+    assert.equal(get("home-wallet-value").type, "password");
+    assert.equal(get("home-key-reveal").attributes["aria-pressed"], "false");
+    assert.equal(get("home-wallet-reveal").attributes["aria-pressed"], "false");
+    assert.equal(get("home-hero-python").textContent, heroTemplate);
+  }
+  assert.equal(get("home-key-trigger").focusCount, 2);
+  assert.equal(page.requests.length, 1);
 });
 
 test("malformed success fails closed and unavailable clipboard focuses a manual fallback", async () => {
@@ -333,7 +373,7 @@ test("malformed success fails closed and unavailable clipboard focuses a manual 
   await page.click("home-hero-python-copy");
   assert.equal(page.elements.get("home-hero-python").focusCount, 1);
   assert.equal(page.elements.get("home-hero-copy-status").textContent,
-    "Copy was unavailable. Select the text and copy it manually.");
+    "Copy was unavailable. Copy the commands manually and replace the placeholders with your key and wallet ID.");
 });
 
 test("closing during issuance keeps the drawer closed until the visitor reopens it", async () => {
@@ -343,9 +383,9 @@ test("closing during issuance keeps the drawer closed until the visitor reopens 
   await page.click("home-key-close");
   resolveResponse(issuedResponse());
   await pending;
-  assert.equal(page.elements.get("home-key-panel").hidden, true);
+  assert.equal(page.elements.get("home-key-panel").open, false);
   assert.equal(page.elements.get("home-key-trigger").focusCount, 1);
   await page.click("home-key-trigger");
-  assert.equal(page.elements.get("home-key-panel").hidden, false);
+  assert.equal(page.elements.get("home-key-panel").open, true);
   assert.equal(page.requests.length, 1);
 });

@@ -1,0 +1,1135 @@
+#!/usr/bin/env python3
+"""Run AMW Preview failure_lab scenarios in isolated E2B sandboxes.
+
+Discovers the fourteen P0 scenarios (T01 through T14) under the local
+failure_lab package, runs each in its own E2B sandbox (or locally with
+--dry-run), and reports scenario verdicts separately from runner status.
+
+Auth: reads E2B_API_KEY only from the environment. Never logs the key.
+With no key and without --dry-run, exits 2 with a clear message so
+contributors are not broken.
+
+Layouts supported via --repo-root (default: repository root of this file):
+  - agent-middleware monorepo: <root>/gateway/failure_lab
+  - agent-middleware-api style: <root>/failure_lab
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import contextlib
+import io
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+SCRIPT_PATH = Path(__file__).resolve()
+DEFAULT_REPO_ROOT = SCRIPT_PATH.parents[2]
+
+DEFAULT_CONCURRENCY = 10
+# Sandbox lifetime must cover setup AND the scenario command (each can use
+# the full command timeout), plus a small buffer.
+DEFAULT_COMMAND_TIMEOUT_S = 600
+DEFAULT_SANDBOX_TIMEOUT_S = (2 * DEFAULT_COMMAND_TIMEOUT_S) + 60
+
+# Host SDK: Sandbox.create exists in 2.x; 1.0.0 does not expose it.
+E2B_HOST_DEP = "e2b>=2.0.0,<3"
+
+# Live sandboxes for SIGTERM/SIGINT cleanup when the process is cancelled.
+_LIVE_SANDBOXES: set[Any] = set()
+# RLock: register/unregister can re-enter from the same thread during cleanup.
+_LIVE_SANDBOXES_LOCK = threading.RLock()
+class _Flag:
+    """Lock-free boolean, safe to read and set from a signal handler."""
+
+    def __init__(self) -> None:
+        self._value = False
+
+    def set(self) -> None:
+        self._value = True
+
+    def is_set(self) -> bool:
+        return self._value
+
+
+_SHUTTING_DOWN = _Flag()
+# One shared kill pass per cancellation, so a signal does not trigger two passes.
+_KILL_PASS_STARTED = _Flag()
+
+# Sandbox slots enforce --concurrency. A sandbox whose kill failed keeps its
+# slot (it may still be running), so queued scenarios cannot exceed the cap.
+_SLOTS: threading.Semaphore | None = None
+_LEAKED_SLOTS = 0
+_TOTAL_SLOTS = 0
+# Sandboxes whose kill failed even after a retry; surfaced in the summary and exit code.
+_KILL_FAILURES: list[str] = []
+# Secret values scrubbed from any text this script writes to stderr.
+_REDACT_VALUES: list[str] = []
+
+# Default E2B base template: 2 vCPU, 0.5 GiB RAM (docs.e2b.dev/pricing).
+COST_PER_SECOND_USD = 0.000028 + 0.00000225
+
+# failure_lab Verdict values (gateway/failure_lab/scenarios/base.py). Anything
+# else, including padded or lower-case text, is treated as a malformed report.
+KNOWN_VERDICTS = {"PASS", "FAIL", "OBSERVED", "NOT_APPLICABLE", "NOT_RUN", "ERROR"}
+
+SCENARIO_ID_RE = re.compile(r'test_id\s*=\s*["\'](T\d{2})["\']')
+SCENARIO_TITLE_RE = re.compile(r'title\s*=\s*["\']([^"\']+)["\']')
+SCENARIO_TIER_RE = re.compile(r'tier\s*=\s*["\'](fast|slow)["\']')
+
+TAR_SKIP_DIR_NAMES = {
+    ".git",
+    "venv",
+    "__pycache__",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    "node_modules",
+    "data",
+    "htmlcov",
+    "dist",
+    "build",
+    ".tox",
+    ".railway",
+}
+
+# Match .gitignore: .venv/, .venv-local/, .venv*/
+TAR_SKIP_DIR_PREFIXES = (".venv",)
+
+# Basenames and suffixes that must never leave the developer machine.
+# Mirrors .gitignore secret and local-state patterns, plus common key names.
+TAR_SKIP_BASENAMES = {
+    ".env",
+    ".env.local",
+    ".env.production",
+    "credentials",
+    "credentials.json",
+    "secrets",
+    "secrets.json",
+    "id_rsa",
+    "id_dsa",
+    "id_ecdsa",
+    "id_ed25519",
+    ".netrc",
+    "_netrc",
+    ".npmrc",
+    ".pypirc",
+    ".pgpass",
+    ".git-credentials",
+}
+TAR_SKIP_BASENAMES_LOWER = {name.lower() for name in TAR_SKIP_BASENAMES}
+TAR_SKIP_SUFFIXES = (
+    ".pem",
+    ".key",
+    ".p12",
+    ".pfx",
+    ".db",
+    ".db-shm",
+    ".db-wal",
+    ".sqlite",
+    ".sqlite3",
+    ".sqlite-shm",
+    ".sqlite-wal",
+    ".sqlite-journal",
+    ".sqlite3-shm",
+    ".sqlite3-wal",
+    ".sqlite3-journal",
+    ".db-journal",
+    ".p8",
+    ".jks",
+    ".keystore",
+    ".log",
+)
+
+
+@dataclass(frozen=True)
+class Scenario:
+    test_id: str
+    title: str
+    tier: str
+    source_file: Path
+
+
+@dataclass
+class ScenarioResult:
+    test_id: str
+    title: str
+    tier: str
+    status: str
+    exit_code: int | None
+    duration_s: float
+    sandbox_id: str | None = None
+    log_excerpt: str = ""
+    matches_expectation: bool | None = None
+    verdict: str | None = None
+    error: str | None = None
+
+
+@dataclass
+class LabLayout:
+    """Where failure_lab lives and how to invoke it."""
+
+    repo_root: Path
+    work_dir: Path
+    style: str  # "monorepo" | "api"
+    pack_paths: tuple[Path, ...]
+
+    @property
+    def scenarios_dir(self) -> Path:
+        return self.work_dir / "failure_lab" / "scenarios"
+
+
+def die(message: str, code: int = 2) -> None:
+    sys.stderr.write(f"{message}\n")
+    raise SystemExit(code)
+
+
+def resolve_layout(repo_root: Path) -> LabLayout:
+    root = repo_root.resolve()
+    gateway = root / "gateway"
+    if (gateway / "failure_lab" / "scenarios").is_dir():
+        pack = [gateway]
+        sdk = root / "sdk" / "python"
+        if sdk.is_dir():
+            pack.append(sdk)
+        return LabLayout(
+            repo_root=root,
+            work_dir=gateway,
+            style="monorepo",
+            pack_paths=tuple(pack),
+        )
+    if (root / "failure_lab" / "scenarios").is_dir():
+        pack = [
+            root / "failure_lab",
+            root / "requirements.txt",
+        ]
+        for optional in ("app", "awi_sdk", "requirements.lock", "pyproject.toml"):
+            path = root / optional
+            if path.exists():
+                pack.append(path)
+        return LabLayout(
+            repo_root=root,
+            work_dir=root,
+            style="api",
+            pack_paths=tuple(pack),
+        )
+    die(
+        "Could not find failure_lab scenarios under "
+        f"{gateway / 'failure_lab' / 'scenarios'} or "
+        f"{root / 'failure_lab' / 'scenarios'}. "
+        "Pass --repo-root pointing at agent-middleware or an "
+        "agent-middleware-api style checkout."
+    )
+
+
+def discover_scenarios(layout: LabLayout) -> list[Scenario]:
+    scenarios: list[Scenario] = []
+    for path in sorted(layout.scenarios_dir.glob("t*.py")):
+        text = path.read_text(encoding="utf-8")
+        id_match = SCENARIO_ID_RE.search(text)
+        if not id_match:
+            continue
+        title_match = SCENARIO_TITLE_RE.search(text)
+        tier_match = SCENARIO_TIER_RE.search(text)
+        scenarios.append(
+            Scenario(
+                test_id=id_match.group(1),
+                title=title_match.group(1) if title_match else path.stem,
+                tier=tier_match.group(1) if tier_match else "slow",
+                source_file=path,
+            )
+        )
+    if not scenarios:
+        die(f"No scenarios found in {layout.scenarios_dir}")
+    return scenarios
+
+
+def select_scenarios(
+    all_scenarios: list[Scenario],
+    *,
+    tests: list[str] | None,
+    tier: str | None,
+) -> list[Scenario]:
+    chosen = all_scenarios
+    if tier:
+        chosen = [s for s in chosen if s.tier == tier]
+    if tests:
+        wanted = {t.upper() for t in tests}
+        chosen = [s for s in chosen if s.test_id in wanted]
+        missing = wanted - {s.test_id for s in chosen}
+        if missing:
+            if tier:
+                die(
+                    f"Scenario id(s) {', '.join(sorted(missing))} are not in "
+                    f"tier '{tier}' (or are unknown)."
+                )
+            die(f"Unknown scenario id(s): {', '.join(sorted(missing))}")
+    if not chosen:
+        die("No scenarios matched the selection.")
+    return chosen
+
+
+def _is_sensitive_payload_path(name: str) -> bool:
+    """Return True when a path must not be uploaded to an E2B sandbox."""
+    path = Path(name)
+    parts = path.parts
+    if any(part in TAR_SKIP_DIR_NAMES for part in parts):
+        return True
+    if any(
+        part.startswith(prefix) for part in parts for prefix in TAR_SKIP_DIR_PREFIXES
+    ):
+        return True
+    # Every component is checked, so a tracked file inside a directory named
+    # .env.local, secrets, credentials or foo.db is excluded as well.
+    for part in parts:
+        lowered_name = part.lower()
+        if lowered_name in TAR_SKIP_BASENAMES_LOWER:
+            return True
+        # .env, .env.production, .env.example and any other .env* file or directory.
+        if lowered_name.startswith(".env"):
+            return True
+        if lowered_name.endswith(".pyc"):
+            return True
+        if any(lowered_name.endswith(suffix) for suffix in TAR_SKIP_SUFFIXES):
+            return True
+    return False
+
+
+def _tar_filter(tarinfo: tarfile.TarInfo) -> tarfile.TarInfo | None:
+    if _is_sensitive_payload_path(tarinfo.name):
+        return None
+    return tarinfo
+
+
+def _committed_files(repo_root: Path, path: Path) -> list[tuple[str, int, bytes]] | None:
+    """(repo relative path, mode, content) of files committed at HEAD under path.
+
+    Reads blobs from the HEAD commit, never from the working tree or index, so
+    local edits and staged changes are never uploaded. Returns None when git is
+    unavailable or the directory is not a git checkout.
+    """
+    try:
+        rel = path.resolve().relative_to(repo_root.resolve()).as_posix()
+    except ValueError:
+        return None
+    spec = "HEAD" if rel in ("", ".") else f"HEAD:{rel}"
+    try:
+        archived = subprocess.run(
+            ["git", "-C", str(repo_root), "archive", "--format=tar", spec],
+            capture_output=True,
+            check=False,
+            timeout=120,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if archived.returncode != 0:
+        return None
+    files: list[tuple[str, int, bytes]] = []
+    with tarfile.open(fileobj=io.BytesIO(archived.stdout), mode="r:") as archive:
+        for member in archive:
+            if not member.isfile():
+                # Skip directories, symlinks and anything that is not a regular file.
+                continue
+            handle = archive.extractfile(member)
+            if handle is None:
+                continue
+            name = member.name
+            repo_rel = name if rel in ("", ".") else f"{rel}/{name}"
+            files.append((repo_rel, member.mode, handle.read()))
+    return files
+
+
+def build_payload_tarball(layout: LabLayout) -> bytes:
+    """Pack files committed at HEAD only; fails closed without git.
+
+    Local edits, staged changes and untracked local files such as scratch
+    notes, credentials or databases are never uploaded; the name and suffix
+    filter applies on top.
+    """
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for path in layout.pack_paths:
+            if not path.exists():
+                continue
+            if layout.style == "monorepo":
+                if path.name == "gateway":
+                    arcname = "gateway"
+                elif path.name == "python" and path.parent.name == "sdk":
+                    arcname = "sdk/python"
+                else:
+                    arcname = path.name
+            else:
+                arcname = path.name
+            committed = _committed_files(layout.repo_root, path)
+            if committed is None:
+                # Fail closed: without git we cannot tell committed files from
+                # untracked local secrets, so upload nothing.
+                die(
+                    "Cannot read committed files with git; refusing to build the "
+                    f"sandbox payload from an unverified directory walk ({path}). "
+                    "Run from a git checkout with git installed."
+                )
+            for repo_rel, mode, content in sorted(committed, key=lambda item: item[0]):
+                inner = repo_rel
+                if path.is_dir():
+                    prefix = path.resolve().relative_to(layout.repo_root.resolve()).as_posix()
+                    if prefix not in ("", "."):
+                        inner = repo_rel[len(prefix) + 1:]
+                    member = f"{arcname}/{inner}"
+                else:
+                    member = arcname
+                if _is_sensitive_payload_path(member):
+                    continue
+                info = tarfile.TarInfo(name=member)
+                info.size = len(content)
+                info.mode = mode or 0o644
+                tar.addfile(info, io.BytesIO(content))
+    return buf.getvalue()
+
+
+def failure_lab_command(layout: LabLayout, test_id: str) -> list[str]:
+    # Match gateway Makefile / AGENTS.md: uv + requirements, isolated Python.
+    base = [
+        "uv",
+        "run",
+        "--no-project",
+        "--isolated",
+        "--python",
+        "3.12",
+        "--with-requirements",
+        "requirements.txt",
+    ]
+    if layout.style == "monorepo":
+        base.extend(["--with-editable", "../sdk/python[verify]"])
+    base.extend(
+        [
+            "python",
+            "-m",
+            "failure_lab",
+            "run",
+            "--test",
+            test_id,
+            "--source",
+            "ci_run",
+            "--json",
+            "--no-telemetry",
+        ]
+    )
+    return base
+
+
+def parse_failure_lab_json(stdout: str) -> dict[str, Any] | None:
+    text = stdout.strip()
+    if not text:
+        return None
+    # Narration can leak onto stdout in rare cases; take the last JSON object.
+    decoder = json.JSONDecoder()
+    idx = 0
+    last: dict[str, Any] | None = None
+    length = len(text)
+    while idx < length:
+        while idx < length and text[idx].isspace():
+            idx += 1
+        if idx >= length:
+            break
+        try:
+            obj, end = decoder.raw_decode(text, idx)
+        except json.JSONDecodeError:
+            next_brace = text.find("{", idx + 1)
+            if next_brace < 0:
+                break
+            idx = next_brace
+            continue
+        if isinstance(obj, dict):
+            last = obj
+        idx = end
+    return last
+
+
+def summarize_lab_document(
+    document: dict[str, Any] | None,
+    expected_test_id: str,
+) -> tuple[str, bool | None, str | None]:
+    """PASS only when the report is for this scenario and matches its expectation."""
+    if not document:
+        return "FAIL", None, None
+    scenarios = document.get("scenarios") or []
+    if not scenarios:
+        return "FAIL", None, None
+    if len(scenarios) != 1:
+        return "FAIL", None, f"expected exactly one scenario in the report, got {len(scenarios)}"
+    row = scenarios[0]
+    if not isinstance(row, dict):
+        return "FAIL", None, "malformed scenario row"
+    verdict = row.get("verdict")
+    verdict_text = verdict if isinstance(verdict, str) else None
+    if verdict_text is None:
+        return "FAIL", None, "report has no verdict"
+    if verdict_text not in KNOWN_VERDICTS:
+        return "FAIL", None, f"unknown verdict {verdict_text!r}"
+    reported_id = str(row.get("test_id", "")).upper()
+    if reported_id != expected_test_id.upper():
+        return "FAIL", None, f"report is for {reported_id or 'unknown'}, expected {expected_test_id}"
+    matches = row.get("matches_expectation")
+    # A divergence gives the lab a nonzero exit. Preserve the observed
+    # verdict and expectation flag even when the runner must fail.
+    if document.get("exit_status") not in (None, 0):
+        return "FAIL", matches if isinstance(matches, bool) else None, verdict_text
+    if matches is True and verdict_text not in {"ERROR", "NOT_RUN"}:
+        return "PASS", True, verdict_text
+    if matches is False:
+        return "FAIL", False, verdict_text
+    # Missing or unexpected shape is never a pass.
+    return "FAIL", None, verdict_text
+
+
+def _command_result(
+    document: dict[str, Any] | None, test_id: str, exit_code: int
+) -> tuple[str, bool | None, str | None, str | None]:
+    """Keep process failures separate from the lab's reported observations."""
+    status, matches, verdict = summarize_lab_document(document, test_id)
+    if verdict not in KNOWN_VERDICTS:
+        return "FAIL", None, None, verdict or "no scenario report"
+    if exit_code != 0:
+        return "FAIL", matches, verdict, f"command exited with status {exit_code}"
+    if document and document.get("exit_status") not in (None, 0):
+        return "FAIL", matches, verdict, f"report exit_status is {document['exit_status']!r}"
+    return status, matches, verdict, None
+
+
+def run_local(
+    layout: LabLayout,
+    scenario: Scenario,
+    command_timeout_s: int,
+) -> ScenarioResult:
+    started = time.monotonic()
+    cmd = failure_lab_command(layout, scenario.test_id)
+    try:
+        completed = subprocess.run(
+            cmd,
+            cwd=layout.work_dir,
+            capture_output=True,
+            text=True,
+            timeout=command_timeout_s,
+            check=False,
+            env={**os.environ, "FORCE_COLOR": "0"},
+        )
+    except subprocess.TimeoutExpired as exc:
+        duration = time.monotonic() - started
+        excerpt = (exc.stdout or "")[-2000:] if isinstance(exc.stdout, str) else ""
+        return ScenarioResult(
+            test_id=scenario.test_id,
+            title=scenario.title,
+            tier=scenario.tier,
+            status="TIMEOUT",
+            exit_code=None,
+            duration_s=duration,
+            log_excerpt=excerpt,
+            error=f"local command exceeded {command_timeout_s}s",
+        )
+    except FileNotFoundError:
+        duration = time.monotonic() - started
+        return ScenarioResult(
+            test_id=scenario.test_id,
+            title=scenario.title,
+            tier=scenario.tier,
+            status="ERROR",
+            exit_code=None,
+            duration_s=duration,
+            error="uv is required for --dry-run; install from https://docs.astral.sh/uv/",
+        )
+
+    duration = time.monotonic() - started
+    document = parse_failure_lab_json(completed.stdout)
+    status, matches, verdict, error = _command_result(
+        document, scenario.test_id, completed.returncode
+    )
+
+    excerpt_parts = []
+    if completed.stderr:
+        excerpt_parts.append(completed.stderr[-1500:])
+    if completed.stdout and document is None:
+        excerpt_parts.append(completed.stdout[-1500:])
+    return ScenarioResult(
+        test_id=scenario.test_id,
+        title=scenario.title,
+        tier=scenario.tier,
+        status=status,
+        exit_code=completed.returncode,
+        duration_s=duration,
+        log_excerpt="\n".join(excerpt_parts)[-2000:],
+        matches_expectation=matches,
+        verdict=verdict,
+        error=error,
+    )
+
+
+def _sandbox_setup_script(layout: LabLayout) -> str:
+    if layout.style == "monorepo":
+        work = "/home/user/amw/gateway"
+    else:
+        work = "/home/user/amw"
+    return f"""set -euo pipefail
+export PATH="$HOME/.local/bin:$PATH"
+if ! command -v uv >/dev/null 2>&1; then
+  curl -LsSf https://astral.sh/uv/install.sh | sh
+  export PATH="$HOME/.local/bin:$PATH"
+fi
+mkdir -p /home/user/amw
+tar -xzf /home/user/amw-payload.tgz -C /home/user/amw
+cd {work}
+test -d failure_lab
+"""
+
+
+def _command_output(result: Any) -> tuple[int, str, str]:
+    """Normalize E2B CommandResult / CommandExitException to exit + streams."""
+    raw_code = getattr(result, "exit_code", None)
+    # Missing exit_code is a fault, not success.
+    exit_code = 1 if raw_code is None else int(raw_code)
+    stdout = getattr(result, "stdout", None) or ""
+    stderr = getattr(result, "stderr", None) or ""
+    return exit_code, str(stdout), str(stderr)
+
+
+def _run_sandbox_command(sandbox: Any, command: str, *, timeout: int) -> Any:
+    """Run a sandbox command; keep non-zero exits as results, not ERROR."""
+    # Import lazily so --dry-run and --help never require the e2b package.
+    from e2b import CommandExitException
+
+    try:
+        return sandbox.commands.run(command, timeout=timeout)
+    except CommandExitException as exc:
+        # Current e2b SDK raises on non-zero exit; the exception is a CommandResult.
+        return exc
+
+
+def _register_live_sandbox(sandbox: Any) -> None:
+    with _LIVE_SANDBOXES_LOCK:
+        _LIVE_SANDBOXES.add(sandbox)
+
+
+def _unregister_live_sandbox(sandbox: Any) -> None:
+    with _LIVE_SANDBOXES_LOCK:
+        _LIVE_SANDBOXES.discard(sandbox)
+
+
+def _begin_shutdown() -> None:
+    """Stop new sandbox creates and start one kill pass (idempotent, lock-free).
+
+    Safe to call from a signal handler, including a second signal: it takes no
+    lock, and the kill pass runs in a non-daemon thread that the interpreter
+    joins at exit, so a repeated signal cannot interrupt or deadlock it.
+    """
+    _SHUTTING_DOWN.set()
+    if _KILL_PASS_STARTED.is_set():
+        return
+    _KILL_PASS_STARTED.set()
+    threading.Thread(target=_kill_live_sandboxes, name="e2b-kill-pass").start()
+
+
+def _init_slots(concurrency: int) -> None:
+    global _SLOTS, _LEAKED_SLOTS, _TOTAL_SLOTS
+    _SLOTS = threading.Semaphore(concurrency)
+    _LEAKED_SLOTS = 0
+    _TOTAL_SLOTS = concurrency
+
+
+def _acquire_slot() -> bool:
+    """Wait for a free sandbox slot; False when cancelled or all slots leaked."""
+    assert _SLOTS is not None, "_init_slots must run first"
+    while True:
+        if _SHUTTING_DOWN.is_set():
+            return False
+        if _SLOTS.acquire(timeout=1.0):
+            return True
+        with _LIVE_SANDBOXES_LOCK:
+            if _LEAKED_SLOTS >= _TOTAL_SLOTS:
+                return False
+
+
+def _release_slot(*, killed: bool) -> None:
+    global _LEAKED_SLOTS
+    if killed:
+        assert _SLOTS is not None
+        _SLOTS.release()
+        return
+    with _LIVE_SANDBOXES_LOCK:
+        _LEAKED_SLOTS += 1
+
+
+def _redact(text: str) -> str:
+    for value in _REDACT_VALUES:
+        if value:
+            text = text.replace(value, "[redacted]")
+    return text
+
+
+def _sandbox_label(sandbox: Any) -> str:
+    return str(getattr(sandbox, "sandbox_id", None) or getattr(sandbox, "id", None) or "unknown")
+
+
+def _kill_sandbox(sandbox: Any) -> bool:
+    """Kill with one retry. On failure keep it tracked and record it."""
+    last: Exception | None = None
+    for _attempt in range(2):
+        try:
+            sandbox.kill()
+            _unregister_live_sandbox(sandbox)
+            return True
+        except Exception as exc:  # noqa: BLE001 - best-effort cleanup
+            last = exc
+    label = _sandbox_label(sandbox)
+    with _LIVE_SANDBOXES_LOCK:
+        if label not in _KILL_FAILURES:
+            _KILL_FAILURES.append(label)
+    detail = _redact(f"{type(last).__name__}: {last}") if last else "unknown"
+    sys.stderr.write(f"sandbox kill failed for {label}: {detail[:300]}\n")
+    return False
+
+
+def _kill_live_sandboxes(deadline_s: float = 25.0) -> None:
+    """Kill every tracked sandbox in parallel, bounded by a total deadline."""
+    if not _LIVE_SANDBOXES_LOCK.acquire(timeout=2):
+        sandboxes = list(_LIVE_SANDBOXES)  # best effort without the lock
+    else:
+        try:
+            sandboxes = list(_LIVE_SANDBOXES)
+        finally:
+            _LIVE_SANDBOXES_LOCK.release()
+    threads = [
+        threading.Thread(target=_kill_sandbox, args=(sandbox,), daemon=True)
+        for sandbox in sandboxes
+    ]
+    for thread in threads:
+        thread.start()
+    end = time.monotonic() + deadline_s
+    for thread in threads:
+        thread.join(max(0.0, end - time.monotonic()))
+
+
+def _install_signal_handlers() -> None:
+    """Best-effort cleanup when CI cancels the job (SIGTERM) or the user hits Ctrl-C."""
+
+    def _handler(signum: int, _frame: Any) -> None:
+        # No locks here: a second signal just raises again while the single
+        # kill pass keeps running in its own thread.
+        _begin_shutdown()
+        raise SystemExit(128 + signum)
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        with contextlib.suppress(ValueError, OSError):
+            signal.signal(sig, _handler)
+
+
+def run_in_e2b(
+    layout: LabLayout,
+    scenario: Scenario,
+    payload: bytes,
+    *,
+    sandbox_timeout_s: int,
+    command_timeout_s: int,
+    api_key: str,
+) -> ScenarioResult:
+    # Import lazily so --dry-run and --help never require the e2b package.
+    from e2b import Sandbox
+
+    started = time.monotonic()
+    sandbox = None
+    sandbox_id: str | None = None
+    slot_held = False
+    create_outcome_unknown = False
+    try:
+        slot_held = _acquire_slot()
+        if not slot_held:
+            return ScenarioResult(
+                test_id=scenario.test_id,
+                title=scenario.title,
+                tier=scenario.tier,
+                status="ERROR",
+                exit_code=None,
+                duration_s=time.monotonic() - started,
+                error=(
+                    "cancelled before sandbox create"
+                    if _SHUTTING_DOWN.is_set()
+                    else "no free sandbox slot: earlier sandboxes could not be killed"
+                ),
+            )
+        # If create raises, E2B may still have provisioned a sandbox whose
+        # handle never reached us, so the outcome is unknown.
+        create_outcome_unknown = True
+        sandbox = Sandbox.create(api_key=api_key, timeout=sandbox_timeout_s)
+        create_outcome_unknown = False
+        _register_live_sandbox(sandbox)
+        if _SHUTTING_DOWN.is_set():
+            # Created after shutdown began: kill immediately and stop.
+            duration = time.monotonic() - started
+            sandbox_id = getattr(sandbox, "sandbox_id", None) or getattr(
+                sandbox, "id", None
+            )
+            return ScenarioResult(
+                test_id=scenario.test_id,
+                title=scenario.title,
+                tier=scenario.tier,
+                status="ERROR",
+                exit_code=None,
+                duration_s=duration,
+                sandbox_id=sandbox_id,
+                error="cancelled after sandbox create",
+            )
+        sandbox_id = getattr(sandbox, "sandbox_id", None) or getattr(
+            sandbox, "id", None
+        )
+        sandbox.files.write("/home/user/amw-payload.tgz", payload)
+        setup = _run_sandbox_command(
+            sandbox,
+            _sandbox_setup_script(layout),
+            timeout=command_timeout_s,
+        )
+        setup_code, setup_stdout, setup_stderr = _command_output(setup)
+        if setup_code != 0:
+            duration = time.monotonic() - started
+            return ScenarioResult(
+                test_id=scenario.test_id,
+                title=scenario.title,
+                tier=scenario.tier,
+                status="ERROR",
+                exit_code=setup_code,
+                duration_s=duration,
+                sandbox_id=sandbox_id,
+                log_excerpt=(setup_stderr + "\n" + setup_stdout)[-2000:],
+                error="sandbox setup failed",
+            )
+
+        if layout.style == "monorepo":
+            work = "/home/user/amw/gateway"
+        else:
+            work = "/home/user/amw"
+        cmd = " ".join(
+            shlex_quote(part) for part in failure_lab_command(layout, scenario.test_id)
+        )
+        run = _run_sandbox_command(
+            sandbox,
+            f'set -euo pipefail; export PATH="$HOME/.local/bin:$PATH"; '
+            f"cd {shlex_quote(work)}; {cmd}",
+            timeout=command_timeout_s,
+        )
+        duration = time.monotonic() - started
+        exit_code, stdout, stderr = _command_output(run)
+        document = parse_failure_lab_json(stdout)
+        status, matches, verdict, error = _command_result(
+            document, scenario.test_id, exit_code
+        )
+        excerpt = (stderr + "\n" + stdout)[-2000:]
+        return ScenarioResult(
+            test_id=scenario.test_id,
+            title=scenario.title,
+            tier=scenario.tier,
+            status=status,
+            exit_code=exit_code,
+            duration_s=duration,
+            sandbox_id=sandbox_id,
+            log_excerpt=excerpt if status != "PASS" else "",
+            matches_expectation=matches,
+            verdict=verdict,
+            error=error,
+        )
+    except Exception as exc:  # noqa: BLE001 - surface any E2B or runtime fault
+        duration = time.monotonic() - started
+        # Never include exception args that might echo env; stringify type + message carefully.
+        message = f"{type(exc).__name__}: {exc}"
+        if api_key and api_key in message:
+            message = message.replace(api_key, "[redacted]")
+        return ScenarioResult(
+            test_id=scenario.test_id,
+            title=scenario.title,
+            tier=scenario.tier,
+            status="ERROR",
+            exit_code=None,
+            duration_s=duration,
+            sandbox_id=sandbox_id,
+            error=message,
+        )
+    finally:
+        killed = True
+        if sandbox is not None:
+            killed = _kill_sandbox(sandbox)
+        elif create_outcome_unknown:
+            # Keep the slot: a sandbox may exist that we cannot kill. It ends
+            # at the sandbox lifetime.
+            killed = False
+        if slot_held:
+            _release_slot(killed=killed)
+
+
+def shlex_quote(value: str) -> str:
+    return "'" + value.replace("'", "'\"'\"'") + "'"
+
+
+def print_summary(results: list[ScenarioResult], *, dry_run: bool) -> None:
+    mode = "local dry run" if dry_run else "E2B"
+    print(f"AMW Preview failure lab runner ({mode})")
+    print()
+    header = (
+        f"{'ID':<6}{'TIER':<7}{'VERDICT':<16}{'MATCHED EXPECTATION':<21}"
+        f"{'RUNNER':<10}{'SECS':>8}  TITLE"
+    )
+    print(header)
+    print("-" * len(header))
+    for row in sorted(results, key=lambda r: r.test_id):
+        verdict = row.verdict if row.verdict in KNOWN_VERDICTS else "unavailable"
+        matched = {True: "yes", False: "no", None: "unknown"}[row.matches_expectation]
+        print(
+            f"{row.test_id:<6}{row.tier:<7}{verdict:<16}{matched:<21}"
+            f"{row.status:<10}{row.duration_s:>8.1f}  {row.title}"
+        )
+        if verdict == "FAIL" and row.matches_expectation:
+            if row.test_id == "T04":
+                print("      A crash before any reservation or debit can leave the same key safe to retry.")
+            elif row.test_id == "T06":
+                print("      A fresh key for the same operation can cause a second charge.")
+        if row.status == "PASS":
+            continue
+        if row.sandbox_id:
+            print(f"      sandbox: {row.sandbox_id}")
+        if row.error:
+            print(f"      error:   {row.error}")
+        if row.log_excerpt:
+            print("      log (tail):")
+            for line in row.log_excerpt.strip().splitlines()[-12:]:
+                print(f"        {line}")
+    print()
+    passed = sum(1 for r in results if r.status == "PASS")
+    failed = len(results) - passed
+    total_s = sum(r.duration_s for r in results)
+    pass_count = sum(row.verdict == "PASS" for row in results)
+    fail_count = sum(row.verdict == "FAIL" for row in results)
+    other = len(results) - pass_count - fail_count
+    print(f"Scenario verdicts    {pass_count} PASS, {fail_count} FAIL, {other} other or unavailable")
+    print(f"Runner checks        {passed} passed, {failed} failed, {len(results)} total")
+    print(f"Sum of scenario durations: {total_s:.1f}s")
+    if not dry_run:
+        estimate = total_s * COST_PER_SECOND_USD
+        print(
+            f"Rough E2B usage estimate (default 2 vCPU / 0.5 GiB, summed sandbox time): "
+            f"${estimate:.4f}"
+        )
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Run AMW Preview failure_lab scenarios T01-T14, one isolated "
+            "E2B sandbox each (or locally with --dry-run)."
+        )
+    )
+    parser.add_argument(
+        "--repo-root",
+        type=Path,
+        default=DEFAULT_REPO_ROOT,
+        help="Checkout root containing failure_lab (monorepo or api layout).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Run the same selection locally without E2B or E2B_API_KEY.",
+    )
+    parser.add_argument(
+        "--test",
+        action="append",
+        default=[],
+        dest="tests",
+        metavar="ID",
+        help="Scenario id such as T03 (repeatable).",
+    )
+    parser.add_argument("--tier", choices=("fast", "slow"), default=None)
+    parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=DEFAULT_CONCURRENCY,
+        help=f"Max parallel sandboxes or local workers (default {DEFAULT_CONCURRENCY}).",
+    )
+    parser.add_argument(
+        "--sandbox-timeout",
+        type=int,
+        default=DEFAULT_SANDBOX_TIMEOUT_S,
+        help=f"E2B sandbox lifetime in seconds (default {DEFAULT_SANDBOX_TIMEOUT_S}).",
+    )
+    parser.add_argument(
+        "--command-timeout",
+        type=int,
+        default=DEFAULT_COMMAND_TIMEOUT_S,
+        help=f"Per-scenario command timeout in seconds (default {DEFAULT_COMMAND_TIMEOUT_S}).",
+    )
+    parser.add_argument(
+        "--list",
+        action="store_true",
+        help="List discovered scenarios and exit.",
+    )
+    return parser.parse_args(argv)
+
+
+def _run_pool(
+    worker: Any,
+    scenarios: list[Scenario],
+    *,
+    concurrency: int,
+    results: list[ScenarioResult],
+    lock: threading.Lock,
+) -> None:
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=concurrency)
+    futures: list[concurrent.futures.Future[ScenarioResult]] = []
+    try:
+        futures = [pool.submit(worker, scenario) for scenario in scenarios]
+        for future in concurrent.futures.as_completed(futures):
+            with lock:
+                results.append(future.result())
+    except BaseException:
+        _begin_shutdown()
+        for future in futures:
+            future.cancel()
+        raise
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if args.concurrency < 1:
+        die("--concurrency must be at least 1")
+    min_sandbox_timeout = (2 * args.command_timeout) + 60
+    if not args.dry_run and args.sandbox_timeout < min_sandbox_timeout:
+        die(
+            "--sandbox-timeout must cover setup plus the scenario command "
+            f"(need at least 2 * --command-timeout + 60 = {min_sandbox_timeout}; "
+            f"got sandbox={args.sandbox_timeout}, command={args.command_timeout})."
+        )
+
+    layout = resolve_layout(args.repo_root)
+    scenarios = select_scenarios(
+        discover_scenarios(layout),
+        tests=args.tests or None,
+        tier=args.tier,
+    )
+
+    if args.list:
+        print(f"layout={layout.style} work_dir={layout.work_dir}")
+        print(f"{'ID':<6}{'TIER':<7}TITLE")
+        for scenario in scenarios:
+            print(f"{scenario.test_id:<6}{scenario.tier:<7}{scenario.title}")
+        print(f"\n{len(scenarios)} scenario(s)")
+        return 0
+
+    if args.dry_run:
+        # Match the documented dry-run contract: do not read E2B_API_KEY.
+        os.environ.pop("E2B_API_KEY", None)
+
+    api_key = os.environ.get("E2B_API_KEY", "").strip()
+    if api_key:
+        _REDACT_VALUES.append(api_key)
+    if not args.dry_run and not api_key:
+        die(
+            "E2B_API_KEY is not set. Export it to run in E2B sandboxes, "
+            "or pass --dry-run to execute the same selection locally.",
+            code=2,
+        )
+    if not args.dry_run:
+        # Fail before creating sandboxes when the host lacks the SDK.
+        try:
+            import e2b  # noqa: F401
+        except ImportError:
+            die(
+                "The e2b package is not installed in this Python environment. "
+                "Use the documented host command:\n"
+                f"  uv run --with '{E2B_HOST_DEP}' python scripts/e2b/run_failure_tests\n"
+                "or pass --dry-run to execute the same selection locally.",
+                code=2,
+            )
+
+    _install_signal_handlers()
+
+    # Never put the key into argv, files, or logs. Threads only receive a local.
+    results: list[ScenarioResult] = []
+    lock = threading.Lock()
+
+    if args.dry_run:
+        print(
+            f"Dry run: {len(scenarios)} scenario(s), concurrency={args.concurrency}, "
+            f"layout={layout.style}",
+            flush=True,
+        )
+
+        def _local(scenario: Scenario) -> ScenarioResult:
+            print(f"  start {scenario.test_id} {scenario.title}", flush=True)
+            result = run_local(layout, scenario, args.command_timeout)
+            print(
+                f"  done  {scenario.test_id} runner={result.status} ({result.duration_s:.1f}s)",
+                flush=True,
+            )
+            return result
+
+        _init_slots(args.concurrency)
+        _run_pool(
+            _local,
+            scenarios,
+            concurrency=args.concurrency,
+            results=results,
+            lock=lock,
+        )
+    else:
+        print(
+            f"E2B run: {len(scenarios)} sandbox(es), concurrency={args.concurrency}, "
+            f"layout={layout.style}",
+            flush=True,
+        )
+        payload = build_payload_tarball(layout)
+        print(f"  payload bytes={len(payload)}", flush=True)
+
+        def _remote(scenario: Scenario) -> ScenarioResult:
+            print(f"  start {scenario.test_id} {scenario.title}", flush=True)
+            result = run_in_e2b(
+                layout,
+                scenario,
+                payload,
+                sandbox_timeout_s=args.sandbox_timeout,
+                command_timeout_s=args.command_timeout,
+                api_key=api_key,
+            )
+            print(
+                f"  done  {scenario.test_id} runner={result.status} ({result.duration_s:.1f}s)",
+                flush=True,
+            )
+            return result
+
+        _init_slots(args.concurrency)
+        _run_pool(
+            _remote,
+            scenarios,
+            concurrency=args.concurrency,
+            results=results,
+            lock=lock,
+        )
+
+    print_summary(results, dry_run=args.dry_run)
+    if _KILL_FAILURES:
+        sys.stderr.write(
+            "WARNING: could not confirm kill for sandbox(es): "
+            + ", ".join(_KILL_FAILURES)
+            + " (they expire at the sandbox lifetime)\n"
+        )
+        return 1
+    return 0 if all(r.status == "PASS" for r in results) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

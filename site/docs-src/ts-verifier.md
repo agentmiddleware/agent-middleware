@@ -31,4 +31,4 @@ if (result.ok) console.log(result.claims.tool);
 JS
 ```
 
-`verified` means the signature checked under a supplied key. `invalid` and `mismatch` reject a bundle. `unknown_key`, `malformed`, and `unsupported` mean the verifier could not establish a valid Receipt. This source verifier covers the draft plain Ed25519 format; it does not handle the gateway's tagged KMS envelope signature. Use the [Python verifier](/docs/python-sdk/) for that form. See the [draft Receipt spec](https://github.com/agentmiddleware/agent-middleware/blob/main/spec/receipt-v0.1.md).
+`verified` means the signature checked under a supplied key. `invalid` and `mismatch` reject a bundle. `unknown_key`, `malformed`, and `unsupported` mean the verifier could not establish a valid Receipt. This source verifier covers the draft plain Ed25519 format. For the gateway's tagged KMS envelope signature, use the [standalone Python verifier](/proof/). See the [draft Receipt spec](https://github.com/agentmiddleware/agent-middleware/blob/main/spec/receipt-v0.1.md).

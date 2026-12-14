@@ -53,6 +53,7 @@ def hub_settings() -> HubSettings:
             }
         },
         hub_fallback_keys={"hub-test": "HUB_FALLBACK_SECRET_TEST"},
+        hub_fallback_key_bindings={"hub-test": {"org_id": "T_TEST", "bot_id": "worker-bot"}},
         hub_fallback_base_url="https://partner.example.com",
         hub_provider="fake",
         hub_limiter="fixture",

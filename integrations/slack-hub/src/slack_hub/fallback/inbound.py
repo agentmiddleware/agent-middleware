@@ -10,7 +10,7 @@ import json
 from datetime import UTC
 from typing import Any
 
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from slack_hub.clock import Clock
@@ -19,6 +19,7 @@ from slack_hub.fallback.signing import body_sha256, verify_fallback_signature
 from slack_hub.hub_errors import HubError
 from slack_hub.queue import DurableQueue
 from slack_hub.settings import HubSettings
+from slack_hub.slack.signature import secure_compare
 from slack_hub.tasks import append_worker_turn, turn_dict
 
 
@@ -40,7 +41,17 @@ async def handle_fallback(
     if not key_id or key_id not in settings.hub_fallback_keys:
         raise HubError("fallback_key_unknown", detail="fallback key id is unknown")
     secret = settings.fallback_secret(key_id)
-    if not secret:
+    binding = settings.hub_fallback_key_bindings.get(key_id)
+    # The signed input does not contain key_id. Reusing a secret would allow
+    # the same signature to select a different partner's permissions.
+    if (
+        not secret
+        or not binding
+        or any(
+            other != key_id and secure_compare(secret, settings.fallback_secret(other))
+            for other in settings.hub_fallback_keys
+        )
+    ):
         raise HubError("fallback_key_unknown", detail="fallback key is not configured")
     now = clock.now()
     verify_fallback_signature(
@@ -57,6 +68,39 @@ async def handle_fallback(
     )
     assert nonce is not None
     assert idempotency_key is not None
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HubError("validation_error", detail="fallback body is not JSON") from exc
+    if not isinstance(payload, dict) or payload.get("kind") != "worker_turn":
+        raise HubError(
+            "worker_dispatch_forbidden",
+            detail="fallback delivery cannot create a task or a dispatch",
+        )
+    task_id = payload.get("task_id")
+    content = payload.get("content")
+    actor_id = payload.get("actor_id")
+    final = bool(payload.get("final"))
+    if (
+        not isinstance(task_id, str)
+        or not isinstance(content, str)
+        or not isinstance(actor_id, str)
+    ):
+        raise HubError("validation_error", detail="worker turn fields are missing")
+
+    # Authorize every delivery, including retries, before reading a cached response.
+    task = await session.scalar(
+        select(Task)
+        .where(
+            Task.task_id == task_id,
+            Task.org_id == binding.org_id,
+            Task.assigned_bot_id == binding.bot_id,
+        )
+        .with_for_update()
+    )
+    if task is None or actor_id != binding.bot_id:
+        raise HubError("task_not_found", detail="task not found")
+
     digest = body_sha256(raw_body)
     stored = await session.get(FallbackIdempotency, idempotency_key)
     if stored is not None:
@@ -69,39 +113,6 @@ async def handle_fallback(
         return stored.status_code, json.loads(stored.response_json)
 
     await _remember_nonce(session, nonce, now, settings.hub_slack_replay_window_seconds)
-    try:
-        payload = json.loads(raw_body.decode("utf-8"))
-    except json.JSONDecodeError as exc:
-        raise HubError("validation_error", detail="fallback body is not JSON") from exc
-    if not isinstance(payload, dict) or payload.get("kind") != "worker_turn":
-        status, body = _error(
-            HubError(
-                "worker_dispatch_forbidden",
-                detail="fallback delivery cannot create a task or a dispatch",
-            )
-        )
-        await _store(session, idempotency_key, digest, status, body, now)
-        return status, body
-
-    task_id = payload.get("task_id")
-    content = payload.get("content")
-    actor_id = payload.get("actor_id")
-    final = bool(payload.get("final"))
-    if (
-        not isinstance(task_id, str)
-        or not isinstance(content, str)
-        or not isinstance(actor_id, str)
-    ):
-        status, body = _error(HubError("validation_error", detail="worker turn fields are missing"))
-        await _store(session, idempotency_key, digest, status, body, now)
-        return status, body
-    task = await session.get(Task, task_id)
-    if task is None:
-        status, body = _error(
-            HubError("task_not_found", detail="task not found", details={"task_id": task_id})
-        )
-        await _store(session, idempotency_key, digest, status, body, now)
-        return status, body
     try:
         turn = await append_worker_turn(
             session,

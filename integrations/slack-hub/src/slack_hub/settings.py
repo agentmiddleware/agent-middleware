@@ -63,6 +63,11 @@ class WorkerBot(BaseModel):
     token_env: str
 
 
+class FallbackBinding(BaseModel):
+    org_id: str = Field(min_length=1)
+    bot_id: str = Field(min_length=1)
+
+
 class OrgRule(BaseModel):
     auto_approve_max_credits: Decimal = Decimal("1000000")
 
@@ -113,6 +118,10 @@ class HubSettings(BaseSettings):
         default_factory=dict,
         validation_alias="HUB_FALLBACK_KEYS",
     )
+    hub_fallback_key_bindings: dict[str, FallbackBinding] = Field(
+        default_factory=dict,
+        validation_alias="HUB_FALLBACK_KEY_BINDINGS",
+    )
     hub_fallback_base_url: str = Field(default="", validation_alias="HUB_FALLBACK_BASE_URL")
     slack_hub_base_url: str = Field(default="", validation_alias="SLACK_HUB_BASE_URL")
     hub_slack_replay_window_seconds: int = Field(
@@ -154,6 +163,7 @@ class HubSettings(BaseSettings):
         "hub_worker_bots",
         "hub_org_settings",
         "hub_fallback_keys",
+        "hub_fallback_key_bindings",
         mode="before",
     )
     @classmethod
@@ -189,6 +199,8 @@ class HubSettings(BaseSettings):
             raise ValueError("production fallback base URL must use https")
         if self.amw_gateway_url and not self.amw_gateway_url.lower().startswith("https://"):
             raise ValueError("production AMW gateway URL must use https")
+        if self.hub_fallback_keys.keys() - self.hub_fallback_key_bindings.keys():
+            raise ValueError("production fallback keys require an organization and bot binding")
         return self
 
     def fallback_secret(self, key_id: str) -> str:

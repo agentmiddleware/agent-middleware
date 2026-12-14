@@ -4,6 +4,9 @@
 # Branches without an engine prefix (for example fix/) may declare the author
 # engine with an Author-Engine commit trailer, a standalone Author-Engine line
 # in the PR body, or an author-engine:<engine> label. See the script below.
+# A REVIEW: marker for an earlier head SHA survives a base-only update when
+# that SHA is an ancestor of the current head and the PR diff is byte-identical
+# at both SHAs; any diff change invalidates the marker. See markerSurvives.
 # The workflow keeps the name "PR Guards" so the check reads "PR Guards / Engine Review Pass",
 # the same as on RegEngine. The stale rerun step matches runs by this workflow name.
 name: PR Guards
@@ -341,6 +344,95 @@ jobs:
 
               const latestMarkers = new Map();
 
+            // A marker normally binds to the exact head SHA. A marker for an
+            // earlier head SHA survives when that SHA is an ancestor of the
+            // current head and the PR diff is byte-identical at both SHAs
+            // (the classic case: a merge from the base branch that changes
+            // no PR file). An added commit that changes the diff, an amended
+            // commit, or a diff-changing rebase invalidates the marker.
+            // Fail closed on any API error while checking.
+            function diffHash(text) {
+              // cyrb53, a small non-cryptographic hash. This gate is an audit
+              // trail, not a cryptographic check (see the job comment above),
+              // and a fingerprint only ever compares two diffs the API
+              // produced for the same pull request.
+              let h1 = 0xdeadbeef;
+              let h2 = 0x41c6ce57;
+              for (let i = 0; i < text.length; i++) {
+                const ch = text.charCodeAt(i);
+                h1 = Math.imul(h1 ^ ch, 2654435761);
+                h2 = Math.imul(h2 ^ ch, 1597334677);
+              }
+              h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+              h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+              return `${(h2 >>> 0).toString(16)}${(h1 >>> 0).toString(16)}`;
+            }
+
+            async function prDiffFingerprint(sha) {
+              const baseSha = pr.base?.sha;
+              if (!baseSha) {
+                throw new Error('pull request base SHA is missing');
+              }
+              const { data: cmp } = await github.rest.repos.compareCommits({
+                owner,
+                repo,
+                base: baseSha,
+                head: sha,
+              });
+              const mergeBase = cmp.merge_base_commit?.sha;
+              if (!mergeBase) {
+                throw new Error(`no merge base between the base branch and ${sha}`);
+              }
+              if (mergeBase.toLowerCase() === sha.toLowerCase()) {
+                return diffHash('');
+              }
+              const { data: diff } = await github.rest.repos.compareCommits({
+                owner,
+                repo,
+                base: mergeBase,
+                head: sha,
+              });
+              const files = diff.files || [];
+              // compareCommits returns at most 300 files. A truncated list
+              // could hide a diff change, so fail closed.
+              if (files.length >= 300) {
+                throw new Error('PR diff is too large to fingerprint reliably');
+              }
+              const parts = files.map((f) => `${f.filename}\n${f.patch || ''}`).sort();
+              return diffHash(parts.join('\n'));
+            }
+
+            async function isAncestorSha(ancestor, descendant) {
+              const { data: cmp } = await github.rest.repos.compareCommits({
+                owner,
+                repo,
+                base: ancestor,
+                head: descendant,
+              });
+              return cmp.status === 'ahead' || cmp.status === 'identical';
+            }
+
+            const markerSurvival = new Map();
+            async function markerSurvives(markerSha) {
+              const key = markerSha.toLowerCase();
+              if (!markerSurvival.has(key)) {
+                let survives = false;
+                try {
+                  if (await isAncestorSha(key, headShaLower)) {
+                    const [thenFingerprint, nowFingerprint] = await Promise.all([
+                      prDiffFingerprint(key),
+                      prDiffFingerprint(headShaLower),
+                    ]);
+                    survives = thenFingerprint === nowFingerprint;
+                  }
+                } catch (err) {
+                  core.info(`Could not verify marker survival for ${markerSha}: ${err.message}`);
+                }
+                markerSurvival.set(key, survives);
+              }
+              return markerSurvival.get(key);
+            }
+
               for (const r of eligibleReviews) {
                 const lines = r.body.replace(/\r\n/g, '\n').split('\n');
                 for (const line of lines) {
@@ -359,8 +451,11 @@ jobs:
                   }
 
                   if (markerSha.toLowerCase() !== headShaLower) {
-                    core.info(`Ignoring marker for non-matching SHA ${markerSha} on head ${headSha}`);
-                    continue;
+                    if (!(await markerSurvives(markerSha))) {
+                      core.info(`Ignoring marker for non-matching SHA ${markerSha} on head ${headSha}`);
+                      continue;
+                    }
+                    core.info(`Accepting marker for earlier SHA ${markerSha}: it is an ancestor of head ${headSha} and the PR diff is unchanged`);
                   }
 
                   const isAuthorEngine = authorEngineLower.has(reviewerEngine.toLowerCase());

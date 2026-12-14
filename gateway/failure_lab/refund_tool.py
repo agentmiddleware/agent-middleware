@@ -276,7 +276,7 @@ def build_downstream_app(
         payment_id: StrictStr,
         amount: StrictInt,
         currency: StrictStr = "USD",
-    ) -> dict[str, Any] | CallToolResult:
+    ) -> CallToolResult:
         meta = ctx.request_context.meta
         meta_payload = dict(meta) if meta is not None else {}
         request = RefundRequest.from_mapping(
@@ -306,7 +306,10 @@ def build_downstream_app(
         payload = result.as_dict()
         payload["forwarded_invocation_id"] = meta_payload.get(_INVOCATION_META_KEY)
         payload["forwarded_idempotency_key"] = idempotency_key or None
-        return payload
+        return CallToolResult(
+            content=[TextContent(type="text", text=json.dumps(payload))],
+            structured_content=payload,
+        )
 
     def _control_ok(request: Request) -> bool:
         provided = request.headers.get(CONTROL_HEADER)

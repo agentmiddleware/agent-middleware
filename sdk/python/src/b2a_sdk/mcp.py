@@ -32,7 +32,7 @@ _UNCERTAIN_OUTCOME_HINT = (
 )
 
 
-def _printable_ascii_idempotency_key(idempotency_key: str) -> str:
+def _printable_ascii_idempotency_key(idempotency_key: object) -> str:
     """Return the caller's key unchanged, or raise before anything is sent.
 
     The gateway compares ``Idempotency-Key`` verbatim and never trims it
@@ -341,11 +341,18 @@ async def serve_async(
 
     mcp = MCPServer("B2A Marketplace")
 
+    def tool_error(structured: dict[str, Any]) -> CallToolResult:
+        return CallToolResult(
+            content=[TextContent(type="text", text=json.dumps(structured))],
+            is_error=True,
+            structured_content=structured,
+        )
+
     async def call_tool(
         service_id: str,
         input_data: dict,
         api_key: str,
-        idempotency_key: str | None,
+        idempotency_key: object,
     ) -> Any:
         headers = {
             "X-API-Key": api_key,
@@ -370,11 +377,7 @@ async def serve_async(
                 )
             except httpx.RequestError:
                 structured = _gateway_response_uncertain(keyed=idempotency_key is not None)
-                return CallToolResult(
-                    content=[TextContent(type="text", text=json.dumps(structured))],
-                    isError=True,
-                    structuredContent=structured,
-                )
+                return tool_error(structured)
             if 400 <= response.status_code < 500:
                 try:
                     body = response.json()
@@ -385,27 +388,15 @@ async def serve_async(
                 structured = dict(body) if isinstance(body, dict) else {"detail": body}
                 if isinstance(error, str):
                     structured["error"] = error
-                return CallToolResult(
-                    content=[TextContent(type="text", text=json.dumps(structured))],
-                    isError=True,
-                    structuredContent=structured,
-                )
+                return tool_error(structured)
             if response.status_code >= 500:
                 structured = _gateway_server_error(response, keyed=idempotency_key is not None)
-                return CallToolResult(
-                    content=[TextContent(type="text", text=json.dumps(structured))],
-                    isError=True,
-                    structuredContent=structured,
-                )
+                return tool_error(structured)
             if not 200 <= response.status_code < 300:
                 structured = _gateway_response_uncertain(
                     keyed=idempotency_key is not None, response=response
                 )
-                return CallToolResult(
-                    content=[TextContent(type="text", text=json.dumps(structured))],
-                    isError=True,
-                    structuredContent=structured,
-                )
+                return tool_error(structured)
             try:
                 envelope = response.json()
                 if not isinstance(envelope, dict):
@@ -413,11 +404,7 @@ async def serve_async(
                 if "error" in envelope:
                     error = envelope["error"]
                     structured = error if isinstance(error, dict) else {"error": error}
-                    return CallToolResult(
-                        content=[TextContent(type="text", text=json.dumps(structured))],
-                        isError=True,
-                        structuredContent=structured,
-                    )
+                    return tool_error(structured)
                 result = envelope["result"]
                 if legacy_result_format:
                     return result
@@ -432,11 +419,7 @@ async def serve_async(
                 structured = _gateway_response_uncertain(
                     keyed=idempotency_key is not None, response=response
                 )
-                return CallToolResult(
-                    content=[TextContent(type="text", text=json.dumps(structured))],
-                    isError=True,
-                    structuredContent=structured,
-                )
+                return tool_error(structured)
 
     for tool in tools:
         name = tool.get("name", "unknown")

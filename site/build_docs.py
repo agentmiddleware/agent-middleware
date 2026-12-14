@@ -111,7 +111,9 @@ def render_markdown(source: str) -> str:
                 index += 1
             if index == len(lines):
                 raise DocsBuildError("unclosed Markdown code fence")
-            result.append(f"<pre><code>{html.escape(chr(10).join(code))}</code></pre>")
+            result.append(
+                f'<pre tabindex="0"><code>{html.escape(chr(10).join(code))}</code></pre>'
+            )
         elif not stripped:
             flush_paragraph()
             close_list()
@@ -130,7 +132,7 @@ def render_markdown(source: str) -> str:
             flush_paragraph()
             close_list()
             headings = _table_cells(line)
-            result.append("<table><thead><tr>")
+            result.append('<table tabindex="0"><thead><tr>')
             result.extend(f"<th>{_inline(cell)}</th>" for cell in headings)
             result.append("</tr></thead><tbody>")
             index += 2
@@ -227,14 +229,17 @@ def _page_template(
     <script defer src="/a11y.js?v=gateway-19"></script>
   </head>
   <body class="site-light">
-    <a class="skip-link" href="#main">Skip to content</a>
+    <a class="skip-link" href="#docs-content">Skip to content</a>
     @@SITE_NAV@@
     <main id="main" class="docs-layout">
       <aside class="docs-sidebar" aria-label="Documentation">
-        <a class="docs-sidebar-home" href="/docs/">Documentation</a>
+        <details>
+          <summary>Browse documentation</summary>
+          <a class="docs-sidebar-home" href="/docs/">Documentation overview</a>
 {sidebar}
+        </details>
       </aside>
-      <article class="docs-content">
+      <article class="docs-content" id="docs-content" tabindex="-1">
 {body}
       </article>
     </main>

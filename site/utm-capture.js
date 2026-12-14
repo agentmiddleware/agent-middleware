@@ -1,6 +1,5 @@
-// Persists campaign attribution for this tab. demo-key.js reads the same
-// sessionStorage record and repeats this capture so a direct /demo-key/ visit
-// still works when this file did not run. UTM values are capped at the API's
+// Persists campaign attribution for this tab. demo-client.js reads the same
+// record from all three demo pages. UTM values are capped at the API's
 // 128-character limit and the referrer at 512 before they are stored, so an
 // overlong query string cannot stick and later 422.
 const UTM_PARAMS = ["utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term"];

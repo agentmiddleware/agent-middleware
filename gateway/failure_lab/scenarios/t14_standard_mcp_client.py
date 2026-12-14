@@ -273,7 +273,7 @@ class StandardMcpClient(Scenario):
                 tenant, idempotency_key=None
             ) as session:
                 init = await session.initialize()
-                negotiated = getattr(init, "protocolVersion", None)
+                negotiated = init.protocol_version
                 protocol_version = str(negotiated) if negotiated else ""
                 server_info = init.server_info
                 record(

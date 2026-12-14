@@ -76,7 +76,9 @@ from typing import Any, cast
 
 import anyio
 import mcp.types as mcp_types
+from app.middleware.refusal_audit import note_refusal
 from fastapi import APIRouter, Depends, HTTPException, Request
+from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 from mcp.server.lowlevel import Server
 from mcp.server.streamable_http_manager import (
     RequestBodyLimitMiddleware,
@@ -91,6 +93,7 @@ from app.core.auth import AuthContext, get_auth_context
 from app.core.browser_origin import validate_browser_origin
 from app.services.audit_chain import AuditChainContendedError
 from app.services.receipts import ReceiptWriteContendedError
+from app.services.tool_diagnostics import diagnostics_requested, invocation_diagnostics
 from app.services.signing_keys import (
     SigningKeyUnavailableError,
     get_signing_key_service,
@@ -118,6 +121,7 @@ from app.routers.mcp import (
     _handle_tools_call,
     _handle_tools_list,
     _header_idempotency_key_sources,
+    _intent_header,
     _internal_error,
     _json_nesting_depth_exceeds,
     _loads_strict_json,
@@ -782,6 +786,7 @@ async def _governed_tools_call(
     client_idempotency_key: str | None,
     request_id: str | None,
     permit_id: str | None = None,
+    intent_header: str | None = None,
 ) -> dict[str, Any]:
     """Auto-mint the permit, then run the single governed invoke pipeline."""
     if not tool_name:
@@ -793,6 +798,13 @@ async def _governed_tools_call(
             "wallet_scoped_key_required: this endpoint mints permits from the "
             "caller's wallet; authenticate with a wallet-scoped API key",
         )
+
+    if not permit_id and (
+        tool_name in get_settings().MCP_INTENT_POLICIES or intent_header is not None
+    ):
+        # A signed grant must name an existing permit. Never auto-mint one.
+        reason = "intent_required" if not intent_header else "intent_binding_mismatch"
+        raise _mcp_error(-32003, reason, {"reason_code": reason})
 
     # Flag-gated local tools register lazily; a fresh gateway must not
     # require a prior tools/list before they resolve here.
@@ -918,6 +930,7 @@ async def _governed_tools_call(
             request_id=request_id,
             idempotency_key=idempotency_key,
             request_payload=request_payload,
+            intent_header=intent_header,
         )
         if auto_minted and auth.tenant == "demo":
             result["permit_id"] = permit_id
@@ -1032,6 +1045,27 @@ async def _governed_tools_call(
         raise _mcp_error(error["code"], error["message"], error["data"]) from e
 
 
+async def _audit_sdk_refusal(
+    ctx: ServerRequestContext[Any, Any], call_next: CallNext
+) -> HandlerResult:
+    """Mark protocol and handler refusals before MCP 2 serializes an HTTP 200.
+
+    The server middleware wraps method lookup and parameter validation as well
+    as dispatch. Notifications receive no JSON-RPC reply, and internal errors
+    are not denials. Keep response contents out of the audit middleware.
+    """
+    try:
+        return await call_next(ctx)
+    except MCPError as exc:
+        if ctx.request_id is not None and exc.code != -32603:
+            note_refusal()
+        raise
+    except ValidationError:
+        if ctx.request_id is not None:
+            note_refusal()
+        raise
+
+
 def _build_standard_mcp_server() -> Server:
     async def list_tools(_ctx: Any, _params: Any) -> mcp_types.ListToolsResult:
         result = await _handle_tools_list({})
@@ -1066,18 +1100,21 @@ def _build_standard_mcp_server() -> Server:
             raise _mcp_error(-32603, "auth_context_missing")
 
         request_id = str(ctx.request_id) if ctx.request_id is not None else None
+        permit_id = None
         try:
             # Validated before anything is minted or metered: a present-but-
             # unusable key is refused here, and only a truly absent key
             # proceeds to the generated-key path inside _governed_tools_call.
             client_key = _client_idempotency_key(http_request, req)
+            permit_id = _action_permit_reference(req)
 
             result = await _governed_tools_call(
                 auth=auth,
                 tool_name=req.name,
                 arguments=req.arguments or {},
                 client_idempotency_key=client_key,
-                permit_id=_action_permit_reference(req),
+                intent_header=_intent_header(http_request),
+                permit_id=permit_id,
                 request_id=request_id,
             )
 
@@ -1087,8 +1124,24 @@ def _build_standard_mcp_server() -> Server:
                 meta = dict(payload.get("_meta") or {})
                 meta[_RECEIPT_META_KEY] = receipt
                 payload["_meta"] = meta
+            if diagnostics_requested(http_request):
+                payload.setdefault("_meta", {})[
+                    "io.agentmiddleware/diagnostics"
+                ] = await invocation_diagnostics(
+                    auth, tool=req.name, permit_id=permit_id, data=payload
+                )
             return _GovernedCallToolResult.model_validate(payload)
-        except MCPError:
+        except MCPError as exc:
+            if diagnostics_requested(http_request):
+                data = dict(exc.error.data or {})
+                data["diagnostics"] = await invocation_diagnostics(
+                    auth,
+                    tool=req.name,
+                    permit_id=permit_id,
+                    data=data,
+                    message=exc.error.message,
+                )
+                raise _mcp_error(exc.error.code, exc.error.message, data) from exc
             raise
         except Exception as e:
             # The SDK reports any other exception that escapes a handler as
@@ -1105,6 +1158,7 @@ def _build_standard_mcp_server() -> Server:
         instructions=_SERVER_INSTRUCTIONS,
         on_list_tools=list_tools,
     )
+    server.middleware.append(_audit_sdk_refusal)
     server.add_request_handler(
         "tools/call", _StandardCallToolRequestParams, handle_call_tool
     )
@@ -1149,9 +1203,8 @@ def _validate_origin(request: Request) -> None:
 class _SdkTransportResponse(Response):
     """Delegates the whole HTTP exchange to a fresh stateless SDK transport.
 
-    Each POST gets its own transport in JSON-response mode — the exact
-    composition ``StreamableHTTPSessionManager`` uses per request in stateless
-    mode, inlined here so no lifespan-scoped task group is required. The SDK
+    Each POST runs its own stateless ``StreamableHTTPSessionManager`` in
+    JSON-response mode, without a lifespan-scoped task group. The SDK
     owns everything after authentication: JSON-RPC parsing and parse errors,
     Accept/Content-Type validation, lifecycle and protocol-version
     negotiation, notifications, and error envelopes.
@@ -1216,6 +1269,7 @@ class _SdkTransportResponse(Response):
                 },
                 status_code=200,
             )
+            note_refusal()
             await error_response(scope, receive, send)
             return
 
@@ -1230,7 +1284,7 @@ class _SdkTransportResponse(Response):
         try:
             parsed = _loads_strict_json(bytes(body))
         except json.JSONDecodeError:
-            pass
+            note_refusal()
         except UnicodeDecodeError:
             refusal = (400, -32700, "Parse error: request body is not valid UTF-8")
         except ValueError as exc:
@@ -1248,6 +1302,7 @@ class _SdkTransportResponse(Response):
                 },
                 status_code=status_code,
             )
+            note_refusal()
             await error_response(scope, receive, send)
             return
 

@@ -1,0 +1,80 @@
+# E2B failure lab runner
+
+Runs the fourteen AMW Preview `failure_lab` scenarios (T01 through T14), each
+in its own [E2B](https://e2b.dev) cloud sandbox, in parallel.
+
+The scenarios live in this repository under `gateway/failure_lab/scenarios/`.
+They cover concurrent retries with the same request key, lost responses and
+timeouts, crashes before and after dispatch, budget and revocation races,
+receipt tampering, and related failure modes. The same package also exists in
+`agentmiddleware/agent-middleware-api` (flat layout). This harness accepts either
+checkout via `--repo-root`.
+
+## Local dry run (no E2B key)
+
+From the repository root, with `uv` on your `PATH`:
+
+```bash
+chmod +x scripts/e2b/run_failure_tests
+./scripts/e2b/run_failure_tests --dry-run
+./scripts/e2b/run_failure_tests --dry-run --tier fast
+./scripts/e2b/run_failure_tests --dry-run --test T03 --test T05
+./scripts/e2b/run_failure_tests --list
+```
+
+Dry run uses the same scenario selection and summary table as the E2B path.
+It does not create sandboxes and does not read `E2B_API_KEY`.
+
+## E2B run
+
+The host needs the `e2b` package. Use `uv run --with` so the documented
+developer setup does not require a permanent install:
+
+```bash
+export E2B_API_KEY='your key from e2b.dev'
+uv run --with 'e2b>=2.0.0,<3' python scripts/e2b/run_failure_tests
+```
+
+Without `E2B_API_KEY` and without `--dry-run`, the script exits 2 with a clear
+message. If the key is set but `e2b` is missing, it also exits 2 before any
+sandbox is created. The key is read only from the environment and is never
+printed. Use e2b 2.x: `Sandbox.create` is not available in 1.0.0.
+
+The payload uploaded to each sandbox contains only files committed at HEAD, so
+untracked local files and local edits never leave the machine. The runner needs git and a git
+checkout, and exits 2 without one. On top of that, any path component that
+matches a secret, database or virtualenv pattern (`.env*` including
+`.env.example`, `*.pem`, `*.key`, `*.db`, `.venv*`, and similar) is excluded.
+
+Useful flags:
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--concurrency` | 10 | Cap on parallel sandboxes (or local workers) |
+| `--sandbox-timeout` | 1260 | E2B sandbox lifetime in seconds (setup + scenario) |
+| `--command-timeout` | 600 | Per scenario command timeout in seconds |
+| `--repo-root` | this repo | Point at a monorepo or api-style checkout |
+
+Each sandbox is killed in a `finally` block, including on errors and timeouts.
+On SIGTERM or SIGINT the runner also kills any still-tracked sandboxes and
+cancels unfinished worker futures.
+
+## CI
+
+`.github/workflows/e2b-failure-lab.yml` runs only on `workflow_dispatch`. It
+uses `secrets.E2B_API_KEY` and skips cleanly when that secret is missing. It is
+not a required check and does not run on push or pull request, so ordinary CI
+does not spend sandbox credits.
+
+## Rough cost per full run
+
+E2B bills per second of running sandbox time. On the default base template
+(2 vCPU, 0.5 GiB RAM) that is about `$0.00003025` per second.
+
+A full run of fourteen scenarios with a concurrency cap of 10 creates fourteen
+sandboxes. Most of the bill is install and boot, not the scenario itself. A
+realistic full run is often on the order of `$0.10` to `$0.50` of usage,
+depending on how long `uv` install takes in each sandbox. The runner prints a
+usage estimate from summed sandbox durations after each E2B run.
+
+Keep this workflow manual so E2B credits last.

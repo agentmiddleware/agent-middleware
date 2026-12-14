@@ -265,6 +265,9 @@ def test_serve_async_tool_invokes_gateway_with_arguments(
             meta=metadata,
         )
         assert result.is_error is True
+        wire = result.model_dump(by_alias=True)
+        assert wire["isError"] is True
+        assert wire["structuredContent"] == result.structured_content
         if status_code >= 400 and "error" in body:
             assert result.structured_content == body
         elif "error" in body:
@@ -422,6 +425,8 @@ def test_serve_async_rejects_non_ascii_idempotency_key_before_send(monkeypatch, 
 
     handler, requests, server, meta = _serve_tool_bridge(monkeypatch, tmp_path, respond)
 
+    with pytest.raises(ValueError, match="must be a string"):
+        _call_handler(handler, server, meta, 123)
     with pytest.raises(ValueError, match="printable ASCII"):
         _call_handler(handler, server, meta, "注文-123")
     with pytest.raises(ValueError, match="printable ASCII"):

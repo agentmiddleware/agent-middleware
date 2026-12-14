@@ -11,7 +11,7 @@ properties a contributor must not be able to break without noticing:
   being re-baselined;
 * no scenario can report PASS without having implemented anything.
 
-One scenario is executed end to end in strict trust mode, so the suite cannot
+Selected scenarios run end to end in strict trust mode, so the suite cannot
 rot into a set of well-formed classes that no longer run.
 """
 
@@ -237,3 +237,26 @@ async def test_t02_gateway_arms_carry_no_target_safety_fuse_record(
         assert entry.verdict is not Verdict.ERROR, entry.error
         assert entry.verdict.value == scenario.expected[entry.configuration]
         assert "target_safety_fuse" not in entry.as_dict()["extra"]
+
+
+@pytest.mark.anyio
+async def test_t14_mcp_client_negotiates_and_replays_the_signed_receipt(
+    tmp_path, clean_database, strict_trust_mode
+):
+    from app.main import app
+
+    scenario = get_scenario("T14")
+    env = LabEnvironment(run_dir=tmp_path, app=app, admin_api_key="test-key")
+    governed = [item for item in ALL_CONFIGURATIONS if item.uses_gateway]
+    result = await scenario.run(env, configurations=governed)
+
+    assert governed and len(result.configurations) == len(governed)
+    for entry in result.configurations:
+        assert entry.verdict is Verdict.PASS, entry.error or entry.observation
+        transports = entry.as_dict()["extra"]["transports"]
+        standard = transports["standard"]
+        assert standard["protocol_version"]
+        first, retry = standard["governed_calls"]
+        assert first["receipt_id"] and first["receipt_id"] == retry["receipt_id"]
+        assert first["downstream_executions"] == retry["downstream_executions"] == 1
+        assert transports["compatibility"]["status"] == "success"

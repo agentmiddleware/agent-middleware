@@ -55,6 +55,17 @@ limiter. `src/slack_hub/__init__.py` and `pyproject.toml` are shared merge
 points: the init module stays import-free, and the dependency list should
 remain a superset of both branches.
 
+## Audit writes
+
+Use PostgreSQL with transactional `READ COMMITTED` sessions. The hub stages
+audit events in the session and serializes each batch under a transaction
+advisory lock at outer commit. IDs and hashes can change until commit.
+A rollback discards the affected events, including events in a savepoint.
+
+Before switching versions, stop all older writers and verify the existing
+chain. All writers must use the same locking protocol. An existing fork
+requires investigation before writes resume.
+
 ## Tests
 
 ```bash
@@ -67,6 +78,12 @@ python3 -m venv .venv
 
 Tests are fixtures only. They do not call Slack, Grok, or the AMW gateway.
 Test secrets use the `TEST-ONLY-` prefix and are rejected when `HUB_ENV=production`.
+
+To run the audit concurrency checks, set `AMW_TEST_DB_DISPOSABLE=1` and
+`HUB_AUDIT_TEST_DATABASE_URL` to a disposable `postgresql+asyncpg` database
+on `127.0.0.1` with an explicit port and a database name starting with `amw_`.
+Run `.venv/bin/python -m pytest -q tests/hub/test_audit_postgres.py`.
+The suite creates and removes an isolated schema per case.
 
 ## Environment
 

@@ -130,8 +130,14 @@ def _without(text: str, *chosen_by_test: object) -> str:
     or id can contain the same 4 characters by chance without the key being
     printed, so the tail check runs only on what the CLI could have taken from
     the key. The full key and its 8 character head are checked on the whole text.
+    The ``--json`` output escapes backslashes and non-ASCII characters, so each
+    chosen value is removed in its raw and its JSON-escaped form.
     """
-    for known in sorted({str(item) for item in chosen_by_test}, key=len, reverse=True):
+    forms = set()
+    for item in chosen_by_test:
+        raw = str(item)
+        forms.update({raw, json.dumps(raw)[1:-1]})
+    for known in sorted(forms, key=len, reverse=True):
         text = text.replace(known, "")
     return text
 
@@ -219,6 +225,16 @@ def test_leak_check_still_catches_the_tail_outside_the_chosen_text():
         _assert_no_secret_leak(f"{MINTED_KEY[:8]}", chosen)
     with pytest.raises(AssertionError):
         _assert_no_secret_leak(MINTED_KEY, chosen)
+
+
+def test_chosen_text_is_removed_in_its_json_escaped_form_too():
+    tail = MINTED_KEY[-4:]
+    chosen = f"C:\\work\\{tail}\\caf\u00e9\\minted.key"
+    printed = json.dumps({"key_file": chosen}, indent=2)
+    assert chosen not in printed
+    _assert_no_secret_leak(printed, chosen)
+    with pytest.raises(AssertionError):
+        _assert_no_secret_leak(printed)
 
 
 @pytest.mark.parametrize("mode", ["--key-only", "--json", None])

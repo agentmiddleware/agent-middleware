@@ -1,0 +1,96 @@
+# Manual E2B run of the AMW Preview failure_lab suite (T01 through T14).
+# One isolated sandbox per scenario, concurrency capped at 10.
+# Not a required check. Does not run on push or pull_request, to save credits.
+name: E2B failure lab
+
+on:
+  workflow_dispatch:
+    inputs:
+      tier:
+        description: "Scenario tier (all = fourteen scenarios)"
+        required: false
+        type: choice
+        options:
+          - all
+          - fast
+          - slow
+        default: all
+      dry_run:
+        description: "Run locally on the runner without E2B"
+        required: false
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  # Keep an in-flight run alive so sandboxes can finish their finally/kill path
+  # instead of being SIGTERM'd mid-flight by a newer dispatch.
+  group: e2b-failure-lab-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  failure-lab:
+    name: failure lab (E2B)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+          enable-cache: false
+
+      - name: Skip when E2B_API_KEY secret is missing
+        id: gate
+        env:
+          E2B_API_KEY: ${{ secrets.E2B_API_KEY }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          if [ "${DRY_RUN}" = "true" ]; then
+            echo "mode=dry-run" >> "$GITHUB_OUTPUT"
+            echo "E2B dry-run requested; skipping secret check."
+            exit 0
+          fi
+          if [ -z "${E2B_API_KEY:-}" ]; then
+            echo "mode=skip" >> "$GITHUB_OUTPUT"
+            echo "secrets.E2B_API_KEY is not configured; skipping E2B failure lab."
+            exit 0
+          fi
+          echo "mode=e2b" >> "$GITHUB_OUTPUT"
+
+      - name: Run failure lab (dry-run)
+        if: steps.gate.outputs.mode == 'dry-run'
+        env:
+          TIER: ${{ inputs.tier }}
+        run: |
+          set -euo pipefail
+          chmod +x scripts/e2b/run_failure_tests
+          args=(--dry-run)
+          if [ -n "${TIER}" ] && [ "${TIER}" != "all" ]; then
+            args+=(--tier "${TIER}")
+          fi
+          # Intentionally omit E2B_API_KEY so dry-run children cannot inherit it.
+          uv run --no-project --python 3.12 python scripts/e2b/run_failure_tests "${args[@]}"
+
+      - name: Run failure lab (E2B)
+        if: steps.gate.outputs.mode == 'e2b'
+        env:
+          E2B_API_KEY: ${{ secrets.E2B_API_KEY }}
+          TIER: ${{ inputs.tier }}
+        run: |
+          set -euo pipefail
+          chmod +x scripts/e2b/run_failure_tests
+          args=()
+          if [ -n "${TIER}" ] && [ "${TIER}" != "all" ]; then
+            args+=(--tier "${TIER}")
+          fi
+          # Host needs e2b 2.x (Sandbox.create); each sandbox installs its own uv toolchain.
+          uv run --no-project --python 3.12 --with 'e2b>=2.0.0,<3' \
+            python scripts/e2b/run_failure_tests "${args[@]}"

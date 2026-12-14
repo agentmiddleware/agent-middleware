@@ -62,6 +62,23 @@ def test_duplicate_guard_mode_enforce_accepted():
     assert settings.MCP_UPSTREAM_DUPLICATE_GUARD == DuplicateGuardMode.ENFORCE
 
 
+def test_protect_pending_only_applies_to_upstream_dispatch():
+    settings = Settings(
+        VALID_API_KEYS="test-key", MCP_UPSTREAM_DUPLICATE_GUARD="protect_pending"
+    )
+    assert settings.MCP_UPSTREAM_DUPLICATE_GUARD == DuplicateGuardMode.PROTECT_PENDING
+    with pytest.raises(ValidationError, match="JEV_RISK_GUARD"):
+        Settings(VALID_API_KEYS="test-key", JEV_RISK_GUARD="protect_pending")
+
+
+@pytest.mark.parametrize("window", [0, -1, 31536001])
+def test_invalid_global_guard_window_is_rejected(window):
+    with pytest.raises(ValidationError, match="MCP_UPSTREAM_DUPLICATE_WINDOW_SECONDS"):
+        Settings(
+            VALID_API_KEYS="test-key", MCP_UPSTREAM_DUPLICATE_WINDOW_SECONDS=window
+        )
+
+
 def test_duplicate_guard_window_default():
     """Default duplicate window is 24 hours."""
     settings = Settings(VALID_API_KEYS="test-key")

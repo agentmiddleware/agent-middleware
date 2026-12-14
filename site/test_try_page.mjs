@@ -13,6 +13,8 @@ const SIGNUP_URL = "https://cqtlzicxmaklslvxderm.supabase.co/functions/v1/amw-te
 
 function makePage(fetchResponse, options = {}) {
   const ids = [
+    "try-key-fallback",
+    "try-key-panel",
     "get-try-key",
     "try-key-status",
     "try-key-result",

@@ -206,10 +206,20 @@ test("asset versions follow the shipped bytes, including dynamic loader dependen
     recursive: true,
     filter: (path) => path !== join(siteRoot, "dist") && path !== join(siteRoot, "node_modules"),
   });
+  // Tests import the proof verifier locally and can leave compiled artifacts.
+  mkdirSync(join(source, "proof", "__pycache__"), { recursive: true });
+  appendFileSync(join(source, "proof", "__pycache__", "jcs.cpython-312.pyc"), "cache");
+  appendFileSync(join(source, "proof", "verify_receipt.pyc"), "cache");
 
   function versions() {
     const urls = new Map();
     build({}, (output) => {
+      for (const name of ["__pycache__", "verify_receipt.pyc"]) {
+        assert.equal(existsSync(join(output, "proof", name)), false);
+      }
+      for (const name of ["verify_receipt.py", "jcs.py"]) {
+        assert.equal(existsSync(join(output, "proof", name)), true);
+      }
       for (const file of [...htmlFiles(output), join(output, "analytics.js")]) {
         const text = readFileSync(file, "utf8");
         const refs = /(?:src|href|data-arcade-script|data-arcade-style)\s*=\s*"((\/[^"?]+\.(?:js|css))(?:\?[^"]*)?)"/g;

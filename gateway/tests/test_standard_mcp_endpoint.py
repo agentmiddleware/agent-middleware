@@ -77,6 +77,20 @@ def _initialize(protocol_version: str = "2025-06-18") -> dict:
     )
 
 
+def test_refusal_handler_can_catch_and_read_sdk_error():
+    # The standard denial handler catches the router's error type and needs
+    # all three fields to distinguish a refusal from an internal error.
+    data = {"reason": "tool_allowlist"}
+    with pytest.raises(standard_mcp_router.McpError) as caught:
+        raise standard_mcp_router._mcp_error(-32003, "demo_tool_not_allowed", data)
+    error = caught.value.error
+    assert (error.code, error.message, error.data) == (
+        -32003,
+        "demo_tool_not_allowed",
+        data,
+    )
+
+
 def test_openapi_documents_distinct_jsonrpc_post_bodies():
     schema = app.openapi()["paths"]["/mcp"]["post"]["requestBody"]["content"][
         "application/json"

@@ -84,7 +84,9 @@ from mcp.server.streamable_http_manager import (
     RequestBodyLimitMiddleware,
     StreamableHTTPSessionManager,
 )
-from mcp.shared.exceptions import MCPError
+
+# Keep the router's exception name stable for its existing refusal handlers.
+from mcp.shared.exceptions import MCPError as McpError
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 from starlette.responses import JSONResponse, Response
 from starlette.types import Message, Receive, Scope, Send
@@ -230,8 +232,8 @@ _KEY_TOOL_NOT_ALLOWED_DATA: dict[str, Any] = {
 }
 
 
-def _mcp_error(code: int, message: str, data: dict[str, Any] | None = None) -> MCPError:
-    return MCPError(code=code, message=message, data=data)
+def _mcp_error(code: int, message: str, data: dict[str, Any] | None = None) -> McpError:
+    return McpError(code=code, message=message, data=data)
 
 
 def self_issued_auto_mint_enabled(auth: AuthContext) -> bool:
@@ -286,7 +288,7 @@ def _permit_error(
     *,
     tool_name: str | None = None,
     record: dict[str, Any] | None = None,
-) -> MCPError:
+) -> McpError:
     """Map an auto-mint failure to a structured, machine-actionable error.
 
     The budget case names the concrete gap and the two ways out. The caller's
@@ -1038,7 +1040,7 @@ async def _governed_tools_call(
             error = _internal_error(e, surface="/mcp", request_id=request_id)
             raise _mcp_error(error["code"], error["message"], error["data"]) from e
         raise _mcp_error(code, str(e)) from e
-    except MCPError:
+    except McpError:
         raise
     except Exception as e:
         error = _internal_error(e, surface="/mcp", request_id=request_id)
@@ -1056,7 +1058,7 @@ async def _audit_sdk_refusal(
     """
     try:
         return await call_next(ctx)
-    except MCPError as exc:
+    except McpError as exc:
         if ctx.request_id is not None and exc.code != -32603:
             note_refusal()
         raise
@@ -1131,7 +1133,7 @@ def _build_standard_mcp_server() -> Server:
                     auth, tool=req.name, permit_id=permit_id, data=payload
                 )
             return _GovernedCallToolResult.model_validate(payload)
-        except MCPError as exc:
+        except McpError as exc:
             if diagnostics_requested(http_request):
                 data = dict(exc.error.data or {})
                 data["diagnostics"] = await invocation_diagnostics(

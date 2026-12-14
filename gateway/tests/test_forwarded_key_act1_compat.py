@@ -77,7 +77,7 @@ def test_act1_native_key_still_matches_legacy_model(authority: str) -> None:
 @pytest.mark.anyio
 @pytest.mark.parametrize("surface", ["standard", "legacy", "rest"])
 async def test_action_dispatch_forwards_legacy_key_and_signs_its_hash(
-    action_runtime, surface: str
+    clean_database, action_runtime, surface: str
 ) -> None:
     caller_key = "act1-forwarding-compatibility-caller"
     response = await invoke_action(action_runtime, surface, caller_key)

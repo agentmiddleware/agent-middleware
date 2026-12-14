@@ -24,8 +24,8 @@ _DISPATCHABLE: dict[str, frozenset[str]] = {
     "create": frozenset({"", "received"}),
     "dispatch": frozenset({"queued"}),
     "approve": frozenset({"pending_approval"}),
-    "worker_turn": frozenset({"awaiting_worker", "dispatched"}),
-    "fallback_deliver": frozenset({"awaiting_worker", "dispatched"}),
+    "worker_turn": frozenset({"awaiting_worker"}),
+    "fallback_deliver": frozenset({"awaiting_worker"}),
 }
 
 

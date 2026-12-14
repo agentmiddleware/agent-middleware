@@ -591,7 +591,14 @@ async def append_worker_turn(
     content: str,
     final: bool,
 ) -> Turn:
-    """Record a worker reply. Never creates a task or a dispatch from a worker actor."""
+    """Accept a reply only after the coordinator settles the provider turn."""
+    # Both Slack and the API may have loaded this object before another
+    # transaction advanced the task. Re-read under lock before allocating a
+    # turn sequence, including for replies from the partner gateway.
+    expected = task.version
+    await session.refresh(task, with_for_update=True)
+    if task.state == "awaiting_worker" and task.version != expected:
+        raise HubError("state_conflict", detail="the task advanced before the worker reply")
     now = clock.now()
     decision = check(
         _policy_input(

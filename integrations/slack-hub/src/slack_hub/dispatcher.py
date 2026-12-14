@@ -29,7 +29,7 @@ from slack_hub.hub_errors import HubError
 from slack_hub.ids import is_receipt_id
 from slack_hub.limits import FixtureLimiter, LimitKind, LimitRequest
 from slack_hub.policy import PolicyInput, check
-from slack_hub.providers.base import Provider, TurnView
+from slack_hub.providers.base import Provider, ProviderResult, TurnView
 from slack_hub.queue import DurableQueue, Job
 from slack_hub.settings import HubSettings
 from slack_hub.slack.transcript import SlackTranscript
@@ -104,9 +104,12 @@ class Dispatcher:
         await self.flush_transcripts()
         return handled
 
-    async def _handle(self, job: Job) -> None:
+    async def _handle(self, ticket: Job) -> None:
         async with self.session_factory() as session:
             async with session.begin():
+                job = await self.queue.claim(ticket, session=session)
+                if job is None:
+                    return
                 if job.origin != "coordinator":
                     await append_audit(
                         session,
@@ -121,16 +124,43 @@ class Dispatcher:
                     )
                     await self.queue.dead(job, "worker_dispatch_forbidden", session=session)
                     return
-                task = await session.get(Task, job.task_id)
+                task = await session.get(Task, job.task_id, with_for_update=True)
                 if task is None:
                     await self.queue.dead(job, "task_not_found", session=session)
                     return
                 if task.state != "queued":
                     await self.queue.dead(job, "task_not_dispatchable", session=session)
                     return
-                await self._dispatch(session, task, job)
+                views = await self._prepare(session, task, job)
+                if views is None:
+                    return
+                version = task.version
+                session.expunge(task)
 
-    async def _dispatch(self, session: AsyncSession, task: Task, job: Job) -> None:
+        # Commit both the exclusive claim and the dispatched task *before* I/O.
+        # A crash, transport ambiguity or failed result commit leaves a durable
+        # hold for reconciliation. Never repeat a possibly successful call.
+        try:
+            result = await self.provider.run(task, views)
+        except HubError as exc:
+            log.warning("dispatch_outcome_unknown", dispatch_id=job.dispatch_id, code=exc.code)
+            return
+        if result.status in {"timeout", "uncertain"}:
+            log.warning(
+                "dispatch_outcome_unknown", dispatch_id=job.dispatch_id, code=result.error_code
+            )
+            return
+
+        async with self.session_factory() as session:
+            async with session.begin():
+                current = await session.get(Task, job.task_id, with_for_update=True)
+                if current is None or current.state != "dispatched" or current.version != version:
+                    # Cancellation, deadline expiry or a worker response won.
+                    log.warning("dispatch_task_changed", dispatch_id=job.dispatch_id)
+                    return
+                await self._finish(session, current, job, result)
+
+    async def _prepare(self, session: AsyncSession, task: Task, job: Job) -> list[TurnView] | None:
         now = self.clock.now()
         channel = self.settings.hub_allowed_channels.get(task.channel_id)
         decision = check(
@@ -172,7 +202,7 @@ class Dispatcher:
                 details={"decision_id": decision.decision_id},
                 decision="deny",
             )
-            return
+            return None
 
         if isinstance(self.limiter, FixtureLimiter):
             self.limiter.set_task_ceiling(
@@ -209,7 +239,7 @@ class Dispatcher:
             await self._limit_denied(
                 session, task, job, limit.kind, limit.reason_code, limit.retry_after_seconds
             )
-            return
+            return None
 
         await transition(
             session,
@@ -226,23 +256,18 @@ class Dispatcher:
                 select(Turn).where(Turn.task_id == task.task_id).order_by(Turn.seq)
             )
         ).all()
-        views = [
+        return [
             TurnView(seq=row.seq, role=row.role, actor_id=row.actor_id, content=row.content)
             for row in turns
         ]
-        try:
-            result = await self.provider.run(task, views)
-        except HubError as exc:
-            result_status = "timeout" if exc.code == "provider_timeout" else "transient"
-            await self._provider_failure(session, task, job, result_status, exc.code)
-            return
 
+    async def _finish(
+        self, session: AsyncSession, task: Task, job: Job, result: ProviderResult
+    ) -> None:
+        now = self.clock.now()
         receipt = result.receipt_id if is_receipt_id(result.receipt_id) else None
-        if result.status in {"transient", "timeout"}:
-            code = result.error_code or (
-                "provider_timeout" if result.status == "timeout" else "provider_error"
-            )
-            await self._provider_failure(session, task, job, result.status, code)
+        if result.status == "transient":
+            await self._provider_failure(session, task, job, result.error_code or "provider_error")
             return
         if result.status == "permanent":
             await self.queue.dead(job, result.error_code or "provider_error", session=session)
@@ -362,12 +387,11 @@ class Dispatcher:
         session: AsyncSession,
         task: Task,
         job: Job,
-        status: str,
         code: str,
     ) -> None:
         now = self.clock.now()
         next_attempt = job.attempts_made + 1
-        if status == "transient" and next_attempt < MAX_ATTEMPTS:
+        if next_attempt < MAX_ATTEMPTS:
             delay = backoff_seconds(next_attempt, self.rng)
             await self.queue.retry(job, delay, code, session=session)
             await transition(

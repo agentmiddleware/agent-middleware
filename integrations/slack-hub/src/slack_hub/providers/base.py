@@ -8,7 +8,8 @@ from typing import Literal, Protocol
 
 from slack_hub.db import Task
 
-ProviderStatus = Literal["accepted", "final", "transient", "permanent", "timeout"]
+# Only "transient" guarantees the request did not execute and may be retried.
+ProviderStatus = Literal["accepted", "final", "transient", "permanent", "timeout", "uncertain"]
 
 
 @dataclass(frozen=True)

@@ -18,6 +18,7 @@ windows, lock fencing) live in test_standard_mcp_endpoint.py.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from uuid import uuid4
 
 import pytest
@@ -55,8 +56,8 @@ def standard_mcp_enabled(monkeypatch):
     get_settings.cache_clear()
 
 
-@pytest.fixture
-def counted_tool():
+@contextmanager
+def _registered_echo():
     """Register a metered local tool that records every real dispatch."""
     service_id = f"t02-streamable-echo-{uuid4().hex[:8]}"
     dispatched: list[str] = []
@@ -79,6 +80,12 @@ def counted_tool():
         yield service_id, dispatched
     finally:
         registry.unregister_local(service_id)
+
+
+@pytest.fixture
+def counted_tool():
+    with _registered_echo() as tool:
+        yield tool
 
 
 def _tools_call(tool: str, message: str, meta: dict | None = None) -> dict:
@@ -251,7 +258,39 @@ async def test_same_key_with_different_arguments_is_refused(
     assert first.json()["result"]["isError"] is False
 
     reused = await client.post("/mcp", json=_tools_call(tool, "two"), headers=keyed)
-    assert reused.json()["error"]["message"] == "idempotency_key_reused"
+    assert reused.status_code == 200, reused.text
+    error = reused.json()["error"]
+    assert error["code"] == -32603
+    assert error["message"] == "idempotency_key_reused"
+    assert dispatched == ["one"]
+    assert len(await _ledger_debits(client, provisioned, tool)) == 1
+
+
+@pytest.mark.anyio
+async def test_same_key_with_different_tool_conflicts_during_auto_permit_creation(
+    client, standard_mcp_enabled, clean_database, counted_tool
+):
+    tool, dispatched = counted_tool
+    provisioned = await provision_agent_wallet(client)
+    keyed = {
+        **provisioned["agent_headers"],
+        **MCP_HEADERS,
+        "Idempotency-Key": f"t02-mint-{uuid4().hex}",
+    }
+    first = await client.post("/mcp", json=_tools_call(tool, "one"), headers=keyed)
+    assert first.json()["result"]["isError"] is False
+
+    # A different eligible tool conflicts before the governed argument check.
+    with _registered_echo() as (other_tool, other_dispatches):
+        reused = await client.post(
+            "/mcp", json=_tools_call(other_tool, "one"), headers=keyed
+        )
+        assert reused.status_code == 200, reused.text
+        error = reused.json()["error"]
+        assert error["code"] == -32003
+        assert error["message"] == "idempotency_key_reused"
+        assert other_dispatches == []
+        assert await _ledger_debits(client, provisioned, other_tool) == []
     assert dispatched == ["one"]
     assert len(await _ledger_debits(client, provisioned, tool)) == 1
 

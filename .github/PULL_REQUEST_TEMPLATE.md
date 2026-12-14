@@ -20,7 +20,13 @@
 
 ## Validation
 
-<!-- List commands run and their results. Include tests, formatters, and linters. -->
+<!--
+Attach run evidence, not a claim. After you commit, run the changed code or its tests through:
+
+    python3 scripts/correction_loop/evidence.py -- <command>
+
+and paste the block it prints below. Run it again after each push. See docs/correction-loop/README.md.
+-->
 
 - Tests:
 - Other checks:

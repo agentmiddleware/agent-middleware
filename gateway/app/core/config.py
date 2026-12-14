@@ -16,6 +16,7 @@ class DuplicateGuardMode(str, Enum):
     OFF = "off"
     LOG = "log"
     ENFORCE = "enforce"
+    PROTECT_PENDING = "protect_pending"
 
 
 class Settings(BaseSettings):
@@ -47,6 +48,9 @@ class Settings(BaseSettings):
     # Set to the deployment's absolute public origin. Keep empty for local
     # instances so receipts and manifests never claim the hosted issuer.
     PUBLIC_URL: str = ""
+    # Preserve an established issuer label across API hostname changes.
+    # Unset deployments continue to use their configured public origin.
+    RECEIPT_ISSUER: str = ""
 
     # --- Public operator identity ---
     # OpenAPI contact metadata is omitted until real, monitored values are set.
@@ -256,8 +260,21 @@ class Settings(BaseSettings):
     # Cross-key duplicate detection for upstream tools. Modes:
     # - "off": disabled (new-key retries with identical request hashes are allowed)
     # - "log": detect and log duplicates but allow them (observe mode, default)
+    # - "protect_pending": refuse duplicates of active or uncertain calls
     # - "enforce": refuse duplicate requests with duplicate_request_new_key
     MCP_UPSTREAM_DUPLICATE_GUARD: DuplicateGuardMode = DuplicateGuardMode.LOG
+    MCP_RELEASE_EFFECT_FREE_DENIALS: bool = False
+    # Empty maps opt no tool into the pilot. Pilot signing keys are independent
+    # of the gateway's own trust-keys document.
+    MCP_INTENT_POLICIES: dict[str, dict[str, str]] = Field(default_factory=dict)
+    OUTCOMES_ENABLED: bool = False
+    OUTCOME_TOOLS: dict[str, str] = Field(default_factory=dict)
+    OUTCOME_TRUSTED_SIGNERS: list[dict[str, str]] = Field(default_factory=list)
+    OUTCOME_STRIPE_TEST_WALLET_ID: str = ""
+    OUTCOME_STRIPE_TEST_KEY: SecretStr | None = None
+    TRANSPARENCY_ENABLED: bool = False
+    TRANSPARENCY_WITNESS_PUBLIC_KEY_B64: str = ""
+    TRANSPARENCY_TSA_CA_FILE: str = ""
     # Probabilistic advisory check; enabling it sends redacted state to TypeSafe.
     JEV_RISK_GUARD: DuplicateGuardMode = DuplicateGuardMode.OFF
     JEV_RISK_GUARD_MODEL: str = "jev-1.13.0"
@@ -275,7 +292,7 @@ class Settings(BaseSettings):
     TYPESAFE_BASE_URL: str = "https://api.typesafe.ai"
     # Default repeat detection window in seconds. Duplicates outside this window
     # are not detected.
-    MCP_UPSTREAM_DUPLICATE_WINDOW_SECONDS: int = 86400  # 24 hours
+    MCP_UPSTREAM_DUPLICATE_WINDOW_SECONDS: int = Field(default=86400, gt=0, le=31536000)
     # Enable only after all workers can verify and enforce repeat-window permits.
     # Disabling issuance never disables validation of already-issued permits.
     ENABLE_PERMIT_REPEAT_WINDOW_ISSUANCE: bool = False
@@ -351,6 +368,14 @@ class Settings(BaseSettings):
     # joined slot reuses its auto permit. With defaults the window is 120 s,
     # and a later identical retry runs and bills again.
     MCP_UNKEYED_RETRY_WINDOW_SECONDS: int = 300
+
+    @field_validator("JEV_RISK_GUARD")
+    @classmethod
+    def validate_risk_guard_mode(cls, mode: DuplicateGuardMode) -> DuplicateGuardMode:
+        # The risk adviser shares the original modes but has no dispatch state.
+        if mode == DuplicateGuardMode.PROTECT_PENDING:
+            raise ValueError("JEV_RISK_GUARD must be off, log or enforce")
+        return mode
 
     @field_validator("MCP_UNKEYED_RETRY_WINDOW_SECONDS")
     @classmethod
@@ -594,7 +619,11 @@ def get_settings() -> Settings:
 def public_api_origin() -> str:
     """Absolute public API origin from PUBLIC_URL (empty when unset).
 
-    Returns empty rather than guessing localhost: a manifest or an exported
-    receipt that names the wrong issuer is worse than one that names none.
+    A local instance must never advertise a guessed public address.
     """
     return (get_settings().PUBLIC_URL or "").strip().rstrip("/")
+
+
+def receipt_issuer() -> str:
+    """Stable label for exported evidence, independent of network routing."""
+    return get_settings().RECEIPT_ISSUER.strip().rstrip("/") or public_api_origin()

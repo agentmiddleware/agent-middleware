@@ -6,6 +6,7 @@ name: Correction checks
 on:
   workflow_call:
   pull_request:
+    types: [opened, synchronize, reopened, edited]
   push:
     branches: [main]
   workflow_dispatch:
@@ -41,3 +42,57 @@ jobs:
           # sets AMW_CORRECTION_CHECKS_REQUIRED=1 for those rules.
           AMW_CORRECTION_CHECKS_REQUIRED: "0"
         run: python3 .github/scripts/corrections/run_checks.py
+  correction-loop:
+    name: Correction checks (advisory)
+    if: github.event_name == 'pull_request' && github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The commit rules read every commit between the base and the head.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Test the checks
+        run: python3 -m unittest discover -s scripts/correction_loop -p 'test_*.py'
+      - name: Report new occurrences
+        env:
+          # Passed through the environment so the body is never parsed as shell.
+          PR_BODY: ${{ github.event.pull_request.body }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          # The runner checks out GitHub's merge of the pull request into its base
+          # branch. That merge has the pull request head as its second parent and the
+          # base it was made against as its first. Measuring from the first parent keeps
+          # commits that reached the base branch later out of the count, and stopping at
+          # the pull request head keeps the runner's own merge out of it, so run
+          # evidence taken on that merge is not accepted. Any other checkout keeps the
+          # event base and measures up to the checkout itself.
+          RANGE_HEAD=HEAD
+          if [ "$(git rev-parse --verify --quiet 'HEAD^2' || true)" = "$HEAD_SHA" ]; then
+            BASE_SHA="$(git rev-parse 'HEAD^1')"
+            RANGE_HEAD="$HEAD_SHA"
+          fi
+          printf '%s' "$PR_BODY" > "$RUNNER_TEMP/pr-body.md"
+          python3 scripts/correction_loop/checks.py --advisory --github \
+            --base "$BASE_SHA" --head "$RANGE_HEAD" \
+            --pr-body-file "$RUNNER_TEMP/pr-body.md"
+          {
+            echo "### Correction checks (advisory)"
+            echo
+            echo '```text'
+            python3 scripts/correction_loop/checks.py --advisory \
+              --base "$BASE_SHA" --head "$RANGE_HEAD" \
+              --pr-body-file "$RUNNER_TEMP/pr-body.md"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Report a stale feature map
+        run: |
+          set -euo pipefail
+          if ! python3 scripts/correction_loop/feature_map.py --check; then
+            echo "::warning title=Feature map is out of date::Run python3 scripts/correction_loop/feature_map.py and name each changed row in the pull request."
+          fi

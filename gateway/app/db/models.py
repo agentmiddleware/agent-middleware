@@ -73,6 +73,8 @@ class WalletModel(SQLModel, table=True):
     auto_refill_threshold: Decimal = Field(default=Decimal("100"), decimal_places=8)
     auto_refill_amount: Decimal = Field(default=Decimal("1000"), decimal_places=8)
 
+    freeze_reason: str | None = Field(default=None, max_length=64)
+
     # Status and metadata
     status: str = Field(default="active", max_length=20)
     tenant: Optional[str] = Field(default=None, max_length=32, index=True)
@@ -859,6 +861,8 @@ class PermitModel(SQLModel, table=True):
     action_schema_version: Optional[str] = Field(default=None)
     action_public_tool_id: Optional[str] = Field(default=None)
     action_upstream_binding_hash: Optional[str] = Field(default=None)
+    business_operation_id: str | None = Field(default=None, max_length=128)
+    outcome_contract: str | None = Field(default=None, max_length=128)
     # Atomic call-count tracking for local max_calls_per_tool enforcement.
     # Maps tool name -> reserved local call count (e.g., {"partner.echo": 2}).
     tool_call_counts_json: Optional[str] = Field(default=None)
@@ -1258,6 +1262,13 @@ class McpDispatchAttemptModel(SQLModel, table=True):
     credits_authorized: Decimal = Field(decimal_places=8)
     credits_charged: Decimal = Field(default=Decimal("0"), decimal_places=8)
     state: str = Field(default="prepared", max_length=32, index=True)
+    # Persist the original pilot binding with the durable attempt. Only the
+    # provider-specific projection is retained, never arbitrary request bodies.
+    business_operation_id: str | None = Field(default=None, max_length=128)
+    outcome_contract: str | None = Field(default=None, max_length=128)
+    intended_effect_json: str | None = Field(default=None, sa_column=Column(Text))
+    intent_ref: str | None = Field(default=None, max_length=64)
+    execution_ref: str | None = Field(default=None, max_length=256)
     # Hash of the process-local dispatch claim. The raw claim is never stored.
     # NULL preserves attempts created before claim fencing was introduced.
     dispatch_claim_hash: Optional[str] = Field(default=None, max_length=64)

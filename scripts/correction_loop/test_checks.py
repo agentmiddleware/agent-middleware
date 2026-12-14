@@ -312,6 +312,63 @@ class RouterImportTests(TreeCase):
             ],
         )
 
+    def test_a_module_name_given_by_keyword_is_read(self) -> None:
+        self.write(
+            "gateway/app/services/demo.py",
+            "import importlib\n"
+            'a = importlib.import_module(name="app.routers.mcp")\n'
+            'b = importlib.import_module(package="app.routers", name=".mcp")\n'
+            'c = __import__(name="app.routers.mcp")\n'
+            'd = importlib.import_module(name="app.services.permits")\n',
+        )
+        path = "gateway/app/services/demo.py"
+        self.assertEqual(
+            self.found(),
+            [
+                (path, 2, 'import_module("app.routers.mcp")'),
+                (path, 3, 'import_module("app.routers.mcp")'),
+                (path, 4, '__import__("app.routers.mcp")'),
+            ],
+        )
+
+    def test_a_relative_dunder_import_is_resolved_from_its_level(self) -> None:
+        self.write(
+            "gateway/app/services/demo.py",
+            'a = __import__("routers.mcp", globals(), locals(), [], 2)\n'
+            'b = __import__("routers.mcp", globals(), level=2)\n'
+            'c = __import__("routers.mcp", globals(), locals(), [], 1)\n'
+            'd = __import__("routers.mcp")\n',
+        )
+        path = "gateway/app/services/demo.py"
+        # Level 1 names app.services.routers. With no level the name is absolute.
+        self.assertEqual(
+            self.found(),
+            [
+                (path, 1, '__import__("app.routers.mcp")'),
+                (path, 2, '__import__("app.routers.mcp")'),
+            ],
+        )
+
+    def test_a_router_named_in_a_fromlist_is_reported(self) -> None:
+        self.write(
+            "gateway/app/services/demo.py",
+            'a = __import__("app", fromlist=["routers"])\n'
+            'b = __import__("app", globals(), locals(), ("core", "routers"))\n'
+            'c = __import__("", globals(), locals(), ["routers"], 2)\n'
+            'd = __import__("app", fromlist=["core"])\n'
+            'e = __import__("app.routers", fromlist=["mcp"])\n',
+        )
+        path = "gateway/app/services/demo.py"
+        self.assertEqual(
+            self.found(),
+            [
+                (path, 1, '__import__("app.routers")'),
+                (path, 2, '__import__("app.routers")'),
+                (path, 3, '__import__("app.routers")'),
+                (path, 5, '__import__("app.routers")'),
+            ],
+        )
+
     def test_routers_and_the_entry_point_may_import_routers(self) -> None:
         self.write(
             "gateway/app/routers/mcp.py",

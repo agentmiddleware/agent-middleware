@@ -462,6 +462,27 @@ def scan_apache_imports_gateway(root: Path, files: list[str]) -> list[Finding]:
     return findings
 
 
+def argument(call: ast.Call, position: int, keyword: str) -> ast.expr | None:
+    """The argument a call passes by keyword or, failing that, at a position."""
+    for item in call.keywords:
+        if item.arg == keyword:
+            return item.value
+    return call.args[position] if len(call.args) > position else None
+
+
+def written(node: ast.expr | None) -> object:
+    """The value of a constant, or the strings in a list or tuple. None for the rest."""
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, (ast.List, ast.Tuple)):
+        return [
+            item.value
+            for item in node.elts
+            if isinstance(item, ast.Constant) and isinstance(item.value, str)
+        ]
+    return None
+
+
 def imported_router_modules(source: str, path: str) -> Iterable[tuple[int, int, str]]:
     """Yield each import of `app.routers` in a gateway module, however it is spelled."""
     try:
@@ -499,38 +520,41 @@ def imported_router_modules(source: str, path: str) -> Iterable[tuple[int, int, 
                 alias.name == "routers" for alias in node.names
             ):
                 yield node.lineno, node.col_offset, "from app import routers"
-        elif isinstance(node, ast.Call) and node.args:
+        elif isinstance(node, ast.Call):
             func = node.func
-            name = (
+            called = (
                 func.attr
                 if isinstance(func, ast.Attribute)
                 else getattr(func, "id", "")
             )
-            first = node.args[0]
-            if (
-                name not in {"import_module", "__import__"}
-                or not isinstance(first, ast.Constant)
-                or not isinstance(first.value, str)
-            ):
+            if called not in {"import_module", "__import__"}:
                 continue
-            # import_module("..routers.mcp", __package__) is a relative import too.
-            # A package written out as a string is what the dots count from.
-            anchor = node.args[1] if len(node.args) > 1 else None
-            for keyword in node.keywords:
-                if keyword.arg == "package":
-                    anchor = keyword.value
-            base = package
-            if (
-                name == "import_module"
-                and isinstance(anchor, ast.Constant)
-                and isinstance(anchor.value, str)
-                and anchor.value
-            ):
-                base = anchor.value.split(".")
-            bare = first.value.lstrip(".")
-            module = absolute(bare, len(first.value) - len(bare), base)
-            if module and is_router(module):
-                yield node.lineno, node.col_offset, f'{name}("{module}")'
+            name = written(argument(node, 0, "name"))
+            if not isinstance(name, str):
+                continue
+            base, level, listed = package, 0, []
+            if called == "import_module":
+                # import_module("..routers.mcp", __package__) is a relative import too.
+                # A package written out as a string is what the dots count from.
+                bare = name.lstrip(".")
+                level, name = len(name) - len(bare), bare
+                anchor = written(argument(node, 1, "package"))
+                if isinstance(anchor, str) and anchor:
+                    base = anchor.split(".")
+            else:
+                # __import__(name, globals, locals, fromlist, level)
+                given = written(argument(node, 4, "level"))
+                level = given if isinstance(given, int) and given > 0 else 0
+                names = written(argument(node, 3, "fromlist"))
+                listed = names if isinstance(names, list) else []
+            module = absolute(name, level, base)
+            if module is None:
+                continue
+            # A fromlist imports the submodules it names, as `from app import routers` does.
+            for found in (module, *(f"{module}.{item}" for item in listed)):
+                if is_router(found):
+                    yield node.lineno, node.col_offset, f'{called}("{found}")'
+                    break
 
 
 def scan_router_imports(root: Path, files: list[str]) -> list[Finding]:

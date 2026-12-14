@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import random
 from contextlib import asynccontextmanager, suppress
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -1440,6 +1441,13 @@ async def _recovery_loop(deps: AppDeps, stop: asyncio.Event) -> None:
             await _recover_stuck_items(deps, recovery_threshold_seconds)
 
 
+def _received_age_seconds(now: datetime, received_at: datetime) -> float:
+    # SQLite drops timezone info from the UTC timestamps written at ack.
+    if received_at.tzinfo is None:
+        received_at = received_at.replace(tzinfo=UTC)
+    return (now - received_at).total_seconds()
+
+
 async def _recover_stuck_items(deps: AppDeps, threshold_seconds: int) -> None:
     """Recover events and interactions stuck in 'received' status."""
     from datetime import timedelta
@@ -1470,7 +1478,7 @@ async def _recover_stuck_items(deps: AppDeps, threshold_seconds: int) -> None:
                         "recovering_stuck_event",
                         team_id=event.team_id,
                         event_id=event.event_id,
-                        age_seconds=(deps.clock.now() - event.received_at).total_seconds(),
+                        age_seconds=_received_age_seconds(deps.clock.now(), event.received_at),
                     )
                     _track_background_task(
                         deps,
@@ -1501,7 +1509,9 @@ async def _recover_stuck_items(deps: AppDeps, threshold_seconds: int) -> None:
                         "recovering_stuck_interaction",
                         team_id=interaction.team_id,
                         action_ts=interaction.action_ts,
-                        age_seconds=(deps.clock.now() - interaction.received_at).total_seconds(),
+                        age_seconds=_received_age_seconds(
+                            deps.clock.now(), interaction.received_at
+                        ),
                     )
                     _track_background_task(
                         deps,

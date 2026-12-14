@@ -62,6 +62,19 @@ def _is_task_command_prefix(text: str) -> bool:
     return next_char in (" ", "@")
 
 
+def _targets_worker(text: str, settings: HubSettings) -> bool:
+    """Distinguish malformed dispatch attempts from ordinary worker chatter."""
+    if len(text) > _MAX_TASK_COMMAND_LENGTH:
+        return False
+    fields = text.split(None, 2)
+    # Catch the tab/newline and taskx forms without matching prose like
+    # "Tasks <@B_WORKER> completed" simply because it mentions a bot.
+    if len(fields) < 2 or fields[0].lower() not in ("task", "taskx"):
+        return False
+    target = fields[1].removeprefix("<").removeprefix("@").removesuffix(">")
+    return target in settings.hub_worker_bots or settings.bot_id_for_slack(target) is not None
+
+
 def _parse_task_command(text: str) -> tuple[str, str] | None:
     """Parse 'task @bot body' or 'task <@BOTID> body' command.
 
@@ -192,8 +205,11 @@ async def handle_event_callback(
         await _deny_audit(session, clock, None, "not_allowlisted", user_id or "unknown")
         return {"ok": True, "ignored": "not_allowlisted"}
 
-    # HIGH 4: Use shared prefix check - workers cannot create tasks
-    if worker_key and _is_task_command_prefix(text):
+    # Workers may only contribute turns in threads. Audit malformed top-level
+    # task attempts as denials too, without treating them as human commands.
+    if worker_key and (
+        _is_task_command_prefix(text) or (not in_thread and _targets_worker(text, settings))
+    ):
         row.outcome = "denied"
         await _deny_audit(
             session,

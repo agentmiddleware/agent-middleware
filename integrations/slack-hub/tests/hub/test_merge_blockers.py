@@ -364,6 +364,7 @@ async def test_3_second_ack_interactions(
         "actions": [
             {
                 "action_id": "approve",
+                "action_ts": "1700000000.000002",
                 "value": "task-123",
             }
         ],
@@ -454,7 +455,9 @@ async def test_approve_deny_end_to_end(
         "type": "block_actions",
         "team": {"id": "T123"},
         "user": {"id": "U999"},
-        "actions": [{"action_id": "approve", "value": "task-456"}],
+        "actions": [
+            {"action_id": "approve", "action_ts": "1700000000.000002", "value": "task-456"}
+        ],
     }
     approve_body = f"payload={json.dumps(approve_payload)}".encode()
     timestamp = str(int(time.time()))
@@ -518,7 +521,7 @@ async def test_approve_deny_end_to_end(
         "type": "block_actions",
         "team": {"id": "T123"},
         "user": {"id": "U888"},
-        "actions": [{"action_id": "deny", "value": "task-789"}],
+        "actions": [{"action_id": "deny", "action_ts": "1700000000.000002", "value": "task-789"}],
     }
     deny_body = f"payload={json.dumps(deny_payload)}".encode()
     timestamp = str(int(time.time()))
@@ -752,7 +755,9 @@ async def test_interaction_safety(
         "type": "block_actions",
         "team": {"id": "T_TEAM_B"},  # Different team!
         "user": {"id": "U_EVIL"},
-        "actions": [{"action_id": "approve", "value": "task-secret"}],
+        "actions": [
+            {"action_id": "approve", "action_ts": "1700000000.000002", "value": "task-secret"}
+        ],
     }
     forged_body = f"payload={json.dumps(forged_payload)}".encode()
     timestamp = str(int(time.time()))
@@ -792,7 +797,9 @@ async def test_interaction_safety(
         "type": "block_actions",
         "team": {"id": "T_TEAM_A"},
         "user": {"id": "U_A"},
-        "actions": [{"action_id": "approve", "value": "not-a-real-task"}],
+        "actions": [
+            {"action_id": "approve", "action_ts": "1700000000.000002", "value": "not-a-real-task"}
+        ],
     }
     malformed_body = f"payload={json.dumps(malformed_payload)}".encode()
     timestamp = str(int(time.time()))
@@ -912,7 +919,9 @@ async def test_cross_tenant_isolation(
         "team": {"id": "T_TEAM_A"},  # Request from team A
         "user": {"id": "U_EVIL"},
         # But accessing team B's task!
-        "actions": [{"action_id": "approve", "value": "task-team-b"}],
+        "actions": [
+            {"action_id": "approve", "action_ts": "1700000000.000002", "value": "task-team-b"}
+        ],
     }
     cross_body = f"payload={json.dumps(cross_tenant_payload)}".encode()
     timestamp = str(int(time.time()))
@@ -954,7 +963,9 @@ async def test_cross_tenant_isolation(
         "type": "block_actions",
         "team": {"id": "T_TEAM_A"},
         "user": {"id": "U_A"},
-        "actions": [{"action_id": "approve", "value": "task-team-a"}],
+        "actions": [
+            {"action_id": "approve", "action_ts": "1700000000.000002", "value": "task-team-a"}
+        ],
     }
     valid_body = f"payload={json.dumps(valid_payload)}".encode()
     timestamp = str(int(time.time()))
@@ -1009,7 +1020,13 @@ async def test_cross_tenant_isolation(
         "type": "block_actions",
         "team": {"id": "T_TEAM_A"},
         "user": {"id": "U_A"},
-        "actions": [{"action_id": "approve", "value": "task-same-team-diff-tenant"}],
+        "actions": [
+            {
+                "action_id": "approve",
+                "action_ts": "1700000000.000002",
+                "value": "task-same-team-diff-tenant",
+            }
+        ],
     }
     same_team_body = f"payload={json.dumps(same_team_payload)}".encode()
     timestamp = str(int(time.time()))

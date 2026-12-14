@@ -252,12 +252,25 @@ async def test_zero_outbound_before_ack(hub: Any, monkeypatch: pytest.MonkeyPatc
     # Stub background task tracking to only record, not run
     from slack_hub import app as app_module
 
-    def record_background_task(deps: Any, task: Any) -> None:
-        background_tasks.append(task)
-        # Cancel immediately so it doesn't run
-        task.cancel()
+    # ASGITransport waits for the response background callback too. Check
+    # the final response body was sent before either callback starts.
+    sent = []
+    original_call = app_module.JSONResponse.__call__
 
-    monkeypatch.setattr(app_module, "_track_background_task", record_background_task)
+    async def track_response(response, scope, receive, send):
+        async def track_send(message):
+            await send(message)
+            if message["type"] == "http.response.body" and not message.get("more_body"):
+                sent.append(scope["path"])
+
+        await original_call(response, scope, receive, track_send)
+
+    async def record_background_task(tasks):
+        assert len(sent) == len(background_tasks) + 1
+        background_tasks.extend(task.func.__name__ for task in tasks.tasks)
+
+    monkeypatch.setattr(app_module.JSONResponse, "__call__", track_response)
+    monkeypatch.setattr(app_module.BackgroundTasks, "__call__", record_background_task)
 
     # POST 1: /slack/events - app_mention event
     event_payload = {
@@ -288,7 +301,13 @@ async def test_zero_outbound_before_ack(hub: Any, monkeypatch: pytest.MonkeyPatc
         "team": {"id": "T_TEST"},
         "user": {"id": "U_APPROVER"},
         "channel": {"id": "C_CONNECT"},
-        "actions": [{"action_id": "approve", "value": "task-outbound-test"}],
+        "actions": [
+            {
+                "action_id": "approve",
+                "value": "task-outbound-test",
+                "action_ts": "1700000000.000002",
+            }
+        ],
     }
     interaction_body = f"payload={json.dumps(interaction_payload)}".encode()
     interaction_response = await hub.client.post(
@@ -301,4 +320,8 @@ async def test_zero_outbound_before_ack(hub: Any, monkeypatch: pytest.MonkeyPatc
     assert len(httpx_calls) == 0, f"httpx calls before ack: {httpx_calls}"
 
     # Assert: Background tasks were deferred (proves work wasn't skipped)
-    assert len(background_tasks) >= 1, "No background tasks recorded - work may have been skipped"
+    assert sent == ["/slack/events", "/slack/interactions"]
+    assert background_tasks == [
+        "_process_event_from_persistence",
+        "_process_interaction_from_persistence",
+    ]

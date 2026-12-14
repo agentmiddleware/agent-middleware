@@ -246,11 +246,11 @@ async def test_persist_before_ack(hub, monkeypatch: pytest.MonkeyPatch):
     # Recorder for background task scheduling
     background_tasks_scheduled: list[str] = []
 
-    def record_background_task(deps, task):
-        background_tasks_scheduled.append("background_task_scheduled")
+    async def record_background_task(tasks):
+        background_tasks_scheduled.extend(task.func.__name__ for task in tasks.tasks)
         # No-op: do not actually schedule the task
 
-    monkeypatch.setattr(app_module, "_track_background_task", record_background_task)
+    monkeypatch.setattr(app_module.BackgroundTasks, "__call__", record_background_task)
 
     # Build a valid signed Slack event
     event_payload = {
@@ -260,7 +260,7 @@ async def test_persist_before_ack(hub, monkeypatch: pytest.MonkeyPatch):
         "event": {
             "type": "message",
             "user": "U_REQUESTER",
-            "text": "task worker-bot test persist",
+            "text": "task @worker-bot test persist",
             "channel": "C_CONNECT",
             "ts": "1700000001.000000",
         },
@@ -280,6 +280,8 @@ async def test_persist_before_ack(hub, monkeypatch: pytest.MonkeyPatch):
         },
     )
     assert resp.status_code == 200
+
+    assert background_tasks_scheduled == ["_process_event_from_persistence"]
 
     # Open a NEW session (simulates separate process checking after 200 ack)
     # The dedup row MUST exist since it's persisted synchronously before ack
@@ -313,10 +315,10 @@ async def test_ack_withheld_when_persist_fails(hub, monkeypatch: pytest.MonkeyPa
     # Recorder for background task scheduling
     background_tasks_scheduled: list[str] = []
 
-    def record_background_task(deps, task):
-        background_tasks_scheduled.append("background_task_scheduled")
+    async def record_background_task(tasks):
+        background_tasks_scheduled.extend(task.func.__name__ for task in tasks.tasks)
 
-    monkeypatch.setattr(app_module, "_track_background_task", record_background_task)
+    monkeypatch.setattr(app_module.BackgroundTasks, "__call__", record_background_task)
 
     # Monkeypatch _atomic_dedup_insert to raise
     async def failing_atomic_dedup_insert(*args, **kwargs):
@@ -334,7 +336,7 @@ async def test_ack_withheld_when_persist_fails(hub, monkeypatch: pytest.MonkeyPa
         "event": {
             "type": "message",
             "user": "U_REQUESTER",
-            "text": "task worker-bot test persist failure",
+            "text": "task @worker-bot test persist failure",
             "channel": "C_CONNECT",
             "ts": "1700000003.000000",
         },

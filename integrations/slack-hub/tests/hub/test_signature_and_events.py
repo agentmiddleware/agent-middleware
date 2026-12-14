@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 
+import pytest
 from sqlalchemy import func, select
 
 from slack_hub.db import AuditEvent, Task
@@ -138,6 +139,45 @@ async def test_dedupe_creates_one_task(hub) -> None:
 async def _post_event(hub, payload: dict):
     raw = json.dumps(payload).encode()
     return await hub.client.post("/slack/events", content=raw, headers=signed_slack(raw))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "task @worker-bot   \t\n",
+        "task @worker-bot/other check",
+        "task <@BAD-ID> check",
+        "task @ check",
+        "task <@> check",
+    ],
+)
+async def test_invalid_task_command_is_ignored(hub, text: str) -> None:
+    payload = load_json("slack_event_app_mention.json")
+    payload["event"]["text"] = text
+    response = await _post_event(hub, payload)
+    assert response.json()["ignored"] == "no_command"
+    async with hub.factory() as session:
+        assert await session.scalar(select(func.count()).select_from(Task)) == 0
+
+
+async def test_task_preserves_multiline_body_after_whitespace(hub) -> None:
+    payload = load_json("slack_event_app_mention.json")
+    payload["event"]["text"] = "<@U123> TaSk\t@worker-bot" + " " * 256 + "one  two\nthree"
+    response = await _post_event(hub, payload)
+    async with hub.factory() as session:
+        task = await session.get(Task, response.json()["task_id"])
+        assert task.assigned_bot_id == "worker-bot"
+        assert task.input_text == "one  two\nthree"
+
+
+async def test_worker_cannot_submit_task_with_alternate_whitespace(hub) -> None:
+    payload = load_json("slack_event_app_mention.json")
+    payload["event"]["bot_id"] = "B_WORKER"
+    payload["event"]["text"] = "task\t@worker-bot check"
+    response = await _post_event(hub, payload)
+    assert response.json()["ignored"] == "worker_dispatch_forbidden"
+    async with hub.factory() as session:
+        assert await session.scalar(select(func.count()).select_from(Task)) == 0
 
 
 async def test_allowlist_and_self_bot(hub) -> None:

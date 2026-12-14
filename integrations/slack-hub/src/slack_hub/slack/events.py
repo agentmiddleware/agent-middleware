@@ -34,15 +34,23 @@ from slack_hub.tasks import (
 log = structlog.get_logger(__name__)
 
 _LEADING_MENTION = re.compile(r"^(?:<@[A-Z0-9]+>\s*)+", re.IGNORECASE)
-_TASK = re.compile(
-    r"^task\s+(?:<@([A-Z0-9]+)>|@([\w.-]+))\s+(.+)$",
-    re.IGNORECASE | re.DOTALL,
-)
+_TASK_TARGET = re.compile(r"<@([A-Z0-9]+)>|@([\w.-]+)", re.IGNORECASE)
 _COMMAND = re.compile(r"^(approve|deny|cancel|status)(?:\s+(\S+))?\s*$", re.IGNORECASE)
 
 
 def normalize_command_text(text: str) -> str:
     return _LEADING_MENTION.sub("", text or "").strip()
+
+
+def _parse_task_command(text: str) -> tuple[str, str] | None:
+    """Split the normalized command once so the body never competes with its separator."""
+    parts = text.split(maxsplit=2)
+    if len(parts) != 3 or parts[0].lower() != "task":
+        return None
+    target = _TASK_TARGET.fullmatch(parts[1])
+    if target is None:
+        return None
+    return target.group(1) or target.group(2), parts[2]
 
 
 async def _task_for_thread(session: AsyncSession, channel_id: str, thread_ts: str) -> Task | None:
@@ -105,7 +113,8 @@ async def handle_event_callback(
         await _deny_audit(session, clock, None, "not_allowlisted", user_id or "unknown")
         return {"ok": True, "ignored": "not_allowlisted"}
 
-    if worker_key and text.lower().startswith("task "):
+    task_command = _parse_task_command(text)
+    if worker_key and (task_command is not None or text.lower().startswith("task ")):
         row.outcome = "denied"
         await _deny_audit(
             session,
@@ -147,11 +156,9 @@ async def handle_event_callback(
         await _deny_audit(session, clock, None, "not_allowlisted", user_id)
         return {"ok": True, "ignored": "not_allowlisted"}
 
-    task_match = _TASK.match(text)
-    if task_match and not in_thread:
-        slack_or_key = task_match.group(1) or task_match.group(2) or ""
+    if task_command is not None and not in_thread:
+        slack_or_key, body_text = task_command
         bot_key = settings.bot_id_for_slack(slack_or_key) or slack_or_key
-        body_text = (task_match.group(3) or "").strip()
         if bot_key not in settings.hub_worker_bots:
             row.outcome = "ignored"
             await _deny_audit(session, clock, None, "not_allowlisted", user_id or "unknown")

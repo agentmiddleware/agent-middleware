@@ -1136,6 +1136,16 @@ async def _begin_governed_mcp_idempotency(
             # historical denial before applying the normal conflict rule.
             if get_settings().MCP_RELEASE_EFFECT_FREE_DENIALS:
                 await idem.release_stored_denial(record=canonical, key_id=key_id)
+            else:
+                # Even with the general release policy off, a stored
+                # permit_expired denial goes stale when the permit is
+                # renewed: recheck that one reason against the permit
+                # presented on this retry before replaying or conflicting.
+                await idem.release_stale_permit_expired_denial(
+                    record=canonical,
+                    key_id=key_id,
+                    presented_permit_id=logical_request_payload.get("permit_id"),
+                )
             return await idem.begin_with_record(
                 wallet_id=wallet_id,
                 endpoint=GOVERNED_MCP_IDEMPOTENCY_ENDPOINT,

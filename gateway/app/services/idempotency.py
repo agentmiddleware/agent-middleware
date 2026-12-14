@@ -992,6 +992,90 @@ class IdempotencyService:
             ),
         )
 
+    async def release_stale_permit_expired_denial(
+        self,
+        *,
+        record: IdempotencyRecordModel,
+        key_id: str | None,
+        presented_permit_id: str | None,
+    ) -> bool:
+        """Recheck a stored ``permit_expired`` denial against the live permit.
+
+        A ``permit_expired`` denial asserts a time-bound fact: when the
+        denial was stored, the permit was past ``expires_at``. Renewal --
+        extending that permit, or presenting its replacement -- can make
+        the fact false, and a same-key retry must then be re-evaluated
+        instead of replaying the stored denial (or, when the replacement
+        permit changed the request fingerprint, refusing
+        ``idempotency_key_reused``).
+
+        This is deliberately narrower than ``release_stored_denial`` and is
+        not gated by ``MCP_RELEASE_EFFECT_FREE_DENIALS``: it applies only
+        when the signed denial receipt's reason is exactly
+        ``permit_expired`` and the permit presented on the retry is
+        currently active and unexpired. The stored record itself captures
+        nothing about the permit's state at denial time; the staleness
+        signal is the signed receipt's reason plus the presented permit's
+        live state, which is all the record and the permit row carry.
+        Every ``is_releasable_denial`` invariant must also hold (signed
+        receipt verifies, no ledger entry, no dispatch, no spent
+        approval), so a charged or dispatched call can never be freed
+        here, and any other stored denial keeps the configured policy.
+        """
+        if (
+            record.endpoint != GOVERNED_MCP_IDEMPOTENCY_ENDPOINT
+            or record.status_code < 400
+            or not record.response_reference
+            or record.ledger_entry_id is not None
+            or not presented_permit_id
+        ):
+            return False
+
+        async def _once() -> bool:
+            async with get_session_factory()() as session, session.begin():
+                # A conditional write takes the SQLite writer lock too. A
+                # competing retry may already have replaced this exact owner.
+                locked = await session.execute(
+                    update(IdempotencyRecordModel)
+                    .where(
+                        *_idempotency_predicates(
+                            record.wallet_id, record.endpoint, record.idempotency_key
+                        ),
+                        col(IdempotencyRecordModel.record_id) == record.record_id,
+                        col(IdempotencyRecordModel.response_reference)
+                        == record.response_reference,
+                    )
+                    .values(status_code=IdempotencyRecordModel.status_code)
+                    .execution_options(synchronize_session=False)
+                )
+                if cast(Any, locked).rowcount != 1:
+                    return False
+                owner = await session.get(IdempotencyRecordModel, record.record_id)
+                if owner is None or not await is_releasable_denial(
+                    owner, key_id=key_id, session=session
+                ):
+                    return False
+                receipt = await session.get(ReceiptModel, owner.response_reference)
+                if receipt is None or receipt.reason_code != "permit_expired":
+                    return False
+                permit = await session.get(PermitModel, presented_permit_id)
+                if (
+                    permit is None
+                    or permit.subject_wallet_id != owner.wallet_id
+                    or permit.status != "active"
+                    or to_naive_utc(permit.expires_at) <= utc_now()
+                ):
+                    return False
+                _archive_denial(owner)
+                return True
+
+        return await run_with_write_conflict_retry(
+            _once,
+            on_exhausted=lambda exc: IdempotencyInProgressError(
+                "idempotency_in_progress"
+            ),
+        )
+
     async def complete(
         self,
         *,

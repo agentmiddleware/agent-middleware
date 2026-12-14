@@ -4,8 +4,9 @@ The [Python SDK workflow](../../.github/workflows/release-python.yml) builds
 the source distribution and wheel for a `python-v*` tag. The version in
 `sdk/python/pyproject.toml` must match the tag suffix and both imports in
 the installed wheel. Before uploading the build, the workflow checks receipt
-handling and the shared verifier vectors against the installed wheel. It also
-runs the tests shipped in the source archive outside the repository.
+handling and the shared verifier vectors against the installed wheel. It then
+installs the source archive in a fresh virtual environment and runs its
+packaged tests outside the repository with that environment’s Python.
 
 ## Trusted publisher
 

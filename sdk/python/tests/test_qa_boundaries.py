@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from importlib import import_module
 from typing import cast
 
 import httpx
@@ -97,6 +98,24 @@ async def test_non_string_idempotency_key_is_value_error_before_io(bad_key: obje
                 idempotency_key=invalid_key,
             )
     assert seen == []
+
+
+@pytest.mark.parametrize("sdk_name", ["amw", "b2a_sdk"])
+@pytest.mark.parametrize("key", [" job-1", "job-1 ", " auto "])
+def test_sync_call_rejects_padded_key_before_io(sdk_name: str, key: str) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        pytest.fail(f"unexpected request to {request.url}")
+
+    with import_module(sdk_name).Client(
+        "test-key",
+        base_url="https://gateway.example",
+        wallet_id="wallet-1",
+        permit_id="permit-1",
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        with pytest.raises(ValueError, match="leading or trailing whitespace"):
+            client.call("iot_bridge", {}, key=key)
+        assert client.last_request_key is None
 
 
 def test_idempotency_validator_normalizes_valid_key_without_client() -> None:

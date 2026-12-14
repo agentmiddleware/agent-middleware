@@ -269,7 +269,7 @@ async def invoke_service(
     Reusing a key lets the server deduplicate retries.
 
     Raises:
-        ValueError: if a supplied key is blank, overlong, or contains control
+        ValueError: if a supplied key is blank, padded, overlong, or contains control
             characters (nothing is sent).
     """
     if idempotency_key is None:
@@ -277,7 +277,10 @@ async def invoke_service(
     else:
         from .client import AgentMiddlewareClient
 
-        key = AgentMiddlewareClient._validate_idempotency_key(idempotency_key)
+        key = AgentMiddlewareClient._validate_idempotency_key(
+            idempotency_key,
+            reject_padding=True,
+        )
     async with httpx.AsyncClient() as client:
         response = await client.post(
             f"{api_url}/mcp/tools/{service_id}/invoke",

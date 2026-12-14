@@ -250,3 +250,14 @@ def test_double_shutdown_request_runs_kill_pass_once():
     assert kills.count("sbx-1") == 1
     assert kills.count("sbx-2") == 1
     assert kills.count("sbx-3") == 1
+
+
+def test_normal_exit_unblocks_signal_watcher():
+    """Closing the wakeup pipe must let the non-daemon watcher exit promptly."""
+    runner = runpy.run_path(str(RUNNER))
+    runner["_install_signal_handlers"]()
+    watchers = [t for t in threading.enumerate() if t.name == "e2b-signal-watcher"]
+    assert len(watchers) == 1
+    runner["_stop_shutdown_watcher"]()
+    watchers[0].join(timeout=2.0)
+    assert not watchers[0].is_alive()

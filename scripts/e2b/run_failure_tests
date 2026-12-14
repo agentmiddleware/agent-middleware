@@ -17,6 +17,7 @@ Layouts supported via --repo-root (default: repository root of this file):
 from __future__ import annotations
 
 import argparse
+import atexit
 import concurrent.futures
 import contextlib
 import io
@@ -699,6 +700,22 @@ def _shutdown_watcher() -> None:
     _kill_live_sandboxes()
 
 
+def _stop_shutdown_watcher() -> None:
+    """Unblock the watcher so a normal process exit is not stuck joining it.
+
+    Closing the write end yields EOF on the reader's os.read. Safe to call more
+    than once (atexit and an explicit main teardown).
+    """
+    global _WAKEUP_W
+    with contextlib.suppress(ValueError, OSError):
+        signal.set_wakeup_fd(-1)
+    write_fd = _WAKEUP_W
+    _WAKEUP_W = None
+    if write_fd is not None:
+        with contextlib.suppress(OSError):
+            os.close(write_fd)
+
+
 def _init_slots(concurrency: int) -> None:
     global _SLOTS, _LEAKED_SLOTS, _TOTAL_SLOTS
     _SLOTS = threading.Semaphore(concurrency)
@@ -795,6 +812,7 @@ def _install_signal_handlers() -> None:
         # CPython also writes the signal number here when a signal arrives.
         signal.set_wakeup_fd(_WAKEUP_W, warn_on_full_buffer=False)
         _WATCHER_STARTED.set()
+        atexit.register(_stop_shutdown_watcher)
         threading.Thread(
             target=_shutdown_watcher,
             name="e2b-signal-watcher",
@@ -1239,6 +1257,8 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     print_summary(results, dry_run=args.dry_run)
+    # Unblock the startup watcher so a successful run does not hang on join.
+    _stop_shutdown_watcher()
     if _KILL_FAILURES:
         sys.stderr.write(
             "WARNING: could not confirm kill for sandbox(es): "

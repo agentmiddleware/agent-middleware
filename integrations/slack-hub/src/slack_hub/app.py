@@ -8,6 +8,7 @@ and returns. Provider calls happen in the dispatcher, not here.
 from __future__ import annotations
 
 import asyncio
+import os
 import random
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
@@ -242,7 +243,7 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
                     text("SELECT version_num FROM slack_hub_alembic_version")
                 )
             head = _alembic_head()
-            if current != head:
+            if head is None or current != head:
                 err = HubError(
                     "db_unavailable",
                     detail="migrations are not at head",
@@ -1363,12 +1364,18 @@ def _alembic_head() -> str | None:
     from alembic.config import Config
     from alembic.script import ScriptDirectory
 
-    ini = Path(__file__).resolve().parents[2] / "alembic.ini"
+    # The container installs a wheel outside the checkout. Use the same
+    # config as the Alembic CLI and resolve its script path beside the file.
+    configured = os.getenv("ALEMBIC_CONFIG")
+    ini = (
+        Path(configured).resolve()
+        if configured
+        else Path(__file__).resolve().parents[2] / "alembic.ini"
+    )
     config = Config(str(ini))
-    # Ensure script_location is absolute
-    script_location = config.get_main_option("script_location")
-    if script_location and not Path(script_location).is_absolute():
-        config.set_main_option("script_location", str(ini.parent / script_location))
+    location = config.get_main_option("script_location")
+    if location and not Path(location).is_absolute():
+        config.set_main_option("script_location", str(ini.parent / location))
     return ScriptDirectory.from_config(config).get_current_head()
 
 

@@ -27,41 +27,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from slack_hub.app import AppDeps, create_app
 from slack_hub.clock import Clock
-from slack_hub.db import InboundEvent, Task
-from slack_hub.limits import Limiter
-from slack_hub.permits import PermitPort
+from slack_hub.db import InboundEvent, PersistentEvent, Task
 from slack_hub.queue import DurableQueue, Job
 from slack_hub.settings import HubSettings
-
-
-class SlowGatewayLimiter(Limiter):
-    """Limiter that delays 5 seconds to prove ack happens first."""
-
-    async def try_acquire(
-        self,
-        org_id: str,
-        budget_credits: int | None,
-    ) -> dict[str, Any]:
-        await asyncio.sleep(5.0)
-        return {"granted": True}
-
-
-class FakePermit(PermitPort):
-    """Fake permit that delays 2 seconds."""
-
-    async def evaluate(
-        self,
-        *,
-        agent_origin: str,
-        requester_id: str,
-        org_id: str,
-        agent_message: str | None,
-    ) -> dict[str, Any]:
-        await asyncio.sleep(2.0)
-        return {
-            "decision": "allow",
-            "receipt_id": "fake-receipt",
-        }
 
 
 class FakeQueue(DurableQueue):
@@ -243,81 +211,61 @@ def make_task(
 
 
 @pytest.mark.asyncio
-async def test_3_second_ack_events(
-    factory: Any,
-    settings: HubSettings,
-    fixed_clock: FixedClock,
-) -> None:
-    """Test that /slack/events returns 200 within 3s even with slow gateway.
+async def test_3_second_ack_events(hub, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A real assigned task must be acknowledged before permit creation finishes."""
+    from .conftest import load_json, signed_slack
 
-    Blocker #1: Prove ack goes out before dispatch finishes.
-    """
-    slow_limiter = SlowGatewayLimiter()
-    fake_permit = FakePermit()
-    fake_queue = FakeQueue()
+    payload = load_json("slack_event_app_mention.json")
+    body = json.dumps(payload).encode()
+    ack = asyncio.Event()
+    started = asyncio.Event()
+    release = asyncio.Event()
+    issue = hub.permits.create_for_task
 
-    deps = AppDeps(
-        ack_session_factory=factory,
-        settings=settings,
-        session_factory=factory,
-        queue=fake_queue,
-        limiter=slow_limiter,
-        provider=AsyncMock(),
-        transcript=AsyncMock(),
-        permits=fake_permit,
-        clock=fixed_clock,
-    )
-    app = create_app(settings=settings, deps=deps)
+    async def delay_permit(task):
+        started.set()
+        await release.wait()
+        return await issue(task)
 
-    # Event payload
-    payload = {
-        "type": "event_callback",
-        "team_id": "T123",
-        "event_id": "Ev123",
-        "event": {
-            "type": "app_mention",
-            "user": "U123",
-            "text": "<@B123> task hello",
-            "channel": "C123",
-            "ts": "1234567890.123456",
-        },
-    }
-    body = json.dumps(payload).encode("utf-8")
-    timestamp = str(int(time.time()))
-    signature = sign_slack_request(settings.slack_signing_secret, timestamp, body)
+    monkeypatch.setattr(hub.permits, "create_for_task", delay_permit)
 
-    # Time the request using async client
+    # ASGITransport waits for Starlette background tasks. Observe the actual
+    # response body at the ASGI boundary while the permit call is still blocked.
+    async def observe(scope, receive, send):
+        async def capture(message):
+            await send(message)
+            if message["type"] == "http.response.body" and not message.get("more_body"):
+                ack.set()
+
+        await hub.app(scope, receive, capture)
+
     async with httpx.AsyncClient(
-        transport=ASGITransport(app=app), base_url="http://test"
+        transport=ASGITransport(app=observe), base_url="http://test"
     ) as client:
-        start = time.time()
-        response = await client.post(
-            "/slack/events",
-            content=body,
-            headers={
-                "X-Slack-Request-Timestamp": timestamp,
-                "X-Slack-Signature": signature,
-                "Content-Type": "application/json",
-            },
+        request = asyncio.create_task(
+            client.post("/slack/events", content=body, headers=signed_slack(body))
         )
-        elapsed = time.time() - start
-
-        # Must return 200 within 3s (should be nearly instant)
+        try:
+            await asyncio.wait_for(ack.wait(), timeout=3)
+            await asyncio.wait_for(started.wait(), timeout=3)
+            assert not hub.permits.created
+        finally:
+            release.set()
+            response = await asyncio.wait_for(request, timeout=3)
         assert response.status_code == 200
-        assert elapsed < 3.0, f"Response took {elapsed}s, must be <3s"
+        assert response.json() == {"ok": True}
 
-    # Give background task time to complete (it takes 7s total)
-    await asyncio.sleep(8.0)
-
-    # Verify event was eventually processed
-    async with factory() as session:
+    async with hub.factory() as session:
         event = await session.scalar(
-            select(InboundEvent).where(
-                InboundEvent.team_id == "T123",
-                InboundEvent.event_id == "Ev123",
+            select(PersistentEvent).where(
+                PersistentEvent.team_id == payload["team_id"],
+                PersistentEvent.event_id == payload["event_id"],
             )
         )
-        assert event is not None
+        assert event is not None and event.status == "processed"
+        task = (await session.scalars(select(Task))).one()
+        assert task.assigned_bot_id == "worker-bot"
+        assert task.permit_id and hub.permits.created == [task.permit_id]
 
 
 @pytest.mark.asyncio

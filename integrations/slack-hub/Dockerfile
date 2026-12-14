@@ -17,6 +17,7 @@ RUN pip install --no-cache-dir /tmp/sdk-python /app/integrations/slack-hub \
     && rm -rf /tmp/sdk-python
 
 WORKDIR /app/integrations/slack-hub
+ENV ALEMBIC_CONFIG=/app/integrations/slack-hub/alembic.ini
 USER hub
 
 EXPOSE 8000

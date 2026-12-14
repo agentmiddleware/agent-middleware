@@ -621,6 +621,10 @@ def validation_section(body: str) -> str:
             continue
         if not quoted and closing.match(line):
             break
+        if not kept and in_comment:
+            # The discarded heading opened a comment. Preserve that state
+            # when evidence and fence checks parse the section on its own.
+            kept.append("<!--\n")
         kept.append(line)
     return "".join(kept)
 

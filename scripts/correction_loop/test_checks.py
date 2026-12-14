@@ -845,6 +845,20 @@ class PullRequestEvidenceTests(unittest.TestCase):
             ):
                 self.assertEqual(self.details(body), [], body)
 
+    def test_validation_heading_can_open_a_comment_over_a_marker(self) -> None:
+        marker = self.block(self.HEAD)
+        for heading in ("## Validation", "### Test plan"):
+            hidden = f"{heading} <!-- template\n{marker}\n-->\n"
+            self.assertEqual(self.details(hidden), ["Validation has no evidence block"])
+            # A hidden failed example must not invalidate a subsequent real run.
+            failed = self.block(self.HEAD, exit_code=1)
+            self.assertEqual(self.details(hidden.replace(marker, failed) + marker), [])
+
+    def test_comment_closed_or_quoted_on_heading_keeps_real_evidence(self) -> None:
+        for note in ("<!-- note -->", "`<!--`"):
+            body = f"## Validation {note}\n{self.block(self.HEAD)}"
+            self.assertEqual(self.details(body), [])
+
     def test_template_marker_in_a_multiline_comment_does_not_count(self) -> None:
         body = f"## Validation\n<!-- template\n{self.block(self.HEAD)}\n-->\n"
         self.assertEqual(self.details(body), ["Validation has no evidence block"])

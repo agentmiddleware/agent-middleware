@@ -1557,6 +1557,12 @@ class MetricsTests(unittest.TestCase):
             here = corrections.snapshot(root, [], [], patterns, "HEAD")
             self.assertEqual(here["rule_occurrences"]["AMW001"], 2)
 
+    def test_evidence_kind_ignores_a_template_opened_on_the_heading(self) -> None:
+        marker = "<!-- amw-evidence commit=1234567890abcdef exit=0 tree=clean -->"
+        hidden = f"## Validation <!-- template\n```text\n{marker}\n-->\n"
+        self.assertEqual(corrections.evidence_kind(hidden), "none")
+        self.assertEqual(corrections.evidence_kind(hidden + marker), "evidence-block")
+
     def test_evidence_kinds(self) -> None:
         sha = "1234567890abcdef"
         self.assertEqual(corrections.evidence_kind("## Summary\n\nText.\n"), "none")

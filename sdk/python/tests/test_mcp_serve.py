@@ -871,3 +871,88 @@ def test_bridge_forwards_kwargs_unchanged_when_unwrapping_is_not_proven(
     _client_calls(server, "partner.kw", [{"kwargs": {"a": 1}}])
 
     assert json.loads(requests[0].content)["params"]["arguments"] == {"kwargs": {"a": 1}}
+
+
+_PERMIT_META_KEY = "io.agentmiddleware/permit_id"
+
+
+def test_serve_authenticates_catalog_without_following_redirects(monkeypatch, capsys):
+    fastmcp = pytest.importorskip("mcp.server.fastmcp").FastMCP
+    httpx = pytest.importorskip("httpx")
+    seen = []
+
+    def get(url, **kwargs):
+        seen.append((url, kwargs))
+        return httpx.Response(200, json={"tools": []}, request=httpx.Request("GET", url))
+
+    async def run_stdio(self):
+        pass
+
+    monkeypatch.setattr(httpx, "get", get)
+    monkeypatch.setattr(fastmcp, "run_stdio_async", run_stdio)
+    monkeypatch.setenv("B2A_API_KEY", "test-wallet-credential")
+    asyncio.run(mcp.serve_async(api_url="https://unused.invalid"))
+    ((url, options),) = seen
+    assert url == "https://unused.invalid/mcp/tools.json"
+    assert options["headers"] == {"X-API-Key": "test-wallet-credential"}
+    assert options["follow_redirects"] is False
+    output = capsys.readouterr()
+    assert "test-wallet-credential" not in output.out + output.err
+
+
+def test_serve_forwards_explicit_permit_only_in_metadata_on_every_attempt(monkeypatch, tmp_path):
+    httpx = pytest.importorskip("httpx")
+    permit = "caller-supplied-permit"
+
+    def respond(request):
+        return httpx.Response(200, json={"result": {"content": []}})
+
+    _, requests, server, meta = _serve_tool_bridge(monkeypatch, tmp_path, respond)
+    meta.update({_META_KEY: "retry-key", _PERMIT_META_KEY: permit, "unrelated": "private"})
+    arguments = {"query": "sample", "permit_id": "tool-argument"}
+    for _ in range(2):
+        assert not asyncio.run(server.call_tool("partner.search", arguments)).isError
+    assert len(requests) == 2
+    for request in requests:
+        assert request.headers["Idempotency-Key"] == "retry-key"
+        assert json.loads(request.content)["params"] == {
+            "name": "partner.search",
+            "arguments": arguments,
+            "_meta": {_PERMIT_META_KEY: permit},
+        }
+    # No permit state may cross requests on the shared server.
+    meta.clear()
+    asyncio.run(server.call_tool("partner.search", arguments))
+    assert "_meta" not in json.loads(requests[-1].content)["params"]
+
+
+@pytest.mark.parametrize("permit", [None, 0, False, {}, [], "", "   "])
+def test_serve_invalid_explicit_permit_never_falls_back_to_auto_mint(monkeypatch, tmp_path, permit):
+    tool_error = pytest.importorskip("mcp.server.fastmcp.exceptions").ToolError
+    _, requests, server, meta = _serve_tool_bridge(monkeypatch, tmp_path, pytest.fail)
+    meta.update({_META_KEY: "retry-key", _PERMIT_META_KEY: permit})
+    with pytest.raises(tool_error, match="invalid_permit_reference"):
+        asyncio.run(server.call_tool("partner.search", {}))
+    assert not requests
+
+
+def test_serve_requires_key_for_permit_and_preserves_gateway_denial(monkeypatch, tmp_path):
+    httpx = pytest.importorskip("httpx")
+    tool_error = pytest.importorskip("mcp.server.fastmcp.exceptions").ToolError
+    error = {"code": -32003, "message": "permit_tool_not_allowed"}
+
+    def deny(request):
+        return httpx.Response(200, json={"error": error})
+
+    _, requests, server, meta = _serve_tool_bridge(monkeypatch, tmp_path, deny)
+    meta[_PERMIT_META_KEY] = "caller-supplied-permit"
+    with pytest.raises(tool_error, match="idempotency_key_required"):
+        asyncio.run(server.call_tool("partner.search", {}))
+    assert not requests
+    meta[_META_KEY] = "retry-key"
+    result = asyncio.run(server.call_tool("partner.search", {}))
+    assert result.isError and result.structuredContent == error
+    assert len(requests) == 1
+    assert json.loads(requests[0].content)["params"]["_meta"] == {
+        _PERMIT_META_KEY: meta[_PERMIT_META_KEY]
+    }

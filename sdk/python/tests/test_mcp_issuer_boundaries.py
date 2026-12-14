@@ -57,7 +57,7 @@ def test_manifest_category_is_encoded_and_redirects_are_off(monkeypatch):
         "tools": []
     }
     assert seen["url"] == "https://api.example.com/mcp/tools.json?category=a%26b%3Dc"
-    assert seen["kwargs"] == {"timeout": 30.0, "follow_redirects": False}
+    assert seen["kwargs"] == {"headers": {}, "timeout": 30.0, "follow_redirects": False}
 
 
 def test_list_tools_uses_real_line_breaks(monkeypatch, capsys):

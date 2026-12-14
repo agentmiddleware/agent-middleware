@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Fixed
+
+- `b2a_sdk.mcp serve` authenticates discovery with the wallet key and carries
+  `io.agentmiddleware/permit_id` in MCP request metadata. Explicit permits
+  require a stable `io.agentmiddleware/idempotency_key`. Invalid references
+  fail locally before any tool call.
+
 ### Added
 
 - `ActionToolBinding` and `action_payload_hash(binding, wallet_id, arguments)`

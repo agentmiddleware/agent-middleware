@@ -53,9 +53,13 @@ def _parse_task_command(text: str) -> tuple[str, str] | None:
     return target.group(1) or target.group(2), parts[2]
 
 
-async def _task_for_thread(session: AsyncSession, channel_id: str, thread_ts: str) -> Task | None:
+async def _task_for_thread(
+    session: AsyncSession, org_id: str, channel_id: str, thread_ts: str
+) -> Task | None:
     return await session.scalar(
-        select(Task).where(Task.channel_id == channel_id, Task.thread_ts == thread_ts)
+        select(Task).where(
+            Task.org_id == org_id, Task.channel_id == channel_id, Task.thread_ts == thread_ts
+        )
     )
 
 
@@ -131,7 +135,7 @@ async def handle_event_callback(
             # Worker events often have no Slack user. A present user must be allowlisted
             # only when the command is a human command. Worker turns skip that.
             pass
-        task = await _task_for_thread(session, channel_id, thread_ts)
+        task = await _task_for_thread(session, team or "", channel_id, thread_ts)
         if task is None or task.assigned_bot_id != worker_key:
             row.outcome = "ignored"
             await _deny_audit(session, clock, None, "not_allowlisted", worker_key, actor_type="bot")
@@ -151,7 +155,17 @@ async def handle_event_callback(
         row.outcome = "accepted"
         return {"ok": True, "task_id": task.task_id, "turn_id": turn.turn_id}
 
-    if user_id and not requester_allowed(settings, team or "", user_id):
+    command = _COMMAND.match(text) if in_thread else None
+    # Approval authority is independent of permission to request tasks.
+    approver_action = (
+        command is not None
+        and command.group(1).lower() in {"approve", "deny", "cancel"}
+        and not bot_id
+        and user_id in settings.hub_approvers.get(team or "", [])
+    )
+    if (command and not user_id) or (
+        user_id and not approver_action and not requester_allowed(settings, team or "", user_id)
+    ):
         row.outcome = "ignored"
         await _deny_audit(session, clock, None, "not_allowlisted", user_id)
         return {"ok": True, "ignored": "not_allowlisted"}
@@ -190,11 +204,10 @@ async def handle_event_callback(
         row.outcome = "accepted"
         return {"ok": True, "task_id": outcome.task.task_id}
 
-    command = _COMMAND.match(text)
-    if command and in_thread:
+    if command:
         name = command.group(1).lower()
         named_id = command.group(2)
-        task = await _task_for_thread(session, channel_id, thread_ts)
+        task = await _task_for_thread(session, team or "", channel_id, thread_ts)
         if task is None or (named_id and named_id != task.task_id):
             row.outcome = "ignored"
             return {"ok": True, "ignored": "not_allowlisted"}

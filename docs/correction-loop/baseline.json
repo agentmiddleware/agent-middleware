@@ -111,7 +111,7 @@
       "gateway/app/trust/__init__.py": 2,
       "gateway/app/trust/adapters.py": 1,
       "gateway/app/trust/receipts.py": 4,
-      "gateway/docs/POLICY_ENFORCEMENT.md": 28,
+      "gateway/docs/POLICY_ENFORCEMENT.md": 27,
       "gateway/docs/PROOF_MATRIX.md": 16,
       "gateway/docs/PROOF_SURFACES.md": 11,
       "gateway/docs/agent-accountability.md": 4,
@@ -175,6 +175,7 @@
     "AMW003": {
       "examples/dry_run_example.py": 1,
       "examples/tests/test_permit_stripe_refund_retry.py": 1,
+      "examples/tests/test_verifiable_intent_demo.py": 3,
       "gateway/app/core/api_key_usage.py": 1,
       "gateway/app/core/auth.py": 2,
       "gateway/app/core/blob.py": 1,
@@ -187,6 +188,7 @@
       "gateway/app/routers/demo_keys.py": 1,
       "gateway/app/routers/mcp.py": 2,
       "gateway/app/routers/mcp_standard.py": 1,
+      "gateway/app/services/acp_bridge.py": 1,
       "gateway/app/services/agent_comms.py": 2,
       "gateway/app/services/api_key_service.py": 1,
       "gateway/app/services/approval_gate.py": 1,
@@ -255,6 +257,7 @@
       "gateway/tests/test_cross_tenant_refusal_replay.py": 5,
       "gateway/tests/test_dns_rebinding_pinning.py": 1,
       "gateway/tests/test_duplicate_guard_postgres_concurrency.py": 1,
+      "gateway/tests/test_duplicate_guard_restart.py": 1,
       "gateway/tests/test_effect_free_denials.py": 3,
       "gateway/tests/test_examples_smoke.py": 2,
       "gateway/tests/test_failure_lab_diagnostic.py": 1,
@@ -327,8 +330,8 @@
     }
   },
   "totals": {
-    "AMW001": 1012,
+    "AMW001": 1011,
     "AMW002": 0,
-    "AMW003": 413
+    "AMW003": 418
   }
 }

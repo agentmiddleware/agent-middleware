@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.exc import SQLAlchemyError
 
 from ..core.auth import reject_anonymous_production_catalog
-from ..core.config import get_settings, public_api_origin
+from ..core.config import get_settings, public_api_origin, receipt_issuer
 from ..core.product_positioning import (
     LEGACY_PRODUCT_LOOP,
     LEGACY_PRODUCT_WEDGE,
@@ -777,7 +777,7 @@ async def get_trust_keys_json():
     return JSONResponse(
         content={
             "schema_version": "1.0",
-            "issuer": public_api_origin(),
+            "issuer": receipt_issuer(),
             "alg": "Ed25519",
             "canonicalization": RECEIPT_CANONICALIZATION,
             "keys": [_published_key(key) for key in keys],

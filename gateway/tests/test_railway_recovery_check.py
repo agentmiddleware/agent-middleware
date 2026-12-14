@@ -359,3 +359,18 @@ def test_require_cutoff_wal_only_for_post_drain_pitr(rail, invoke):
         method="pitr", wal_report=rail.path, cutoff=CUTOFF, cutoff_wal=SEGMENT
     )
     assert report["cutoff_wal"] == SEGMENT
+
+
+@pytest.mark.parametrize("method", ["snapshot", "pitr"])
+def test_old_cutoff_cannot_reuse_a_previous_release_check(rail, invoke, method):
+    rail.backups[0]["createdAt"] = "2026-12-13T01:41:00Z"
+    options = (
+        {"snapshot_id": "snapshot"}
+        if method == "snapshot"
+        else {"wal_report": rail.path, "cutoff_wal": SEGMENT}
+    )
+    error = invoke(
+        blocked=True, method=method, cutoff="2026-12-13T01:40:59Z", **options
+    )
+    assert "last 15 minutes" in error
+    assert len(rail.calls) == 1

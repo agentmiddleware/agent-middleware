@@ -352,6 +352,9 @@ and a fitting Railway restore estimate with a base backup at that time.
 
 **After drain**, confirm all writers and workers stopped, record `CUTOFF`
 in UTC and verify one of the following paths before changing the schema.
+The script rejects cutoffs older than 15 minutes to catch stale release
+variables. A timeout requires a fresh check of writer state and fresh evidence.
+Never relabel an old backup or move the cutoff backward to make a check pass.
 
 * For a snapshot, take a fresh backup of the same volume, wait for completion,
   then check its ID, time, nonzero size and expiry. An older backup does

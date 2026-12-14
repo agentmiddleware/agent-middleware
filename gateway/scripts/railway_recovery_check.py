@@ -83,8 +83,10 @@ def check(args, now):
     if type(limit) is not int or limit < 1:
         raise Blocked("unknown backup limit")
     cutoff = instant(args.cutoff) if args.cutoff is not None else None
-    if cutoff and cutoff > now:
-        raise Blocked("cutoff is in the future")
+    # A matching snapshot ID and cutoff can both survive a previous shell
+    # session. Treat this as a short-lived operational check only.
+    if cutoff and not now - timedelta(minutes=15) <= cutoff <= now:
+        raise Blocked("drain cutoff must be within the last 15 minutes")
     report = {
         "method": args.method,
         "phase": "after-drain" if cutoff else "before-drain",

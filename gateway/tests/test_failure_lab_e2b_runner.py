@@ -175,57 +175,63 @@ def test_second_signal_between_flag_and_thread_still_kills(monkeypatch):
         _kill_with_second_signal,
     )
     runner["_install_signal_handlers"]()
-    runner["_begin_shutdown"]()
+    try:
+        runner["_begin_shutdown"]()
 
-    deadline = time.monotonic() + 2.0
-    while time.monotonic() < deadline and sorted(kills) != ["sbx-a", "sbx-b"]:
-        time.sleep(0.01)
-    assert sorted(kills) == ["sbx-a", "sbx-b"]
-    assert kills.count("sbx-a") == 1
-    assert kills.count("sbx-b") == 1
-    assert runner["_KILL_PASS_STARTED"].is_set()
-    assert injected["done"] is True
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and sorted(kills) != ["sbx-a", "sbx-b"]:
+            time.sleep(0.01)
+        assert sorted(kills) == ["sbx-a", "sbx-b"]
+        assert kills.count("sbx-a") == 1
+        assert kills.count("sbx-b") == 1
+        assert runner["_KILL_PASS_STARTED"].is_set()
+        assert injected["done"] is True
+    finally:
+        runner["_stop_shutdown_watcher"]()
 
 
 def test_signal_handler_does_not_start_threads_or_take_locks(monkeypatch):
     """Handler must stay async-signal-safe: no Thread.start, no lock acquire."""
     runner = runpy.run_path(str(RUNNER))
     runner["_install_signal_handlers"]()
-    handler = signal.getsignal(signal.SIGTERM)
-    assert callable(handler)
-
-    thread_names: list[str] = []
-    real_start = threading.Thread.start
-
-    def _track_start(self, *args, **kwargs):
-        thread_names.append(self.name)
-        return real_start(self, *args, **kwargs)
-
-    monkeypatch.setattr(threading.Thread, "start", _track_start)
-    lock = runner["_LIVE_SANDBOXES_LOCK"]
-    assert lock.acquire(blocking=False)
-
-    done = threading.Event()
-    raised: list[BaseException] = []
-
-    def _call_handler() -> None:
-        try:
-            handler(signal.SIGTERM, None)
-        except SystemExit as exc:
-            raised.append(exc)
-        finally:
-            done.set()
-
     try:
-        caller = threading.Thread(target=_call_handler, name="handler-caller")
-        # Use real start so tracking does not recurse on the caller thread.
-        real_start(caller)
-        assert done.wait(timeout=2.0), "signal handler hung while lock held"
-    finally:
-        lock.release()
+        handler = signal.getsignal(signal.SIGTERM)
+        assert callable(handler)
 
-    assert any(isinstance(exc, SystemExit) for exc in raised)
-    assert "e2b-kill-pass" not in thread_names
+        thread_names: list[str] = []
+        real_start = threading.Thread.start
+
+        def _track_start(self, *args, **kwargs):
+            thread_names.append(self.name)
+            return real_start(self, *args, **kwargs)
+
+        monkeypatch.setattr(threading.Thread, "start", _track_start)
+        lock = runner["_LIVE_SANDBOXES_LOCK"]
+        assert lock.acquire(blocking=False)
+
+        done = threading.Event()
+        raised: list[BaseException] = []
+
+        def _call_handler() -> None:
+            try:
+                handler(signal.SIGTERM, None)
+            except SystemExit as exc:
+                raised.append(exc)
+            finally:
+                done.set()
+
+        try:
+            caller = threading.Thread(target=_call_handler, name="handler-caller")
+            # Use real start so tracking does not recurse on the caller thread.
+            real_start(caller)
+            assert done.wait(timeout=2.0), "signal handler hung while lock held"
+        finally:
+            lock.release()
+
+        assert any(isinstance(exc, SystemExit) for exc in raised)
+        assert "e2b-kill-pass" not in thread_names
+    finally:
+        runner["_stop_shutdown_watcher"]()
 
 
 def test_double_shutdown_request_runs_kill_pass_once():
@@ -236,20 +242,23 @@ def test_double_shutdown_request_runs_kill_pass_once():
         runner["_LIVE_SANDBOXES"].add(_FakeSandbox(sandbox_id, kills))
 
     runner["_install_signal_handlers"]()
-    runner["_begin_shutdown"]()
-    runner["_begin_shutdown"]()
+    try:
+        runner["_begin_shutdown"]()
+        runner["_begin_shutdown"]()
 
-    deadline = time.monotonic() + 2.0
-    while time.monotonic() < deadline and sorted(kills) != [
-        "sbx-1",
-        "sbx-2",
-        "sbx-3",
-    ]:
-        time.sleep(0.01)
-    assert sorted(kills) == ["sbx-1", "sbx-2", "sbx-3"]
-    assert kills.count("sbx-1") == 1
-    assert kills.count("sbx-2") == 1
-    assert kills.count("sbx-3") == 1
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and sorted(kills) != [
+            "sbx-1",
+            "sbx-2",
+            "sbx-3",
+        ]:
+            time.sleep(0.01)
+        assert sorted(kills) == ["sbx-1", "sbx-2", "sbx-3"]
+        assert kills.count("sbx-1") == 1
+        assert kills.count("sbx-2") == 1
+        assert kills.count("sbx-3") == 1
+    finally:
+        runner["_stop_shutdown_watcher"]()
 
 
 def test_normal_exit_unblocks_signal_watcher():
@@ -257,7 +266,12 @@ def test_normal_exit_unblocks_signal_watcher():
     runner = runpy.run_path(str(RUNNER))
     runner["_install_signal_handlers"]()
     watchers = [t for t in threading.enumerate() if t.name == "e2b-signal-watcher"]
-    assert len(watchers) == 1
-    runner["_stop_shutdown_watcher"]()
-    watchers[0].join(timeout=2.0)
-    assert not watchers[0].is_alive()
+    try:
+        assert len(watchers) == 1
+        runner["_stop_shutdown_watcher"]()
+        watchers[0].join(timeout=2.0)
+        assert not watchers[0].is_alive()
+    finally:
+        runner["_stop_shutdown_watcher"]()
+        for watcher in watchers:
+            watcher.join(timeout=2.0)

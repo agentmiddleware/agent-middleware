@@ -88,7 +88,10 @@ python3 -I scripts/ops/uptime_probe.py
 
 Expect four successful endpoint results and a final `complete` event with
 status 0. With approval, install the system units on the monitoring VM.
-Check that `/usr/bin/python3` meets the version requirement.
+Check that `/usr/bin/python3` meets the version requirement. The service
+runs as a dynamic user. Inside the service namespace the state directory
+is `/var/lib/amw-uptime`. On the host, read the private backing directory
+as root. Keep its permissions restricted.
 
 ```sh
 sudo install -Dm644 scripts/ops/uptime_probe.py /opt/amw-uptime/uptime_probe.py
@@ -98,7 +101,7 @@ sudo systemctl enable --now amw-uptime.timer
 sudo systemctl start amw-uptime.service
 systemctl list-timers amw-uptime.timer
 sudo journalctl -u amw-uptime.service -n 20 --no-pager
-sudo /usr/bin/python3 -I /opt/amw-uptime/uptime_probe.py --check-heartbeat /var/lib/amw-uptime/last
+sudo /usr/bin/python3 -I /opt/amw-uptime/uptime_probe.py --check-heartbeat /var/lib/private/amw-uptime/last
 ```
 
 ### Alerts and gaps

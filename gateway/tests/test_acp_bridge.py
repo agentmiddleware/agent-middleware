@@ -1373,3 +1373,100 @@ async def test_acp_rechecks_signing_key_after_audit(
         idempotency_key=request.intent_id,
     )
     assert begun.ledger_entry_id and begun.response_json is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("fault", ["recheck", "lookup", "before_commit"])
+async def test_acp_receipt_failure_releases_only_unsettled_reservation(
+    spt_stub, monkeypatch, crash_recovery_ctx, fault
+):
+    service = get_receipt_service()
+    issue = service.create_receipt
+    adapter = crash_recovery_ctx["adapter"]
+    kwargs = crash_recovery_ctx["kwargs"]
+    wallet_id = kwargs["agent_wallet_id"]
+    request = ACPCheckoutRequest.model_validate(checkout_body("intent-ack-failure"))
+
+    async def unavailable(*args, **kwargs):
+        raise RuntimeError("receipt recovery unavailable")
+
+    async def inject_fault(**fields):
+        receipt = await issue(**fields)
+        if fault == "before_commit":
+            raise RuntimeError("failed after flush, before commit")
+        session = fields["session"]
+        commit = session.commit
+
+        async def lose_ack():
+            await commit()
+            target = (
+                "verify_model"
+                if fault == "recheck"
+                else "get_receipt_by_idempotency_record_id"
+            )
+            patch.setattr(service, target, unavailable)
+            raise RuntimeError("lost receipt commit acknowledgement")
+
+        patch.setattr(session, "commit", lose_ack)
+        return receipt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service, "create_receipt", inject_fault)
+        expected = (
+            "acp_settlement_record_failed"
+            if fault == "before_commit"
+            else "acp_intent_in_progress"
+        )
+        with pytest.raises(ACPBridgeError, match=expected):
+            await adapter.execute_checkout(request, **kwargs)
+
+    assert len(spt_stub) == 1
+    record = await get_idempotency_service().get_record(
+        wallet_id=wallet_id,
+        endpoint=ACP_CHECKOUT_ENDPOINT,
+        idempotency_key=request.intent_id,
+    )
+    assert record.ledger_entry_id and record.response_json is None
+    permits, count = await get_permit_service().list_permits(wallet_id=wallet_id)
+    assert count == 1
+    permit = permits[0]
+    receipt = await service.get_receipt_by_idempotency_record_id(record.record_id)
+    if fault == "before_commit":
+        assert receipt is None
+        assert permit.spent_credits == 0
+        return
+
+    assert receipt is not None and receipt.permit_id == permit.permit_id
+    assert permit.spent_credits == permit.max_credits > 0
+    with pytest.raises(ACPBridgeError, match="acp_intent_in_progress"):
+        await adapter.execute_checkout(request, **kwargs)
+    await _backdate_intent_record(request.intent_id, wallet_id=wallet_id)
+
+    # A persistent outage must not authorize a new charge on a stale intent.
+    with monkeypatch.context() as patch:
+        method = (
+            "verify_receipt"
+            if fault == "recheck"
+            else "get_receipt_by_idempotency_record_id"
+        )
+        patch.setattr(service, method, unavailable)
+        with pytest.raises(ACPBridgeError, match="acp_intent_in_progress"):
+            await adapter.execute_checkout(request, **kwargs)
+
+    # Even a stale checkout cannot turn unverified evidence into a settlement.
+    async def invalid_signature(*args, **kwargs):
+        return False
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service, "verify_model", invalid_signature)
+        with pytest.raises(ACPBridgeError, match="acp_intent_in_progress"):
+            await adapter.execute_checkout(request, **kwargs)
+    assert len(spt_stub) == 1
+    held = await get_permit_service().get_permit(permit.permit_id)
+    assert held.spent_credits == held.max_credits
+    recovered = await adapter.execute_checkout(request, **kwargs)
+    assert recovered.receipt_id == receipt.receipt_id
+    assert recovered.audit_event_id == receipt.audit_event_id
+    assert recovered.permit_id == permit.permit_id
+    assert await adapter.execute_checkout(request, **kwargs) == recovered
+    assert len(spt_stub) == 1

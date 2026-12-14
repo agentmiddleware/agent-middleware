@@ -193,6 +193,10 @@ def translate_to_permit_bounds(
         raise PermitError("acp_permit_bounds_invalid") from exc
 
 
+class _ReceiptCommitUncertain(RuntimeError):
+    """A settlement may already exist. Never compensate this reservation."""
+
+
 async def _commit_checkout_receipt(
     record_id: str,
     issue: Callable[[AsyncSession], Awaitable[ReceiptResponse]],
@@ -203,10 +207,15 @@ async def _commit_checkout_receipt(
     signed audit event have all completed before this transaction starts.
     """
     factory = get_session_factory()
+    commit_attempted = False
 
     async def write_once() -> ReceiptResponse:
+        nonlocal commit_attempted
         async with factory() as session:
             receipt = await issue(session)
+            # Sticky across retries. A later error before commit cannot prove
+            # that an earlier ambiguous commit rolled back.
+            commit_attempted = True
             await session.commit()
             return receipt
 
@@ -220,20 +229,27 @@ async def _commit_checkout_receipt(
                 ),
             ),
         )
-    except Exception:
-        # A lost commit acknowledgement must not undo a settled reservation.
-        # Require the durable idempotency link, then let the receipt service
-        # check the full payload and signature again in a fresh transaction.
-        existing = await get_receipt_service().get_receipt_by_idempotency_record_id(
-            record_id
-        )
-        if existing is None:
+    except Exception as write_error:
+        if not commit_attempted:
             raise
-        async with factory() as session:
-            adopted = await issue(session)
-            if adopted.receipt_id != existing.receipt_id:
-                raise
-            return adopted
+        # Recheck the durable link in a new transaction. A failed lookup,
+        # a temporarily missing row or an unverifiable receipt cannot prove
+        # that releasing the reservation is safe.
+        try:
+            existing = await get_receipt_service().get_receipt_by_idempotency_record_id(
+                record_id
+            )
+            if existing is None:
+                raise _ReceiptCommitUncertain from write_error
+            async with factory() as session:
+                adopted = await issue(session)
+                if adopted.receipt_id != existing.receipt_id:
+                    raise _ReceiptCommitUncertain from write_error
+                return adopted
+        except _ReceiptCommitUncertain:
+            raise
+        except Exception as recovery_error:
+            raise _ReceiptCommitUncertain from recovery_error
 
 
 class ACPCommerceAdapter:
@@ -332,9 +348,9 @@ class ACPCommerceAdapter:
         funded wallet. The wallet itself is never debited here — the permit
         reservation is the economic bound.
 
-        Any failure after the budget reservation releases the exact reserved
-        amount and abandons the intent's idempotency record before
-        re-raising, so no partial checkout state survives.
+        Release the reservation on a definite failure before receipt commit.
+        Hold it across ambiguous commits so the same intent can recover the
+        signed receipt without repeating the charge.
         """
         # 1. Server-side total; the client-asserted number is checked for
         # exact equality and never trusted (checklist items 3 and 4).
@@ -360,6 +376,12 @@ class ACPCommerceAdapter:
             agent_wallet_id=agent_wallet_id,
             key_id=key_id,
         )
+        receipt_request = {
+            "intent_id": request.intent_id,
+            "merchant_domain": request.merchant_domain,
+            "line_items_digest": idem_payload["line_items_digest"],
+            "client_total": request.client_total,
+        }
         try:
             begun = await idem.begin_with_record(
                 wallet_id=agent_wallet_id,
@@ -407,16 +429,40 @@ class ACPCommerceAdapter:
             if not stale:
                 raise ACPBridgeError("acp_intent_in_progress") from exc
             assert record is not None
-            receipt = await get_receipt_service().get_receipt_by_idempotency_record_id(
-                record.record_id
-            )
-            if receipt is not None and receipt.audit_event_id is not None:
+            service = get_receipt_service()
+            try:
+                receipt = await service.get_receipt_by_idempotency_record_id(
+                    record.record_id
+                )
+                if receipt is not None:
+                    valid, _, verified = await service.verify_receipt(
+                        receipt.receipt_id
+                    )
+            except Exception as lookup_error:
+                # An unavailable receipt store cannot prove it is safe to retry.
+                raise ACPBridgeError("acp_intent_in_progress") from lookup_error
+            if receipt is not None:
+                # Never turn a failed commit recheck into an unverified success
+                # when the record becomes stale. Use the verified row itself.
+                if (
+                    not valid
+                    or verified is None
+                    or verified.receipt_id != receipt.receipt_id
+                    or verified.idempotency_record_id != record.record_id
+                    or verified.wallet_id != agent_wallet_id
+                    or verified.key_id != key_id
+                    or verified.tool != ACP_CHECKOUT_TOOL
+                    or verified.outcome != "success"
+                    or not verified.audit_event_id
+                    or verified.request_hash != sha256_hex(receipt_request)
+                ):
+                    raise ACPBridgeError("acp_intent_in_progress") from exc
                 recovered = ACPCheckoutResponse(
                     order_id=order_id,
                     intent_id=request.intent_id,
-                    permit_id=receipt.permit_id,
-                    receipt_id=receipt.receipt_id,
-                    audit_event_id=receipt.audit_event_id,
+                    permit_id=verified.permit_id,
+                    receipt_id=verified.receipt_id,
+                    audit_event_id=verified.audit_event_id,
                     derived_total=derived_total,
                     status="settled",
                 )
@@ -424,7 +470,7 @@ class ACPCommerceAdapter:
                     wallet_id=agent_wallet_id,
                     endpoint=ACP_CHECKOUT_ENDPOINT,
                     idempotency_key=request.intent_id,
-                    response_reference=receipt.receipt_id,
+                    response_reference=verified.receipt_id,
                     response_json=recovered.model_dump(mode="json"),
                     status_code=200,
                 )
@@ -532,8 +578,8 @@ class ACPCommerceAdapter:
             )
             raise ACPBridgeError(validation.reason or "acp_authorization_denied")
 
-        # 5. From here on, every failure must release the exact reservation
-        # (and free the intent id) before re-raising: no partial state. Each
+        # 5. Compensate definite failures before receipt commit. Never
+        # compensate an ambiguous or committed receipt. Each
         # compensation step is guarded on its own: this runs inside an except
         # block, so an unguarded failure here would REPLACE the original
         # error being handled — and a failing release must never stop the
@@ -688,12 +734,7 @@ class ACPCommerceAdapter:
                     wallet_id=agent_wallet_id,
                     key_id=key_id,
                     tool=ACP_CHECKOUT_TOOL,
-                    request_payload={
-                        "intent_id": request.intent_id,
-                        "merchant_domain": request.merchant_domain,
-                        "line_items_digest": idem_payload["line_items_digest"],
-                        "client_total": request.client_total,
-                    },
+                    request_payload=receipt_request,
                     response_payload={
                         "order_id": order_id,
                         "stripe_payment_intent_id": charge.get("payment_intent_id"),
@@ -711,6 +752,11 @@ class ACPCommerceAdapter:
 
             receipt = await _commit_checkout_receipt(begun.record_id, issue_receipt)
 
+        except _ReceiptCommitUncertain as exc:
+            # Keep both the charged intent and its reservation. The existing
+            # stale-intent recovery path can later verify and complete it.
+            await _record_rollback_evidence("acp_receipt_commit_uncertain", exc)
+            raise ACPBridgeError("acp_intent_in_progress") from exc
         except ACPBridgeError as exc:
             await _record_rollback_evidence("acp_settlement_record_failed", exc)
             await _rollback()

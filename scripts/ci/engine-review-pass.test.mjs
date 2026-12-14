@@ -104,7 +104,7 @@ function expectVerdict(result, failure = null) {
 
 const reviewerEngines = [
   'claude', 'codex', 'cursor', 'gemini', 'grok', 'muse', 'kimi', 'pi',
-  'deepseek', 'hermes', 'antigravity', 'visual-designer', 'product-designer',
+  'deepseek', 'hermes', 'antigravity', 'visual-designer', 'product-designer', 'oz',
 ];
 const branchPrefixes = [...reviewerEngines, 'ci', 'dependabot'];
 
@@ -340,6 +340,92 @@ test('fix/ accepts a non-author PASS when a commit trailer declares the author e
   assert.deepEqual(result.calls.filter((c) => c === 'reviews' || c === 'commits').sort(), ['commits', 'reviews']);
 });
 
+for (const source of ['trailer', 'body', 'label']) {
+  const declaration = source === 'trailer'
+    ? { commits: [commitWithTrailer('oz')] }
+    : source === 'body'
+      ? { body: 'Author-Engine: oz\n' }
+      : { labels: [{ name: 'author-engine:oz' }] };
+
+  test(`docs/ accepts truthful Oz ${source} metadata with independent review`, async () => {
+    expectVerdict(await evaluate({
+      branch: 'docs/pilot-operations-handbook',
+      ...declaration,
+      reviews: [review('claude')],
+    }));
+  });
+
+  test(`docs/ rejects Oz self-PASS with ${source} metadata`, async () => {
+    expectVerdict(await evaluate({
+      branch: 'docs/pilot-operations-handbook',
+      ...declaration,
+      reviews: [review('oz')],
+    }), NO_PASS);
+  });
+}
+
+test('Oz can review a non-Oz author but cannot approve another Oz run', async () => {
+  expectVerdict(await evaluate({ branch: 'claude/fix', reviews: [review('oz')] }));
+  expectVerdict(await evaluate({ branch: 'oz/fix', reviews: [review('oz')] }), NO_PASS);
+});
+
+for (const sha of ['0'.repeat(40), HEAD.slice(0, 39), `${HEAD}0`, `g${HEAD.slice(1)}`]) {
+  test(`oz/ rejects stale or malformed independent PASS SHA ${sha}`, async () => {
+    expectVerdict(await evaluate({
+      branch: 'oz/engine-review-identity',
+      reviews: [review('claude', { body: `REVIEW: PASS claude ${sha}` })],
+    }), NO_PASS);
+  });
+}
+
+for (const association of ['CONTRIBUTOR', 'NONE', '']) {
+  test(`oz/ rejects independent PASS from untrusted ${JSON.stringify(association)}`, async () => {
+    expectVerdict(await evaluate({
+      branch: 'oz/engine-review-identity',
+      reviews: [review('claude', { author_association: association })],
+    }), NO_PASS);
+  });
+}
+
+test('Oz metadata must agree across trailer, body, and label', async () => {
+  expectVerdict(await evaluate({
+    branch: 'docs/pilot-operations-handbook',
+    commits: [commitWithTrailer('oz')],
+    body: 'Author-Engine: oz\n',
+    labels: [{ name: 'author-engine:oz' }],
+    reviews: [review('claude')],
+  }));
+  expectVerdict(await evaluate({
+    branch: 'docs/pilot-operations-handbook',
+    commits: [commitWithTrailer('oz')],
+    body: 'Author-Engine: claude\n',
+    reviews: [review('codex')],
+  }), 'Author-Engine sources disagree (commit trailer=oz; PR body=claude). They must name the same engine set.');
+});
+
+test('Oz author remains blocked by independent FAIL or native changes requested', async () => {
+  expectVerdict(await evaluate({
+    branch: 'oz/engine-review-identity',
+    reviews: [
+      review('claude', { body: `REVIEW: FAIL claude ${HEAD}` }),
+      review('codex', { id: 2 }),
+    ],
+  }), blockedBy('claude'));
+  expectVerdict(await evaluate({
+    branch: 'oz/engine-review-identity',
+    reviews: [review('claude', { state: 'CHANGES_REQUESTED' })],
+  }), changesRequestedBy('trusted-reviewer'));
+});
+
+test('Oz non-author review still must be a submitted review, not a comment', async () => {
+  const result = await evaluate({
+    branch: 'oz/engine-review-identity',
+    comments: [review('claude')],
+  });
+  expectVerdict(result, NO_PASS);
+  assert.deepEqual(result.calls, ['reviews']);
+});
+
 test('fix/ fails closed when the PR commit list is truncated', async () => {
   const result = await evaluate({
     branch: 'fix/uniform-404',
@@ -501,7 +587,97 @@ test('ci/ and dependabot/ still do not require an Author-Engine declaration', as
   }));
 });
 
+test('amw/ accepts a non-author PASS when a commit trailer declares the author engine', async () => {
+  const result = await evaluate({
+    branch: 'amw/ledger-upstream-status-lookup',
+    commits: [commitWithTrailer('claude')],
+    reviews: [review('grok')],
+  });
+  expectVerdict(result);
+  assert.deepEqual(result.calls.filter((c) => c === 'reviews' || c === 'commits').sort(), ['commits', 'reviews']);
+});
+
+test('amw/ accepts a non-author PASS from a standalone PR body Author-Engine line', async () => {
+  expectVerdict(await evaluate({
+    branch: 'amw/ledger-upstream-status-lookup',
+    body: 'Summary of the change.\n\nAuthor-Engine: claude\n',
+    reviews: [review('grok')],
+  }));
+});
+
+test('amw/ accepts a non-author PASS from an author-engine label', async () => {
+  expectVerdict(await evaluate({
+    branch: 'amw/ledger-upstream-status-lookup',
+    labels: [{ name: 'author-engine:claude' }],
+    reviews: [review('grok')],
+  }));
+});
+
+test('amw/ ignores a PASS from the trailer-declared author engine', async () => {
+  expectVerdict(await evaluate({
+    branch: 'amw/ledger-upstream-status-lookup',
+    commits: [commitWithTrailer('claude')],
+    reviews: [review('claude')],
+  }), NO_PASS);
+});
+
+test('amw/ without an Author-Engine declaration fails before reading reviews', async () => {
+  const result = await evaluate({
+    branch: 'amw/ledger-upstream-status-lookup',
+    reviews: [review('grok')],
+  });
+  expectVerdict(result, MISSING_AUTHOR_DECLARATION);
+  assert.deepEqual(result.calls, ['commits']);
+  assert.ok(!result.calls.includes('reviews'));
+});
+
+test('amw/ fails when trailer and body declare different engines', async () => {
+  const msg = 'Author-Engine sources disagree (commit trailer=claude; PR body=grok). They must name the same engine set.';
+  expectVerdict(await evaluate({
+    branch: 'amw/ledger-upstream-status-lookup',
+    commits: [commitWithTrailer('claude')],
+    body: 'Author-Engine: grok\n',
+    reviews: [review('cursor')],
+  }), msg);
+});
+
+test('amw/ fails when body and label declare different engines', async () => {
+  const msg = 'Author-Engine sources disagree (PR body=claude; label=grok). They must name the same engine set.';
+  expectVerdict(await evaluate({
+    branch: 'amw/ledger-upstream-status-lookup',
+    body: 'Author-Engine: claude\n',
+    labels: [{ name: 'author-engine:grok' }],
+    reviews: [review('cursor')],
+  }), msg);
+});
+
+test('amw/ rejects a declaration that is not an allowed reviewer engine', async () => {
+  expectVerdict(await evaluate({
+    branch: 'amw/ledger-upstream-status-lookup',
+    commits: [commitWithTrailer('dependabot')],
+    reviews: [review('grok')],
+  }), "Invalid author engine 'dependabot' in the commit trailer declaration. Use an allowed reviewer engine such as claude or grok.");
+});
+
+test('amw/ rejects a stale PASS SHA even when the Author-Engine declaration is valid', async () => {
+  const stale = '0'.repeat(40);
+  expectVerdict(await evaluate({
+    branch: 'amw/ledger-upstream-status-lookup',
+    commits: [commitWithTrailer('claude')],
+    reviews: [review('grok', { body: `REVIEW: PASS grok ${stale}` })],
+  }), NO_PASS);
+});
+
+test('amw/ rejects a PASS from an untrusted association', async () => {
+  expectVerdict(await evaluate({
+    branch: 'amw/ledger-upstream-status-lookup',
+    commits: [commitWithTrailer('claude')],
+    reviews: [review('grok', { author_association: 'NONE' })],
+  }), NO_PASS);
+});
+
 test('pull_request edited, labeled, and unlabeled re-run the gate', () => {
+
   const types = workflow.match(/on:\s*\n  pull_request:\s*\n(?:\s*#[^\n]*\n)*\s*types:\s*\[([^\]]+)\]/);
   assert.ok(types, 'pull_request types must be present');
   const parsed = types[1].split(',').map((item) => item.trim());

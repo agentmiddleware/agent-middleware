@@ -4,6 +4,17 @@ This repository starts with a fresh history. Releases are listed here once tagge
 
 ## [Unreleased]
 
+- Upstream MCP: optional reference status lookup (`register_reference_status_lookup`)
+  performs a read-only `GET {origin}/amw/dispatch-status/{invocation_id}`. It is
+  opt-in and registers nothing on import. The request sends `Accept-Encoding:
+  identity` and refuses any other `Content-Encoding`. The byte cap applies to
+  the raw body. A completed result whose serialized JSON contains the status
+  bearer token is refused. The lookup is asked only about a stale
+  `dispatch_claimed` attempt, before `delivery_uncertain` is written, so a
+  signed `delivery_uncertain` receipt that already exists is never rewritten.
+  `completed` supplies the MCP result; HTTP 404 or `not_found` stays
+  `delivery_uncertain` with no refund. The partner must honor the forwarded
+  idempotency key.
 - Breaking: `POST /mcp` no longer mints a self-issued single-tool permit for
   non-demo tenants unless the caller opts in. The default
   `MCP_AUTO_MINT_SELF_ISSUED_PERMIT` is false. Opt in for the whole gateway
@@ -17,7 +28,6 @@ This repository starts with a fresh history. Releases are listed here once tagge
   `POST /v1/permits`, or set one of the flags above and restart. The key
   `allowed_tools` list is now enforced for every tenant before that mint,
   not only for the demo tenant. An explicit `permit_id` is unchanged.
-
 - Gateway: a demo key that has its sign-up permit and calls a tool outside the
   demo allowlist is still refused with `demo_tool_not_allowed`, and the refusal
   now carries a `receipt` object with a receipt ID. It is a zero-credit,
@@ -29,8 +39,25 @@ This repository starts with a fresh history. Releases are listed here once tagge
   leave one durable `mcp.preperm_reject` audit record (reason code and
   non-secret identifiers only; no receipt ID). Defaults
   `AUDIT_PREPERM_REJECTS=true` and `AUDIT_PREPERM_REJECT_UNAUTHENTICATED=false`.
-  Origin verification is not implemented. AMW remains a pre-revenue Preview
-  under Fair Source FSL-1.1-ALv2.
+  Origin verification is not implemented.
+- Audit chain: a wallet chain with stored events and no head row now reports
+  `audit_chain_head_missing`, and the writer refuses to append to it. Before,
+  a chain made only of pre-seq (`seq = 0`) events was excused, so deleting every
+  later event and the head row of such a wallet verified clean. Migration 058
+  gives each existing pre-seq chain a head row (`last_seq = 0`) so real chains
+  keep verifying and appending. See `gateway/docs/schema-058-rollout.md` for the
+  compatibility release and for what this still does not detect.
+- MCP errors: when a local tool fails and its refund also fails, the audit
+  event now stores the stable `refund_failed` code. The refund store's and the
+  tool's own error text stay in the server log, because the wallet's key can
+  read its audit events. The upstream refund failure is logged too. Docs now
+  state that `error.data.upstream_result` is sent by `POST /mcp` and
+  `POST /mcp/messages` and omitted by the REST invoke route.
+- Tool registry (Preview): operators can declare `honors_idempotency_key` and
+  `status_endpoint` via `register_local` / `register_upstream`.
+  `honors_idempotency_key` is metadata only for now and does not change
+  dispatch, keying, or receipt ID behavior. A declared `status_endpoint`
+  with no registered lookup is inert.
 - Receipts: additive signed fields `permit_digest`, `approval_digest`,
   `counterparty`, `sequence` (per-permit, from 0 when a caller opts in; left
   unset otherwise), and `prev_receipt_digest` (omitted at sequence 0). Digests

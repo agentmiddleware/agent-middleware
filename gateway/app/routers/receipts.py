@@ -6,7 +6,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from app.core.auth import AuthContext, get_auth_context
-from app.core.config import public_api_origin
+from app.core.config import receipt_issuer
 from app.core.wallet_resolution import resolve_wallet_id
 from app.schemas.resolutions import (
     ResolutionListResponse,
@@ -360,7 +360,7 @@ async def get_portable_receipt(
 
     return PortableReceiptResponse(
         receipt_id=receipt.receipt_id,
-        issuer=public_api_origin(),
+        issuer=receipt_issuer(),
         kid=receipt.signature_key_id,
         canonicalization=RECEIPT_CANONICALIZATION,
         signing_input=signing_input,

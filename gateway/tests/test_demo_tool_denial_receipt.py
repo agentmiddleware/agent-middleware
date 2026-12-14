@@ -56,6 +56,36 @@ def standard_endpoint(demo_settings, monkeypatch):
     monkeypatch.setattr(demo_settings, "ENABLE_STANDARD_MCP_ENDPOINT", True)
 
 
+async def test_standard_intent_without_explicit_permit_precedes_demo_denial(
+    client, clean_database, demo_settings, echo_tools
+):
+    demo = await _demo_key(client)
+    assert demo["permit_id"]
+    before = await _financial_snapshot()
+    response = await client.post(
+        "/mcp",
+        json={
+            "jsonrpc": "2.0",
+            "id": "demo-intent",
+            "method": "tools/call",
+            "params": {"name": "partner.other", "arguments": {"message": "hello"}},
+        },
+        headers={
+            **STANDARD_MCP_HEADERS,
+            "X-API-Key": demo["api_key"],
+            "Idempotency-Key": "demo-intent",
+            "X-AMW-Intent": "requires-explicit-permit",
+        },
+    )
+    assert response.status_code == 200
+    error = response.json()["error"]
+    assert error["message"] == "intent_binding_mismatch"
+    assert "receipt" not in error["data"]
+    assert await _receipts() == []
+    assert await _financial_snapshot() == before
+    assert echo_tools == []
+
+
 async def _invoke(
     client: AsyncClient,
     demo: dict,

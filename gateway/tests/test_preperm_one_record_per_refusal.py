@@ -3,11 +3,10 @@
 Verifies the invariant that each refusal writes exactly one durable record:
 - Unattributable refusals (failed/missing auth, malformed requests, origin
   failures) write exactly one mcp.preperm_reject event and NO denial receipt.
-- Attributable refusals (authenticated caller with known wallet, e.g.
-  demo_tool_not_allowed, key_tool_not_allowed) write one denial receipt and
-  NO mcp.preperm_reject event when a permit is present, or one
-  mcp.preperm_reject event and NO receipt when no permit is present. A demo key
-  with its sign-up permit is attributable; a demo key with no permit is not.
+- A demo key with a verified sign-up permit gets a denial receipt and no
+  mcp.preperm_reject event. A demo key without one gets only the audit event.
+- The credential allowlist runs before permit inspection. A key_tool_not_allowed
+  refusal gets one event even if the caller also supplied an action permit.
 
 Each refusal is retried to prove the record is written per refusal, not once
 per request.
@@ -29,6 +28,7 @@ from sqlalchemy import func, select
 from app.core.config import get_settings
 from app.db.database import get_session_factory
 from app.db.models import (
+    APIKeyModel,
     ControlPlaneAuditEventModel,
     ReceiptModel,
 )
@@ -36,7 +36,14 @@ from app.main import app
 from app.schemas.billing import ServiceCategory
 from app.services.api_key_service import get_api_key_service
 from app.services.service_registry import get_service_registry
+from tests.test_action_invocation import (
+    action_runtime as _action_runtime,
+    assert_action_accounting,
+    invoke_action,
+)
 from tests.test_trust_helpers import provision_agent_wallet
+
+action_runtime = _action_runtime
 
 
 @pytest.fixture
@@ -345,6 +352,52 @@ async def test_attributable_key_tool_not_allowed_one_event_per_refusal(
             assert meta["reject_stage"] == "tool_allowlist"
     finally:
         get_service_registry().unregister_local(tool_name)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("surface", ["legacy", "rest", "standard"])
+async def test_key_allowlist_precedes_even_a_signed_action_permit(
+    action_runtime, monkeypatch, surface
+):
+    """Tightening the key after issuance cannot turn one denial into two records."""
+    _, wallets, permit_id, executor = action_runtime
+    wallet_id = wallets["agent_wallet_id"]
+    monkeypatch.setattr(get_settings(), "TRANSPARENCY_ENABLED", True)
+    async with get_session_factory()() as session:
+        key = await session.get(APIKeyModel, wallets["key_id"])
+        key.allowed_tools_json = json.dumps(["other.tool.only"])
+        await session.commit()
+
+    response = await invoke_action(action_runtime, surface, "blocked-by-key")
+    if surface == "rest":
+        assert response.status_code == 403
+        detail = response.json()["detail"]
+        assert detail["error"] == "key_tool_not_allowed"
+    else:
+        assert response.status_code == 200
+        error = response.json()["error"]
+        assert error["message"] == "key_tool_not_allowed"
+        detail = error.get("data") or {}
+    assert "receipt" not in detail
+    async with get_session_factory()() as session:
+        events = await session.execute(
+            select(ControlPlaneAuditEventModel).where(
+                ControlPlaneAuditEventModel.wallet_id == wallet_id,
+                ControlPlaneAuditEventModel.event.in_(
+                    ["mcp.invoke", "mcp.refusal", "mcp.preperm_reject"]
+                ),
+            )
+        )
+        [event] = events.scalars().all()
+        assert event.event == "mcp.preperm_reject"
+        assert event.error == "key_tool_not_allowed"
+        assert event.key_id == wallets["key_id"]
+        receipts = await session.execute(
+            select(ReceiptModel).where(ReceiptModel.permit_id == permit_id)
+        )
+        assert not receipts.scalars().all()
+    assert executor.dispatch_count == 0
+    await assert_action_accounting(action_runtime, expected=0)
 
 
 @pytest.mark.anyio

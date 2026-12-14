@@ -73,6 +73,7 @@ from .idempotency import (
     InvalidIdempotencyKeyError,
     decode_idempotency_key_header,
     get_idempotency_service,
+    is_releasable_denial,
     resolve_client_idempotency_key,
     validate_client_idempotency_key,
 )
@@ -164,6 +165,7 @@ from .signing import (
     RECEIPT_CANONICALIZATION,
     SigningKeyError,
     SigningKeyService,
+    SigningKeyUnavailableError,
     canonical_json,
     get_signing_key_service,
     sha256_hex,
@@ -257,6 +259,7 @@ __all__ = [
     "RECEIPT_CANONICALIZATION",
     "SigningKeyService",
     "SigningKeyError",
+    "SigningKeyUnavailableError",
     "get_signing_key_service",
     "canonical_json",
     "sha256_hex",
@@ -272,6 +275,7 @@ __all__ = [
     "InvalidIdempotencyKeyError",
     "decode_idempotency_key_header",
     "get_idempotency_service",
+    "is_releasable_denial",
     "resolve_client_idempotency_key",
     "validate_client_idempotency_key",
     # audit

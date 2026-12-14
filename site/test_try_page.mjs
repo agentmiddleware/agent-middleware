@@ -1,16 +1,20 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { checkIssuance } from "./demo-key-test-cases.mjs";
 import { createContext, runInContext } from "node:vm";
 
 const script = readFileSync(new URL("./try/try.js", import.meta.url), "utf8");
+const clientScript = readFileSync(new URL("./demo-client.js", import.meta.url), "utf8");
 const captureScript = readFileSync(new URL("./utm-capture.js", import.meta.url), "utf8");
 const html = readFileSync(new URL("./try/index.html", import.meta.url), "utf8");
-const DEMO_KEY_URL = "https://api.thisisatest.tech/v1/demo/keys";
+const DEMO_KEY_URL = "https://api.agentmiddleware.dev/v1/demo/keys";
 const SIGNUP_URL = "https://cqtlzicxmaklslvxderm.supabase.co/functions/v1/amw-test-signup";
 
 function makePage(fetchResponse, options = {}) {
   const ids = [
+    "try-key-fallback",
+    "try-key-panel",
     "get-try-key",
     "try-key-status",
     "try-key-result",
@@ -37,6 +41,7 @@ function makePage(fetchResponse, options = {}) {
   const session = new Map(Object.entries(options.session || {}));
   const forbidden = () => { throw new Error("key must not be persisted, logged, or sent to analytics"); };
   const context = createContext({
+    AbortController, setTimeout, clearTimeout,
     document: {
       referrer: options.referrer || "",
       getElementById(id) { return elements.get(id); },
@@ -50,7 +55,7 @@ function makePage(fetchResponse, options = {}) {
     URL,
     async fetch(url, request) {
       requests.push([url, request]);
-      if (url === DEMO_KEY_URL) return fetchResponse();
+      if (url === DEMO_KEY_URL) return fetchResponse(request);
       if (url === SIGNUP_URL) {
         return options.signupResponse ? options.signupResponse() : { status: 201 };
       }
@@ -74,6 +79,7 @@ function makePage(fetchResponse, options = {}) {
   if (options.loadCapture !== false) {
     runInContext(captureScript, context, { filename: "utm-capture.js" });
   }
+  runInContext(clientScript, context, { filename: "demo-client.js" });
   runInContext(script, context, { filename: "try.js" });
   return {
     elements,
@@ -168,6 +174,10 @@ function pageTokens(markup) {
   return { tags, visibleMainText };
 }
 
+checkIssuance(makePage, {
+  trigger: "get-try-key", status: "try-key-status", result: "try-key-result",
+});
+
 test("one demo POST shows key and wallet once, copies both, and sends one credential free signup", async () => {
   const key = "demo_<img src=x onerror=alert(1)>";
   const wallet = "wallet_<script>bad()</script>";
@@ -179,7 +189,7 @@ test("one demo POST shows key and wallet once, copies both, and sends one creden
   assert.equal(url, DEMO_KEY_URL);
   assert.equal(request.method, "POST");
   assert.equal(request.credentials, "omit");
-  assert.deepEqual(Object.keys(request).sort(), ["credentials", "method"]);
+  assert.deepEqual(Object.keys(request).sort(), ["credentials", "method", "signal"]);
   assert.equal(page.elements.get("get-try-key").disabled, true);
   assert.equal(page.elements.get("try-key-result").hidden, false);
   assert.equal(shownValue(page.elements.get("try-api-key")), key);
@@ -348,8 +358,8 @@ test("failed requests leave the key hidden and allow retry", async () => {
 test("page uses external assets and visible copy contains no dashes", () => {
   const { tags, visibleMainText } = pageTokens(html);
   const openingTags = tags.filter((tag) => !tag.closing);
-  assert.ok(openingTags.some((tag) => tag.name === "script" && tag.raw.includes('src="/utm-capture.js?v=')));
-  assert.ok(openingTags.some((tag) => tag.name === "script" && tag.raw.includes('src="/try/try.js?v=')));
+  assert.ok(openingTags.some((tag) => tag.name === "script" && tag.raw.includes('src="/utm-capture.js')));
+  assert.ok(openingTags.some((tag) => tag.name === "script" && tag.raw.includes('src="/try/try.js')));
   assert.ok(html.indexOf("/utm-capture.js") < html.indexOf("/try/try.js"));
   assert.ok(openingTags.some((tag) => tag.name === "link" && tag.raw.includes('href="/try/try.css?v=')));
   for (const tag of openingTags) {

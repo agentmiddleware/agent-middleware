@@ -94,8 +94,9 @@ include = [
     "pyproject.toml",
 ]
 exclude = [
-    # Repository-only test: its vectors live outside this source distribution.
+    # These tests use vectors that live outside the source distribution.
     "tests/test_receipt_vectors.py",
+    "tests/test_spec_vectors.py",
     "tests/test_request_key.py",
     "tests/test_call.py",
 ]

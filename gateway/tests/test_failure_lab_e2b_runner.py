@@ -1,0 +1,78 @@
+"""Exercise the runner and its exit codes without starting a lab or sandbox."""
+
+import json
+import runpy
+import subprocess
+from pathlib import Path
+
+import pytest
+
+RUNNER = Path(__file__).resolve().parents[2] / "scripts/e2b/run_failure_tests"
+
+
+@pytest.fixture
+def dry_run(monkeypatch, capsys):
+    runner = runpy.run_path(str(RUNNER))
+    monkeypatch.delenv("E2B_API_KEY", raising=False)
+    monkeypatch.setitem(
+        runner["main"].__globals__, "_install_signal_handlers", lambda: None
+    )
+
+    def invoke(test_id, document, returncode):
+        def replay(command, **kwargs):
+            assert command[command.index("--test") + 1] == test_id
+            return subprocess.CompletedProcess(
+                command, returncode, json.dumps(document), ""
+            )
+
+        monkeypatch.setattr(subprocess, "run", replay)
+        code = runner["main"](["--dry-run", "--test", test_id])
+        output = capsys.readouterr().out
+        row = next(line for line in output.splitlines() if line.startswith(test_id))
+        return code, row.split()[2:5], output
+
+    return invoke
+
+
+@pytest.mark.parametrize(
+    ("test_id", "explanation"),
+    [("T04", "same key safe to retry"), ("T06", "second charge")],
+)
+def test_expected_failure_is_visible_even_when_runner_passes(
+    dry_run, test_id, explanation
+):
+    row = {"test_id": test_id, "verdict": "FAIL", "matches_expectation": True}
+    code, fields, output = dry_run(test_id, {"scenarios": [row], "exit_status": 0}, 0)
+    assert code == 0
+    assert fields == ["FAIL", "yes", "PASS"]
+    assert explanation in output
+    assert "0 PASS, 1 FAIL" in output
+    assert "1 passed, 0 failed" in output
+
+
+@pytest.mark.parametrize(("test_id", "verdict"), [("T03", "FAIL"), ("T06", "PASS")])
+@pytest.mark.parametrize("returncode", [0, 1])
+def test_divergence_keeps_verdict_and_fails_runner(
+    dry_run, test_id, verdict, returncode
+):
+    row = {"test_id": test_id, "verdict": verdict, "matches_expectation": False}
+    code, fields, output = dry_run(
+        test_id, {"scenarios": [row], "exit_status": 1}, returncode
+    )
+    assert code == 1
+    assert fields == [verdict, "no", "FAIL"]
+    assert "0 passed, 1 failed" in output
+    assert "second charge" not in output
+
+
+def test_failed_process_cannot_turn_a_matching_report_into_a_pass(dry_run):
+    row = {"test_id": "T03", "verdict": "PASS", "matches_expectation": True}
+    code, fields, _ = dry_run("T03", {"scenarios": [row], "exit_status": 0}, 1)
+    assert code == 1
+    assert fields == ["PASS", "yes", "FAIL"]
+
+
+def test_missing_report_has_no_observed_verdict(dry_run):
+    code, fields, _ = dry_run("T03", {}, 0)
+    assert code == 1
+    assert fields == ["unavailable", "unknown", "FAIL"]

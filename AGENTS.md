@@ -67,3 +67,12 @@ uv build sdk/python --out-dir /tmp/amw-build
 - The main ruleset requires linear history, resolved review threads, a passing `CI result`, and `gitleaks`. [Main ruleset](gateway/docs/PROOF_MATRIX.md)
 - Confirm a single Alembic head with `alembic heads` before migration work. [Partner runbook](gateway/docs/partner-first-tool-runbook.md)
 - Add or update tests for behavior changes. [Pull request template](.github/PULL_REQUEST_TEMPLATE.md)
+
+## Correction loop
+
+A correction that reviewers give more than once becomes a check. See [docs/correction-loop/README.md](docs/correction-loop/README.md).
+
+- Before you open a pull request, run `python3 scripts/correction_loop/checks.py --base origin/main`. Each finding says how to fix its cause. Fix the cause; do not silence the check or move the text.
+- After you commit, run the changed code or its tests with `python3 scripts/correction_loop/evidence.py -- <command>` and paste the block under Validation in the pull request.
+- Before you change a route, find its row in the [feature map](docs/correction-loop/feature-map.md). After the change, regenerate the map with `python3 scripts/correction_loop/feature_map.py`.
+- When a reviewer corrects you, record it with `python3 scripts/correction_loop/corrections.py add`.

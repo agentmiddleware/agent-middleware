@@ -150,7 +150,7 @@ def generate_manifest(
     Returns:
         The tools.json manifest
     """
-    url = f"{api_url}/mcp/tools.json"
+    url = f"{api_url.rstrip('/')}/mcp/tools.json"
     if category:
         url = f"{url}?{urlencode({'category': category})}"
 
@@ -231,9 +231,11 @@ def generate_standalone_server(
 def list_tools(
     api_url: str = DEFAULT_API_URL,
     category: str | None = None,
+    *,
+    api_key: str | None = None,
 ) -> None:
     """List all available MCP tools."""
-    manifest = generate_manifest(api_url=api_url, category=category)
+    manifest = generate_manifest(api_url=api_url, category=category, api_key=api_key)
     tools = manifest.get("tools", [])
 
     print()
@@ -341,6 +343,7 @@ async def serve_async(
         def model_dump_one_level(self) -> dict[str, Any]:
             return {"arguments": dict(self.model_extra or {})}
 
+    api_url = api_url.rstrip("/")
     manifest = generate_manifest(api_url=api_url, api_key=os.getenv("B2A_API_KEY"))
     tools = manifest.get("tools", [])
 
@@ -553,11 +556,19 @@ def main() -> None:
 
     args = parser.parse_args()
 
+    # The read-only CLI commands used to be anonymous. Never attach an
+    # ambient wallet key to a different endpoint selected for inspection.
+    catalog_key = None
+    if args.command in {"list", "generate"} and args.api_url.rstrip("/") == DEFAULT_API_URL.rstrip(
+        "/"
+    ):
+        catalog_key = os.getenv("B2A_API_KEY")
     if args.command == "generate":
         manifest = generate_manifest(
             output_path=args.output,
             api_url=args.api_url,
             category=args.category,
+            api_key=catalog_key,
         )
         print(f"Generated manifest with {len(manifest.get('tools', []))} tools")
 
@@ -572,7 +583,7 @@ def main() -> None:
             parser.error(str(exc))
 
     elif args.command == "list":
-        list_tools(api_url=args.api_url, category=args.category)
+        list_tools(api_url=args.api_url, category=args.category, api_key=catalog_key)
 
     elif args.command == "serve":
         serve(

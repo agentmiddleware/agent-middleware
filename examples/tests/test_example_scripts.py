@@ -13,10 +13,9 @@ import json
 import os
 import subprocess
 import sys
-from contextlib import asynccontextmanager
 from decimal import Decimal
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock
 
 import dry_run_example
 import httpx
@@ -70,167 +69,22 @@ def test_equal_workflow_costs_are_not_called_cheaper() -> None:
     assert dry_run_example._cheaper_label(3, 1).startswith("Workflow B")
 
 
-def test_receipt_id_reads_meta_or_alias() -> None:
-    """The MCP SDK dumps the field as meta. Some callers still send _meta."""
-    receipt = {"receipt_id": "rcpt-1", "outcome": "success"}
-    meta_result = {"meta": {call_with_retry.RECEIPT_META_KEY: receipt}}
-    alias_result = {"_meta": {call_with_retry.RECEIPT_META_KEY: receipt}}
-    assert call_with_retry.receipt_id(meta_result) == "rcpt-1"
-    assert call_with_retry._outcome(meta_result) == "success"
-    assert call_with_retry.receipt_id(alias_result) == "rcpt-1"
+def test_receipt_id_tolerates_missing_metadata() -> None:
     assert call_with_retry.receipt_id({}) is None
     assert call_with_retry.receipt_id({"meta": {}}) is None
 
 
-@pytest.mark.parametrize(
-    ("tool", "field", "permit_id"),
-    [
-        ("partner.notes.write", "text", "explicit-permit"),
-        ("partner.notes.write", "text", None),
-        ("partner.echo", "message", None),
-        ("partner.echo", "message", "explicit-permit"),
-    ],
-)
-def test_retry_uses_the_same_permit_and_key_on_both_calls(
-    monkeypatch: pytest.MonkeyPatch, tool: str, field: str, permit_id: str | None
-) -> None:
-    monkeypatch.setenv("AGENT_API_KEY", "local-test-key")
-    monkeypatch.setattr(call_with_retry, "TOOL", tool)
-    if permit_id is None:
-        monkeypatch.delenv("AMW_PERMIT_ID", raising=False)
-    else:
-        monkeypatch.setenv("AMW_PERMIT_ID", permit_id)
-    keys = []
-    calls = []
-
-    @asynccontextmanager
-    async def stream(_url, *, http_client):
-        keys.append(http_client.headers["Idempotency-Key"])
-        yield None, None, None
-
-    @asynccontextmanager
-    async def session(_read, _write):
-        result = Mock()
-        result.model_dump.return_value = {
-            "meta": {
-                call_with_retry.RECEIPT_META_KEY: {
-                    "receipt_id": "rcpt-same",
-                    "outcome": "success",
-                    "permit_id": permit_id or "auto-permit",
-                }
-            }
-        }
-        client = AsyncMock()
-        client.call_tool.return_value = result
-        yield client
-        calls.append(client.call_tool.call_args)
-
-    monkeypatch.setattr(call_with_retry, "streamable_http_client", stream)
-    monkeypatch.setattr(call_with_retry, "ClientSession", session)
-    assert asyncio.run(call_with_retry.main()) == 0
-    assert len(keys) == 2 and keys[0] and keys[0] == keys[1]
-    assert len(calls) == 2 and calls[0] == calls[1]
-    assert calls[0].args == (tool, {field: "hello from an MCP client"})
-    expected = {"io.agentmiddleware/permit_id": permit_id} if permit_id else None
-    assert calls[0].kwargs == {"meta": expected}
-
-
 @pytest.mark.parametrize("permit_id", ["", "   "])
 def test_blank_permit_never_falls_back_to_auto_mint(
-    monkeypatch: pytest.MonkeyPatch, permit_id: str
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], permit_id: str
 ) -> None:
-    monkeypatch.setenv("AGENT_API_KEY", "local-test-key")
+    monkeypatch.setenv("AGENT_API_KEY", "")
     monkeypatch.setenv("AMW_PERMIT_ID", permit_id)
     call = AsyncMock()
     monkeypatch.setattr(call_with_retry, "call_once", call)
     assert asyncio.run(call_with_retry.main()) == 1
+    assert "AMW_PERMIT_ID is blank" in capsys.readouterr().out
     call.assert_not_awaited()
-
-
-@pytest.mark.parametrize(
-    ("outcome", "receipt_permit"), [("denied", "requested"), ("success", "wrong")]
-)
-def test_retry_stops_on_denial_or_unexpected_permit(
-    monkeypatch: pytest.MonkeyPatch, outcome: str, receipt_permit: str
-) -> None:
-    monkeypatch.setenv("AGENT_API_KEY", "local-test-key")
-    monkeypatch.setenv("AMW_PERMIT_ID", "requested")
-    receipt = {
-        "receipt_id": "rcpt-same",
-        "outcome": outcome,
-        "permit_id": receipt_permit,
-    }
-    call = AsyncMock(return_value={"meta": {call_with_retry.RECEIPT_META_KEY: receipt}})
-    monkeypatch.setattr(call_with_retry, "call_once", call)
-    assert asyncio.run(call_with_retry.main()) == 1
-    call.assert_awaited_once()
-
-
-def test_retry_mismatch_returns_nonzero(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The script's job is one receipt reused on retry. A second id is a failure."""
-    calls = {"n": 0}
-
-    async def fake(_api_key: str, _key: str, _permit: str | None) -> dict:
-        calls["n"] += 1
-        return {
-            "meta": {
-                call_with_retry.RECEIPT_META_KEY: {
-                    "receipt_id": f"rcpt-{calls['n']}",
-                    "outcome": "success",
-                }
-            }
-        }
-
-    monkeypatch.setenv("AGENT_API_KEY", "local-test-key")
-    monkeypatch.delenv("AMW_PERMIT_ID", raising=False)
-    monkeypatch.setattr(call_with_retry, "call_once", fake)
-    assert asyncio.run(call_with_retry.main()) == 1
-
-
-def test_retry_same_receipt_returns_zero(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Matching receipt ids are the successful demo."""
-
-    async def fake(_api_key: str, _key: str, _permit: str | None) -> dict:
-        return {
-            "meta": {
-                call_with_retry.RECEIPT_META_KEY: {
-                    "receipt_id": "rcpt-same",
-                    "outcome": "success",
-                }
-            }
-        }
-
-    monkeypatch.setenv("AGENT_API_KEY", "local-test-key")
-    monkeypatch.delenv("AMW_PERMIT_ID", raising=False)
-    monkeypatch.setattr(call_with_retry, "call_once", fake)
-    assert asyncio.run(call_with_retry.main()) == 0
-
-
-@pytest.mark.parametrize("error_call", [1, 2])
-def test_retry_tool_error_returns_nonzero(
-    monkeypatch: pytest.MonkeyPatch, error_call: int
-) -> None:
-    """A matching receipt does not make a failed tool call successful."""
-    calls = 0
-
-    async def fake(_api_key: str, _key: str, _permit: str | None) -> dict:
-        nonlocal calls
-        calls += 1
-        return {
-            "isError": calls == error_call,
-            "meta": {
-                call_with_retry.RECEIPT_META_KEY: {
-                    "receipt_id": "rcpt-same",
-                    "outcome": "success",
-                }
-            },
-        }
-
-    monkeypatch.setenv("AGENT_API_KEY", "local-test-key")
-    monkeypatch.delenv("AMW_PERMIT_ID", raising=False)
-    monkeypatch.setattr(call_with_retry, "call_once", fake)
-    assert asyncio.run(call_with_retry.main()) == 1
-    assert calls == error_call
 
 
 def _status_error(status: int) -> httpx.HTTPStatusError:

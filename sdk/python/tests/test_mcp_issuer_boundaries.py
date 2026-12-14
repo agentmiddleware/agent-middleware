@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+
 import httpx
 import pytest
 
@@ -71,3 +73,32 @@ def test_list_tools_uses_real_line_breaks(monkeypatch, capsys):
     assert "\\n" not in output
     assert "Available MCP Tools (1)" in output.splitlines()
     assert "  partner.search" in output.splitlines()
+
+
+@pytest.mark.parametrize("command", ["list", "generate"])
+@pytest.mark.parametrize("other_gateway", [True, False])
+def test_discovery_cli_sends_wallet_key_only_to_configured_gateway(
+    monkeypatch, capsys, command, other_gateway
+):
+    configured = "https://configured.invalid"
+    target = "https://other.invalid" if other_gateway else configured
+    monkeypatch.setattr(mcp, "DEFAULT_API_URL", configured + "/")
+    monkeypatch.setenv("B2A_API_KEY", "test-wallet-credential")
+    argv = ["mcp", command]
+    if other_gateway:
+        argv.extend(["--api-url", target])
+    monkeypatch.setattr(sys, "argv", argv)
+    calls = []
+
+    def get(url, **options):
+        calls.append((url, options))
+        return httpx.Response(200, json={"tools": []}, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(mcp.httpx, "get", get)
+    mcp.main()
+    ((url, options),) = calls
+    assert url == f"{target}/mcp/tools.json"
+    assert options["follow_redirects"] is False
+    assert options["headers"] == ({} if other_gateway else {"X-API-Key": "test-wallet-credential"})
+    output = capsys.readouterr()
+    assert "test-wallet-credential" not in output.out + output.err

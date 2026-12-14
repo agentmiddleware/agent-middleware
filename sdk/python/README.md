@@ -51,6 +51,10 @@ it with the tool's arguments directly, for example `{"text": "hi"}` for
 validates them. Set `B2A_API_URL` to a trusted gateway (HTTPS outside local
 development). The bridge sends your wallet-scoped `B2A_API_KEY` to that
 gateway for both catalog discovery and invocation. It never follows redirects.
+The `list` and `generate` commands also use this key for the configured gateway.
+When you override `--api-url` to inspect a different gateway these two commands
+remain anonymous. Set both environment variables to select another wallet
+and gateway together.
 
 Ordinary callers need an issued permit by default. Pass the permit ID and
 a stable request key through the MCP client's request metadata. For example,
@@ -70,7 +74,9 @@ result = await session.call_tool(
 The bridge forwards the permit in `params._meta` and the key verbatim in
 `Idempotency-Key`. Both stay separate from the tool arguments. Use printable
 ASCII without leading or trailing whitespace for the key. A missing key on
-an explicit permit, or a blank or malformed permit, stops the request locally.
+an explicit permit, or a blank or non-string permit received by the bridge,
+stops the request locally. Supply a nonempty string. Some clients omit null
+metadata entirely, which the gateway sees as a missing permit.
 Reuse the same key, permit and arguments to retrieve a completed call's receipt
 without dispatching again. See the [quickstart](../../QUICKSTART.md) for issuance.
 

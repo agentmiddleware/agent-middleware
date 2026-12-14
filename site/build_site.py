@@ -136,6 +136,8 @@ COPY_ASSETS = (
     "demo-key",
     "try",
     "favicon.svg",
+    "e2b-startups-badge-outline.svg",
+    "e2b-startups-badge-outline-white.svg",
     "social-card.png",
     "proof",
     "robots.txt",

@@ -289,7 +289,7 @@ async def test_pending_retry_backs_off_without_extending_wait_or_releasing_owner
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("finish", ["complete", "abandon", "replace"])
+@pytest.mark.parametrize("finish", ["complete", "abandon", "replace", "reclaim"])
 async def test_pending_retry_rereads_the_durable_result_after_backoff(
     clean_database, monkeypatch, finish
 ):
@@ -302,16 +302,24 @@ async def test_pending_retry_rereads_the_durable_result_after_backoff(
     )
     payload = {"amount": 1}
     owner = await service.begin_with_record(**key, request_payload=payload)
+    expected_owner = owner
     delays = []
 
     async def sleep(delay):
+        nonlocal expected_owner
         delays.append(delay)
         if len(delays) != 3:
             return
-        if finish == "complete":
+        if finish == "reclaim":
+            assert await service.abandon(**key, expected_record_id=owner.record_id)
+            expected_owner = await service.begin_with_record(
+                **key, request_payload=payload
+            )
+            assert expected_owner.record_id != owner.record_id
+        if finish in {"complete", "reclaim"}:
             await service.complete(
                 **key,
-                expected_record_id=owner.record_id,
+                expected_record_id=expected_owner.record_id,
                 response_reference=wallet.wallet_id,
                 response_json={"wallet_id": wallet.wallet_id},
             )
@@ -327,9 +335,10 @@ async def test_pending_retry_rereads_the_durable_result_after_backoff(
     waiting = service.begin_with_record(
         **key, request_payload=payload, wait_timeout_seconds=1.0
     )
-    if finish == "complete":
+    if finish in {"complete", "reclaim"}:
         result = await waiting
-        assert result.record_id == owner.record_id
+        assert result.record_id == expected_owner.record_id
+        assert result.request_hash == expected_owner.request_hash
         assert result.replay is not None
         assert result.replay.response_json == {"wallet_id": wallet.wallet_id}
     elif finish == "abandon":

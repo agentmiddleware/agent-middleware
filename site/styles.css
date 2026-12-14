@@ -1551,6 +1551,10 @@ main,
   margin-top: 3rem;
 }
 
+.demo-key-next p code {
+  overflow-wrap: anywhere;
+}
+
 .demo-key-next pre {
   max-width: 100%;
   overflow-x: auto;
@@ -1649,6 +1653,7 @@ main,
 .footer-directory a {
   color: var(--text);
   width: fit-content;
+  overflow-wrap: anywhere;
 }
 
 .footer-directory a:hover {

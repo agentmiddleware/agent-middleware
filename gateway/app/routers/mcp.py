@@ -1676,11 +1676,19 @@ async def _action_request_denial_receipt(
         or model.subject_key_id != auth.key_id
         or model.issuer_wallet_id != wallet_id
         or model.action_contract_version is not None
-        or json.loads(model.allowed_tools_json) != [DEMO_TOOL]
         or model.status == "revoked"
         or model.revoked_at is not None
     ):
         return None
+    if demo_issue_denial:
+        # Invalid stored scope cannot establish sign-up authority. Preserve
+        # the original refusal without signing a receipt against that row.
+        try:
+            allowed_tools = json.loads(model.allowed_tools_json)
+        except (TypeError, ValueError, RecursionError):
+            return None
+        if allowed_tools != [DEMO_TOOL]:
+            return None
     try:
         if not await get_permit_service().verify_signature(model):
             return None

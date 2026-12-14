@@ -450,7 +450,10 @@ async def test_pipeline_denial_uses_callers_signup_permit(
 
 
 @pytest.mark.parametrize("surface", SURFACES)
-@pytest.mark.parametrize("invalidity", ["revoked", "signature"])
+@pytest.mark.parametrize(
+    "invalidity",
+    ["revoked", "signature", "truncated", "empty", "null", "object", "scalar", "deep"],
+)
 async def test_ineligible_signup_authority_does_not_produce_receipt(
     client, clean_database, demo_settings, echo_tools, surface, invalidity
 ):
@@ -466,8 +469,19 @@ async def test_ineligible_signup_authority_does_not_produce_receipt(
         async with get_session_factory()() as session:
             permit = await session.get(PermitModel, demo["permit_id"])
             assert permit is not None
-            # Fault injection into a real product-issued signature.
-            permit.signature = permit.signature[::-1]
+            # Corrupt the product-issued permit after signing. The allowlist
+            # column is non-nullable, but can contain empty text or JSON null.
+            if invalidity == "signature":
+                permit.signature = permit.signature[::-1]
+            else:
+                permit.allowed_tools_json = {
+                    "truncated": permit.allowed_tools_json[:-1],
+                    "empty": "",
+                    "null": "null",
+                    "object": "{}",
+                    "scalar": json.dumps("partner.echo"),
+                    "deep": "[" * 4000 + "]" * 4000,
+                }[invalidity]
             await session.commit()
     before = await _financial_snapshot()
     body = _denial(await _invoke(client, demo, surface), surface)

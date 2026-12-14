@@ -182,7 +182,8 @@ WORKAROUND = re.compile(
 FENCE_LINE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 # A browser ends a comment at --!> as well as at -->.
 HTML_COMMENT = re.compile(r"<!--.*?--!?>", re.DOTALL)
-INLINE_CODE = re.compile(r"`[^`\r\n]*`")
+MARKUP = re.compile(r"`[^`\r\n]*`|<!--")
+COMMENT_END = re.compile(r"--!?>")
 # A line of Markdown ends at a line feed, a carriage return, or the two together.
 # str.splitlines() also breaks at form feeds and other separators, which do not
 # end a line on GitHub.
@@ -486,6 +487,9 @@ TREE_SCANNERS: dict[str, Callable[[Path, list[str]], list[Finding]]] = {
 
 
 def git(root: Path, *args: str) -> str:
+    # Signature diagnostics precede the format string when log.showSignature is on.
+    if args[0] == "log":
+        args = ("log", "--no-show-signature", *args[1:])
     return subprocess.run(
         ["git", "-C", str(root), *args], capture_output=True, check=True, text=True
     ).stdout
@@ -551,31 +555,46 @@ def scan_commit_sign_off(commits: list[Commit]) -> list[Finding]:
     return findings
 
 
-def fenced(text: str, start: int = 0) -> Iterable[tuple[str, bool]]:
-    """Yield each line from `start` on and whether it belongs to a code fence.
+def markdown_lines(text: str, start: int = 0) -> Iterable[tuple[str, bool, bool]]:
+    """Yield each original line, whether fenced, and whether it starts in a comment.
 
-    The two fence lines belong to the fence. A fence that is never closed runs to the
-    end of the text, as it does when the text is rendered.
+    A template can quote an unmatched fence. Captured output can quote an
+    unclosed comment. Whichever opens first owns the text until it closes.
     """
+    comment = False
     fence = ""
     for found in LINE.finditer(text, start):
         line = found.group()
         marker = FENCE_LINE.match(line)
-        if not fence:
-            # Backticks after an opening run of backticks make the line inline code.
-            opens = marker and not (
-                "`" in marker.group(2) and marker.group(1)[0] == "`"
-            )
-            fence = marker.group(1) if opens else ""
-            yield line, bool(fence)
+        if fence:
+            yield line, True, False
+            if marker:
+                run, rest = marker.groups()
+                closes = run[0] == fence[0] and len(run) >= len(fence)
+                if closes and not rest.strip(" \t\r\n"):
+                    fence = ""
             continue
-        yield line, True
-        if marker:
-            run, rest = marker.groups()
-            # Only spaces and tabs may follow the run that closes a fence.
-            closes = run[0] == fence[0] and len(run) >= len(fence)
-            if closes and not rest.strip(" \t\r\n"):
-                fence = ""
+        # Backticks after an opening run of backticks make the line inline code.
+        if (
+            not comment
+            and marker
+            and not (marker.group(1)[0] == "`" and "`" in marker.group(2))
+        ):
+            fence = marker.group(1)
+            yield line, True, False
+            continue
+        yield line, False, comment
+        pos = 0
+        while token := (COMMENT_END if comment else MARKUP).search(line, pos):
+            pos = token.end()
+            if comment or token.group() == "<!--":
+                comment = not comment
+
+
+def fenced(text: str, start: int = 0) -> Iterable[tuple[str, bool]]:
+    """Fence delimiters belong to the fence, as do lines up to its closer."""
+    for line, inside, _ in markdown_lines(text, start):
+        yield line, inside
 
 
 def validation_section(body: str) -> str:
@@ -590,21 +609,10 @@ def validation_section(body: str) -> str:
         r" {0,3}(#{1,3})[ \t]*(?:Validation|Verification|How verified|Test plan|Tests)\b",
         re.IGNORECASE,
     )
-    lines = list(fenced(body))
-    # Fenced lines and inline code can hold the opener of a comment without opening one.
-    markup = "".join(
-        " " * len(line)
-        if in_fence
-        else INLINE_CODE.sub(lambda code: " " * len(code.group()), line)
-        for line, in_fence in lines
-    )
-    hidden = [comment.span() for comment in HTML_COMMENT.finditer(markup)]
     closing: re.Pattern[str] | None = None
     kept: list[str] = []
-    position = 0
-    for line, in_fence in lines:
-        quoted = in_fence or any(start < position < end for start, end in hidden)
-        position += len(line)
+    for line, in_fence, in_comment in markdown_lines(body):
+        quoted = in_fence or in_comment
         if closing is None:
             match = None if quoted else heading.match(line)
             if match:
@@ -624,7 +632,11 @@ def evidence_blocks(section: str) -> list[tuple[str, str, str]]:
     output. A marker inside a fence is an example or captured output, and one that
     shares its line with other text is a mention. Neither is a run.
     """
-    found = (EVIDENCE.match(line) for line, in_fence in fenced(section) if not in_fence)
+    found = (
+        EVIDENCE.match(line)
+        for line, in_fence, in_comment in markdown_lines(section)
+        if not in_fence and not in_comment
+    )
     return [marker.groups(default="") for marker in found if marker]
 
 
@@ -702,11 +714,21 @@ def renames_since_baseline(root: Path) -> dict[str, str]:
         commit = git(root, "log", "-1", "--format=%H", "--", BASELINE_PATH).strip()
         if not commit:
             return {}
-        out = git(root, "diff", "--name-status", "-M", "-z", "--diff-filter=R", commit)
+        # A staged forwarding page at the original path would hide a committed
+        # rename in an endpoint diff. Follow each subsequent move in order.
+        moved: dict[str, str] = {}
+        for revisions in ((commit, "HEAD"), ("--cached", "HEAD"), ()):
+            out = git(
+                root, "diff", "--name-status", "-M", "-z", "--diff-filter=R", *revisions
+            )
+            fields = out.rstrip("\0").split("\0")
+            for i in range(0, len(fields) - 2, 3):
+                old, new = fields[i + 1 : i + 3]
+                if old not in moved.values():
+                    moved[new] = moved.pop(old, old)
+        return moved
     except (OSError, subprocess.CalledProcessError):
         return {}
-    fields = [field for field in out.split("\0") if field]
-    return {fields[i + 2]: fields[i + 1] for i in range(0, len(fields) - 2, 3)}
 
 
 def follow_renames(allowed: dict[str, int], renamed: dict[str, str]) -> dict[str, int]:

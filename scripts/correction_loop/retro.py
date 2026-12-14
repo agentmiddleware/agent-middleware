@@ -169,7 +169,7 @@ def main_commits(root: Path, branch: str) -> list[dict]:
 
 def merged_entry(root: Path, commit: dict, prs: dict[int, dict]) -> dict:
     pr = prs.get(commit["pr"] or -1)
-    return {
+    entry = {
         "kind": "merged",
         "pr": commit["pr"],
         "sha": commit["sha"],
@@ -182,6 +182,17 @@ def merged_entry(root: Path, commit: dict, prs: dict[int, dict]) -> dict:
         if pr
         else "unknown",
     }
+    if pr and entry["evidence"] == "evidence-block":
+        # Squash merges replace the PR commits. Older caches only contain the
+        # original head, so use all available PR ids, never the squash SHA.
+        shas = [
+            node["commit"]["oid"]
+            for source in ("declared", "commits")
+            for node in pr.get(source, {}).get("nodes", [])
+            if node["commit"].get("oid")
+        ]
+        entry["evidence_problems"] = len(checks.scan_pr_evidence(pr["body"], shas))
+    return entry
 
 
 def open_entry(root: Path, pr: dict, branch: str) -> dict | None:
@@ -222,21 +233,21 @@ def fetch_heads(root: Path, shas: list[str]) -> None:
         for sha in shas
         if git_bytes(root, "cat-file", "-e", f"{sha}^{{commit}}") is None
     ]
-    for start in range(0, len(missing), 20):
-        subprocess.run(
-            [
-                "git",
-                "-C",
-                str(root),
-                "fetch",
-                "--quiet",
-                "--no-tags",
-                "origin",
-                *missing[start : start + 20],
-            ],
+
+    def fetch(batch: list[str]) -> bool:
+        result = subprocess.run(
+            ["git", "-C", str(root), "fetch", "--quiet", "--no-tags", "origin", *batch],
             capture_output=True,
             check=False,
         )
+        return result.returncode == 0
+
+    for start in range(0, len(missing), 20):
+        batch = missing[start : start + 20]
+        if not fetch(batch) and len(batch) > 1:
+            for sha in batch:
+                if git_bytes(root, "cat-file", "-e", f"{sha}^{{commit}}") is None:
+                    fetch([sha])
 
 
 def reported(entry: dict, rule_id: str) -> bool:
@@ -280,10 +291,9 @@ def render(
         "",
         (
             "A tree rule reports a change when a file it touched holds more occurrences after the "
-            "change than before. AMW004 reports a commit with no sign off. AMW005 did not exist when "
-            "this work merged, so the column counts pull requests that attached no run output of any "
-            "kind. An open pull request that carries an evidence block is checked as the rule checks "
-            "it. Dependabot pull requests are not checked, as in the workflow."
+            "change than before. AMW004 reports a commit with no sign off. AMW005 checks evidence "
+            "blocks against the original pull request commits. For older work without a marker "
+            "it counts missing run output. Dependabot pull requests are excluded."
         ),
         "",
         "## Merged work",

@@ -120,7 +120,7 @@
       "gateway/docs/awi-adoption-guide.md": 10,
       "gateway/docs/constant-test-loop.md": 6,
       "gateway/docs/denial-details.md": 5,
-      "gateway/docs/failure-lab-suite.md": 25,
+      "gateway/docs/failure-lab-suite.md": 24,
       "gateway/docs/failure-semantics.md": 31,
       "gateway/docs/golden-path.md": 1,
       "gateway/docs/human-approval-gate.md": 7,
@@ -166,7 +166,7 @@
       "sdk/python/src/b2a_sdk/receipt_verifier.py": 1,
       "sdk/python/src/b2a_sdk/verify_cli.py": 1,
       "sdk/python/src/b2a_sdk/x402.py": 4,
-      "site/README.md": 51,
+      "site/README.md": 48,
       "site/fonts/OFL.txt": 2,
       "site/fonts/README.md": 1,
       "spec/remote-effect-replay.md": 33
@@ -327,7 +327,7 @@
     }
   },
   "totals": {
-    "AMW001": 1016,
+    "AMW001": 1012,
     "AMW002": 0,
     "AMW003": 413
   }

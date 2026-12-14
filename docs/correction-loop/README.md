@@ -32,13 +32,15 @@ The scripts are in `scripts/correction_loop/`. They use the Python standard libr
 
 ## Commands
 
+The weekly review and sync apply current patterns to unclassified manual entries. Assigned patterns stay unchanged.
+
 Record a correction when it is given:
 
 ```bash
 python3 scripts/correction_loop/corrections.py add --agent claude --pr 123 --wrong "Used an em dash in the README" --correction "Rewrite the sentence so it needs no dash"
 ```
 
-Rebuild the log from GitHub review history and take a metrics snapshot. This needs the GitHub CLI signed in with read access. The written rules and the counts from git are read from `--branch`, `origin/main` by default:
+Rebuild the log from GitHub review history and take a metrics snapshot. Live sync follows each pull request’s commit, review, thread and status cursors. An incomplete page stops the sync before it replaces the log. Cached input reflects what the original fetch saved. This needs the GitHub CLI signed in with read access. The written rules and the counts from git are read from `--branch`, `origin/main` by default:
 
 ```bash
 python3 scripts/correction_loop/corrections.py sync
@@ -94,7 +96,7 @@ python3 -m unittest discover -s scripts/correction_loop -p 'test_*.py'
 | AMW004 `commit-sign-off` | A commit in the pull request with no `Signed-off-by` trailer, read the way git reads trailers: from the last paragraph of the message | Corrected on 7 pull requests. 98 of 327 commits on main have no sign off trailer |
 | AMW005 `pr-evidence` | A pull request whose Validation section has no evidence block for one of its commits | Of 347 pull requests not opened by Dependabot, 235 described their tests in prose only, 104 had no Validation section, and 8 attached output |
 
-AMW005 looks for the Validation heading and the evidence marker outside code fences. A heading or a marker inside a fence is an example or captured output. A line that starts with backticks and has more backticks after them is inline code, not a fence. `evidence.py` prints the marker on its own line, above the fence that holds the output. A marker that shares its line with other text, as in a sentence or in inline code, is a mention, not a run.
+AMW005 reads a Validation heading and a standalone evidence marker outside code fences and surrounding template comments. The retrospective checks markers against the original pull request commits even after a squash merge. For older work without a marker, it uses the presence of fenced output as an approximation. A heading or a marker inside a fence is an example or captured output. A line that starts with backticks and has more backticks after them is inline code, not a fence. `evidence.py` prints the marker on its own line, above the fence that holds the output. A marker that shares its line with other text, as in a sentence or in inline code, is a mention, not a run.
 
 Each rule prints what is wrong and how to fix the cause. For example:
 
@@ -173,4 +175,4 @@ The log is built from this repository's public pull requests: `REVIEW: FAIL` and
 - The feature map is as current as `gateway/docs/openapi.json`. Its Auth column repeats what that document declares. A route marked `not declared` may still check a credential in code.
 - The retroactive run names any open pull request whose head commit it could not read. Its tables do not cover those.
 - The revert metric counts commits on main whose subject starts with "Revert".
-- `corrections.jsonl`, `review.md`, `metrics.json`, `report.md`, `retro.md` and the counts quoted in this document describe main at `bdd480947b77`. Pull request reviews were read from GitHub on 2026-12-12. Commit messages were read on 2026-12-13, when the files were last computed, so the files carry that date. `baseline.json` and `feature-map.md` follow the tree, so their totals can differ. When main was merged in at `ecae115896ad`, the baseline held 1,016 dashes and 413 suppression comments: that commit removed 2 dashes and added 5 suppression comments.
+- `corrections.jsonl`, `review.md`, `metrics.json`, `report.md`, `retro.md` and the counts quoted in this document describe main at `bdd480947b77`. Pull request reviews were read from GitHub on 2026-12-12. Commit messages were read on 2026-12-13, when the files were last computed, so the files carry that date. `baseline.json` and `feature-map.md` follow the tree, so their totals can differ. After refreshing the allowances at `1da6f7f374e5`, the baseline holds 1,012 dashes and 413 suppression comments.

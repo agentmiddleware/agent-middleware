@@ -154,6 +154,60 @@ class HistoryTests(HistoryCase):
         )
         self.assertEqual((commits[-1]["signed_off"], commits[-1]["pr"]), (True, 14))
 
+    def test_merged_evidence_is_checked_against_original_commits(self) -> None:
+        original = "abcdef0" * 5 + "12345"
+        pr = {
+            "number": 12,
+            "headRefName": "codex/work",
+            "labels": {"nodes": []},
+            "declared": {
+                "nodes": [
+                    {"commit": {"oid": original}},
+                    {"commit": {"oid": self.third}},
+                ]
+            },
+        }
+        commit = retro.main_commits(self.root, "main")[1]
+        for sha, exit_code, tree, problems in (
+            (original, 1, "dirty", 2),
+            (original, 0, "clean", 0),
+            (self.first, 0, "clean", 1),
+        ):
+            pr["body"] = (
+                f"## Validation\n<!-- amw-evidence commit={sha} exit={exit_code} tree={tree} -->\n"
+            )
+            entry = retro.merged_entry(self.root, commit, {12: pr})
+            self.assertEqual(entry["evidence_problems"], problems)
+            self.assertEqual(retro.reported(entry, "AMW005"), bool(problems))
+
+    def test_bad_head_in_a_batch_does_not_hide_other_heads(self) -> None:
+        with TemporaryDirectory() as temp:
+            clone = Path(temp)
+            subprocess.run(["git", "init", "-q", str(clone)], check=True)
+            subprocess.run(
+                ["git", "-C", str(clone), "remote", "add", "origin", str(self.root)],
+                check=True,
+            )
+            retro.fetch_heads(clone, ["a" * 40, self.third])
+            self.assertIsNotNone(retro.git_bytes(clone, "cat-file", "-e", self.third))
+
+    def test_signature_display_does_not_change_machine_readable_logs(self) -> None:
+        import shutil
+
+        if not shutil.which("ssh-keygen"):
+            self.skipTest("ssh-keygen needed for test commit")
+        key = self.root / ".git" / "test-signer"
+        subprocess.run(
+            ["ssh-keygen", "-q", "-t", "ed25519", "-f", str(key), "-N", ""], check=True
+        )
+        self.git("config", "gpg.format", "ssh")
+        self.git("config", "user.signingkey", str(key))
+        self.git("commit", "--allow-empty", "-S", "-m", "signed test commit")
+        sha = self.git("rev-parse", "HEAD").strip()
+        self.git("config", "log.showSignature", "true")
+        self.assertEqual(checks.commit_log(self.root, "-1")[0].sha, sha)
+        self.assertEqual(retro.main_commits(self.root, "main")[-1]["sha"], sha)
+
     def test_an_open_pull_request_is_measured_from_where_it_left_main(self) -> None:
         self.git("checkout", "-q", "-b", "codex/more", self.second)
         self.write("docs/d.md", f"new {EM} text\n")

@@ -486,6 +486,18 @@ class RenameTests(TreeCase):
         code, output = self.run_main("--rule", "AMW001")
         self.assertEqual((code, output.strip()), (0, "Correction checks passed."))
 
+    def test_staged_forwarder_keeps_the_commit_rename(self) -> None:
+        self.write("docs/old.md", "See [the moved page](moved.md).\n")
+        self.git("add", "docs/old.md")
+        code, output = self.run_main("--rule", "AMW001")
+        self.assertEqual(code, 0, output)
+        self.git("mv", "docs/moved.md", "docs/new.md")
+        code, output = self.run_main("--update-baseline")
+        self.assertEqual(code, 0, output)
+        self.assertEqual(
+            checks.load_baseline(self.root)["rules"]["AMW001"], {"docs/new.md": 2}
+        )
+
     def test_a_recreated_file_does_not_share_the_moved_baseline(self) -> None:
         self.write("docs/old.md", self.PAGE + f"a {EM} b {EM} c\n")
         code, output = self.run_main("--rule", "AMW001")
@@ -822,6 +834,20 @@ class PullRequestEvidenceTests(unittest.TestCase):
             )
         # Up to three spaces before it are still ordinary text.
         self.assertEqual(self.details(f"## Validation\n\n   {block}\n"), [])
+
+    def test_an_open_comment_owns_its_fence_lines(self) -> None:
+        for delimiter in ("```", "~~~"):
+            comment = f"<!-- template\n{delimiter}text\n## Risk\n-->\n"
+            marker = self.block(self.HEAD)
+            for body in (
+                f"{comment}## Validation\n{marker}",
+                f"## Validation\n{comment}{marker}",
+            ):
+                self.assertEqual(self.details(body), [], body)
+
+    def test_template_marker_in_a_multiline_comment_does_not_count(self) -> None:
+        body = f"## Validation\n<!-- template\n{self.block(self.HEAD)}\n-->\n"
+        self.assertEqual(self.details(body), ["Validation has no evidence block"])
 
     def test_a_heading_inside_a_comment_is_not_a_heading(self) -> None:
         block = self.block(self.HEAD)

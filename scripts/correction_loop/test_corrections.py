@@ -892,6 +892,25 @@ class LogTests(unittest.TestCase):
             code = corrections.main(["--root", str(self.folder), "--repo", REPO, *args])
         return code, out.getvalue()
 
+    def test_new_pattern_groups_manual_entries_without_overriding_assignments(
+        self,
+    ) -> None:
+        folder = self.folder / "manual"
+        folder.mkdir()
+        for i, pattern in enumerate([None, None, "other"]):
+            row = self.row(
+                str(i), i + 1, pattern, source="manual", correction="new rule"
+            )
+            (folder / f"{i}.json").write_text(json.dumps(row))
+        rules = [{"id": "new", "compiled": [re.compile("new rule")]}]
+        with mock.patch.object(corrections, "load_patterns", return_value=rules):
+            rows = corrections.read_log(self.folder)
+        self.assertEqual(
+            [(r["pattern"], r["repeated"]) for r in rows],
+            [("new", True), ("new", True), ("other", False)],
+        )
+        self.assertIsNone(json.loads((folder / "0.json").read_text())["pattern"])
+
     def test_a_pattern_repeats_only_across_pull_requests(self) -> None:
         rows = corrections.finish(
             [
@@ -1194,6 +1213,109 @@ class LogTests(unittest.TestCase):
 
         self.assertEqual(last_cell("dashes-in-copy"), "5")
         self.assertEqual(last_cell("commit-not-signed-off"), "4 of 9 commits")
+
+
+class PaginationTests(unittest.TestCase):
+    def page(self, nodes, after=None):
+        return {
+            "nodes": nodes,
+            "pageInfo": {"hasNextPage": bool(after), "endCursor": after},
+        }
+
+    def test_each_connection_uses_its_own_cursor(self) -> None:
+        sha = "a" * 40
+        first = self.page(
+            [{"__typename": "CheckRun", "name": "gitleaks", "conclusion": "SUCCESS"}],
+            "checks",
+        )
+        commit = {"id": "head", "oid": sha, "statusCheckRollup": {"contexts": first}}
+        pr = pull_request(
+            id="pr",
+            headRefOid=sha,
+            commits={"nodes": [{"commit": commit}]},
+            declared=self.page([], "commits"),
+            reviews=self.page([review("Looks good.")], "reviews"),
+            reviewThreads=self.page([], "threads"),
+        )
+        failed = review(
+            "REVIEW: FAIL codex 1234567\n\nBlocking: 2 unresolved review threads on billing.py.",
+            2,
+        )
+        ci = {"__typename": "StatusContext", "context": "CI result", "state": "SUCCESS"}
+
+        def next_pr_page(key, item):
+            return {"node": {"headRefOid": sha, key: self.page([item])}}
+
+        pages = {
+            "checks": {"node": {"statusCheckRollup": {"contexts": self.page([ci])}}},
+            "reviews": next_pr_page("reviews", failed),
+            "threads": next_pr_page("reviewThreads", thread("Comment", "reviewer")),
+            "commits": next_pr_page("declared", {"commit": {"oid": sha}}),
+            None: {"repository": {"pullRequests": self.page([pr], "next-pr")}},
+            "next-pr": {"repository": {"pullRequests": self.page([])}},
+        }
+
+        def graphql(query, **variables):
+            cursor = variables.get("after")
+            if cursor not in (None, "next-pr"):
+                self.assertEqual(
+                    variables["id"], "head" if cursor == "checks" else "pr"
+                )
+            return pages.pop(cursor)
+
+        with mock.patch.object(corrections, "graphql", side_effect=graphql):
+            [loaded] = corrections.fetch_pull_requests(REPO)
+        self.assertFalse(pages)
+        self.assertEqual(
+            corrections.checks_at_head(loaded),
+            {"CI result": "SUCCESS", "gitleaks": "SUCCESS"},
+        )
+        self.assertEqual(
+            [
+                r["source"]
+                for r in corrections.rows_from_pr(
+                    loaded, REPO, corrections.load_patterns()
+                )
+            ],
+            ["review_verdict", "review_thread"],
+        )
+        self.assertEqual(loaded["declared"]["nodes"][0]["commit"]["oid"], sha)
+
+    def test_missing_cursor_does_not_publish_partial_counts(self) -> None:
+        pr = pull_request(
+            id="pr",
+            headRefOid="sha",
+            declared=self.page([]),
+            reviews={"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": None}},
+        )
+        page = {"repository": {"pullRequests": self.page([pr])}}
+        with (
+            mock.patch.object(corrections, "graphql", return_value=page),
+            self.assertRaisesRegex(RuntimeError, "cursor"),
+        ):
+            corrections.fetch_pull_requests(REPO)
+
+    def test_incomplete_result_is_rejected_even_when_no_next_page(self) -> None:
+        pr = pull_request(id="pr", declared={**self.page([]), "totalCount": 1})
+        page = {"repository": {"pullRequests": self.page([pr])}}
+        with (
+            mock.patch.object(corrections, "graphql", return_value=page),
+            self.assertRaisesRegex(RuntimeError, "Incomplete declared"),
+        ):
+            corrections.fetch_pull_requests(REPO)
+
+    def test_changed_head_aborts_the_sync(self) -> None:
+        pr = pull_request(id="pr", headRefOid="old", declared=self.page([], "commits"))
+        page = {"repository": {"pullRequests": self.page([pr])}}
+        with (
+            mock.patch.object(
+                corrections,
+                "graphql",
+                side_effect=[page, {"node": {"headRefOid": "new"}}],
+            ),
+            self.assertRaisesRegex(RuntimeError, "changed during pagination"),
+        ):
+            corrections.fetch_pull_requests(REPO)
 
 
 class MetricsTests(unittest.TestCase):

@@ -81,29 +81,55 @@ BOT_NAMES = {
     "vercel": "vercel",
 }
 
-QUERY = """
-query($owner: String!, $name: String!, $endCursor: String) {
+# Use identical selections for the initial page and the follow-up requests.
+CONNECTIONS = {
+    "declared": ("declared: commits", "commit { oid message parents { totalCount } }"),
+    "reviews": ("reviews", "databaseId url author { login } state submittedAt body"),
+    "reviewThreads": (
+        "reviewThreads",
+        """isResolved path
+        comments(first: 1) { totalCount nodes { databaseId url author { login } createdAt body } }""",
+    ),
+    "contexts": (
+        "contexts",
+        """__typename
+        ... on CheckRun { name conclusion }
+        ... on StatusContext { context state }""",
+    ),
+}
+
+
+def connection(key: str, after: str = "null") -> str:
+    field, fields = CONNECTIONS[key]
+    return (
+        f"{field}(first: 100, after: {after}) {{ totalCount pageInfo {{ hasNextPage endCursor }} "
+        f"nodes {{ {fields} }} }}"
+    )
+
+
+PR_FIELDS = (
+    """
+    id number title state createdAt mergedAt url headRefName headRefOid body
+    author { login }
+    labels(first: 20) { nodes { name } }
+    commits(last: 1) { nodes { commit { id oid statusCheckRollup {
+"""
+    + connection("contexts")
+    + "} } } }"
+    + "\n".join(connection(key) for key in ("declared", "reviews", "reviewThreads"))
+)
+
+QUERY = (
+    """
+query($owner: String!, $name: String!, $after: String) {
   repository(owner: $owner, name: $name) {
-    pullRequests(first: 10, after: $endCursor, orderBy: {field: CREATED_AT, direction: ASC}) {
+    pullRequests(first: 10, after: $after, orderBy: {field: CREATED_AT, direction: ASC}) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        number title state createdAt mergedAt url headRefName body
-        author { login }
-        labels(first: 20) { nodes { name } }
-        commits(last: 1) { nodes { commit { oid statusCheckRollup { contexts(first: 100) { nodes {
-          __typename
-          ... on CheckRun { name conclusion }
-          ... on StatusContext { context state }
-        } } } } } }
-        declared: commits(first: 100) { totalCount nodes { commit { message parents { totalCount } } } }
-        reviews(first: 100) { totalCount nodes { databaseId url author { login } state submittedAt body } }
-        reviewThreads(first: 100) { totalCount nodes { isResolved path
-          comments(first: 1) { totalCount nodes { databaseId url author { login } createdAt body } } } }
-      }
-    }
-  }
-}
 """
+    + PR_FIELDS
+    + "} } } }"
+)
 
 # The gate wants the marker alone on its line with a full commit id. Reviews in the
 # history also carry short ids and a few words after the id, so both are read here.
@@ -627,10 +653,16 @@ def read_manual(folder: Path) -> list[dict]:
     manual = folder / MANUAL_NAME
     if not manual.is_dir():
         return []
-    return [
-        json.loads(path.read_text(encoding="utf-8"))
-        for path in sorted(manual.glob("*.json"))
-    ]
+    patterns = load_patterns()
+    rows = []
+    for path in sorted(manual.glob("*.json")):
+        row = json.loads(path.read_text(encoding="utf-8"))
+        if not row.get("pattern"):
+            row["pattern"] = classify(
+                f"{row['wrong']}\n{row['correction']}", row.get("path"), patterns
+            )
+        rows.append(row)
+    return rows
 
 
 def read_log(folder: Path) -> list[dict]:
@@ -659,40 +691,84 @@ def write_generated(folder: Path, rows: list[dict]) -> int:
     return len(kept)
 
 
+def graphql(query: str, **variables: str) -> dict:
+    args = ["gh", "api", "graphql", "-f", f"query={query}"]
+    for name, value in variables.items():
+        args.extend(["-f", f"{name}={value}"])
+    result = subprocess.run(args, capture_output=True, check=True, text=True)
+    response = json.loads(result.stdout)
+    if response.get("errors"):
+        raise RuntimeError("GitHub returned an incomplete GraphQL response")
+    return response["data"]
+
+
+def next_cursor(page: dict, seen: set[str]) -> str | None:
+    info = page["pageInfo"]
+    if not info["hasNextPage"]:
+        return None
+    cursor = info["endCursor"]
+    if not cursor or cursor in seen:
+        raise RuntimeError("Missing or repeated GitHub cursor")
+    seen.add(cursor)
+    return cursor
+
+
+def complete_connection(parent: dict, key: str) -> None:
+    # Status contexts belong to the original commit, not a moving PR head.
+    status = key == "contexts"
+    target = parent["statusCheckRollup"] if status else parent
+    result = target[key]
+    seen: set[str] = set()
+    while after := next_cursor(result, seen):
+        selection = connection(key, "$after")
+        if status:
+            fields = "... on Commit { statusCheckRollup { " + selection + " } }"
+        else:
+            fields = "... on PullRequest { headRefOid " + selection + " }"
+        query = "query($id: ID!, $after: String!) { node(id: $id) { " + fields + " } }"
+        node = graphql(query, id=parent["id"], after=after)["node"]
+        if not node or (not status and node["headRefOid"] != parent["headRefOid"]):
+            raise RuntimeError(
+                "The pull request changed during pagination. Retry the sync."
+            )
+        page = (node["statusCheckRollup"] if status else node)[key]
+        if page.get("totalCount") != result.get("totalCount"):
+            raise RuntimeError(
+                f"GitHub {key} changed during pagination. Retry the sync."
+            )
+        result["nodes"].extend(page["nodes"])
+        result["pageInfo"] = page["pageInfo"]
+    if result.get("totalCount", len(result["nodes"])) != len(result["nodes"]):
+        raise RuntimeError(f"Incomplete {key} while reading GitHub. Retry the sync.")
+
+
 def fetch_pull_requests(repo: str) -> list[dict]:
     owner, name = repo.split("/", 1)
-    out = subprocess.run(
-        [
-            "gh",
-            "api",
-            "graphql",
-            "--paginate",
-            "-f",
-            f"query={QUERY}",
-            "-F",
-            f"owner={owner}",
-            "-F",
-            f"name={name}",
-            "--jq",
-            ".data.repository.pullRequests.nodes[]",
-        ],
-        capture_output=True,
-        check=True,
-        text=True,
-    ).stdout
-    return [json.loads(line) for line in out.splitlines() if line.strip()]
+    variables = {"owner": owner, "name": name}
+    prs: list[dict] = []
+    seen: set[str] = set()
+    while True:
+        page = graphql(QUERY, **variables)["repository"]["pullRequests"]
+        for pr in page["nodes"]:
+            for key in ("declared", "reviews", "reviewThreads"):
+                complete_connection(pr, key)
+            for node in pr["commits"]["nodes"]:
+                if node["commit"].get("statusCheckRollup"):
+                    complete_connection(node["commit"], "contexts")
+            prs.append(pr)
+        after = next_cursor(page, seen)
+        if not after:
+            return prs
+        variables["after"] = after
 
 
 def evidence_kind(body: str) -> str:
-    section = HTML_COMMENT.sub(
-        lambda m: m.group(0) if "amw-evidence" in m.group(0) else "", body
-    )
-    section = checks.validation_section(section)
+    section = checks.validation_section(body)
     if checks.evidence_blocks(section):
         return "evidence-block"
     if any(in_fence for _, in_fence in checks.fenced(section)):
         return "fenced-output"
-    return "prose" if len(section.strip()) >= 40 else "none"
+    return "prose" if len(HTML_COMMENT.sub("", section).strip()) >= 40 else "none"
 
 
 def checks_at_head(pr: dict) -> dict[str, str]:

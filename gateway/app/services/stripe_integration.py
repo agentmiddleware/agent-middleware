@@ -759,6 +759,7 @@ class StripeIntegration:
                             WalletStatus.CLOSED.value,
                         }:
                             wallet.status = WalletStatus.FROZEN.value
+                            wallet.freeze_reason = "refund_liability"
                         wallet_frozen_for_liability = (
                             wallet.status == WalletStatus.FROZEN.value
                         )

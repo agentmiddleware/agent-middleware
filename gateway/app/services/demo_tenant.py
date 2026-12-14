@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import math
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -80,14 +81,16 @@ async def _incr_counter(key: str, ttl_seconds: int) -> int | None:
         return count
 
 
-async def check_issuance_limits(client_id: str) -> tuple[str | None, int | None]:
-    """Return the first exhausted issuance scope and its configured limit."""
+async def check_issuance_limits(
+    client_id: str,
+) -> tuple[str | None, int | None, int | None]:
+    """Return exhausted scope, configured limit and seconds to reset if known."""
     settings = get_settings()
     production_like = is_production_like_environment(settings.ENVIRONMENT)
     # Production replicas must share issuance counters. Fail closed even if
     # startup validation was bypassed or configuration changed after boot.
     if production_like and not settings.REDIS_URL.strip():
-        return "unavailable", None
+        return "unavailable", None, None
 
     now = datetime.now(timezone.utc)
     day = now.strftime("%Y-%m-%d")
@@ -116,18 +119,28 @@ async def check_issuance_limits(client_id: str) -> tuple[str | None, int | None]
         count = await _incr_counter(counter_key, ttl)
         if count is None:
             if production_like:
-                return "unavailable", None
+                return "unavailable", None, None
             continue
         if count > limit:
-            return scope, limit
+            # The UTC bucket name determines the reset. Counter TTLs only
+            # clean up old keys. The lookup itself can cross the boundary.
+            hour_start = now.replace(minute=0, second=0, microsecond=0)
+            reset = (
+                hour_start + timedelta(hours=1)
+                if scope == ISSUE_SCOPE_GLOBAL_HOUR
+                else hour_start.replace(hour=0) + timedelta(days=1)
+            )
+            remaining = (reset - datetime.now(timezone.utc)).total_seconds()
+            return scope, limit, max(1, math.ceil(remaining))
 
     live = await count_live_demo_keys()
     if live is None:
         if production_like:
-            return "unavailable", None
+            return "unavailable", None, None
     elif live >= settings.DEMO_MAX_LIVE_KEYS:
-        return ISSUE_SCOPE_LIVE_KEYS, settings.DEMO_MAX_LIVE_KEYS
-    return None, None
+        # Live capacity depends on expiry or revocation, not a fixed window.
+        return ISSUE_SCOPE_LIVE_KEYS, settings.DEMO_MAX_LIVE_KEYS, None
+    return None, None, None
 
 
 async def count_live_demo_keys() -> int | None:

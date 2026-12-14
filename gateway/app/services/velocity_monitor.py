@@ -225,6 +225,7 @@ class VelocityMonitor:
                 )
                 .values(
                     status=WalletStatus.FROZEN.value,
+                    freeze_reason="spend_velocity",
                     velocity_alerts_triggered=(
                         WalletModel.velocity_alerts_triggered + 1
                     ),

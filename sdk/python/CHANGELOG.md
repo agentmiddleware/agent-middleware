@@ -9,7 +9,7 @@
   restricted schema validation and defaults. No gateway dependency is required.
 - `ActionPermitRequest` and `create_action_permit(request, idempotency_key=...)`
   support issuer-selected arguments through `/v1/action-permits`. Live issuance
-  remains frozen in this pre-revenue Preview.
+  remains frozen in this Preview.
 - `Permit` exposes the six optional action binding fields.
   `invoke_action(binding, arguments, wallet_id=..., permit=..., idempotency_key=...)`
   checks those fields and the digest before sending, raising

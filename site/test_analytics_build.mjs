@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -15,7 +16,7 @@ const sourcePages = [
 const host = "https://us.i.posthog.com";
 const freshKey = () => `phc_testkeyonly${randomBytes(24).toString("hex")}`;
 
-function python(code, input) {
+function python(code, input, source = siteRoot) {
   return spawnSync("python3", ["-c", `
 import json
 import sys
@@ -24,7 +25,7 @@ sys.path.insert(0, sys.argv[1])
 import build_site
 payload = json.load(sys.stdin)
 ${code}
-`, siteRoot], {
+`, source], {
     cwd: repoRoot,
     input: JSON.stringify(input),
     encoding: "utf8",
@@ -50,7 +51,12 @@ function htmlFiles(directory) {
   });
 }
 
-function build(environment, inspect, expectedStatus = 0) {
+function assetUrl(output, path) {
+  const hash = createHash("sha256").update(readFileSync(join(output, path))).digest("hex");
+  return `${path}?v=${hash.slice(0, 8)}`;
+}
+
+function build(environment, inspect, expectedStatus = 0, source = siteRoot) {
   mkdirSync(join(siteRoot, "dist"), { recursive: true });
   const temporary = mkdtempSync(join(siteRoot, "dist", "analytics-check-"));
   const output = join(temporary, "output");
@@ -70,7 +76,7 @@ raise SystemExit(build_site.main(["--output", payload["output"]]))
         PUBLIC_CONTACT_EMAIL: "build-validation@agentmiddleware.dev",
         ...environment,
       },
-    });
+    }, source);
     assert.equal(result.status, expectedStatus, result.stderr);
     inspect(output, result);
   } finally {
@@ -145,8 +151,8 @@ test("all page templates use current assets and explicit safe tracked CTA identi
     assert.doesNotMatch(markup, /VERCEL_ANALYTICS|va-init\.js|\/_vercel\/insights/);
     if (sourcePages.includes(relative)) {
       assert.match(markup, /@@POSTHOG_CONFIG@@/);
-      assert.match(markup, /\/analytics\.js\?v=posthog-2/);
-      assert.match(markup, /\/utm-capture\.js\?v=utm-2/);
+      assert.match(markup, /src="\/analytics\.js[?"]/);
+      assert.match(markup, /src="\/utm-capture\.js[?"]/);
     }
     for (const [tag] of markup.matchAll(/<[^>]+data-analytics-event="[^"]+"[^>]*>/g)) {
       assert.match(tag, /data-cta-id="[a-z][a-z0-9-]*"/, `${relative}: ${tag}`);
@@ -164,8 +170,8 @@ test("full unconfigured build includes no analytics loader even with the old fla
       const markup = readFileSync(path, "utf8");
       assert.doesNotMatch(markup, /amw-posthog-key|amw-posthog-host|@@POSTHOG_CONFIG@@/);
       assert.doesNotMatch(markup, /va-init\.js|\/_vercel\/insights|<script[^>]+src="[^"]*posthog\.js/);
-      assert.match(markup, /\/analytics\.js\?v=posthog-2/);
-      assert.match(markup, /\/utm-capture\.js\?v=utm-2/);
+      assert.ok(markup.includes(assetUrl(output, "/analytics.js")));
+      assert.ok(markup.includes(assetUrl(output, "/utm-capture.js")));
     }
     assert.equal(existsSync(join(output, "va-init.js")), false);
     assert.equal(existsSync(join(output, "posthog.js")), true);
@@ -190,6 +196,53 @@ test("full configured build adds only validated US PostHog metadata to every pag
       }
     });
   }
+});
+
+test("asset versions follow the shipped bytes, including dynamic loader dependencies", (t) => {
+  // Edit a disposable copy so other suites and the developer's checkout stay untouched.
+  const source = mkdtempSync(join(tmpdir(), "amw-cache-"));
+  t.after(() => rmSync(source, { recursive: true, force: true }));
+  cpSync(siteRoot, source, {
+    recursive: true,
+    filter: (path) => path !== join(siteRoot, "dist") && path !== join(siteRoot, "node_modules"),
+  });
+  // Tests import the proof verifier locally and can leave compiled artifacts.
+  mkdirSync(join(source, "proof", "__pycache__"), { recursive: true });
+  appendFileSync(join(source, "proof", "__pycache__", "jcs.cpython-312.pyc"), "cache");
+  appendFileSync(join(source, "proof", "verify_receipt.pyc"), "cache");
+
+  function versions() {
+    const urls = new Map();
+    build({}, (output) => {
+      for (const name of ["__pycache__", "verify_receipt.pyc"]) {
+        assert.equal(existsSync(join(output, "proof", name)), false);
+      }
+      for (const name of ["verify_receipt.py", "jcs.py"]) {
+        assert.equal(existsSync(join(output, "proof", name)), true);
+      }
+      for (const file of [...htmlFiles(output), join(output, "analytics.js")]) {
+        const text = readFileSync(file, "utf8");
+        const refs = /(?:src|href|data-arcade-script|data-arcade-style)\s*=\s*"((\/[^"?]+\.(?:js|css))(?:\?[^"]*)?)"/g;
+        for (const [, url, path] of text.matchAll(refs)) {
+          assert.equal(url, assetUrl(output, path), file);
+          urls.set(path, url);
+        }
+        if (file.endsWith(".html")) {
+          assert.ok(text.includes(assetUrl(output, "/analytics.js")), file);
+        }
+      }
+      for (const asset of ["/posthog.js", "/demo-client.js", "/arcade.js", "/arcade.css", "/a11y.js"]) {
+        assert.ok(urls.has(asset), asset);
+      }
+    }, 0, source);
+    return urls;
+  }
+
+  const before = versions();
+  appendFileSync(join(source, "posthog.js"), "\n// test different bytes\n");
+  const after = versions();
+  const changed = [...before.keys()].filter((path) => before.get(path) !== after.get(path));
+  assert.deepEqual(changed.sort(), ["/analytics.js", "/posthog.js"]);
 });
 
 test("CSP permits only the pinned US PostHog ingestion host with same-origin scripts", () => {

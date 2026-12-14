@@ -49,6 +49,14 @@ def test_duplicate_guard_mode_default_is_auto():
     assert settings.MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES == ""
 
 
+def test_auto_mode_is_specific_to_duplicate_guard(monkeypatch):
+    monkeypatch.delenv("JEV_RISK_GUARD", raising=False)
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, JEV_RISK_GUARD="auto")
+    settings = Settings(_env_file=None, MCP_UPSTREAM_DUPLICATE_GUARD="auto")
+    assert settings.MCP_UPSTREAM_DUPLICATE_GUARD is DuplicateGuardMode.AUTO
+
+
 def test_duplicate_guard_mode_off_accepted():
     """OFF mode disables duplicate detection."""
     settings = Settings(

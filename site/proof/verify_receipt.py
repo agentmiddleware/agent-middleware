@@ -155,11 +155,12 @@ def _has_lone_surrogate(value):
 def key_set_from_document(document):
     """Map kid to raw 32-byte keys. Drops `disabled` keys: the gateway
     refuses to verify against them, so a cached copy must not either."""
+    # Callers, including main(), handle malformed key documents as ValueError.
     if not isinstance(document, dict):
-        raise ValueError("key set document must be a JSON object")
+        raise ValueError("key set document must be a JSON object")  # noqa: TRY004
     entries = document.get("keys")
     if not isinstance(entries, list):
-        raise ValueError("key set document has no 'keys' list")
+        raise ValueError("key set document has no 'keys' list")  # noqa: TRY004
     keys = {}
     for entry in entries:
         if not isinstance(entry, dict):
@@ -233,7 +234,7 @@ def verify_bundle(bundle, key_set, expected_issuer=None):
     if expected_issuer is not None and bundle.get("issuer") != expected_issuer:
         return (
             "mismatch",
-            "issuer mismatch: bundle claims %r" % (bundle.get("issuer"),),
+            f"issuer mismatch: bundle claims {bundle.get('issuer')!r}",
             None,
             envelope_key_id,
             {},
@@ -276,7 +277,7 @@ def verify_bundle(bundle, key_set, expected_issuer=None):
         # damaged signature field, not a statement about this verifier.
         return (
             "malformed",
-            "unknown signature scheme: %r" % (signature_scheme,),
+            f"unknown signature scheme: {signature_scheme!r}",
             None,
             key_id,
             {},
@@ -312,15 +313,17 @@ def verify_bundle(bundle, key_set, expected_issuer=None):
             if probe is not None and _ed25519_verify(envelope_key, signature, probe):
                 return (
                     "mismatch",
-                    "signed under kid %r but the signed payload names "
-                    "kid %r" % (envelope_key_id, key_id),
+                    (
+                        f"signed under kid {envelope_key_id!r} but the signed payload names "
+                        f"kid {key_id!r}"
+                    ),
                     None,
                     key_id,
                     {},
                 )
         return (
             "unknown_key",
-            "no published key for kid %r" % (key_id,),
+            f"no published key for kid {key_id!r}",
             None,
             key_id,
             {},
@@ -328,7 +331,7 @@ def verify_bundle(bundle, key_set, expected_issuer=None):
     if len(raw_public_key) != ED25519_RAW_LEN:
         return (
             "malformed",
-            "public key for kid %r is not a 32-byte Ed25519 key" % (key_id,),
+            f"public key for kid {key_id!r} is not a 32-byte Ed25519 key",
             None,
             key_id,
             {},
@@ -363,7 +366,7 @@ def verify_bundle(bundle, key_set, expected_issuer=None):
     if payload.get("alg", "Ed25519") != "Ed25519":
         return (
             "unsupported",
-            "unsupported signature algorithm: %r" % (payload.get("alg"),),
+            f"unsupported signature algorithm: {payload.get('alg')!r}",
             None,
             key_id,
             {},
@@ -372,8 +375,10 @@ def verify_bundle(bundle, key_set, expected_issuer=None):
     if isinstance(signed_canon, str) and signed_canon != CANONICALIZATION:
         return (
             "unsupported",
-            "unsupported canonicalization: %r (this verifier "
-            "implements %r)" % (signed_canon, CANONICALIZATION),
+            (
+                f"unsupported canonicalization: {signed_canon!r} (this verifier "
+                f"implements {CANONICALIZATION!r})"
+            ),
             None,
             key_id,
             {},
@@ -393,8 +398,10 @@ def verify_bundle(bundle, key_set, expected_issuer=None):
     if bundle.get("alg", "Ed25519") != "Ed25519":
         return (
             "mismatch",
-            "bundle claims algorithm %r but the signed payload declares "
-            "'Ed25519'" % (bundle.get("alg"),),
+            (
+                f"bundle claims algorithm {bundle.get('alg')!r} but the signed "
+                "payload declares 'Ed25519'"
+            ),
             None,
             key_id,
             {},
@@ -403,8 +410,10 @@ def verify_bundle(bundle, key_set, expected_issuer=None):
     if bundle.get("canonicalization", CANONICALIZATION) != expected_canon:
         return (
             "mismatch",
-            "bundle claims canonicalization %r but the signed payload "
-            "verifies under %r" % (bundle.get("canonicalization"), expected_canon),
+            (
+                f"bundle claims canonicalization {bundle.get('canonicalization')!r} but "
+                f"the signed payload verifies under {expected_canon!r}"
+            ),
             None,
             key_id,
             {},
@@ -462,12 +471,12 @@ def main(argv=None):
     try:
         bundle = _read_json(args.bundle)
     except (OSError, ValueError, RecursionError) as exc:
-        print("could not read bundle: %s" % (exc,), file=sys.stderr)
+        print(f"could not read bundle: {exc!s}", file=sys.stderr)
         return EXIT_UNDETERMINED
     try:
         key_set = key_set_from_document(_read_json(args.keys))
     except (OSError, ValueError, RecursionError) as exc:
-        print("could not load key set: %s" % (exc,), file=sys.stderr)
+        print(f"could not load key set: {exc!s}", file=sys.stderr)
         return EXIT_UNDETERMINED
 
     try:
@@ -475,24 +484,24 @@ def main(argv=None):
             bundle, key_set, expected_issuer=args.expect_issuer
         )
     except ValueError as exc:
-        print("verification could not run: %s" % (exc,), file=sys.stderr)
+        print(f"verification could not run: {exc!s}", file=sys.stderr)
         return EXIT_UNDETERMINED
 
     if status == "verified":
-        print("VERIFIED  %s" % (receipt_id,))
-        print("  signed by   %s" % (key_id,))
-        print("  permit      %s" % (claims.get("permit_id"),))
-        print("  tool        %s" % (claims.get("tool"),))
-        print("  outcome     %s" % (claims.get("outcome"),))
+        print(f"VERIFIED  {receipt_id!s}")
+        print(f"  signed by   {key_id!s}")
+        print(f"  permit      {claims.get('permit_id')!s}")
+        print(f"  tool        {claims.get('tool')!s}")
+        print(f"  outcome     {claims.get('outcome')!s}")
         if claims.get("reason_code"):
-            print("  reason      %s" % (claims.get("reason_code"),))
+            print(f"  reason      {claims.get('reason_code')!s}")
         print(
-            "  credits     %s charged of %s authorized"
-            % (claims.get("credits_charged"), claims.get("credits_authorized"))
+            f"  credits     {claims.get('credits_charged')!s} charged "
+            f"of {claims.get('credits_authorized')!s} authorized"
         )
-        print("  at          %s" % (claims.get("created_at"),))
+        print(f"  at          {claims.get('created_at')!s}")
         return EXIT_VERIFIED
-    print("%s  %s" % (status.upper(), reason), file=sys.stderr)
+    print(f"{status.upper()!s}  {reason!s}", file=sys.stderr)
     if status in REJECTED:
         return EXIT_INVALID
     return EXIT_UNDETERMINED

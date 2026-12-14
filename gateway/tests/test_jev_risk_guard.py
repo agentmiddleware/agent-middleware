@@ -699,6 +699,8 @@ async def test_policy_tier_selection(
 async def test_state_redaction_truncation_and_bound(mock_jev, monkeypatch):
     monkeypatch.setattr(get_settings(), "JEV_RISK_GUARD", DuplicateGuardMode.LOG)
     secret = "ghp_" + "Z" * 24
+    pem_label = "PRIVATE KEY"
+    pem = f"-----BEGIN {pem_label}-----\nprivate\n-----END {pem_label}-----"
     arguments = {
         "message": "Readable words. " * 100,
         "nested": {
@@ -706,7 +708,8 @@ async def test_state_redaction_truncation_and_bound(mock_jev, monkeypatch):
             "apiKey": "private",
             "note": f"token=abc {secret}",
         },
-        "private_key": "-----BEGIN PRIVATE KEY-----\nprivate\n-----END PRIVATE KEY-----",
+        "private_key": pem,
+        "attachment": pem,
         "api_key_copy": "jev-test-placeholder",
     }
     original = copy.deepcopy(arguments)
@@ -723,6 +726,9 @@ async def test_state_redaction_truncation_and_bound(mock_jev, monkeypatch):
         assert value not in serialized
     assert len(state["arguments"]["message"]) == 300
     assert state["arguments"]["nested"]["password"] == "[secret]"
+    assert state["arguments"]["private_key"] == "[secret]"
+    # The value must also be redacted under an innocuous field name.
+    assert state["arguments"]["attachment"] == "[secret]"
     assert state["agent_purpose"] == "Echo a message"
     assert arguments == original
     await _evaluate(

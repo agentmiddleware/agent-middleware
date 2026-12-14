@@ -257,7 +257,7 @@ def render(chromium: str, output: Path) -> None:
             command.insert(1, "--no-sandbox")
         try:
             completed = subprocess.run(
-                command, capture_output=True, text=True, timeout=120
+                command, capture_output=True, text=True, timeout=120, check=False
             )
         except OSError as error:
             raise RenderError(f"Chromium could not start: {error}") from error

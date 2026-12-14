@@ -49,6 +49,8 @@ E2B_HOST_DEP = "e2b>=2.0.0,<3"
 _LIVE_SANDBOXES: set[Any] = set()
 # RLock: register/unregister can re-enter from the same thread during cleanup.
 _LIVE_SANDBOXES_LOCK = threading.RLock()
+
+
 class _Flag:
     """Lock-free boolean, safe to read and set from a signal handler."""
 
@@ -311,7 +313,9 @@ def _tar_filter(tarinfo: tarfile.TarInfo) -> tarfile.TarInfo | None:
     return tarinfo
 
 
-def _committed_files(repo_root: Path, path: Path) -> list[tuple[str, int, bytes]] | None:
+def _committed_files(
+    repo_root: Path, path: Path
+) -> list[tuple[str, int, bytes]] | None:
     """(repo relative path, mode, content) of files committed at HEAD under path.
 
     Reads blobs from the HEAD commit, never from the working tree or index, so
@@ -382,9 +386,13 @@ def build_payload_tarball(layout: LabLayout) -> bytes:
             for repo_rel, mode, content in sorted(committed, key=lambda item: item[0]):
                 inner = repo_rel
                 if path.is_dir():
-                    prefix = path.resolve().relative_to(layout.repo_root.resolve()).as_posix()
+                    prefix = (
+                        path.resolve()
+                        .relative_to(layout.repo_root.resolve())
+                        .as_posix()
+                    )
                     if prefix not in ("", "."):
-                        inner = repo_rel[len(prefix) + 1:]
+                        inner = repo_rel[len(prefix) + 1 :]
                     member = f"{arcname}/{inner}"
                 else:
                     member = arcname
@@ -467,7 +475,11 @@ def summarize_lab_document(
     if not scenarios:
         return "FAIL", None, None
     if len(scenarios) != 1:
-        return "FAIL", None, f"expected exactly one scenario in the report, got {len(scenarios)}"
+        return (
+            "FAIL",
+            None,
+            f"expected exactly one scenario in the report, got {len(scenarios)}",
+        )
     row = scenarios[0]
     if not isinstance(row, dict):
         return "FAIL", None, "malformed scenario row"
@@ -479,7 +491,11 @@ def summarize_lab_document(
         return "FAIL", None, f"unknown verdict {verdict_text!r}"
     reported_id = str(row.get("test_id", "")).upper()
     if reported_id != expected_test_id.upper():
-        return "FAIL", None, f"report is for {reported_id or 'unknown'}, expected {expected_test_id}"
+        return (
+            "FAIL",
+            None,
+            f"report is for {reported_id or 'unknown'}, expected {expected_test_id}",
+        )
     matches = row.get("matches_expectation")
     # A divergence gives the lab a nonzero exit. Preserve the observed
     # verdict and expectation flag even when the runner must fail.
@@ -503,7 +519,12 @@ def _command_result(
     if exit_code != 0:
         return "FAIL", matches, verdict, f"command exited with status {exit_code}"
     if document and document.get("exit_status") not in (None, 0):
-        return "FAIL", matches, verdict, f"report exit_status is {document['exit_status']!r}"
+        return (
+            "FAIL",
+            matches,
+            verdict,
+            f"report exit_status is {document['exit_status']!r}",
+        )
     return status, matches, verdict, None
 
 
@@ -676,7 +697,11 @@ def _redact(text: str) -> str:
 
 
 def _sandbox_label(sandbox: Any) -> str:
-    return str(getattr(sandbox, "sandbox_id", None) or getattr(sandbox, "id", None) or "unknown")
+    return str(
+        getattr(sandbox, "sandbox_id", None)
+        or getattr(sandbox, "id", None)
+        or "unknown"
+    )
 
 
 def _kill_sandbox(sandbox: Any) -> bool:
@@ -895,9 +920,13 @@ def print_summary(results: list[ScenarioResult], *, dry_run: bool) -> None:
         )
         if verdict == "FAIL" and row.matches_expectation:
             if row.test_id == "T04":
-                print("      A crash before any reservation or debit can leave the same key safe to retry.")
+                print(
+                    "      A crash before any reservation or debit can leave the same key safe to retry."
+                )
             elif row.test_id == "T06":
-                print("      A fresh key for the same operation can cause a second charge.")
+                print(
+                    "      A fresh key for the same operation can cause a second charge."
+                )
         if row.status == "PASS":
             continue
         if row.sandbox_id:
@@ -915,8 +944,12 @@ def print_summary(results: list[ScenarioResult], *, dry_run: bool) -> None:
     pass_count = sum(row.verdict == "PASS" for row in results)
     fail_count = sum(row.verdict == "FAIL" for row in results)
     other = len(results) - pass_count - fail_count
-    print(f"Scenario verdicts    {pass_count} PASS, {fail_count} FAIL, {other} other or unavailable")
-    print(f"Runner checks        {passed} passed, {failed} failed, {len(results)} total")
+    print(
+        f"Scenario verdicts    {pass_count} PASS, {fail_count} FAIL, {other} other or unavailable"
+    )
+    print(
+        f"Runner checks        {passed} passed, {failed} failed, {len(results)} total"
+    )
     print(f"Sum of scenario durations: {total_s:.1f}s")
     if not dry_run:
         estimate = total_s * COST_PER_SECOND_USD

@@ -251,24 +251,24 @@ jobs:
       - name: Check TLS certificate expiry
         run: |
           echo "Checking TLS certificate for api.agentmiddleware.dev"
-          
+
           CERT_INFO=$(echo | openssl s_client -servername api.agentmiddleware.dev -connect api.agentmiddleware.dev:443 2>/dev/null | openssl x509 -noout -dates)
-          
+
           EXPIRY_DATE=$(echo "$CERT_INFO" | grep "notAfter=" | cut -d= -f2)
           EXPIRY_EPOCH=$(date -d "$EXPIRY_DATE" +%s)
           NOW_EPOCH=$(date +%s)
           DAYS_UNTIL_EXPIRY=$(( (EXPIRY_EPOCH - NOW_EPOCH) / 86400 ))
-          
+
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "### TLS Certificate" >> $GITHUB_STEP_SUMMARY
           echo "- Expires: $EXPIRY_DATE" >> $GITHUB_STEP_SUMMARY
           echo "- Days until expiry: $DAYS_UNTIL_EXPIRY" >> $GITHUB_STEP_SUMMARY
-          
+
           if [ $DAYS_UNTIL_EXPIRY -lt 7 ]; then
             echo "::error::TLS certificate expires in $DAYS_UNTIL_EXPIRY days (less than 7 days)"
             exit 1
           elif [ $DAYS_UNTIL_EXPIRY -lt 21 ]; then
             echo "::warning::TLS certificate expires in $DAYS_UNTIL_EXPIRY days (less than 21 days)"
           fi
-          
+
           echo "✅ TLS certificate valid for $DAYS_UNTIL_EXPIRY more days"

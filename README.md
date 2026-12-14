@@ -1,15 +1,16 @@
 # Agent Middleware
 
-Agent Middleware is a gateway you put in front of an agent's risky tools (refunds, payouts, deploys) so each action needs a signed permit, runs at most once per request key, and leaves a signed receipt anyone can check offline.
+[![SPONSORED BY E2B FOR STARTUPS](https://img.shields.io/badge/SPONSORED%20BY-E2B%20FOR%20STARTUPS-ff3001?style=for-the-badge&labelColor=black)](https://e2b.dev/startups)
 
-**Status:** Pre revenue, pre release, solo maintained. There are no paying
-customers or production deployments to point to. We are looking for design
-partners with one real consequential tool. Install from source; nothing is
-published to PyPI or npm.
+Agent Middleware requires a signed permit for risky agent tool calls. For each accepted request key, the gateway dispatches a configured upstream call at most once and debits at most once. Anyone can check a finalized receipt offline.
+
+**Status:** Preview, solo maintainer. We are looking for design
+partners with one real consequential tool. Install the gateway from source.
+The [Python SDK](sdk/python/README.md) is available on [PyPI](https://pypi.org/project/amw-sdk/) as `amw-sdk`.
 
 ## Try it in 3 minutes
 
-Use the [hosted demo](https://github.com/agentmiddleware/amw-demo). Get a demo key at the [demo key page](https://www.agentmiddleware.dev/demo-key/). The example also needs the associated wallet ID.
+Use Python 3.10 or newer for the [hosted demo](https://github.com/agentmiddleware/amw-demo). Get a demo key at the [demo key page](https://www.agentmiddleware.dev/demo-key/). The example also needs the associated wallet ID.
 
 Connecting an MCP client to the hosted endpoint `https://api.agentmiddleware.dev/mcp`? [Get an API key](https://www.agentmiddleware.dev/demo-key/) and send it as the `X-API-Key` header.
 
@@ -46,7 +47,7 @@ make quickstart
 
 ## Guarantees and limits
 
-- a retry with the same key returns the original receipt instead of dispatching again
+- After finalization, retrying with the same key and payload returns the original receipt without another gateway dispatch.
 - a new key is a new request
 - Reusing a key with a different request fails with a conflict before dispatch.
 - A `delivery_uncertain` receipt means no trustworthy answer came back. The debit is kept, and the operator must reconcile with the downstream tool. The gateway does not resend automatically.
@@ -76,5 +77,22 @@ repository is outside this checkout; partner evaluation guidance is here.
 | [examples/](examples/) | Runnable examples and MCP client config |
 | [amw-demo](https://github.com/agentmiddleware/amw-demo) | Hosted demo client and receipt verifier |
 | [amw-paypal-agent-demo](https://github.com/agentmiddleware/amw-paypal-agent-demo) | PayPal agent demo |
+
+## Failure lab on E2B
+
+AMW Preview can run the fourteen `failure_lab` scenarios (timeouts, same-key
+retries, crashes mid-dispatch, and related cases) each in its own E2B sandbox.
+See [scripts/e2b/README.md](scripts/e2b/README.md).
+
+```bash
+./scripts/e2b/run_failure_tests --dry-run
+export E2B_API_KEY='…'
+uv run --with 'e2b>=2.0.0,<3' python scripts/e2b/run_failure_tests
+```
+
+The GitHub Action `.github/workflows/e2b-failure-lab.yml` is manual only
+(`workflow_dispatch`). It uses `secrets.E2B_API_KEY` and skips when that secret
+is missing. A full E2B run is usually well under one dollar of sandbox time on
+the default template; keep it manual so credits last.
 
 Apache 2.0 (gateway is Fair Source, FSL-1.1)

@@ -62,6 +62,7 @@
     <script defer src="/analytics.js?v=posthog-2"></script>
     <script defer src="/utm-capture.js?v=utm-2"></script>
     <script defer src="/a11y.js?v=gateway-19"></script>
+    <script defer src="/demo-client.js"></script>
     <script defer src="/demo-key/demo-key.js?v=demo-key-6"></script>
   </head>
   <body class="site-light">
@@ -78,7 +79,10 @@
           credits. Production keys are issued during the Preview pilot.
         </p>
 
-        <div class="demo-key-panel">
+        <p>After a restart, reuse your saved API key and wallet ID while the key is valid.
+          A new demo key creates a separate wallet.</p>
+        <p id="demo-key-fallback"><a href="#demo-key-terminal">Get a demo key with curl</a>. Save <code>api_key</code> and <code>wallet_id</code> from the response.</p>
+        <div class="demo-key-panel" id="demo-key-panel" hidden>
           <button class="button button-primary" id="get-demo-key" type="button">Get a demo key</button>
           <p id="demo-key-status" role="status" aria-live="polite">No account or payment needed.</p>
           <div id="demo-key-result" hidden>
@@ -91,38 +95,87 @@
               <div><dt>Wallet ID</dt><dd id="demo-wallet-id"></dd></div>
               <div><dt>Budget credits</dt><dd id="demo-budget-credits"></dd></div>
             </dl>
-            <p id="demo-key-note">Shown once. Store it now. Confined to the demo tenant (synthetic credits, no real money)</p>
+            <p id="demo-key-note">The API key appears only once. Save it securely with your wallet ID.</p>
           </div>
         </div>
 
         <section class="demo-key-next" aria-labelledby="demo-next-title">
           <h2 id="demo-next-title">Next: permit → invoke → portable receipt</h2>
-          <p>After issuance, your key and wallet ID appear in these copy-paste commands. Run them in a terminal with Python 3 and curl.</p>
-          <pre><code id="demo-commands">API=https://api.agentmiddleware.dev
+          <p><span id="demo-copy-help" hidden>Choose Copy commands to include your key and wallet ID. </span>If copying manually, replace both placeholders. Run the block in a shell with Python 3 and curl. The block checks the first MCP response, retries with the same request key and compares receipt IDs.</p>
+          <p>Each full run creates a new request key and can debit your demo wallet again.
+            If a call is interrupted, <a href="#check-call">check its outcome</a> before retrying.</p>
+          <button class="button button-secondary" id="copy-demo-commands" type="button" hidden disabled>Copy commands</button>
+          <p id="demo-commands-status" role="status" aria-live="polite"></p>
+          <pre id="demo-command-block" tabindex="0" aria-label="Demo commands"><code id="demo-commands">(
+set -eu
+API=https://api.agentmiddleware.dev
 KEY='YOUR_DEMO_KEY'
 WALLET='YOUR_WALLET_ID'
 PERMIT_IDEM=$(python3 -c 'import uuid; print(uuid.uuid4().hex)')
 EXPIRES=$(python3 -c 'from datetime import datetime,timedelta,timezone; print((datetime.now(timezone.utc)+timedelta(minutes=15)).isoformat())')
 
-# 1. Create a permit for partner.echo.
-PERMIT=$(curl -fsS -X POST "$API/v1/permits" \
+PERMIT_REPLY=$(curl -fsS -X POST "$API/v1/permits" --max-time 30 \
   -H "X-API-Key: $KEY" -H "Idempotency-Key: $PERMIT_IDEM" \
   -H 'Content-Type: application/json' \
-  -d "{\"issuer_wallet_id\":\"$WALLET\",\"subject_wallet_id\":\"$WALLET\",\"allowed_tools\":[\"partner.echo\"],\"scopes\":[\"tool:partner.echo:invoke\",\"billing:charge\"],\"max_credits\":\"5\",\"expires_at\":\"$EXPIRES\"}" \
-  | python3 -c 'import json,sys; print(json.load(sys.stdin)["permit_id"])')
+  -d "{\"issuer_wallet_id\":\"$WALLET\",\"subject_wallet_id\":\"$WALLET\",\"allowed_tools\":[\"partner.echo\"],\"scopes\":[\"tool:partner.echo:invoke\",\"billing:charge\"],\"max_credits\":\"5\",\"expires_at\":\"$EXPIRES\"}") || exit 1
+PERMIT=$(printf '%s' "$PERMIT_REPLY" | python3 -c '
+import json, re, sys
+permit = json.load(sys.stdin)
+value = permit.get("permit_id") if isinstance(permit, dict) else None
+if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", value):
+    sys.exit("No usable permit was returned.")
+print(value)') || exit 1
 
-# 2. Invoke once with a fresh idempotency key.
 CALL_IDEM=$(python3 -c 'import uuid; print(uuid.uuid4().hex)')
-INVOKE=$(curl -fsS -X POST "$API/mcp/tools/partner.echo/invoke" \
-  -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
-  -d "{\"name\":\"partner.echo\",\"arguments\":{\"message\":\"hello from demo\"},\"mcp_context\":{\"wallet_id\":\"$WALLET\",\"permit_id\":\"$PERMIT\",\"idempotency_key\":\"$CALL_IDEM\"}}")
-RECEIPT=$(printf '%s' "$INVOKE" | python3 -c 'import json,sys; print(json.load(sys.stdin)["receipt"]["receipt_id"])')
+printf 'Permit ID: %s\nRequest key: %s\n' "$PERMIT" "$CALL_IDEM"
+call_echo() {
+  RESPONSE=$(curl -fsS -X POST "$API/mcp" --max-time 30 \
+    -H "X-API-Key: $KEY" -H "Idempotency-Key: $CALL_IDEM" \
+    -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+    -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"partner.echo\",\"arguments\":{\"message\":\"hello from the AMW demo\"},\"_meta\":{\"io.agentmiddleware/permit_id\":\"$PERMIT\"}}}") || return 1
+  printf '%s' "$RESPONSE" | python3 -c '
+import hashlib, json, re, sys
+reply = json.load(sys.stdin)
+if (not isinstance(reply, dict) or reply.get("jsonrpc") != "2.0"
+        or type(reply.get("id")) is not int or reply["id"] != 1 or "error" in reply
+        or not isinstance(reply.get("result"), dict)):
+    sys.exit("Unexpected RPC response. Check the call before retrying.")
+result = reply["result"]
+meta = result.get("_meta", {})
+if not isinstance(meta, dict):
+    sys.exit("Invalid metadata. Check the call before retrying.")
+receipt = result.get("receipt", meta.get("io.agentmiddleware/receipt"))
+request = {"tool_name": "partner.echo", "arguments": {"message": "hello from the AMW demo"},
+           "permit_id": sys.argv[1], "wallet_id": sys.argv[2]}
+encoded = json.dumps(request, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+if (result.get("isError") is not False or not isinstance(result.get("content"), list)
+        or not isinstance(receipt, dict) or meta.get("io.agentmiddleware/receipt", receipt) != receipt
+        or meta.get("outcome", "success") != "success" or result.get("outcome", "success") != "success"
+        or receipt.get("outcome") != "success" or receipt.get("tool") != "partner.echo"
+        or receipt.get("permit_id") != sys.argv[1] or receipt.get("wallet_id") != sys.argv[2]
+        or receipt.get("request_hash") != hashlib.sha256(encoded.encode()).hexdigest()
+        or not isinstance(receipt.get("receipt_id"), str)
+        or not re.fullmatch(r"[A-Za-z0-9_-]+", receipt["receipt_id"])):
+    sys.exit("Call failed, uncertain or mismatched. Check its outcome before retrying.")
+print(receipt["receipt_id"])' "$PERMIT" "$WALLET"
+}
+RECEIPT=$(call_echo) || exit 1
+printf 'First receipt: %s\n' "$RECEIPT"
+REPLAY=$(call_echo) || exit 1
+printf 'Retry receipt: %s\n' "$REPLAY"
+test "$RECEIPT" = "$REPLAY" || { echo "Receipt IDs differ. Check the permit before retrying."; exit 1; }
 
-# 3. Fetch the portable receipt and public trust keys.
-curl -fsS "$API/v1/receipts/$RECEIPT/portable" -H "X-API-Key: $KEY"
-curl -fsS "$API/.well-known/trust-keys.json"</code></pre>
-          <p>Terminal-only fallback for getting a key:</p>
-          <pre><code>curl -s -X POST https://api.agentmiddleware.dev/v1/demo/keys</code></pre>
+curl -fsS --max-time 30 "$API/v1/receipts/$RECEIPT/portable" -H "X-API-Key: $KEY" || exit 1
+curl -fsS --max-time 30 "$API/.well-known/trust-keys.json"
+)</code></pre>
+          <p id="check-call" tabindex="-1">Check <code>GET /v1/receipts?permit_id=YOUR_PERMIT_ID</code>
+            with the original API key and the printed permit ID. A missing receipt leaves the outcome unknown.
+            Confirm the outcome with the tool before retrying.</p>
+          <p>To <a href="/docs/calls-and-request-keys/">retry the same call</a> after a restart,
+            reuse the printed request key, permit ID, wallet and original arguments.</p>
+          <p>The final commands fetch the receipt and public keys. Follow the <a href="/proof/">offline verification guide</a> to check the signature.</p>
+          <p>Get a key from the terminal</p>
+          <pre id="demo-key-terminal" tabindex="0" aria-label="Get a demo key with curl"><code>curl -s -X POST https://api.agentmiddleware.dev/v1/demo/keys</code></pre>
         </section>
       </section>
     </main>

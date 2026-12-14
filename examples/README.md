@@ -161,6 +161,23 @@ python examples/mcp_tool_example.py --serve
 
 ---
 
+### `verifiable-intent-demo/`: Verifiable Intent + AMW checkout (Preview)
+
+Self contained demo of Agent Middleware in front of a simulated merchant
+checkout authorized with a compact Verifiable Intent (VI) mandate. Shows allow,
+block (over amount and wrong merchant), and retry with the same request key
+dispatching at most once. Keys are generated at runtime. No real payments.
+
+**Run:**
+
+```bash
+bash examples/verifiable-intent-demo/run.sh
+```
+
+See [`verifiable-intent-demo/README.md`](verifiable-intent-demo/README.md) for
+expected output and Limitations. Covered by
+`examples/tests/test_verifiable_intent_demo.py`.
+
 ### `acta_receipt_interop.py` — Research experiment (not a product path)
 
 Executable research (see the module docstring for the research question):

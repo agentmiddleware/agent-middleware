@@ -61,31 +61,31 @@
     "audit",
     "govern"
   ],
-  "canonical_api": "https://api.thisisatest.tech",
+  "canonical_api": "https://api.agentmiddleware.dev",
   "human_site": "https://www.agentmiddleware.dev/",
   "github": "https://github.com/agentmiddleware/agent-middleware",
   "github_access": "public",
   "discovery": {
-    "agent_manifest": "https://api.thisisatest.tech/.well-known/agent.json",
-    "llm_txt": "https://api.thisisatest.tech/llm.txt",
-    "llms_txt": "https://api.thisisatest.tech/llms.txt",
-    "mcp_tools": "https://api.thisisatest.tech/mcp/tools.json",
-    "openapi": "https://api.thisisatest.tech/openapi.json",
-    "capability_index": "https://api.thisisatest.tech/v1/discover",
-    "dependency_truth": "https://api.thisisatest.tech/health/dependencies"
+    "agent_manifest": "https://api.agentmiddleware.dev/.well-known/agent.json",
+    "llm_txt": "https://api.agentmiddleware.dev/llm.txt",
+    "llms_txt": "https://api.agentmiddleware.dev/llms.txt",
+    "mcp_tools": "https://api.agentmiddleware.dev/mcp/tools.json",
+    "openapi": "https://api.agentmiddleware.dev/openapi.json",
+    "capability_index": "https://api.agentmiddleware.dev/v1/discover",
+    "dependency_truth": "https://api.agentmiddleware.dev/health/dependencies"
   },
   "bootstrap_sequence": [
-    "https://api.thisisatest.tech/.well-known/agent.json",
-    "https://api.thisisatest.tech/llms.txt",
-    "https://api.thisisatest.tech/mcp/tools.json",
-    "https://api.thisisatest.tech/openapi.json"
+    "https://api.agentmiddleware.dev/.well-known/agent.json",
+    "https://api.agentmiddleware.dev/llms.txt",
+    "https://api.agentmiddleware.dev/mcp/tools.json",
+    "https://api.agentmiddleware.dev/openapi.json"
   ],
-  "simulation_and_dependency_truth": "https://api.thisisatest.tech/health/dependencies",
+  "simulation_and_dependency_truth": "https://api.agentmiddleware.dev/health/dependencies",
   "try_it": {
     "mode": "local_self_hosted",
     "repository": "https://github.com/agentmiddleware/agent-middleware",
     "repository_access": "public",
-    "command": "make prove-trust-plane",
+    "command": "make -C gateway prove-trust-plane",
     "live_access": "operator_issued",
     "requires_live_credentials": false,
     "proves": [

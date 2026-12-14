@@ -144,7 +144,7 @@
                 "@type": "HowToStep",
                 "position": 1,
                 "name": "Download the signed bundle and the key snapshot",
-                "text": "Save receipt.json, trust-keys.json, and verify_receipt.py from this page with curl. All three stay downloadable by anyone, with no account and no key.",
+                "text": "Use curl to save receipt.json, trust-keys.json, verify_receipt.py and jcs.py in the same directory. All four downloads are public.",
                 "url": "https://www.agentmiddleware.dev/proof/#artifact-title"
               },
               {
@@ -204,24 +204,25 @@
             <h2 id="artifact-title">Signed claims from the portable bundle.</h2>
           </div>
           <p data-proof-message>
-            Loading the published receipt and matching public-key snapshot…
+            These fields come from the published receipt. Download all four files
+            and run the offline verifier to check the signature.
           </p>
         </div>
         <div class="proof-grid artifact-grid" aria-live="polite">
           <article class="proof-col">
             <div class="proof-label">
               <span>Receipt</span>
-              <span class="badge" data-proof-status>loading artifact</span>
+              <span class="badge" data-proof-status>sample</span>
             </div>
             <dl>
-              <div class="row"><dt>receipt</dt><dd data-proof-field="receipt_id">loading…</dd></div>
-              <div class="row"><dt>tool</dt><dd data-proof-field="tool">loading…</dd></div>
-              <div class="row"><dt>outcome</dt><dd data-proof-field="outcome">loading…</dd></div>
-              <div class="row"><dt>charged</dt><dd data-proof-field="credits_charged">loading…</dd></div>
-              <div class="row"><dt>permit</dt><dd data-proof-field="permit_id">loading…</dd></div>
-              <div class="row"><dt>idempotency</dt><dd data-proof-field="idempotency_record_id">loading…</dd></div>
-              <div class="row"><dt>issued</dt><dd data-proof-field="created_at">loading…</dd></div>
-              <div class="row"><dt>key</dt><dd data-proof-field="kid">loading…</dd></div>
+              <div class="row"><dt>receipt</dt><dd data-proof-field="receipt_id">@@PROOF_CLAIM_RECEIPT_ID@@</dd></div>
+              <div class="row"><dt>tool</dt><dd data-proof-field="tool">@@PROOF_CLAIM_TOOL@@</dd></div>
+              <div class="row"><dt>outcome</dt><dd data-proof-field="outcome">@@PROOF_CLAIM_OUTCOME@@</dd></div>
+              <div class="row"><dt>charged</dt><dd data-proof-field="credits_charged">@@PROOF_CLAIM_CREDITS_CHARGED@@</dd></div>
+              <div class="row"><dt>permit</dt><dd data-proof-field="permit_id">@@PROOF_CLAIM_PERMIT_ID@@</dd></div>
+              <div class="row"><dt>idempotency</dt><dd data-proof-field="idempotency_record_id">@@PROOF_CLAIM_IDEMPOTENCY_RECORD_ID@@</dd></div>
+              <div class="row"><dt>issued</dt><dd data-proof-field="created_at">@@PROOF_CLAIM_CREATED_AT@@</dd></div>
+              <div class="row"><dt>key</dt><dd data-proof-field="kid">@@PROOF_CLAIM_KID@@</dd></div>
             </dl>
           </article>
           <article class="proof-col replay artifact-downloads">
@@ -230,8 +231,8 @@
               <span class="badge">exact files</span>
             </div>
             <p>
-              Keep both files together. The receipt contains the signed bytes;
-              the snapshot contains the matching Ed25519 public key.
+              Keep all four files together. The receipt contains the signed
+              bytes and the snapshot contains the matching Ed25519 public key.
             </p>
             <a
               class="button button-primary"
@@ -298,19 +299,20 @@ python3 verify_receipt.py \
             The gateway signed this receipt while it answered at
             <code>api.thisisatest.tech</code>, so the receipt and the key
             snapshot name that earlier hostname as the issuer. Keep it in
-            <code>--expect-issuer</code> for this sample. Live calls use
-            <code>api.agentmiddleware.dev</code>.
+            <code>--expect-issuer</code> for this sample. Send live requests to
+            <code>api.agentmiddleware.dev</code> and pin the expected receipt issuer
+            separately from the API hostname.
           </p>
           <p>
             The verifier is a standalone script published on this page: it
             checks the signature over the receipt's hashes using the supplied
             key snapshot, with no account and no call back to the gateway.
-            Anyone with a source checkout can use the SDK CLI
-            <code>b2a-verify-receipt</code> instead. The same public key set
-            is also served live, with no key needed, at
+            If you installed <code>amw-sdk[verify]</code>, you can also run
+            <code>amw verify</code> with the same arguments.
+            For a current receipt, download the gateway key document from
             <code>https://api.agentmiddleware.dev/.well-known/trust-keys.json</code>
-            (and
-            <code>https://api.agentmiddleware.dev/.well-known/jwks.json</code>).
+            and pass that file to <code>--keys</code>. The separate
+            <code>/.well-known/jwks.json</code> endpoint serves JOSE clients.
           </p>
         </div>
       </section>

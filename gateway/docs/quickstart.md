@@ -405,22 +405,28 @@ verifier again if you want the proof.
 
 ## 10. Bring an off-the-shelf MCP client (optional)
 
-Everything above used raw JSON-RPC so you could see each moving part. The
-same server also speaks standard MCP (Streamable HTTP, official SDK) at
-`POST $API_URL/mcp` — point MCP Inspector or any standards-compliant client
-at it with your `X-API-Key` header. Standard clients cannot send permit
-context. This quickstart process sets
-`MCP_AUTO_MINT_SELF_ISSUED_PERMIT=true`, so the server mints a bounded,
-single-tool, short-lived permit per call from your wallet. A gateway that
-leaves that flag off (the default) refuses the call with
-`self_issued_permit_auto_mint_disabled` until you pass a `permit_id` or opt
-in. Pass an `Idempotency-Key` header (or the
-`io.agentmiddleware/idempotency_key` entry in `params._meta`) to make retries
-safe. The key must be a non-blank string of at most 128 characters; a key
-that is present but unusable is refused before anything is minted or charged,
-and a call with no key at all is a new charged operation every time.
-`tests/test_minimal_path_e2e.py` drives exactly this with the official
-Python SDK client.
+The same server also supports standard MCP over Streamable HTTP. Point
+MCP Inspector or another client at `$API_URL/mcp` and authenticate with
+your `X-API-Key` header. Standard MCP clients can present a
+permit in `params._meta["io.agentmiddleware/permit_id"]`. For a fresh
+permit and a runnable Python client, see the
+[local retry walkthrough](../../QUICKSTART.md). The permit from step 4
+has too little budget left after the overspend exercise.
+
+Every explicit permit requires an `Idempotency-Key` header or
+`params._meta["io.agentmiddleware/idempotency_key"]`. Choose a non-blank
+key of at most 128 characters for each operation and reuse it on retries.
+Without a caller key, an eligible mutating call on an automatically
+issued permit has only a bounded retry window. The gateway refuses
+calls for which it cannot derive a safe key.
+
+The local quickstart enables `MCP_AUTO_MINT_SELF_ISSUED_PERMIT=true`
+for clients that cannot send permit metadata. Automatic issuance is off
+by default for non-demo callers. If you receive
+`self_issued_permit_auto_mint_disabled`, obtain a permit from
+`POST /v1/permits` and send its ID and a request key.
+`tests/test_minimal_path_e2e.py` covers the opted-in path with the
+official Python SDK client.
 
 ## 11. Call the demo tenant with curl (optional)
 

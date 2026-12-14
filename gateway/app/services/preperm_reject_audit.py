@@ -20,6 +20,7 @@ from app.audit.lightweight import record_audit
 from app.core.auth import AuthContext
 from app.core.build_metadata import get_build_commit_sha
 from app.core.config import get_settings
+from app.middleware.refusal_audit import invocation_audit
 from app.services.audit_log import record_audit_event
 
 logger = logging.getLogger(__name__)
@@ -170,6 +171,10 @@ async def record_preperm_reject(
             error=reason_code,
             metadata=metadata,
         )
+        # The signed event also adds a denial leaf under transparency. Only
+        # suppress the generic fallback once that write actually succeeded.
+        if context := invocation_audit.get():
+            context.recorded = True
     except Exception as exc:
         # Includes AuditChainContendedError and any store failure. The refusal
         # the caller already chose must still go out unchanged.

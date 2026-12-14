@@ -6,7 +6,7 @@ permit is appropriate when a reusable tool and budget envelope is sufficient,
 such as a read-only lookup whose arguments may vary within that authority.
 Tool permits do not bind an exact action payload.
 
-AMW is a pre-revenue Preview. The gateway is Fair Source, FSL-1.1-ALv2.
+AMW is a Preview. The gateway is Fair Source, FSL-1.1-ALv2.
 **Live action-permit issuance remains frozen.** The normal application does not
 mount or advertise `POST /v1/action-permits`. Only explicit fixtures mount the
 router and provide a qualified action binding. The SDK helpers and

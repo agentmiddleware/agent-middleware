@@ -349,17 +349,23 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
                 task = await load_task(session, task_id)
                 if task.assigned_bot_id != bot_id:
                     raise HubError("bot_not_allowed", detail="token is not the assigned worker")
-                turn = await write_worker_turn(
-                    session,
-                    task,
-                    settings=deps.settings,
-                    queue=deps.queue,
-                    clock=deps.clock,
-                    actor_id=bot_id,
-                    actor_type="bot",
-                    content=raw["content"],
-                    final=final,
-                )
+                try:
+                    turn = await write_worker_turn(
+                        session,
+                        task,
+                        settings=deps.settings,
+                        queue=deps.queue,
+                        clock=deps.clock,
+                        actor_id=bot_id,
+                        actor_type="bot",
+                        content=raw["content"],
+                        final=final,
+                    )
+                except HubError as exc:
+                    if exc.code != "turn_limit_exceeded":
+                        raise
+                    # Preserve the terminal transition and its audit row on this 409.
+                    return JSONResponse(status_code=exc.http_status, content=exc.body())
                 body = turn_dict(turn)
         return JSONResponse(status_code=201, content=body)
 

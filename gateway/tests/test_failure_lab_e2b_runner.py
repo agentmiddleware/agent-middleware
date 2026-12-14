@@ -275,3 +275,21 @@ def test_normal_exit_unblocks_signal_watcher():
         runner["_stop_shutdown_watcher"]()
         for watcher in watchers:
             watcher.join(timeout=2.0)
+
+
+def test_die_after_install_unblocks_signal_watcher():
+    """die() after install must stop the watcher so exit 2 cannot hang."""
+    runner = runpy.run_path(str(RUNNER))
+    runner["_install_signal_handlers"]()
+    watchers = [t for t in threading.enumerate() if t.name == "e2b-signal-watcher"]
+    try:
+        assert len(watchers) == 1
+        with pytest.raises(SystemExit) as exc_info:
+            runner["die"]("forced failure after install", code=2)
+        assert exc_info.value.code == 2
+        watchers[0].join(timeout=2.0)
+        assert not watchers[0].is_alive()
+    finally:
+        runner["_stop_shutdown_watcher"]()
+        for watcher in watchers:
+            watcher.join(timeout=2.0)

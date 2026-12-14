@@ -17,7 +17,6 @@ Layouts supported via --repo-root (default: repository root of this file):
 from __future__ import annotations
 
 import argparse
-import atexit
 import concurrent.futures
 import contextlib
 import io
@@ -202,6 +201,9 @@ class LabLayout:
 
 def die(message: str, code: int = 2) -> None:
     sys.stderr.write(f"{message}\n")
+    # Unblock the non-daemon signal watcher before exiting. atexit cannot do
+    # this: CPython joins non-daemon threads before running atexit hooks.
+    _stop_shutdown_watcher()
     raise SystemExit(code)
 
 
@@ -701,10 +703,11 @@ def _shutdown_watcher() -> None:
 
 
 def _stop_shutdown_watcher() -> None:
-    """Unblock the watcher so a normal process exit is not stuck joining it.
+    """Unblock the watcher so process exit is not stuck joining it.
 
     Closing the write end yields EOF on the reader's os.read. Safe to call more
-    than once (atexit and an explicit main teardown).
+    than once (main finally, die(), and tests). Do not rely on atexit: CPython
+    joins non-daemon threads before atexit hooks run.
     """
     global _WAKEUP_W
     with contextlib.suppress(ValueError, OSError):
@@ -812,7 +815,6 @@ def _install_signal_handlers() -> None:
         # CPython also writes the signal number here when a signal arrives.
         signal.set_wakeup_fd(_WAKEUP_W, warn_on_full_buffer=False)
         _WATCHER_STARTED.set()
-        atexit.register(_stop_shutdown_watcher)
         threading.Thread(
             target=_shutdown_watcher,
             name="e2b-signal-watcher",
@@ -1189,84 +1191,85 @@ def main(argv: list[str] | None = None) -> int:
             )
 
     _install_signal_handlers()
+    try:
+        # Never put the key into argv, files, or logs. Threads only receive a local.
+        results: list[ScenarioResult] = []
+        lock = threading.Lock()
 
-    # Never put the key into argv, files, or logs. Threads only receive a local.
-    results: list[ScenarioResult] = []
-    lock = threading.Lock()
-
-    if args.dry_run:
-        print(
-            f"Dry run: {len(scenarios)} scenario(s), concurrency={args.concurrency}, "
-            f"layout={layout.style}",
-            flush=True,
-        )
-
-        def _local(scenario: Scenario) -> ScenarioResult:
-            print(f"  start {scenario.test_id} {scenario.title}", flush=True)
-            result = run_local(layout, scenario, args.command_timeout)
+        if args.dry_run:
             print(
-                f"  done  {scenario.test_id} runner={result.status} ({result.duration_s:.1f}s)",
+                f"Dry run: {len(scenarios)} scenario(s), concurrency={args.concurrency}, "
+                f"layout={layout.style}",
                 flush=True,
             )
-            return result
 
-        _init_slots(args.concurrency)
-        _run_pool(
-            _local,
-            scenarios,
-            concurrency=args.concurrency,
-            results=results,
-            lock=lock,
-        )
-    else:
-        template_note = (
-            f", template={args.sandbox_template}" if args.sandbox_template else ""
-        )
-        print(
-            f"E2B run: {len(scenarios)} sandbox(es), concurrency={args.concurrency}, "
-            f"layout={layout.style}{template_note}",
-            flush=True,
-        )
-        payload = build_payload_tarball(layout)
-        print(f"  payload bytes={len(payload)}", flush=True)
+            def _local(scenario: Scenario) -> ScenarioResult:
+                print(f"  start {scenario.test_id} {scenario.title}", flush=True)
+                result = run_local(layout, scenario, args.command_timeout)
+                print(
+                    f"  done  {scenario.test_id} runner={result.status} ({result.duration_s:.1f}s)",
+                    flush=True,
+                )
+                return result
 
-        def _remote(scenario: Scenario) -> ScenarioResult:
-            print(f"  start {scenario.test_id} {scenario.title}", flush=True)
-            result = run_in_e2b(
-                layout,
-                scenario,
-                payload,
-                sandbox_timeout_s=args.sandbox_timeout,
-                command_timeout_s=args.command_timeout,
-                api_key=api_key,
-                sandbox_template=args.sandbox_template,
+            _init_slots(args.concurrency)
+            _run_pool(
+                _local,
+                scenarios,
+                concurrency=args.concurrency,
+                results=results,
+                lock=lock,
+            )
+        else:
+            template_note = (
+                f", template={args.sandbox_template}" if args.sandbox_template else ""
             )
             print(
-                f"  done  {scenario.test_id} runner={result.status} ({result.duration_s:.1f}s)",
+                f"E2B run: {len(scenarios)} sandbox(es), concurrency={args.concurrency}, "
+                f"layout={layout.style}{template_note}",
                 flush=True,
             )
-            return result
+            payload = build_payload_tarball(layout)
+            print(f"  payload bytes={len(payload)}", flush=True)
 
-        _init_slots(args.concurrency)
-        _run_pool(
-            _remote,
-            scenarios,
-            concurrency=args.concurrency,
-            results=results,
-            lock=lock,
-        )
+            def _remote(scenario: Scenario) -> ScenarioResult:
+                print(f"  start {scenario.test_id} {scenario.title}", flush=True)
+                result = run_in_e2b(
+                    layout,
+                    scenario,
+                    payload,
+                    sandbox_timeout_s=args.sandbox_timeout,
+                    command_timeout_s=args.command_timeout,
+                    api_key=api_key,
+                    sandbox_template=args.sandbox_template,
+                )
+                print(
+                    f"  done  {scenario.test_id} runner={result.status} ({result.duration_s:.1f}s)",
+                    flush=True,
+                )
+                return result
 
-    print_summary(results, dry_run=args.dry_run)
-    # Unblock the startup watcher so a successful run does not hang on join.
-    _stop_shutdown_watcher()
-    if _KILL_FAILURES:
-        sys.stderr.write(
-            "WARNING: could not confirm kill for sandbox(es): "
-            + ", ".join(_KILL_FAILURES)
-            + " (they expire at the sandbox lifetime)\n"
-        )
-        return 1
-    return 0 if all(r.status == "PASS" for r in results) else 1
+            _init_slots(args.concurrency)
+            _run_pool(
+                _remote,
+                scenarios,
+                concurrency=args.concurrency,
+                results=results,
+                lock=lock,
+            )
+
+        print_summary(results, dry_run=args.dry_run)
+        if _KILL_FAILURES:
+            sys.stderr.write(
+                "WARNING: could not confirm kill for sandbox(es): "
+                + ", ".join(_KILL_FAILURES)
+                + " (they expire at the sandbox lifetime)\n"
+            )
+            return 1
+        return 0 if all(r.status == "PASS" for r in results) else 1
+    finally:
+        # Unblock the non-daemon watcher on every exit path, including exceptions.
+        _stop_shutdown_watcher()
 
 
 if __name__ == "__main__":

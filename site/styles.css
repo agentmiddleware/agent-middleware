@@ -1634,11 +1634,6 @@ main,
   height: 32px;
 }
 
-/* Footer stays on the dark ink ground; the light outline is for print only. */
-.footer-sponsor-badge-light {
-  display: none;
-}
-
 .footer-directory {
   display: grid;
   gap: 0.5rem;
@@ -3244,14 +3239,6 @@ body.site-light:not(.home-light) .site-footer::before {
   .amw-a11y-toggle,
   .amw-a11y-panel {
     display: none;
-  }
-
-  .footer-sponsor-badge-dark {
-    display: none;
-  }
-
-  .footer-sponsor-badge-light {
-    display: block;
   }
 
   .hero {

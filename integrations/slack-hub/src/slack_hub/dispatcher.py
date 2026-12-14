@@ -12,7 +12,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING
 
 import structlog
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from slack_hub.approvals import expire_due
@@ -20,13 +20,13 @@ from slack_hub.audit import append_audit
 from slack_hub.clock import Clock, SystemClock
 from slack_hub.db import Task, TranscriptPost, Turn
 from slack_hub.hub_errors import HubError
-from slack_hub.ids import is_receipt_id
+from slack_hub.ids import is_receipt_id, new_id
 from slack_hub.limits import FixtureLimiter, LimitKind, LimitRequest
 from slack_hub.policy import PolicyInput, check
 from slack_hub.providers.base import Provider, ProviderResult, TurnView
 from slack_hub.queue import DurableQueue, Job
 from slack_hub.settings import HubSettings
-from slack_hub.slack.transcript import SlackTranscript
+from slack_hub.slack.transcript import SlackPostRejected, SlackTranscript
 from slack_hub.state_machine import transition
 from slack_hub.tasks import (
     add_turn,
@@ -411,50 +411,97 @@ class Dispatcher:
         )
 
     async def flush_transcripts(self) -> None:
-        """Post pending transcript rows. Failures do not change task state."""
+        """Claim one post per task at a time, including initial thread creation."""
+        post = TranscriptPost
+        eligible = or_(
+            and_(post.status == "pending", post.last_error.is_(None)),
+            and_(post.status == "failed", post.attempts < MAX_ATTEMPTS),
+        )
         async with self.session_factory() as session:
-            async with session.begin():
-                rows = (
-                    await session.scalars(
-                        select(TranscriptPost).where(
-                            TranscriptPost.status.in_(("pending", "failed"))
+            candidates = (
+                await session.execute(
+                    select(post.post_id, post.task_id)
+                    .where(eligible)
+                    .order_by(post.created_at, post.post_id)
+                )
+            ).all()
+        for post_id, task_id in candidates:
+            # An unresolved earlier post (including a lost response) must
+            # continue to own thread creation, even if the worker crashes.
+            first = (
+                select(post.post_id)
+                .where(
+                    post.task_id == task_id,
+                    or_(post.status == "pending", eligible),
+                )
+                .order_by(post.created_at, post.post_id)
+                .limit(1)
+                .scalar_subquery()
+            )
+            token = new_id("posting")
+            async with self.session_factory.begin() as session:
+                row = await session.scalar(
+                    update(post)
+                    .where(post.post_id == post_id, post.post_id == first, eligible)
+                    .values(
+                        status="pending",
+                        attempts=post.attempts + 1,
+                        last_error=token,
+                        updated_at=self.clock.now(),
+                    )
+                    .returning(post)
+                    .execution_options(synchronize_session=False)
+                )
+                if row is None:
+                    continue
+                task = await session.get(Task, task_id)
+                if task is None:
+                    continue
+                turn_id = row.turn_id
+                turn = await session.get(Turn, turn_id) if turn_id else None
+                text = turn.content if turn else task.input_text
+                channel_id, thread_ts = task.channel_id, task.thread_ts
+
+            # A rolled-back completion must never authorize a second post.
+            finish = update(post).where(
+                post.post_id == post_id, post.status == "pending", post.last_error == token
+            )
+            try:
+                ts = await self.transcript.post(
+                    channel_id=channel_id, thread_ts=thread_ts, text=text
+                )
+            except SlackPostRejected:
+                async with self.session_factory.begin() as session:
+                    await session.execute(
+                        finish.values(
+                            status="failed", last_error="post_rejected", updated_at=self.clock.now()
                         )
                     )
-                ).all()
-                now = self.clock.now()
-                for row in rows:
-                    if row.attempts >= MAX_ATTEMPTS and row.status == "failed":
-                        continue
-                    task = await session.get(Task, row.task_id)
-                    if task is None:
-                        continue
-                    text = task.input_text
-                    if row.turn_id:
-                        turn = await session.get(Turn, row.turn_id)
-                        if turn is not None:
-                            text = turn.content
-                    try:
-                        ts = await self.transcript.post(
-                            channel_id=task.channel_id,
-                            thread_ts=task.thread_ts,
-                            text=text,
-                        )
-                    except Exception as exc:
-                        row.status = "failed"
-                        row.attempts = int(row.attempts or 0) + 1
-                        row.last_error = str(exc)[:400]
-                        row.updated_at = now
-                        continue
-                    row.status = "posted"
-                    row.slack_ts = ts
-                    row.attempts = int(row.attempts or 0) + 1
-                    row.updated_at = now
-                    if row.turn_id:
-                        turn = await session.get(Turn, row.turn_id)
-                        if turn is not None:
-                            turn.slack_ts = ts
-                    if task.thread_ts is None:
-                        task.thread_ts = ts
+                continue
+            except Exception:
+                log.warning("transcript_outcome_unknown", post_id=post_id)
+                continue
+
+            async with self.session_factory.begin() as session:
+                saved = await session.scalar(
+                    finish.values(
+                        status="posted", slack_ts=ts, last_error=None, updated_at=self.clock.now()
+                    ).returning(post.post_id)
+                )
+                if saved is None:
+                    continue
+                if turn_id:
+                    await session.execute(
+                        update(Turn)
+                        .where(Turn.turn_id == turn_id, Turn.task_id == task_id)
+                        .values(slack_ts=ts)
+                    )
+                if thread_ts is None:
+                    await session.execute(
+                        update(Task)
+                        .where(Task.task_id == task_id, Task.thread_ts.is_(None))
+                        .values(thread_ts=ts)
+                    )
 
 
 if TYPE_CHECKING:

@@ -108,7 +108,8 @@ async def transition(
             turn_count=task.turn_count,
             permit_id=task.permit_id,
             last_receipt_id=task.last_receipt_id,
-            thread_ts=task.thread_ts,
+            # Thread binding has its own writer. A stale transition must
+            # never overwrite a Slack timestamp committed during the send.
             requires_approval=task.requires_approval,
         )
         .execution_options(synchronize_session=False)

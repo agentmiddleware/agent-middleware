@@ -156,18 +156,28 @@ async def handle_event_callback(
         return {"ok": True, "task_id": task.task_id, "turn_id": turn.turn_id}
 
     command = _COMMAND.match(text) if in_thread else None
+    # Registered workers have their own reply path above. A wildcard requester
+    # list still requires a human sender for new tasks and thread commands.
+    human_command = command is not None or (not in_thread and task_command is not None)
+    human_sender = (
+        bool(user_id)
+        and user_id.isprintable()
+        and not any(char.isspace() for char in user_id)
+        and bot_id is None
+        and event.get("bot_profile") is None
+        and event.get("subtype") != "bot_message"
+    )
     # Approval authority is independent of permission to request tasks.
     approver_action = (
         command is not None
         and command.group(1).lower() in {"approve", "deny", "cancel"}
-        and not bot_id
         and user_id in settings.hub_approvers.get(team or "", [])
     )
-    if (command and not user_id) or (
+    if (human_command and not human_sender) or (
         user_id and not approver_action and not requester_allowed(settings, team or "", user_id)
     ):
         row.outcome = "ignored"
-        await _deny_audit(session, clock, None, "not_allowlisted", user_id)
+        await _deny_audit(session, clock, None, "not_allowlisted", user_id or "unknown")
         return {"ok": True, "ignored": "not_allowlisted"}
 
     if task_command is not None and not in_thread:

@@ -56,7 +56,7 @@ Each claim points at where it is stated or implemented in this repository.
   party audit result.
 - **Not a standard.** The formats in [spec/](../spec/) are drafts. AMW is not a
   standard and is not endorsed by any standards body.
-- **No customer or deployment claims.** AMW is pre-revenue Preview software.
+- **No customer or deployment claims.** AMW is Preview software.
 - **No metrics or benchmarks.** We publish no performance, adoption, cost
   savings, or reliability numbers. Do not cite any.
 - **No uptime promise.** No public uptime SLA, RTO, RPO, tenant isolation

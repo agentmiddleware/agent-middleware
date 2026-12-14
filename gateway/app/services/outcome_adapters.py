@@ -277,7 +277,9 @@ class StripeTestRefundAdapter:
     transport: httpx.AsyncBaseTransport | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
-        if not re.fullmatch(r"[sr]k_test_[A-Za-z0-9_]+", self.key.get_secret_value()):
+        if not re.fullmatch(
+            r"(?:sk|rk|rkcs)_test_[A-Za-z0-9_]+", self.key.get_secret_value()
+        ):
             raise ValueError("stripe_test_key_required")
 
     async def observe(

@@ -1,0 +1,99 @@
+"""Offline contract checks. No socket or external account required."""
+
+import io
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
+
+import uptime_probe as probe
+
+HEALTH = b'{"status":"healthy"}'
+READY = b'{"status":"healthy","runtime_degradation":{"degraded":false}}'
+
+
+def response(body, status=200, length=None):
+    stream = io.BytesIO(body)
+    stream.status = status
+    stream.headers = {"Content-Length": str(len(body) if length is None else length)}
+    return stream
+
+
+class ProbeTest(unittest.TestCase):
+    def test_strict_body(self):
+        for body in (
+            b"",
+            HEALTH + b"{}",
+            b"[]",
+            b'{"status":"healthy","status":"healthy"}',
+            b'{"status":"healthy","x":NaN}',
+            HEALTH[:-1],
+            b" " * probe.LIMIT + HEALTH,
+        ):
+            with self.subTest(body=body[:50]):
+                self.assertNotEqual(
+                    probe.check(Mock(return_value=response(body)), "/health"), "ok"
+                )
+        for body in (
+            HEALTH,
+            READY.replace(b"false", b"true"),
+            READY.replace(b"false", b"0"),
+            READY.replace(b"false", b'"false"'),
+        ):
+            with self.subTest(body=body):
+                self.assertNotEqual(
+                    probe.check(
+                        Mock(return_value=response(body)), "/health/dependencies"
+                    ),
+                    "ok",
+                )
+
+    def test_http_and_incomplete_transfer(self):
+        self.assertIsNone(
+            probe.NoRedirect().redirect_request(None, None, 302, "", {}, "")
+        )
+        self.assertEqual(
+            probe.check(lambda *a, **k: response(HEALTH, 302), "/health"), "http_302"
+        )
+        self.assertEqual(
+            probe.check(lambda *a, **k: response(HEALTH, length=100), "/health"),
+            "incomplete",
+        )
+
+    @patch.object(probe.time, "sleep")
+    @patch.object(probe, "build_opener")
+    def test_retry_and_heartbeat(self, opener, sleep):
+        with TemporaryDirectory() as folder, redirect_stdout(io.StringIO()) as log:
+            path = Path(folder) / "last"
+            self.assertEqual(probe.main(["--check-heartbeat", path.as_posix()]), 2)
+            fetch = opener.return_value.open
+            fetch.side_effect = [
+                response(b"private body", 503),
+                response(READY),
+                response(HEALTH),
+                response(READY),
+                response(HEALTH),
+            ]
+            self.assertEqual(probe.main(["--heartbeat", str(path)]), 0)
+            self.assertEqual(probe.heartbeat_status(path), 0)
+            sleep.assert_called_once_with(20)
+            calls = fetch.call_args_list
+            self.assertEqual(len(calls), 5)
+            self.assertEqual(calls[0], calls[-1])
+            self.assertEqual(len({c.args[0] for c in calls}), 4)
+            self.assertNotIn("private body", log.getvalue())
+            with patch.object(probe.time, "time", return_value=probe.time.time() + 700):
+                self.assertEqual(probe.heartbeat_status(path), 2)
+                fetch.side_effect = TimeoutError
+                self.assertEqual(probe.main(["--heartbeat", str(path)]), 1)
+                self.assertEqual(probe.heartbeat_status(path), 1)
+                self.assertIn("heartbeat_gap", log.getvalue())
+
+    def test_corrupt_or_future_heartbeat(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "last"
+            for value in ("", "broken", "0 0", "999999999999 0", "0 x"):
+                with self.subTest(value=value):
+                    path.write_text(value, encoding="ascii")
+                    self.assertEqual(probe.heartbeat_status(path), 2)

@@ -342,11 +342,10 @@ the [Agent Middleware (AMW) `amw` verifier](../../sdk/python/README.md).
 Neither imports the application.
 
 **An exported bundle does not carry enough to find the key.** `keys_url` is a
-relative path and `issuer` is whatever `PUBLIC_URL` was set to, which in a
-sandbox is empty. Neither is signed. An offline holder therefore has to know
-the issuing origin from somewhere else before the signature means anything —
-which is the first-party key distribution limitation, arriving from a
-different direction.
+relative path. The `issuer` field uses `RECEIPT_ISSUER` when set and falls back
+to `PUBLIC_URL`. Both can be empty in a sandbox. Neither field is signed.
+An offline holder needs an independently trusted public key and expected
+issuer to establish who signed the receipt.
 
 ### T06 is expected to fail, and it stays
 

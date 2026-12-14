@@ -2,30 +2,33 @@
 title: Python SDK
 section: Reference
 order: 3
-description: Install the source SDK and discover tools with a wallet key.
+description: Install amw-sdk from PyPI and discover tools with a wallet key.
 ---
 
 # Python SDK
 
-Install `b2a-sdk` from the [canonical source checkout](https://github.com/agentmiddleware/agent-middleware/tree/main/sdk/python). The source package is not published to PyPI. Add the `verify` extra for offline Receipt verification.
+Use Python 3.10 or later. Install [amw-sdk from PyPI](https://pypi.org/project/amw-sdk/) in a virtual environment. The `verify` extra includes offline Receipt verification.
 
 ```bash
-git clone https://github.com/agentmiddleware/agent-middleware
-cd agent-middleware
-python3 -m pip install -e './sdk/python[verify]'
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install 'amw-sdk[verify]'
 ```
 
-Pass the gateway URL explicitly and replace the placeholders with your own key and endpoint:
+Import the client from `amw`. The older `b2a_sdk` import is a deprecated alias. For development, see the [source installation instructions](https://github.com/agentmiddleware/agent-middleware/tree/main/sdk/python#installation).
+
+Set `AMW_API_KEY` to your wallet key in your environment. This example lists tools on the hosted gateway.
 
 ```python
 import asyncio
-from b2a_sdk import AgentMiddlewareClient
+import os
+from amw import AgentMiddlewareClient
 
 
 async def main():
     async with AgentMiddlewareClient(
-        api_key="YOUR_DEMO_KEY",
-        base_url="YOUR_API_URL",
+        api_key=os.environ["AMW_API_KEY"],
+        base_url="https://api.agentmiddleware.dev",
     ) as client:
         for tool in await client.discover_tools():
             print(tool.name)
@@ -34,4 +37,4 @@ async def main():
 asyncio.run(main())
 ```
 
-`create_permit` and `invoke_tool` both require a caller supplied, nonblank Request key. `invoke_tool` returns a Receipt on success. A changed request under the same key raises `IdempotencyConflictError`; an uncertain upstream outcome raises `DeliveryUncertainError` with a `receipt_id`. See the [SDK example](https://github.com/agentmiddleware/agent-middleware/blob/main/sdk/python/README.md#governed-tool-call) for the full Permit and Call sequence and [Receipts](/docs/receipts/) for offline verification.
+Supply a separate, stable Request key to each of `create_permit` and `invoke_tool`. On success, `invoke_tool` returns an `InvocationResult` with a signed `receipt`. A changed request under the same key raises `IdempotencyConflictError`. An uncertain upstream outcome raises `DeliveryUncertainError` with a `receipt_id`. See the [SDK example](https://github.com/agentmiddleware/agent-middleware/blob/main/sdk/python/README.md#governed-tool-call) for the full Permit and Call sequence and [Receipts](/docs/receipts/) for offline verification.

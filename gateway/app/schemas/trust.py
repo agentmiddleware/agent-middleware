@@ -524,7 +524,7 @@ class PortableReceiptResponse(BaseModel):
     schema_version: str = "1.0"
     receipt_id: str
     issuer: str = Field(
-        description="Public origin of the issuing plane; empty when PUBLIC_URL is unset."
+        description="Receipt issuer label, defaulting to the configured public origin."
     )
     alg: str = "Ed25519"
     kid: str = Field(description="Identifies which published key signed this receipt.")

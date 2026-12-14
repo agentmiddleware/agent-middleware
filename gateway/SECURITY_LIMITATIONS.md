@@ -146,6 +146,11 @@ repo; do not Redeploy from GitHub source).
 - Set `PUBLIC_URL` to the public HTTPS API origin (Railway host or custom
   domain). Agents and `/llm.txt` use it; do not leave production pointing at
   localhost.
+- `RECEIPT_ISSUER` optionally pins the label on exported receipts, resolutions
+  and trust keys. It defaults to `PUBLIC_URL`. Before switching API hosts,
+  preserve the previous issuer if verifiers pin it. Verify an existing and a
+  new receipt with trusted keys after the change. The issuer label alone does
+  not authenticate a key. Keep historical proof files unchanged.
 - Set `VALID_API_KEYS` only via host secrets / Railway service variables. The
   API-only `.railway/railway.ts` graph preserves the key
   name without owning or exposing its value; every configured API key uses

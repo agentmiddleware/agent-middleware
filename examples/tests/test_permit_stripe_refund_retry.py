@@ -47,6 +47,12 @@ class FakeStripe:
         form = {k: v[0] for k, v in parse_qs(request.content.decode()).items()}
         if request.method == "POST" and request.url.path == "/v1/payment_intents":
             assert form["amount"] == "100" and form["currency"] == "usd"
+            assert form["payment_method"] == "pm_card_visa"
+            assert form["confirm"] == "true" and form["off_session"] == "true"
+            assert (
+                "payment_method_types[]" not in form
+                and "payment_method_types" not in form
+            )
             return httpx.Response(
                 200,
                 json={
@@ -268,6 +274,9 @@ def test_stripe_refund_server_repr_hides_the_key() -> None:
     [
         pytest.param("sk_live_" + "x" * 24, id="secret-live"),
         pytest.param("rk_live_" + "x" * 24, id="restricted-live"),
+        pytest.param("rkcs_live_" + "x" * 24, id="claimable-live"),
+        pytest.param("rkcs_test_", id="claimable-empty"),
+        pytest.param("rkcs_test_x x", id="claimable-whitespace"),
         pytest.param("pk_test_" + "x" * 24, id="publishable-test"),
         pytest.param("sk_" + "x" * 24, id="no-mode"),
         pytest.param("", id="empty"),
@@ -299,7 +308,7 @@ def test_refuses_anything_but_a_test_mode_key(
         assert key not in err
 
 
-@pytest.mark.parametrize("prefix", ["sk_test_", "rk_test_"])
+@pytest.mark.parametrize("prefix", ["sk_test_", "rk_test_", "rkcs_test_"])
 def test_accepts_test_mode_secret_and_restricted_keys(prefix: str) -> None:
     key = prefix + "x" * 24
     assert example.require_test_key({"STRIPE_SECRET_KEY": key}) == key

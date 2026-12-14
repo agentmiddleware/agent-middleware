@@ -1222,6 +1222,76 @@ class PaginationTests(unittest.TestCase):
             "pageInfo": {"hasNextPage": bool(after), "endCursor": after},
         }
 
+    def repo_page(self, nodes, count, after=None):
+        return {
+            "repository": {
+                "pullRequests": {**self.page(nodes, after), "totalCount": count}
+            }
+        }
+
+    def sync_pr(self, **overrides):
+        return pull_request(
+            **{
+                "id": "pr",
+                "headRefOid": "current",
+                "declared": self.page([]),
+                "reviews": self.page([]),
+                "reviewThreads": self.page([]),
+                "labels": {**self.page([]), "totalCount": 0},
+                **overrides,
+            }
+        )
+
+    def test_label_after_first_page_supplies_attribution(self) -> None:
+        labels = [{"name": f"team-{i}"} for i in range(100)]
+        pr = self.sync_pr(
+            branch="fix/retry",
+            labels={**self.page(labels, "more-labels"), "totalCount": 101},
+        )
+        tail = {**self.page([{"name": "author-engine:claude"}]), "totalCount": 101}
+        pages = [
+            self.repo_page([pr], 1),
+            {"node": {"headRefOid": "current", "labels": tail}},
+        ]
+        with mock.patch.object(corrections, "graphql", side_effect=pages) as fetch:
+            [p] = corrections.fetch_pull_requests(REPO)
+        self.assertEqual(corrections.agent_of(p), "claude")
+        self.assertEqual(fetch.call_args.kwargs, {"id": "pr", "after": "more-labels"})
+        self.assertIn("labels(first: 100", fetch.call_args.args[0])
+        self.assertIn("labels(first: 100", corrections.QUERY)
+
+    def test_root_count_or_identity_drift_aborts_sync(self) -> None:
+        first = self.sync_pr()
+        second = self.sync_pr(id="pr2", number=8)
+        for pages in (
+            [self.repo_page([first], 2)],
+            [self.repo_page([first], 2, "more"), self.repo_page([first], 2)],
+            [self.repo_page([first], 2, "more"), self.repo_page([second], 3)],
+            [
+                self.repo_page([first], 2, "more"),
+                self.repo_page([dict(second, number=7)], 2),
+            ],
+        ):
+            with (
+                self.subTest(pages=pages),
+                mock.patch.object(corrections, "graphql", side_effect=pages),
+                self.assertRaisesRegex(RuntimeError, "pullRequests"),
+            ):
+                corrections.fetch_pull_requests(REPO)
+
+    def test_empty_result_and_genuine_following_page(self) -> None:
+        with mock.patch.object(
+            corrections, "graphql", return_value=self.repo_page([], 0)
+        ):
+            self.assertEqual(corrections.fetch_pull_requests(REPO), [])
+        pages = [
+            self.repo_page([self.sync_pr()], 2, "more"),
+            self.repo_page([self.sync_pr(id="pr2", number=8)], 2),
+        ]
+        with mock.patch.object(corrections, "graphql", side_effect=pages):
+            prs = corrections.fetch_pull_requests(REPO)
+        self.assertEqual([p["number"] for p in prs], [7, 8])
+
     def test_each_connection_uses_its_own_cursor(self) -> None:
         sha = "a" * 40
         first = self.page(
@@ -1229,7 +1299,7 @@ class PaginationTests(unittest.TestCase):
             "checks",
         )
         commit = {"id": "head", "oid": sha, "statusCheckRollup": {"contexts": first}}
-        pr = pull_request(
+        pr = self.sync_pr(
             id="pr",
             headRefOid=sha,
             commits={"nodes": [{"commit": commit}]},
@@ -1251,8 +1321,8 @@ class PaginationTests(unittest.TestCase):
             "reviews": next_pr_page("reviews", failed),
             "threads": next_pr_page("reviewThreads", thread("Comment", "reviewer")),
             "commits": next_pr_page("declared", {"commit": {"oid": sha}}),
-            None: {"repository": {"pullRequests": self.page([pr], "next-pr")}},
-            "next-pr": {"repository": {"pullRequests": self.page([])}},
+            None: self.repo_page([pr], 1, "next-pr"),
+            "next-pr": self.repo_page([], 1),
         }
 
         def graphql(query, **variables):
@@ -1282,13 +1352,13 @@ class PaginationTests(unittest.TestCase):
         self.assertEqual(loaded["declared"]["nodes"][0]["commit"]["oid"], sha)
 
     def test_missing_cursor_does_not_publish_partial_counts(self) -> None:
-        pr = pull_request(
+        pr = self.sync_pr(
             id="pr",
             headRefOid="sha",
             declared=self.page([]),
             reviews={"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": None}},
         )
-        page = {"repository": {"pullRequests": self.page([pr])}}
+        page = self.repo_page([pr], 1)
         with (
             mock.patch.object(corrections, "graphql", return_value=page),
             self.assertRaisesRegex(RuntimeError, "cursor"),
@@ -1296,8 +1366,8 @@ class PaginationTests(unittest.TestCase):
             corrections.fetch_pull_requests(REPO)
 
     def test_incomplete_result_is_rejected_even_when_no_next_page(self) -> None:
-        pr = pull_request(id="pr", declared={**self.page([]), "totalCount": 1})
-        page = {"repository": {"pullRequests": self.page([pr])}}
+        pr = self.sync_pr(id="pr", declared={**self.page([]), "totalCount": 1})
+        page = self.repo_page([pr], 1)
         with (
             mock.patch.object(corrections, "graphql", return_value=page),
             self.assertRaisesRegex(RuntimeError, "Incomplete declared"),
@@ -1305,8 +1375,8 @@ class PaginationTests(unittest.TestCase):
             corrections.fetch_pull_requests(REPO)
 
     def test_changed_head_aborts_the_sync(self) -> None:
-        pr = pull_request(id="pr", headRefOid="old", declared=self.page([], "commits"))
-        page = {"repository": {"pullRequests": self.page([pr])}}
+        pr = self.sync_pr(id="pr", headRefOid="old", declared=self.page([], "commits"))
+        page = self.repo_page([pr], 1)
         with (
             mock.patch.object(
                 corrections,

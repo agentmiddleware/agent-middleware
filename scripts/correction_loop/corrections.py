@@ -83,6 +83,7 @@ BOT_NAMES = {
 
 # Use identical selections for the initial page and the follow-up requests.
 CONNECTIONS = {
+    "labels": ("labels", "name"),
     "declared": ("declared: commits", "commit { oid message parents { totalCount } }"),
     "reviews": ("reviews", "databaseId url author { login } state submittedAt body"),
     "reviewThreads": (
@@ -111,12 +112,13 @@ PR_FIELDS = (
     """
     id number title state createdAt mergedAt url headRefName headRefOid body
     author { login }
-    labels(first: 20) { nodes { name } }
     commits(last: 1) { nodes { commit { id oid statusCheckRollup {
 """
     + connection("contexts")
     + "} } } }"
-    + "\n".join(connection(key) for key in ("declared", "reviews", "reviewThreads"))
+    + "\n".join(
+        connection(key) for key in ("declared", "reviews", "reviewThreads", "labels")
+    )
 )
 
 QUERY = (
@@ -124,6 +126,7 @@ QUERY = (
 query($owner: String!, $name: String!, $after: String) {
   repository(owner: $owner, name: $name) {
     pullRequests(first: 10, after: $after, orderBy: {field: CREATED_AT, direction: ASC}) {
+      totalCount
       pageInfo { hasNextPage endCursor }
       nodes {
 """
@@ -747,10 +750,23 @@ def fetch_pull_requests(repo: str) -> list[dict]:
     variables = {"owner": owner, "name": name}
     prs: list[dict] = []
     seen: set[str] = set()
+    ids: set[str] = set()
+    numbers: set[int] = set()
+    expected: int | None = None
     while True:
         page = graphql(QUERY, **variables)["repository"]["pullRequests"]
+        if expected is None:
+            expected = page["totalCount"]
+        elif page["totalCount"] != expected:
+            raise RuntimeError(
+                "GitHub pullRequests changed during pagination. Retry the sync."
+            )
         for pr in page["nodes"]:
-            for key in ("declared", "reviews", "reviewThreads"):
+            if pr["id"] in ids or pr["number"] in numbers:
+                raise RuntimeError("Duplicate pullRequests entry. Retry the sync.")
+            ids.add(pr["id"])
+            numbers.add(pr["number"])
+            for key in ("declared", "reviews", "reviewThreads", "labels"):
                 complete_connection(pr, key)
             for node in pr["commits"]["nodes"]:
                 if node["commit"].get("statusCheckRollup"):
@@ -758,6 +774,10 @@ def fetch_pull_requests(repo: str) -> list[dict]:
             prs.append(pr)
         after = next_cursor(page, seen)
         if not after:
+            if len(prs) != expected:
+                raise RuntimeError(
+                    "Incomplete pullRequests while reading GitHub. Retry the sync."
+                )
             return prs
         variables["after"] = after
 

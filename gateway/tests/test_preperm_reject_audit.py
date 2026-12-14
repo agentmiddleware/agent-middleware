@@ -588,7 +588,9 @@ async def test_19_secrets_absent_across_rejects(
             "Signature": FAKE_SIGNATURE,
         },
     )
-    for row in await _load_preperm_rows():
+    rows = await _load_preperm_rows()
+    assert len(rows) == 2
+    for row in rows:
         _assert_no_secrets(
             await _dump_event_text(row),
             FAKE_BEARER,

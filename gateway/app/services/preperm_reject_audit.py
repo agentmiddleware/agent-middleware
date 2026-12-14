@@ -144,7 +144,9 @@ async def record_preperm_reject(
     Caller's refusal response must be unchanged when this returns.
     """
     settings = get_settings()
-    if not settings.AUDIT_PREPERM_REJECTS:
+    # The shared allowlist checks also run for standard MCP and REST.
+    # Keep those transports on their original refusal audit path.
+    if endpoint != "/mcp/messages" or not settings.AUDIT_PREPERM_REJECTS:
         return
     if reject_stage == "auth" and not settings.AUDIT_PREPERM_REJECT_UNAUTHENTICATED:
         return

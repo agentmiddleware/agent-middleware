@@ -399,6 +399,11 @@ Requests refused on `/mcp/messages` before permit evaluation (auth failure when
 `AUDIT_PREPERM_REJECT_UNAUTHENTICATED` is on, request-shape or idempotency-key
 refusals, and credential tool-allowlist denials) leave one durable
 `mcp.preperm_reject` audit record with a reason code and non-secret identifiers.
+With transparency enabled, a successful write replaces the generic
+`mcp.refusal` for that request. If the feature is disabled or the write fails,
+the generic fallback remains available. Standard MCP and REST keep their
+existing refusal event type regardless of this setting.
+
 That audit record is not a receipt ID, and the gateway does not mint a receipt
 ID for these refusals. Absence of an audit event is not evidence that no request
 arrived. The gateway does not verify agent origin today; origin-stage fields on

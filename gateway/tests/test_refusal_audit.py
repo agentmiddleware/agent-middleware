@@ -109,8 +109,9 @@ async def test_denials_preceding_governance(
 
 
 @pytest.mark.parametrize("preperm", [True, False])
+@pytest.mark.parametrize("path", ["/mcp/messages", "/mcp", "/mcp/tools/{}/invoke"])
 async def test_allowlist_denial_retains_governed_request_hash(
-    pilot, monkeypatch, preperm
+    pilot, monkeypatch, preperm, path
 ):
     client, agent, executor, body = pilot
     monkeypatch.setattr(get_settings(), "TRANSPARENCY_ENABLED", True)
@@ -118,15 +119,28 @@ async def test_allowlist_denial_retains_governed_request_hash(
     key = await get_api_key_service().create_key(
         wallet_id=agent["agent_wallet_id"], allowed_tools=["other.tool.only"]
     )
+    params = body["params"]
     refusal = await client.post(
-        "/mcp/messages", headers={"X-API-Key": key["api_key"]}, json=body
+        path.format(params["name"]),
+        headers={
+            "X-API-Key": key["api_key"],
+            "Accept": "application/json, text/event-stream",
+        },
+        json=params if "{}" in path else body,
     )
-    assert refusal.json()["error"]["message"] == "key_tool_not_allowed"
+    if "{}" in path:
+        assert refusal.status_code == 403
+        assert "key_tool_not_allowed" in refusal.text
+    else:
+        assert refusal.json()["error"]["message"] == "key_tool_not_allowed"
     [(leaf, event)] = await _denials()
-    assert event.event == ("mcp.preperm_reject" if preperm else "mcp.refusal")
+    use_preperm = preperm and path == "/mcp/messages"
+    assert event.event == ("mcp.preperm_reject" if use_preperm else "mcp.refusal")
+    assert event.error == (
+        "key_tool_not_allowed" if use_preperm else "tool_call_refused"
+    )
     assert leaf.digest == event.chain_hash and event.signature
     assert leaf.wallet_key == event.wallet_id == agent["agent_wallet_id"]
-    params = body["params"]
     expected = sha256_hex(
         {
             "tool_name": params["name"],
@@ -138,7 +152,7 @@ async def test_allowlist_denial_retains_governed_request_hash(
     assert leaf.action_hash == expected
     metadata = json.loads(event.metadata_json)
     assert metadata["request_hash"] == expected
-    if preperm:
+    if use_preperm:
         assert metadata["request_hash_kind"] == "governed_request"
     assert not executor.calls
 

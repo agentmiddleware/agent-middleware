@@ -22,7 +22,7 @@ from sqlalchemy.orm import selectinload
 from slack_hub.approvals import deny as deny_approval
 from slack_hub.approvals import grant as grant_approval
 from slack_hub.approvals import open_approval
-from slack_hub.audit import append_audit
+from slack_hub.audit import append_audit, pending_creation
 from slack_hub.clock import Clock
 from slack_hub.db import TERMINAL_STATES, Task, TranscriptPost, Turn
 from slack_hub.hub_errors import HubError
@@ -86,9 +86,10 @@ async def _stored_fingerprint(session: AsyncSession, task_id: str) -> str | None
             .order_by(AuditEvent.audit_id.asc())
         )
     ).all()
-    if not rows:
+    creation = rows[0] if rows else pending_creation(session, task_id)
+    if creation is None:
         return None
-    details = rows[0].details or {}
+    details = creation.details or {}
     value = details.get("fingerprint")
     return value if isinstance(value, str) else None
 

@@ -56,7 +56,7 @@ from app.services.refund_reconciliation import (
     get_refund_reconciliation_service,
 )
 from app.services.service_registry import get_service_registry
-from app.services.signing_keys import get_signing_key_service
+from app.services.signing_keys import SigningKeyError, get_signing_key_service
 from tests.test_mcp_upstream_governed import (
     FakeUpstreamExecutor,
     _backdate_attempt,
@@ -84,10 +84,8 @@ async def _retry_of_the_same_key(attempt_id: str) -> None:
     goes on waiting when that fails, as it does here once the reconciler gets
     to the receipt: this replica's key cannot sign.
     """
-    try:
+    with pytest.raises(SigningKeyError, match="signing_key_disabled"):
         await get_mcp_dispatch_reconciliation_service().reconcile_attempt(attempt_id)
-    except Exception:  # noqa: BLE001 - the retry path absorbs it the same way
-        pass
 
 
 async def _sweep_after_a_stall(attempt_id: str) -> None:

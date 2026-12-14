@@ -4,7 +4,7 @@ Faithfulness notes (Verifiable Intent draft v0.1):
 
 * Constraint types ``mandate.checkout.allowed_merchants`` and
   ``mandate.payment.amount_range`` match
-  ``spec/constraints.md`` sections 4.1 and 4.5 (amount in integer minor units).
+  ``spec/constraints.md`` sections 4.1 and 4.4 (amount in integer minor units).
 * Fulfillment fields ``merchant`` and ``payment_amount`` match the fulfillment
   model in ``spec/constraints.md`` section 2.4.
 * Signing uses ES256 over P-256, matching the reference implementation crypto
@@ -60,8 +60,20 @@ def _b64url_encode(data: bytes) -> str:
 
 
 def _b64url_decode(value: str) -> bytes:
+    """Decode canonical base64url (no padding, URL alphabet only).
+
+    Rejects ``+``, ``/``, ``=``, and any spelling that does not round-trip
+    through :func:`_b64url_encode`.
+    """
+    if not isinstance(value, str) or not value:
+        raise ValueError("base64url value must be a non-empty string")
+    if any(ch in value for ch in "+/="):
+        raise ValueError("non-canonical base64url spelling")
     padding = "=" * (-len(value) % 4)
-    return base64.urlsafe_b64decode(value + padding)
+    raw = base64.urlsafe_b64decode(value + padding)
+    if _b64url_encode(raw) != value:
+        raise ValueError("non-canonical base64url spelling")
+    return raw
 
 
 def _int_to_b64url(n: int, length: int = 32) -> str:
@@ -273,6 +285,11 @@ class ConstraintCheckResult:
     checked: list[str] = field(default_factory=list)
 
 
+def _signed_mandate(signed: SignedIntent) -> IntentMandate:
+    """Parse constraints and validity only from the signed mandate payload."""
+    return IntentMandate.from_dict(copy.deepcopy(signed.mandate_payload))
+
+
 def issue_intent(
     *,
     prompt_summary: str,
@@ -286,6 +303,8 @@ def issue_intent(
     """Create a compact signed intent with merchant and amount constraints."""
     key = private_key or ec.generate_private_key(ec.SECP256R1())
     now = int(time.time())
+    # Freeze caller inputs so later mutation cannot widen the signed allowlist.
+    frozen_merchants = copy.deepcopy(allowed_merchants)
     mandate = IntentMandate(
         intent_id=f"vi-intent-{secrets.token_hex(8)}",
         mode="autonomous",
@@ -293,7 +312,7 @@ def issue_intent(
         checkout_constraints=[
             {
                 "type": ALLOWED_MERCHANTS,
-                "allowed": allowed_merchants,
+                "allowed": frozen_merchants,
             }
         ],
         payment_constraints=[
@@ -307,7 +326,10 @@ def issue_intent(
         iat=now,
         exp=now + lifetime_seconds,
     )
-    mandate_payload = mandate.to_dict()
+    mandate_payload = copy.deepcopy(mandate.to_dict())
+    # Rebuild the in-memory mandate from the frozen payload so both views share
+    # no live references with the caller's objects.
+    mandate = IntentMandate.from_dict(copy.deepcopy(mandate_payload))
     signing_input = canonical_json(mandate_payload)
     signature = _es256_sign(signing_input, key)
     signed = SignedIntent(
@@ -329,10 +351,11 @@ def verify_signed_intent(
 ) -> ConstraintCheckResult:
     """Verify the ES256 signature and basic temporal bounds on the intent.
 
-    The digest and signature bind to ``signed.mandate_payload`` (the received
-    mandate JSON), not a rebuilt dataclass dump. Callers that pin
-    ``trusted_holder_jwk`` keep the user key outside agent-controlled tool
-    arguments so a replacement mandate cannot swap in its own key.
+    The digest, signature, and validity window bind to
+    ``signed.mandate_payload`` (the received mandate JSON), not a mutable
+    in-memory ``mandate`` object. Callers that pin ``trusted_holder_jwk`` keep
+    the user key outside agent-controlled tool arguments so a replacement
+    mandate cannot swap in its own key.
     """
     result = ConstraintCheckResult()
     current = int(time.time()) if now is None else now
@@ -356,11 +379,17 @@ def verify_signed_intent(
         result.satisfied = False
         result.violations.append("ES256 signature invalid")
         return result
-    if current < signed.mandate.iat:
+    try:
+        mandate = _signed_mandate(signed)
+    except (TypeError, ValueError) as exc:
+        result.satisfied = False
+        result.violations.append(f"invalid signed mandate payload: {exc}")
+        return result
+    if current < mandate.iat:
         result.satisfied = False
         result.violations.append("intent not yet valid")
         return result
-    if current >= signed.mandate.exp:
+    if current >= mandate.exp:
         result.satisfied = False
         result.violations.append("intent expired")
         return result
@@ -394,13 +423,24 @@ def check_constraints(
     *,
     trusted_holder_jwk: dict[str, str] | None = None,
 ) -> ConstraintCheckResult:
-    """Check fulfillment against intent constraints (constraints.md section 4)."""
+    """Check fulfillment against intent constraints (constraints.md section 4).
+
+    Constraint lists and expiry come only from the signed ``mandate_payload``,
+    never from a separately mutated ``signed.mandate`` object.
+    """
     result = verify_signed_intent(signed, trusted_holder_jwk=trusted_holder_jwk)
     if not result.satisfied:
         return result
 
+    try:
+        mandate = _signed_mandate(signed)
+    except (TypeError, ValueError) as exc:
+        result.satisfied = False
+        result.violations.append(f"invalid signed mandate payload: {exc}")
+        return result
+
     payload = fulfillment.to_dict()
-    for constraint in signed.mandate.checkout_constraints:
+    for constraint in mandate.checkout_constraints:
         ctype = constraint.get("type")
         if ctype == ALLOWED_MERCHANTS:
             _check_allowed_merchants(constraint, payload, result)
@@ -408,7 +448,7 @@ def check_constraints(
             result.satisfied = False
             result.violations.append(f"unsupported checkout constraint: {ctype}")
 
-    for constraint in signed.mandate.payment_constraints:
+    for constraint in mandate.payment_constraints:
         ctype = constraint.get("type")
         if ctype == AMOUNT_RANGE:
             _check_amount_range(constraint, payload, result)

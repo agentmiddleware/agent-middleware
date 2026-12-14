@@ -101,6 +101,33 @@ def test_vi_rejects_tampered_mandate() -> None:
     assert any("digest mismatch" in item for item in result.violations)
 
 
+def test_vi_enforces_constraints_from_signed_payload_not_mutable_mandate() -> None:
+    """Mutating only the in-memory mandate must not widen the signed allowlist."""
+    merchants = [dict(ALLOWED)]
+    signed, _key = vi_compact.issue_intent(
+        prompt_summary="Frozen merchant list",
+        allowed_merchants=merchants,
+        currency="USD",
+        min_amount=100,
+        max_amount=5000,
+    )
+    merchants[0] = dict(OTHER)
+    signed.mandate.checkout_constraints[0]["allowed"] = [dict(OTHER)]
+    fulfillment = vi_compact.Fulfillment(
+        merchant=OTHER,
+        payment_amount={"amount": 1999, "currency": "USD"},
+    )
+    result = vi_compact.check_constraints(signed, fulfillment)
+    assert not result.satisfied
+    assert any("not in allowed merchants" in item for item in result.violations)
+
+    still_allowed = vi_compact.Fulfillment(
+        merchant=ALLOWED,
+        payment_amount={"amount": 1999, "currency": "USD"},
+    )
+    assert vi_compact.check_constraints(signed, still_allowed).satisfied
+
+
 def test_vi_rejects_mandate_with_extra_field() -> None:
     signed = _intent()
     raw = signed.to_dict()
@@ -254,12 +281,32 @@ def test_vi_rejects_truncated_es256_signature() -> None:
     assert any("ES256 signature invalid" in item for item in result.violations)
 
 
+def test_vi_rejects_non_canonical_base64url_signature() -> None:
+    signed = _intent()
+    padded = copy.deepcopy(signed)
+    padded.signature = signed.signature + "="
+    result = vi_compact.verify_signed_intent(padded)
+    assert not result.satisfied
+    assert any("ES256 signature invalid" in item for item in result.violations)
+
+    # Standard base64 alphabet (+/) must not verify either.
+    raw = vi_compact._b64url_decode(signed.signature)
+    std = __import__("base64").b64encode(raw).decode("ascii").rstrip("=")
+    if "+" in std or "/" in std:
+        standard = copy.deepcopy(signed)
+        standard.signature = std
+        result = vi_compact.verify_signed_intent(standard)
+        assert not result.satisfied
+        assert any("ES256 signature invalid" in item for item in result.violations)
+
+
 def test_verifiable_intent_demo_runs_without_network() -> None:
     """Run the real demo in isolation and reject any attempted socket connection."""
     script = _DEMO_DIR / "demo.py"
     with tempfile.TemporaryDirectory(prefix="vi-demo-test-") as tmp:
         output_dir = Path(tmp) / "artifacts"
-        runner = """
+        runner = r"""
+import asyncio
 import os
 import runpy
 import socket
@@ -268,22 +315,57 @@ import sys
 attempts = []
 
 def reject_network(*args, **kwargs):
-    attempts.append((args, kwargs))
+    attempts.append(("connect", args, kwargs))
     raise OSError("verifiable intent demo attempted network access")
+
+def reject_dns(*args, **kwargs):
+    attempts.append(("dns", args, kwargs))
+    raise OSError("verifiable intent demo attempted DNS lookup")
 
 socket.create_connection = reject_network
 socket.socket.connect = reject_network
 socket.socket.connect_ex = reject_network
+socket.getaddrinfo = reject_dns
 os.environ["VI_DEMO_OUTPUT_DIR"] = sys.argv[2]
+# Hostile host env: outbound channels and tight velocity that would freeze.
 os.environ["POSTHOG_API_KEY"] = "phc_should_not_leak"
 os.environ["TYPESAFE_API_KEY"] = "ts_should_not_leak"
 os.environ["JEV_RISK_GUARD"] = "enforce"
+os.environ["SLACK_WEBHOOK_URL"] = "https://hooks.slack.example/services/fake"
+os.environ["RESEND_API_KEY"] = "re_should_not_leak"
+os.environ["ALERT_FROM_EMAIL"] = "alerts@example.com"
+os.environ["SENTINEL_API_URL"] = "https://sentinel.example"
+os.environ["SENTINEL_API_KEY"] = "sentinel_should_not_leak"
+os.environ["VELOCITY_HOURLY_LIMIT"] = "0.0001"
+os.environ["VELOCITY_DAILY_LIMIT"] = "0.0001"
+os.environ["VELOCITY_FREEZE_THRESHOLD"] = "1"
+os.environ["RECEIPT_ISSUER"] = "https://evil.example"
 try:
-    runpy.run_path(sys.argv[1], run_name="__main__")
+    try:
+        runpy.run_path(sys.argv[1], run_name="__main__")
+    except SystemExit as exc:
+        if exc.code not in (0, None):
+            raise
+    # Exercise the freeze notification path under the cleared sandbox config.
+    # demo.py exits via SystemExit(0); continue in this process afterward.
+    sys.path.insert(0, "gateway")
+    from app.services.notifications import NotificationService
+
+    svc = NotificationService()
+    if svc._slack_webhook_url or svc._resend_api_key:
+        raise SystemExit("sandbox left outbound notification channels enabled")
+    asyncio.run(
+        svc.send_wallet_frozen_alert(
+            wallet_id="w-demo-isolation",
+            reason="anomalous_spend",
+            sponsor_email="sponsor@example.com",
+        )
+    )
+    print("FREEZE_NOTIFICATION_EXERCISED=1")
 finally:
     print(f"OUTBOUND_ATTEMPTS={len(attempts)}")
     if attempts:
-        raise SystemExit("outbound connection attempts were recorded")
+        raise SystemExit(f"outbound attempts were recorded: {attempts!r}")
 """
         completed = subprocess.run(
             [sys.executable, "-c", runner, str(script), str(output_dir)],
@@ -297,6 +379,7 @@ finally:
         assert completed.returncode == 0, completed.stdout + completed.stderr
         out = completed.stdout
         assert "OUTBOUND_ATTEMPTS=0" in out
+        assert "FREEZE_NOTIFICATION_EXERCISED=1" in out
         assert "Verifiable Intent + Agent Middleware checkout demo" in out
         assert "Merchant stub dispatches: 1" in out
         assert "Offline Ed25519 receipt verification: verified" in out

@@ -7,7 +7,8 @@ Flow:
    through an in process Agent Middleware gateway.
 3. The VI gated tool verifies the intent signature and constraints before the
    merchant stub runs. AMW still enforces the permit, policy, and at most one
-   dispatch per request key, then writes a signed receipt for each attempt.
+   dispatch per request key. Distinct request keys get a signed receipt; a
+   retry with the same request key reuses the original receipt.
 
 Run from the repository root:
 
@@ -76,8 +77,10 @@ def configure_sandbox(database: Path) -> str:
         Encoding.Raw, PrivateFormat.Raw, NoEncryption()
     )
     admin_key = secrets.token_urlsafe(32)
-    # Clear outbound integrations so a host env with PostHog or TypeSafe keys
-    # cannot leak demo wallet ids, emails, or checkout payloads.
+    # Clear outbound integrations and pin local velocity/issuer settings so a
+    # host env cannot freeze the demo wallet and post its id to Slack, Resend,
+    # PostHog, TypeSafe, or Sentinel, and so offline receipt verification keeps
+    # matching PUBLIC_URL.
     os.environ.update(
         {
             "DATABASE_URL": f"sqlite+aiosqlite:///{database}",
@@ -85,6 +88,7 @@ def configure_sandbox(database: Path) -> str:
             "REDIS_URL": "",
             "ENVIRONMENT": "local",
             "PUBLIC_URL": "http://sandbox",
+            "RECEIPT_ISSUER": "http://sandbox",
             "VALID_API_KEYS": admin_key,
             "TRUST_MODE_ENABLED": "true",
             "ALLOW_LEGACY_UNPERMITTED_MCP": "false",
@@ -98,6 +102,15 @@ def configure_sandbox(database: Path) -> str:
             "POSTHOG_HOST": "",
             "JEV_RISK_GUARD": "off",
             "TYPESAFE_API_KEY": "",
+            "SLACK_WEBHOOK_URL": "",
+            "RESEND_API_KEY": "",
+            "ALERT_FROM_EMAIL": "",
+            "SENTINEL_API_URL": "",
+            "SENTINEL_API_KEY": "",
+            "VELOCITY_HOURLY_LIMIT": "1000000",
+            "VELOCITY_DAILY_LIMIT": "10000000",
+            "VELOCITY_ALERT_THRESHOLD": "1000000",
+            "VELOCITY_FREEZE_THRESHOLD": "1000000",
         }
     )
     return admin_key

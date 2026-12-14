@@ -48,11 +48,13 @@ Classify each completed GitHub run as follows.
 
 After the probes, each GitHub run reports the previous scheduled start time,
 the longest interval and the number of intervals lasting at least 15 minutes.
-The report reads up to 100 completed scheduled runs. Failed runs count as
-starts even when some probes were skipped. It excludes the current run,
-manual runs, pushes, cancellations and reruns.
+The report reads up to 100 scheduled runs. Prior starts count only completed
+first attempts that succeeded or failed, even if some probes were skipped.
+For a scheduled first attempt, the interval ends when the run starts. If
+that timestamp is missing, coverage is unknown. Manual checks, pushes,
+reruns and the standalone CLI measure age at report time.
 
-A warning appears if the previous start was **at least 15 minutes ago** or
+A warning appears if the interval is **at least 15 minutes** or
 history is unavailable. Check the independent timer and its separate
 11-minute heartbeat. Service health between samples is unknown. Coverage
 warnings leave the probe verdict unchanged. GitHub failure notifications

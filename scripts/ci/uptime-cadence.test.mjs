@@ -33,6 +33,23 @@ test('the current run, manual checks, reruns and canceled or pending runs cannot
   assert.equal(cadence([run(15)], now - 1).state, 'recent');
 });
 
+test('scheduled gaps exclude probe duration and warn from exactly 15 minutes', () => {
+  const current = run(2, { conclusion: null });
+  const short = cadence([run(16), current], now, '2');
+  assert.equal(short.state, 'recent');
+  assert.match(short.detail, /14 min before this scheduled start/);
+  assert.equal(cadence([run(17), current], now, '2').state, 'stale');
+  assert.equal(cadence([current], now, '2').state, 'unknown');
+});
+
+test('manual checks, pushes, reruns and CLI use wall time, even during a scheduled run', () => {
+  for (const overrides of [{ event: 'workflow_dispatch' }, { event: 'push' }, { run_attempt: 2 }]) {
+    const current = run(2, { conclusion: null, ...overrides });
+    assert.equal(cadence([run(16), current], now, '2').state, 'stale');
+  }
+  assert.equal(cadence([run(16), run(2, { conclusion: null })], now).state, 'stale');
+});
+
 test('a recent run can follow a long blind spot', () => {
   const result = cadence([run(10), run(5), run(1053), run(1068)], now);
   assert.equal(result.state, 'recent');
@@ -54,12 +71,18 @@ test('the Actions report warns without changing probe status and optional --chec
   const history = minutes => {
     const started = new Date(Date.now() - minutes * 60_000).toISOString();
     const response = { workflow_runs: [run(minutes, { run_started_at: started })] };
-    writeFileSync(gh, `#!/bin/sh\necho '${JSON.stringify(response)}'\n`, { mode: 0o700 });
+    writeFileSync(gh, `#!/bin/sh\ncase "$2" in *status=completed*) exit 1;; esac\necho '${JSON.stringify(response)}'\n`, { mode: 0o700 });
   };
   history(5);
   const recent = spawnSync(process.execPath, [cli, '--check'], { env, encoding: 'utf8' });
   assert.equal(recent.status, 0, recent.stderr);
   assert.doesNotMatch(recent.stdout, /::warning::/);
+  const missing = spawnSync(process.execPath, [cli, '--check'], {
+    env: { ...env, GITHUB_EVENT_NAME: 'schedule', GITHUB_RUN_ATTEMPT: '1', GITHUB_RUN_ID: '99' },
+    encoding: 'utf8',
+  });
+  assert.equal(missing.status, 1);
+  assert.match(missing.stdout, /Current scheduled start is unavailable/);
   history(20);
   const stale = spawnSync(process.execPath, [cli], { env, encoding: 'utf8' });
   assert.equal(stale.status, 0, stale.stderr);

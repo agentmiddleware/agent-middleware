@@ -41,13 +41,19 @@ async def test_unsafe_identifier_is_rejected_before_io(method: str, unsafe_id: s
 
 
 @pytest.mark.parametrize(
-    ("field", "value"),
-    [("name", " "), ("wallet_id", " "), ("permit_id", " ")],
+    ("field", "value", "reason"),
+    [
+        ("name", " ", "must not be blank"),
+        ("wallet_id", " ", "must not be blank"),
+        ("permit_id", " ", "must not be blank"),
+        ("idempotency_key", " invoke-1", "leading or trailing whitespace"),
+        ("idempotency_key", "invoke-1 ", "leading or trailing whitespace"),
+    ],
 )
 @pytest.mark.asyncio
 @pytest.mark.parametrize("method", ["invoke_tool", "preflight_tool"])
-async def test_blank_invoke_binding_is_rejected_before_io(
-    field: str, value: str, method: str
+async def test_invalid_invoke_binding_is_rejected_before_io(
+    field: str, value: str, reason: str, method: str
 ) -> None:
     seen: list[httpx.Request] = []
 
@@ -63,7 +69,7 @@ async def test_blank_invoke_binding_is_rejected_before_io(
     }
     arguments[field] = value
     async with _client(handler) as client:
-        with pytest.raises(ValueError, match="must not be blank"):
+        with pytest.raises(ValueError, match=reason):
             await getattr(client, method)(arguments.pop("name"), {}, **arguments)
     assert seen == []
 

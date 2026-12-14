@@ -257,12 +257,16 @@ class AgentMiddlewareClient:
             raise ValueError(f"{field} must not contain control characters")
 
     @staticmethod
-    def _validate_idempotency_key(idempotency_key: str) -> str:
+    def _validate_idempotency_key(idempotency_key: str, *, reject_padding: bool = False) -> str:
         if not isinstance(idempotency_key, str):
             raise ValueError("idempotency_key must be a string")
         key = idempotency_key.strip()
         if not key:
             raise ValueError("idempotency_key must not be blank")
+        # The gateway treats distinct tool keys as separate operations. HTTP
+        # can strip padding on the wire, so reject it before preflight or dispatch.
+        if reject_padding and key != idempotency_key:
+            raise ValueError("idempotency_key must not have leading or trailing whitespace")
         if len(key) > 128:
             raise ValueError("idempotency_key must be at most 128 characters")
         AgentMiddlewareClient._reject_header_controls(key, "idempotency_key")
@@ -562,7 +566,8 @@ class AgentMiddlewareClient:
         key = self._validate_idempotency_key(
             request_key(name, arguments, business_id=business_id, include=include, exclude=exclude)
             if idempotency_key == "auto"
-            else idempotency_key
+            else idempotency_key,
+            reject_padding=True,
         )
         payload = await self._request_json(
             "POST",
@@ -655,7 +660,8 @@ class AgentMiddlewareClient:
                 exclude=exclude,
             )
             if idempotency_key == "auto"
-            else idempotency_key
+            else idempotency_key,
+            reject_padding=True,
         )
         request_payload = {
             "jsonrpc": "2.0",

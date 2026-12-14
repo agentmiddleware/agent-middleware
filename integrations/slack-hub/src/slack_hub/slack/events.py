@@ -267,7 +267,17 @@ async def handle_event_callback(
         row.outcome = "accepted"
         return {"ok": True, "task_id": task.task_id, "turn_id": turn.turn_id}
 
-    if user_id and not requester_allowed(settings, team_id, user_id):
+    command = _COMMAND.match(text) if in_thread else None
+    # Approval authority is independent of permission to request tasks.
+    approver_action = (
+        command is not None
+        and command.group(1).lower() in {"approve", "deny", "cancel"}
+        and not bot_id
+        and user_id in settings.hub_approvers.get(team_id, [])
+    )
+    if (command and not user_id) or (
+        user_id and not approver_action and not requester_allowed(settings, team_id, user_id)
+    ):
         # MEDIUM 9: Thread-command allowlist denials record outcome="denied"
         row.outcome = "denied" if in_thread else "ignored"
         await _deny_audit(session, clock, None, "not_allowlisted", user_id)
@@ -328,8 +338,7 @@ async def handle_event_callback(
         row.outcome = "accepted"
         return {"ok": True, "task_id": outcome.task.task_id}
 
-    command = _COMMAND.match(text)
-    if command and in_thread:
+    if command:
         # HIGH 5: Check revoked installation for thread commands
         from slack_hub.db import get_tenant_id
 

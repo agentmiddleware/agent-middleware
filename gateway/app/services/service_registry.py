@@ -87,12 +87,33 @@ def _annotation_to_json_schema(annotation: Any) -> dict[str, Any] | None:
                 variants.append({"type": "null"})
                 continue
             variant = _annotation_to_json_schema(argument)
-            if variant is not None:
-                variants.append(variant)
+            if variant is None:
+                # A member that has no schema (a Literal, a datetime, an
+                # Enum) must not be dropped: the union would narrow to its
+                # other members and refuse the values it accepts.
+                return None
+            variants.append(variant)
         if variants:
             return variants[0] if len(variants) == 1 else {"anyOf": variants}
 
     return None
+
+
+def _allow_null(schema: dict[str, Any]) -> dict[str, Any]:
+    """``schema`` widened to accept ``null``, for a parameter that defaults to None.
+
+    ``get_type_hints`` no longer adds an implicit ``Optional`` for
+    ``x: str = None``, but the handler still accepts ``None``. An empty schema
+    already accepts it, and so does one that lists a null branch.
+    """
+    if not schema or schema.get("type") == "null":
+        return schema
+    if any(
+        isinstance(branch, dict) and branch.get("type") == "null"
+        for branch in schema.get("anyOf", [])
+    ):
+        return schema
+    return {"anyOf": [schema, {"type": "null"}]}
 
 
 def pydantic_to_mcp_schema(model: type[BaseModel] | None) -> dict[str, Any] | None:
@@ -151,24 +172,43 @@ def extract_schema_from_callable(
 
         properties = {}
         required = []
+        # Only a handler that takes ``**kwargs`` accepts properties beyond
+        # the declared ones. An unannotated parameter is still a named
+        # parameter, so it is declared below with an unconstrained schema
+        # and the object stays closed.
+        accepts_extra = any(
+            param.kind is inspect.Parameter.VAR_KEYWORD
+            for param in sig.parameters.values()
+        )
 
         for param_name, param in sig.parameters.items():
             if param_name in ("self", "cls"):
+                continue
+            # ``*args`` and ``**kwargs`` are not named properties, even when
+            # annotated.
+            if param.kind in (
+                inspect.Parameter.VAR_POSITIONAL,
+                inspect.Parameter.VAR_KEYWORD,
+            ):
                 continue
 
             if param_name in type_hints:
                 hint = type_hints[param_name]
                 properties[param_name] = _annotation_to_json_schema(hint) or {}
+            else:
+                properties[param_name] = {}
+            if param.default is None:
+                properties[param_name] = _allow_null(properties[param_name])
 
-                if param.default is inspect.Parameter.empty:
-                    required.append(param_name)
+            if param.default is inspect.Parameter.empty:
+                required.append(param_name)
 
         input_schema = (
             {
                 "type": "object",
                 "properties": properties,
                 "required": required,
-                "additionalProperties": False,
+                "additionalProperties": accepts_extra,
             }
             if properties
             else None

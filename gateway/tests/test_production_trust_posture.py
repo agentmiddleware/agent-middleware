@@ -15,6 +15,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -81,12 +82,15 @@ def _restore_settings_aliases(previous: dict) -> None:
 
 
 @pytest.fixture
-def production_trust_flags():
+def production_trust_flags(request):
     """Engage the production trust flag set without flipping the whole suite."""
     saved_env = {key: os.environ.get(key) for key in _PROD_TRUST_ENV}
     previous_aliases: dict | None = None
     try:
         for key, value in _PROD_TRUST_ENV.items():
+            # Tests exercising actual rows must keep conftest's disposable database.
+            if key == "DATABASE_URL" and "clean_database" in request.fixturenames:
+                continue
             os.environ[key] = value
         get_settings.cache_clear()
         cfg = get_settings()
@@ -383,3 +387,61 @@ async def test_health_dependencies_reports_proof_surfaces_off(
     # flags and per-service simulation modes are not published there.
     assert "enable_dogfood_tool" not in body
     assert "simulation_modes" not in body
+
+
+@pytest.mark.production_trust
+@pytest.mark.anyio
+@pytest.mark.parametrize("status", ["active", "retired", "disabled"])
+async def test_public_health_matches_signing_after_restart(
+    client, clean_database, production_trust_flags, monkeypatch, status
+):
+    """A fresh replica must honor the stored state of its configured key."""
+    from app.db.database import get_session_factory
+    from app.services import signing_keys
+
+    original = signing_keys.SigningKeyService()
+    key = await original.ensure_active_key()
+    assert key.key_id == production_trust_flags.TRUST_SIGNING_KEY_ID
+    if status == "retired":
+        key = await original.retire_key_metadata(key.key_id)
+    elif status == "disabled":
+        async with get_session_factory()() as session:
+            key.status = status
+            session.add(key)
+            await session.commit()
+
+    # Discard any cached signer so probes and signing load the configured key.
+    monkeypatch.setattr(signing_keys, "_signing_key_service", None)
+    signer = signing_keys.get_signing_key_service()
+
+    # Production refuses the suite's in-memory state store. Keep this
+    # independent probe healthy while exercising the real key registry.
+    state = AsyncMock()
+    state.health_report.return_value = {"ok": True}
+    monkeypatch.setattr("app.main.get_durable_state", lambda: state)
+
+    deps = await client.get("/health/dependencies")
+    ready = await client.get("/health/ready")
+    eligible = status == "active"
+    expected = "up" if eligible else "down"
+    assert deps.status_code == 200
+    report = deps.json()
+    assert report["production_like"] is True
+    assert report["dependencies"]["signing_key"]["status"] == expected
+    assert ("signing_key" in report["unhealthy"]) == (not eligible)
+    assert ready.status_code == (200 if eligible else 503), ready.text
+    assert ready.json()["checks"]["signing_key"]["status"] == expected
+
+    if eligible:
+        _, key_id, _ = await signer.sign_payload({"purpose": "readiness"})
+        assert key_id == key.key_id
+    else:
+        with pytest.raises(
+            signing_keys.SigningKeyError, match=f"^signing_key_{status}$"
+        ):
+            await signer.sign_payload({"purpose": "readiness"})
+    stored = await signer.get_public_key(key.key_id)
+    assert stored is not None
+    assert stored.status == status
+    assert stored.activated_at == key.activated_at
+    assert stored.retired_at == key.retired_at

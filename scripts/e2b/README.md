@@ -42,7 +42,11 @@ that go beyond the gateway's guarantees.
 
 Both cases normally show `FAIL`, `yes`, `PASS`. An unexpected result, a
 missing report or a failed command fails the runner and makes it exit nonzero.
-The summary counts scenario verdicts and runner checks separately.
+When a scenario process exits nonzero with empty stdout (common after exit
+137 / SIGKILL), the summary reports that exit status, with an out-of-memory
+hint for 137, instead of only "no scenario report". On exit 137 the E2B path
+retries the scenario command once in the same sandbox before failing. The
+summary counts scenario verdicts and runner checks separately.
 
 To test the report format offline from the repository root, run
 `uv run --directory gateway --with-requirements requirements.txt python -m pytest -q tests/test_failure_lab_e2b_runner.py`.
@@ -74,8 +78,9 @@ Useful flags:
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--concurrency` | 10 | Cap on parallel sandboxes (or local workers) |
-| `--sandbox-timeout` | 1260 | E2B sandbox lifetime in seconds (setup + scenario) |
+| `--sandbox-timeout` | 1860 | E2B sandbox lifetime in seconds (setup + scenario + one OOM retry) |
 | `--command-timeout` | 600 | Per scenario command timeout in seconds |
+| `--sandbox-template` | E2B base | Template id or alias (use a larger one if ~0.5 GiB is tight) |
 | `--repo-root` | this repo | Point at a monorepo or api-style checkout |
 
 Each sandbox is killed in a `finally` block, including on errors and timeouts.

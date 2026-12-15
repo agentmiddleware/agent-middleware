@@ -510,7 +510,12 @@ def _p256_cases(base_bundle: dict) -> list[dict]:
         ]
     }
     return [
-        {"name": "p256.genuine_unsupported", "bundle": bundle, "keys": keys, "expect": "unsupported"},
+        {
+            "name": "p256.genuine_unsupported",
+            "bundle": bundle,
+            "keys": keys,
+            "expect": "unsupported",
+        },
         {
             "name": "p256.tampered_payload",
             "bundle": dict(bundle, signing_input=tamper_outcome(signing_input)),

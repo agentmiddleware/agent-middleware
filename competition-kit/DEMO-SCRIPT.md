@@ -232,6 +232,6 @@ from them.
 
 ## Install path
 
-Use `git clone` as above. TODO(T-01): the Python SDK package `amw-sdk`
-0.5.0 (`sdk/python/pyproject.toml`) is not published to PyPI yet. Do not tell
-judges to `pip install amw-sdk`.
+Use `git clone` as above to run the gateway and the matching examples.
+The [Python package on PyPI](https://pypi.org/project/amw-sdk/0.5.0/)
+contains the client only.

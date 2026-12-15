@@ -79,11 +79,20 @@ Any Streamable HTTP MCP client can connect to `http://127.0.0.1:8000/mcp`
 with an `X-API-Key` header. An example client configuration is in
 [`examples/mcp-client/mcp.json`](examples/mcp-client/mcp.json).
 
-Standard MCP clients cannot send permit context, so the gateway mints a
-bounded permit for one tool with a short expiry from your wallet. Send an
-`Idempotency-Key` header or `io.agentmiddleware/idempotency_key` in
-`params._meta` for a safe retry. **A call with no key is a new charged
-operation every time.**
+The local quickstart can issue a short-lived permit for the notes tool
+from your wallet. To use an existing permit, set
+`io.agentmiddleware/permit_id` in `params._meta` and supply an idempotency key.
+
+Send an `Idempotency-Key` header or set `io.agentmiddleware/idempotency_key` in
+`params._meta`. Save the key before the first call and reuse it for retries,
+including after a restart. Choose a fresh key for each intentional repeat.
+
+With automatic permits, identical writes from the same caller without
+an idempotency key can share one receipt
+during a [short retry window](gateway/docs/failure-semantics.md#what-counts-as-a-key).
+After that window the same write can run and charge again. Supply an
+idempotency key for read-only tools, calls requiring human approval, or
+when the retry window is disabled.
 
 Run the included client using the official MCP Python SDK:
 

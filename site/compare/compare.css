@@ -1,0 +1,240 @@
+/* Compare page (/compare/) — page-local styles.
+   Loaded after styles.css; uses the site-light palette variables so the
+   high-contrast accessibility mode (which remaps those variables) keeps
+   working unchanged. The published table stays fully readable with this
+   file or compare.js missing. */
+
+.compare-page {
+  /* Follow the shell surface, not a fixed light color: high-contrast
+     mode remaps --home-bg to the dark ink while remapping text and
+     strokes to light colors, so a hardcoded light background here
+     would leave the retry figure unreadable. */
+  --compare-bg: var(--home-bg, #fcfcfa);
+}
+
+.compare-hero {
+  max-width: var(--page-max);
+  margin: 0 auto;
+  padding: clamp(3.5rem, 8vw, 6rem) var(--pad-x) clamp(2.5rem, 6vw, 4rem);
+  display: grid;
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
+  gap: clamp(2rem, 5vw, 4.5rem);
+  align-items: center;
+}
+
+.compare-hero h1 {
+  margin: 0;
+  font-size: clamp(2.6rem, 6vw, 4rem);
+  line-height: 1.05;
+  letter-spacing: -0.02em;
+}
+
+.compare-hero h1 span {
+  color: var(--home-blue, #2563eb);
+}
+
+.compare-lead {
+  margin: 1.25rem 0 0;
+  max-width: 34rem;
+  font-size: 1.1875rem;
+  line-height: 1.55;
+  color: var(--home-muted, #4c526b);
+}
+
+.compare-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 1rem 1.5rem;
+  margin-top: 2rem;
+}
+
+.compare-actions .button {
+  text-decoration: none;
+}
+
+.compare-actions .text-link {
+  font-weight: 600;
+}
+
+/* The retry drawing: two call lines converging on one shared receipt. */
+.retry-figure {
+  margin: 0;
+  border: 1px solid var(--home-line, #e5e7eb);
+  border-radius: var(--radius, 12px);
+  background: var(--compare-bg);
+  padding: 1.25rem 1.5rem 1.5rem;
+}
+
+.retry-figure figcaption {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.875rem;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.retry-figure figcaption span {
+  color: var(--home-muted, #4c526b);
+  font-weight: 400;
+}
+
+.retry-figure > p {
+  margin: 1rem 0 0;
+  font-size: 0.9375rem;
+  line-height: 1.55;
+  color: var(--home-muted, #4c526b);
+}
+
+.retry-drawing {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: 0.75rem;
+  margin-top: 1.25rem;
+}
+
+.retry-labels {
+  display: grid;
+  gap: 3.4rem;
+  font-size: 0.8125rem;
+  font-weight: 600;
+}
+
+.retry-lines {
+  width: 100%;
+  height: 112px;
+  fill: none;
+  stroke: var(--home-text, #111111);
+  stroke-width: 2;
+}
+
+.retry-lines .repeat-line {
+  stroke: var(--home-blue, #2563eb);
+  stroke-dasharray: 5 4;
+}
+
+.retry-lines circle {
+  fill: var(--home-text, #111111);
+  stroke: none;
+}
+
+.retry-lines .repeat-dot {
+  fill: var(--home-blue, #2563eb);
+}
+
+.shared-receipt {
+  display: grid;
+  justify-items: center;
+  gap: 0.4rem;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  text-align: center;
+}
+
+.shared-receipt svg {
+  width: 32px;
+  height: 32px;
+  fill: none;
+  stroke: var(--home-verify, #166534);
+  stroke-width: 2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+/* Capability matrix with its filter tools. */
+.matrix-section {
+  max-width: var(--page-max);
+  margin: 0 auto;
+  padding: clamp(2.5rem, 6vw, 4rem) var(--pad-x) clamp(3.5rem, 8vw, 6rem);
+}
+
+.matrix-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  justify-content: space-between;
+  gap: 1.5rem 2.5rem;
+}
+
+.matrix-heading h2 {
+  margin: 0;
+}
+
+#matrix-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem 1.5rem;
+}
+
+/* The tools are inert without compare.js, which removes `hidden` only
+   when it runs — keep the attribute authoritative over the rule above. */
+#matrix-tools[hidden] {
+  display: none;
+}
+
+#matrix-tools label {
+  display: grid;
+  gap: 0.35rem;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+#matrix-tools select {
+  font: inherit;
+  font-size: 0.9375rem;
+  font-weight: 400;
+  letter-spacing: 0;
+  text-transform: none;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--home-control-line, #6b7280);
+  border-radius: 8px;
+  background: var(--home-bg, #ffffff);
+  color: var(--home-text, #111111);
+}
+
+.matrix-guide {
+  margin: 1rem 0 0;
+  font-size: 0.875rem;
+  color: var(--home-muted, #4c526b);
+}
+
+/* Visually hidden live summary for assistive technology. */
+.compare-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.matrix-scroll {
+  margin-top: 1.5rem;
+}
+
+/* Pair view: only Agent Middleware and the chosen alternative remain,
+   so the table no longer needs its wide minimum. */
+#compare-matrix.matrix-pair {
+  min-width: 0;
+}
+
+#compare-matrix.matrix-pair tbody th {
+  width: 40%;
+}
+
+@media (max-width: 800px) {
+  .compare-hero {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .retry-labels {
+    gap: 3.2rem;
+  }
+}

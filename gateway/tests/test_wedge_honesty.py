@@ -237,7 +237,10 @@ async def test_llm_txt_does_not_advertise_unpublished_sdk_installs(client, path)
     assert "`amw-sdk` 0.5.0 is published on PyPI" in python_sdk_text
     assert "pip install amw-sdk==0.5.0" in python_sdk_text
     assert "python-sdk-v0.5.0" in python_sdk_text
-    assert "0.5.1 pre-release" in python_sdk_text
+    manifest = await client.get("/.well-known/agent.json")
+    assert manifest.status_code == 200
+    version = manifest.json()["integrations"]["python_sdk"]["version"]
+    assert f"{version} pre-release" in python_sdk_text
     assert "not published" not in " ".join(
         python_sdk_text.lower().replace("*", "").split()
     )

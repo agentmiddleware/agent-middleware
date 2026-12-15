@@ -76,3 +76,56 @@ def test_missing_report_has_no_observed_verdict(dry_run):
     code, fields, _ = dry_run("T03", {}, 0)
     assert code == 1
     assert fields == ["unavailable", "unknown", "FAIL"]
+
+
+def test_killed_process_reports_exit_code_instead_of_missing_report(dry_run):
+    code, fields, output = dry_run("T01", {}, 137)
+    assert code == 1
+    assert fields == ["unavailable", "unknown", "FAIL"]
+    assert "command exited with status 137" in output
+    assert "out of memory" in output
+
+
+def test_nonzero_exit_without_report_prefers_exit_status(dry_run):
+    code, fields, output = dry_run("T03", {}, 1)
+    assert code == 1
+    assert fields == ["unavailable", "unknown", "FAIL"]
+    assert "command exited with status 1" in output
+    assert "no scenario report" not in output
+
+
+def test_command_result_helpers_match_oom_contract():
+    runner = runpy.run_path(str(RUNNER))
+    status, matches, verdict, error = runner["_command_result"](None, "T01", 137)
+    assert status == "FAIL"
+    assert matches is None
+    assert verdict is None
+    assert error == (
+        "command exited with status 137 "
+        "(likely out of memory; process received SIGKILL)"
+    )
+    assert runner["_should_retry_oom"](137, 0) is True
+    assert runner["_should_retry_oom"](137, 1) is False
+    assert runner["_should_retry_oom"](1, 0) is False
+    assert runner["_exit_status_error"](1) == "command exited with status 1"
+
+
+def test_report_diagnostic_survives_nonzero_exit(dry_run):
+    document = {
+        "scenarios": [
+            {"test_id": "T99", "verdict": "PASS", "matches_expectation": True}
+        ],
+        "exit_status": 0,
+    }
+    code, fields, output = dry_run("T03", document, 1)
+    assert code == 1
+    assert fields == ["unavailable", "unknown", "FAIL"]
+    assert "report is for T99, expected T03" in output
+    assert "command exited with status 1" in output
+
+
+def test_default_sandbox_timeout_covers_oom_retry():
+    runner = runpy.run_path(str(RUNNER))
+    command = runner["DEFAULT_COMMAND_TIMEOUT_S"]
+    retries = runner["OOM_COMMAND_RETRIES"]
+    assert runner["DEFAULT_SANDBOX_TIMEOUT_S"] == ((2 + retries) * command) + 60

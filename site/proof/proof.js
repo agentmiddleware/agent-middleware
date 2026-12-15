@@ -16,13 +16,11 @@
     });
   }
 
-  function setMissing() {
-    fieldNodes.forEach(function (node) {
-      node.textContent = "not published";
-    });
+  function showSample() {
+    // Keep the fields embedded at build time if either download fails.
     setStatus(
-      "not published",
-      "The live artifact is not published. No verification claim is being made."
+      "sample",
+      "The receipt or key snapshot could not be loaded. Showing the sample from this page. Retry the downloads before verifying offline."
     );
   }
 
@@ -51,7 +49,13 @@
             return (key.kid || key.key_id) === claims.kid;
           })
         : false;
-      if (!matchingKey) throw new Error("matching key absent");
+      if (!matchingKey) {
+        setStatus(
+          "key unavailable",
+          "The downloaded snapshot has no matching key for this receipt. The sample below remains unverified."
+        );
+        return;
+      }
 
       fieldNodes.forEach(function (node) {
         const value = claims[node.dataset.proofField];
@@ -62,5 +66,5 @@
         "The receipt and matching key snapshot loaded. Run the offline verifier for a cryptographic verdict."
       );
     })
-    .catch(setMissing);
+    .catch(showSample);
 })();

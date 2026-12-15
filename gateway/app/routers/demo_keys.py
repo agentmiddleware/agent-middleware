@@ -17,7 +17,6 @@ from ..core.rate_limiter import _client_id
 from ..services.demo_tenant import (
     DEMO_TENANT_LABEL,
     DEMO_TOOL,
-    ISSUE_SCOPE_IP,
     ISSUANCE_RATE_LIMITED,
     ISSUANCE_UNAVAILABLE,
     check_issuance_limits,
@@ -214,6 +213,23 @@ async def demo_key_help(request: Request) -> dict[str, object]:
     response_model=DemoKeyIssueResponse,
     status_code=status.HTTP_201_CREATED,
     summary="Mint a self-serve demo key (anonymous)",
+    responses={
+        403: {"description": "The browser origin is not allowed to request demo keys."},
+        404: {"description": "Demo key issuance is disabled."},
+        429: {
+            "description": "An issuance rate or active demo key limit was reached.",
+            "headers": {
+                "Retry-After": {
+                    "description": (
+                        "Seconds until the rate limit resets. Omitted when the "
+                        "active key limit is reached."
+                    ),
+                    "schema": {"type": "integer"},
+                }
+            },
+        },
+        503: {"description": "Demo key issuance is temporarily unavailable."},
+    },
 )
 async def issue_demo_key(
     request: Request,
@@ -225,7 +241,7 @@ async def issue_demo_key(
     settings = get_settings()
     client_id = _client_id(request)
 
-    scope, limit = await check_issuance_limits(client_id)
+    scope, limit, retry_after = await check_issuance_limits(client_id)
     if scope == "unavailable":
         log_demo_event("demo_issue_unavailable")
         raise HTTPException(
@@ -240,7 +256,9 @@ async def issue_demo_key(
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail={"error": ISSUANCE_RATE_LIMITED, "scope": scope},
-            headers={"Retry-After": "86400" if scope == ISSUE_SCOPE_IP else "3600"},
+            headers={"Retry-After": str(retry_after)}
+            if retry_after is not None
+            else None,
         )
 
     attribution = body.attribution() if body is not None else {}

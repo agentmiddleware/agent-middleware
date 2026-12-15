@@ -42,6 +42,40 @@ The dispatch attempt is a small state machine — `prepared → dispatch_claimed
 are absorbing. Historical `dispatched` rows have a null claim hash and remain
 classified as already sent; they are never claimable again.
 
+## Opt-in retries after an effect-free refusal
+
+By default, a signed denial is replayable as described below. A missing permit
+row always releases a new claim. Setting `MCP_RELEASE_EFFECT_FREE_DENIALS=true`
+also lets a caller correct a refused invocation and reuse its key, including
+after replacing an expired permit. Enable this setting consistently across
+workers after updating them. The setting applies to governed MCP calls.
+
+JEV risk decisions stay bound to the request across rollout changes. A
+pending approval created before this rollout can carry its escalation
+forward only for the same wallet, permit, tool, key, arguments and price.
+An older allow decision keyed only by the caller's retry key cannot
+authorize a corrected request.
+
+A completed denial can release its key only when the gateway verifies the
+signed receipt and its links to the caller and request, finds no debit or
+dispatch claim and no spent approval, and confirms that any prepared remote
+attempt ended before dispatch with its budget released. The original receipt,
+audit event, and internal record ID remain available. The completed record
+moves outside the active key namespace. A repeated refusal receives a new
+denial receipt, and a successful retry owns the key for future replays.
+
+After enabling the pilot, the first retry of a previously stored signed
+denial by the original credential performs the same checks before comparing
+the new request fingerprint. A changed request is evaluated again, including
+its risk assessment. Unsigned historical errors, pre-canonical transport
+records, accepted single-use action owners, outstanding attempts, and charges
+(including refunded charges) keep their existing protection. Disabling the
+setting leaves previously archived history intact.
+
+The regression cases in `tests/test_effect_free_denials.py` cover all three
+transports, stale writes, concurrent retries, invalid signatures, consumed
+approvals, frozen wallets, refunds and uncertain dispatches.
+
 ## Terminal outcomes
 
 | Outcome | Trigger | Wallet | Gateway observation | HTTP / JSON-RPC | Proven by |
@@ -74,11 +108,16 @@ states this limit. What they leave behind differs by reason:
   record is begun. The response carries an unbound denial receipt
   (`idempotency_record_id = null`) minted per call while the permit row still
   verifies, so a same-key retry returns a fresh receipt rather than a replay.
-- An unknown tool (`Tool not found`) on a governed call *without* a permit, or
-  `permit_not_found`, on a call that carries an idempotency key completes a
-  terminal *idempotency record*; a same-key replay returns the original error
+- An unknown tool (`Tool not found`) on a governed call *without* a permit
+  that carries an idempotency key completes a terminal *idempotency record*;
+  a same-key replay returns the original error
   envelope
   (`test_strict_mode_replays_missing_tool_lookup_error_with_idempotency_key`).
+- `permit_not_found` releases the claimed idempotency record when no permit
+  row exists. A same-key retry revalidates the request, and a corrected permit
+  ID can use the same key
+  (`test_strict_mode_revalidates_unknown_permit_denial_with_idempotency_key`,
+  `test_permit_not_found_refusal_does_not_burn_idempotency_key`).
 - A call *without* a permit to a registered but non-executable tool (`Tool not
   executable`) records nothing: no governed record is begun for a resolved tool
   without a permit, so the key is untouched
@@ -95,6 +134,31 @@ states this limit. What they leave behind differs by reason:
   applies to idempotency records, so a same-key retry answers
   `idempotency_in_progress` until an operator clears the row. Retrying under
   a new key is unaffected.
+- Arguments to a local tool that do not match its advertised `inputSchema`
+  record nothing. The call answers JSON-RPC `-32602` (REST `400`) with
+  `invalid_arguments` and a `violations` list of failing paths and JSON
+  Schema keywords, never values. The check runs after the missing-permit
+  gate, the permit scope checks and the tool invocation decision, so a caller
+  without authority for the tool still gets that denial. It runs before the
+  permit budget check at the real cost, the IGA gate, the wallet policy
+  bundle (allowed tools, cost and daily limits), human approval, the risk guard, any reservation, quote consume or debit, so there
+  is no ledger entry and no receipt. Arguments nested deeper than 64 levels
+  are refused with the keyword `maxDepth`, and, only for a schema that mentions
+  `uniqueItems: true` anywhere, arguments over 5,000 values or with a string
+  over 16,384 characters are refused with `maxSize`. No regular expression
+  from a schema is ever run: the engine can backtrack for seconds on a short
+  input and cannot be interrupted. When validating a call would reach
+  `pattern`, `patternProperties`, or a `patternProperties` sibling of
+  `additionalProperties` or `unevaluatedProperties`, the check for that call is
+  stopped there: violations found before that point are still reported, and
+  if there are none the check for that call is skipped and the tool validates
+  its own input, as it did before this check.
+  (`test_messages_route_refuses_before_any_debit`,
+  `test_same_key_runs_after_the_arguments_are_corrected`,
+  `test_a_permit_for_another_tool_is_denied_ahead_of_validation`) The governed idempotency claim is released,
+  like `Tool not executable`, so the same key executes normally once the
+  arguments are corrected. Calls bound to an action permit keep their own
+  `action_argument_*` denials, and upstream tools are not checked.
 - `permit_required` on a resolved tool records nothing. A same-key retry returns
   the same error while nothing has changed, and after minting a permit it
   executes normally

@@ -25,6 +25,7 @@ from .adapters import (
     GovernedInvocationAdapter,
     GovernedRequest,
     GovernedRequestInvalid,
+    ToolArgumentsInvalid,
     GovernedResult,
     McpGovernedAdapter,
     validate_tools_call_params,
@@ -73,6 +74,7 @@ from .idempotency import (
     InvalidIdempotencyKeyError,
     decode_idempotency_key_header,
     get_idempotency_service,
+    is_releasable_denial,
     resolve_client_idempotency_key,
     validate_client_idempotency_key,
 )
@@ -176,6 +178,7 @@ __all__ = [
     "GovernedInvocationAdapter",
     "GovernedRequest",
     "GovernedRequestInvalid",
+    "ToolArgumentsInvalid",
     "GovernedResult",
     "McpGovernedAdapter",
     "validate_tools_call_params",
@@ -272,6 +275,7 @@ __all__ = [
     "InvalidIdempotencyKeyError",
     "decode_idempotency_key_header",
     "get_idempotency_service",
+    "is_releasable_denial",
     "resolve_client_idempotency_key",
     "validate_client_idempotency_key",
     # audit

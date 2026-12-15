@@ -9,11 +9,12 @@ manifest, and ``tools/call`` runs the logical-action -> permit -> meter ->
 evidence pipeline. Configured upstream tools additionally use the at-most-one
 gateway dispatch and explicit outcome/uncertainty state machine.
 
-Standard clients cannot supply the wallet/permit context the governed adapter
-requires. When self-issued auto-mint is enabled for the caller, ``tools/call``
-mints a bounded, signed, single-tool, short-lived permit on behalf of the
-caller's wallet (derived from its API key) and then delegates to the same
-governed invoke path as ``/mcp/messages``. Auto-mint is off by default
+The wallet comes from the caller's API key. An existing permit can be supplied
+in ``params._meta["io.agentmiddleware/permit_id"]`` or legacy
+``params.mcpContext.permit_id``. Explicit permits require a caller-supplied
+idempotency key. Without a permit, eligible calls can use a bounded, signed,
+single-tool, short-lived permit minted for that wallet. Both paths use the
+governed invoke pipeline of ``/mcp/messages``. Auto-mint is off by default
 (``MCP_AUTO_MINT_SELF_ISSUED_PERMIT``). A tenant label in
 ``MCP_AUTO_MINT_SELF_ISSUED_PERMIT_TENANTS`` or a key id in
 ``MCP_AUTO_MINT_SELF_ISSUED_PERMIT_KEY_IDS`` opts that caller in. The demo
@@ -48,11 +49,10 @@ Python SDK also enforces), carrying control characters, or supplied in two
 sources that disagree — is refused with invalid params (``-32602``) before a
 permit is minted, anything is metered, or anything is dispatched. Generating
 a key on the caller's behalf in that case would silently defeat the retry
-protection the caller asked for. Only a genuinely absent key (no header, no
-metadata entry, or a JSON ``null`` entry) gets a generated one, and then
-every call, retries included, is a new charged operation — the same contract
-as an un-keyed governed invoke. Clients that retry must always send their own
-persistent key.
+protection the caller asked for. With no key, a mutating auto-permit call
+can reuse a derived key for a bounded retry window. After the window an
+identical call can run and charge again. Without a derived key the gateway
+refuses the unkeyed call. Clients that retry should send a persistent key.
 
 The endpoint is stateless: each POST gets a fresh SDK transport in JSON mode
 (no ``Mcp-Session-Id``, responses are plain JSON, never SSE), so there is no
@@ -72,11 +72,13 @@ import logging
 import time
 from datetime import timedelta
 from decimal import Decimal, InvalidOperation
+from http import HTTPStatus
 from typing import Any
 
 import anyio
 import mcp.types as mcp_types
 from anyio.abc import TaskStatus
+from app.middleware.refusal_audit import note_refusal
 from fastapi import APIRouter, Depends, HTTPException, Request
 from mcp.server.lowlevel import Server
 from mcp.server.streamable_http import StreamableHTTPServerTransport
@@ -90,6 +92,7 @@ from app.core.auth import AuthContext, get_auth_context
 from app.core.browser_origin import validate_browser_origin
 from app.services.audit_chain import AuditChainContendedError
 from app.services.receipts import ReceiptWriteContendedError
+from app.services.tool_diagnostics import diagnostics_requested, invocation_diagnostics
 from app.services.signing_keys import (
     SigningKeyUnavailableError,
     get_signing_key_service,
@@ -117,6 +120,7 @@ from app.routers.mcp import (
     _handle_tools_call,
     _handle_tools_list,
     _header_idempotency_key_sources,
+    _intent_header,
     _internal_error,
     _json_nesting_depth_exceeds,
     _loads_strict_json,
@@ -142,7 +146,7 @@ from app.services.permits import (
 )
 from app.services.service_registry import get_service_registry
 from app.trust import approval_window_seconds, wallet_human_approval_required
-from app.trust.adapters import GovernedRequestInvalid
+from app.trust.adapters import GovernedRequestInvalid, ToolArgumentsInvalid
 
 logger = logging.getLogger(__name__)
 
@@ -366,11 +370,8 @@ def _client_idempotency_key(
         if meta_source is not None:
             sources.append(meta_source)
         # A client written against the legacy transport may send its key in
-        # params.mcpContext. This endpoint mints its own permit and ignores
-        # the rest of that object, but a key the caller explicitly sent must
-        # not be silently dropped: it is one more source, validated and
-        # conflict-checked like the others. JSON null reads as absent, as
-        # everywhere else.
+        # params.mcpContext. Validate and conflict-check this source too.
+        # The permit reference is resolved separately. JSON null reads as absent.
         legacy_context = (params.model_extra or {}).get("mcpContext")
         if isinstance(legacy_context, dict):
             context_value = legacy_context.get("idempotency_key")
@@ -771,8 +772,9 @@ async def _governed_tools_call(
     client_idempotency_key: str | None,
     request_id: str | None,
     permit_id: str | None = None,
+    intent_header: str | None = None,
 ) -> dict[str, Any]:
-    """Auto-mint the permit, then run the single governed invoke pipeline."""
+    """Use the supplied permit or mint one when allowed, then invoke the tool."""
     if not tool_name:
         raise _mcp_error(-32602, "Missing tool name")
 
@@ -782,6 +784,13 @@ async def _governed_tools_call(
             "wallet_scoped_key_required: this endpoint mints permits from the "
             "caller's wallet; authenticate with a wallet-scoped API key",
         )
+
+    if not permit_id and (
+        tool_name in get_settings().MCP_INTENT_POLICIES or intent_header is not None
+    ):
+        # A signed grant must name an existing permit. Never auto-mint one.
+        reason = "intent_required" if not intent_header else "intent_binding_mismatch"
+        raise _mcp_error(-32003, reason, {"reason_code": reason})
 
     # Flag-gated local tools register lazily; a fresh gateway must not
     # require a prior tools/list before they resolve here.
@@ -907,6 +916,7 @@ async def _governed_tools_call(
             request_id=request_id,
             idempotency_key=idempotency_key,
             request_payload=request_payload,
+            intent_header=intent_header,
         )
         if auto_minted and auth.tenant == "demo":
             result["permit_id"] = permit_id
@@ -1006,6 +1016,8 @@ async def _governed_tools_call(
         raise _mcp_error(-32003, str(e)) from e
     except InvalidIdempotencyKeyError as e:
         raise _mcp_error(-32602, str(e), e.as_error_data()) from e
+    except ToolArgumentsInvalid as e:
+        raise _mcp_error(-32602, str(e), e.as_error_data()) from e
     except GovernedRequestInvalid as e:
         raise _mcp_error(-32602, str(e)) from e
     except ValueError as e:
@@ -1062,18 +1074,21 @@ def _build_standard_mcp_server() -> Server:
             raise _mcp_error(-32603, "auth_context_missing")
 
         request_id = str(ctx.request_id) if ctx.request_id is not None else None
+        permit_id = None
         try:
             # Validated before anything is minted or metered: a present-but-
             # unusable key is refused here, and only a truly absent key
             # proceeds to the generated-key path inside _governed_tools_call.
             client_key = _client_idempotency_key(http_request, req.params)
+            permit_id = _action_permit_reference(req.params)
 
             result = await _governed_tools_call(
                 auth=auth,
                 tool_name=req.params.name,
                 arguments=req.params.arguments or {},
                 client_idempotency_key=client_key,
-                permit_id=_action_permit_reference(req.params),
+                intent_header=_intent_header(http_request),
+                permit_id=permit_id,
                 request_id=request_id,
             )
 
@@ -1083,10 +1098,28 @@ def _build_standard_mcp_server() -> Server:
                 meta = dict(payload.get("_meta") or {})
                 meta[_RECEIPT_META_KEY] = receipt
                 payload["_meta"] = meta
+            if diagnostics_requested(http_request):
+                payload.setdefault("_meta", {})[
+                    "io.agentmiddleware/diagnostics"
+                ] = await invocation_diagnostics(
+                    auth, tool=req.params.name, permit_id=permit_id, data=payload
+                )
             return mcp_types.ServerResult(
                 mcp_types.CallToolResult.model_validate(payload)
             )
-        except McpError:
+        except McpError as exc:
+            if exc.error.code != -32603:
+                note_refusal()
+            if diagnostics_requested(http_request):
+                data = dict(exc.error.data or {})
+                data["diagnostics"] = await invocation_diagnostics(
+                    auth,
+                    tool=req.params.name,
+                    permit_id=permit_id,
+                    data=data,
+                    message=exc.error.message,
+                )
+                raise _mcp_error(exc.error.code, exc.error.message, data) from exc
             raise
         except Exception as e:
             # The SDK reports any other exception that escapes a handler as
@@ -1134,6 +1167,29 @@ def _validate_origin(request: Request) -> None:
     Non-browser MCP clients send no Origin header and pass through.
     """
     validate_browser_origin(request)
+
+
+class _AuditedTransport(StreamableHTTPServerTransport):
+    """Mark SDK protocol refusals while the response is still typed.
+
+    The SDK can return a JSON-RPC error with HTTP 200 without invoking a
+    tool handler. The audit middleware must know before the first body byte
+    is sent, without buffering or parsing response bodies.
+    """
+
+    def _create_json_response(
+        self,
+        response_message: mcp_types.JSONRPCMessage | None,
+        status_code: HTTPStatus = HTTPStatus.OK,
+        headers: dict[str, str] | None = None,
+    ) -> Response:
+        if (
+            response_message is not None
+            and isinstance(response_message.root, mcp_types.JSONRPCError)
+            and response_message.root.error.code != -32603
+        ):
+            note_refusal()
+        return super()._create_json_response(response_message, status_code, headers)
 
 
 class _SdkTransportResponse(Response):
@@ -1204,6 +1260,7 @@ class _SdkTransportResponse(Response):
                 },
                 status_code=200,
             )
+            note_refusal()
             await error_response(scope, receive, send)
             return
 
@@ -1218,7 +1275,7 @@ class _SdkTransportResponse(Response):
         try:
             parsed = _loads_strict_json(bytes(body))
         except json.JSONDecodeError:
-            pass
+            note_refusal()
         except UnicodeDecodeError:
             refusal = (400, -32700, "Parse error: request body is not valid UTF-8")
         except ValueError as exc:
@@ -1236,6 +1293,7 @@ class _SdkTransportResponse(Response):
                 },
                 status_code=status_code,
             )
+            note_refusal()
             await error_response(scope, receive, send)
             return
 
@@ -1254,7 +1312,7 @@ class _SdkTransportResponse(Response):
         receive: Receive,
         send: Send,
     ) -> None:
-        transport = StreamableHTTPServerTransport(
+        transport = _AuditedTransport(
             mcp_session_id=None,
             is_json_response_enabled=True,
         )

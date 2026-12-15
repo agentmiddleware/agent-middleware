@@ -7,6 +7,10 @@ Typed async client for the governed MCP trust loop:
 The `amw-sdk` distribution is published on PyPI. Tags matching `python-v*`
 trigger the PyPI release workflow.
 
+Version 0.5.0 can report a verification mismatch for a signed receipt
+whose stored `created_at` lacks a timezone. The 0.6.0 source includes
+the timestamp fix. Keep verification enabled.
+
 ## Installation
 
 For the supported evaluation, integration, security, and pilot paths, start
@@ -88,6 +92,44 @@ pip install ./sdk/python
 
 Your `b2a_sdk` imports remain unchanged.
 
+## Preview and reconcile a governed call
+
+With the client and gateway from this checkout, use `preflight_tool()`
+before a call on an explicit permit. The async `AgentMiddlewareClient`
+and blocking `SyncAgentMiddlewareClient` accept the same arguments.
+Pass the same tool name, arguments, `wallet_id`, `permit_id`, and
+`idempotency_key` as `invoke_tool()`. Both methods reject keys with leading
+or trailing whitespace before sending a request. The same rule applies to
+`Client.call()`, `call_mcp_tool()` and `mcp.invoke_service()`. If you relied
+on automatic trimming, pass the exact key your first call sent.
+If the operator requires a signed intent, pass the same grant in `intent=`
+to both calls.
+
+Check `preview["decision"]` for `would_dispatch`, `replay`,
+`in_progress`, `approval_required` or `deny`. Check `preview["reason_code"]`
+for the cause. This estimate reserves no credits or authority. It makes
+no request to the provider. A real call checks admission again.
+
+`invoke_tool()` requests diagnostics. Read `result.diagnostics` on success
+or `error.payload["error"]["data"]["diagnostics"]` for a gateway refusal
+when available. Older gateways can omit this snapshot. It reflects the
+current wallet, permit and duplicate guard, including on replay.
+Use `get_invocation_audit(result.receipt.receipt_id)` with the original
+credential for the receipt's verification and ledger checks. Repeated
+acknowledgements of the same dispatch ID identify one claimed send.
+Only provider evidence can confirm the external effect.
+
+For an [outcome-enabled permit](../../gateway/docs/outcome-pilot.md), supply
+`business_operation_id` and `outcome_contract` when creating a single-tool
+permit. Use `get_outcome(receipt_id)` or select an earlier revision with
+`sequence=`. Use `submit_evidence(receipt_id, evidence)` to submit a
+contract-bound observation. Both methods return dictionaries.
+`amw.verify_outcome(outcome, portable_receipt, trusted_keys)` verifies the
+gateway signatures and receipt linkage offline. Inspect
+`result.claims["observation_trust"]` after checking `result.ok`.
+The [wallet log guide](../../gateway/docs/TRANSPARENCY.md) covers independent
+witness verification with `b2a-verify-receipt --log`.
+
 ## Short tool call
 
 `Client.call(tool, args, key=None, permit_id=None, wallet_id=None)` is a
@@ -142,7 +184,7 @@ The gateway rechecks it at call time. Both async and synchronous clients
 support these methods. Tool permits remain suitable for reusable tool and
 budget authority when the arguments may vary within that authority.
 
-AMW is a pre-revenue Preview, and the gateway is Fair Source, FSL-1.1-ALv2.
+AMW is a Preview, and the gateway is Fair Source, FSL-1.1-ALv2.
 Live action-permit issuance remains frozen; the normal application does not
 mount `/v1/action-permits`. Start with the
 [typed-action guide](../../gateway/docs/concepts/typed-actions.md) and

@@ -131,6 +131,23 @@ async def permit_digest_for_permit_id(
         return await _compute(owned)
 
 
+async def _permit_evidence(
+    permit_id: str, session: AsyncSession | None
+) -> tuple[dict[str, Any], str | None]:
+    """Read one permit snapshot for the receipt's action binding and digest."""
+    if session is None:
+        async with get_session_factory()() as owned:
+            return await _permit_evidence(permit_id, owned)
+    permit = await session.get(PermitModel, permit_id)
+    if permit is None:
+        return {}, None
+    # Keep the model in this session's identity map so the digest helper's
+    # get() resolves the same row without a second database round trip.
+    binding = _action_binding(permit)
+    digest = await permit_digest_for_permit_id(permit_id, session=session)
+    return binding, digest
+
+
 async def receipt_digest_for_model(
     model: ReceiptModel,
     *,
@@ -543,12 +560,6 @@ class ReceiptService:
             raise ReceiptError("receipt_outcome_invalid")
         if outcome in _UNCHARGED_OUTCOMES and credits_charged != Decimal("0"):
             raise ReceiptError("receipt_denied_charge_invalid")
-        # Reuse the existing signed JSON field; no receipt schema/migration.
-        # The audit link also covers denial/refund/reconciliation helpers.
-        requested_constraints = constraints_evaluated
-        constraints_evaluated = await self.effective_constraints(
-            constraints_evaluated, audit_event_id, wallet_id, session=session
-        )
         if reason_code is not None:
             if outcome == "success" or not _REASON_CODE_PATTERN.fullmatch(reason_code):
                 raise ReceiptError("receipt_reason_code_invalid")
@@ -600,8 +611,17 @@ class ReceiptService:
                 # Response payloads for new receipts must be JCS-canonicalizable.
                 raise ReceiptError("receipt_canonicalization_invalid") from exc
 
-        action_binding = await self.action_binding_for_permit(
-            permit_id, session=session
+        # Reuse the existing signed JSON field; no receipt schema/migration.
+        # The audit link also covers denial/refund/reconciliation helpers.
+        if dispatch_attempt_id is not None:
+            from app.services.operation_binding import receipt_commitments
+
+            commitments = await receipt_commitments(dispatch_attempt_id, session)
+            if commitments:
+                constraints_evaluated = {**(constraints_evaluated or {}), **commitments}
+        requested_constraints = constraints_evaluated
+        constraints_evaluated = await self.effective_constraints(
+            constraints_evaluated, audit_event_id, wallet_id, session=session
         )
 
         # Resolve digest/chain fields before signing. permit_digest is computed
@@ -611,9 +631,7 @@ class ReceiptService:
         # sequence=0); when sequence is 0, prev is omitted. Opted-in sequence
         # values are uniqueness-checked and (for sequence > 0) bound to the
         # predecessor under the same permit.
-        live_permit_digest = await permit_digest_for_permit_id(
-            permit_id, session=session
-        )
+        action_binding, live_permit_digest = await _permit_evidence(permit_id, session)
         effective_permit_digest: str | None = live_permit_digest
         if permit_digest is not None:
             if _SHA256_HEX_PATTERN.fullmatch(permit_digest) is None:
@@ -782,9 +800,11 @@ class ReceiptService:
         signing_keys = get_signing_key_service()
         try:
             if prepared_signing_key_id is None:
-                signature, signature_key_id, _ = await signing_keys.sign_payload(
-                    payload
-                )
+                (
+                    signature,
+                    signature_key_id,
+                    payload_hash,
+                ) = await signing_keys.sign_payload(payload)
             else:
                 if target_session is None:
                     raise ReceiptError("receipt_prepared_signing_key_requires_session")
@@ -792,13 +812,35 @@ class ReceiptService:
                     prepared_signing_key_id,
                     session=target_session,
                 )
-                signature, signature_key_id, _ = signing_keys.sign_payload_with_key_id(
-                    payload,
-                    prepared_signing_key_id,
+                signature, signature_key_id, payload_hash = (
+                    signing_keys.sign_payload_with_key_id(
+                        payload,
+                        prepared_signing_key_id,
+                    )
                 )
         except (CanonicalizationError, TypeError, ValueError) as exc:
             # New signatures are JCS-only; non-I-JSON values must not 500.
             raise ReceiptError("receipt_canonicalization_invalid") from exc
+
+        async def commit_leaf(writer: AsyncSession) -> None:
+            if not get_settings().TRANSPARENCY_ENABLED:
+                return
+            from app.services.transparency import append_leaf
+
+            signed = {
+                **payload,
+                "alg": "Ed25519",
+                "kid": signature_key_id,
+                "payload_hash": payload_hash,
+            }
+            await append_leaf(
+                writer,
+                wallet_id=wallet_id,
+                kind="receipt",
+                record_id=receipt_id,
+                digest=sha256_hex(signed),
+                action_hash=effective_request_hash,
+            )
 
         def build_model() -> ReceiptModel:
             """A fresh ORM instance for this receipt's already-fixed identity.
@@ -878,6 +920,7 @@ class ReceiptService:
                 target_session.add(model)
                 try:
                     await target_session.flush()
+                    await commit_leaf(target_session)
                 except IntegrityError as exc:
                     if _is_receipt_sequence_conflict(exc):
                         raise ReceiptError("receipt_sequence_conflict") from exc
@@ -899,6 +942,7 @@ class ReceiptService:
                 target_session.add(model)
                 try:
                     await target_session.flush()
+                    await commit_leaf(target_session)
                 except IntegrityError as exc:
                     try:
                         factory = get_session_factory()
@@ -914,6 +958,7 @@ class ReceiptService:
                 async with target_session.begin_nested():
                     target_session.add(model)
                     await target_session.flush()
+                    await commit_leaf(target_session)
             except IntegrityError as exc:
                 return await _recover_integrity(target_session, exc)
             return receipt_model_to_response(model)
@@ -948,6 +993,7 @@ class ReceiptService:
                 attempt_model = build_model()
                 owned_session.add(attempt_model)
                 try:
+                    await commit_leaf(owned_session)
                     await owned_session.commit()
                     await owned_session.refresh(attempt_model)
                 except Exception as exc:

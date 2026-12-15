@@ -7,11 +7,13 @@ description: A Call carries a Permit and a stable Request key across retries.
 
 # Calls and request keys
 
-A Call invokes one governed MCP tool. It carries the Permit identifier and a Request key. The Request key is sent as `idempotency_key` in `mcpContext` or through the `Idempotency-Key` header.
+A Call invokes one governed MCP tool. Send its Request key in the `Idempotency-Key` header. Standard `POST /mcp` also accepts `params._meta["io.agentmiddleware/idempotency_key"]`. Supply an existing Permit in `params._meta["io.agentmiddleware/permit_id"]` unless the gateway creates one for your caller. The legacy `POST /mcp/messages` route accepts `idempotency_key` in `mcpContext`.
 
 The caller mints the Request key: the agent or orchestrator chooses one key per logical operation and keeps it across retries. The gateway records a supplied key exactly as sent. A stable operation ID, such as an LLM tool call's `tool_call.id`, is a suitable key when it is stable for that operation, at most 128 characters, and has no control characters.
 
-For a Call to `partner.echo`, the Request key identifies one logical operation. Keep both the key and the payload unchanged when retrying. For a finalized Call, a retry with the same key returns the original receipt instead of dispatching again. A changed payload under that key is a terminal `idempotency_key_reused` error: `POST /mcp/messages` returns JSON-RPC `-32603` with message `idempotency_key_reused` (match the message, not the code); `POST /mcp` returns JSON-RPC `-32003`; REST `POST /mcp/tools/{id}/invoke` returns HTTP 409 with `{"detail":{"error":"idempotency_key_reused"}}`. Never retry with a new key; fix the caller.
+For a Call to `partner.echo`, the Request key identifies one logical operation. Keep both the key and the payload unchanged when retrying. For a finalized Call, a retry with the same key returns the original receipt instead of dispatching again.
+
+On `POST /mcp`, changing the arguments for the same tool returns JSON-RPC `-32603`. Changing the tool can cause an earlier conflict during automatic Permit creation with code `-32003`. In both cases, match `error.message` against `idempotency_key_reused`. Stop and fix the caller. Retrying under a new key could dispatch a second action. See [Request key conflicts](/docs/errors/#request-key-conflicts) for the response on each route.
 
 If the agent regenerates arguments for a retry, a key hashed from those arguments changes with them, and the retry becomes a new request that can dispatch and charge again. A hash of the arguments is therefore a poor identity for a retry. Persist the key from the first attempt and resend the original payload. The [request keys guide](https://github.com/agentmiddleware/agent-middleware/blob/main/gateway/docs/concepts/request-keys.md) covers the optional argument-derived helper and its limits.
 

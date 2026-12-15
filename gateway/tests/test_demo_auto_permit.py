@@ -582,6 +582,8 @@ def test_permit_docs_match_preflight_audit_and_leave_spec_pending_rfc() -> None:
     assert "unkeyed retry verifies that bearer earlier" in permits
     assert "opt-in for non-demo tenants" in permits
     assert "self_issued_permit_auto_mint_disabled" in permits
+    assert "requires an existing Permit instead" in permits
+    assert "verifies the signed intent before permit evaluation" in permits
 
 
 @pytest.mark.anyio

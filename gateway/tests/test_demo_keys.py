@@ -8,6 +8,7 @@ import json
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from itertools import count
+from unittest.mock import patch
 
 import pytest
 from alembic import command
@@ -15,6 +16,7 @@ from alembic.config import Config
 from alembic.operations import Operations
 from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
+from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import create_engine, func, inspect, select, text
 
@@ -23,6 +25,7 @@ from app.core.jwt import get_jwt_service
 from app.db.database import get_session_factory
 from app.db.models import APIKeyModel, WalletModel
 from app.main import app
+from app.routers import demo_keys
 from app.services.api_key_service import get_api_key_service
 from app.services.demo_tenant import _memory_counters
 from tests.test_trust_helpers import BOOTSTRAP_HEADERS, provision_agent_wallet
@@ -93,6 +96,21 @@ async def _key_row(key_id: str) -> APIKeyModel:
         assert row is not None
         session.expunge(row)
         return row
+
+
+def test_enabled_issuance_openapi_documents_failures(demo_enabled) -> None:
+    # The shared app boots with issuance hidden, so mount an enabled router
+    # without changing its cached OpenAPI document.
+    enabled_app = FastAPI()
+    enabled_app.include_router(
+        demo_keys.router, include_in_schema=demo_enabled.ENABLE_DEMO_TENANT
+    )
+    operation = enabled_app.openapi()["paths"][_KEYS_PATH]["post"]
+    responses = operation["responses"]
+    assert {"201", "403", "404", "422", "429", "503"} <= responses.keys()
+    retry_after = responses["429"]["headers"]["Retry-After"]
+    assert retry_after["schema"]["type"] == "integer"
+    assert not retry_after.get("required", False)
 
 
 @pytest.mark.anyio
@@ -363,19 +381,46 @@ async def test_unlisted_origin_cannot_mint_or_read_cross_origin(
 
 
 @pytest.mark.anyio
+async def test_counter_check_crossing_utc_hour_keeps_original_reset(
+    client: AsyncClient, clean_database: None, demo_enabled
+) -> None:
+    demo_enabled.DEMO_ISSUE_GLOBAL_PER_HOUR = 1
+    boundary = datetime(2026, 2, 1, 13, tzinfo=timezone.utc)
+    before = boundary - timedelta(milliseconds=100)
+    with patch("app.services.demo_tenant.datetime") as clock:
+        clock.now.return_value = before
+        await _issue(client)
+        # Counter I/O finishes after the exhausted hour has already ended.
+        clock.now.side_effect = (before, boundary + timedelta(milliseconds=100))
+        limited = await client.post(_KEYS_PATH, json={})
+        assert limited.status_code == 429
+        assert limited.headers["retry-after"] == "1"
+        clock.now.side_effect = None
+        clock.now.return_value = boundary + timedelta(seconds=1)
+        await _issue(client)
+
+
+@pytest.mark.anyio
 async def test_per_ip_issuance_limit_returns_structured_429(
     client: AsyncClient, clean_database: None, demo_enabled
 ) -> None:
     demo_enabled.DEMO_ISSUE_PER_IP_PER_DAY = 2
-    await _issue(client)
-    await _issue(client)
-    limited = await client.post(_KEYS_PATH, json={})
+    with patch("app.services.demo_tenant.datetime") as clock:
+        clock.now.return_value = datetime(
+            2026, 12, 31, 23, 59, 59, 750000, tzinfo=timezone.utc
+        )
+        await _issue(client)
+        await _issue(client)
+        limited = await client.post(
+            _KEYS_PATH, json={}, headers={"Origin": "https://www.agentmiddleware.dev"}
+        )
     assert limited.status_code == 429
+    assert "retry-after" in limited.headers["access-control-expose-headers"].lower()
     assert limited.json()["detail"] == {
         "error": "demo_issuance_rate_limited",
         "scope": "ip",
     }
-    assert limited.headers["retry-after"] == "86400"
+    assert limited.headers["retry-after"] == "1"
     async with get_session_factory()() as session:
         count_keys = await session.scalar(select(func.count()).select_from(APIKeyModel))
     assert count_keys == 2
@@ -383,11 +428,11 @@ async def test_per_ip_issuance_limit_returns_structured_429(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    ("setting", "scope"),
+    ("setting", "scope", "retry_after"),
     [
-        ("DEMO_ISSUE_GLOBAL_PER_HOUR", "global_hour"),
-        ("DEMO_ISSUE_GLOBAL_PER_DAY", "global_day"),
-        ("DEMO_MAX_LIVE_KEYS", "live_keys"),
+        ("DEMO_ISSUE_GLOBAL_PER_HOUR", "global_hour", "1504"),
+        ("DEMO_ISSUE_GLOBAL_PER_DAY", "global_day", "41104"),
+        ("DEMO_MAX_LIVE_KEYS", "live_keys", None),
     ],
 )
 async def test_global_and_live_key_limits_stop_additional_issuance(
@@ -396,16 +441,21 @@ async def test_global_and_live_key_limits_stop_additional_issuance(
     demo_enabled,
     setting: str,
     scope: str,
+    retry_after: str | None,
 ) -> None:
     setattr(demo_enabled, setting, 1)
-    await _issue(client)
-    limited = await client.post(_KEYS_PATH, json={})
+    with patch("app.services.demo_tenant.datetime") as clock:
+        clock.now.return_value = datetime(
+            2026, 2, 1, 12, 34, 56, 500000, tzinfo=timezone.utc
+        )
+        await _issue(client)
+        limited = await client.post(_KEYS_PATH, json={})
     assert limited.status_code == 429
     assert limited.json()["detail"] == {
         "error": "demo_issuance_rate_limited",
         "scope": scope,
     }
-    assert limited.headers["retry-after"] == "3600"
+    assert limited.headers.get("retry-after") == retry_after
     async with get_session_factory()() as session:
         count_keys = await session.scalar(select(func.count()).select_from(APIKeyModel))
     assert count_keys == 1

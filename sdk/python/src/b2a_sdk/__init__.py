@@ -37,6 +37,7 @@ from .models import (
     ReceiptVerification,
     ToolDefinition,
 )
+from .outcome_verifier import verify_outcome
 from .receipt_verifier import (
     VerificationError,
     VerificationResult,
@@ -50,8 +51,9 @@ from .resolution_verifier import (
     verify_resolution,
     verify_resolution_chain,
 )
+from .transparency import IncompleteProofError, prepare_witness_message, verify_transparency
 
-__version__ = "0.5.1"
+__version__ = "0.6.0"
 
 # The HTTP client surface (client, edge_client, and the decorators that wrap it)
 # pulls in httpx. Load those names lazily via PEP 562 so importing the package —
@@ -123,6 +125,7 @@ __all__ = [
     "EvidenceBundle",
     "GovernedEdgeSession",
     "IdempotencyConflictError",
+    "IncompleteProofError",
     "InsufficientFundsError",
     "InvocationResult",
     "LocalDecision",
@@ -150,8 +153,11 @@ __all__ = [
     "parse_402_response",
     "request_key",
     "verify_bundle",
+    "verify_outcome",
     "verify_resolution",
     "verify_resolution_chain",
+    "verify_transparency",
+    "prepare_witness_message",
 ]
 
 warnings.warn("b2a_sdk is deprecated; import amw instead", DeprecationWarning, stacklevel=1)

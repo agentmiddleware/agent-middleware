@@ -574,7 +574,8 @@ main,
   overflow-wrap: anywhere;
 }
 
-.email-fallback a {
+.email-fallback a,
+.pilot-links a {
   overflow-wrap: anywhere;
 }
 

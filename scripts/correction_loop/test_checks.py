@@ -392,6 +392,96 @@ class RouterImportTests(TreeCase):
             ],
         )
 
+    def test_a_name_that_several_imports_bind_is_read_each_way(self) -> None:
+        # Which import a call means depends on the order the file runs in and on
+        # scope. The scanner reads neither, so it tries every meaning.
+        sources = {
+            "module_rebound.py": (
+                "import importlib as loader\n"
+                'loader.import_module("app.routers")\n'
+                "import builtins as loader\n"
+            ),
+            "function_rebound.py": (
+                "from importlib import import_module as load\n"
+                'load("..routers", __package__)\n'
+                "from builtins import __import__ as load\n"
+            ),
+            "two_scopes.py": (
+                "def a():\n"
+                '    import importlib as m; return m.import_module("app.routers")\n'
+                "def b():\n"
+                '    import builtins as m; return m.__import__("app.core")\n'
+            ),
+        }
+        for name, source in sources.items():
+            self.write(f"gateway/app/services/{name}", source)
+        self.assertEqual(
+            self.found(),
+            [
+                (f"gateway/app/services/{name}", 2, 'import_module("app.routers")')
+                for name in sorted(sources)
+            ],
+        )
+
+    def test_a_name_the_file_also_binds_some_other_way_is_not_followed(self) -> None:
+        load = "from importlib import import_module as load\n"
+        call = 'load("app.routers")\n'
+        relative = "import importlib\nimportlib.import_module("
+        sources = {
+            "parameter_takes_builtin": (
+                'def run(__import__):\n    return __import__("app.routers")\n'
+            ),
+            "parameter": f"{load}def run(load):\n    return {call}",
+            "function": f"{load}def load(name):\n    return name\n{call}",
+            "class": f"{load}class load:\n    pass\n{call}",
+            "assignment": f"{load}load = str\n{call}",
+            "loop": f"{load}for load in (str,):\n    {call}",
+            "handler": f"{load}try:\n    pass\nexcept OSError as load:\n    {call}",
+            "pattern": f"{load}match [str]:\n    case [load]:\n        {call}",
+            "other_import": f"{load}from json import loads as load\n{call}",
+            "other_module": (
+                "import importlib as m\nimport json as m\n"
+                'm.import_module("app.routers")\n'
+            ),
+            "package": f'{relative}"..routers", __package__)\n__package__ = "x.y"\n',
+            "dunder_name": f'{relative}"...routers", __name__)\n__name__ = "x.y.z"\n',
+            "globals_function": (
+                "def globals():\n    return {}\n"
+                '__import__("routers", globals(), level=2)\n'
+            ),
+        }
+        for name, source in sources.items():
+            compile(source, name, "exec")
+            self.write(f"gateway/app/services/{name}.py", source)
+        self.assertEqual(self.found(), [])
+
+    def test_the_same_import_written_twice_is_one_meaning(self) -> None:
+        self.write(
+            "gateway/app/services/demo.py",
+            "def a():\n    import importlib\n"
+            '    return importlib.import_module("app.routers")\n'
+            "def b():\n    import importlib\n"
+            '    return importlib.import_module("app.routers.mcp")\n',
+        )
+        path = "gateway/app/services/demo.py"
+        self.assertEqual(
+            self.found(),
+            [
+                (path, 3, 'import_module("app.routers")'),
+                (path, 6, 'import_module("app.routers.mcp")'),
+            ],
+        )
+
+    def test_a_fromlist_written_as_a_set_is_read(self) -> None:
+        self.write(
+            "gateway/app/services/demo.py",
+            '__import__("app", fromlist={"core", "routers"})\n',
+        )
+        self.assertEqual(
+            self.found(),
+            [("gateway/app/services/demo.py", 1, '__import__("app.routers")')],
+        )
+
     def test_the_builtin_import_is_known_through_its_modules_too(self) -> None:
         self.write(
             "gateway/app/services/demo.py",

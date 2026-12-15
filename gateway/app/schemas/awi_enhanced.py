@@ -238,6 +238,7 @@ class DOMSyncResponse(BaseModel):
 class DOMStateRequest(BaseModel):
     """Request current DOM state as AWI representation."""
 
+    session_id: str = Field(..., description="Browser session ID")
     representation_type: DOMRepresentationType = Field(
         default=DOMRepresentationType.SUMMARY,
         description="Type of representation to generate",

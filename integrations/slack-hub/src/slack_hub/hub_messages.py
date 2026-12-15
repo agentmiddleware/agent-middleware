@@ -17,8 +17,9 @@ from slack_hub.ids import is_task_id
 # Display text only. Button values stay the hub task_id and are not redacted.
 _LINK_REMOVED = "[link removed]"
 # Path and bracket characters always mark a URL, host, address, or path.
-# Dot and colon are handled in _is_link_like so name initials ("j. smith") and
-# role labels ("Lead:Ops") stay visible while host:port and domains redact.
+# Dot and colon are handled in _is_link_like so trailing-dot initials ("j.",
+# "j.r.") and role labels ("Lead:Ops") stay visible while domains and
+# host:port redact. A single-letter label before a TLD ("x.com") is a domain.
 _PATH_CHARS = frozenset("/[]\\")
 # Letters, digits, spaces, underscore, and @ stay. Hyphen, apostrophe, plus,
 # comma, dot, and colon are the extra symbols names and short lists need.
@@ -44,10 +45,7 @@ def _is_link_like(text: str) -> bool:
         return False
     if all(part.isdigit() for part in labels):
         return True
-    # Name initials: single-letter labels, optional trailing dot ("j.", "j.r.smith").
-    prefixes = labels[:-1]
-    if prefixes and all(len(part) == 1 and part.isalpha() for part in prefixes):
-        return False
+    # Trailing-dot initials only ("j.", "j.r."). "x.com" and "j.smith" redact.
     if text.endswith(".") and all(len(part) == 1 and part.isalpha() for part in labels):
         return False
     return True

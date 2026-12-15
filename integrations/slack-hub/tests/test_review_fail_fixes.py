@@ -89,9 +89,7 @@ async def test_built_approve_button_routes_through_interactions(
         return task
 
     async def fake_approve_task(*args: object, **kwargs: object) -> None:
-        approved["task"] = kwargs.get("approver_user_id") or (
-            args[2] if len(args) > 2 else None
-        )
+        approved["task"] = kwargs.get("approver_user_id") or (args[2] if len(args) > 2 else None)
 
     monkeypatch.setattr("slack_hub.db.get_tenant_id", fake_get_tenant_id)
     monkeypatch.setattr("slack_hub.tasks.load_task", fake_load_task)
@@ -132,7 +130,7 @@ def _approver_field(payload: dict) -> str:
 
 
 def test_redact_display_keeps_dotted_and_colon_names() -> None:
-    """Finding 3: display names with '.' or ':' must not become [link removed]."""
+    """Display names with trailing-dot initials or ':' must stay visible."""
     dotted = build_task_thread_update(
         TaskThreadUpdate(
             task_id=new_task_id(),
@@ -144,6 +142,17 @@ def test_redact_display_keeps_dotted_and_colon_names() -> None:
     )
     assert _approver_field(dotted) == "*Approver*\nj. smith"
 
+    initials = build_task_thread_update(
+        TaskThreadUpdate(
+            task_id=new_task_id(),
+            status="running",
+            turn=2,
+            approver="j.r. smith",
+            receipt_ids=[_FIXTURE_RECEIPT_ID],
+        )
+    )
+    assert _approver_field(initials) == "*Approver*\nj.r. smith"
+
     colon = build_task_thread_update(
         TaskThreadUpdate(
             task_id=new_task_id(),
@@ -154,3 +163,19 @@ def test_redact_display_keeps_dotted_and_colon_names() -> None:
         )
     )
     assert _approver_field(colon) == "*Approver*\nLead:Ops"
+
+
+@pytest.mark.parametrize("domain", ["x.com", "t.co", "g.co", "a.b.com"])
+def test_redact_display_removes_short_domains(domain: str) -> None:
+    """Short domains must stay redacted; single-letter labels are not initials."""
+    payload = build_task_thread_update(
+        TaskThreadUpdate(
+            task_id=new_task_id(),
+            status="running",
+            turn=2,
+            approver=domain,
+            receipt_ids=[_FIXTURE_RECEIPT_ID],
+        )
+    )
+    assert _approver_field(payload) == "*Approver*\n[link removed]"
+    assert domain not in _approver_field(payload)

@@ -1621,6 +1621,24 @@ main,
   font-size: 0.95rem;
 }
 
+.footer-sponsor {
+  display: inline-flex;
+  margin-top: 1.25rem;
+  width: fit-content;
+  line-height: 0;
+}
+
+.footer-sponsor:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: 4px;
+}
+
+.footer-sponsor-badge {
+  display: block;
+  width: 151px;
+  height: 32px;
+}
+
 .footer-directory {
   display: grid;
   gap: 0.5rem;

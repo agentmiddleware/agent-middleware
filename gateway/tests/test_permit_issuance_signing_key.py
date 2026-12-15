@@ -19,6 +19,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select
 
@@ -106,6 +107,47 @@ async def test_permit_issuance_answers_typed_503_and_writes_nothing(
     )
     assert retry.status_code == 201, retry.text
     assert await _count(PermitModel, PermitModel.subject_wallet_id == wallet_id) == 1
+
+
+@pytest.mark.anyio
+async def test_permit_issuance_answers_typed_503_on_key_material_mismatch(
+    client: AsyncClient, clean_database: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A replica holding other key material under the stored key id refuses."""
+    ctx = await provision_agent_wallet(client)
+    wallet_id = ctx["agent_wallet_id"]
+    service = get_signing_key_service()
+    await service.ensure_active_key()
+    # Fault injection: this replica now holds a different private key than the
+    # one the stored row for its key id was published with.
+    monkeypatch.setattr(service, "_private_key", Ed25519PrivateKey.generate())
+    idem_key = "permit-signing-key-mismatch"
+
+    response = await client.post(
+        "/v1/permits",
+        json=_permit_body(wallet_id, ctx["key_id"]),
+        headers={**BOOTSTRAP_HEADERS, "Idempotency-Key": idem_key},
+    )
+
+    assert response.status_code == 503, response.text
+    assert response.json()["detail"] == {"error": "signing_key_unavailable"}
+    assert await _count(PermitModel, PermitModel.subject_wallet_id == wallet_id) == 0
+    assert (
+        await _count(
+            IdempotencyRecordModel,
+            IdempotencyRecordModel.idempotency_key == idem_key,
+        )
+        == 0
+    )
+
+    # With the matching key material back, the same idempotency key mints.
+    monkeypatch.undo()
+    retry = await client.post(
+        "/v1/permits",
+        json=_permit_body(wallet_id, ctx["key_id"]),
+        headers={**BOOTSTRAP_HEADERS, "Idempotency-Key": idem_key},
+    )
+    assert retry.status_code == 201, retry.text
 
 
 @pytest.mark.anyio

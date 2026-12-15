@@ -1,0 +1,17 @@
+{
+  "text": "Task task_0123456789abcdef0123456789abcdef opened, status pending_approval, turn 1",
+  "blocks": [
+    { "type": "header", "text": { "type": "plain_text", "text": "Task opened", "emoji": false } },
+    { "type": "context", "elements": [ { "type": "mrkdwn", "text": "Preview" } ] },
+    {
+      "type": "section",
+      "fields": [
+        { "type": "mrkdwn", "text": "*Task ID*\ntask_0123456789abcdef0123456789abcdef" },
+        { "type": "mrkdwn", "text": "*Status*\npending_approval" },
+        { "type": "mrkdwn", "text": "*Turn*\n1" },
+        { "type": "mrkdwn", "text": "*Action*\nweather.get" },
+        { "type": "mrkdwn", "text": "*Permit ID*\nperm_01fixture0001" }
+      ]
+    }
+  ]
+}

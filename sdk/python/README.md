@@ -98,8 +98,12 @@ With the client and gateway from this checkout, use `preflight_tool()`
 before a call on an explicit permit. The async `AgentMiddlewareClient`
 and blocking `SyncAgentMiddlewareClient` accept the same arguments.
 Pass the same tool name, arguments, `wallet_id`, `permit_id`, and
-`idempotency_key` as `invoke_tool()`. If the operator requires a signed
-intent, pass the same grant in `intent=` to both calls.
+`idempotency_key` as `invoke_tool()`. Both methods reject keys with leading
+or trailing whitespace before sending a request. The same rule applies to
+`Client.call()`, `call_mcp_tool()` and `mcp.invoke_service()`. If you relied
+on automatic trimming, pass the exact key your first call sent.
+If the operator requires a signed intent, pass the same grant in `intent=`
+to both calls.
 
 Check `preview["decision"]` for `would_dispatch`, `replay`,
 `in_progress`, `approval_required` or `deny`. Check `preview["reason_code"]`

@@ -88,9 +88,9 @@ async def test_call_mcp_tool_distinct_calls_get_distinct_keys():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bad_key", ["", "   ", "k" * 129])
+@pytest.mark.parametrize("bad_key", ["", "   ", "k" * 129, " job-1", "job-1 "])
 async def test_call_mcp_tool_rejects_bad_key_before_sending(bad_key):
-    """A blank or overlong key fails closed locally: nothing is sent."""
+    """Reject blank, padded or overlong keys before sending a request."""
     edge, seen = _edge_client(_ok)
     try:
         with pytest.raises(ValueError, match="idempotency_key"):
@@ -181,9 +181,9 @@ async def test_invoke_service_reuses_caller_key(fake_invoke_client):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bad_key", ["", "   ", "k" * 129])
+@pytest.mark.parametrize("bad_key", ["", "   ", "k" * 129, " job-1", "job-1 "])
 async def test_invoke_service_rejects_bad_key_before_sending(fake_invoke_client, bad_key):
-    """A blank or overlong key fails closed locally: nothing is sent."""
+    """Reject blank, padded or overlong keys before sending a request."""
     from b2a_sdk.mcp import invoke_service
 
     with pytest.raises(ValueError, match="idempotency_key"):

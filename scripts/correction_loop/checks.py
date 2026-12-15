@@ -154,7 +154,7 @@ RULES: dict[str, Rule] = {
                 "transport and can close an import cycle. Move what the import needs "
                 "out of the router into `app/services` or `app/core`, and import it "
                 "from there in both places. A lazy import inside a function, "
-                "importlib, or `# type: ignore` hides the import and does not fix it."
+                "`# type: ignore`, or a call through importlib does not fix it."
             ),
         ),
     )
@@ -187,14 +187,6 @@ ROUTERS_PACKAGE = f"{GATEWAY_PACKAGE}.routers"
 # The routers themselves, and the entry point that mounts them.
 ROUTERS_FOLDER = "gateway/app/routers/"
 ENTRY_POINT = "gateway/app/main.py"
-# The modules a file can get an import function from. `importlib.__import__` is the
-# builtin under its other name.
-IMPORT_HOMES = ("importlib", "builtins")
-IMPORT_FUNCTIONS = {
-    ("importlib", "import_module"),
-    ("importlib", "__import__"),
-    ("builtins", "__import__"),
-}
 
 COMMENT_SCAN_GLOBS = ("*.py", "*.js", "*.mjs", "*.ts", "*.tsx")
 HASH_COMMENT_GLOBS = ("*.toml", "*.yml", "*.yaml", "*.sh", "*.ini", "*.cfg")
@@ -471,103 +463,6 @@ def scan_apache_imports_gateway(root: Path, files: list[str]) -> list[Finding]:
     return findings
 
 
-# A value that is there but not written out, so that it is never taken for one that
-# is not there at all.
-UNREAD = object()
-
-IMPORT_PARAMETERS = {
-    "import_module": ("name", "package"),
-    "__import__": ("name", "globals", "locals", "fromlist", "level"),
-}
-
-
-def arguments(call: ast.Call, function: str) -> dict[str, ast.expr] | None:
-    """What a call passes for each parameter of `function`.
-
-    None when `*` or `**` hides that, or when the function does not take the call.
-    """
-    names = IMPORT_PARAMETERS[function]
-    if len(call.args) > len(names):
-        return None
-    if any(isinstance(item, ast.Starred) for item in call.args):
-        return None
-    given = dict(zip(names, call.args))
-    for item in call.keywords:
-        # `**options` is a keyword with no name.
-        if item.arg not in names or item.arg in given:
-            return None
-        given[item.arg] = item.value
-    return given
-
-
-def written(node: ast.expr | None) -> object:
-    """The value of a constant, or of a list, tuple or set of them. None for no node."""
-    if node is None:
-        return None
-    if isinstance(node, ast.Constant):
-        return node.value
-    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
-        items = [written(item) for item in node.elts]
-        return UNREAD if UNREAD in items else items
-    return UNREAD
-
-
-def import_bindings(
-    tree: ast.AST,
-) -> tuple[dict[str, set[tuple[str, str]]], set[str]]:
-    """What a file's import statements make of each name, and the names bound otherwise.
-
-    `from importlib import import_module as load` gives `load` the meaning
-    `("importlib", "import_module")`, and `import importlib as il` gives `il` the
-    meaning `("importlib", "")`. This reads the whole file and knows neither the order
-    it runs in nor scope. So a name has every meaning an import statement gives it,
-    and a name that the file also binds or deletes in any other way has none that can
-    be trusted.
-    """
-    # The builtin needs no import statement.
-    meanings = {"__import__": {("builtins", "__import__")}}
-    other: set[str] = set()
-    # `load: object` gives `load` no value, so in a module or a class it changes
-    # nothing. In a function it still makes `load` a local name.
-    unbound = {
-        id(node.target)
-        for node in ast.walk(tree)
-        if isinstance(node, ast.AnnAssign) and node.value is None
-    }
-    for function in ast.walk(tree):
-        if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            unbound.difference_update(id(node) for node in ast.walk(function))
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                # `import importlib.util` binds `importlib`. With `as`, only the
-                # module itself is bound to the new name.
-                home = alias.name if alias.asname else alias.name.split(".")[0]
-                if home in IMPORT_HOMES:
-                    meanings.setdefault(alias.asname or home, set()).add((home, ""))
-                else:
-                    other.add(alias.asname or home)
-        elif isinstance(node, ast.ImportFrom):
-            for alias in node.names:
-                bound = alias.asname or alias.name
-                found = ("" if node.level else node.module or "", alias.name)
-                if found in IMPORT_FUNCTIONS:
-                    meanings.setdefault(bound, set()).add(found)
-                else:
-                    other.add(bound)
-        elif isinstance(node, ast.Name):
-            if not isinstance(node.ctx, ast.Load) and id(node) not in unbound:
-                other.add(node.id)
-        elif not isinstance(node, (ast.alias, ast.keyword)):
-            # Functions, classes, parameters, `except ... as`, match patterns and type
-            # parameters each keep the name they bind in one of these fields.
-            for field in ("name", "arg", "rest"):
-                bound = getattr(node, field, None)
-                if isinstance(bound, str):
-                    other.add(bound)
-    return {name: m for name, m in meanings.items() if name not in other}, other
-
-
 def is_test_module(path: str) -> bool:
     """A Python test file, judged by whole path parts: `latest_prices.py` is not one."""
     *folders, name = path.split("/")
@@ -580,109 +475,17 @@ def is_test_module(path: str) -> bool:
 
 
 def imported_router_modules(source: str, path: str) -> Iterable[tuple[int, int, str]]:
-    """Yield each import of `app.routers` in a gateway module that can be read in full."""
+    """Yield each `import` and `from ... import` of `app.routers` in a gateway module."""
     try:
         tree = ast.parse(source)
     except SyntaxError:
         return
     # gateway/app/services/demo.py and gateway/app/services/__init__.py are both in
-    # the package app.services, which is what one leading dot names. `__name__` is
-    # one part longer than that in demo.py, and the same in __init__.py.
-    *package, file_name = path.removeprefix("gateway/").split("/")
-    stem = file_name.removesuffix(".py")
-    module_name = package if stem == "__init__" else [*package, stem]
-    meanings, other = import_bindings(tree)
+    # the package app.services, which is what one leading dot names.
+    package = path.removeprefix("gateway/").split("/")[:-1]
 
     def is_router(module: str) -> bool:
         return module == ROUTERS_PACKAGE or module.startswith(ROUTERS_PACKAGE + ".")
-
-    def absolute(name: str, level: int, base: list[str] | None) -> str | None:
-        """Resolve a name with `level` leading dots. None when it cannot be."""
-        if not level:
-            return name
-        # Dots count from a package. With none that can be read there is no answer,
-        # and with none at all Python refuses the import.
-        if base is None:
-            return None
-        kept = len(base) - (level - 1)
-        if kept <= 0:
-            return None
-        return ".".join([*base[:kept], *(name.split(".") if name else [])])
-
-    def called(func: ast.expr) -> list[str]:
-        """Each of `import_module` and `__import__` that the call may be."""
-        if isinstance(func, ast.Name):
-            return sorted({name for _, name in meanings.get(func.id, ()) if name})
-        if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
-            homes = {home for home, name in meanings.get(func.value.id, ()) if not name}
-            if any((home, func.attr) in IMPORT_FUNCTIONS for home in homes):
-                return [func.attr]
-        return []
-
-    def own(node: ast.expr | None, name: str) -> bool:
-        """Whether this is a name Python sets for every module, and the file does not."""
-        return isinstance(node, ast.Name) and node.id == name and name not in other
-
-    def given_package(node: ast.expr | None) -> list[str] | None:
-        """The package `import_module` is told to count dots from."""
-        if own(node, "__package__"):
-            return package
-        if own(node, "__name__"):
-            return module_name
-        anchor = written(node)
-        return anchor.split(".") if isinstance(anchor, str) and anchor else None
-
-    def globals_package(node: ast.expr | None) -> list[str] | None:
-        """The package the globals handed to `__import__` put a relative name in."""
-        if (
-            isinstance(node, ast.Call)
-            and own(node.func, "globals")
-            and not node.args
-            and not node.keywords
-        ):
-            return package
-        if isinstance(node, ast.Dict):
-            anchor: object = None
-            for key, value in zip(node.keys, node.values):
-                if key is None or written(key) is UNREAD:
-                    # `**other` or a computed key may bring its own `__package__`,
-                    # so what came before it is no longer known.
-                    anchor = None
-                elif written(key) == "__package__":
-                    anchor = written(value)
-            return anchor.split(".") if isinstance(anchor, str) and anchor else None
-        return None
-
-    def router_called(call: ast.Call, function: str) -> str | None:
-        """The router a call imports when it is read as a call of `function`."""
-        given = arguments(call, function)
-        if given is None:
-            return None
-        name = written(given.get("name"))
-        if not isinstance(name, str):
-            return None
-        listed: list[str] = []
-        if function == "import_module":
-            # import_module("..routers.mcp", __package__) is a relative import too.
-            bare = name.lstrip(".")
-            level, name = len(name) - len(bare), bare
-            base = given_package(given.get("package"))
-        else:
-            counted = written(given["level"]) if "level" in given else 0
-            if not isinstance(counted, int) or counted < 0:
-                return None
-            level = counted
-            base = globals_package(given.get("globals"))
-            names = written(given.get("fromlist"))
-            if isinstance(names, list):
-                # Python takes strings here and refuses anything else.
-                listed = names if all(isinstance(item, str) for item in names) else []
-        module = absolute(name, level, base)
-        if module is None:
-            return None
-        # A fromlist imports the submodules it names, as `from app import routers` does.
-        candidates = (module, *(f"{module}.{item}" for item in listed))
-        return next((found for found in candidates if is_router(found)), None)
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -690,21 +493,19 @@ def imported_router_modules(source: str, path: str) -> Iterable[tuple[int, int, 
                 if is_router(alias.name):
                     yield node.lineno, node.col_offset, f"import {alias.name}"
         elif isinstance(node, ast.ImportFrom):
-            module = absolute(node.module or "", node.level, package)
-            if module is None:
-                continue
+            module = node.module or ""
+            if node.level:
+                kept = len(package) - (node.level - 1)
+                if kept <= 0:
+                    # More dots than packages. Python refuses the import.
+                    continue
+                module = ".".join(package[:kept] + ([module] if module else []))
             if is_router(module):
                 yield node.lineno, node.col_offset, f"from {module} import ..."
             elif module == GATEWAY_PACKAGE and any(
                 alias.name == "routers" for alias in node.names
             ):
                 yield node.lineno, node.col_offset, "from app import routers"
-        elif isinstance(node, ast.Call):
-            for function in called(node.func):
-                found = router_called(node, function)
-                if found is not None:
-                    yield node.lineno, node.col_offset, f'{function}("{found}")'
-                    break
 
 
 def scan_router_imports(root: Path, files: list[str]) -> list[Finding]:

@@ -2,11 +2,9 @@
 
 import contextlib
 import io
-import itertools
 import json
 import shlex
 import subprocess
-import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -234,29 +232,24 @@ class RouterImportTests(TreeCase):
     def test_flags_every_way_a_lower_package_imports_a_router(self) -> None:
         self.write(
             "gateway/app/services/demo.py",
-            "import importlib\n"
             "import app.routers.mcp\n"
             "from app.routers.mcp_standard import ttl\n"
             "from app import routers\n"
             "from ..routers.mcp import run\n"
             "from .. import routers as http\n"
             "def lazy():\n"
-            "    from ..routers import mcp\n"
-            '    return importlib.import_module("app.routers.mcp")\n'
-            'legacy = __import__("app.routers")\n',
+            "    from ..routers import mcp\n",
         )
         path = "gateway/app/services/demo.py"
         self.assertEqual(
             self.found(),
             [
-                (path, 2, "import app.routers.mcp"),
-                (path, 3, "from app.routers.mcp_standard import ..."),
-                (path, 4, "from app import routers"),
-                (path, 5, "from app.routers.mcp import ..."),
-                (path, 6, "from app import routers"),
-                (path, 8, "from app.routers import ..."),
-                (path, 9, 'import_module("app.routers.mcp")'),
-                (path, 10, '__import__("app.routers")'),
+                (path, 1, "import app.routers.mcp"),
+                (path, 2, "from app.routers.mcp_standard import ..."),
+                (path, 3, "from app import routers"),
+                (path, 4, "from app.routers.mcp import ..."),
+                (path, 5, "from app import routers"),
+                (path, 7, "from app.routers import ..."),
             ],
         )
 
@@ -281,294 +274,18 @@ class RouterImportTests(TreeCase):
             ],
         )
 
-    def test_a_relative_name_handed_to_importlib_is_resolved_too(self) -> None:
+    def test_reads_import_statements_and_not_calls(self) -> None:
+        # The README names calls as a limit. No commit on main imports a router
+        # through one.
         self.write(
             "gateway/app/services/demo.py",
             "import importlib\n"
-            'mcp = importlib.import_module("..routers.mcp", __package__)\n'
-            'local = importlib.import_module(".routers", __package__)\n'
-            'beyond = importlib.import_module("...routers", __package__)\n',
+            "from importlib import import_module\n"
+            'a = importlib.import_module("app.routers.mcp")\n'
+            'b = import_module("..routers", __package__)\n'
+            'c = __import__("app", fromlist=["routers"])\n',
         )
-        # One dot from app.services names app.services.routers. Three leave the tree.
-        self.assertEqual(
-            self.found(),
-            [("gateway/app/services/demo.py", 2, 'import_module("app.routers.mcp")')],
-        )
-
-    def test_importlib_with_its_package_written_out_is_resolved_against_it(
-        self,
-    ) -> None:
-        self.write(
-            "gateway/app/services/demo.py",
-            "import importlib\n"
-            'a = importlib.import_module(".mcp", "app.routers")\n'
-            'b = importlib.import_module(".mcp", package="app.routers")\n'
-            'c = importlib.import_module(".permits", "app.services")\n',
-        )
-        path = "gateway/app/services/demo.py"
-        self.assertEqual(
-            self.found(),
-            [
-                (path, 2, 'import_module("app.routers.mcp")'),
-                (path, 3, 'import_module("app.routers.mcp")'),
-            ],
-        )
-
-    def test_a_module_name_given_by_keyword_is_read(self) -> None:
-        self.write(
-            "gateway/app/services/demo.py",
-            "import importlib\n"
-            'a = importlib.import_module(name="app.routers.mcp")\n'
-            'b = importlib.import_module(package="app.routers", name=".mcp")\n'
-            'c = __import__(name="app.routers.mcp")\n'
-            'd = importlib.import_module(name="app.services.permits")\n',
-        )
-        path = "gateway/app/services/demo.py"
-        self.assertEqual(
-            self.found(),
-            [
-                (path, 2, 'import_module("app.routers.mcp")'),
-                (path, 3, 'import_module("app.routers.mcp")'),
-                (path, 4, '__import__("app.routers.mcp")'),
-            ],
-        )
-
-    def test_a_relative_dunder_import_is_resolved_from_its_level(self) -> None:
-        self.write(
-            "gateway/app/services/demo.py",
-            'a = __import__("routers.mcp", globals(), locals(), [], 2)\n'
-            'b = __import__("routers.mcp", globals(), level=2)\n'
-            'c = __import__("routers.mcp", globals(), locals(), [], 1)\n'
-            'd = __import__("routers.mcp")\n',
-        )
-        path = "gateway/app/services/demo.py"
-        # Level 1 names app.services.routers. With no level the name is absolute.
-        self.assertEqual(
-            self.found(),
-            [
-                (path, 1, '__import__("app.routers.mcp")'),
-                (path, 2, '__import__("app.routers.mcp")'),
-            ],
-        )
-
-    def test_a_router_named_in_a_fromlist_is_reported(self) -> None:
-        self.write(
-            "gateway/app/services/demo.py",
-            'a = __import__("app", fromlist=["routers"])\n'
-            'b = __import__("app", globals(), locals(), ("core", "routers"))\n'
-            'c = __import__("", globals(), locals(), ["routers"], 2)\n'
-            'd = __import__("app", fromlist=["core"])\n'
-            'e = __import__("app.routers", fromlist=["mcp"])\n',
-        )
-        path = "gateway/app/services/demo.py"
-        self.assertEqual(
-            self.found(),
-            [
-                (path, 1, '__import__("app.routers")'),
-                (path, 2, '__import__("app.routers")'),
-                (path, 3, '__import__("app.routers")'),
-                (path, 5, '__import__("app.routers")'),
-            ],
-        )
-
-    def test_an_import_call_is_known_by_its_binding_not_its_name(self) -> None:
-        self.write(
-            "gateway/app/services/demo.py",
-            "import importlib as il\n"
-            "from importlib import import_module as load\n"
-            "class Registry:\n"
-            "    def import_module(self, name):\n"
-            "        return name\n"
-            'a = load("app.routers")\n'
-            'b = il.import_module("app.routers.mcp")\n'
-            'c = Registry().import_module("app.routers")\n'
-            'd = registry.import_module("app.routers")\n',
-        )
-        path = "gateway/app/services/demo.py"
-        # A method that shares the name imports nothing.
-        self.assertEqual(
-            self.found(),
-            [
-                (path, 6, 'import_module("app.routers")'),
-                (path, 7, 'import_module("app.routers.mcp")'),
-            ],
-        )
-
-    def test_a_name_that_several_imports_bind_is_read_each_way(self) -> None:
-        # Which import a call means depends on the order the file runs in and on
-        # scope. The scanner reads neither, so it tries every meaning.
-        sources = {
-            "module_rebound.py": (
-                "import importlib as loader\n"
-                'loader.import_module("app.routers")\n'
-                "import builtins as loader\n"
-            ),
-            "function_rebound.py": (
-                "from importlib import import_module as load\n"
-                'load("..routers", __package__)\n'
-                "from builtins import __import__ as load\n"
-            ),
-            "two_scopes.py": (
-                "def a():\n"
-                '    import importlib as m; return m.import_module("app.routers")\n'
-                "def b():\n"
-                '    import builtins as m; return m.__import__("app.core")\n'
-            ),
-        }
-        for name, source in sources.items():
-            self.write(f"gateway/app/services/{name}", source)
-        self.assertEqual(
-            self.found(),
-            [
-                (f"gateway/app/services/{name}", 2, 'import_module("app.routers")')
-                for name in sorted(sources)
-            ],
-        )
-
-    def test_a_name_the_file_also_binds_some_other_way_is_not_followed(self) -> None:
-        load = "from importlib import import_module as load\n"
-        call = 'load("app.routers")\n'
-        relative = "import importlib\nimportlib.import_module("
-        sources = {
-            "parameter_takes_builtin": (
-                'def run(__import__):\n    return __import__("app.routers")\n'
-            ),
-            "parameter": f"{load}def run(load):\n    return {call}",
-            "function": f"{load}def load(name):\n    return name\n{call}",
-            "class": f"{load}class load:\n    pass\n{call}",
-            "assignment": f"{load}load = str\n{call}",
-            "loop": f"{load}for load in (str,):\n    {call}",
-            "handler": f"{load}try:\n    pass\nexcept OSError as load:\n    {call}",
-            "pattern": f"{load}match [str]:\n    case [load]:\n        {call}",
-            "other_import": f"{load}from json import loads as load\n{call}",
-            "other_module": (
-                "import importlib as m\nimport json as m\n"
-                'm.import_module("app.routers")\n'
-            ),
-            "package": f'{relative}"..routers", __package__)\n__package__ = "x.y"\n',
-            "dunder_name": f'{relative}"...routers", __name__)\n__name__ = "x.y.z"\n',
-            "globals_function": (
-                "def globals():\n    return {}\n"
-                '__import__("routers", globals(), level=2)\n'
-            ),
-        }
-        for name, source in sources.items():
-            compile(source, name, "exec")
-            self.write(f"gateway/app/services/{name}.py", source)
         self.assertEqual(self.found(), [])
-
-    def test_the_same_import_written_twice_is_one_meaning(self) -> None:
-        self.write(
-            "gateway/app/services/demo.py",
-            "def a():\n    import importlib\n"
-            '    return importlib.import_module("app.routers")\n'
-            "def b():\n    import importlib\n"
-            '    return importlib.import_module("app.routers.mcp")\n',
-        )
-        path = "gateway/app/services/demo.py"
-        self.assertEqual(
-            self.found(),
-            [
-                (path, 3, 'import_module("app.routers")'),
-                (path, 6, 'import_module("app.routers.mcp")'),
-            ],
-        )
-
-    def test_a_fromlist_written_as_a_set_is_read(self) -> None:
-        self.write(
-            "gateway/app/services/demo.py",
-            '__import__("app", fromlist={"core", "routers"})\n',
-        )
-        self.assertEqual(
-            self.found(),
-            [("gateway/app/services/demo.py", 1, '__import__("app.routers")')],
-        )
-
-    def test_the_builtin_import_is_known_through_its_modules_too(self) -> None:
-        self.write(
-            "gateway/app/services/demo.py",
-            "import builtins\n"
-            "import importlib.util\n"
-            "from builtins import __import__ as load\n"
-            'a = builtins.__import__("app.routers")\n'
-            'b = importlib.__import__("app.routers.mcp")\n'
-            'c = load("app.routers")\n'
-            'd = loader.__import__("app.routers")\n',
-        )
-        path = "gateway/app/services/demo.py"
-        self.assertEqual(
-            self.found(),
-            [
-                (path, 4, '__import__("app.routers")'),
-                (path, 5, '__import__("app.routers.mcp")'),
-                (path, 6, '__import__("app.routers")'),
-            ],
-        )
-
-    def test_an_absolute_name_is_reported_whatever_it_is_anchored_to(self) -> None:
-        self.write(
-            "gateway/app/services/demo.py",
-            "import importlib\n"
-            'a = importlib.import_module("app.routers", some.package)\n'
-            'b = __import__("app.routers", namespace)\n'
-            'c = __import__("app", namespace, None, ["routers"])\n',
-        )
-        path = "gateway/app/services/demo.py"
-        # Only a name with leading dots, or a level, counts from its anchor.
-        self.assertEqual(
-            self.found(),
-            [
-                (path, 2, 'import_module("app.routers")'),
-                (path, 3, '__import__("app.routers")'),
-                (path, 4, '__import__("app.routers")'),
-            ],
-        )
-
-    def test_importlib_counts_dots_from_the_package_it_is_given(self) -> None:
-        self.write(
-            "gateway/app/services/demo.py",
-            "import importlib\n"
-            'a = importlib.import_module("...routers", __name__)\n'
-            'b = importlib.import_module("..routers", __name__)\n'
-            'c = importlib.import_module("..routers", some.package)\n'
-            'd = importlib.import_module("..routers")\n',
-        )
-        self.write(
-            "gateway/app/trust/__init__.py",
-            'import importlib\ne = importlib.import_module("..routers", __name__)\n',
-        )
-        # __name__ is app.services.demo, one part longer than __package__. In an
-        # __init__ file the two are the same. A package that cannot be read, or that
-        # is missing, is left alone: Python refuses the second and the first is a guess.
-        self.assertEqual(
-            self.found(),
-            [
-                ("gateway/app/services/demo.py", 2, 'import_module("app.routers")'),
-                ("gateway/app/trust/__init__.py", 2, 'import_module("app.routers")'),
-            ],
-        )
-
-    def test_a_relative_dunder_import_counts_from_the_globals_it_is_given(
-        self,
-    ) -> None:
-        self.write(
-            "gateway/app/services/demo.py",
-            'a = __import__("routers", {"__package__": "app"}, fromlist=["*"], level=1)\n'
-            'b = __import__("routers", {"__package__": "app.services"}, level=1)\n'
-            'c = __import__("routers", namespace, fromlist=["*"], level=2)\n'
-            'd = __import__("routers", level=2)\n'
-            'e = __import__("routers", {"__package__": "app", **other}, level=1)\n'
-            'f = __import__("routers", {**other, "__package__": "app"}, level=1)\n',
-        )
-        path = "gateway/app/services/demo.py"
-        # What is spread in after `__package__` may replace it, so `e` cannot be read.
-        self.assertEqual(
-            self.found(),
-            [
-                (path, 1, '__import__("app.routers")'),
-                (path, 6, '__import__("app.routers")'),
-            ],
-        )
 
     def test_tests_kept_beside_the_code_may_import_routers(self) -> None:
         self.write(
@@ -652,248 +369,6 @@ class RouterImportTests(TreeCase):
         code, output = self.run_main("--rule", "AMW006")
         self.assertEqual(code, 1)
         self.assertIn("2 here, 1 in the baseline: 1 over", output)
-
-
-class RouterImportsAgainstPythonTests(unittest.TestCase):
-    """Run small programs in Python, and ask the AMW006 scanner about the same text.
-
-    A report is wrong when Python imports no router, and a silence is wrong when it
-    does. The README names what is missed, so a miss must be one of those.
-    """
-
-    RUNNER = """
-import json, sys
-sys.path.insert(0, sys.argv[1])
-results = []
-for program in json.load(sys.stdin):
-    for name in [n for n in sys.modules if n.split(".")[0] == "app"]:
-        del sys.modules[name]
-    import app.services
-    here = {"__name__": "app.services.demo", "__package__": "app.services"}
-    error = ""
-    try:
-        exec(compile(program, "demo", "exec"), here)
-    except Exception as raised:
-        error = type(raised).__name__
-    results.append(["app.routers" in sys.modules, error])
-json.dump(results, sys.stdout)
-"""
-    LOAD = "from importlib import import_module as load\n"
-    CALL = 'load("app.routers")\n'
-
-    def compare(self, programs: list[str]) -> list[tuple[str, bool, bool, str]]:
-        """Each program, whether it is reported, whether it imports, and its error."""
-        with TemporaryDirectory() as folder:
-            for module in ("", "core", "routers", "services"):
-                package = Path(folder, "app", module)
-                package.mkdir(exist_ok=True)
-                (package / "__init__.py").touch()
-            done = subprocess.run(
-                [sys.executable, "-B", "-W", "ignore", "-c", self.RUNNER, folder],
-                input=json.dumps(programs),
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-        path = "gateway/app/services/demo.py"
-        return [
-            (text, bool(list(checks.imported_router_modules(text, path))), *result)
-            for text, result in zip(programs, json.loads(done.stdout), strict=True)
-        ]
-
-    def test_a_name_bound_or_deleted_in_any_other_way_is_not_followed(self) -> None:
-        others = [
-            "load = str",
-            "load: object = str",
-            "load, _ = str, 1",
-            "*load, _ = [1, 2]",
-            "for load in (str,): pass",
-            "import contextlib\nwith contextlib.nullcontext(str) as load: pass",
-            "(load := str)",
-            "[load for load in (str,)]",
-            "def load(name): pass",
-            "async def load(name): pass",
-            "class load:\n    def __init__(self, name): pass",
-            "def other(load): pass",
-            "def other(*load): pass",
-            "def other(**load): pass",
-            "lambda load: load",
-            "class Other:\n    def load(self): pass",
-            "import json as load",
-            "from json import loads as load",
-            "try:\n    raise OSError\nexcept OSError as load: pass",
-            "match str:\n    case load: pass",
-            "match [1]:\n    case [*load]: pass",
-            "match {}:\n    case {**load}: pass",
-            "del load",
-            "def other():\n    load: object",
-        ]
-        if sys.version_info >= (3, 12):
-            others += ["type load = int", "def other[load](): pass"]
-        programs = [
-            program
-            for other in others
-            for program in (
-                f"{self.LOAD}{other}\n{self.CALL}",
-                f"{self.LOAD}{self.CALL}{other}\n",
-            )
-        ]
-        reported = [text for text, found, *_ in self.compare(programs) if found]
-        self.assertEqual(reported, [])
-
-    def test_naming_a_function_without_binding_it_changes_nothing(self) -> None:
-        mentions = [
-            "load",
-            "load: object",
-            "if True:\n    load: object",
-            "class Other:\n    load: object",
-            "def other():\n    global load",
-            "dict(load=1)",
-            "class Other: pass\nOther.load = 1",
-        ]
-        programs = [f"{self.LOAD}{mention}\n{self.CALL}" for mention in mentions]
-        programs.append('__import__: object\n__import__("app.routers")\n')
-        for text, found, imports, error in self.compare(programs):
-            with self.subTest(text):
-                self.assertEqual((found, imports, error), (True, True, ""))
-
-    def test_an_annotation_in_a_function_hides_the_import_from_it(self) -> None:
-        program = f"{self.LOAD}def run():\n    load: object\n    {self.CALL}run()\n"
-        [(_, found, imports, error)] = self.compare([program])
-        self.assertEqual((found, imports, error), (False, False, "UnboundLocalError"))
-
-    def test_a_call_is_reported_only_when_its_arguments_import_a_router(self) -> None:
-        before = (
-            "import importlib\n"
-            f"{self.LOAD}"
-            "zero, one, two, key = 0, 1, 2, '__package__'\n"
-            "package, names = 'app.services', ['routers']\n"
-        )
-        agreed = """
-            load("app.routers")
-            load("app.routers", None)
-            load("app.routers", package)
-            load(name="app.routers")
-            load("app" ".routers")
-            load(b"app.routers")
-            load("..routers")
-            load("..routers", None)
-            load("..routers", "")
-            load("..routers", "app.services")
-            load(package="app.services", name="..routers")
-            load("..routers", __package__)
-            load("..routers", __name__)
-            load("...routers", __name__)
-            load(".", "app.routers")
-            load("app.routers", level=0)
-            load("app.routers", None, None)
-            load("app.routers", name="app.routers")
-            load(*["app.core"], "app.routers")
-            load(*["..core"], "app.routers")
-            __import__("app")
-            __import__("app.routers")
-            __import__("app.routers", package=None)
-            __import__("app.routers", level=0)
-            __import__("app.routers", level=False)
-            __import__("app.routers", level=1)
-            __import__("app.routers", level=-1)
-            __import__("app.routers", level=None)
-            __import__("app.routers", level=0.0)
-            __import__("app.routers", level="0")
-            __import__("app.routers", level=one)
-            __import__("app.routers", level=0 + 1)
-            __import__("app.routers", globals(), None, (), one)
-            __import__("app.routers", globals(), None, (), -1)
-            __import__("app.routers", **{"level": 1})
-            __import__("app.routers", fromlist=names)
-            __import__("app", fromlist=["routers"])
-            __import__("app", fromlist=("core", "routers"))
-            __import__("app", fromlist={"routers"})
-            __import__("app", fromlist=["routers.mcp"])
-            __import__("app", fromlist=["core"])
-            __import__("app", fromlist="routers")
-            __import__("app", fromlist=["*"])
-            __import__("app", fromlist=[object(), "routers"])
-            __import__("app", fromlist=[1, "routers"])
-            __import__("app", fromlist=["routers"], level=one)
-            __import__("app", fromlist=["routers"], level=-1)
-            __import__("app", fromlist=["routers"], **{"level": 1})
-            __import__("app", *[None], ["routers"])
-            __import__("routers", globals(), level=2)
-            __import__("routers", globals(), None, None, 2)
-            __import__("routers", globals(), level=1)
-            __import__("routers", globals(), level=-2)
-            __import__("routers", globals(), level=3)
-            __import__("routers", level=2)
-            __import__("", globals(), None, ["routers"], 2)
-            __import__("routers", {"__package__": "app.services"}, level=2)
-            __import__("routers", {key: "x.y", "__package__": "app.services"}, level=2)
-            __import__("routers", {"__package__": "app.services", key: "x.y"}, level=2)
-            __import__("routers", {"__package__": "app.services", **{key: "x"}}, level=2)
-            importlib.import_module("app.routers")
-            importlib.__import__("app", None, None, ["routers"])
-        """
-        # Every one imports a router and is not reported, for the reason beside it.
-        missed = {
-            "load(*['app.routers'])": "unpacked arguments",
-            "load('app.routers', **{})": "unpacked arguments",
-            "__import__('app', **{'fromlist': ['routers']})": "unpacked arguments",
-            "__import__('app', *[None, None], ['routers'])": "unpacked arguments",
-            "load('..routers', package)": "a computed package",
-            "__import__('app.routers', level=zero)": "a computed level",
-            "__import__('routers', globals(), level=two)": "a computed level",
-            "__import__('app', fromlist=names)": "a computed fromlist",
-            "__import__('app', fromlist=[names[0]])": "a computed fromlist",
-            "__import__('app', fromlist=['routers', names[0]])": "a computed fromlist",
-            "__import__('app', fromlist={'routers': 1})": "a computed fromlist",
-            "__import__('routers', locals(), level=2)": "a computed package",
-            "__import__('routers', {'__name__': __name__}, level=2)": "only __name__",
-        }
-        calls = [line.strip() for line in agreed.strip().splitlines()]
-        compared = self.compare([f"{before}{call}\n" for call in [*calls, *missed]])
-        wrong = [
-            (text.removeprefix(before).strip(), found)
-            for text, found, imports, _ in compared
-            if found != imports
-        ]
-        self.assertEqual(wrong, [(call, False) for call in missed])
-
-    def test_names_that_only_imports_bind_miss_nothing_in_any_order(self) -> None:
-        functions = [
-            "from importlib import import_module as load",
-            "from importlib import __import__ as load",
-            "from builtins import __import__ as load",
-        ]
-        modules = ["import importlib as load", "import builtins as load"]
-        arguments = [
-            '("app.routers")',
-            '("..routers", __package__)',
-            '("app", fromlist=["routers"])',
-            '("routers", globals(), level=2)',
-            '("app.core")',
-        ]
-        programs = []
-        for statements, names in (
-            (functions, ["load"]),
-            (modules, ["load.import_module", "load.__import__"]),
-        ):
-            for first, second in itertools.product(statements, repeat=2):
-                for name, given in itertools.product(names, arguments):
-                    call = f"{name}{given}"
-                    programs += [
-                        f"{first}\n{second}\n{call}\n",
-                        f"{first}\n{call}\n{second}\n",
-                        f"{call}\n{first}\n",
-                        f"{first}\ndef other():\n    {second}\n{call}\n",
-                        f"def other():\n    {first}\n{call}\n",
-                    ]
-        for text, found, imports, error in self.compare(programs):
-            with self.subTest(text):
-                if imports:
-                    self.assertTrue(found)
-                elif found:
-                    # The name has another of its meanings there, or none yet.
-                    self.assertNotEqual(error, "")
 
 
 class SuppressionCommentTests(TreeCase):

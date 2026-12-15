@@ -14,19 +14,43 @@ from slack_hub.block_limits import (
 )
 from slack_hub.ids import is_task_id
 
-# Display text only. Button values stay a bare task UUID and are not redacted.
+# Display text only. Button values stay the hub task_id and are not redacted.
 _LINK_REMOVED = "[link removed]"
-# A token that contains any of these is a URL, a host, an address, or a path.
-# The package source scan rejects a scheme separator and a loopback name, so
-# this set is the check instead of spelling those forms.
-_LINK_CHARS = frozenset(".:/[]\\")
+# Path and bracket characters always mark a URL, host, address, or path.
+# Dot and colon are handled in _is_link_like so name initials ("j. smith") and
+# role labels ("Lead:Ops") stay visible while host:port and domains redact.
+_PATH_CHARS = frozenset("/[]\\")
 # Letters, digits, spaces, underscore, and @ stay. Hyphen, apostrophe, plus,
-# and comma are the extra symbols names and short lists need.
-_SAFE_SYMBOLS = frozenset("-+',")
+# comma, dot, and colon are the extra symbols names and short lists need.
+_SAFE_SYMBOLS = frozenset("-+',.:")
 
 
 def _allowed_char(ch: str) -> bool:
     return ch.isalnum() or ch == "_" or ch == "@" or ch in _SAFE_SYMBOLS
+
+
+def _is_link_like(text: str) -> bool:
+    """True when a token looks like a URL, host, address, or path."""
+    if any(ch in _PATH_CHARS for ch in text):
+        return True
+    if text.count(":") >= 2:
+        return True
+    if re.search(r":\d", text) is not None:
+        return True
+    if "." not in text:
+        return False
+    labels = [part for part in text.split(".") if part]
+    if not labels:
+        return False
+    if all(part.isdigit() for part in labels):
+        return True
+    # Name initials: single-letter labels, optional trailing dot ("j.", "j.r.smith").
+    prefixes = labels[:-1]
+    if prefixes and all(len(part) == 1 and part.isalpha() for part in prefixes):
+        return False
+    if text.endswith(".") and all(len(part) == 1 and part.isalpha() for part in labels):
+        return False
+    return True
 
 
 def _redact_display(value: str) -> str:
@@ -39,7 +63,7 @@ def _redact_display(value: str) -> str:
             return
         text = "".join(token)
         token.clear()
-        if any(ch in _LINK_CHARS for ch in text):
+        if _is_link_like(text):
             parts.append(_LINK_REMOVED)
             return
         parts.append("".join(ch for ch in text if _allowed_char(ch)))
@@ -165,7 +189,7 @@ def _permit_display(permit_id: str | None) -> str:
 def _action_value(task_id: str) -> str:
     """Return the hub task_id. Callers must not put permit data in a value."""
     if not is_task_id(task_id):
-        raise ValueError("action value must be a bare task_id UUID")
+        raise ValueError("action value must be a hub task_id")
     return task_id
 
 
@@ -225,14 +249,15 @@ def build_approval_request(msg: ApprovalRequestMessage) -> dict[str, Any]:
                     "type": "button",
                     "text": {"type": "plain_text", "text": "Approve", "emoji": False},
                     "style": "primary",
-                    "action_id": "amw_hub_approve",
+                    # Match slack/interactions.py action_id checks (approve/deny).
+                    "action_id": "approve",
                     "value": value,
                 },
                 {
                     "type": "button",
                     "text": {"type": "plain_text", "text": "Deny", "emoji": False},
                     "style": "danger",
-                    "action_id": "amw_hub_deny",
+                    "action_id": "deny",
                     "value": value,
                 },
             ],

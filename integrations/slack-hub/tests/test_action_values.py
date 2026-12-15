@@ -1,4 +1,4 @@
-"""Action values are a bare task UUID, and free-text display values are allowlisted."""
+"""Action values are a hub task_id, and free-text display values are allowlisted."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from slack_hub.hub_messages import (
     build_task_thread_root,
     build_task_thread_update,
 )
+from slack_hub.ids import new_task_id
 
 # Fixture inputs, not product records.
 FIXTURE_REQUESTER = "agent-principal-1"
@@ -24,11 +25,11 @@ FIXTURE_PERMIT_ID = "perm_01fixture0001"
 FIXTURE_REQUEST_ID = "req_01fixture0001"
 FIXTURE_NONCE = "nc_01fixture0001"
 FIXTURE_EXPIRES_AT = "2026-12-03T20:00:00Z"
-FIXTURE_TASK_ID = "00000000-0000-4000-8000-000000000001"
+FIXTURE_TASK_ID = "task_0123456789abcdef0123456789abcdef"
 FIXTURE_APPROVER = "U0123456789"
 FIXTURE_RECEIPT_ID = "rcpt_01fixture0001"
 
-_BARE_UUID = re.compile(r"\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
+_HUB_TASK_ID = re.compile(r"\Atask_[0-9a-f]{32}\Z")
 # Hardcoded display inputs. Expectations below do not call the production check.
 _LINK_REMOVED = "[link removed]"
 
@@ -92,7 +93,7 @@ def _walk(node: object):
             yield from _walk(item)
 
 
-def test_every_action_value_is_a_bare_uuid() -> None:
+def test_every_action_value_is_a_hub_task_id() -> None:
     saw_action = False
     for payload in _payloads():
         for block in payload["blocks"]:
@@ -101,7 +102,7 @@ def test_every_action_value_is_a_bare_uuid() -> None:
             for element in block["elements"]:
                 saw_action = True
                 value = element["value"]
-                assert _BARE_UUID.fullmatch(value), value
+                assert _HUB_TASK_ID.fullmatch(value), value
                 assert value == FIXTURE_TASK_ID
                 assert "nonce" not in value
                 assert "request_id" not in value
@@ -195,9 +196,7 @@ def test_plain_names_pass_unchanged(name: str) -> None:
 
 def test_action_scope_and_expiry_render_when_they_match() -> None:
     """These three values contain ``.`` or ``:`` and must still be visible."""
-    import uuid
-
-    task_id = str(uuid.uuid4())
+    task_id = new_task_id()
     payload = _approval(
         request_id=None,
         nonce=None,
@@ -271,7 +270,7 @@ def test_approver_link_token_is_replaced_and_plain_name_stays() -> None:
 def test_strict_ids_pass_through_unchanged() -> None:
     receipt_id = "rcpt-0123456789abcdef"
     permit_id = "permit-0123456789abcdef"
-    task_id = "00000000-0000-4000-8000-000000000002"
+    task_id = new_task_id()
     update = build_task_thread_update(
         TaskThreadUpdate(
             task_id=task_id,
@@ -298,14 +297,14 @@ def test_strict_ids_pass_through_unchanged() -> None:
     assert task_id in root["text"]
 
 
-def test_prefixed_task_id_is_rejected() -> None:
-    """The old ``task_<32 hex>`` mint is not a button value or a display id."""
-    old_mint = "task_" + ("ab" * 16)
-    with pytest.raises(ValueError, match="task_id UUID"):
-        _approval(request_id=None, nonce=None, task_id=old_mint)
+def test_hyphenated_uuid_task_id_is_rejected() -> None:
+    """A bare uuid4 is not a hub task_id button value or display id."""
+    bare_uuid = "00000000-0000-4000-8000-000000000002"
+    with pytest.raises(ValueError, match="hub task_id"):
+        _approval(request_id=None, nonce=None, task_id=bare_uuid)
     root = build_task_thread_root(
         TaskThreadRoot(
-            task_id=old_mint,
+            task_id=bare_uuid,
             action="read_weather",
             permit_id=FIXTURE_PERMIT_ID,
             status="pending_approval",
@@ -313,7 +312,7 @@ def test_prefixed_task_id_is_rejected() -> None:
         )
     )
     assert f"*Task ID*\n{_LINK_REMOVED}" in _field_texts(root)
-    assert old_mint not in json.dumps(root)
+    assert bare_uuid not in json.dumps(root)
 
 
 def test_ids_outside_their_pattern_are_not_rewritten_by_the_allowlist() -> None:

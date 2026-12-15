@@ -40,7 +40,7 @@ FIXTURE_SCOPES = ["read:weather"]
 FIXTURE_PERMIT_ID = "perm_01fixture0001"
 FIXTURE_NONCE = "nc_01fixture0001"
 FIXTURE_EXPIRES_AT = "2026-12-03T20:00:00Z"
-FIXTURE_TASK_ID = "00000000-0000-4000-8000-000000000001"
+FIXTURE_TASK_ID = "task_0123456789abcdef0123456789abcdef"
 FIXTURE_ACTION_TASK_ID = FIXTURE_TASK_ID
 FIXTURE_APPROVER = "U0123456789"
 FIXTURE_RECEIPT_ID = "rcpt_01fixture0001"
@@ -178,7 +178,7 @@ def test_approval_action_ids_and_preview() -> None:
     assert any(t == "*Expires at*\n2026-12-03T20:00:00Z" for t in texts)
     actions = next(b for b in payload["blocks"] if b["type"] == "actions")
     ids = {el["action_id"] for el in actions["elements"]}
-    assert ids == {"amw_hub_approve", "amw_hub_deny"}
+    assert ids == {"approve", "deny"}
 
 
 def test_task_update_receipt_id_copy() -> None:

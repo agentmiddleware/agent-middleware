@@ -14,8 +14,8 @@ import uuid
 
 _RECEIPT_ID = re.compile(r"^rcpt-[0-9a-f]{16}$")
 _DECISION_ID = re.compile(r"^pol-[0-9a-f]{16}$")
-# Button values use a hyphenated lowercase uuid4.
-_TASK_ID = re.compile(r"\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
+# Button values and display ids match new_task_id(): task_ + 32 lowercase hex.
+_TASK_ID = re.compile(r"\Atask_[0-9a-f]{32}\Z")
 
 
 def new_id(prefix: str) -> str:
@@ -30,7 +30,7 @@ def new_task_id() -> str:
 
 
 def is_task_id(value: str | None) -> bool:
-    """True when ``value`` is a hyphenated lowercase uuid."""
+    """True when ``value`` matches the hub task mint (``task_`` + 32 hex)."""
     if not value:
         return False
     return _TASK_ID.fullmatch(value) is not None

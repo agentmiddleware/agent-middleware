@@ -20,7 +20,7 @@ Slack button actions go to the slack-hub service at `POST /slack/interactions`. 
 
 ## Action values
 
-A button `value` carries only the hub `task_id`, and that id is a UUID. The value does not carry a payload, permit data, a receipt ID, or a secret. The hub loads the task after the Slack request is verified.
+A button `value` carries only the hub `task_id` (`task_` plus 32 lowercase hex, from `new_task_id()`). The value does not carry a payload, permit data, a receipt ID, or a secret. The hub loads the task after the Slack request is verified. Approve and Deny buttons use action_id `approve` and `deny`, matching `POST /slack/interactions`.
 
 ## Tenancy
 

@@ -1,12 +1,12 @@
 {
-  "text": "Task 00000000-0000-4000-8000-000000000001 opened, status pending_approval, turn 1",
+  "text": "Task task_0123456789abcdef0123456789abcdef opened, status pending_approval, turn 1",
   "blocks": [
     { "type": "header", "text": { "type": "plain_text", "text": "Task opened", "emoji": false } },
     { "type": "context", "elements": [ { "type": "mrkdwn", "text": "Preview" } ] },
     {
       "type": "section",
       "fields": [
-        { "type": "mrkdwn", "text": "*Task ID*\n00000000-0000-4000-8000-000000000001" },
+        { "type": "mrkdwn", "text": "*Task ID*\ntask_0123456789abcdef0123456789abcdef" },
         { "type": "mrkdwn", "text": "*Status*\npending_approval" },
         { "type": "mrkdwn", "text": "*Turn*\n1" },
         { "type": "mrkdwn", "text": "*Action*\nweather.get" },

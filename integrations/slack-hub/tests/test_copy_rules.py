@@ -13,9 +13,9 @@ from slack_hub.copy import lint_copy
     "text",
     [
         "Approval requested for weather.get by agent-principal-1",
-        "Task 00000000-0000-4000-8000-000000000001 opened, status pending_approval, turn 1",
+        "Task task_0123456789abcdef0123456789abcdef opened, status pending_approval, turn 1",
         (
-            "Task 00000000-0000-4000-8000-000000000001 update, "
+            "Task task_0123456789abcdef0123456789abcdef update, "
             "status running, turn 2, receipt ID rcpt_01fixture0001"
         ),
         "*Requested by*\nagent-principal-1",
@@ -23,7 +23,7 @@ from slack_hub.copy import lint_copy
         "agent-principal-1",
         "perm_01fixture0001",
         "2026-12-03T20:00:00Z",
-        "amw_hub_approve",
+        "approve",
     ],
 )
 def test_allowed_copy_passes(text: str) -> None:

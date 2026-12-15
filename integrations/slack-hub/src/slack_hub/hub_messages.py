@@ -1,0 +1,305 @@
+"""Block Kit builders for approval requests and task-thread messages."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Any
+
+from slack_hub.block_limits import (
+    BLOCKS_MAX,
+    FALLBACK_TEXT_MAX,
+    FIELD_TEXT_MAX,
+    SECTION_FIELDS_MAX,
+)
+from slack_hub.ids import is_task_id
+
+# Display text only. Button values stay a bare task UUID and are not redacted.
+_LINK_REMOVED = "[link removed]"
+# A token that contains any of these is a URL, a host, an address, or a path.
+# The package source scan rejects a scheme separator and a loopback name, so
+# this set is the check instead of spelling those forms.
+_LINK_CHARS = frozenset(".:/[]\\")
+# Letters, digits, spaces, underscore, and @ stay. Hyphen, apostrophe, plus,
+# and comma are the extra symbols names and short lists need.
+_SAFE_SYMBOLS = frozenset("-+',")
+
+
+def _allowed_char(ch: str) -> bool:
+    return ch.isalnum() or ch == "_" or ch == "@" or ch in _SAFE_SYMBOLS
+
+
+def _redact_display(value: str) -> str:
+    """Sanitize free text to the allowlist. Link-like tokens are replaced whole."""
+    parts: list[str] = []
+    token: list[str] = []
+
+    def flush() -> None:
+        if not token:
+            return
+        text = "".join(token)
+        token.clear()
+        if any(ch in _LINK_CHARS for ch in text):
+            parts.append(_LINK_REMOVED)
+            return
+        parts.append("".join(ch for ch in text if _allowed_char(ch)))
+
+    for ch in value:
+        if ch.isspace():
+            flush()
+            parts.append(ch)
+            continue
+        token.append(ch)
+    flush()
+    return "".join(parts)
+
+
+def _mrkdwn_field(label: str, value: str) -> dict[str, Any]:
+    """One section field. Label and value share Slack's 2000-character cap."""
+    prefix = f"*{label}*\n"
+    if len(prefix) >= FIELD_TEXT_MAX:
+        text = prefix[:FIELD_TEXT_MAX]
+    else:
+        text = prefix + value[: FIELD_TEXT_MAX - len(prefix)]
+    return {"type": "mrkdwn", "text": text}
+
+
+def _field(label: str, value: str) -> dict[str, Any]:
+    """Free-text field. The value is allowlisted before the length cap."""
+    return _mrkdwn_field(label, _redact_display(value))
+
+
+def _sections(fields: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Split fields so each section stays within Slack's 10-field cap."""
+    return [
+        {"type": "section", "fields": fields[start : start + SECTION_FIELDS_MAX]}
+        for start in range(0, len(fields), SECTION_FIELDS_MAX)
+    ]
+
+
+def _header(text: str) -> dict[str, Any]:
+    return {"type": "header", "text": {"type": "plain_text", "text": text, "emoji": False}}
+
+
+def _preview_context() -> dict[str, Any]:
+    return {"type": "context", "elements": [{"type": "mrkdwn", "text": "Preview"}]}
+
+
+def _more_receipts_context(omitted: int) -> dict[str, Any]:
+    return {
+        "type": "context",
+        "elements": [{"type": "mrkdwn", "text": f"and {omitted} more receipt IDs"}],
+    }
+
+
+def _fallback_text(text: str) -> str:
+    """Slack rejects a notification string past the fallback cap."""
+    return text[:FALLBACK_TEXT_MAX]
+
+
+def _receipts_within_block_limit(
+    receipt_ids: list[str], fixed_fields: int
+) -> tuple[list[str], int]:
+    """Return the receipt IDs that fit in one message, and how many were omitted.
+
+    Header and preview take two blocks. Fields share sections of ten. When the
+    list still fits, every receipt is shown and no extra block is added. Past
+    that, one context block is reserved and only the receipts that fit beside
+    it are shown.
+    """
+    full_capacity = (BLOCKS_MAX - 2) * SECTION_FIELDS_MAX - fixed_fields
+    if len(receipt_ids) <= full_capacity:
+        return receipt_ids, 0
+    shown_count = max(0, (BLOCKS_MAX - 3) * SECTION_FIELDS_MAX - fixed_fields)
+    shown = receipt_ids[:shown_count]
+    return shown, len(receipt_ids) - len(shown)
+
+
+# Structured fields. These stay off the free-text allowlist: a dotted tool
+# name, a colon scope, and an ISO timestamp are not links.
+# Tool id: letter-led labels, dots allowed, no scheme, colon, or slash.
+_ACTION = re.compile(r"\A[a-z][a-z0-9_]{0,63}(?:\.[a-z][a-z0-9_]{0,63}){0,8}\Z")
+# Permit scope, one resource and one action. ``read:weather`` matches. A host
+# or a URL does not.
+_SCOPE = re.compile(r"\A[a-z][a-z0-9_]{0,63}:[a-z][a-z0-9_]{0,63}\Z")
+_EXPIRES_AT = re.compile(r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\Z")
+# Display ids. These stay off the free-text allowlist so a later character
+# filter cannot rewrite a matching id into a different one.
+_RECEIPT_ID = re.compile(r"\A(?:rcpt-[0-9a-f]{16}|rcpt_[0-9a-z]{4,64})\Z")
+_PERMIT_ID = re.compile(r"\A(?:permit-[0-9a-f]{16}|perm_[0-9a-z]{4,64}|pmt_[0-9a-z]{4,64})\Z")
+
+
+def _matching_id(value: str, pattern: re.Pattern[str]) -> str:
+    if pattern.fullmatch(value):
+        return value
+    return _LINK_REMOVED
+
+
+def _action_display(value: str) -> str:
+    return value if _ACTION.fullmatch(value) else _LINK_REMOVED
+
+
+def _scope_display(scopes: list[str]) -> str:
+    if not scopes:
+        return "none"
+    shown = [scope if _SCOPE.fullmatch(scope) else _LINK_REMOVED for scope in scopes]
+    return ", ".join(shown)
+
+
+def _expires_display(value: str) -> str:
+    return value if _EXPIRES_AT.fullmatch(value) else _LINK_REMOVED
+
+
+def _task_display(task_id: str) -> str:
+    if is_task_id(task_id):
+        return task_id
+    return _LINK_REMOVED
+
+
+def _permit_display(permit_id: str | None) -> str:
+    if not permit_id:
+        return "none"
+    return _matching_id(permit_id, _PERMIT_ID)
+
+
+def _action_value(task_id: str) -> str:
+    """Return the hub task_id. Callers must not put permit data in a value."""
+    if not is_task_id(task_id):
+        raise ValueError("action value must be a bare task_id UUID")
+    return task_id
+
+
+@dataclass(frozen=True)
+class ApprovalRequestMessage:
+    requester: str
+    action: str
+    scopes: list[str]
+    permit_id: str | None
+    request_id: str | None
+    nonce: str | None
+    expires_at: str
+    task_id: str
+
+
+@dataclass(frozen=True)
+class TaskThreadRoot:
+    task_id: str
+    action: str
+    permit_id: str | None
+    status: str
+    turn: int
+
+
+@dataclass(frozen=True)
+class TaskThreadUpdate:
+    task_id: str
+    status: str
+    turn: int
+    approver: str | None
+    receipt_ids: list[str]
+
+
+def build_approval_request(msg: ApprovalRequestMessage) -> dict[str, Any]:
+    fields = [
+        _field("Requested by", msg.requester),
+        _mrkdwn_field("Action", _action_display(msg.action)),
+        _mrkdwn_field("Permit ID", _permit_display(msg.permit_id)),
+        _mrkdwn_field("Scope", _scope_display(msg.scopes)),
+        _mrkdwn_field("Expires at", _expires_display(msg.expires_at)),
+    ]
+    if msg.nonce is not None:
+        fields.append(_field("Approval nonce", msg.nonce))
+    if msg.request_id is not None:
+        fields.append(_field("Permit request ID", msg.request_id))
+
+    value = _action_value(msg.task_id)
+    blocks: list[dict[str, Any]] = [
+        _header("Approval requested"),
+        _preview_context(),
+        *_sections(fields),
+        {
+            "type": "actions",
+            "block_id": "amw_hub_approval_actions",
+            "elements": [
+                {
+                    "type": "button",
+                    "text": {"type": "plain_text", "text": "Approve", "emoji": False},
+                    "style": "primary",
+                    "action_id": "amw_hub_approve",
+                    "value": value,
+                },
+                {
+                    "type": "button",
+                    "text": {"type": "plain_text", "text": "Deny", "emoji": False},
+                    "style": "danger",
+                    "action_id": "amw_hub_deny",
+                    "value": value,
+                },
+            ],
+        },
+    ]
+    return {
+        "text": _fallback_text(
+            f"Approval requested for {_action_display(msg.action)} "
+            f"by {_redact_display(msg.requester)}"
+        ),
+        "blocks": blocks,
+    }
+
+
+def build_task_thread_root(msg: TaskThreadRoot) -> dict[str, Any]:
+    blocks = [
+        _header("Task opened"),
+        _preview_context(),
+        *_sections(
+            [
+                _mrkdwn_field("Task ID", _task_display(msg.task_id)),
+                _field("Status", msg.status),
+                _field("Turn", str(msg.turn)),
+                _mrkdwn_field("Action", _action_display(msg.action)),
+                _mrkdwn_field("Permit ID", _permit_display(msg.permit_id)),
+            ]
+        ),
+    ]
+    return {
+        "text": _fallback_text(
+            f"Task {_task_display(msg.task_id)} opened, "
+            f"status {_redact_display(msg.status)}, turn {msg.turn}"
+        ),
+        "blocks": blocks,
+    }
+
+
+def build_task_thread_update(msg: TaskThreadUpdate) -> dict[str, Any]:
+    fields = [
+        _mrkdwn_field("Task ID", _task_display(msg.task_id)),
+        _field("Status", msg.status),
+        _field("Turn", str(msg.turn)),
+        _field("Approver", msg.approver if msg.approver else "none"),
+    ]
+    if msg.receipt_ids:
+        shown, omitted = _receipts_within_block_limit(msg.receipt_ids, fixed_fields=len(fields))
+        for receipt_id in shown:
+            fields.append(_mrkdwn_field("Receipt ID", _matching_id(receipt_id, _RECEIPT_ID)))
+        receipt_fallback = ", ".join(
+            f"receipt ID {_matching_id(receipt_id, _RECEIPT_ID)}" for receipt_id in shown
+        )
+    else:
+        omitted = 0
+        fields.append(_field("Receipt ID", "none"))
+        receipt_fallback = "receipt ID none"
+
+    blocks = [
+        _header("Task update"),
+        _preview_context(),
+        *_sections(fields),
+    ]
+    if omitted:
+        blocks.append(_more_receipts_context(omitted))
+    return {
+        "text": _fallback_text(
+            f"Task {_task_display(msg.task_id)} update, "
+            f"status {_redact_display(msg.status)}, turn {msg.turn}, {receipt_fallback}"
+        ),
+        "blocks": blocks,
+    }

@@ -602,6 +602,20 @@ class RouterImportTests(TreeCase):
         )
         self.assertEqual(self.found(), [])
 
+    def test_a_path_that_only_starts_like_the_entry_point_is_checked(self) -> None:
+        paths = [
+            "gateway/app/main.py/helpers.py",
+            "gateway/app/main.py_helpers.py",
+            "gateway/app/main_helpers.py",
+            "gateway/app/routers_helpers.py",
+            "gateway/app/services/main.py",
+        ]
+        for path in paths:
+            self.write(path, "from app import routers\n")
+        self.assertEqual(
+            self.found(), [(path, 1, "from app import routers") for path in paths]
+        )
+
     def test_leaves_other_imports_and_other_trees_alone(self) -> None:
         self.write(
             "gateway/app/services/demo.py",

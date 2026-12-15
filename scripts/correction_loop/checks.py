@@ -185,7 +185,8 @@ GATEWAY_PACKAGE = "app"
 GATEWAY_APP = "gateway/app/"
 ROUTERS_PACKAGE = f"{GATEWAY_PACKAGE}.routers"
 # The routers themselves, and the entry point that mounts them.
-ROUTER_IMPORTERS = ("gateway/app/routers/", "gateway/app/main.py")
+ROUTERS_FOLDER = "gateway/app/routers/"
+ENTRY_POINT = "gateway/app/main.py"
 # The modules a file can get an import function from. `importlib.__import__` is the
 # builtin under its other name.
 IMPORT_HOMES = ("importlib", "builtins")
@@ -712,7 +713,8 @@ def scan_router_imports(root: Path, files: list[str]) -> list[Finding]:
         if (
             not path.endswith(".py")
             or not path.startswith(GATEWAY_APP)
-            or path.startswith(ROUTER_IMPORTERS)
+            or path.startswith(ROUTERS_FOLDER)
+            or path == ENTRY_POINT
             or is_test_module(path)
         ):
             continue

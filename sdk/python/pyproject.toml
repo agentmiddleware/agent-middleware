@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "amw-sdk"
-version = "0.5.1"
+version = "0.6.0"
 description = "Python SDK for governed MCP permits, idempotent agent-tool calls, receipts, and audit evidence"
 readme = "README.md"
 license = "Apache-2.0"
@@ -95,8 +95,9 @@ include = [
     "pyproject.toml",
 ]
 exclude = [
-    # Repository-only test: its vectors live outside this source distribution.
+    # These tests use vectors that live outside the source distribution.
     "tests/test_receipt_vectors.py",
+    "tests/test_spec_vectors.py",
     "tests/test_request_key.py",
     "tests/test_call.py",
 ]

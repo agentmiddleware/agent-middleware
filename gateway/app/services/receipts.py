@@ -131,6 +131,23 @@ async def permit_digest_for_permit_id(
         return await _compute(owned)
 
 
+async def _permit_evidence(
+    permit_id: str, session: AsyncSession | None
+) -> tuple[dict[str, Any], str | None]:
+    """Read one permit snapshot for the receipt's action binding and digest."""
+    if session is None:
+        async with get_session_factory()() as owned:
+            return await _permit_evidence(permit_id, owned)
+    permit = await session.get(PermitModel, permit_id)
+    if permit is None:
+        return {}, None
+    # Keep the model in this session's identity map so the digest helper's
+    # get() resolves the same row without a second database round trip.
+    binding = _action_binding(permit)
+    digest = await permit_digest_for_permit_id(permit_id, session=session)
+    return binding, digest
+
+
 async def receipt_digest_for_model(
     model: ReceiptModel,
     *,
@@ -607,10 +624,6 @@ class ReceiptService:
             constraints_evaluated, audit_event_id, wallet_id, session=session
         )
 
-        action_binding = await self.action_binding_for_permit(
-            permit_id, session=session
-        )
-
         # Resolve digest/chain fields before signing. permit_digest is computed
         # from the live permit when the caller did not pass one; a caller-supplied
         # value must match that artifact digest. sequence and prev_receipt_digest
@@ -618,9 +631,7 @@ class ReceiptService:
         # sequence=0); when sequence is 0, prev is omitted. Opted-in sequence
         # values are uniqueness-checked and (for sequence > 0) bound to the
         # predecessor under the same permit.
-        live_permit_digest = await permit_digest_for_permit_id(
-            permit_id, session=session
-        )
+        action_binding, live_permit_digest = await _permit_evidence(permit_id, session)
         effective_permit_digest: str | None = live_permit_digest
         if permit_digest is not None:
             if _SHA256_HEX_PATTERN.fullmatch(permit_digest) is None:

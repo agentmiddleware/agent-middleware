@@ -8,6 +8,8 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
+from sqlalchemy import select
+from sqlmodel import col
 from starlette.middleware.base import BaseHTTPMiddleware
 
 DEMO_TENANT_LABEL = "demo"
@@ -139,11 +141,16 @@ async def enforce_permit_bounds(request: Any, auth: Any | None) -> None:
         allowed_tools=list(request.allowed_tools or []),
         scopes=list(request.scopes or []),
     )
+    wallet_id = col(WalletModel.wallet_id)
     async with get_session_factory()() as session:
-        issuer = await session.get(WalletModel, request.issuer_wallet_id)
-        subject = await session.get(WalletModel, request.subject_wallet_id)
-    issuer_tenant = getattr(issuer, "tenant", None) if issuer else None
-    subject_tenant = getattr(subject, "tenant", None) if subject else None
+        rows = await session.execute(
+            select(wallet_id, col(WalletModel.tenant)).where(
+                wallet_id.in_((request.issuer_wallet_id, request.subject_wallet_id))
+            )
+        )
+        tenants = dict(rows.all())
+    issuer_tenant = tenants.get(request.issuer_wallet_id)
+    subject_tenant = tenants.get(request.subject_wallet_id)
     caller_tenant = getattr(auth, "tenant", None)
     if DEMO_TENANT_LABEL not in (issuer_tenant, subject_tenant, caller_tenant):
         return

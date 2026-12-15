@@ -16,6 +16,7 @@ class DuplicateGuardMode(str, Enum):
     OFF = "off"
     LOG = "log"
     ENFORCE = "enforce"
+    PROTECT_PENDING = "protect_pending"
 
 
 class Settings(BaseSettings):
@@ -259,6 +260,7 @@ class Settings(BaseSettings):
     # Cross-key duplicate detection for upstream tools. Modes:
     # - "off": disabled (new-key retries with identical request hashes are allowed)
     # - "log": detect and log duplicates but allow them (observe mode, default)
+    # - "protect_pending": refuse duplicates of active or uncertain calls
     # - "enforce": refuse duplicate requests with duplicate_request_new_key
     MCP_UPSTREAM_DUPLICATE_GUARD: DuplicateGuardMode = DuplicateGuardMode.LOG
     MCP_RELEASE_EFFECT_FREE_DENIALS: bool = False
@@ -290,7 +292,7 @@ class Settings(BaseSettings):
     TYPESAFE_BASE_URL: str = "https://api.typesafe.ai"
     # Default repeat detection window in seconds. Duplicates outside this window
     # are not detected.
-    MCP_UPSTREAM_DUPLICATE_WINDOW_SECONDS: int = 86400  # 24 hours
+    MCP_UPSTREAM_DUPLICATE_WINDOW_SECONDS: int = Field(default=86400, gt=0, le=31536000)
     # Enable only after all workers can verify and enforce repeat-window permits.
     # Disabling issuance never disables validation of already-issued permits.
     ENABLE_PERMIT_REPEAT_WINDOW_ISSUANCE: bool = False
@@ -366,6 +368,14 @@ class Settings(BaseSettings):
     # joined slot reuses its auto permit. With defaults the window is 120 s,
     # and a later identical retry runs and bills again.
     MCP_UNKEYED_RETRY_WINDOW_SECONDS: int = 300
+
+    @field_validator("JEV_RISK_GUARD")
+    @classmethod
+    def validate_risk_guard_mode(cls, mode: DuplicateGuardMode) -> DuplicateGuardMode:
+        # The risk adviser shares the original modes but has no dispatch state.
+        if mode == DuplicateGuardMode.PROTECT_PENDING:
+            raise ValueError("JEV_RISK_GUARD must be off, log or enforce")
+        return mode
 
     @field_validator("MCP_UNKEYED_RETRY_WINDOW_SECONDS")
     @classmethod

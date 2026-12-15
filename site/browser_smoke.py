@@ -100,6 +100,27 @@ def test_demo_fallback_reaches_the_command_without_inert_controls(page):
         expect(command).to_have_text("curl -s -X POST " + ISSUE)
 
 
+def test_saved_demo_credentials_and_interrupted_calls(page):
+    for path in ["/demo-key/", "/try/"]:
+        page.goto(ORIGIN + path)
+        main = page.locator("main")
+        expect(main).to_contain_text("reuse your saved API key and wallet ID")
+        expect(main).to_contain_text("creates a new request key and can debit")
+        expect(main.locator('a[href="/docs/calls-and-request-keys/"]')).to_be_visible()
+
+    recovery = page.get_by_role("link", name="recover an interrupted run")
+    expect(recovery).to_be_visible()
+    expect(recovery).to_have_attribute(
+        "href", "https://github.com/agentmiddleware/amw-demo#recover-an-interrupted-run"
+    )
+    page.get_by_role("link", name="skip to the example").click()
+    expect(page.locator("#run-the-example")).to_be_in_viewport()
+    page.goto(ORIGIN + "/try/")
+    page.get_by_role("link", name="check its outcome").click()
+    expect(page.locator("#check-call")).to_be_focused()
+    expect(page.locator("#check-call")).to_contain_text("GET /v1/receipts")
+
+
 def test_desktop_navigation_stays_clickable_over_quickstart(page):
     page.set_viewport_size({"width": 1440, "height": 844})
     page.goto(ORIGIN + "/")
@@ -150,6 +171,32 @@ def test_blocked_clipboard_keeps_manual_instructions_in_view(
     message = page.locator(notice)
     expect(message).to_contain_text("replace the placeholders")
     expect(message).to_be_in_viewport(ratio=0.99)
+
+
+def test_demo_key_instructions_reflow_at_large_text_size(page):
+    page.set_viewport_size({"width": 320, "height": 548})
+    page.add_init_script(
+        'localStorage.setItem("amw-a11y", JSON.stringify({scale: 1.4, spacing: true}))'
+    )
+    page.goto(ORIGIN + "/demo-key/")
+    page.evaluate("document.fonts.ready")
+    root = page.locator("html")
+    expect(root).to_have_css("--a11y-scale", "1.4")
+    expect(root).to_have_attribute("data-a11y-spacing", "wide")
+    query = page.locator("#check-call code")
+    expect(query).to_be_visible()
+    expect(query).to_contain_text("GET /v1/receipts?permit_id=")
+    # Clipping can hide part of the query without widening the page.
+    assert query.evaluate(
+        """el => [...el.getClientRects()].every(
+            rect => rect.left >= 0 && rect.right <= innerWidth
+        )"""
+    )
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    section = page.locator(".demo-key-next")
+    assert section.evaluate("el => el.scrollWidth <= el.clientWidth")
+    commands = page.locator("#demo-command-block")
+    assert commands.evaluate("el => el.scrollWidth > el.clientWidth")
 
 
 def test_demo_copy_controls_use_the_high_contrast_palette(page):
@@ -270,6 +317,28 @@ def test_docs_skip_navigation_and_reflow(page):
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     page.set_viewport_size({"width": 1280, "height": 900})
     expect(sidebar).to_have_js_property("open", True)
+
+
+@pytest.mark.parametrize(
+    "path, width, height, selector",
+    [
+        ("/demo-key/", 1024, 800, ".footer-directory"),
+        ("/pilot/", 320, 640, ".pilot-links"),
+    ],
+)
+def test_contact_email_stays_in_its_column_at_large_text_size(
+    page, path, width, height, selector
+):
+    page.set_viewport_size({"width": width, "height": height})
+    page.add_init_script(
+        'localStorage.setItem("amw-a11y", JSON.stringify({scale: 1.4, spacing: true}))'
+    )
+    page.goto(ORIGIN + path)
+    page.evaluate("document.fonts.ready")
+    email = page.locator(f'{selector} a[href^="mailto:"]:not(.button)')
+    expect(email).to_be_visible()
+    assert email.evaluate("el => el.offsetWidth <= el.parentElement.clientWidth")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
 
 
 def test_settings_never_cover_focus_outside_the_panel(page):

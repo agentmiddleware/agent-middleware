@@ -213,6 +213,23 @@ async def demo_key_help(request: Request) -> dict[str, object]:
     response_model=DemoKeyIssueResponse,
     status_code=status.HTTP_201_CREATED,
     summary="Mint a self-serve demo key (anonymous)",
+    responses={
+        403: {"description": "The browser origin is not allowed to request demo keys."},
+        404: {"description": "Demo key issuance is disabled."},
+        429: {
+            "description": "An issuance rate or active demo key limit was reached.",
+            "headers": {
+                "Retry-After": {
+                    "description": (
+                        "Seconds until the rate limit resets. Omitted when the "
+                        "active key limit is reached."
+                    ),
+                    "schema": {"type": "integer"},
+                }
+            },
+        },
+        503: {"description": "Demo key issuance is temporarily unavailable."},
+    },
 )
 async def issue_demo_key(
     request: Request,

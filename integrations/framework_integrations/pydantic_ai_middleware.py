@@ -22,8 +22,9 @@ following the pattern in ``framework_integrations/tools.py``.
 from __future__ import annotations
 
 import inspect
+from collections.abc import Callable
 from decimal import Decimal
-from typing import Any, Callable
+from typing import Any
 
 try:
     from b2a_sdk.edge_client import GovernedEdgeSession

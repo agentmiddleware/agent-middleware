@@ -145,7 +145,7 @@ def discover_faces() -> list[dict]:
         ).decode("utf-8")
         # The API labels every @font-face with its subset in a preceding comment.
         for subset, block in re.findall(
-            r"/\*\s*([\w-]+)\s*\*/\s*(@font-face\s*\{.*?\})", css, re.S
+            r"/\*\s*([\w-]+)\s*\*/\s*(@font-face\s*\{.*?\})", css, re.DOTALL
         ):
             if subset not in WANTED_SUBSETS:
                 continue

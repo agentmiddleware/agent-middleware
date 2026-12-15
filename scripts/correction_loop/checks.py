@@ -470,25 +470,45 @@ def scan_apache_imports_gateway(root: Path, files: list[str]) -> list[Finding]:
     return findings
 
 
-def argument(call: ast.Call, position: int, keyword: str) -> ast.expr | None:
-    """The argument a call passes by keyword or, failing that, at a position."""
+# A value that is there but not written out, so that it is never taken for one that
+# is not there at all.
+UNREAD = object()
+
+IMPORT_PARAMETERS = {
+    "import_module": ("name", "package"),
+    "__import__": ("name", "globals", "locals", "fromlist", "level"),
+}
+
+
+def arguments(call: ast.Call, function: str) -> dict[str, ast.expr] | None:
+    """What a call passes for each parameter of `function`.
+
+    None when `*` or `**` hides that, or when the function does not take the call.
+    """
+    names = IMPORT_PARAMETERS[function]
+    if len(call.args) > len(names):
+        return None
+    if any(isinstance(item, ast.Starred) for item in call.args):
+        return None
+    given = dict(zip(names, call.args))
     for item in call.keywords:
-        if item.arg == keyword:
-            return item.value
-    return call.args[position] if len(call.args) > position else None
+        # `**options` is a keyword with no name.
+        if item.arg not in names or item.arg in given:
+            return None
+        given[item.arg] = item.value
+    return given
 
 
 def written(node: ast.expr | None) -> object:
-    """The value of a constant, or the strings in a list, tuple or set, else None."""
+    """The value of a constant, or of a list, tuple or set of them. None for no node."""
+    if node is None:
+        return None
     if isinstance(node, ast.Constant):
         return node.value
     if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
-        return [
-            item.value
-            for item in node.elts
-            if isinstance(item, ast.Constant) and isinstance(item.value, str)
-        ]
-    return None
+        items = [written(item) for item in node.elts]
+        return UNREAD if UNREAD in items else items
+    return UNREAD
 
 
 def import_bindings(
@@ -500,11 +520,22 @@ def import_bindings(
     `("importlib", "import_module")`, and `import importlib as il` gives `il` the
     meaning `("importlib", "")`. This reads the whole file and knows neither the order
     it runs in nor scope. So a name has every meaning an import statement gives it,
-    and a name that anything else in the file binds too has none that can be trusted.
+    and a name that the file also binds or deletes in any other way has none that can
+    be trusted.
     """
     # The builtin needs no import statement.
     meanings = {"__import__": {("builtins", "__import__")}}
     other: set[str] = set()
+    # `load: object` gives `load` no value, so in a module or a class it changes
+    # nothing. In a function it still makes `load` a local name.
+    unbound = {
+        id(node.target)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.AnnAssign) and node.value is None
+    }
+    for function in ast.walk(tree):
+        if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            unbound.difference_update(id(node) for node in ast.walk(function))
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -524,7 +555,7 @@ def import_bindings(
                 else:
                     other.add(bound)
         elif isinstance(node, ast.Name):
-            if isinstance(node.ctx, ast.Store):
+            if not isinstance(node.ctx, ast.Load) and id(node) not in unbound:
                 other.add(node.id)
         elif not isinstance(node, (ast.alias, ast.keyword)):
             # Functions, classes, parameters, `except ... as`, match patterns and type
@@ -612,9 +643,9 @@ def imported_router_modules(source: str, path: str) -> Iterable[tuple[int, int, 
         if isinstance(node, ast.Dict):
             anchor: object = None
             for key, value in zip(node.keys, node.values):
-                if key is None:
-                    # `**other` may bring its own `__package__`, so what came
-                    # before it is no longer known.
+                if key is None or written(key) is UNREAD:
+                    # `**other` or a computed key may bring its own `__package__`,
+                    # so what came before it is no longer known.
                     anchor = None
                 elif written(key) == "__package__":
                     anchor = written(value)
@@ -623,7 +654,10 @@ def imported_router_modules(source: str, path: str) -> Iterable[tuple[int, int, 
 
     def router_called(call: ast.Call, function: str) -> str | None:
         """The router a call imports when it is read as a call of `function`."""
-        name = written(argument(call, 0, "name"))
+        given = arguments(call, function)
+        if given is None:
+            return None
+        name = written(given.get("name"))
         if not isinstance(name, str):
             return None
         listed: list[str] = []
@@ -631,14 +665,17 @@ def imported_router_modules(source: str, path: str) -> Iterable[tuple[int, int, 
             # import_module("..routers.mcp", __package__) is a relative import too.
             bare = name.lstrip(".")
             level, name = len(name) - len(bare), bare
-            base = given_package(argument(call, 1, "package"))
+            base = given_package(given.get("package"))
         else:
-            # __import__(name, globals, locals, fromlist, level)
-            given = written(argument(call, 4, "level"))
-            level = given if isinstance(given, int) and given > 0 else 0
-            base = globals_package(argument(call, 1, "globals"))
-            names = written(argument(call, 3, "fromlist"))
-            listed = names if isinstance(names, list) else []
+            counted = written(given["level"]) if "level" in given else 0
+            if not isinstance(counted, int) or counted < 0:
+                return None
+            level = counted
+            base = globals_package(given.get("globals"))
+            names = written(given.get("fromlist"))
+            if isinstance(names, list):
+                # Python takes strings here and refuses anything else.
+                listed = names if all(isinstance(item, str) for item in names) else []
         module = absolute(name, level, base)
         if module is None:
             return None

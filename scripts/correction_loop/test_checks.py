@@ -2,9 +2,11 @@
 
 import contextlib
 import io
+import itertools
 import json
 import shlex
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -636,6 +638,248 @@ class RouterImportTests(TreeCase):
         code, output = self.run_main("--rule", "AMW006")
         self.assertEqual(code, 1)
         self.assertIn("2 here, 1 in the baseline: 1 over", output)
+
+
+class RouterImportsAgainstPythonTests(unittest.TestCase):
+    """Run small programs in Python, and ask the AMW006 scanner about the same text.
+
+    A report is wrong when Python imports no router, and a silence is wrong when it
+    does. The README names what is missed, so a miss must be one of those.
+    """
+
+    RUNNER = """
+import json, sys
+sys.path.insert(0, sys.argv[1])
+results = []
+for program in json.load(sys.stdin):
+    for name in [n for n in sys.modules if n.split(".")[0] == "app"]:
+        del sys.modules[name]
+    import app.services
+    here = {"__name__": "app.services.demo", "__package__": "app.services"}
+    error = ""
+    try:
+        exec(compile(program, "demo", "exec"), here)
+    except Exception as raised:
+        error = type(raised).__name__
+    results.append(["app.routers" in sys.modules, error])
+json.dump(results, sys.stdout)
+"""
+    LOAD = "from importlib import import_module as load\n"
+    CALL = 'load("app.routers")\n'
+
+    def compare(self, programs: list[str]) -> list[tuple[str, bool, bool, str]]:
+        """Each program, whether it is reported, whether it imports, and its error."""
+        with TemporaryDirectory() as folder:
+            for module in ("", "core", "routers", "services"):
+                package = Path(folder, "app", module)
+                package.mkdir(exist_ok=True)
+                (package / "__init__.py").touch()
+            done = subprocess.run(
+                [sys.executable, "-B", "-W", "ignore", "-c", self.RUNNER, folder],
+                input=json.dumps(programs),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+        path = "gateway/app/services/demo.py"
+        return [
+            (text, bool(list(checks.imported_router_modules(text, path))), *result)
+            for text, result in zip(programs, json.loads(done.stdout), strict=True)
+        ]
+
+    def test_a_name_bound_or_deleted_in_any_other_way_is_not_followed(self) -> None:
+        others = [
+            "load = str",
+            "load: object = str",
+            "load, _ = str, 1",
+            "*load, _ = [1, 2]",
+            "for load in (str,): pass",
+            "import contextlib\nwith contextlib.nullcontext(str) as load: pass",
+            "(load := str)",
+            "[load for load in (str,)]",
+            "def load(name): pass",
+            "async def load(name): pass",
+            "class load:\n    def __init__(self, name): pass",
+            "def other(load): pass",
+            "def other(*load): pass",
+            "def other(**load): pass",
+            "lambda load: load",
+            "class Other:\n    def load(self): pass",
+            "import json as load",
+            "from json import loads as load",
+            "try:\n    raise OSError\nexcept OSError as load: pass",
+            "match str:\n    case load: pass",
+            "match [1]:\n    case [*load]: pass",
+            "match {}:\n    case {**load}: pass",
+            "del load",
+            "def other():\n    load: object",
+        ]
+        if sys.version_info >= (3, 12):
+            others += ["type load = int", "def other[load](): pass"]
+        programs = [
+            program
+            for other in others
+            for program in (
+                f"{self.LOAD}{other}\n{self.CALL}",
+                f"{self.LOAD}{self.CALL}{other}\n",
+            )
+        ]
+        reported = [text for text, found, *_ in self.compare(programs) if found]
+        self.assertEqual(reported, [])
+
+    def test_naming_a_function_without_binding_it_changes_nothing(self) -> None:
+        mentions = [
+            "load",
+            "load: object",
+            "if True:\n    load: object",
+            "class Other:\n    load: object",
+            "def other():\n    global load",
+            "dict(load=1)",
+            "class Other: pass\nOther.load = 1",
+        ]
+        programs = [f"{self.LOAD}{mention}\n{self.CALL}" for mention in mentions]
+        programs.append('__import__: object\n__import__("app.routers")\n')
+        for text, found, imports, error in self.compare(programs):
+            with self.subTest(text):
+                self.assertEqual((found, imports, error), (True, True, ""))
+
+    def test_an_annotation_in_a_function_hides_the_import_from_it(self) -> None:
+        program = f"{self.LOAD}def run():\n    load: object\n    {self.CALL}run()\n"
+        [(_, found, imports, error)] = self.compare([program])
+        self.assertEqual((found, imports, error), (False, False, "UnboundLocalError"))
+
+    def test_a_call_is_reported_only_when_its_arguments_import_a_router(self) -> None:
+        before = (
+            "import importlib\n"
+            f"{self.LOAD}"
+            "zero, one, two, key = 0, 1, 2, '__package__'\n"
+            "package, names = 'app.services', ['routers']\n"
+        )
+        agreed = """
+            load("app.routers")
+            load("app.routers", None)
+            load("app.routers", package)
+            load(name="app.routers")
+            load("app" ".routers")
+            load(b"app.routers")
+            load("..routers")
+            load("..routers", None)
+            load("..routers", "")
+            load("..routers", "app.services")
+            load(package="app.services", name="..routers")
+            load("..routers", __package__)
+            load("..routers", __name__)
+            load("...routers", __name__)
+            load(".", "app.routers")
+            load("app.routers", level=0)
+            load("app.routers", None, None)
+            load("app.routers", name="app.routers")
+            load(*["app.core"], "app.routers")
+            load(*["..core"], "app.routers")
+            __import__("app")
+            __import__("app.routers")
+            __import__("app.routers", package=None)
+            __import__("app.routers", level=0)
+            __import__("app.routers", level=False)
+            __import__("app.routers", level=1)
+            __import__("app.routers", level=-1)
+            __import__("app.routers", level=None)
+            __import__("app.routers", level=0.0)
+            __import__("app.routers", level="0")
+            __import__("app.routers", level=one)
+            __import__("app.routers", level=0 + 1)
+            __import__("app.routers", globals(), None, (), one)
+            __import__("app.routers", globals(), None, (), -1)
+            __import__("app.routers", **{"level": 1})
+            __import__("app.routers", fromlist=names)
+            __import__("app", fromlist=["routers"])
+            __import__("app", fromlist=("core", "routers"))
+            __import__("app", fromlist={"routers"})
+            __import__("app", fromlist=["routers.mcp"])
+            __import__("app", fromlist=["core"])
+            __import__("app", fromlist="routers")
+            __import__("app", fromlist=["*"])
+            __import__("app", fromlist=[object(), "routers"])
+            __import__("app", fromlist=[1, "routers"])
+            __import__("app", fromlist=["routers"], level=one)
+            __import__("app", fromlist=["routers"], level=-1)
+            __import__("app", fromlist=["routers"], **{"level": 1})
+            __import__("app", *[None], ["routers"])
+            __import__("routers", globals(), level=2)
+            __import__("routers", globals(), None, None, 2)
+            __import__("routers", globals(), level=1)
+            __import__("routers", globals(), level=-2)
+            __import__("routers", globals(), level=3)
+            __import__("routers", level=2)
+            __import__("", globals(), None, ["routers"], 2)
+            __import__("routers", {"__package__": "app.services"}, level=2)
+            __import__("routers", {key: "x.y", "__package__": "app.services"}, level=2)
+            __import__("routers", {"__package__": "app.services", key: "x.y"}, level=2)
+            __import__("routers", {"__package__": "app.services", **{key: "x"}}, level=2)
+            importlib.import_module("app.routers")
+            importlib.__import__("app", None, None, ["routers"])
+        """
+        # Every one imports a router and is not reported, for the reason beside it.
+        missed = {
+            "load(*['app.routers'])": "unpacked arguments",
+            "load('app.routers', **{})": "unpacked arguments",
+            "__import__('app', **{'fromlist': ['routers']})": "unpacked arguments",
+            "__import__('app', *[None, None], ['routers'])": "unpacked arguments",
+            "load('..routers', package)": "a computed package",
+            "__import__('app.routers', level=zero)": "a computed level",
+            "__import__('routers', globals(), level=two)": "a computed level",
+            "__import__('app', fromlist=names)": "a computed fromlist",
+            "__import__('app', fromlist=[names[0]])": "a computed fromlist",
+            "__import__('app', fromlist=['routers', names[0]])": "a computed fromlist",
+            "__import__('app', fromlist={'routers': 1})": "a computed fromlist",
+            "__import__('routers', locals(), level=2)": "a computed package",
+            "__import__('routers', {'__name__': __name__}, level=2)": "only __name__",
+        }
+        calls = [line.strip() for line in agreed.strip().splitlines()]
+        compared = self.compare([f"{before}{call}\n" for call in [*calls, *missed]])
+        wrong = [
+            (text.removeprefix(before).strip(), found)
+            for text, found, imports, _ in compared
+            if found != imports
+        ]
+        self.assertEqual(wrong, [(call, False) for call in missed])
+
+    def test_names_that_only_imports_bind_miss_nothing_in_any_order(self) -> None:
+        functions = [
+            "from importlib import import_module as load",
+            "from importlib import __import__ as load",
+            "from builtins import __import__ as load",
+        ]
+        modules = ["import importlib as load", "import builtins as load"]
+        arguments = [
+            '("app.routers")',
+            '("..routers", __package__)',
+            '("app", fromlist=["routers"])',
+            '("routers", globals(), level=2)',
+            '("app.core")',
+        ]
+        programs = []
+        for statements, names in (
+            (functions, ["load"]),
+            (modules, ["load.import_module", "load.__import__"]),
+        ):
+            for first, second in itertools.product(statements, repeat=2):
+                for name, given in itertools.product(names, arguments):
+                    call = f"{name}{given}"
+                    programs += [
+                        f"{first}\n{second}\n{call}\n",
+                        f"{first}\n{call}\n{second}\n",
+                        f"{call}\n{first}\n",
+                        f"{first}\ndef other():\n    {second}\n{call}\n",
+                        f"def other():\n    {first}\n{call}\n",
+                    ]
+        for text, found, imports, error in self.compare(programs):
+            with self.subTest(text):
+                if imports:
+                    self.assertTrue(found)
+                elif found:
+                    # The name has another of its meanings there, or none yet.
+                    self.assertNotEqual(error, "")
 
 
 class SuppressionCommentTests(TreeCase):

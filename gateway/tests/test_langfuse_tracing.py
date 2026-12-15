@@ -21,6 +21,7 @@ import base64
 import hashlib
 import json
 import logging
+import time
 import uuid
 from datetime import datetime, timezone
 
@@ -45,7 +46,7 @@ from app.schemas.billing import ServiceCategory
 from app.services.agent_money import get_agent_money
 from app.services.receipts import get_receipt_service
 from app.services.service_registry import get_service_registry
-from app.trust.adapters import McpGovernedAdapter
+from app.trust.adapters import McpGovernedAdapter, _receipt_fields
 from tests.test_trust_helpers import create_tool_permit, provision_agent_wallet
 
 _CONFIG = LangfuseConfig(
@@ -313,6 +314,232 @@ async def test_schedule_emits_in_background_when_configured(monkeypatch):
     assert kwargs["receipt_id"] == "rcpt-1"
 
 
+# --- emit failure boundary, total deadline, and lifecycle --------------------
+#
+# Review round 2 (PR #542): payload construction belongs inside the emit
+# failure boundary, emission carries a total deadline (httpx timeouts are
+# per-operation), the production path reuses one lifecycle-managed client
+# instead of rebuilding TLS state per trace, the pending-emit set is
+# capped so a down Langfuse drops traces instead of piling up tasks, and
+# shutdown drains in-flight emits (bounded) and closes the shared client.
+
+
+async def test_emit_swallows_payload_construction_failure(monkeypatch, caplog):
+    def broken_payload(**kwargs):
+        raise ValueError("payload boom")
+
+    monkeypatch.setattr(langfuse_tracing, "build_invoke_payload", broken_payload)
+    with caplog.at_level(logging.WARNING, logger="app.core.langfuse_tracing"):
+        # Must return normally: emit_invoke_trace's contract is
+        # never-raises, and payload construction sits inside that
+        # boundary — on the pre-fix code the ValueError escapes.
+        await emit_invoke_trace(
+            _CONFIG,
+            tool_name="finance.abc123",
+            permit_id="permit-1",
+            receipt_id="rcpt-1",
+            outcome="succeeded",
+            latency_ms=10,
+            idempotency_key="client-key-1",
+            started_at=_STARTED,
+            ended_at=_ENDED,
+            transport=httpx.MockTransport(lambda request: httpx.Response(200)),
+        )
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "langfuse trace emit failed" in warnings[0].getMessage()
+
+
+class _DripStream(httpx.AsyncByteStream):
+    """Response body yielding one chunk per delay: every individual read
+    is fast, so per-operation HTTP timeouts never trip — only a total
+    emission deadline bounds the emit."""
+
+    def __init__(self, chunks: int = 20, delay: float = 0.3):
+        self._chunks = chunks
+        self._delay = delay
+
+    async def __aiter__(self):
+        for _ in range(self._chunks):
+            await asyncio.sleep(self._delay)
+            yield b"{}"
+
+    async def aclose(self):
+        pass
+
+
+async def test_emit_enforces_total_deadline(monkeypatch):
+    monkeypatch.setattr(langfuse_tracing, "_TIMEOUT_SECONDS", 0.2)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=_DripStream())
+
+    started = time.monotonic()
+    # wait_for is only a guard so a regression fails in seconds instead
+    # of hanging: without a total deadline the drip runs ~6s.
+    await asyncio.wait_for(
+        emit_invoke_trace(
+            _CONFIG,
+            tool_name="finance.abc123",
+            permit_id=None,
+            receipt_id=None,
+            outcome="succeeded",
+            latency_ms=10,
+            idempotency_key=None,
+            started_at=_STARTED,
+            ended_at=_ENDED,
+            transport=httpx.MockTransport(handler),
+        ),
+        timeout=4,
+    )
+    assert time.monotonic() - started < 4
+
+
+async def test_emit_reuses_shared_client_and_shutdown_closes_it(monkeypatch):
+    instances: list = []
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            instances.append(self)
+            self.is_closed = False
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc_info):
+            return False
+
+        async def post(self, url, **kwargs):
+            return httpx.Response(200, json={})
+
+        async def aclose(self):
+            self.is_closed = True
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+    monkeypatch.setattr(langfuse_tracing, "_client", None, raising=False)
+    monkeypatch.setattr(langfuse_tracing, "_client_config", None, raising=False)
+
+    emit_kwargs = {
+        "tool_name": "finance.abc123",
+        "permit_id": None,
+        "receipt_id": None,
+        "outcome": "succeeded",
+        "latency_ms": 10,
+        "idempotency_key": None,
+        "started_at": _STARTED,
+        "ended_at": _ENDED,
+    }
+    # No transport injected: the production path must reuse one
+    # lifecycle-managed client instead of rebuilding TLS state per trace.
+    await emit_invoke_trace(_CONFIG, **emit_kwargs)
+    await emit_invoke_trace(_CONFIG, **emit_kwargs)
+    assert len(instances) == 1
+
+    await langfuse_tracing.shutdown()
+    assert instances[0].is_closed
+
+    # After shutdown the next emit builds a fresh client.
+    await emit_invoke_trace(_CONFIG, **emit_kwargs)
+    assert len(instances) == 2
+
+
+async def test_schedule_drops_traces_when_emits_saturate(monkeypatch, caplog):
+    _configure_langfuse_env(monkeypatch)
+    monkeypatch.setattr(langfuse_tracing, "_MAX_PENDING_TRACES", 2, raising=False)
+    release = asyncio.Event()
+    started: list = []
+
+    async def blocking_emit(config, **kwargs):
+        started.append(kwargs)
+        await release.wait()
+
+    monkeypatch.setattr(langfuse_tracing, "emit_invoke_trace", blocking_emit)
+    try:
+        with caplog.at_level(logging.WARNING, logger="app.core.langfuse_tracing"):
+            for index in range(3):
+                schedule_invoke_trace(
+                    tool_name="finance.abc123",
+                    permit_id="permit-1",
+                    receipt_id=f"rcpt-{index}",
+                    outcome="succeeded",
+                    latency_ms=10,
+                    idempotency_key="client-key-1",
+                    started_at=_STARTED,
+                    ended_at=_ENDED,
+                )
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+        # Two emits in flight; the third was dropped, not queued, and the
+        # drop was loud at the module's warning level. Saturation drops
+        # traces — it never blocks or fails the invoke path.
+        assert len(started) == 2
+        assert len(langfuse_tracing._pending_tasks) == 2
+        drops = [r for r in caplog.records if "dropped" in r.getMessage()]
+        assert len(drops) == 1
+    finally:
+        release.set()
+        await asyncio.gather(
+            *list(langfuse_tracing._pending_tasks), return_exceptions=True
+        )
+
+
+async def test_shutdown_drains_pending_emits(monkeypatch):
+    _configure_langfuse_env(monkeypatch)
+    completed: list = []
+
+    async def quick_emit(config, **kwargs):
+        await asyncio.sleep(0.05)
+        completed.append(kwargs)
+
+    monkeypatch.setattr(langfuse_tracing, "emit_invoke_trace", quick_emit)
+    schedule_invoke_trace(
+        tool_name="finance.abc123",
+        permit_id="permit-1",
+        receipt_id="rcpt-1",
+        outcome="succeeded",
+        latency_ms=10,
+        idempotency_key="client-key-1",
+        started_at=_STARTED,
+        ended_at=_ENDED,
+    )
+    await langfuse_tracing.shutdown()
+    assert len(completed) == 1
+    assert langfuse_tracing._pending_tasks == set()
+
+
+async def test_shutdown_cancels_straggler_emits(monkeypatch):
+    _configure_langfuse_env(monkeypatch)
+    never = asyncio.Event()
+    cancelled: list = []
+
+    async def hung_emit(config, **kwargs):
+        try:
+            await never.wait()
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+
+    monkeypatch.setattr(langfuse_tracing, "emit_invoke_trace", hung_emit)
+    schedule_invoke_trace(
+        tool_name="finance.abc123",
+        permit_id="permit-1",
+        receipt_id="rcpt-1",
+        outcome="succeeded",
+        latency_ms=10,
+        idempotency_key="client-key-1",
+        started_at=_STARTED,
+        ended_at=_ENDED,
+    )
+    await asyncio.sleep(0)
+    started = time.monotonic()
+    await asyncio.wait_for(langfuse_tracing.shutdown(), timeout=10)
+    # Bounded by the drain budget (one emit deadline + 1s), not by the
+    # straggler: shutdown cancelled it and moved on.
+    assert time.monotonic() - started < 10
+    assert cancelled == [True]
+    assert langfuse_tracing._pending_tasks == set()
+
+
 @pytest.fixture
 async def client():
     transport = ASGITransport(app=app)
@@ -389,6 +616,17 @@ async def test_adapter_hook_traces_success_and_denial(
         assert isinstance(trace["latency_ms"], int)
         assert trace.get("error_type") is None
 
+        # The id on the trace must be the id of the receipt the pipeline
+        # actually persisted — read back through the real receipt service
+        # and normalized with the adapter's own _receipt_fields, so this
+        # fails if the hook ever wires a fabricated or stale id instead
+        # of the invoke's own receipt.
+        persisted, _persisted_total = await get_receipt_service().list_receipts(
+            wallet_id=wallet_id, limit=50
+        )
+        persisted_ids = {_receipt_fields(r)["receipt_id"] for r in persisted}
+        assert trace["receipt_id"] in persisted_ids
+
         # A scope denial against a real permit raises through the adapter
         # carrying its signed denial receipt; the hook must still fire,
         # with the receipt's own outcome and id. (A nonexistent permit
@@ -410,15 +648,27 @@ async def test_adapter_hook_traces_success_and_denial(
         denied_request = await adapter.normalize_request(
             denied_raw, auth=auth, money=money
         )
-        with pytest.raises(ToolPermissionDenied):
+        with pytest.raises(ToolPermissionDenied) as excinfo:
             await adapter.invoke(denied_request)
+        # The denial receipt the exception actually carries, normalized
+        # through the same _receipt_fields the adapter uses: the trace
+        # must carry THIS receipt's id, not just any non-null id.
+        denial_receipt = _receipt_fields(excinfo.value.receipt)
+        assert denial_receipt["receipt_id"] is not None
         assert len(recorded) == 1
         denial_trace = recorded[0]
         assert denial_trace["tool_name"] == "langfuse-other"
         assert denial_trace["error_type"] == "ToolPermissionDenied"
         assert denial_trace["outcome"] == "denied"
-        assert denial_trace["receipt_id"] is not None
+        assert denial_trace["receipt_id"] == denial_receipt["receipt_id"]
         assert denial_trace["permit_id"] == permit["permit_id"]
+        # And that id is the persisted denial receipt's id, read back
+        # through the real receipt service.
+        persisted, _persisted_total = await get_receipt_service().list_receipts(
+            wallet_id=wallet_id, limit=50
+        )
+        persisted_ids = {_receipt_fields(r)["receipt_id"] for r in persisted}
+        assert denial_trace["receipt_id"] in persisted_ids
     finally:
         registry.unregister_local("langfuse-echo")
         registry.unregister_local("langfuse-other")

@@ -10,6 +10,7 @@ LGPL is not blocked (it's weak copyleft and fine to depend on from Apache code).
 Dual/multi-licensed packages pass if at least one alternative is not GPL/AGPL.
 The allowlist file holds one package name per line (# comments ok), for reviewed exceptions.
 """
+
 import json
 import re
 import sys
@@ -27,8 +28,10 @@ def is_blocked(license_expr: str) -> bool:
     alts = [a.strip(" ()*") for a in SPLIT.split(license_expr or "") if a.strip(" ()*")]
     if not alts:
         return False
+
     def bad(a: str) -> bool:
         return bool(STRONG_COPYLEFT.search(a)) and not LESSER.search(a)
+
     return all(bad(a) for a in alts)
 
 
@@ -38,7 +41,11 @@ def main() -> int:
     if "--allow" in sys.argv:
         f = Path(sys.argv[sys.argv.index("--allow") + 1])
         if f.is_file():
-            allow = {l.split("#")[0].strip() for l in f.read_text().splitlines() if l.split("#")[0].strip()}
+            allow = {
+                l.split("#")[0].strip()
+                for l in f.read_text().splitlines()
+                if l.split("#")[0].strip()
+            }
     data = json.loads(report.read_text())
     rows = []
     if kind == "pip":
@@ -57,8 +64,10 @@ def main() -> int:
     for n, l in sorted(rows):
         print(f"{'BLOCKED' if (n, l) in bad else 'ok     '}  {n}: {l}")
     if bad:
-        print(f"\n::error::{len(bad)} GPL/AGPL-only dependencies in Apache-2.0 code: "
-              + ", ".join(n for n, _ in bad))
+        print(
+            f"\n::error::{len(bad)} GPL/AGPL-only dependencies in Apache-2.0 code: "
+            + ", ".join(n for n, _ in bad)
+        )
         return 1
     print(f"\n{len(rows)} dependencies checked, no GPL/AGPL-only licenses.")
     return 0

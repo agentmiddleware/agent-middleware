@@ -211,6 +211,17 @@ async def test_request_keys_guide_is_listed_and_served(client):
 
 
 @pytest.mark.anyio
+async def test_discover_openapi_explains_conditional_auth(client):
+    paths = (await client.get("/openapi.json")).json()["paths"]
+    operation = paths["/v1/discover"]["get"]
+    assert {"200", "401", "403"} <= operation["responses"].keys()
+    assert "production-like" in operation["description"].lower()
+    assert "X-API-Key" in operation["description"]
+    assert "Authorization" in operation["description"]
+    assert "anonymous" in operation["description"]
+
+
+@pytest.mark.anyio
 async def test_v1_discover_includes_agent_first(client):
     from app.routers.well_known import get_agent_first_metadata
 

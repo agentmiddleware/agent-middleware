@@ -69,9 +69,9 @@ Each claim points at where it is stated or implemented in this repository.
   ([gateway/app/core/config.py](../gateway/app/core/config.py)) and must stay
   false in production-like environments. Do not treat them as part of the
   default product.
-- **On PyPI.** The Python SDK package `amw-sdk` 0.5.1 is published on
-  [PyPI](https://pypi.org/project/amw-sdk/): `pip install amw-sdk`.
-  The gateway itself still installs from source.
+- **SDK distribution.** [amw-sdk 0.5.1](https://pypi.org/project/amw-sdk/0.5.1/)
+  is published on PyPI. Use the repository checkout for this demo so the SDK,
+  gateway and examples come from the same revision.
 - **Demo key permit fields not shipped.** `permit_id`, a permit level
   `expires_at`, and `demo_tool` in the demo key response: TODO(T-00).
 - **Stripe test mode demo built.** It lives at

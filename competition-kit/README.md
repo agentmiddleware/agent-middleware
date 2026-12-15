@@ -52,9 +52,9 @@ Status, also from the README: Preview, solo maintainer.
    and 4.
 5. **Read what we claim and do not claim (1 minute).** [CLAIMS.md](CLAIMS.md).
 
-The gateway installs from source with `git clone`. The Python SDK package
-`amw-sdk` 0.5.1 is published on [PyPI](https://pypi.org/project/amw-sdk/):
-`pip install amw-sdk`.
+Use `git clone` for the demo so the gateway, SDK and examples match.
+[amw-sdk 0.5.1](https://pypi.org/project/amw-sdk/0.5.1/) is also available
+for standalone Python clients with `pip install amw-sdk`.
 
 ## Kit contents
 

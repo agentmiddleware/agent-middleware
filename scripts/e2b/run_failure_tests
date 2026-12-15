@@ -37,10 +37,16 @@ SCRIPT_PATH = Path(__file__).resolve()
 DEFAULT_REPO_ROOT = SCRIPT_PATH.parents[2]
 
 DEFAULT_CONCURRENCY = 10
-# Sandbox lifetime must cover setup AND the scenario command (each can use
-# the full command timeout), plus a small buffer.
+# Sandbox lifetime must cover setup, the scenario command, and one OOM retry
+# (each can use the full command timeout), plus a small buffer.
 DEFAULT_COMMAND_TIMEOUT_S = 600
-DEFAULT_SANDBOX_TIMEOUT_S = (2 * DEFAULT_COMMAND_TIMEOUT_S) + 60
+# Linux OOM killer and similar hard kills use SIGKILL (128 + 9).
+OOM_EXIT_CODE = 137
+# One retry absorbs transient pressure on the default ~0.5 GiB sandbox (T01).
+OOM_COMMAND_RETRIES = 1
+DEFAULT_SANDBOX_TIMEOUT_S = (
+    (2 + OOM_COMMAND_RETRIES) * DEFAULT_COMMAND_TIMEOUT_S
+) + 60
 
 # Host SDK: Sandbox.create exists in 2.x; 1.0.0 does not expose it.
 E2B_HOST_DEP = "e2b>=2.0.0,<3"
@@ -509,15 +515,41 @@ def summarize_lab_document(
     return "FAIL", None, verdict_text
 
 
+def _exit_status_error(exit_code: int) -> str:
+    """Surface the process exit; hint when 137 usually means the OOM killer."""
+    if exit_code == OOM_EXIT_CODE:
+        return (
+            f"command exited with status {exit_code} "
+            "(likely out of memory; process received SIGKILL)"
+        )
+    return f"command exited with status {exit_code}"
+
+
+def _should_retry_oom(exit_code: int, retries_already: int) -> bool:
+    """True when another command attempt may recover from a sandbox OOM kill."""
+    return exit_code == OOM_EXIT_CODE and retries_already < OOM_COMMAND_RETRIES
+
+
 def _command_result(
     document: dict[str, Any] | None, test_id: str, exit_code: int
 ) -> tuple[str, bool | None, str | None, str | None]:
-    """Keep process failures separate from the lab's reported observations."""
+    """Keep process failures separate from the lab's reported observations.
+
+    When stdout is empty (typical after SIGKILL), prefer the exit code over
+    "no scenario report" so OOM kills are visible in the summary.
+    """
     status, matches, verdict = summarize_lab_document(document, test_id)
     if verdict not in KNOWN_VERDICTS:
+        # Empty stdout after SIGKILL yields verdict=None. Prefer the exit code
+        # then. Keep summarize_lab_document diagnostics (wrong id, unknown
+        # verdict, multi-row report) when those are present.
+        if exit_code != 0 and verdict is None:
+            return "FAIL", None, None, _exit_status_error(exit_code)
+        if exit_code != 0 and verdict:
+            return "FAIL", None, None, f"{verdict}; {_exit_status_error(exit_code)}"
         return "FAIL", None, None, verdict or "no scenario report"
     if exit_code != 0:
-        return "FAIL", matches, verdict, f"command exited with status {exit_code}"
+        return "FAIL", matches, verdict, _exit_status_error(exit_code)
     if document and document.get("exit_status") not in (None, 0):
         return (
             "FAIL",
@@ -765,6 +797,7 @@ def run_in_e2b(
     sandbox_timeout_s: int,
     command_timeout_s: int,
     api_key: str,
+    sandbox_template: str | None = None,
 ) -> ScenarioResult:
     # Import lazily so --dry-run and --help never require the e2b package.
     from e2b import Sandbox
@@ -793,7 +826,13 @@ def run_in_e2b(
         # If create raises, E2B may still have provisioned a sandbox whose
         # handle never reached us, so the outcome is unknown.
         create_outcome_unknown = True
-        sandbox = Sandbox.create(api_key=api_key, timeout=sandbox_timeout_s)
+        create_kwargs: dict[str, Any] = {
+            "api_key": api_key,
+            "timeout": sandbox_timeout_s,
+        }
+        if sandbox_template:
+            create_kwargs["template"] = sandbox_template
+        sandbox = Sandbox.create(**create_kwargs)
         create_outcome_unknown = False
         _register_live_sandbox(sandbox)
         if _SHUTTING_DOWN.is_set():
@@ -843,14 +882,30 @@ def run_in_e2b(
         cmd = " ".join(
             shlex_quote(part) for part in failure_lab_command(layout, scenario.test_id)
         )
-        run = _run_sandbox_command(
-            sandbox,
+        scenario_shell = (
             f'set -euo pipefail; export PATH="$HOME/.local/bin:$PATH"; '
-            f"cd {shlex_quote(work)}; {cmd}",
-            timeout=command_timeout_s,
+            f"cd {shlex_quote(work)}; {cmd}"
         )
+        # Retry once after exit 137: empty stdout after SIGKILL used to look
+        # like a missing report, and T01 on the default ~0.5 GiB base template
+        # is close enough to the limit that a second attempt often lands.
+        retries_already = 0
+        while True:
+            run = _run_sandbox_command(
+                sandbox,
+                scenario_shell,
+                timeout=command_timeout_s,
+            )
+            exit_code, stdout, stderr = _command_output(run)
+            if not _should_retry_oom(exit_code, retries_already):
+                break
+            retries_already += 1
+            print(
+                f"  retry {scenario.test_id} after exit {exit_code} "
+                f"(attempt {retries_already + 1})",
+                flush=True,
+            )
         duration = time.monotonic() - started
-        exit_code, stdout, stderr = _command_output(run)
         document = parse_failure_lab_json(stdout)
         status, matches, verdict, error = _command_result(
             document, scenario.test_id, exit_code
@@ -1005,6 +1060,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=f"Per-scenario command timeout in seconds (default {DEFAULT_COMMAND_TIMEOUT_S}).",
     )
     parser.add_argument(
+        "--sandbox-template",
+        default=None,
+        metavar="ID",
+        help=(
+            "E2B sandbox template id or alias (default: the E2B base template). "
+            "Use a larger template when the default ~0.5 GiB sandbox is too small."
+        ),
+    )
+    parser.add_argument(
         "--list",
         action="store_true",
         help="List discovered scenarios and exit.",
@@ -1040,11 +1104,13 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.concurrency < 1:
         die("--concurrency must be at least 1")
-    min_sandbox_timeout = (2 * args.command_timeout) + 60
+    min_sandbox_timeout = ((2 + OOM_COMMAND_RETRIES) * args.command_timeout) + 60
     if not args.dry_run and args.sandbox_timeout < min_sandbox_timeout:
         die(
-            "--sandbox-timeout must cover setup plus the scenario command "
-            f"(need at least 2 * --command-timeout + 60 = {min_sandbox_timeout}; "
+            "--sandbox-timeout must cover setup, the scenario command, and one "
+            "OOM retry "
+            f"(need at least (2 + {OOM_COMMAND_RETRIES}) * --command-timeout "
+            f"+ 60 = {min_sandbox_timeout}; "
             f"got sandbox={args.sandbox_timeout}, command={args.command_timeout})."
         )
 
@@ -1120,9 +1186,12 @@ def main(argv: list[str] | None = None) -> int:
             lock=lock,
         )
     else:
+        template_note = (
+            f", template={args.sandbox_template}" if args.sandbox_template else ""
+        )
         print(
             f"E2B run: {len(scenarios)} sandbox(es), concurrency={args.concurrency}, "
-            f"layout={layout.style}",
+            f"layout={layout.style}{template_note}",
             flush=True,
         )
         payload = build_payload_tarball(layout)
@@ -1137,6 +1206,7 @@ def main(argv: list[str] | None = None) -> int:
                 sandbox_timeout_s=args.sandbox_timeout,
                 command_timeout_s=args.command_timeout,
                 api_key=api_key,
+                sandbox_template=args.sandbox_template,
             )
             print(
                 f"  done  {scenario.test_id} runner={result.status} ({result.duration_s:.1f}s)",

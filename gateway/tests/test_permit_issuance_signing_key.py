@@ -68,7 +68,9 @@ def _permit_body(wallet_id: str, key_id: str) -> dict[str, Any]:
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("status", ["retired", "disabled"])
+# "suspended" is a status the gateway does not know: it takes the
+# ``signing_key_status_invalid`` refusal, the third reason beside the two named.
+@pytest.mark.parametrize("status", ["retired", "disabled", "suspended"])
 async def test_permit_issuance_answers_typed_503_and_writes_nothing(
     client: AsyncClient, status: str, clean_database: None
 ) -> None:
@@ -154,6 +156,13 @@ async def test_action_permit_issuance_answers_typed_503(
             await _count(
                 PermitModel,
                 PermitModel.subject_wallet_id == wallets["agent_wallet_id"],
+            )
+            == 0
+        )
+        assert (
+            await _count(
+                IdempotencyRecordModel,
+                IdempotencyRecordModel.idempotency_key == idem_key,
             )
             == 0
         )

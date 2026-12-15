@@ -88,12 +88,23 @@ async def test_call_mcp_tool_distinct_calls_get_distinct_keys():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bad_key", ["", "   ", "k" * 129, " job-1", "job-1 "])
-async def test_call_mcp_tool_rejects_bad_key_before_sending(bad_key):
+@pytest.mark.parametrize(
+    ("bad_key", "reason"),
+    [
+        ("", "must not be blank"),
+        ("   ", "must not be blank"),
+        ("k" * 129, "at most 128"),
+        (" job-1", "leading or trailing whitespace"),
+        ("job-1 ", "leading or trailing whitespace"),
+        ("\tjob-1", "leading or trailing whitespace"),
+        ("job-1\n", "leading or trailing whitespace"),
+    ],
+)
+async def test_call_mcp_tool_rejects_bad_key_before_sending(bad_key, reason):
     """Reject blank, padded or overlong keys before sending a request."""
     edge, seen = _edge_client(_ok)
     try:
-        with pytest.raises(ValueError, match="idempotency_key"):
+        with pytest.raises(ValueError, match=reason):
             await edge.call_mcp_tool("echo", {"message": "hi"}, idempotency_key=bad_key)
     finally:
         await edge.close()
@@ -181,12 +192,23 @@ async def test_invoke_service_reuses_caller_key(fake_invoke_client):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bad_key", ["", "   ", "k" * 129, " job-1", "job-1 "])
-async def test_invoke_service_rejects_bad_key_before_sending(fake_invoke_client, bad_key):
+@pytest.mark.parametrize(
+    ("bad_key", "reason"),
+    [
+        ("", "must not be blank"),
+        ("   ", "must not be blank"),
+        ("k" * 129, "at most 128"),
+        (" job-1", "leading or trailing whitespace"),
+        ("job-1 ", "leading or trailing whitespace"),
+        ("\tjob-1", "leading or trailing whitespace"),
+        ("job-1\n", "leading or trailing whitespace"),
+    ],
+)
+async def test_invoke_service_rejects_bad_key_before_sending(fake_invoke_client, bad_key, reason):
     """Reject blank, padded or overlong keys before sending a request."""
     from b2a_sdk.mcp import invoke_service
 
-    with pytest.raises(ValueError, match="idempotency_key"):
+    with pytest.raises(ValueError, match=reason):
         await invoke_service(
             "svc-1",
             {"a": 1},

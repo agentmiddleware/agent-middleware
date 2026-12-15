@@ -49,6 +49,10 @@ async def test_unsafe_identifier_is_rejected_before_io(method: str, unsafe_id: s
         ("permit_id", " ", "must not be blank"),
         ("idempotency_key", " invoke-1", "leading or trailing whitespace"),
         ("idempotency_key", "invoke-1 ", "leading or trailing whitespace"),
+        # Tab and newline are header-edge whitespace. Refuse them as padding,
+        # before the control-character check, as the MCP bridge does.
+        ("idempotency_key", "\tinvoke-1", "leading or trailing whitespace"),
+        ("idempotency_key", "invoke-1\n", "leading or trailing whitespace"),
     ],
 )
 @pytest.mark.asyncio
@@ -101,7 +105,7 @@ async def test_non_string_idempotency_key_is_value_error_before_io(bad_key: obje
 
 
 @pytest.mark.parametrize("sdk_name", ["amw", "b2a_sdk"])
-@pytest.mark.parametrize("key", [" job-1", "job-1 ", " auto "])
+@pytest.mark.parametrize("key", [" job-1", "job-1 ", " auto ", "\tjob-1", "job-1\n"])
 def test_sync_call_rejects_padded_key_before_io(sdk_name: str, key: str) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         pytest.fail(f"unexpected request to {request.url}")

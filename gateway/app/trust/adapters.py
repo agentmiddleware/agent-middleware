@@ -15,10 +15,14 @@ added later by implementing the same interface.
 
 from __future__ import annotations
 
+import asyncio
+import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any
 
+from app.core import langfuse_tracing
 from app.core.auth import AuthContext
 from app.services.agent_money import AgentMoney
 from app.services.idempotency import validate_client_idempotency_key
@@ -138,6 +142,28 @@ class GovernedResult:
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
+def _receipt_fields(receipt: Any) -> dict[str, Any]:
+    """Normalize a receipt carried by a result or an exception into a dict.
+
+    The governed pipeline carries receipts in two shapes: plain dicts on
+    returned results, and ``ReceiptResponse`` models on the typed denial
+    exceptions it raises. Both name the same fields; anything else yields
+    an empty mapping so tracing degrades to the request's own fields.
+    """
+    if isinstance(receipt, dict):
+        return receipt
+    if receipt is None:
+        return {}
+    dump = getattr(receipt, "model_dump", None)
+    if callable(dump):
+        dumped = dump(mode="json")
+        return dumped if isinstance(dumped, dict) else {}
+    return {
+        name: getattr(receipt, name, None)
+        for name in ("tool", "permit_id", "receipt_id", "outcome")
+    }
+
+
 class GovernedInvocationAdapter(ABC):
     """Base class for protocol adapters into the governed invocation pipeline."""
 
@@ -206,21 +232,91 @@ class McpGovernedAdapter(GovernedInvocationAdapter):
         # this keeps the trust package import-light and free of cycles.
         from app.routers.mcp import _execute_registered_tool
 
-        raw = await _execute_registered_tool(
-            tool_name=request.tool_name,
-            arguments=request.arguments,
-            wallet_id=request.wallet_id,
-            auth=request.auth,
-            money=request.money,
-            transport=request.transport,
-            endpoint=request.endpoint,
-            request_id=request.request_id,
-            permit_id=request.permit_id,
-            quote_id=request.quote_id,
-            idempotency_key=request.idempotency_key,
-            request_payload=request.request_payload,
-            intent_header=request.intent_header,
-        )
+        # This adapter is the single funnel every governed invoke crosses —
+        # all transports normalize into it — so it is where the Langfuse
+        # invoke trace is observed: the request carries the tool name,
+        # permit and idempotency key, and every outcome is known here,
+        # whether the pipeline returns a receipted result or raises a
+        # typed governance exception carrying its receipt. Tracing is
+        # fail-open and non-blocking (see app.core.langfuse_tracing);
+        # it is scheduled, never awaited, on both paths. The trace scope
+        # mints the trace id before the pipeline runs and publishes it in
+        # context, so records the invoke produces can be linked to the
+        # same id the trace is emitted under.
+        started_at = datetime.now(timezone.utc)
+        started_perf = time.perf_counter()
+        with langfuse_tracing.invoke_trace_scope() as trace_id:
+            try:
+                raw = await _execute_registered_tool(
+                    tool_name=request.tool_name,
+                    arguments=request.arguments,
+                    wallet_id=request.wallet_id,
+                    auth=request.auth,
+                    money=request.money,
+                    transport=request.transport,
+                    endpoint=request.endpoint,
+                    request_id=request.request_id,
+                    permit_id=request.permit_id,
+                    quote_id=request.quote_id,
+                    idempotency_key=request.idempotency_key,
+                    request_payload=request.request_payload,
+                    intent_header=request.intent_header,
+                )
+                receipt = raw.get("receipt") if isinstance(raw, dict) else None
+            except asyncio.CancelledError:
+                # CancelledError inherits from BaseException, not Exception,
+                # so the error clause below never sees a mid-flight cancel:
+                # without this clause the invoke unwinds with no trace
+                # scheduled, while a receipt the pipeline already persisted
+                # keeps the scope-minted trace id — a dangling receipt link.
+                # The receipt id is unknowable here (the receipt, if any,
+                # never returned), so the trace carries the linkage the
+                # adapter does know and the cancellation re-raises unchanged.
+                langfuse_tracing.schedule_invoke_trace(
+                    tool_name=request.tool_name,
+                    permit_id=request.permit_id,
+                    receipt_id=None,
+                    outcome="cancelled",
+                    latency_ms=int((time.perf_counter() - started_perf) * 1000),
+                    idempotency_key=request.idempotency_key,
+                    started_at=started_at,
+                    ended_at=datetime.now(timezone.utc),
+                    error_type="CancelledError",
+                    trace_id=trace_id,
+                )
+                raise
+            except Exception as exc:  # noqa: BLE001 -- observation boundary: the trace records the outcome and the exception is always re-raised unchanged; tracing must not alter invoke error semantics
+                exc_receipt = _receipt_fields(getattr(exc, "receipt", None))
+                langfuse_tracing.schedule_invoke_trace(
+                    tool_name=exc_receipt.get("tool") or request.tool_name,
+                    permit_id=exc_receipt.get("permit_id") or request.permit_id,
+                    receipt_id=exc_receipt.get("receipt_id"),
+                    outcome=exc_receipt.get("outcome") or "error",
+                    latency_ms=int((time.perf_counter() - started_perf) * 1000),
+                    idempotency_key=request.idempotency_key,
+                    started_at=started_at,
+                    ended_at=datetime.now(timezone.utc),
+                    error_type=type(exc).__name__,
+                    trace_id=trace_id,
+                )
+                raise
+            result_receipt = _receipt_fields(receipt)
+            langfuse_tracing.schedule_invoke_trace(
+                tool_name=result_receipt.get("tool") or request.tool_name,
+                permit_id=result_receipt.get("permit_id") or request.permit_id,
+                receipt_id=result_receipt.get("receipt_id"),
+                outcome=result_receipt.get("outcome")
+                or (
+                    "failed"
+                    if isinstance(raw, dict) and raw.get("isError")
+                    else "succeeded"
+                ),
+                latency_ms=int((time.perf_counter() - started_perf) * 1000),
+                idempotency_key=request.idempotency_key,
+                started_at=started_at,
+                ended_at=datetime.now(timezone.utc),
+                trace_id=trace_id,
+            )
 
         receipt = raw.get("receipt") if isinstance(raw, dict) else None
         return GovernedResult(

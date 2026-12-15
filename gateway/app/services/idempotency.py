@@ -452,8 +452,12 @@ class IdempotencyService:
         idempotency_key: str,
         wait_timeout_seconds: float,
         poll_interval_seconds: float,
-    ) -> IdempotencyReplay:
-        """Try immediate reconciliation for dispatched/terminal attempts before wait."""
+    ) -> IdempotencyBegin:
+        """Return the identity and result from the same durable record.
+
+        Reconciliation or a wait can expire the original ORM instance. If a
+        released key was reclaimed, only the new row owns its replay.
+        """
         # Check if there's a dispatch attempt linked to this idempotency record
         # that is either dispatched (ambiguous) or terminal but not finalized.
         dispatch_attempt = (
@@ -485,7 +489,11 @@ class IdempotencyService:
                 if existing.response_json is not None:
                     replay = _replay_from_record(existing, request_hash)
                     if replay is not None:
-                        return replay
+                        return IdempotencyBegin(
+                            record_id=existing.record_id,
+                            request_hash=request_hash,
+                            replay=replay,
+                        )
                 should_reconcile = True
                 reconcile_idle_seconds: int | None = None
             else:
@@ -551,7 +559,11 @@ class IdempotencyService:
                     if fresh is not None and fresh.response_json is not None:
                         replay = _replay_from_record(fresh, request_hash)
                         if replay is not None:
-                            return replay
+                            return IdempotencyBegin(
+                                record_id=fresh.record_id,
+                                request_hash=request_hash,
+                                replay=replay,
+                            )
 
         # No dispatch attempt or reconciliation failed/incomplete; wait normally
         if wait_timeout_seconds <= 0:
@@ -576,12 +588,21 @@ class IdempotencyService:
         request_hash: str,
         timeout_seconds: float,
         poll_interval_seconds: float,
-    ) -> IdempotencyReplay:
+    ) -> IdempotencyBegin:
         """Wait boundedly for an identical concurrent request to finalize."""
         deadline = time.monotonic() + timeout_seconds
+        # Repeated reads from many waiters can starve the request writing
+        # the result. Keep the first two polls fast, then back off to 200 ms
+        # without shortening a caller's longer interval or extending the wait.
+        interval = poll_interval_seconds
+        max_interval = max(interval, 0.2)
+        first_poll = True
         while time.monotonic() < deadline:
             await session.rollback()
-            await asyncio.sleep(poll_interval_seconds)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            await asyncio.sleep(min(remaining, interval))
             session.expire_all()
             existing = (
                 await session.execute(
@@ -599,9 +620,18 @@ class IdempotencyService:
             try:
                 replay = _replay_from_record(existing, request_hash)
             except IdempotencyInProgressError:
+                # The last sleep used the entire remaining budget. Do not
+                # schedule another read for a fractional clock remainder.
+                if remaining <= interval:
+                    break
+                if not first_poll:
+                    interval = min(max_interval, interval * 2)
+                first_poll = False
                 continue
             assert replay is not None
-            return replay
+            return IdempotencyBegin(
+                record_id=existing.record_id, request_hash=request_hash, replay=replay
+            )
         raise IdempotencyInProgressError("idempotency_in_progress")
 
     async def begin_with_record(
@@ -646,7 +676,7 @@ class IdempotencyService:
                 except IdempotencyInProgressError:
                     # Before declaring in-progress, check if there's a terminal or
                     # dispatched attempt that can be reconciled immediately.
-                    replay = await self._try_reconcile_and_replay(
+                    return await self._try_reconcile_and_replay(
                         session,
                         existing=existing,
                         request_hash=request_hash,
@@ -728,7 +758,7 @@ class IdempotencyService:
                 try:
                     replay = _replay_from_record(existing, request_hash)
                 except IdempotencyInProgressError:
-                    replay = await self._try_reconcile_and_replay(
+                    return await self._try_reconcile_and_replay(
                         session,
                         existing=existing,
                         request_hash=request_hash,
@@ -765,7 +795,7 @@ class IdempotencyService:
                 try:
                     replay = _replay_from_record(existing, request_hash)
                 except IdempotencyInProgressError:
-                    replay = await self._try_reconcile_and_replay(
+                    return await self._try_reconcile_and_replay(
                         session,
                         existing=existing,
                         request_hash=request_hash,

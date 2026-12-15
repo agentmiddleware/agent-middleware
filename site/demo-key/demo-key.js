@@ -1,4 +1,5 @@
 (function () {
+  if (typeof demoClient === "undefined") return;
   const byId = (id) => document.getElementById(id);
   const issueButton = byId("get-demo-key");
   const copyButton = byId("copy-demo-key");
@@ -35,10 +36,11 @@
       await navigator.clipboard.writeText(keyInput.value);
       status.textContent = "Demo key copied.";
     } catch {
-      keyInput.focus();
+      keyInput.focus({ preventScroll: true });
       keyInput.select();
       status.textContent = "Copy was unavailable. The key is selected so you can copy it manually.";
     }
+    status.scrollIntoView?.({ block: "nearest" });
   });
 
   copyCommands.addEventListener("click", async () => {
@@ -46,9 +48,17 @@
       const text = demoClient.fillCommands(commands.textContent, keyInput.value, walletId.textContent);
       await navigator.clipboard.writeText(text);
       copyStatus.textContent = "Commands copied with your demo key and wallet ID.";
+      copyStatus.scrollIntoView?.({ block: "nearest" });
     } catch {
-      byId("demo-command-block").focus();
+      // Keep the instructions visible even when the command block spans several screens.
+      byId("demo-command-block").focus({ preventScroll: true });
       copyStatus.textContent = "Copy was unavailable. Copy the commands manually and replace the placeholders with your key and wallet ID.";
+      copyStatus.scrollIntoView?.({ block: "center" });
     }
   });
+
+  byId("demo-key-fallback").hidden = true;
+  byId("demo-key-panel").hidden = false;
+  byId("demo-copy-help").hidden = false;
+  copyCommands.hidden = false;
 })();

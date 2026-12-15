@@ -15,6 +15,7 @@
   const heroQuickstart = byId("home-hero-python");
   const copyHeroQuickstart = byId("home-hero-python-copy");
   const triggerLabel = trigger.textContent;
+  if (typeof demoClient === "undefined" || typeof panel.showModal !== "function") return;
   const { shellQuote } = demoClient;
   let pending = false;
   let issued = false;
@@ -58,10 +59,11 @@
       await navigator.clipboard.writeText(value);
       target.textContent = notice;
     } catch {
-      fallback.focus();
+      fallback.focus({ preventScroll: true });
       if (typeof fallback.select === "function") fallback.select();
       target.textContent = unavailable;
     }
+    target.scrollIntoView?.({ block: "nearest" });
   }
 
   function setRevealed(input, button, label, revealed) {
@@ -80,7 +82,6 @@
     trigger.focus();
   }
 
-  trigger.hidden = false;
   trigger.addEventListener("click", requestKey);
   retry.addEventListener("click", requestKey);
   close.addEventListener("click", closePanel);
@@ -121,4 +122,11 @@
   const curl = byId("home-hero-curl");
   byId("home-hero-curl-copy").addEventListener("click", () =>
     copy(curl.textContent, "Commands copied.", curl, copyStatus));
+
+  // Keep the terminal path usable until the client and all handlers are ready.
+  byId("home-key-fallback").hidden = true;
+  trigger.hidden = false;
+  copyHeroQuickstart.hidden = false;
+  byId("home-hero-curl-copy").hidden = false;
+  byId("home-copy-help").hidden = false;
 })();

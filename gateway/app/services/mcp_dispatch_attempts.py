@@ -80,7 +80,7 @@ DUPLICATE_GUARD_METRIC_SCOPES: dict[str, dict[str, Any]] = {
         "scope": "process_local",
         "durable": False,
         "reset_on": "process_restart",
-        "description": "Enforce-mode refusals counted by this API process only.",
+        "description": "Refusals in both enforcement modes counted by this API process only.",
     },
     "enforce_mode_denials_durable": {
         "scope": "durable",
@@ -205,6 +205,8 @@ async def find_blocking_duplicate(
     permit: PermitModel,
     public_tool_id: str,
     request_hash: str,
+    *,
+    pending_only: bool = False,
 ) -> McpDispatchAttemptModel | None:
     """Read the same candidate set for advisory preflight and atomic admission.
 
@@ -217,6 +219,13 @@ async def find_blocking_duplicate(
     if window is None:
         window = get_settings().MCP_UPSTREAM_DUPLICATE_WINDOW_SECONDS
     attempt = McpDispatchAttemptModel
+    # Filter before selecting the latest row. A later success cannot hide
+    # an older unresolved send after a policy change or rolling upgrade.
+    states = (
+        DISPATCH_ACTIVE_STATES | {"delivery_uncertain", "response_rejected"}
+        if pending_only
+        else DISPATCH_ACTIVE_STATES | DISPATCH_TERMINAL_STATES
+    )
     stmt = (
         select(attempt)
         .where(
@@ -224,7 +233,7 @@ async def find_blocking_duplicate(
             col(attempt.public_tool_id) == public_tool_id,
             col(attempt.request_hash) == request_hash,
             col(attempt.created_at) >= utc_now() - timedelta(seconds=window),
-            col(attempt.state).in_(DISPATCH_ACTIVE_STATES | DISPATCH_TERMINAL_STATES),
+            col(attempt.state).in_(states),
             or_(
                 col(attempt.state) != "returned_error",
                 col(attempt.dispatched_at).is_not(None),
@@ -944,9 +953,8 @@ class McpDispatchAttemptService:
                         return validation, None
 
                     # Cross-key duplicate detection: check for prior attempts with the
-                    # same (permit_id, public_tool_id, request_hash) that are still
-                    # active or succeeded. This catches new-key retries with identical
-                    # arguments.
+                    # same (permit_id, public_tool_id, request_hash). Filter
+                    # unresolved attempts under the permit lock before reserving.
                     settings = get_settings()
                     duplicate_mode = settings.MCP_UPSTREAM_DUPLICATE_GUARD
                     if (
@@ -954,7 +962,12 @@ class McpDispatchAttemptService:
                         and not permit.allow_identical_repeats
                     ):
                         blocking_prior = await find_blocking_duplicate(
-                            session, permit, public_tool_id, request_hash
+                            session,
+                            permit,
+                            public_tool_id,
+                            request_hash,
+                            pending_only=duplicate_mode
+                            == DuplicateGuardMode.PROTECT_PENDING,
                         )
                         if blocking_prior is not None:
                             msg = (
@@ -967,7 +980,7 @@ class McpDispatchAttemptService:
                             if duplicate_mode == DuplicateGuardMode.LOG:
                                 logger.warning(f"{msg} - allowing in observe mode")
                                 _duplicate_guard_metrics["log_mode_blocks"] += 1
-                            else:  # DuplicateGuardMode.ENFORCE
+                            else:  # Both enforcement modes use the same zero-debit denial.
                                 logger.info(msg)
                                 _duplicate_guard_metrics["enforce_mode_blocks"] += 1
                                 return (

@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 from sqlalchemy import case, func, or_, select, update as sa_update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
+from sqlmodel import col
 
 from app.core.config import DuplicateGuardMode, get_settings
 from app.core.credits import credit_amount_fits_storage
@@ -514,13 +515,19 @@ class PermitService:
 
         factory = get_session_factory()
         async with factory() as session:
-            issuer = await session.get(WalletModel, request.issuer_wallet_id)
-            subject = await session.get(WalletModel, request.subject_wallet_id)
-            if not issuer:
+            # Recheck funding here, independently of the earlier tenant check.
+            wallet_id = col(WalletModel.wallet_id)
+            rows = await session.execute(
+                select(wallet_id, col(WalletModel.balance)).where(
+                    wallet_id.in_((request.issuer_wallet_id, request.subject_wallet_id))
+                )
+            )
+            balances = dict(rows.all())
+            if request.issuer_wallet_id not in balances:
                 raise PermitCreationRejectedError("issuer_wallet_not_found")
-            if not subject:
+            if request.subject_wallet_id not in balances:
                 raise PermitCreationRejectedError("subject_wallet_not_found")
-            if subject.balance < request.max_credits:
+            if balances[request.subject_wallet_id] < request.max_credits:
                 raise PermitCreationRejectedError(
                     "permit_budget_exceeds_wallet_balance"
                 )

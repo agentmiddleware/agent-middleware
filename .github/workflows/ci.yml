@@ -68,6 +68,7 @@ jobs:
         run: |
           python3 -m unittest discover -s scripts/ops -p test_uptime_probe.py
           bash scripts/ci/uptime-api-json-acceptance.sh
+          node --test scripts/ci/uptime-cadence.test.mjs
       - id: d
         run: python3 .github/scripts/detect_projects.py
       - id: filter

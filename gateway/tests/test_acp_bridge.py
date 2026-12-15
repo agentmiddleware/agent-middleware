@@ -273,6 +273,84 @@ async def test_acp_checkout_end_to_end_latency_budget(client, spt_stub, clean_da
 
 
 @pytest.mark.anyio
+async def test_acp_checkout_reads_each_wallet_pair_and_receipt_permit_once(
+    client, spt_stub, clean_database
+):
+    from sqlalchemy import event as sql_event
+
+    from app.db.database import get_engine
+    from app.services.receipts import permit_digest_for_permit_id
+
+    ctx = await provision_agent_wallet(client)
+    engine = get_engine().sync_engine
+    wallet_reads = 0
+    settled_permit_reads = 0
+
+    def observe(conn, cursor, statement, parameters, context, executemany):
+        nonlocal wallet_reads, settled_permit_reads
+        sql = " ".join(statement.lower().split())
+        if " from wallets " in sql:
+            wallet_reads += 1
+        if spt_stub and " from permits " in sql:
+            settled_permit_reads += 1
+
+    sql_event.listen(engine, "before_cursor_execute", observe)
+    try:
+        response = await get_acp_commerce_adapter().execute_checkout(
+            ACPCheckoutRequest(**checkout_body("intent-read-count")),
+            sponsor_wallet_id=ctx["sponsor_wallet_id"],
+            agent_wallet_id=ctx["agent_wallet_id"],
+            key_id=ctx["key_id"],
+        )
+    finally:
+        sql_event.remove(engine, "before_cursor_execute", observe)
+
+    assert response.status == "settled"
+    assert len(spt_stub) == 1
+    # One tenant query and a fresh funding query, each for both wallets.
+    assert wallet_reads == 2
+    # The receipt's action binding and artifact digest use one permit read.
+    assert settled_permit_reads == 1
+    receipt = await get_receipt_service().get_receipt(response.receipt_id)
+    assert receipt is not None and receipt.permit_digest is not None
+    assert receipt.permit_digest == await permit_digest_for_permit_id(
+        response.permit_id
+    )
+
+
+@pytest.mark.anyio
+async def test_acp_rechecks_funding_after_tenant_check(
+    client, spt_stub, clean_database, monkeypatch
+):
+    from app.db.database import get_session_factory
+    from app.db.models import WalletModel
+    from app.services import demo_tenant_boundary
+
+    ctx = await provision_agent_wallet(client)
+    check = demo_tenant_boundary.enforce_permit_bounds
+
+    async def spend_after_check(request, auth):
+        await check(request, auth)
+        async with get_session_factory()() as session:
+            subject = await session.get(WalletModel, request.subject_wallet_id)
+            assert subject.balance >= request.max_credits
+            subject.balance = Decimal("0")
+            await session.commit()
+
+    monkeypatch.setattr(
+        demo_tenant_boundary, "enforce_permit_bounds", spend_after_check
+    )
+    with pytest.raises(ACPBridgeError, match="permit_budget_exceeds_wallet_balance"):
+        await get_acp_commerce_adapter().execute_checkout(
+            ACPCheckoutRequest(**checkout_body("intent-funding-changed")),
+            sponsor_wallet_id=ctx["sponsor_wallet_id"],
+            agent_wallet_id=ctx["agent_wallet_id"],
+            key_id=ctx["key_id"],
+        )
+    assert spt_stub == []
+
+
+@pytest.mark.anyio
 async def test_acp_duplicate_intent_id_does_not_double_charge(
     client, spt_stub, clean_database
 ):

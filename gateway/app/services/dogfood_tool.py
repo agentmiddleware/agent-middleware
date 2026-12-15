@@ -23,6 +23,8 @@ from pathlib import Path
 from threading import Lock
 from typing import Any
 
+from pydantic import BaseModel, Field
+
 from ..schemas.billing import ServiceCategory
 from .service_registry import get_service_registry
 
@@ -53,6 +55,20 @@ def _load_note_count() -> int:
         1
         for line in DOGFOOD_NOTES_PATH.read_text(encoding="utf-8").splitlines()
         if line.strip()
+    )
+
+
+class DogfoodNoteInput(BaseModel):
+    """Advertised input of the dogfood note tool.
+
+    The length limit is declared here so an oversized note is refused as a
+    client error before any debit. ``_write_note`` keeps its own check.
+    """
+
+    text: str = Field(
+        default="hello",
+        max_length=DOGFOOD_MAX_TEXT_CHARS,
+        description="Note text to append.",
     )
 
 
@@ -130,6 +146,7 @@ def register_dogfood_tool() -> None:
             ),
             category=ServiceCategory.AGENT_COMMS,
             func=_write_note,
+            input_model=DogfoodNoteInput,
             credits_per_unit=DOGFOOD_CREDITS_PER_UNIT,
             unit_name="call",
             require_permit=True,

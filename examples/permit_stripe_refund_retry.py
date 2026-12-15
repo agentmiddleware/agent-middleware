@@ -33,7 +33,7 @@ Safety
   key (``rk_test_``), or claimable sandbox key (``rkcs_test_``). The key is
   never printed or logged, and it is never used as an MCP bearer credential.
 * The refund tool accepts only ``amount=100`` and ``currency=usd``.
-* The gateway's idempotency key is forwarded to Stripe as its
+* The gateway-derived idempotency key is forwarded to Stripe as its
   ``Idempotency-Key`` header (prefixed ``amw-refund-``), so Stripe also
   deduplicates if a dispatch were ever repeated.
 

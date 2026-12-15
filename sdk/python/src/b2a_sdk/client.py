@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from . import __version__
 from .actions import ActionToolBinding, action_payload_hash
 from .errors import (
     APIError,
@@ -46,6 +47,7 @@ from .models import (
 from .request_key import request_key
 
 logger = logging.getLogger("b2a_sdk")
+_USER_AGENT = f"amw-sdk/{__version__}"
 
 _UNSAFE_PATH_SEGMENT = re.compile(r"[\x00-\x20\x7f\\/?#%]")
 
@@ -223,7 +225,7 @@ class AgentMiddlewareClient:
         headers = {
             "X-API-Key": api_key,
             "Content-Type": "application/json",
-            "User-Agent": "amw-sdk/0.5.1",
+            "User-Agent": _USER_AGENT,
         }
         if bearer_token is not None:
             token = bearer_token.strip()

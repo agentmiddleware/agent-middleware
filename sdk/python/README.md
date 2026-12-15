@@ -7,6 +7,10 @@ Typed async client for the governed MCP trust loop:
 The `amw-sdk` distribution is published on PyPI. Tags matching `python-v*`
 trigger the PyPI release workflow.
 
+Version 0.5.0 can report a verification mismatch for a signed receipt
+whose stored `created_at` lacks a timezone. The 0.6.0 source includes
+the timestamp fix. Keep verification enabled.
+
 ## Installation
 
 For the supported evaluation, integration, security, and pilot paths, start

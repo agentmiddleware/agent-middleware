@@ -39,8 +39,8 @@ def _printable_ascii_idempotency_key(idempotency_key: str) -> str:
     (``validate_client_idempotency_key`` in gateway/app/services/idempotency.py),
     while HTTP servers drop leading and trailing header whitespace on the wire.
     Silently trimming here, or letting the wire trim, would let ``" k"`` and
-    ``"k"`` alias to one key. So this bridge rejects edge whitespace instead
-    of trimming it, unlike ``AgentMiddlewareClient``, which trims. httpx
+    ``"k"`` alias to one key. Like the client's tool methods, this bridge
+    rejects keys with leading or trailing whitespace. httpx
     encodes header values as ASCII, so anything outside printable ASCII is
     rejected too rather than failing with ``UnicodeEncodeError``.
     """
@@ -269,7 +269,7 @@ async def invoke_service(
     Reusing a key lets the server deduplicate retries.
 
     Raises:
-        ValueError: if a supplied key is blank, overlong, or contains control
+        ValueError: if a supplied key is blank, padded, overlong, or contains control
             characters (nothing is sent).
     """
     if idempotency_key is None:
@@ -277,7 +277,10 @@ async def invoke_service(
     else:
         from .client import AgentMiddlewareClient
 
-        key = AgentMiddlewareClient._validate_idempotency_key(idempotency_key)
+        key = AgentMiddlewareClient._validate_idempotency_key(
+            idempotency_key,
+            reject_padding=True,
+        )
     async with httpx.AsyncClient() as client:
         response = await client.post(
             f"{api_url}/mcp/tools/{service_id}/invoke",

@@ -2,7 +2,10 @@
 
 ## Overview
 
-GitHub Actions requests a production API check every five minutes. It also checks on pushes to main and on manual dispatch. Each run warns if the previous completed scheduled check started over 15 minutes ago or if no recent completed check is visible. Scheduled runs can be delayed or missed. Use the optional VM probe below to collect samples independently of GitHub.
+GitHub Actions requests a production API check every five minutes. It also
+checks on pushes to `main` and on manual dispatch. Scheduled runs can be
+delayed or missed. Use the optional VM probe below to collect samples
+independently of GitHub.
 
 ## What is Checked
 
@@ -41,11 +44,30 @@ Classify each completed GitHub run as follows.
 - **Success:** All checks pass (both endpoints return healthy, non-degraded responses, and TLS is valid)
 - **Failure:** Any check fails (curl error, non-200 HTTP status, invalid JSON, a body that is not exactly one JSON object, unhealthy status, degraded runtime, or TLS issues)
 
-## Limitations
+## Schedule coverage
 
-- **Resolution:** GitHub Actions scheduled workflows have a minimum interval of 5 minutes. This means outages shorter than 5 minutes may not be detected.
-- **Timing:** Scheduled workflows may experience delays of several minutes during peak GitHub usage. The actual check interval may vary.
-- **Alert Mechanism:** Failures trigger GitHub's built-in failed-workflow notifications. The VM probe requires a separate alert route.
+After the probes, each GitHub run reports the previous scheduled start time,
+the longest interval and the number of intervals lasting at least 15 minutes.
+The report reads up to 100 scheduled runs. Prior starts count only completed
+first attempts that succeeded or failed, even if some probes were skipped.
+For a scheduled first attempt, the interval ends when the run starts. If
+that timestamp is missing, coverage is unknown. Manual checks, pushes,
+reruns and the standalone CLI measure age at report time.
+
+A warning appears if the interval is **at least 15 minutes** or
+history is unavailable. Check the independent timer and its separate
+11-minute heartbeat. Service health between samples is unknown. Coverage
+warnings leave the probe verdict unchanged. GitHub failure notifications
+depend on account settings. GitHub cannot alert during complete workflow
+silence.
+
+To check the schedule from a checkout, use Node 22 and an authenticated
+GitHub CLI with Actions read access. This command reads history without
+contacting the AMW API. It exits nonzero for stale or unknown coverage.
+
+```sh
+node scripts/ci/uptime-cadence.mjs --check
+```
 
 ## Running the Check Manually
 

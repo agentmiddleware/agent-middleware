@@ -501,7 +501,7 @@ async def test_reconciler_delivered_succeeds_and_keeps_charge(
         {
             "invocation_id": attempt.idempotency_record_id,
             "status": "completed",
-            "idempotency_key": seed.idempotency_key,
+            "idempotency_key": attempt.forwarded_idempotency_key,
             "tool": "partner_lookup",
             "result": UPSTREAM_RESULT,
         }

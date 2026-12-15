@@ -507,6 +507,12 @@ def _build_integration_guides() -> dict[str, str]:
         else CoreDiscoveryManifest
     ),
     summary="Agent Discovery Manifest",
+    responses={
+        401: {
+            "description": "Credentials are missing or malformed, or the token is invalid."
+        },
+        403: {"description": "The API key was not accepted."},
+    },
     # Boot-time posture again: an instance that mounts no proof surfaces does
     # not describe them either.
     description=(
@@ -519,7 +525,9 @@ def _build_integration_guides() -> dict[str, str]:
         )
         + "Bootstrap order is defined in `/.well-known/agent.json` under "
         "`agent_first.bootstrap_sequence` (this endpoint is optional after "
-        "those hints)."
+        "those hints). Production-like deployments require an API key in "
+        "`X-API-Key` or a valid bearer token in `Authorization`. The local "
+        "quickstart allows anonymous discovery."
     ),
 )
 async def get_discovery_manifest(request: Request):

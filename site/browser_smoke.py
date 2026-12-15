@@ -180,7 +180,19 @@ def test_demo_key_instructions_reflow_at_large_text_size(page):
     )
     page.goto(ORIGIN + "/demo-key/")
     page.evaluate("document.fonts.ready")
-    expect(page.locator(".demo-key-next p code")).to_contain_text("GET /v1/receipts")
+    root = page.locator("html")
+    expect(root).to_have_css("--a11y-scale", "1.4")
+    expect(root).to_have_attribute("data-a11y-spacing", "wide")
+    query = page.locator("#check-call code")
+    expect(query).to_be_visible()
+    expect(query).to_contain_text("GET /v1/receipts?permit_id=")
+    # Clipping can hide part of the query without widening the page.
+    assert query.evaluate(
+        """el => [...el.getClientRects()].every(
+            rect => rect.left >= 0 && rect.right <= innerWidth
+        )"""
+    )
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     section = page.locator(".demo-key-next")
     assert section.evaluate("el => el.scrollWidth <= el.clientWidth")
     commands = page.locator("#demo-command-block")
@@ -307,16 +319,26 @@ def test_docs_skip_navigation_and_reflow(page):
     expect(sidebar).to_have_js_property("open", True)
 
 
-def test_footer_email_stays_in_its_column_at_large_text_size(page):
-    page.set_viewport_size({"width": 1024, "height": 800})
+@pytest.mark.parametrize(
+    "path, width, height, selector",
+    [
+        ("/demo-key/", 1024, 800, ".footer-directory"),
+        ("/pilot/", 320, 640, ".pilot-links"),
+    ],
+)
+def test_contact_email_stays_in_its_column_at_large_text_size(
+    page, path, width, height, selector
+):
+    page.set_viewport_size({"width": width, "height": height})
     page.add_init_script(
         'localStorage.setItem("amw-a11y", JSON.stringify({scale: 1.4, spacing: true}))'
     )
-    page.goto(ORIGIN + "/demo-key/")
+    page.goto(ORIGIN + path)
     page.evaluate("document.fonts.ready")
-    email = page.locator('.footer-directory a[href^="mailto:"]:not(.button)')
+    email = page.locator(f'{selector} a[href^="mailto:"]:not(.button)')
     expect(email).to_be_visible()
     assert email.evaluate("el => el.offsetWidth <= el.parentElement.clientWidth")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
 
 
 def test_settings_never_cover_focus_outside_the_panel(page):

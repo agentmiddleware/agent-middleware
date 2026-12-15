@@ -489,10 +489,14 @@ def test_following_the_external_endpoints_own_instructions_reaches_its_real_answ
             "scenarios": ["T03"],
             "note": "Authorization: Bearer abcdefghijklmnopqrstuvwxyz",
         },
-        {"scenarios": ["T03"], "pem": "-----BEGIN PRIVATE KEY-----\\nMIIB"},
+        # Truncated PEM markers suffice. No actual key material is needed.
+        *[
+            {"scenarios": ["T03"], "pem": f"-----BEGIN {label}-----\\nMIIB"}
+            for label in ("PRIVATE KEY", "RSA PRIVATE KEY")
+        ],
         {"scenarios": ["T03"], "client_secret": "hunter2hunter2hunter2"},
     ],
-    ids=["api_key", "bearer", "private_key", "client_secret"],
+    ids=["api_key", "bearer", "private_key", "rsa_private_key", "client_secret"],
 )
 def test_a_credential_shaped_submission_is_refused_before_it_is_parsed(body):
     with _client() as client:

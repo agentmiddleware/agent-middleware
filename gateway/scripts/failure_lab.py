@@ -1124,6 +1124,12 @@ class Gateway:
 # --------------------------------------------------------------------------- #
 
 
+#: What a check observes when it asks about an attempt the run never made, for
+#: example the retry after a fault that did not fire. It equals no expected
+#: value, so the check is recorded as failed and the remaining scenarios run.
+NO_ATTEMPT = "no such attempt"
+
+
 @dataclass
 class Measurement:
     scenario: str
@@ -1148,6 +1154,12 @@ class Measurement:
     @property
     def ok(self) -> bool:
         return all(check["passed"] for check in self.checks)
+
+    def attempt(self, number: int, attribute: str) -> Any:
+        """``attribute`` of attempt ``number`` (1-based), or :data:`NO_ATTEMPT`."""
+        if number > len(self.attempts):
+            return NO_ATTEMPT
+        return getattr(self.attempts[number - 1], attribute)
 
     def check(self, description: str, observed: Any, expected: Any) -> None:
         passed = observed == expected
@@ -1373,7 +1385,7 @@ class Lab:
         )
         m.check("attempts", len(m.attempts), 2)
         m.check("first attempt lost", m.attempts[0].kind, "response_lost")
-        m.check("retry succeeds", m.attempts[1].kind, "success")
+        m.check("retry succeeds", m.attempt(2, "kind"), "success")
         m.check("downstream effects", m.downstream_effects, 2)
         m.check("duplicate effects", m.duplicate_effects, 1)
         m.notes.append(
@@ -1403,10 +1415,10 @@ class Lab:
         )
         m.check("attempts", len(m.attempts), 2)
         m.check("first attempt lost", m.attempts[0].kind, "response_lost")
-        m.check("retry succeeds", m.attempts[1].kind, "success")
+        m.check("retry succeeds", m.attempt(2, "kind"), "success")
         m.check(
             "retry returned the stored response",
-            m.attempts[1].replayed_by_downstream,
+            m.attempt(2, "replayed_by_downstream"),
             True,
         )
         m.check("downstream effects", m.downstream_effects, 1)
@@ -1427,10 +1439,11 @@ class Lab:
         )
         m.check("attempts", len(m.attempts), 2)
         m.check("first attempt lost", m.attempts[0].kind, "response_lost")
-        m.check("retry succeeds under a new key", m.attempts[1].kind, "success")
+        m.check("retry succeeds under a new key", m.attempt(2, "kind"), "success")
         m.check(
             "keys differ across the restart",
-            m.attempts[0].idempotency_key != m.attempts[1].idempotency_key,
+            m.attempt(2, "idempotency_key")
+            not in (NO_ATTEMPT, m.attempts[0].idempotency_key),
             True,
         )
         m.check("downstream effects", m.downstream_effects, 2)
@@ -1661,7 +1674,7 @@ class Lab:
         )
         m.check("attempts", len(m.attempts), 2)
         m.check("first attempt lost", m.attempts[0].kind, "response_lost")
-        m.check("retry succeeds", m.attempts[1].kind, "success")
+        m.check("retry succeeds", m.attempt(2, "kind"), "success")
         m.check("downstream effects", m.downstream_effects, 1)
         m.check("gateway dispatches", m.gateway_dispatches, 1)
         m.check("debits", m.debits, 1)
@@ -1670,7 +1683,7 @@ class Lab:
         m.check("receipt verifies offline", m.receipts_verified_offline, True)
         m.check(
             "retry returned the confirmation the agent lost",
-            m.attempts[1].confirmation,
+            m.attempt(2, "confirmation"),
             self.rail.effects_for(m.invoice)[0].confirmation
             if self.rail.effects_for(m.invoice)
             else None,
@@ -1691,10 +1704,12 @@ class Lab:
         m.check(
             "first receipt outcome", m.attempts[0].receipt_outcome, "delivery_uncertain"
         )
-        m.check("retry is the same ambiguity", m.attempts[1].kind, "delivery_uncertain")
+        m.check(
+            "retry is the same ambiguity", m.attempt(2, "kind"), "delivery_uncertain"
+        )
         m.check(
             "retry returned the same receipt",
-            m.attempts[1].receipt_id,
+            m.attempt(2, "receipt_id"),
             m.attempts[0].receipt_id,
         )
         m.check("downstream effects", m.downstream_effects, 1)
@@ -1726,10 +1741,11 @@ class Lab:
         )
         m.check("attempts", len(m.attempts), 2)
         m.check("first attempt lost", m.attempts[0].kind, "response_lost")
-        m.check("retry succeeds under a new key", m.attempts[1].kind, "success")
+        m.check("retry succeeds under a new key", m.attempt(2, "kind"), "success")
         m.check(
             "keys differ across the restart",
-            m.attempts[0].idempotency_key != m.attempts[1].idempotency_key,
+            m.attempt(2, "idempotency_key")
+            not in (NO_ATTEMPT, m.attempts[0].idempotency_key),
             True,
         )
         m.check("downstream effects", m.downstream_effects, 2)
@@ -1964,8 +1980,10 @@ class Lab:
             m = by.get(name)
             return None if m is None else m.unresolved_outcomes
 
+        existing_effects = effects("existing.lost_response")
         native_effects = effects("native.lost_response")
         gateway_agent_hop_effects = effects("gateway.lost_response.agent_hop")
+        gateway_downstream_hop_effects = effects("gateway.lost_response.downstream_hop")
         native_handles = (
             effects("native.lost_response") == 1
             and by["native.lost_response"].attempts[-1].replayed_by_downstream is True
@@ -1979,8 +1997,10 @@ class Lab:
             == 2,
             "native_baseline_already_handles_this_fault": bool(native_handles),
             "gateway_reduces_effects_vs_existing": (
-                effects("gateway.lost_response.agent_hop") == 1
-                and effects("gateway.lost_response.downstream_hop") == 1
+                existing_effects is not None
+                and existing_effects > 1
+                and gateway_agent_hop_effects == 1
+                and gateway_downstream_hop_effects == 1
             ),
             "gateway_reduces_effects_vs_native_baseline": (
                 gateway_agent_hop_effects is not None

@@ -16,6 +16,7 @@ from alembic.config import Config
 from alembic.operations import Operations
 from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
+from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import create_engine, func, inspect, select, text
 
@@ -24,6 +25,7 @@ from app.core.jwt import get_jwt_service
 from app.db.database import get_session_factory
 from app.db.models import APIKeyModel, WalletModel
 from app.main import app
+from app.routers import demo_keys
 from app.services.api_key_service import get_api_key_service
 from app.services.demo_tenant import _memory_counters
 from tests.test_trust_helpers import BOOTSTRAP_HEADERS, provision_agent_wallet
@@ -94,6 +96,21 @@ async def _key_row(key_id: str) -> APIKeyModel:
         assert row is not None
         session.expunge(row)
         return row
+
+
+def test_enabled_issuance_openapi_documents_failures(demo_enabled) -> None:
+    # The shared app boots with issuance hidden, so mount an enabled router
+    # without changing its cached OpenAPI document.
+    enabled_app = FastAPI()
+    enabled_app.include_router(
+        demo_keys.router, include_in_schema=demo_enabled.ENABLE_DEMO_TENANT
+    )
+    operation = enabled_app.openapi()["paths"][_KEYS_PATH]["post"]
+    responses = operation["responses"]
+    assert {"201", "403", "404", "422", "429", "503"} <= responses.keys()
+    retry_after = responses["429"]["headers"]["Retry-After"]
+    assert retry_after["schema"]["type"] == "integer"
+    assert not retry_after.get("required", False)
 
 
 @pytest.mark.anyio

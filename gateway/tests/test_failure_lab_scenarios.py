@@ -237,3 +237,69 @@ async def test_t02_gateway_arms_carry_no_target_safety_fuse_record(
         assert entry.verdict is not Verdict.ERROR, entry.error
         assert entry.verdict.value == scenario.expected[entry.configuration]
         assert "target_safety_fuse" not in entry.as_dict()["extra"]
+
+
+@pytest.mark.anyio
+async def test_t01_final_read_distinguishes_a_late_receipt_without_regrading(
+    tmp_path, clean_database, strict_trust_mode, monkeypatch
+):
+    """Delay visibility on one arm. Both wallets use the same business key."""
+    from copy import deepcopy
+    from dataclasses import replace
+
+    from app.main import app
+
+    from failure_lab.gateway import GatewayUnderTest
+    from failure_lab.scenarios.t01_concurrent_identical_retry import receipt_timing_note
+
+    original = GatewayUnderTest.snapshot
+    hidden_wallet = None
+
+    async def delay_first_wallet(self, tenant):
+        nonlocal hidden_wallet
+        snapshot = await original(self, tenant)
+        if hidden_wallet is None:
+            hidden_wallet = tenant.wallet_id
+        if tenant.wallet_id == hidden_wallet:
+            return replace(snapshot, receipts=[])
+        return snapshot
+
+    monkeypatch.setattr(GatewayUnderTest, "snapshot", delay_first_wallet)
+    env = LabEnvironment(run_dir=tmp_path, app=app, admin_api_key="test-key")
+    arms = [c for c in ALL_CONFIGURATIONS if c.uses_gateway]
+    result = await get_scenario("T01", concurrency=2).run(env, configurations=arms)
+    late, timely = result.configurations
+    assert late.verdict == Verdict.FAIL and late.counters.receipts == 0
+    assert timely.verdict == Verdict.PASS and timely.counters.receipts == 1
+    before = deepcopy(result.as_dict())
+    late_note = await receipt_timing_note(late)
+    assert "first observed after measurement" in late_note
+    assert "observed during measurement" in await receipt_timing_note(timely)
+    assert "Key to receipt" in late_note and "completion to receipt" in late_note
+
+    unrelated = replace(
+        late, extra={**late.extra, "idempotency_key": "other-operation"}
+    )
+    assert "No linked receipt" in await receipt_timing_note(unrelated)
+
+    for incomplete in (
+        replace(late, verdict=Verdict.ERROR),
+        replace(late, gateway={}),
+        replace(late, extra={}),
+        replace(late, extra={"idempotency_key": late.extra["idempotency_key"]}),
+        replace(late, extra={"attempt_statuses": late.extra["attempt_statuses"]}),
+    ):
+        assert "incomplete measurement" in await receipt_timing_note(incomplete)
+
+    for error in (TimeoutError, RuntimeError):
+
+        def unavailable(error=error):
+            raise error("diagnostic failure")
+
+        with monkeypatch.context() as fault:
+            fault.setattr("app.db.database.get_session_factory", unavailable)
+            note = await receipt_timing_note(late)
+            assert "timing unavailable" in note and error.__name__ in note
+            assert "diagnostic failure" not in note
+    assert result.as_dict() == before
+    assert result.verdict == Verdict.FAIL and not result.matches_expectation

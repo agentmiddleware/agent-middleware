@@ -19,7 +19,7 @@ import httpx
 # package only reaches either through the PEP 562 lazy attributes in
 # __init__.py, so importing .client here keeps the offline (no-httpx)
 # verification path dependency-free.
-from .client import AgentMiddlewareClient
+from .client import _USER_AGENT, AgentMiddlewareClient
 from .errors import (
     APIError,
     AuthenticationError,
@@ -98,10 +98,7 @@ class X402Client:
             headers={
                 "X-API-Key": api_key,
                 "Content-Type": "application/json",
-                # Source of truth for the User-Agent string is
-                # AgentMiddlewareClient.__init__ in client.py (it exposes no
-                # importable constant); keep the two in lockstep.
-                "User-Agent": "amw-sdk/0.5.1",
+                "User-Agent": _USER_AGENT,
             },
             timeout=timeout,
             transport=transport,

@@ -111,7 +111,7 @@ async def receipt_timing_note(entry: ConfigurationResult) -> str:
             return await _read_receipt_timing(
                 entry, wallet, key, statuses.get("timeout", 0)
             )
-    except Exception as exc:  # noqa: BLE001 - preserve the original measurement and verdict
+    except Exception as exc:
         return unavailable + f" ({type(exc).__name__})."
 
 

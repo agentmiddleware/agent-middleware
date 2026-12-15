@@ -51,6 +51,10 @@ dependencies = [
     # that mcp_public/mcp_standard override. Dependabot major bumps are
     # ignored (#460); lift only in a dedicated migration PR.
     "mcp>=1.29.0,<2",
+    # JSON Schema 2020-12 validation of tool arguments before charge
+    # (app/services/tool_arguments.py). Explicit; previously only transitive
+    # via mcp.
+    "jsonschema>=4.20.0",
     # Naive-UTC mappings are qualified with this minor release.
     "sqlmodel>=0.0.48,<0.0.51",
     "alembic>=1.20.0",

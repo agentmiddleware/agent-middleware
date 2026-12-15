@@ -44,9 +44,7 @@ DEFAULT_COMMAND_TIMEOUT_S = 600
 OOM_EXIT_CODE = 137
 # One retry absorbs transient pressure on the default ~0.5 GiB sandbox (T01).
 OOM_COMMAND_RETRIES = 1
-DEFAULT_SANDBOX_TIMEOUT_S = (
-    (2 + OOM_COMMAND_RETRIES) * DEFAULT_COMMAND_TIMEOUT_S
-) + 60
+DEFAULT_SANDBOX_TIMEOUT_S = ((2 + OOM_COMMAND_RETRIES) * DEFAULT_COMMAND_TIMEOUT_S) + 60
 
 # Host SDK: Sandbox.create exists in 2.x; 1.0.0 does not expose it.
 E2B_HOST_DEP = "e2b>=2.0.0,<3"

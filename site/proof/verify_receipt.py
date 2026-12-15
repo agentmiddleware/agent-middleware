@@ -152,15 +152,18 @@ def _has_lone_surrogate(value):
     return False
 
 
+class KeySetError(ValueError):
+    """The JSON document is not a valid key set."""
+
+
 def key_set_from_document(document):
     """Map kid to raw 32-byte keys. Drops `disabled` keys: the gateway
     refuses to verify against them, so a cached copy must not either."""
-    # Callers, including main(), handle malformed key documents as ValueError.
     if not isinstance(document, dict):
-        raise ValueError("key set document must be a JSON object")  # noqa: TRY004
+        raise KeySetError("key set document must be a JSON object")
     entries = document.get("keys")
     if not isinstance(entries, list):
-        raise ValueError("key set document has no 'keys' list")  # noqa: TRY004
+        raise KeySetError("key set document has no 'keys' list")
     keys = {}
     for entry in entries:
         if not isinstance(entry, dict):

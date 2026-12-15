@@ -341,7 +341,7 @@ def _integration_manifest() -> dict[str, Any]:
             # field describes what ``install`` below produces, so it tracks the
             # source, not the newest tag. The two are named separately because
             # they differ whenever source has moved past the last release.
-            "version": "0.5.1",
+            "version": "0.6.0",
             "path": "sdk/python/",
             "install": "pip install -e ./sdk/python",
             "pypi_version": "0.5.0",
@@ -350,7 +350,7 @@ def _integration_manifest() -> dict[str, Any]:
             "note": (
                 "amw-sdk 0.5.0 is published on PyPI (pip install amw-sdk). "
                 "The import package is amw; b2a_sdk is a deprecated alias. "
-                "Source in sdk/python/ yields 0.5.1 pre-release. Latest "
+                "Source in sdk/python/ yields 0.6.0 pre-release. Latest "
                 "release is tag python-sdk-v0.5.0."
             ),
         },

@@ -282,6 +282,13 @@ class RouterImportTests(TreeCase):
         )
         self.assertEqual(self.found(), [])
 
+    def test_a_relative_import_that_uses_up_every_package_is_left_alone(self) -> None:
+        # app.work has two packages above the file and the import has three dots,
+        # so no package is left to resolve against and Python refuses the import.
+        # Read with `app` kept, the same line would name app.routers.
+        self.write("gateway/app/work/edge.py", "from ...app.routers import leaf\n")
+        self.assertEqual(self.found(), [])
+
     def test_reads_import_statements_and_not_calls(self) -> None:
         # The README names calls as a limit. No commit on main imports a router
         # through one.
@@ -301,6 +308,7 @@ class RouterImportTests(TreeCase):
         )
         self.write("gateway/app/services/test_mcp.py", "from app.routers import mcp\n")
         self.write("gateway/app/services/conftest.py", "from app.routers import mcp\n")
+        self.write("gateway/app/work/edge_test.py", "from app.routers import mcp\n")
         # "test_" inside a longer name does not make a module a test.
         self.write(
             "gateway/app/services/latest_prices.py", "from app.routers import mcp\n"

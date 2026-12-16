@@ -5,6 +5,7 @@ import runpy
 import subprocess
 import sys
 import types
+from http import HTTPStatus
 from pathlib import Path
 
 import pytest
@@ -187,10 +188,8 @@ def create_twice(monkeypatch):
     [
         lambda sdk: sdk.AuthenticationException("401: Unauthorized"),
         lambda sdk: sdk.InvalidArgumentException("bad idempotency key"),
-        lambda sdk: sdk.SandboxException("400: bad template", status_code=400),
-        lambda sdk: sdk.SandboxException("404: no template", status_code=404),
     ],
-    ids=["authentication", "invalid-argument", "status-400", "status-404"],
+    ids=["authentication", "invalid-argument"],
 )
 def test_refused_create_releases_the_sandbox_slot(create_twice, make_fault):
     errors, calls = create_twice(make_fault)
@@ -203,10 +202,23 @@ def test_refused_create_releases_the_sandbox_slot(create_twice, make_fault):
     "make_fault",
     [
         lambda sdk: sdk.TimeoutException("request timed out"),
-        lambda sdk: sdk.TimeoutException("request timed out", status_code=400),
+        lambda sdk: sdk.TimeoutException(
+            "request timed out", status_code=HTTPStatus.BAD_REQUEST
+        ),
         lambda sdk: ConnectionResetError("connection reset by peer"),
-        lambda sdk: sdk.SandboxException("500: internal", status_code=500),
-        lambda sdk: sdk.SandboxException("429: rate limit", status_code=429),
+        # The SDK sets status_code to an http.HTTPStatus, so the fakes do too.
+        lambda sdk: sdk.SandboxException(
+            "400: bad template", status_code=HTTPStatus.BAD_REQUEST
+        ),
+        lambda sdk: sdk.SandboxException(
+            "404: no template", status_code=HTTPStatus.NOT_FOUND
+        ),
+        lambda sdk: sdk.SandboxException(
+            "500: internal", status_code=HTTPStatus.INTERNAL_SERVER_ERROR
+        ),
+        lambda sdk: sdk.SandboxException(
+            "429: rate limit", status_code=HTTPStatus.TOO_MANY_REQUESTS
+        ),
         lambda sdk: sdk.SandboxException("request failed"),
         lambda sdk: RuntimeError("Body of the request is None"),
     ],
@@ -214,6 +226,8 @@ def test_refused_create_releases_the_sandbox_slot(create_twice, make_fault):
         "timeout",
         "timeout-with-status",
         "connection-reset",
+        "status-400",
+        "status-404",
         "status-500",
         "status-429",
         "no-status",

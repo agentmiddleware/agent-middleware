@@ -955,19 +955,16 @@ def run_in_e2b(
             _release_slot(killed=killed)
 
 
-# HTTP statuses with which the E2B API refuses a create request outright: bad
-# request, bad credentials, forbidden, unknown template, invalid body. Rate
-# limits (429), conflicts (409) and every 5xx are left out on purpose.
-_CREATE_REFUSED_STATUSES = frozenset({400, 401, 403, 404, 422})
-
-
 def _create_was_refused(exc: BaseException) -> bool:
     """True only when a Sandbox.create error proves no sandbox was created.
 
-    Authentication and invalid argument errors are raised before a sandbox is
-    provisioned, and so is an API answer with a client error status. Anything
-    else (timeouts, connection resets, rate limits, server errors, unknown
-    types) may hide a sandbox that did start, so the caller keeps the slot.
+    The SDK raises its authentication and invalid argument errors before it
+    asks for a sandbox, or when the create request itself is answered 401.
+    Every other error keeps the slot, including a create request answered
+    with another client error status: the SDK retries a create after 429,
+    502, 503 and 504, so a later refusal can follow an attempt that did
+    start a sandbox. Timeouts, connection resets, rate limits, server errors
+    and unknown types may also hide a sandbox that did start.
     """
     import e2b
 
@@ -979,16 +976,7 @@ def _create_was_refused(exc: BaseException) -> bool:
         )
         if isinstance(cls, type)
     )
-    if refused_types and isinstance(exc, refused_types):
-        return True
-    timeout_type = getattr(e2b, "TimeoutException", None)
-    if isinstance(timeout_type, type) and isinstance(exc, timeout_type):
-        return False
-    sandbox_error = getattr(e2b, "SandboxException", None)
-    if not (isinstance(sandbox_error, type) and isinstance(exc, sandbox_error)):
-        return False
-    status = getattr(exc, "status_code", None)
-    return type(status) is int and status in _CREATE_REFUSED_STATUSES
+    return bool(refused_types) and isinstance(exc, refused_types)
 
 
 def shlex_quote(value: str) -> str:

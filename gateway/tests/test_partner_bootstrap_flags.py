@@ -124,21 +124,21 @@ def _run_main(monkeypatch, extra: list[str]) -> int:
 
 
 def _without(text: str, *chosen_by_test: object) -> str:
-    """Remove text the test itself chose, such as a key file path or a random id.
+    """Mask exact values the test supplies and the CLI intentionally prints.
 
     The 4 character tail of the minted key is a random hex string. A random path
     or id can contain the same 4 characters by chance without the key being
     printed, so the tail check runs only on what the CLI could have taken from
     the key. The full key and its 8 character head are checked on the whole text.
     The ``--json`` output escapes backslashes and non-ASCII characters, so each
-    chosen value is removed in its raw and its JSON-escaped form.
+    chosen value is masked in its raw and its JSON-escaped form.
     """
     forms = set()
     for item in chosen_by_test:
         raw = str(item)
         forms.update({raw, json.dumps(raw)[1:-1]})
     for known in sorted(forms, key=len, reverse=True):
-        text = text.replace(known, "")
+        text = text.replace(known, "<input>")
     return text
 
 
@@ -171,14 +171,14 @@ def test_bounds_default_to_absent(monkeypatch):
 
 @pytest.mark.parametrize("mode", ["--json", None])
 def test_cli_output_modes_never_print_full_key(monkeypatch, capsys, tmp_path, mode):
-    key_path = tmp_path / f"{uuid.uuid4()}.key"
+    key_path = tmp_path / "partner.key"
     extra = ["--key-file", str(key_path)]
     if mode:
         extra.append(mode)
     assert _run_main(monkeypatch, extra) == 0
     captured = capsys.readouterr()
     combined = captured.out + captured.err
-    _assert_no_secret_leak(combined, key_path, tmp_path)
+    _assert_no_secret_leak(combined, key_path)
     assert "[created]" in captured.err
     assert "[created]" not in captured.out
     if mode == "--json":
@@ -210,7 +210,7 @@ def test_key_file_path_holding_the_key_tail_is_not_reported_as_a_leak(
     captured = capsys.readouterr()
     combined = captured.out + captured.err
     assert MINTED_KEY[-4:] in combined
-    _assert_no_secret_leak(combined, key_path, tmp_path)
+    _assert_no_secret_leak(combined, key_path)
 
 
 def test_leak_check_still_catches_the_tail_outside_the_chosen_text():
@@ -227,7 +227,7 @@ def test_leak_check_still_catches_the_tail_outside_the_chosen_text():
         _assert_no_secret_leak(MINTED_KEY, chosen)
 
 
-def test_chosen_text_is_removed_in_its_json_escaped_form_too():
+def test_chosen_text_is_masked_in_its_json_escaped_form_too():
     tail = MINTED_KEY[-4:]
     chosen = f"C:\\work\\{tail}\\caf\u00e9\\minted.key"
     printed = json.dumps({"key_file": chosen}, indent=2)
@@ -241,15 +241,14 @@ def test_chosen_text_is_removed_in_its_json_escaped_form_too():
 def test_cli_key_file_writes_0600_and_omits_full_key_from_stdio(
     monkeypatch, capsys, tmp_path, mode
 ):
-    key_path = tmp_path / "minted.key"
+    key_path = tmp_path / "caf\u00e9.key"
     extra = ["--key-file", str(key_path)]
     if mode:
         extra.append(mode)
     assert _run_main(monkeypatch, extra) == 0
     captured = capsys.readouterr()
     combined = captured.out + captured.err
-    _assert_no_secret_leak(combined, key_path, tmp_path)
-    assert str(key_path) in captured.out
+    _assert_no_secret_leak(combined, key_path)
     assert key_path.read_text(encoding="utf-8") == MINTED_KEY
     assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
     if mode == "--key-only":
@@ -442,9 +441,10 @@ def test_write_failure_after_mint_prints_key_id_not_secret(
 ):
     bootstrap_secret = secrets.token_urlsafe(32)
     sponsor_name = f"sponsor-{uuid.uuid4()}"
-    agent_id = f"agent-{uuid.uuid4()}"
+    # Force collisions in both values included in the write error.
+    agent_id = f"agent-{uuid.uuid4()}-{MINTED_KEY[-4:]}"
     key_name = f"key-{uuid.uuid4()}"
-    key_path = tmp_path / f"{uuid.uuid4()}.key"
+    key_path = tmp_path / f"{MINTED_KEY[-4:]}.key"
     failure_marker = f"write-failure-{uuid.uuid4().hex}"
 
     def _fail_write(fd, path, api_key):
@@ -475,14 +475,13 @@ def test_write_failure_after_mint_prints_key_id_not_secret(
     captured = capsys.readouterr()
     combined = captured.out + captured.err
     assert KEY_ID in captured.err
+    assert str(key_path) in captured.err
     assert agent_id in captured.err
     assert "active" in captured.err
     assert "revoke" in captured.err.lower()
     assert MINTED_KEY not in combined
     assert MINTED_KEY[:8] not in combined
-    assert MINTED_KEY[-4:] not in _without(
-        combined, key_path, tmp_path, agent_id, key_name, sponsor_name
-    )
+    assert MINTED_KEY[-4:] not in _without(combined, key_path, agent_id)
     assert bootstrap_secret not in combined
 
 

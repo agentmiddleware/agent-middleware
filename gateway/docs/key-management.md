@@ -278,7 +278,9 @@ recorded answer from a replica whose key can sign. Permit issuance
 the same check before it begins the idempotency record and answers HTTP 503
 `signing_key_unavailable` the same way: no permit and no idempotency record is
 written, and a completed issuance is replayed only from a replica whose key can
-sign. The underlying reason is
+sign. If the key stops being able to sign after that check and before the
+permit is signed, issuance releases the idempotency record it began and gives
+the same 503, so the same key can be retried. The underlying reason is
 logged once, as a `signing_key_unavailable cause=...` warning from
 `app.services.signing_keys`.
 

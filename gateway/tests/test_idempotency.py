@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 
+from app.services import idempotency
 from app.services.idempotency import (
     IdempotencyConflictError,
     IdempotencyInProgressError,
@@ -239,3 +241,111 @@ async def test_abandon_pinned_to_a_record_id_ignores_a_row_it_does_not_own(
         )
         is None
     )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("timeout", "interval", "expected"),
+    [
+        (0.0, 0.05, []),
+        (0.025, 0.05, [0.025]),
+        (0.65, 0.05, [0.05, 0.05, 0.1, 0.2, 0.2, 0.05]),
+        (0.8, 0.3, [0.3, 0.3, 0.2]),
+    ],
+)
+async def test_pending_retry_backs_off_without_extending_wait_or_releasing_owner(
+    clean_database, monkeypatch, timeout, interval, expected
+):
+    service = get_idempotency_service()
+    wallet = await get_agent_money().create_sponsor_wallet(
+        sponsor_name="Retry Sponsor", email="retry@example.com"
+    )
+    key = dict(
+        wallet_id=wallet.wallet_id, endpoint="/v1/test", idempotency_key="pending"
+    )
+    payload = {"amount": 1}
+    owner = await service.begin_with_record(**key, request_payload=payload)
+    delays = []
+
+    async def sleep(delay):
+        delays.append(delay)
+
+    # Replace only this module's clock. Database transactions are real.
+    monkeypatch.setattr(
+        idempotency, "time", SimpleNamespace(monotonic=lambda: sum(delays))
+    )
+    monkeypatch.setattr(idempotency, "asyncio", SimpleNamespace(sleep=sleep))
+    with pytest.raises(IdempotencyInProgressError):
+        await service.begin_with_record(
+            **key,
+            request_payload=payload,
+            wait_timeout_seconds=timeout,
+            poll_interval_seconds=interval,
+        )
+    assert delays == pytest.approx(expected)
+    row = await service.get_record(**key)
+    assert row is not None and row.record_id == owner.record_id
+    assert row.response_json is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("finish", ["complete", "abandon", "replace", "reclaim"])
+async def test_pending_retry_rereads_the_durable_result_after_backoff(
+    clean_database, monkeypatch, finish
+):
+    service = get_idempotency_service()
+    wallet = await get_agent_money().create_sponsor_wallet(
+        sponsor_name="Replay Sponsor", email="replay@example.com"
+    )
+    key = dict(
+        wallet_id=wallet.wallet_id, endpoint="/v1/test", idempotency_key="delayed"
+    )
+    payload = {"amount": 1}
+    owner = await service.begin_with_record(**key, request_payload=payload)
+    expected_owner = owner
+    delays = []
+
+    async def sleep(delay):
+        nonlocal expected_owner
+        delays.append(delay)
+        if len(delays) != 3:
+            return
+        if finish == "reclaim":
+            assert await service.abandon(**key, expected_record_id=owner.record_id)
+            expected_owner = await service.begin_with_record(
+                **key, request_payload=payload
+            )
+            assert expected_owner.record_id != owner.record_id
+        if finish in {"complete", "reclaim"}:
+            await service.complete(
+                **key,
+                expected_record_id=expected_owner.record_id,
+                response_reference=wallet.wallet_id,
+                response_json={"wallet_id": wallet.wallet_id},
+            )
+        else:
+            assert await service.abandon(**key, expected_record_id=owner.record_id)
+            if finish == "replace":
+                await service.begin_with_record(**key, request_payload={"amount": 2})
+
+    monkeypatch.setattr(
+        idempotency, "time", SimpleNamespace(monotonic=lambda: sum(delays))
+    )
+    monkeypatch.setattr(idempotency, "asyncio", SimpleNamespace(sleep=sleep))
+    waiting = service.begin_with_record(
+        **key, request_payload=payload, wait_timeout_seconds=1.0
+    )
+    if finish in {"complete", "reclaim"}:
+        result = await waiting
+        assert result.record_id == expected_owner.record_id
+        assert result.request_hash == expected_owner.request_hash
+        assert result.replay is not None
+        assert result.replay.response_json == {"wallet_id": wallet.wallet_id}
+    elif finish == "abandon":
+        with pytest.raises(IdempotencyInProgressError):
+            await waiting
+        assert await service.get_record(**key) is None
+    else:
+        with pytest.raises(IdempotencyConflictError):
+            await waiting
+    assert delays == pytest.approx([0.05, 0.05, 0.1])

@@ -1,0 +1,16 @@
+{
+  "agent": "claude",
+  "correction": "Keep an argument that is absent apart from one that is not written out, and report nothing when the second could change the answer",
+  "date": "2026-12-15",
+  "id": "manual-2026-12-15-317cc27b",
+  "path": "scripts/correction_loop/checks.py",
+  "pattern": null,
+  "pr": 530,
+  "repo": "agentmiddleware/agent-middleware",
+  "resolved": false,
+  "reviewer": "bugbot",
+  "severity": "blocking",
+  "source": "manual",
+  "url": "https://github.com/agentmiddleware/agent-middleware/pull/530",
+  "wrong": "AMW006 read an import level it could not read as zero, so it reported calls that import no router"
+}

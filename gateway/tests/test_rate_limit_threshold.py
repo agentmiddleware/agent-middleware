@@ -466,7 +466,7 @@ async def test_raw_api_key_never_names_a_limiter_bucket() -> None:
 
     app = Starlette(routes=[Route("/v1/wallets", ok)])
     shared = RateLimitMiddleware(app, requests_per_minute=2)
-    shared._get_redis = _fake_redis  # type: ignore[method-assign]
+    shared._get_redis = _fake_redis
     in_memory = RateLimitMiddleware(app, requests_per_minute=2)
     in_memory._redis_url = ""
 
@@ -880,7 +880,7 @@ async def test_backends_share_bucket_names_and_redis_keys_are_namespaced(
         return fake
 
     shared = RateLimitMiddleware(_public_asgi, requests_per_minute=5)
-    shared._get_redis = _fake_redis  # type: ignore[method-assign]
+    shared._get_redis = _fake_redis
     in_memory = _anonymous_limiter(5)
 
     requests = [
@@ -1232,7 +1232,7 @@ def _worker(monkeypatch, shared: _SharedRedis) -> RateLimitMiddleware:
     async def _get_redis():
         return shared
 
-    limiter._get_redis = _get_redis  # type: ignore[method-assign]
+    limiter._get_redis = _get_redis
     return limiter
 
 
@@ -1311,7 +1311,7 @@ async def test_a_reservation_taken_from_memory_is_not_handed_back_to_redis(
     async def _get_redis():
         return shared if redis_up else None
 
-    limiter._get_redis = _get_redis  # type: ignore[method-assign]
+    limiter._get_redis = _get_redis
 
     async def accepted(_request: Request):
         nonlocal redis_up
@@ -1338,7 +1338,7 @@ async def test_giving_back_keeps_a_reservation_that_lands_after_the_decrement() 
     shared.counts[key] = 1
     shared.race_after_decr = key
 
-    await RateLimitMiddleware._give_back(shared, key)  # type: ignore[arg-type]
+    await RateLimitMiddleware._give_back(shared, key)
 
     assert shared.counts[key] == 1
 
@@ -1349,6 +1349,6 @@ async def test_giving_back_drops_a_counter_the_decrement_created() -> None:
     shared = _SharedRedis()
     key = "rate_limit:probe-bucket:2"
 
-    await RateLimitMiddleware._give_back(shared, key)  # type: ignore[arg-type]
+    await RateLimitMiddleware._give_back(shared, key)
 
     assert key not in shared.counts

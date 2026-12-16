@@ -11,7 +11,7 @@ from datetime import timedelta
 from typing import Any, cast
 
 from fastapi.encoders import jsonable_encoder
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import and_, delete, or_, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
@@ -32,6 +32,7 @@ from app.db.models import (
 from app.services.signing_keys import sha256_hex
 from app.services.action_permits import ActionExecutionIdentity
 
+ACP_CHECKOUT_ENDPOINT = "/v1/billing/acp/checkout"
 GOVERNED_MCP_IDEMPOTENCY_ENDPOINT = "/mcp/invoke"
 ACTION_MCP_IDEMPOTENCY_ENDPOINT = "/mcp/action/v1"
 # Internal archival namespace. No invoke transport can address this endpoint.
@@ -307,6 +308,30 @@ def _idempotency_predicates(
             IdempotencyRecordModel.idempotency_key == idempotency_key,
         ),
     )
+
+
+async def _update_owner(
+    session: AsyncSession,
+    wallet_id: str,
+    endpoint: str,
+    idempotency_key: str,
+    record_id: str,
+    **values: Any,
+) -> bool:
+    """Commit a checkpoint only if this record still owns the key."""
+    result = await session.execute(
+        update(IdempotencyRecordModel)
+        .where(
+            *_idempotency_predicates(wallet_id, endpoint, idempotency_key),
+            col(IdempotencyRecordModel.record_id) == record_id,
+        )
+        .values(**values)
+        .execution_options(synchronize_session=False)
+    )
+    if cast(Any, result).rowcount != 1:
+        return False
+    await session.commit()
+    return True
 
 
 def _replay_from_record(
@@ -1042,9 +1067,37 @@ class IdempotencyService:
         SQLite WAL snapshot cannot poison the next attempt.
         """
 
+        def encode_response() -> str | None:
+            # Match the JSON FastAPI sends. Using default=str alone turns
+            # Decimal amounts into strings on transfer replay.
+            return (
+                json.dumps(jsonable_encoder(response_json), default=str)
+                if response_json
+                else None
+            )
+
         async def _once() -> None:
             factory = get_session_factory()
             async with factory() as session:
+                # Checkout knows the owner from begin or verified recovery.
+                # The UPDATE takes the write lock and checks ownership in one
+                # statement. Denial retirement still needs the locked row.
+                if (
+                    endpoint == ACP_CHECKOUT_ENDPOINT
+                    and expected_record_id is not None
+                    and not release_denial
+                ):
+                    await _update_owner(
+                        session,
+                        wallet_id,
+                        endpoint,
+                        idempotency_key,
+                        expected_record_id,
+                        response_reference=response_reference,
+                        response_json=encode_response(),
+                        status_code=status_code,
+                    )
+                    return
                 lookup = select(IdempotencyRecordModel).where(
                     *_idempotency_predicates(wallet_id, endpoint, idempotency_key)
                 )
@@ -1059,14 +1112,7 @@ class IdempotencyService:
                 if not record:
                     return
                 record.response_reference = response_reference
-                # Match the JSON FastAPI sends for this body. default=str
-                # turned Decimal amounts into strings, so a transfer retry
-                # did not equal the response the client already received.
-                record.response_json = (
-                    json.dumps(jsonable_encoder(response_json), default=str)
-                    if response_json
-                    else None
-                )
+                record.response_json = encode_response()
                 record.status_code = status_code
                 if (
                     release_denial
@@ -1119,6 +1165,23 @@ class IdempotencyService:
             return False
         factory = get_session_factory()
         async with factory() as session:
+            if endpoint == ACP_CHECKOUT_ENDPOINT and expected_record_id is not None:
+                # SQLite ignores FOR UPDATE. Check the charge and owner in
+                # the DELETE itself so a concurrent checkpoint cannot be lost.
+                deleted = await session.execute(
+                    delete(IdempotencyRecordModel)
+                    .where(
+                        *_idempotency_predicates(wallet_id, endpoint, idempotency_key),
+                        col(IdempotencyRecordModel.record_id) == expected_record_id,
+                        col(IdempotencyRecordModel.response_json).is_(None),
+                        col(IdempotencyRecordModel.ledger_entry_id).is_(None),
+                    )
+                    .execution_options(synchronize_session=False)
+                )
+                if cast(Any, deleted).rowcount != 1:
+                    return False
+                await session.commit()
+                return True
             await _lock_action_cleanup(session, endpoint)
             result = await session.execute(
                 select(IdempotencyRecordModel)
@@ -1151,6 +1214,7 @@ class IdempotencyService:
         endpoint: str,
         idempotency_key: str,
         ledger_entry_id: str,
+        expected_record_id: str | None = None,
     ) -> None:
         """Checkpoint the charge, restarting on a transient write conflict.
 
@@ -1167,6 +1231,7 @@ class IdempotencyService:
                 endpoint=endpoint,
                 idempotency_key=idempotency_key,
                 ledger_entry_id=ledger_entry_id,
+                expected_record_id=expected_record_id,
             )
 
         # On exhaustion, re-raise the driver error unchanged. The debit has
@@ -1183,6 +1248,7 @@ class IdempotencyService:
         endpoint: str,
         idempotency_key: str,
         ledger_entry_id: str,
+        expected_record_id: str | None = None,
     ) -> None:
         """Checkpoint that this idempotency record's charge has landed.
 
@@ -1193,6 +1259,17 @@ class IdempotencyService:
         """
         factory = get_session_factory()
         async with factory() as session:
+            if expected_record_id is not None:
+                if not await _update_owner(
+                    session,
+                    wallet_id,
+                    endpoint,
+                    idempotency_key,
+                    expected_record_id,
+                    ledger_entry_id=ledger_entry_id,
+                ):
+                    raise IdempotencyInProgressError("idempotency_in_progress")
+                return
             result = await session.execute(
                 select(IdempotencyRecordModel).where(
                     *_idempotency_predicates(wallet_id, endpoint, idempotency_key)

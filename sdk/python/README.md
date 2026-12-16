@@ -7,6 +7,10 @@ Typed async client for the governed MCP trust loop:
 The `amw-sdk` distribution is published on PyPI. Tags matching `python-v*`
 trigger the PyPI release workflow.
 
+Version 0.5.0 can report a verification mismatch for a signed receipt
+whose stored `created_at` lacks a timezone. The 0.6.0 source includes
+the timestamp fix. Keep verification enabled.
+
 ## Installation
 
 For the supported evaluation, integration, security, and pilot paths, start
@@ -94,8 +98,12 @@ With the client and gateway from this checkout, use `preflight_tool()`
 before a call on an explicit permit. The async `AgentMiddlewareClient`
 and blocking `SyncAgentMiddlewareClient` accept the same arguments.
 Pass the same tool name, arguments, `wallet_id`, `permit_id`, and
-`idempotency_key` as `invoke_tool()`. If the operator requires a signed
-intent, pass the same grant in `intent=` to both calls.
+`idempotency_key` as `invoke_tool()`. Both methods reject keys with leading
+or trailing whitespace before sending a request. The same rule applies to
+`Client.call()`, `call_mcp_tool()` and `mcp.invoke_service()`. If you relied
+on automatic trimming, pass the exact key your first call sent.
+If the operator requires a signed intent, pass the same grant in `intent=`
+to both calls.
 
 Check `preview["decision"]` for `would_dispatch`, `replay`,
 `in_progress`, `approval_required` or `deny`. Check `preview["reason_code"]`
@@ -176,7 +184,7 @@ The gateway rechecks it at call time. Both async and synchronous clients
 support these methods. Tool permits remain suitable for reusable tool and
 budget authority when the arguments may vary within that authority.
 
-AMW is a pre-revenue Preview, and the gateway is Fair Source, FSL-1.1-ALv2.
+AMW is a Preview, and the gateway is Fair Source, FSL-1.1-ALv2.
 Live action-permit issuance remains frozen; the normal application does not
 mount `/v1/action-permits`. Start with the
 [typed-action guide](../../gateway/docs/concepts/typed-actions.md) and

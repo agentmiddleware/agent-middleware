@@ -21,6 +21,8 @@ curl -fsS "$API_URL/.well-known/trust-keys.json" > trust-keys.json
 amw verify --bundle receipt.json --keys trust-keys.json --expect-issuer "$AMW_EXPECTED_ISSUER"
 ```
 
-The bundle carries `signing_input`, `signature`, and `kid`. For a plain Ed25519 signature, verify over the exact UTF-8 bytes of `signing_input`; do not serialize the parsed payload again. A tagged `Ed25519-sha256-envelope` signature instead signs a canonical hash envelope. The Python verifier above handles both forms. Read claims from the signed input. The signed payload names the Permit, wallet, tool, outcome, cost, request and response hashes, and any available gateway linkage. A key set can include active, retired, and disabled keys; disabled keys cannot verify a Receipt.
+The bundle carries `signing_input`, `signature`, and `kid`. The SDK command above checks plain Ed25519 signatures over the exact UTF-8 bytes of `signing_input`. Do not serialize the parsed payload again. For a tagged `Ed25519-sha256-envelope` signature, use the [standalone Python verifier](/proof/). It also handles the canonical hash envelope used for that form.
+
+Read claims from the signed input. The signed payload names the Permit, wallet, tool, outcome, cost, request and response hashes, and any available gateway linkage. A key set can include active, retired, and disabled keys. Disabled keys cannot verify a Receipt.
 
 Verification establishes the issuer's signed claim, not whether the upstream effect occurred or whether the ledger row matches the signed identifier. See the [key set format](https://github.com/agentmiddleware/agent-middleware/blob/main/spec/key-set-v0.1.md), [test vectors](https://github.com/agentmiddleware/agent-middleware/tree/main/spec/test-vectors), and [Limits](/docs/limits/).

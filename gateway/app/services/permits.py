@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 from sqlalchemy import case, func, or_, select, update as sa_update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
+from sqlmodel import col
 
 from app.core.config import DuplicateGuardMode, get_settings
 from app.core.credits import credit_amount_fits_storage
@@ -425,8 +426,14 @@ class PermitService:
         subject_key_id: str | None = None,
         permit_id: str | None = None,
         auth: Any | None = None,
+        *,
+        refresh_after_commit: bool = True,
     ) -> PermitResponse:
         """Mint a signed permit.
+
+        Callers that only need the new ID and will immediately load the
+        permit for reservation can skip the post-commit refresh. The
+        session retains the inserted values on commit.
 
         ``permit_id`` lets a caller that pre-allocated an identifier (the
         permit-request flow reserves one when the human is paged) mint under
@@ -448,13 +455,20 @@ class PermitService:
             await enforce_permit_bounds(request, auth)
         except (KeyAllowlistDenied, DemoPermitDenied) as exc:
             raise PermitCreationRejectedError(exc.error) from exc
-        return await self._persist_permit(request, subject_key_id, permit_id)
+        return await self._persist_permit(
+            request,
+            subject_key_id,
+            permit_id,
+            refresh_after_commit=refresh_after_commit,
+        )
 
     async def _persist_permit(
         self,
         request: PermitCreateRequest,
         subject_key_id: str | None = None,
         permit_id: str | None = None,
+        *,
+        refresh_after_commit: bool = True,
     ) -> PermitResponse:
         if (
             request.business_operation_id is not None
@@ -511,13 +525,19 @@ class PermitService:
 
         factory = get_session_factory()
         async with factory() as session:
-            issuer = await session.get(WalletModel, request.issuer_wallet_id)
-            subject = await session.get(WalletModel, request.subject_wallet_id)
-            if not issuer:
+            # Recheck funding here, independently of the earlier tenant check.
+            wallet_id = col(WalletModel.wallet_id)
+            rows = await session.execute(
+                select(wallet_id, col(WalletModel.balance)).where(
+                    wallet_id.in_((request.issuer_wallet_id, request.subject_wallet_id))
+                )
+            )
+            balances = dict(rows.all())
+            if request.issuer_wallet_id not in balances:
                 raise PermitCreationRejectedError("issuer_wallet_not_found")
-            if not subject:
+            if request.subject_wallet_id not in balances:
                 raise PermitCreationRejectedError("subject_wallet_not_found")
-            if subject.balance < request.max_credits:
+            if balances[request.subject_wallet_id] < request.max_credits:
                 raise PermitCreationRejectedError(
                     "permit_budget_exceeds_wallet_balance"
                 )
@@ -577,7 +597,8 @@ class PermitService:
         async with factory() as session:
             session.add(model)
             await session.commit()
-            await session.refresh(model)
+            if refresh_after_commit:
+                await session.refresh(model)
         return permit_model_to_response(model)
 
     async def revoke_permit(
@@ -816,14 +837,15 @@ class PermitService:
                     aggregate_cap = model.aggregate_value_cap
                     count_orphan_receipts = aggregate_cap is not None
 
-                    def charge_expr() -> ColumnElement[Any]:
-                        return self._reservation_charge_expr(
-                            estimated_credits,
-                            count_orphan_receipts=count_orphan_receipts,
-                        )
+                    # All three uses share the same immutable SQL expression.
+                    # It is evaluated by the database inside the guarded UPDATE.
+                    charge_expr = self._reservation_charge_expr(
+                        estimated_credits,
+                        count_orphan_receipts=count_orphan_receipts,
+                    )
 
                     update_values: dict[str, Any] = {
-                        "spent_credits": charge_expr(),
+                        "spent_credits": charge_expr,
                         "updated_at": now,
                     }
                     where_conditions: list[ColumnElement[bool]] = [
@@ -832,14 +854,14 @@ class PermitService:
                         cast(ColumnElement[bool], PermitModel.expires_at > now),
                         cast(
                             ColumnElement[bool],
-                            charge_expr() <= PermitModel.max_credits,
+                            charge_expr <= PermitModel.max_credits,
                         ),
                     ]
                     if count_orphan_receipts:
                         where_conditions.append(
                             cast(
                                 ColumnElement[bool],
-                                charge_expr()
+                                charge_expr
                                 <= cast(Any, PermitModel.aggregate_value_cap),
                             )
                         )
@@ -872,9 +894,14 @@ class PermitService:
                         sa_update(PermitModel)
                         .where(*where_conditions)
                         .values(**update_values)
-                        .execution_options(synchronize_session=False)
+                        .returning(PermitModel)
+                        .execution_options(
+                            synchronize_session=False, populate_existing=True
+                        )
                     )
-                    if (cast(Any, reserved).rowcount or 0) != 1:
+                    # RETURNING updates the identity-mapped model already in
+                    # validation. SQLite rowcount is unreliable with RETURNING.
+                    if reserved.scalar_one_or_none() is None:
                         # A concurrent reservation consumed the remaining budget,
                         # flipped the status, or (when max_calls_per_tool is set)
                         # incremented the call counter, breaking the optimistic
@@ -985,8 +1012,6 @@ class PermitService:
                         # authority remains. Restart the whole reservation;
                         # no debit or invocation has occurred at this boundary.
                         raise PermitWriteContendedError()
-                    # Reflect the committed reservation on the returned model.
-                    await session.refresh(model)
                 return validation
 
         return await self._run_with_write_retry(_once)

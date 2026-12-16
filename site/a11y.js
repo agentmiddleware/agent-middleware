@@ -231,11 +231,14 @@
       }
     });
 
-    document.addEventListener("click", function (event) {
+    function dismissOutside(event) {
       if (panel.hidden) return;
       if (panel.contains(event.target) || toggle.contains(event.target)) return;
       closePanel(false);
-    });
+    }
+
+    document.addEventListener("click", dismissOutside);
+    document.addEventListener("focusin", dismissOutside);
 
     document.body.appendChild(toggle);
     document.body.appendChild(panel);

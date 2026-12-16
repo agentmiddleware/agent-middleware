@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -13,6 +14,9 @@ const commandTemplate = pageHtml.match(/<code id="demo-commands">([\s\S]*?)<\/co
 
 function makePage(fetchResponse, options = {}) {
   const ids = [
+    "demo-key-panel",
+    "demo-key-fallback",
+    "demo-copy-help",
     "get-demo-key",
     "copy-demo-key",
     "demo-key-status",
@@ -324,10 +328,47 @@ test("the walkthrough binds an explicit permit and reuses a single MCP request k
   assert.equal(commandTemplate.match(/CALL_IDEM=/g).length, 1);
   assert.equal(commandTemplate.match(/=\$\(call_echo\)/g).length, 2);
   assert.match(commandTemplate, /test "\$RECEIPT" = "\$REPLAY"/);
-  const payload = commandTemplate.match(/call_echo\(\) \{[\s\S]*?-d "(.*)" /)[1];
+  const payload = commandTemplate.match(/call_echo\(\) \{[\s\S]*?-d "(.*)"\) /)[1];
   const body = JSON.parse(payload.replaceAll('\\"', '"'));
   assert.equal(body.method, "tools/call");
   assert.equal(body.params.name, "partner.echo");
+  assert.equal(body.params.arguments.message, "hello from the AMW demo");
+  assert.match(commandTemplate, /receipt\.get\("request_hash"\) != hashlib\.sha256/);
+  assert.doesNotMatch(commandTemplate, /^\s*#/m, "interactive zsh treats pasted comments as commands");
+  assert.ok(commandTemplate.indexOf("Permit ID:") > 0);
+  assert.ok(commandTemplate.indexOf("Permit ID:") < commandTemplate.indexOf("RECEIPT=$(call_echo)"));
   assert.equal(body.params._meta["io.agentmiddleware/permit_id"], "$PERMIT");
   assert.doesNotMatch(commandTemplate, /\/mcp\/tools\/.*\/invoke/);
+});
+
+test("curl failures terminate the walkthrough before parsing a partial transfer", () => {
+  const fn = commandTemplate.match(/call_echo\(\) \{[\s\S]*?\n\}/)[0];
+  const script = `
+    curl() { printf '%s' '{}'; return 18; }
+    python3() { echo "unexpected parse"; }
+    ${fn}
+    call_echo
+  `;
+  const result = spawnSync("sh", ["-c", script], { encoding: "utf8" });
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, "");
+  assert.match(commandTemplate, /PERMIT_REPLY=\$\(curl [\s\S]*?\) \|\| exit 1/);
+  assert.equal(commandTemplate.match(/--max-time 30/g).length, 4);
+});
+
+test("a tool error or mismatched RPC id cannot trigger the curl replay", () => {
+  const fn = commandTemplate.match(/call_echo\(\) \{[\s\S]*?\n\}/)[0];
+  for (const reply of [
+    {jsonrpc: "2.0", id: 2, result: {}},
+    {jsonrpc: "2.0", id: 1, result: {isError: true, _meta: {outcome: "delivery_uncertain"}}},
+  ]) {
+    const result = spawnSync("sh", ["-c", `
+      curl() { printf '%s' '${JSON.stringify(reply)}'; }
+      ${fn}
+      call_echo
+    `], {encoding: "utf8"});
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, /Check the call|Check its outcome/);
+  }
 });

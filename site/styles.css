@@ -574,7 +574,8 @@ main,
   overflow-wrap: anywhere;
 }
 
-.email-fallback a {
+.email-fallback a,
+.pilot-links a {
   overflow-wrap: anywhere;
 }
 
@@ -1488,6 +1489,14 @@ main,
   background: var(--panel);
 }
 
+.demo-key-page .button-secondary {
+  background: var(--ink);
+}
+
+.demo-key-page button[hidden] {
+  display: none;
+}
+
 .demo-key-panel button {
   cursor: pointer;
 }
@@ -1541,6 +1550,10 @@ main,
 
 .demo-key-next {
   margin-top: 3rem;
+}
+
+.demo-key-next p code {
+  overflow-wrap: anywhere;
 }
 
 .demo-key-next pre {
@@ -1608,6 +1621,24 @@ main,
   font-size: 0.95rem;
 }
 
+.footer-sponsor {
+  display: inline-flex;
+  margin-top: 1.25rem;
+  width: fit-content;
+  line-height: 0;
+}
+
+.footer-sponsor:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: 4px;
+}
+
+.footer-sponsor-badge {
+  display: block;
+  width: 151px;
+  height: 32px;
+}
+
 .footer-directory {
   display: grid;
   gap: 0.5rem;
@@ -1623,6 +1654,7 @@ main,
 .footer-directory a {
   color: var(--text);
   width: fit-content;
+  overflow-wrap: anywhere;
 }
 
 .footer-directory a:hover {
@@ -2587,6 +2619,14 @@ body.site-light #main h3 {
 
 body.site-light #main a { color: var(--home-text); }
 body.site-light #main a:hover { color: var(--home-text); }
+body.site-light #main :is(li, dd) a:not(.button) {
+  text-decoration: underline;
+  text-underline-offset: 0.16em;
+}
+html[data-a11y-contrast="high"] body.site-light .proof-col.replay .badge {
+  background: var(--home-bg);
+  color: var(--home-text);
+}
 body.site-light #main code,
 body.site-light #main pre { font-family: "IBM Plex Mono", "SFMono-Regular", Consolas, monospace; }
 body.site-light #main code {
@@ -2634,7 +2674,6 @@ body.site-light .nav-links .nav-agent {
   color: var(--home-text);
 }
 body.site-light .site-nav :focus-visible { outline-color: var(--home-text); }
-body.home-light:has(#home-key-panel:not([hidden])) .site-nav { z-index: 0; }
 
 body.home-light .hero-v2 {
   max-width: 1440px;
@@ -2685,7 +2724,7 @@ body.home-light .hero-v2-action {
   text-decoration: none;
   cursor: pointer;
 }
-body.home-light #home-key-trigger[hidden] { display: none; }
+body.home-light .hero-v2-action[hidden] { display: none; }
 body.home-light .hero-v2-action-primary,
 body.home-light #main .hero-v2-action-primary {
   border-color: var(--home-blue);
@@ -2960,6 +2999,7 @@ body.home-light .home-key-drawer .button-primary {
   color: var(--home-primary-text);
 }
 body.home-light .home-key-drawer .button-secondary {
+  background: var(--home-bg);
   border-color: var(--home-line);
   color: var(--home-text);
 }

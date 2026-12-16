@@ -11,8 +11,9 @@ Architecture:
 - Dynamic MCP proxy routes calls through existing billing layer
 """
 
+from collections.abc import Mapping
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import inspect
 import json
 import logging
@@ -86,12 +87,33 @@ def _annotation_to_json_schema(annotation: Any) -> dict[str, Any] | None:
                 variants.append({"type": "null"})
                 continue
             variant = _annotation_to_json_schema(argument)
-            if variant is not None:
-                variants.append(variant)
+            if variant is None:
+                # A member that has no schema (a Literal, a datetime, an
+                # Enum) must not be dropped: the union would narrow to its
+                # other members and refuse the values it accepts.
+                return None
+            variants.append(variant)
         if variants:
             return variants[0] if len(variants) == 1 else {"anyOf": variants}
 
     return None
+
+
+def _allow_null(schema: dict[str, Any]) -> dict[str, Any]:
+    """``schema`` widened to accept ``null``, for a parameter that defaults to None.
+
+    ``get_type_hints`` no longer adds an implicit ``Optional`` for
+    ``x: str = None``, but the handler still accepts ``None``. An empty schema
+    already accepts it, and so does one that lists a null branch.
+    """
+    if not schema or schema.get("type") == "null":
+        return schema
+    if any(
+        isinstance(branch, dict) and branch.get("type") == "null"
+        for branch in schema.get("anyOf", [])
+    ):
+        return schema
+    return {"anyOf": [schema, {"type": "null"}]}
 
 
 def pydantic_to_mcp_schema(model: type[BaseModel] | None) -> dict[str, Any] | None:
@@ -150,24 +172,43 @@ def extract_schema_from_callable(
 
         properties = {}
         required = []
+        # Only a handler that takes ``**kwargs`` accepts properties beyond
+        # the declared ones. An unannotated parameter is still a named
+        # parameter, so it is declared below with an unconstrained schema
+        # and the object stays closed.
+        accepts_extra = any(
+            param.kind is inspect.Parameter.VAR_KEYWORD
+            for param in sig.parameters.values()
+        )
 
         for param_name, param in sig.parameters.items():
             if param_name in ("self", "cls"):
+                continue
+            # ``*args`` and ``**kwargs`` are not named properties, even when
+            # annotated.
+            if param.kind in (
+                inspect.Parameter.VAR_POSITIONAL,
+                inspect.Parameter.VAR_KEYWORD,
+            ):
                 continue
 
             if param_name in type_hints:
                 hint = type_hints[param_name]
                 properties[param_name] = _annotation_to_json_schema(hint) or {}
+            else:
+                properties[param_name] = {}
+            if param.default is None:
+                properties[param_name] = _allow_null(properties[param_name])
 
-                if param.default is inspect.Parameter.empty:
-                    required.append(param_name)
+            if param.default is inspect.Parameter.empty:
+                required.append(param_name)
 
         input_schema = (
             {
                 "type": "object",
                 "properties": properties,
                 "required": required,
-                "additionalProperties": False,
+                "additionalProperties": accepts_extra,
             }
             if properties
             else None
@@ -183,6 +224,110 @@ def extract_schema_from_callable(
     except Exception as e:
         logger.warning(f"Failed to extract schema from {func}: {e}")
         return None, None
+
+
+@dataclass(frozen=True)
+class ToolContract:
+    """Operator-declared execution contract for a registered tool.
+
+    honors_idempotency_key indicates whether the tool accepts and honors
+    forwarded request keys. None means unknown (never assumed True).
+    status_endpoint is an optional endpoint declaring an upstream status lookup.
+    """
+
+    honors_idempotency_key: bool | None = None
+    status_endpoint: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.honors_idempotency_key is not None and not isinstance(
+            self.honors_idempotency_key, bool
+        ):
+            raise ValueError("honors_idempotency_key must be bool or None")
+        if self.status_endpoint is not None:
+            if (
+                not isinstance(self.status_endpoint, str)
+                or not self.status_endpoint.strip()
+            ):
+                raise ValueError("status_endpoint must be a non-empty str or None")
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "ToolContract":
+        """Create a ToolContract from a mapping, rejecting unknown keys."""
+        if not isinstance(data, Mapping):
+            raise ValueError("contract must be a mapping")
+        unknown_keys = set(data.keys()) - {
+            "honors_idempotency_key",
+            "status_endpoint",
+        }
+        if unknown_keys:
+            sorted_unknown = sorted(unknown_keys)
+            raise ValueError(f"unknown tool contract field: {sorted_unknown[0]}")
+        return cls(
+            honors_idempotency_key=data.get("honors_idempotency_key"),
+            status_endpoint=data.get("status_endpoint"),
+        )
+
+    def __getitem__(self, key: str) -> Any:
+        if key == "honors_idempotency_key":
+            return self.honors_idempotency_key
+        if key == "status_endpoint":
+            return self.status_endpoint
+        raise KeyError(key)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        if key == "honors_idempotency_key":
+            return self.honors_idempotency_key
+        if key == "status_endpoint":
+            return self.status_endpoint
+        return default
+
+    def __contains__(self, key: object) -> bool:
+        return key in ("honors_idempotency_key", "status_endpoint")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "honors_idempotency_key": self.honors_idempotency_key,
+            "status_endpoint": self.status_endpoint,
+        }
+
+
+def _resolve_tool_contract(
+    *,
+    honors_idempotency_key: Any = None,
+    status_endpoint: Any = None,
+    tool_contract: ToolContract | Mapping[str, Any] | None = None,
+    contract: ToolContract | Mapping[str, Any] | None = None,
+) -> ToolContract:
+    """Resolve and validate tool contract from parameters or mapping."""
+    values = ToolContract(
+        honors_idempotency_key=honors_idempotency_key,
+        status_endpoint=status_endpoint,
+    ).to_dict()
+    aliases: list[tuple[ToolContract, dict[str, Any]]] = []
+    for alias in (tool_contract, contract):
+        if alias is None:
+            continue
+        if isinstance(alias, ToolContract):
+            supplied = alias.to_dict()
+        elif isinstance(alias, Mapping):
+            supplied = dict(alias)
+        else:
+            raise ValueError("tool_contract must be a ToolContract or Mapping")
+        aliases.append((ToolContract.from_dict(supplied), supplied))
+
+    if len(aliases) == 2 and aliases[0][0] != aliases[1][0]:
+        raise ValueError("conflicting tool_contract aliases provided")
+
+    for _, supplied in aliases:
+        for field, value in supplied.items():
+            if value is None:
+                continue
+            if values[field] is not None and values[field] != value:
+                raise ValueError(f"conflicting {field} provided")
+            if values[field] is None:
+                values[field] = value
+
+    return ToolContract(**values)
 
 
 def _service_to_mcp_tool(service: dict) -> dict:
@@ -215,6 +360,12 @@ def _service_to_mcp_tool(service: dict) -> dict:
 
     if service.get("external") or not service.get("is_local", True):
         annotations["external"] = True
+
+    if service.get("honors_idempotency_key") is not None:
+        annotations["honorsIdempotencyKey"] = service["honors_idempotency_key"]
+
+    if service.get("status_endpoint") is not None:
+        annotations["statusEndpoint"] = service["status_endpoint"]
 
     tool["annotations"] = annotations
 
@@ -258,6 +409,11 @@ class ServiceRegistry:
         owner_wallet_id: str | None = None,
         require_permit: bool = False,
         read_only: bool = False,
+        *,
+        honors_idempotency_key: bool | None = None,
+        status_endpoint: str | None = None,
+        tool_contract: ToolContract | Mapping[str, Any] | None = None,
+        contract: ToolContract | Mapping[str, Any] | None = None,
     ) -> dict:
         """
         Register a service locally (in-memory) for immediate use.
@@ -266,7 +422,7 @@ class ServiceRegistry:
         that want MCP-enabled tool exposure without DB persistence.
 
         When ``require_permit`` is True, governed MCP invocation always
-        requires a signed permit + idempotency key — even if legacy
+        requires a signed permit + idempotency key, even if legacy
         unpermitted MCP is otherwise allowed.
 
         ``read_only`` declares the tool free of side effects. It gets no
@@ -275,7 +431,18 @@ class ServiceRegistry:
         with ``idempotency_key_required`` (SEL-498). The
         default is False: an undeclared tool is treated as mutating, which
         fails safe (deduped, never double-dispatched).
+
+        ``honors_idempotency_key`` declares whether the tool accepts and
+        honors forwarded request keys. None means unknown (never assumed True).
+        ``status_endpoint`` optionally declares an upstream status lookup endpoint.
         """
+        resolved_contract = _resolve_tool_contract(
+            honors_idempotency_key=honors_idempotency_key,
+            status_endpoint=status_endpoint,
+            tool_contract=tool_contract,
+            contract=contract,
+        )
+
         input_schema = pydantic_to_mcp_schema(input_model)
         output_schema = pydantic_to_mcp_schema(output_model)
 
@@ -303,6 +470,8 @@ class ServiceRegistry:
             "owner_wallet_id": owner_wallet_id,
             "require_permit": bool(require_permit),
             "read_only": bool(read_only),
+            "honors_idempotency_key": resolved_contract.honors_idempotency_key,
+            "status_endpoint": resolved_contract.status_endpoint,
             "is_active": True,
             "is_local": True,
             "external": False,
@@ -334,6 +503,10 @@ class ServiceRegistry:
         credits_per_unit_exact: str | None = None,
         action_binding: ActionToolBinding | None = None,
         read_only: bool = False,
+        honors_idempotency_key: bool | None = None,
+        status_endpoint: str | None = None,
+        tool_contract: ToolContract | Mapping[str, Any] | None = None,
+        contract: ToolContract | Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Register one runtime-backed remote MCP tool without persisting secrets.
 
@@ -341,7 +514,18 @@ class ServiceRegistry:
         upstream's own ``readOnlyHint``, which a remote server could set to
         dodge retry dedupe). It exempts the tool from the deterministic
         unkeyed retry key; the default treats the tool as mutating.
+
+        ``honors_idempotency_key`` declares whether the tool accepts and
+        honors forwarded request keys. None means unknown (never assumed True).
+        ``status_endpoint`` optionally declares an upstream status lookup endpoint.
         """
+        resolved_contract = _resolve_tool_contract(
+            honors_idempotency_key=honors_idempotency_key,
+            status_endpoint=status_endpoint,
+            tool_contract=tool_contract,
+            contract=contract,
+        )
+
         existing = self._local_registry.get(service_id)
         if existing and existing.get("execution_backend") != "upstream_mcp":
             raise ValueError(f"Service ID already registered: {service_id}")
@@ -359,6 +543,8 @@ class ServiceRegistry:
             "owner_wallet_id": None,
             "require_permit": True,
             "read_only": bool(read_only),
+            "honors_idempotency_key": resolved_contract.honors_idempotency_key,
+            "status_endpoint": resolved_contract.status_endpoint,
             "is_active": True,
             "is_local": False,
             "external": True,
@@ -492,6 +678,19 @@ class ServiceRegistry:
     def get_local(self, service_id: str) -> dict | None:
         """Get a locally registered service."""
         return self._local_registry.get(service_id)
+
+    def get_tool_contract(self, service_id: str) -> ToolContract | None:
+        """Get the operator-declared tool contract for a registered service.
+
+        Returns None when the service is unknown.
+        """
+        service = self.get_local(service_id)
+        if service is None:
+            return None
+        return ToolContract(
+            honors_idempotency_key=service.get("honors_idempotency_key"),
+            status_endpoint=service.get("status_endpoint"),
+        )
 
     def get_local_func(self, service_id: str) -> Callable | None:
         """Get the callable for a locally registered service."""

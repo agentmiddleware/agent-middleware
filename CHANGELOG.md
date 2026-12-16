@@ -10,7 +10,76 @@ This repository starts with a fresh history. Releases are listed here once tagge
   calls still forward their `act1-` native key unchanged. Receipts for
   dispatched calls sign additive `forwarded_idempotency_key_hash` (SHA-256
   of the exact forwarded string); the raw and forwarded keys are never
-  stored on the receipt. Spec: `spec/forwarded-key-v1/`. Migration 058.
+  stored on the receipt. Spec: `spec/forwarded-key-v1/`. Migration 064.
+- Gateway: arguments to a local tool are checked against its advertised
+  `inputSchema` before any reservation or debit. Arguments that do not match
+  now answer JSON-RPC `-32602` (REST `400`) with `invalid_arguments` and a
+  `violations` list, with no ledger entry and no receipt. They used to reach
+  the tool and answer `tool_execution_failed` (REST `500`) with a debit, a
+  refund and a `failed_refunded` receipt. An explicit `null` for a parameter
+  whose schema type is not nullable is now refused. Action-permit calls and
+  upstream tools are unchanged. Two advertised schemas are corrected so they
+  match their handlers: a handler that takes `**kwargs` no longer advertises
+  `additionalProperties: false`, and `awi_dom_state` now declares the
+  `session_id` its handler requires. A derived schema now declares an
+  unannotated parameter as an unconstrained property, so a handler with no
+  annotations advertises a closed object that lists its parameters where it
+  used to advertise an open one. A parameter that defaults to `None` now
+  advertises that it accepts `null`, and a union with a member that has no
+  schema (a `Literal`, a `datetime`, an `Enum`) is advertised as unconstrained
+  where it used to narrow to its other members. Arguments nested deeper than
+  64 levels are refused with the keyword `maxDepth`, and, only for a schema
+  that mentions `uniqueItems: true`, oversized arguments are refused with
+  `maxSize`. No regular expression from a schema is run, because a
+  backtracking pattern cannot be interrupted: when validation would reach one
+  it stops, violations found before that point are still reported, and
+  otherwise the check for that call is skipped. `partner.notes.write` now declares its 2,000
+  character limit as `maxLength`, so an oversized note is refused before the
+  debit and without a receipt; `gateway/scripts/stress_test_live.py` accepts
+  that refusal as well as the older zero-credit receipt. `jsonschema` is now a
+  declared dependency (it was already installed through `mcp`).
+- Upstream MCP: optional reference status lookup (`register_reference_status_lookup`)
+  performs a read-only `GET {origin}/amw/dispatch-status/{invocation_id}`. It is
+  opt-in and registers nothing on import. The request sends `Accept-Encoding:
+  identity` and refuses any other `Content-Encoding`. The byte cap applies to
+  the raw body. A completed result whose serialized JSON contains the status
+  bearer token is refused. The lookup is asked only about a stale
+  `dispatch_claimed` attempt, before `delivery_uncertain` is written, so a
+  signed `delivery_uncertain` receipt that already exists is never rewritten.
+  `completed` supplies the MCP result; HTTP 404 or `not_found` stays
+  `delivery_uncertain` with no refund. The partner must honor the forwarded
+  idempotency key.
+- Breaking: `POST /mcp` no longer mints a self-issued single-tool permit for
+  non-demo tenants unless the caller opts in. The default
+  `MCP_AUTO_MINT_SELF_ISSUED_PERMIT` is false. Opt in for the whole gateway
+  with `MCP_AUTO_MINT_SELF_ISSUED_PERMIT=true`, for specific tenants with
+  `MCP_AUTO_MINT_SELF_ISSUED_PERMIT_TENANTS` (comma-separated tenant labels),
+  or for specific keys with `MCP_AUTO_MINT_SELF_ISSUED_PERMIT_KEY_IDS`
+  (comma-separated key ids). The demo tenant still auto-mints. A call that
+  used to auto-mint and now has no permit fails before any permit, dispatch,
+  or charge with JSON-RPC `-32003` and reason
+  `self_issued_permit_auto_mint_disabled`. Migration: send `permit_id` from
+  `POST /v1/permits`, or set one of the flags above and restart. The key
+  `allowed_tools` list is now enforced for every tenant before that mint,
+  not only for the demo tenant. An explicit `permit_id` is unchanged.
+- Audit chain: a wallet chain with stored events and no head row now reports
+  `audit_chain_head_missing`, and the writer refuses to append to it. Before,
+  a chain made only of pre-seq (`seq = 0`) events was excused, so deleting every
+  later event and the head row of such a wallet verified clean. Migration 058
+  gives each existing pre-seq chain a head row (`last_seq = 0`) so real chains
+  keep verifying and appending. See `gateway/docs/schema-058-rollout.md` for the
+  compatibility release and for what this still does not detect.
+- MCP errors: when a local tool fails and its refund also fails, the audit
+  event now stores the stable `refund_failed` code. The refund store's and the
+  tool's own error text stay in the server log, because the wallet's key can
+  read its audit events. The upstream refund failure is logged too. Docs now
+  state that `error.data.upstream_result` is sent by `POST /mcp` and
+  `POST /mcp/messages` and omitted by the REST invoke route.
+- Tool registry (Preview): operators can declare `honors_idempotency_key` and
+  `status_endpoint` via `register_local` / `register_upstream`.
+  `honors_idempotency_key` is metadata only for now and does not change
+  dispatch, keying, or receipt ID behavior. A declared `status_endpoint`
+  with no registered lookup is inert.
 - Receipts: additive signed fields `permit_digest`, `approval_digest`,
   `counterparty`, `sequence` (per-permit, from 0 when a caller opts in; left
   unset otherwise), and `prev_receipt_digest` (omitted at sequence 0). Digests

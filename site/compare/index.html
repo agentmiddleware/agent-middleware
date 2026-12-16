@@ -3,13 +3,13 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>How this compares | Agent Middleware API</title>
+    <title>Compare retry protection | Agent Middleware</title>
     <meta
       name="description"
-      content="An honest comparison of Agent Middleware API's transaction-integrity boundary against MCP governance gateways, audit tools, and reliability libraries."
+      content="Compare how Agent Middleware, MCP policy gateways, audit layers and reliability libraries handle retries, charges and signed receipts. Based on public documentation from August 2026."
     />
     <meta name="robots" content="index, follow" />
-    <meta name="theme-color" content="#ffffff" />
+    <meta name="theme-color" content="#fcfcfa" />
     <link rel="canonical" href="https://www.agentmiddleware.dev/compare/" />
     <link
       rel="alternate"
@@ -81,7 +81,7 @@
             "@id": "https://www.agentmiddleware.dev/compare/#webpage",
             "name": "How agent transaction integrity compares",
             "url": "https://www.agentmiddleware.dev/compare/",
-            "description": "An honest comparison of Agent Middleware API's transaction-integrity boundary against MCP governance gateways, audit tools, and reliability libraries.",
+            "description": "Compare how Agent Middleware, MCP policy gateways, audit layers and reliability libraries handle retries, charges and signed receipts. Based on public documentation from August 2026.",
             "inLanguage": "en",
             "isPartOf": { "@id": "https://www.agentmiddleware.dev/#website" },
             "about": { "@id": "https://www.agentmiddleware.dev/#software" },
@@ -115,6 +115,8 @@
     @@FONT_PRELOADS@@
     <link rel="stylesheet" href="/fonts.css?v=@@FONTS_CSS_VERSION@@" />
     <link rel="stylesheet" href="/styles.css?v=@@STYLES_CSS_VERSION@@" />
+    <link rel="stylesheet" href="/compare/compare.css?v=@@COMPARE_CSS_VERSION@@" />
+    <script defer src="/compare/compare.js?v=@@COMPARE_JS_VERSION@@"></script>
     <!-- Blocking on purpose: saved accessibility preferences must apply before
          first paint. Kept in a file rather than inline so the Content-Security-
          Policy can be script-src 'self' with no 'unsafe-inline'. -->
@@ -128,123 +130,155 @@
     <a class="skip-link" href="#main">Skip to content</a>
     @@SITE_NAV@@
 
-    <main id="main">
-      <header class="section proof-page-header">
-        <p class="section-kicker">Comparison / Build vs buy</p>
-        <h1>Several tools sign receipts. One debit is the difference.</h1>
-        <p class="proof-page-lead">
-          This page names competitors and says where they match us. If one
-          fits better, use it.
-        </p>
+    <main id="main" class="compare-page">
+      <header class="compare-hero">
+        <div>
+          <p class="section-kicker">Compare retry protection</p>
+          <h1>Can a retry cost you twice<span>?</span></h1>
+          <p class="compare-lead">A receipt shows what the gateway recorded. Retry protection limits repeat dispatches and charges.</p>
+          <div class="compare-actions">
+            <a class="button button-primary" href="/#retry-demo">See a retry <span aria-hidden="true">↗</span></a>
+            <a class="text-link" href="/proof/" data-analytics-event="proof_click" data-cta-id="compare-proof-hero">Verify a receipt <span aria-hidden="true">↗</span></a>
+          </div>
+        </div>
+        <figure class="retry-figure">
+          <figcaption><img src="/favicon.svg" alt="" width="20" height="20" /> Agent Middleware <span>/</span> Finalized request</figcaption>
+          <div class="retry-drawing">
+            <div class="retry-labels">
+              <strong>Original call</strong>
+              <strong>Matching retry</strong>
+            </div>
+            <svg class="retry-lines" viewBox="0 0 120 112" preserveAspectRatio="none" aria-hidden="true">
+              <path d="M5 27h26c27 0 17 29 44 29h41" />
+              <path class="repeat-line" d="M5 85h26c27 0 17-29 44-29" />
+              <circle cx="5" cy="27" r="4" />
+              <circle class="repeat-dot" cx="5" cy="85" r="4" />
+              <path d="m109 50 7 6-7 6" />
+            </svg>
+            <div class="shared-receipt">
+              <svg viewBox="0 0 32 32" aria-hidden="true">
+                <path d="M5 3h22v26l-5.5-3-5.5 3-5.5-3L5 29z" />
+                <path d="m11 14 3.5 3.5L21 11" />
+              </svg>
+              Same receipt
+            </div>
+          </div>
+          <p>Retry with the same key and payload: the gateway returns the saved receipt instead of dispatching again, and no further debit is taken.</p>
+        </figure>
       </header>
 
-      <section class="section" aria-labelledby="honest-title">
-        <p class="section-kicker">01 / What is not unique</p>
-        <h2 id="honest-title">Signed, offline-verifiable receipts are no longer rare in this field.</h2>
-        <div class="thesis-copy">
-          <p>
-            The receipt is not the argument. The argument is what the
-            receipt is bound to: a ledger debit that cannot happen twice
-            under the same accepted idempotency key.
-          </p>
+      <section class="matrix-section" aria-labelledby="matrix-title">
+        <div class="matrix-heading">
+          <div>
+            <p class="section-kicker">August 2026 assessment</p>
+            <h2 id="matrix-title">Compare capabilities</h2>
+          </div>
+          <div id="matrix-tools" hidden>
+            <label>Compare with
+              <select id="compare-against" aria-controls="compare-matrix">
+                <option value="all">All alternatives</option>
+                <option value="policy">Policy gateways</option>
+                <option value="audit">Audit layers</option>
+                <option value="library">Reliability libraries</option>
+              </select>
+            </label>
+            <label>Focus on
+              <select id="compare-focus" aria-controls="compare-matrix">
+                <option value="all">All capabilities</option>
+                <option value="retry">Retries and debits</option>
+                <option value="access">Access and policy</option>
+                <option value="evidence">Audit evidence</option>
+                <option value="fit">Fit and availability</option>
+              </select>
+            </label>
+          </div>
         </div>
-      </section>
-
-      <section class="section" aria-labelledby="matrix-title">
-        <p class="section-kicker">02 / Where each tool sits</p>
-        <h2 id="matrix-title">The comparison, including rows we lose.</h2>
-        <div class="compare-scroll" tabindex="0" role="region" aria-labelledby="matrix-title">
-          <table class="compare-table">
-            <caption>
-              Assessed August 2026 from each project's public source and
-              documentation. &ldquo;Not documented&rdquo; means we did not find
-              the capability described, not that we proved it absent.
-              Retry protection is
-              scoped to this gateway: one accepted idempotency key permits
-              <em>at most one</em> dispatch. A call denied or failed
-              before dispatch produces a terminal receipt and no debit.
-            </caption>
+        <p class="matrix-guide" id="matrix-guide">&ldquo;Not documented&rdquo; means we found no public description. The feature may still exist.</p>
+        <p class="compare-sr" id="compare-summary" role="status" aria-atomic="true"></p>
+        <div class="matrix-scroll compare-scroll" tabindex="0" role="region" aria-labelledby="matrix-title" aria-describedby="matrix-guide">
+          <table id="compare-matrix" class="compare-table">
+            <caption>For a configured upstream MCP tool, each accepted request key allows at most one AMW dispatch and debit. Reuse the same key and payload on retry. A new key starts a separate request.</caption>
             <thead>
               <tr>
                 <th scope="col">Capability</th>
                 <th scope="col">Agent Middleware API</th>
-                <th scope="col">Policy gateways</th>
-                <th scope="col">Audit layers</th>
-                <th scope="col">Reliability libraries</th>
+                <th scope="col" data-option="policy">Policy gateways</th>
+                <th scope="col" data-option="audit">Audit layers</th>
+                <th scope="col" data-option="library">Reliability libraries</th>
               </tr>
             </thead>
             <tbody>
-              <tr>
+              <tr data-focus="access">
                 <th scope="row">Enforces at a boundary the agent cannot bypass</th>
                 <td>Yes</td>
                 <td>Yes</td>
                 <td>Not documented</td>
                 <td>No, in-process</td>
               </tr>
-              <tr>
+              <tr data-focus="access">
                 <th scope="row">Per-tool scope and policy</th>
                 <td>Signed permits</td>
                 <td>Yes</td>
                 <td>No</td>
                 <td>No</td>
               </tr>
-              <tr>
+              <tr data-focus="evidence">
                 <th scope="row">Signed receipts, verifiable without the vendor</th>
                 <td>Yes</td>
                 <td>Yes</td>
                 <td>Chained, signature unverified</td>
                 <td>No</td>
               </tr>
-              <tr>
+              <tr data-focus="evidence">
                 <th scope="row">Tamper-evident chained audit</th>
                 <td>Per-account hash chain</td>
                 <td>Varies</td>
                 <td>Yes</td>
                 <td>No</td>
               </tr>
-              <tr>
+              <tr data-focus="retry">
                 <th scope="row">Budget enforced before execution</th>
                 <td>Budget ledger</td>
                 <td>Varies</td>
                 <td>No</td>
                 <td>Call and cost caps</td>
               </tr>
-              <tr>
+              <tr data-focus="retry">
                 <th scope="row">Duplicate gateway dispatch prevented on retry</th>
                 <td>Yes</td>
                 <td>Varies</td>
                 <td>No</td>
                 <td>N/A, in-process only</td>
               </tr>
-              <tr>
+              <tr data-focus="retry">
                 <th scope="row">Debit bound to the idempotency record</th>
                 <td>Yes</td>
                 <td>Not documented</td>
                 <td>Not documented</td>
                 <td>Not documented</td>
               </tr>
-              <tr>
+              <tr data-focus="retry">
                 <th scope="row">Ambiguous outcome is a distinct receipted state</th>
                 <td>Yes</td>
                 <td>Not documented</td>
                 <td>Not documented</td>
                 <td>Not documented</td>
               </tr>
-              <tr>
+              <tr data-focus="access">
                 <th scope="row">Human approval before an action</th>
                 <td>Permit requests</td>
                 <td>Varies</td>
                 <td>Authority trails</td>
                 <td>No</td>
               </tr>
-              <tr>
+              <tr data-focus="fit">
                 <th scope="row">Compliance framework mapping</th>
                 <td><strong>No</strong></td>
                 <td>No</td>
                 <td><strong>Yes</strong></td>
                 <td>No</td>
               </tr>
-              <tr>
+              <tr data-focus="fit">
                 <th scope="row">Free way to try it</th>
                 <td><strong>Sandbox demo key, no account</strong></td>
                 <td>Often</td>
@@ -288,7 +322,7 @@
       </section>
 
       <section class="section" aria-labelledby="latch-title">
-        <p class="section-kicker">03 / Build vs buy</p>
+        <p class="section-kicker">01 / Build vs buy</p>
         <h2 id="latch-title">Versus a decorator library you can install today.</h2>
         <div class="thesis-copy">
           <p>
@@ -335,7 +369,7 @@
       </section>
 
       <section class="section" aria-labelledby="who-title">
-        <p class="section-kicker">04 / Fit</p>
+        <p class="section-kicker">02 / Fit</p>
         <h2 id="who-title">Who this is for.</h2>
         <div class="proof-grid artifact-grid">
           <article class="proof-col">
@@ -366,7 +400,7 @@
       </section>
 
       <section class="section" aria-labelledby="faq-title">
-        <p class="section-kicker">05 / Questions we get asked</p>
+        <p class="section-kicker">03 / Questions we get asked</p>
         <h2 id="faq-title">Compliance, pricing, and honest answers.</h2>
         <dl class="faq-list">
           <dt>Can these receipts satisfy a SOC 2 or EU AI Act audit?</dt>
@@ -411,7 +445,7 @@
         <p class="machine-note">
           Full detail:
           <a
-            href="https://api.thisisatest.tech/SECURITY_LIMITATIONS.md"
+            href="https://api.agentmiddleware.dev/SECURITY_LIMITATIONS.md"
             target="_blank"
             rel="noopener noreferrer"
             >security limitations</a
@@ -424,12 +458,12 @@
       <section class="provenance-section" aria-labelledby="compare-cta-title">
         <div class="section provenance-layout">
           <div class="provenance-copy">
-            <p class="section-kicker">06 / Check it yourself</p>
+            <p class="section-kicker">04 / Check it yourself</p>
             <h2 id="compare-cta-title">Do not take the table on faith.</h2>
             <p>
               The left-column claims are executable; the rest are product facts
               you take on our word. Clone the public source repository and run
-              <code>make prove-trust-plane</code> without live API credentials.
+              <code>make -C gateway prove-trust-plane</code> without live API credentials.
               Verify a published receipt offline, without us, on the
               <a href="/proof/" data-analytics-event="proof_click" data-cta-id="compare-proof-inline">proof page</a>.
             </p>
@@ -442,7 +476,7 @@
               >
               ·
               <a
-                href="https://api.thisisatest.tech/DESIGN_PARTNER_GUIDE.md"
+                href="https://api.agentmiddleware.dev/DESIGN_PARTNER_GUIDE.md"
                 target="_blank"
                 rel="noopener noreferrer"
                 >Design partner guide (Preview)</a

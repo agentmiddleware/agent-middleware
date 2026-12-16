@@ -10,7 +10,7 @@ The hosted AMW service is proprietary and is not in this repository. Do not incl
 
 ## Response expectations
 
-AMW is maintained by a solo founder and is pre-revenue, so response times may vary. The maintainer aims to:
+AMW is maintained by a solo founder, so response times may vary. The maintainer aims to:
 
 - Acknowledge a report within 5 business days
 - Provide an initial assessment or request for more information within 10 business days

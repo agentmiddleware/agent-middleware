@@ -15,7 +15,7 @@ from decimal import Decimal
 from typing import Any, cast
 from urllib.parse import urlsplit
 
-from sqlalchemy import func, select, update as sa_update
+from sqlalchemy import and_, exists, func, not_, or_, select, update as sa_update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
@@ -36,6 +36,15 @@ from app.db.models import (
     ReceiptModel,
 )
 from app.services.forwarded_idempotency_key import validate_persisted_forwarded_key
+from app.services.intents import (
+    IntentError,
+    VerifiedIntent,
+    binding_matches,
+    check_binding,
+    execution_reference,
+    reserve_intent,
+    transition_intent,
+)
 from app.services.permits import (
     PermitService,
     PermitValidation,
@@ -43,6 +52,7 @@ from app.services.permits import (
     get_permit_service,
 )
 from app.services.signing_keys import canonical_json, sha256_hex
+from app.services.refund_reconciliation import UNSIGNED_RECEIPT_KEY
 
 logger = logging.getLogger(__name__)
 
@@ -71,7 +81,7 @@ DUPLICATE_GUARD_METRIC_SCOPES: dict[str, dict[str, Any]] = {
         "scope": "process_local",
         "durable": False,
         "reset_on": "process_restart",
-        "description": "Enforce-mode refusals counted by this API process only.",
+        "description": "Refusals in both enforcement modes counted by this API process only.",
     },
     "enforce_mode_denials_durable": {
         "scope": "durable",
@@ -191,6 +201,51 @@ _DISPATCH_RECONCILIATION_IDLE_SECONDS = max(
 )
 
 
+async def find_blocking_duplicate(
+    session: AsyncSession,
+    permit: PermitModel,
+    public_tool_id: str,
+    request_hash: str,
+    *,
+    pending_only: bool = False,
+) -> McpDispatchAttemptModel | None:
+    """Read the same candidate set for advisory preflight and atomic admission.
+
+    A prepared attempt can still run. An error returned before dispatch cannot
+    block an older effectful attempt in the same window.
+    """
+    from sqlmodel import col
+
+    window = permit.repeat_window_seconds
+    if window is None:
+        window = get_settings().MCP_UPSTREAM_DUPLICATE_WINDOW_SECONDS
+    attempt = McpDispatchAttemptModel
+    # Filter before selecting the latest row. A later success cannot hide
+    # an older unresolved send after a policy change or rolling upgrade.
+    states = (
+        DISPATCH_ACTIVE_STATES | {"delivery_uncertain", "response_rejected"}
+        if pending_only
+        else DISPATCH_ACTIVE_STATES | DISPATCH_TERMINAL_STATES
+    )
+    stmt = (
+        select(attempt)
+        .where(
+            col(attempt.permit_id) == permit.permit_id,
+            col(attempt.public_tool_id) == public_tool_id,
+            col(attempt.request_hash) == request_hash,
+            col(attempt.created_at) >= utc_now() - timedelta(seconds=window),
+            col(attempt.state).in_(states),
+            or_(
+                col(attempt.state) != "returned_error",
+                col(attempt.dispatched_at).is_not(None),
+            ),
+        )
+        .order_by(col(attempt.created_at).desc())
+        .limit(1)
+    )
+    return (await session.execute(stmt)).scalar_one_or_none()
+
+
 class DispatchAttemptError(RuntimeError):
     """Base error for invalid or conflicting dispatch persistence."""
 
@@ -209,6 +264,10 @@ class DispatchPrepareCommitUncertainError(DispatchAttemptConflictError):
 
 class DispatchClaimUnavailableError(DispatchAttemptConflictError):
     """The one-shot authority to send this invocation is already owned."""
+
+
+class DispatchIntentRejectedError(DispatchAttemptError):
+    """The intent check rolled back this claim. Fence the attempt before refunding."""
 
 
 class DispatchResultRejectedError(DispatchAttemptError):
@@ -304,6 +363,29 @@ def _unsupported_upstream_constraints(
     return unsupported
 
 
+def _reserved_single_use_tool(
+    permit: PermitModel,
+    attempt: McpDispatchAttemptModel,
+) -> str | None:
+    """Identify a proven atomic call slot after losing a prepare commit ACK."""
+    tool = attempt.public_tool_id
+    if not attempt.call_slot_reserved:
+        return None
+    count = _loads_dict(permit.tool_call_counts_json or "{}").get(tool)
+    if type(count) is not int or count != 1:
+        return None
+    if permit.action_contract_version == 1:
+        return tool
+    if (
+        permit.business_operation_id is not None
+        and permit.business_operation_id == attempt.business_operation_id
+        and permit.outcome_contract == attempt.outcome_contract
+        and _loads_dict(permit.max_calls_per_tool_json or "{}") == {tool: 1}
+    ):
+        return tool
+    return None
+
+
 def _assert_sha256(value: str) -> str:
     if len(value) != 64:
         raise DispatchAttemptError("dispatch_request_hash_invalid")
@@ -381,6 +463,66 @@ def _validated_terminal_result(
     return _bounded_result(
         result_payload,
         max_result_bytes=max_result_bytes,
+    )
+
+
+def _matching_operation_debit(*, linked_by_entry_id: bool) -> ColumnElement[bool]:
+    """SQL for the debit ``_find_operation_debit`` treats as still outstanding.
+
+    A linked attempt is loaded by ``ledger_entry_id``. An unlinked attempt is
+    loaded by wallet and operation key. Either way the row counts only when
+    it is a negative debit for this attempt. A non-debit or non-negative row
+    fails closed in the caller instead of being skipped, so it stays selectable.
+    """
+    predicates: list[ColumnElement[bool]] = [
+        cast(
+            ColumnElement[bool],
+            LedgerEntryModel.wallet_id == McpDispatchAttemptModel.wallet_id,
+        ),
+        cast(ColumnElement[bool], LedgerEntryModel.action == "debit"),
+        cast(
+            ColumnElement[bool],
+            LedgerEntryModel.operation_key
+            == McpDispatchAttemptModel.idempotency_record_id,
+        ),
+        cast(ColumnElement[bool], LedgerEntryModel.amount < 0),
+    ]
+    if linked_by_entry_id:
+        predicates.append(
+            cast(
+                ColumnElement[bool],
+                LedgerEntryModel.entry_id == McpDispatchAttemptModel.ledger_entry_id,
+            )
+        )
+    return cast(
+        ColumnElement[bool],
+        exists(select(cast(Any, LedgerEntryModel.entry_id)).where(*predicates)),
+    )
+
+
+def _releasable_budget_reservation() -> ColumnElement[bool]:
+    """Reservations the budget sweep can give back without cutting a live debit.
+
+    Matches the caller's skip: release when ``debit_refunded_at`` is set, or
+    when no valid operation debit exists. An unrefunded debit stays out of the
+    limited batch so it cannot starve a newer releasable reservation.
+    """
+    holds_unrefunded_debit = or_(
+        and_(
+            cast(Any, McpDispatchAttemptModel.ledger_entry_id).is_not(None),
+            _matching_operation_debit(linked_by_entry_id=True),
+        ),
+        and_(
+            cast(Any, McpDispatchAttemptModel.ledger_entry_id).is_(None),
+            _matching_operation_debit(linked_by_entry_id=False),
+        ),
+    )
+    return cast(
+        ColumnElement[bool],
+        or_(
+            cast(Any, McpDispatchAttemptModel.debit_refunded_at).is_not(None),
+            not_(holds_unrefunded_debit),
+        ),
     )
 
 
@@ -482,6 +624,9 @@ class McpDispatchAttemptService:
         request_hash: str,
         credits_authorized: Decimal,
     ) -> McpDispatchAttemptModel:
+        # This low-level legacy path cannot authorize an intent-bound tool.
+        if public_tool_id in get_settings().MCP_INTENT_POLICIES:
+            raise DispatchAttemptError("intent_required")
         request_hash = _assert_sha256(request_hash)
         upstream_origin = _assert_origin(upstream_origin)
         if (
@@ -671,6 +816,7 @@ class McpDispatchAttemptService:
         credits_authorized: Decimal,
         arguments: dict[str, Any] | None = None,
         permit_service: PermitService | None = None,
+        verified_intent: VerifiedIntent | None = None,
     ) -> tuple[PermitValidation, McpDispatchAttemptModel | None]:
         """Atomically reserve permit budget and establish ``prepared``.
 
@@ -768,6 +914,12 @@ class McpDispatchAttemptService:
                             request_hash=request_hash,
                             credits_authorized=credits_authorized,
                         )
+                        if not await binding_matches(
+                            session, existing, verified_intent
+                        ):
+                            raise DispatchPrepareCommitUncertainError(
+                                "dispatch_prepare_intent_invalid"
+                            )
                         if unsupported_constraints:
                             # A row created by an older worker may already hold a
                             # reservation. Do not turn that uncertain rollout
@@ -802,95 +954,23 @@ class McpDispatchAttemptService:
                         return validation, None
 
                     # Cross-key duplicate detection: check for prior attempts with the
-                    # same (permit_id, public_tool_id, request_hash) that are still
-                    # active or succeeded. This catches new-key retries with identical
-                    # arguments.
+                    # same (permit_id, public_tool_id, request_hash). Filter
+                    # unresolved attempts under the permit lock before reserving.
                     settings = get_settings()
                     duplicate_mode = settings.MCP_UPSTREAM_DUPLICATE_GUARD
                     if (
                         duplicate_mode != DuplicateGuardMode.OFF
                         and not permit.allow_identical_repeats
                     ):
-                        # Use permit-specific window if set, else global default
-                        window_seconds = (
-                            permit.repeat_window_seconds
-                            if permit.repeat_window_seconds is not None
-                            else settings.MCP_UPSTREAM_DUPLICATE_WINDOW_SECONDS
+                        blocking_prior = await find_blocking_duplicate(
+                            session,
+                            permit,
+                            public_tool_id,
+                            request_hash,
+                            pending_only=duplicate_mode
+                            == DuplicateGuardMode.PROTECT_PENDING,
                         )
-                        cutoff = utc_now() - timedelta(seconds=window_seconds)
-                        # States that could block a duplicate if the attempt was
-                        # effectful (actually dispatched). We check all matching attempts,
-                        # not just the newest, because an older effectful attempt should
-                        # block even if newer non-effectful attempts exist.
-                        blocking_states = {
-                            DISPATCH_PREPARED,
-                            *DISPATCH_SENT_STATES,
-                            *DISPATCH_TERMINAL_STATES,
-                        }
-                        priors = (
-                            (
-                                await session.execute(
-                                    select(McpDispatchAttemptModel)
-                                    .where(
-                                        cast(
-                                            ColumnElement[bool],
-                                            McpDispatchAttemptModel.permit_id
-                                            == permit_id,
-                                        ),
-                                        cast(
-                                            ColumnElement[bool],
-                                            McpDispatchAttemptModel.public_tool_id
-                                            == public_tool_id,
-                                        ),
-                                        cast(
-                                            ColumnElement[bool],
-                                            McpDispatchAttemptModel.request_hash
-                                            == request_hash,
-                                        ),
-                                        cast(
-                                            ColumnElement[bool],
-                                            McpDispatchAttemptModel.created_at
-                                            >= cutoff,
-                                        ),
-                                        cast(
-                                            ColumnElement[bool],
-                                            cast(
-                                                Any, McpDispatchAttemptModel.state
-                                            ).in_(blocking_states),
-                                        ),
-                                    )
-                                    .order_by(
-                                        cast(
-                                            Any, McpDispatchAttemptModel.created_at
-                                        ).desc()
-                                    )
-                                )
-                            )
-                            .scalars()
-                            .all()
-                        )
-
-                        # Check if ANY prior attempt in the window was effectful
-                        # (dispatched or terminal effectful state).
-                        blocking_prior = None
-                        blocks = False
-                        for prior in priors:
-                            # An attempt blocks if it's in an effectful state:
-                            # - prepared or dispatched/claimed (may still dispatch)
-                            # - succeeded or delivery_uncertain (known effectful)
-                            # - returned_error AFTER dispatch (was effectful)
-                            # Exclude returned_error that never dispatched (pre-dispatch failure).
-                            if (
-                                prior.state == "returned_error"
-                                and prior.dispatched_at is None
-                            ):
-                                continue  # Non-effectful, does not block
-                            # All other states in blocking_states are effectful
-                            blocking_prior = prior
-                            blocks = True
-                            break
-
-                        if blocks and blocking_prior is not None:
+                        if blocking_prior is not None:
                             msg = (
                                 f"Duplicate request detected: new idempotency key with "
                                 f"identical request hash (permit={permit_id}, "
@@ -901,7 +981,7 @@ class McpDispatchAttemptService:
                             if duplicate_mode == DuplicateGuardMode.LOG:
                                 logger.warning(f"{msg} - allowing in observe mode")
                                 _duplicate_guard_metrics["log_mode_blocks"] += 1
-                            else:  # DuplicateGuardMode.ENFORCE
+                            else:  # Both enforcement modes use the same zero-debit denial.
                                 logger.info(msg)
                                 _duplicate_guard_metrics["enforce_mode_blocks"] += 1
                                 return (
@@ -972,6 +1052,41 @@ class McpDispatchAttemptService:
                         updated_counts[public_tool_id] = new_tool_count
                         updated_counts_json = json.dumps(updated_counts)
                         call_slot_reserved = True
+
+                    attempt = McpDispatchAttemptModel(
+                        attempt_id=f"dsp-{uuid.uuid4().hex[:16]}",
+                        idempotency_record_id=idempotency_record_id,
+                        wallet_id=wallet_id,
+                        permit_id=permit_id,
+                        approval_id=approval_id,
+                        key_id=key_id,
+                        public_tool_id=public_tool_id,
+                        upstream_tool_name=upstream_tool_name,
+                        upstream_origin=upstream_origin,
+                        request_hash=request_hash,
+                        credits_authorized=credits_authorized,
+                        state=DISPATCH_PREPARED,
+                        call_slot_reserved=call_slot_reserved,
+                    )
+                    try:
+                        check_binding(
+                            verified_intent,
+                            attempt,
+                            arguments,
+                            permit.business_operation_id,
+                        )
+                    except IntentError as exc:
+                        return PermitValidation(False, exc.reason, permit), None
+                    if permit.business_operation_id is not None:
+                        from app.services.operation_binding import (
+                            OperationBindingError,
+                            bind_attempt,
+                        )
+
+                        try:
+                            bind_attempt(attempt, permit, arguments)
+                        except OperationBindingError as exc:
+                            return PermitValidation(False, exc.reason, permit), None
 
                     # Reserve with the same guarded UPDATE that
                     # PermitService.authorize_and_reserve() uses. The cap
@@ -1141,24 +1256,19 @@ class McpDispatchAttemptService:
                         return budget_denial
                     # Reflect the committed reservation on the returned model.
                     await session.refresh(permit)
-                    attempt = McpDispatchAttemptModel(
-                        attempt_id=f"dsp-{uuid.uuid4().hex[:16]}",
-                        idempotency_record_id=idempotency_record_id,
-                        wallet_id=wallet_id,
-                        permit_id=permit_id,
-                        approval_id=approval_id,
-                        key_id=key_id,
-                        public_tool_id=public_tool_id,
-                        upstream_tool_name=upstream_tool_name,
-                        upstream_origin=upstream_origin,
-                        request_hash=request_hash,
-                        credits_authorized=credits_authorized,
-                        state=DISPATCH_PREPARED,
-                        call_slot_reserved=call_slot_reserved,
-                    )
                     session.add(attempt)
                     await session.flush()
+                    if verified_intent is not None:
+                        await reserve_intent(
+                            session, attempt.attempt_id, verified_intent
+                        )
                 return validation, attempt
+        except IntentError as exc:
+            # A competing grant won or this grant expired. The entire transaction
+            # rolled back, including budget and slot. Reload the persisted permit.
+            async with factory() as denial_session:
+                current_permit = await denial_session.get(PermitModel, permit_id)
+                return PermitValidation(False, exc.reason, current_permit), None
         except DispatchAttemptError:
             raise
         except PermitWriteContendedError:
@@ -1196,6 +1306,12 @@ class McpDispatchAttemptService:
                             raise DispatchPrepareCommitUncertainError(
                                 "dispatch_prepare_commit_uncertain"
                             )
+                        if not await binding_matches(
+                            recovery_session, existing, verified_intent
+                        ):
+                            raise DispatchPrepareCommitUncertainError(
+                                "dispatch_prepare_intent_invalid"
+                            )
                         action_denial = await self._validate_action_owner(
                             session=recovery_session,
                             record=record,
@@ -1221,16 +1337,7 @@ class McpDispatchAttemptService:
                         )
                         if _unsupported_upstream_constraints(
                             permit,
-                            tool_name=(
-                                public_tool_id
-                                if permit.action_contract_version == 1
-                                and existing.call_slot_reserved
-                                and json.loads(
-                                    permit.tool_call_counts_json or "{}"
-                                ).get(public_tool_id)
-                                == 1
-                                else None
-                            ),
+                            tool_name=_reserved_single_use_tool(permit, existing),
                         ):
                             # A row created by an older worker may already hold a
                             # reservation the atomic path cannot re-validate.
@@ -1548,6 +1655,12 @@ class McpDispatchAttemptService:
                         raise DispatchAttemptConflictError(
                             "dispatch_budget_release_invalid"
                         )
+                    if attempt.intent_ref is not None:
+                        if attempt.approval_id is not None:
+                            raise DispatchClaimUnavailableError(
+                                "dispatch_intent_approval_retained"
+                            )
+                        await transition_intent(session, attempt, consume=False)
                     await session.delete(attempt)
                     await session.flush()
 
@@ -1675,6 +1788,12 @@ class McpDispatchAttemptService:
                         .execution_options(synchronize_session=False)
                     )
                     if cast(Any, claimed).rowcount == 1:
+                        try:
+                            await transition_intent(session, observed, consume=True)
+                        except IntentError as exc:
+                            # Roll back the claim. No sender may proceed if the
+                            # reservation is missing, expired or no longer trusted.
+                            raise DispatchIntentRejectedError(exc.reason) from exc
                         claim_written = True
                     await session.refresh(observed)
                     attempt = observed
@@ -1853,6 +1972,24 @@ class McpDispatchAttemptService:
                 await session.refresh(observed)
                 attempt = observed
                 if transitioned:
+                    if (
+                        attempt.intent_ref is not None
+                        and attempt.approval_id is None
+                        and attempt.ledger_entry_id is None
+                        and attempt.credits_charged == 0
+                        and operation_debit is None
+                    ):
+                        owner = await session.get(
+                            IdempotencyRecordModel,
+                            attempt.idempotency_record_id,
+                            with_for_update=True,
+                        )
+                        if (
+                            owner is not None
+                            and owner.ledger_entry_id is None
+                            and owner.endpoint != "/mcp/action/v1"
+                        ):
+                            await transition_intent(session, attempt, consume=False)
                     return attempt
                 if (
                     attempt.state in DISPATCH_SENT_STATES
@@ -2013,6 +2150,11 @@ class McpDispatchAttemptService:
                 now = utc_now()
                 attempt.state = state
                 attempt.result_json = result_json
+                if (
+                    attempt.intent_ref is not None
+                    or attempt.business_operation_id is not None
+                ):
+                    attempt.execution_ref = execution_reference(result_payload)
                 attempt.result_size_bytes = result_size_bytes
                 attempt.response_hash = response_hash
                 attempt.error_code = error_code
@@ -2162,6 +2304,29 @@ class McpDispatchAttemptService:
                             ColumnElement[bool],
                             cast(Any, ReceiptModel.receipt_id).is_(None),
                         ),
+                        # A pending refund recorded without a receipt ID
+                        # (RefundReconciliationService.create_pending) is
+                        # owned by sign_unsigned_pending and the operator
+                        # retry, exactly as a signed failed_unrefunded receipt
+                        # is: compensating it here as well could refund money
+                        # that the unsigned item still lists as owed. Only a
+                        # charged record with no receipt reference can be such
+                        # an item, so no other attempt is left out, whatever
+                        # text its stored response contains. Each test stands
+                        # alone so that a NULL response_json keeps the attempt
+                        # listed.
+                        or_(
+                            cast(Any, IdempotencyRecordModel.response_json).is_(None),
+                            cast(Any, IdempotencyRecordModel.response_reference).is_not(
+                                None
+                            ),
+                            cast(Any, IdempotencyRecordModel.ledger_entry_id).is_(None),
+                            not_(
+                                cast(
+                                    Any, IdempotencyRecordModel.response_json
+                                ).contains(f'"{UNSIGNED_RECEIPT_KEY}"', autoescape=True)
+                            ),
+                        ),
                     )
                     .order_by(
                         cast(ColumnElement[Any], McpDispatchAttemptModel.updated_at)
@@ -2246,18 +2411,7 @@ class McpDispatchAttemptService:
         idle_seconds: int = 300,
         limit: int = 100,
     ) -> list[McpDispatchAttemptModel]:
-        """Return terminal attempts whose dispatch reservation is still held.
-
-        This is a *candidate* query, not a safe-to-release list, and the
-        distinction is load-bearing: the rows it returns include charged
-        attempts whose debit was never refunded -- a `failed_unrefunded`
-        receipt, or a `_finalize_terminal` that just failed inside
-        `refund_charge`. Releasing one of those would decrement
-        `spent_credits` while the ledger debit still stands and let a later
-        invoke charge past `max_credits`. The caller
-        (`DispatchReconciliationService.reconcile`) is what gates each row on
-        proof the money came back or never left; do not call this and release
-        blindly.
+        """Return releasable terminal attempts whose reservation is still held.
 
         The live path absorbs a contended ``release_dispatch_budget_once``
         rather than propagating it, because propagating would skip the audit
@@ -2270,8 +2424,21 @@ class McpDispatchAttemptService:
         until the permit expired.
 
         Only ``returned_error`` is selected. It is the sole state with a
-        reservation to give back -- a succeeded dispatch *spent* its budget --
-        and it is the only state ``release_dispatch_budget_once`` accepts.
+        reservation to give back. A succeeded dispatch spent its budget, and
+        ``release_dispatch_budget_once`` accepts only ``returned_error``.
+
+        Releasable means the debit was already refunded, or no operation debit
+        exists because the call was refused before it was charged. Attempts
+        that still hold an unrefunded debit are excluded here, before
+        ``limit``. Taking the oldest ``limit`` rows first let a backlog of
+        those stuck attempts fill the batch, so a newer reservation that could
+        be released was never reached.
+
+        This is still not a license to release blindly. The caller rechecks
+        the debit: one can land after this snapshot, and a linked ledger row
+        that fails validation must fail closed rather than count as proof the
+        money never left. Releasing an unrefunded debit would decrement
+        ``spent_credits`` while the ledger debit still stands.
         """
         if idle_seconds < 0 or not 1 <= limit <= 500:
             raise DispatchAttemptError("dispatch_reconciliation_query_invalid")
@@ -2297,6 +2464,7 @@ class McpDispatchAttemptService:
                                 ColumnElement[bool],
                                 McpDispatchAttemptModel.updated_at < cutoff,
                             ),
+                            _releasable_budget_reservation(),
                         )
                         .order_by(
                             cast(

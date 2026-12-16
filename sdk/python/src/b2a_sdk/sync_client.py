@@ -19,8 +19,10 @@ from __future__ import annotations
 import asyncio
 from typing import Any, overload
 
+from .actions import ActionToolBinding
 from .errors import AgentMiddlewareError
 from .models import (
+    ActionPermitRequest,
     EvidenceBundle,
     InvocationResult,
     Permit,
@@ -113,6 +115,69 @@ class SyncAgentMiddlewareClient:
         """Create a signed permit using a caller-owned idempotency key."""
         return self._run(self._client.create_permit(request, idempotency_key=idempotency_key))
 
+    def create_action_permit(
+        self,
+        request: ActionPermitRequest,
+        *,
+        idempotency_key: str,
+    ) -> Permit:
+        """Request one action permit; live issuance remains frozen."""
+        return self._run(
+            self._client.create_action_permit(request, idempotency_key=idempotency_key)
+        )
+
+    def invoke_action(
+        self,
+        binding: ActionToolBinding,
+        arguments: dict[str, Any],
+        *,
+        wallet_id: str,
+        permit: Permit,
+        idempotency_key: str,
+    ) -> InvocationResult:
+        """Preflight the bound payload, then invoke the governed action."""
+        return self._run(
+            self._client.invoke_action(
+                binding,
+                arguments,
+                wallet_id=wallet_id,
+                permit=permit,
+                idempotency_key=idempotency_key,
+            )
+        )
+
+    def preflight_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        *,
+        wallet_id: str,
+        permit_id: str,
+        idempotency_key: str,
+        intent: str | None = None,
+        business_id: str | None = None,
+        include: list[str] | tuple[str, ...] | None = None,
+        exclude: list[str] | tuple[str, ...] | None = None,
+    ) -> dict[str, Any]:
+        """Preview a call with no reservation or dispatch."""
+        return self._run(
+            self._client.preflight_tool(
+                name,
+                arguments,
+                wallet_id=wallet_id,
+                permit_id=permit_id,
+                idempotency_key=idempotency_key,
+                intent=intent,
+                business_id=business_id,
+                include=include,
+                exclude=exclude,
+            )
+        )
+
+    def get_invocation_audit(self, receipt_id: str) -> dict[str, Any]:
+        """Read this credential's receipt, ledger and dispatch linkage checks."""
+        return self._run(self._client.get_invocation_audit(receipt_id))
+
     @overload
     def invoke_tool(
         self,
@@ -122,6 +187,7 @@ class SyncAgentMiddlewareClient:
         wallet_id: str,
         permit_id: str,
         idempotency_key: str,
+        intent: str | None = None,
     ) -> InvocationResult: ...
 
     @overload
@@ -133,6 +199,7 @@ class SyncAgentMiddlewareClient:
         wallet_id: str,
         permit_id: str,
         idempotency_key: str,
+        intent: str | None = None,
         business_id: str | None = None,
         include: list[str] | tuple[str, ...] | None = None,
         exclude: list[str] | tuple[str, ...] | None = None,
@@ -146,6 +213,7 @@ class SyncAgentMiddlewareClient:
         wallet_id: str,
         permit_id: str,
         idempotency_key: str,
+        intent: str | None = None,
         business_id: str | None = None,
         include: list[str] | tuple[str, ...] | None = None,
         exclude: list[str] | tuple[str, ...] | None = None,
@@ -158,6 +226,7 @@ class SyncAgentMiddlewareClient:
                 wallet_id=wallet_id,
                 permit_id=permit_id,
                 idempotency_key=idempotency_key,
+                intent=intent,
                 business_id=business_id,
                 include=include,
                 exclude=exclude,
@@ -171,6 +240,14 @@ class SyncAgentMiddlewareClient:
     def verify_receipt(self, receipt_id: str) -> ReceiptVerification:
         """Ask the trust plane to verify a receipt signature and linkage."""
         return self._run(self._client.verify_receipt(receipt_id))
+
+    def get_outcome(self, receipt_id: str, *, sequence: int | None = None) -> dict[str, Any]:
+        """Read the latest or a specified signed outcome revision."""
+        return self._run(self._client.get_outcome(receipt_id, sequence=sequence))
+
+    def submit_evidence(self, receipt_id: str, evidence: dict[str, Any]) -> dict[str, Any]:
+        """Submit provider evidence or an agent report for an existing receipt."""
+        return self._run(self._client.submit_evidence(receipt_id, evidence))
 
     def get_evidence(self, receipt_id: str) -> EvidenceBundle:
         """Fetch the buyer-facing verification bundle for a receipt."""
@@ -260,7 +337,8 @@ class Client:
         if key == "auto":
             raise ValueError("key must not be 'auto'; omit key to generate one")
         selected_key = self._client._validate_idempotency_key(
-            request_key(tool, args) if key is None else key
+            request_key(tool, args) if key is None else key,
+            reject_padding=True,
         )
         self.last_request_key = selected_key
 

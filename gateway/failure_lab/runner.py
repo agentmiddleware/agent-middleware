@@ -822,6 +822,17 @@ async def _execute(
             comparison = build_comparison(result)
             comparisons.append(comparison)
             _record_scenario_events(events, result, comparison, scenario_started)
+
+        # Only observe later progress after all original measurements are frozen.
+        for result in results:
+            if result.test_id == "T01":
+                from failure_lab.scenarios.t01_concurrent_identical_retry import (
+                    receipt_timing_note,
+                )
+
+                for entry in result.configurations:
+                    if entry.gateway is not None:
+                        notes.append(await receipt_timing_note(entry))
     finally:
         await close_db()
 

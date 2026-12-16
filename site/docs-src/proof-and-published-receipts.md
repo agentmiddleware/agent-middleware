@@ -25,6 +25,10 @@ python3 verify_receipt.py \
   --expect-issuer https://api.thisisatest.tech
 ```
 
+Keep `https://api.thisisatest.tech` in `--expect-issuer` for this historical sample. That issuer matches the published Receipt and key snapshot.
+
+Send live API requests to `https://api.agentmiddleware.dev`. Configure the expected issuer separately using the identity agreed with the operator through a trusted channel. The API hostname can change while the issuer stays the same.
+
 The verifier makes no network request. Exit 0 means the Receipt matches the supplied key snapshot. Exit 1 means verification rejected it; exit 2 means the verifier could not determine a result. The command does not independently authenticate who supplied the snapshot. Pin the key through a trusted channel before relying on issuer identity.
 
 The signature covers hashes of the request and tool response, not the response body or the correctness of the tool output. It does not prove that an upstream effect occurred. Read [Receipts](/docs/receipts/) and [Security limitations](/docs/security-limitations/).

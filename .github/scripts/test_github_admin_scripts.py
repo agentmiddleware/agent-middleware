@@ -276,9 +276,11 @@ def test_gh_api_reads_http_status_from_cli_error():
     response = SimpleNamespace(
         returncode=1, stderr="HTTP 403: plan unavailable", stdout=""
     )
-    with patch.object(settings.subprocess, "run", return_value=response):
-        with pytest.raises(settings.GhError) as error:
-            settings.gh_api("GET", "path")
+    with (
+        patch.object(settings.subprocess, "run", return_value=response),
+        pytest.raises(settings.GhError) as error,
+    ):
+        settings.gh_api("GET", "path")
     assert error.value.status == 403
 
 

@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import multiprocessing
 import os
+import re
 from collections.abc import Iterator
 from typing import Any
 from urllib.parse import parse_qs
@@ -46,6 +48,12 @@ class FakeStripe:
         form = {k: v[0] for k, v in parse_qs(request.content.decode()).items()}
         if request.method == "POST" and request.url.path == "/v1/payment_intents":
             assert form["amount"] == "100" and form["currency"] == "usd"
+            assert form["payment_method"] == "pm_card_visa"
+            assert form["confirm"] == "true" and form["off_session"] == "true"
+            assert (
+                "payment_method_types[]" not in form
+                and "payment_method_types" not in form
+            )
             return httpx.Response(
                 200,
                 json={
@@ -54,12 +62,26 @@ class FakeStripe:
                     "status": "succeeded",
                 },
             )
+        if (
+            request.method == "GET"
+            and request.url.path == "/v1/payment_intents/pi_offline_test"
+        ):
+            return httpx.Response(
+                200, json={"id": "pi_offline_test", "livemode": False}
+            )
         if request.method == "POST" and request.url.path == "/v1/refunds":
+            metadata = {}
+            if "metadata[business_operation_id]" in form:
+                metadata["business_operation_id"] = form.pop(
+                    "metadata[business_operation_id]"
+                )
+                metadata["amw_invocation_id"] = form.pop("metadata[amw_invocation_id]")
             assert form == {"payment_intent": "pi_offline_test", "amount": "100"}
             idem = request.headers["Idempotency-Key"]
             if idem not in self.refunds_by_idempotency_key:
                 refund = {
-                    "id": f"re_offline_{len(self.refunds) + 1}",
+                    "id": f"re_offline{len(self.refunds) + 1}",
+                    "metadata": metadata,
                     "amount": 100,
                     "currency": "usd",
                     "status": "succeeded",
@@ -117,12 +139,28 @@ def test_retry_returns_same_receipt_one_debit_and_skips_stripe(
     monkeypatch.setattr(example, "stripe_transport", httpx.MockTransport(fake.handler))
     original_run = example.run
     captured: dict[str, example.RetryEvidence] = {}
+    forwarded_keys: list[str] = []
+    original_refund = example.StripeRefundServer.refund
+
+    async def recording_refund(
+        self: example.StripeRefundServer,
+        payment_intent: str,
+        amount: int,
+        currency: str,
+        ctx: Any,
+    ) -> dict[str, Any]:
+        metadata = ctx.request_context.meta.model_dump(
+            mode="json", by_alias=True, exclude_none=True
+        )
+        forwarded_keys.append(metadata[example.IDEMPOTENCY_META_KEY])
+        return await original_refund(self, payment_intent, amount, currency, ctx)
 
     async def recording_run(*args: Any, **kwargs: Any) -> example.RetryEvidence:
         captured["evidence"] = await original_run(*args, **kwargs)
         return captured["evidence"]
 
     monkeypatch.setattr(example, "run", recording_run)
+    monkeypatch.setattr(example.StripeRefundServer, "refund", recording_refund)
     caplog.set_level(logging.DEBUG)
 
     exit_code = example.main({"STRIPE_SECRET_KEY": TEST_KEY})
@@ -144,8 +182,11 @@ def test_retry_returns_same_receipt_one_debit_and_skips_stripe(
     assert len(fake.refunds) == 1
     assert evidence.stripe_refunds_before == 0
     assert evidence.stripe_refunds_after == 1
+    assert len(forwarded_keys) == 1
+    assert re.fullmatch(r"fwd1-[0-9a-f]{64}", forwarded_keys[0])
+    assert forwarded_keys[0] != evidence.idempotency_key
     assert fake.refund_posts[0].headers["Idempotency-Key"] == (
-        f"amw-refund-{evidence.idempotency_key}"
+        f"amw-refund-{forwarded_keys[0]}"
     )
     # Tool 1 (partner.echo) still routes through the gateway.
     assert evidence.echo_receipt_id
@@ -253,6 +294,9 @@ def test_stripe_refund_server_repr_hides_the_key() -> None:
     [
         pytest.param("sk_live_" + "x" * 24, id="secret-live"),
         pytest.param("rk_live_" + "x" * 24, id="restricted-live"),
+        pytest.param("rkcs_live_" + "x" * 24, id="claimable-live"),
+        pytest.param("rkcs_test_", id="claimable-empty"),
+        pytest.param("rkcs_test_x x", id="claimable-whitespace"),
         pytest.param("pk_test_" + "x" * 24, id="publishable-test"),
         pytest.param("sk_" + "x" * 24, id="no-mode"),
         pytest.param("", id="empty"),
@@ -284,7 +328,7 @@ def test_refuses_anything_but_a_test_mode_key(
         assert key not in err
 
 
-@pytest.mark.parametrize("prefix", ["sk_test_", "rk_test_"])
+@pytest.mark.parametrize("prefix", ["sk_test_", "rk_test_", "rkcs_test_"])
 def test_accepts_test_mode_secret_and_restricted_keys(prefix: str) -> None:
     key = prefix + "x" * 24
     assert example.require_test_key({"STRIPE_SECRET_KEY": key}) == key
@@ -315,3 +359,37 @@ def test_upstream_env_maps_to_tool_two() -> None:
     assert refund.tool == "stripe.refund.test"
     assert refund.url == "http://localhost:9200/mcp"
     assert refund.host == "localhost:9200"
+
+
+def _exercise_observation(mode: str) -> None:
+    # Run the CLI in a fresh process for its isolated gateway settings, random
+    # signing key and temporary database. No API key is read from the host.
+    fake = FakeStripe()
+    example.stripe_transport = httpx.MockTransport(fake.handler)
+    code = example.main(
+        {"STRIPE_SECRET_KEY": TEST_KEY, "AMW_STRIPE_OUTCOME_PROOF": mode}
+    )
+    assert code == 0
+    assert len(fake.refund_posts) == len(fake.refunds) == 1
+    marker = fake.refunds[0]["metadata"]
+    assert marker["business_operation_id"].startswith("refund-")
+    assert marker["amw_invocation_id"]
+    assert (
+        sum(r.url.path == "/v1/refunds" and r.method == "GET" for r in fake.requests)
+        == 3
+    )
+
+
+@pytest.mark.parametrize("mode", ["success", "drop"])
+def test_outcome_probe_after_dispatched_refund(mode: str) -> None:
+    child = multiprocessing.get_context("spawn").Process(
+        target=_exercise_observation, args=(mode,)
+    )
+    child.start()
+    try:
+        child.join(timeout=60)
+        assert child.exitcode == 0
+    finally:
+        if child.is_alive():
+            child.terminate()
+            child.join()

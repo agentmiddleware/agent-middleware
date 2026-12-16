@@ -13,9 +13,14 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: release-python
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
@@ -38,10 +43,27 @@ jobs:
       - name: Check distributions
         working-directory: sdk/python
         run: python -m twine check dist/*
+      - name: Verify installed wheel and receipt handling
+        run: |
+          wheel=(sdk/python/dist/*.whl)
+          python -m pip install "${wheel[0]}[verify,mcp]" pytest==9.2.0 pytest-asyncio
+          python -I -c 'import amw, b2a_sdk, importlib.metadata as md; assert amw.__version__ == b2a_sdk.__version__ == md.version("amw-sdk")'
+          python -I -m pytest -q sdk/python/tests/test_call.py sdk/python/tests/test_trust_client.py sdk/python/tests/test_spec_vectors.py
+      - name: Install and test the source distribution in a fresh environment
+        run: |
+          extracted="$(mktemp -d)"
+          archive=(sdk/python/dist/amw_sdk-*.tar.gz)
+          python -m venv "$extracted/venv"
+          python_bin="$extracted/venv/bin/python"
+          "$python_bin" -m pip install "${archive[0]}[verify,mcp]" pytest==9.2.0 pytest-asyncio
+          tar -xzf "${archive[0]}" -C "$extracted"
+          cd "$extracted"/amw_sdk-*/
+          "$python_bin" -I -m pytest -q tests
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: python-distributions
           path: sdk/python/dist/*
+          retention-days: 7
 
   publish:
     needs: build

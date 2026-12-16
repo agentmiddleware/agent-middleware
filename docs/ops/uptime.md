@@ -1,0 +1,158 @@
+# AMW API Uptime Monitoring
+
+## Overview
+
+GitHub Actions requests a production API check every five minutes. It also
+checks on pushes to `main` and on manual dispatch. Scheduled runs can be
+delayed or missed. Use the optional VM probe below to collect samples
+independently of GitHub.
+
+## What is Checked
+
+The uptime check performs the following validations:
+
+1. **Health Endpoint** (`https://api.agentmiddleware.dev/health`)
+   - HTTP 200 response
+   - Body is exactly one JSON object
+   - JSON `status` field equals `"healthy"`
+
+2. **Dependencies Endpoint** (`https://api.agentmiddleware.dev/health/dependencies`)
+   - HTTP 200 response
+   - Body is exactly one JSON object
+   - JSON `status` field equals `"healthy"`
+   - JSON `runtime_degradation.degraded` field is `false`
+
+3. **TLS Certificate**
+   - Certificate is valid and not expired
+   - Fails if expiry is within 7 days
+   - Warns if expiry is within 21 days
+
+Each HTTP request is configured with:
+- 10-second timeout per attempt
+- 1 retry after 20 seconds when an attempt fails (2 attempts total)
+- an attempt passes only when curl exits 0, the HTTP status is 200, the body is exactly one JSON object, and the JSON field checks pass
+- multi-value bodies, arrays, scalars, empty input, and truncated or invalid JSON fail the attempt
+- each attempt checked on its own response, so a failed body is discarded before the retry
+
+## Service Level Objective (SLO)
+
+**Target Availability:** 99.5% over a rolling 30-day window
+
+This translates to an **error budget** of approximately **3 hours 36 minutes** per 30-day period.
+
+Classify each completed GitHub run as follows.
+- **Success:** All checks pass (both endpoints return healthy, non-degraded responses, and TLS is valid)
+- **Failure:** Any check fails (curl error, non-200 HTTP status, invalid JSON, a body that is not exactly one JSON object, unhealthy status, degraded runtime, or TLS issues)
+
+## Schedule coverage
+
+After the probes, each GitHub run reports the previous scheduled start time,
+the longest interval and the number of intervals lasting at least 15 minutes.
+The report reads up to 100 scheduled runs. Prior starts count only completed
+first attempts that succeeded or failed, even if some probes were skipped.
+For a scheduled first attempt, the interval ends when the run starts. If
+that timestamp is missing, coverage is unknown. Manual checks, pushes,
+reruns and the standalone CLI measure age at report time.
+
+A warning appears if the interval is **at least 15 minutes** or
+history is unavailable. Check the independent timer and its separate
+11-minute heartbeat. Service health between samples is unknown. Coverage
+warnings leave the probe verdict unchanged. GitHub failure notifications
+depend on account settings. GitHub cannot alert during complete workflow
+silence.
+
+To check the schedule from a checkout, use Node 22 and an authenticated
+GitHub CLI with Actions read access. This command reads history without
+contacting the AMW API. It exits nonzero for stale or unknown coverage.
+
+```sh
+node scripts/ci/uptime-cadence.mjs --check
+```
+
+## Running the Check Manually
+
+You can trigger the uptime check on demand:
+
+1. Go to [Actions → AMW API Uptime Check](https://github.com/agentmiddleware/agent-middleware/actions/workflows/uptime-api.yml)
+2. Click "Run workflow"
+3. Select the branch (typically `main`)
+4. Click "Run workflow"
+
+When the run finishes, inspect the workflow run summary.
+
+## Interpreting Results
+
+- **Latency:** Reported for each endpoint in the step summary, for the attempt that decided the check
+- **HTTP Status:** Included in error messages if non-200
+- **Response Body:** A snippet is included in error messages for debugging
+- **TLS Days:** Number of days until certificate expiry
+
+## Independent VM probe
+
+The optional [probe](../../scripts/ops/uptime_probe.py) uses Python 3.11 or newer
+and requires no packages or API key. It checks both paths on
+`api.agentmiddleware.dev` and the compatibility host `api.thisisatest.tech`.
+Each host has a separate result. Normal TLS validation applies. GitHub still
+checks advance certificate expiry. The probe rejects redirects, incomplete
+responses, bodies over 64 KiB, duplicate JSON keys and nonstandard constants.
+After the first round it waits 20 seconds and retries failed URLs once.
+The socket timeout is 10 seconds. The service caps the entire run at 180 seconds.
+
+### Test and install
+
+Use a Linux VM outside the API hosting environment. From the repository root
+run these checks first. Only the second command contacts the public API.
+
+```sh
+python3 -m unittest discover -s scripts/ops -v
+python3 -I scripts/ops/uptime_probe.py
+```
+
+Expect four successful endpoint results and a final `complete` event with
+status 0. With approval, install the system units on the monitoring VM.
+Check that `/usr/bin/python3` meets the version requirement. The service
+runs as a dynamic user. Inside the service namespace the state directory
+is `/var/lib/amw-uptime`. On the host, read the private backing directory
+as root. Keep its permissions restricted.
+
+```sh
+sudo install -Dm644 scripts/ops/uptime_probe.py /opt/amw-uptime/uptime_probe.py
+sudo install -m644 scripts/ops/amw-uptime.service scripts/ops/amw-uptime.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now amw-uptime.timer
+sudo systemctl start amw-uptime.service
+systemctl list-timers amw-uptime.timer
+sudo journalctl -u amw-uptime.service -n 20 --no-pager
+sudo /usr/bin/python3 -I /opt/amw-uptime/uptime_probe.py --check-heartbeat /var/lib/private/amw-uptime/last
+```
+
+### Alerts and gaps
+
+Forward the JSON journal records to the approved monitoring system. They
+contain timestamps in Unix seconds, endpoint, attempt, outcome and latency,
+without response bodies. Alert on a failed service or final status 1 after
+retry. A recent heartbeat returns the last completed probe's exit status.
+Status 2 indicates missing, invalid, stale (over 11 minutes) or unwritable
+state. The next run logs `heartbeat_gap` when a prior heartbeat is stale.
+The timer alone sends no alerts.
+
+Configure a separate observer to alert if no `complete` event arrives for
+11 minutes, including when the VM itself stops. Verify the route with the
+observer's test notification and a controlled pause of the timer on a test
+VM. Restart the timer and verify the recovery notification. Confirm two
+successive scheduled samples before relying on coverage.
+
+For a rolling 30-day period there are 8,640 expected five-minute UTC slots.
+Count distinct slots with a completed result per monitor and report missing
+slots separately. Retries and manual reruns cannot fill earlier gaps. Keep
+the canonical API and compatibility host separate when reporting availability.
+A passing sample rate alone cannot establish the 99.5% target during gaps.
+
+### Rollback
+
+Disable the independent alert rule, then stop the timer and service with
+`sudo systemctl disable --now amw-uptime.timer` and
+`sudo systemctl stop amw-uptime.service`. Restore the previous files or
+remove only the three files installed above, run
+`sudo systemctl daemon-reload` and check the timer list. Retain the journal
+for incident review. The GitHub workflow remains independent.

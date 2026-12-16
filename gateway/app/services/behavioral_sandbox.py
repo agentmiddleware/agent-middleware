@@ -45,25 +45,30 @@ logger = logging.getLogger(__name__)
 
 
 class _PinnedOutboundTransport(httpx.AsyncBaseTransport):
-    """Connect to one validated address while keeping Host header and TLS SNI.
+    """Connect to validated addresses while keeping Host header and TLS SNI.
 
     Mirrors the upstream MCP ``_PinnedAsyncTransport`` approach, but for
     agent-supplied sandbox URLs that vary per request: the caller validates
-    once via ``pin_outbound_url`` and hands the pinned address here, so the
-    connection can only reach the IP that passed validation. Resolving the
+    once via ``pin_outbound_url`` and hands every pinned address here, so
+    the connection can only reach IPs that passed validation. Resolving the
     hostname again at connect time would reopen DNS rebinding (a second
     lookup can return a private address after validation saw a public one).
+    When several pins are supplied (for example ``localhost`` resolving to
+    ``::1`` then ``127.0.0.1``), connect failures fall through to the next
+    pin without a fresh DNS lookup.
     """
 
     def __init__(
         self,
         *,
         server_name: str,
-        pinned_address: str,
+        pinned_addresses: tuple[str, ...],
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
+        if not pinned_addresses:
+            raise ValueError("pinned_addresses must be non-empty")
         self._server_name = server_name
-        self._pinned_address = pinned_address
+        self._pinned_addresses = pinned_addresses
         self._transport = transport or httpx.AsyncHTTPTransport(
             verify=True,
             retries=0,
@@ -73,14 +78,22 @@ class _PinnedOutboundTransport(httpx.AsyncBaseTransport):
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         extensions = dict(request.extensions)
         extensions["sni_hostname"] = self._server_name
-        pinned_request = httpx.Request(
-            request.method,
-            request.url.copy_with(host=self._pinned_address),
-            headers=request.headers,
-            stream=request.stream,
-            extensions=extensions,
-        )
-        return await self._transport.handle_async_request(pinned_request)
+        last_error: Exception | None = None
+        for pinned_address in self._pinned_addresses:
+            pinned_request = httpx.Request(
+                request.method,
+                request.url.copy_with(host=pinned_address),
+                headers=request.headers,
+                stream=request.stream,
+                extensions=extensions,
+            )
+            try:
+                return await self._transport.handle_async_request(pinned_request)
+            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                last_error = exc
+                continue
+        assert last_error is not None
+        raise last_error
 
     async def aclose(self) -> None:
         await self._transport.aclose()
@@ -675,7 +688,7 @@ print(json.dumps(result))
                 "success": False,
                 "error": "network_access is disabled for this environment",
             }
-        block_reason, pinned_address = await pin_outbound_url(url)
+        block_reason, pinned_addresses = await pin_outbound_url(url)
         if block_reason:
             return {
                 "success": False,
@@ -684,7 +697,7 @@ print(json.dumps(result))
         # Fail closed: never dial the original URL without a validated pin.
         # An unpinned AsyncClient would resolve the hostname again (DNS
         # rebinding) and is the path CodeQL flags as py/full-ssrf.
-        if pinned_address is None:
+        if not pinned_addresses:
             return {
                 "success": False,
                 "error": f"request blocked (missing_pinned_address): {url}",
@@ -692,12 +705,12 @@ print(json.dumps(result))
 
         try:
             server_name = (urlsplit(url).hostname or "").strip("[]").rstrip(".").lower()
-            # Connect to the IP that passed validation instead of resolving
+            # Connect only to IPs that passed validation instead of resolving
             # the hostname a second time: a fresh lookup here could return a
             # private address after validation saw a public one (DNS rebinding).
             pinned_transport = _PinnedOutboundTransport(
                 server_name=server_name,
-                pinned_address=pinned_address,
+                pinned_addresses=pinned_addresses,
                 transport=transport,
             )
             async with httpx.AsyncClient(

@@ -97,10 +97,9 @@ class TestSandboxHttpProxySsrf:
     ):
         """Fail closed when validation returns no pin (SEL-825 gap).
 
-        ``pin_outbound_url`` can return ``(None, None)`` when private targets
-        are allowed for local mocks. The proxy must not call ``stream`` without
-        a pinned address: that path is an SSRF sink (and skips the injected
-        transport, so a MockTransport alone cannot observe it).
+        ``pin_outbound_url`` returning no pins must not call ``stream``: that
+        path is an SSRF sink (and skips the injected transport, so a
+        MockTransport alone cannot observe it).
         """
         monkeypatch.setattr(
             "app.services.behavioral_sandbox.pin_outbound_url",

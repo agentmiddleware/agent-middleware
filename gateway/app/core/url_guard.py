@@ -18,14 +18,15 @@ address. This matches the upstream MCP URL guard. Tests that exercise
 public hostnames pin ``_resolve_host`` instead of relying on live DNS.
 
 ``pin_outbound_url`` goes one step further and returns the validated IP
-address to connect to alongside the verdict. Hostname validation resolves
-DNS exactly once, so callers that connect to the returned pinned address
+addresses to connect to alongside the verdict. Hostname validation resolves
+DNS exactly once, so callers that connect only to those pinned addresses
 (rather than resolving the hostname again) are not exposed to DNS
-rebinding between validation and connection: the IP that passed validation
-is the one connected to. This mirrors the upstream MCP pinned transport.
-Callers that cannot control connection DNS (a headless browser) must still
-revalidate immediately before use. Either way this guard is a pre-flight
-check, not a substitute for network-level egress policy.
+rebinding between validation and connection: every IP that passed
+validation may be dialed, in order, without a fresh lookup. This mirrors
+the upstream MCP pinned transport. Callers that cannot control connection
+DNS (a headless browser) must still revalidate immediately before use.
+Either way this guard is a pre-flight check, not a substitute for
+network-level egress policy.
 
 Setting ``ALLOW_PRIVATE_NETWORK_TARGETS=true`` (local development against
 mock servers) skips only the private-address refusal; the URL is still
@@ -226,21 +227,24 @@ async def pin_outbound_url(
     url: str,
     *,
     resolver: Callable[[str], Awaitable[Sequence[str]]] | None = None,
-) -> tuple[str | None, str | None]:
-    """Validate an outbound URL and return the IP address to connect to.
+) -> tuple[str | None, tuple[str, ...] | None]:
+    """Validate an outbound URL and return the IP addresses to connect to.
 
-    Returns ``(block_reason, pinned_address)``. When the URL is safe,
-    ``block_reason`` is None and ``pinned_address`` is the IP that passed
-    validation: the literal itself for literal hosts, or the first resolved
-    address for hostnames. Hostnames are resolved exactly once and every
-    resolved address must be globally routable, so connecting to the pinned
-    address (instead of resolving again) closes DNS rebinding between
-    validation and connection. When the URL is blocked, the pinned address
-    is None. When ``ALLOW_PRIVATE_NETWORK_TARGETS`` is set, private
-    addresses are still pinned (callers must never dial an unvalidated
-    hostname); only the private-address refusal is skipped so local mock
-    servers stay reachable. The optional ``resolver`` override exists for
-    tests.
+    Returns ``(block_reason, pinned_addresses)``. When the URL is safe,
+    ``block_reason`` is None and ``pinned_addresses`` is a non-empty tuple
+    of IPs that passed validation: the literal itself for literal hosts, or
+    every resolved address for hostnames (resolver order preserved).
+    Hostnames are resolved exactly once and every resolved address must be
+    globally routable, so connecting only to those pins (instead of
+    resolving again) closes DNS rebinding between validation and
+    connection. Callers may try pins in order on connect failure without a
+    fresh lookup (needed when ``localhost`` resolves to ``::1`` then
+    ``127.0.0.1`` and the listener is IPv4-only). When the URL is blocked,
+    ``pinned_addresses`` is None. When ``ALLOW_PRIVATE_NETWORK_TARGETS`` is
+    set, private addresses are still pinned (callers must never dial an
+    unvalidated hostname); only the private-address refusal is skipped so
+    local mock servers stay reachable. The optional ``resolver`` override
+    exists for tests.
     """
     try:
         parts = urlsplit(url)
@@ -280,13 +284,13 @@ async def pin_outbound_url(
         if literal is not None:
             if not allow_private and address_is_blocked(literal):
                 return "private_address_blocked", None
-            return None, str(literal)
+            return None, (str(literal),)
         # Reject ambiguous numeric hosts that could be interpreted by a
         # client but could not be decoded safely here.
         if is_ambiguous_ipv4_literal(host):
             return "private_address_blocked", None
     else:
-        return None, host
+        return None, (host,)
 
     # A hostname, not a literal address: resolve it once and require every
     # resolved address to be globally routable (unless private targets are
@@ -304,7 +308,7 @@ async def pin_outbound_url(
             if _address_blocked(address):
                 return "private_address_blocked", None
 
-    return None, addresses[0]
+    return None, addresses
 
 
 async def check_outbound_url(url: str) -> str | None:

@@ -87,7 +87,7 @@ class _RecordingPage:
 
 class TestPinOutboundUrl:
     @pytest.mark.anyio
-    async def test_pin_returns_first_validated_address(self):
+    async def test_pin_returns_all_validated_addresses(self):
         async def resolver(_host):
             return (_PUBLIC, "93.184.216.35")
 
@@ -95,7 +95,7 @@ class TestPinOutboundUrl:
             "https://example.com/data", resolver=resolver
         )
         assert reason is None
-        assert pinned == _PUBLIC
+        assert pinned == (_PUBLIC, "93.184.216.35")
 
     @pytest.mark.anyio
     async def test_pin_blocks_private_resolution(self):
@@ -112,7 +112,7 @@ class TestPinOutboundUrl:
     async def test_pin_returns_literal_for_literal_host(self):
         reason, pinned = await pin_outbound_url("https://93.184.216.34/data")
         assert reason is None
-        assert pinned == _PUBLIC
+        assert pinned == (_PUBLIC,)
 
     @pytest.mark.anyio
     async def test_check_outbound_url_still_reports_verdict_only(self, monkeypatch):
@@ -134,13 +134,18 @@ class TestPrivateTargetsAllowed:
 
         reason, pinned = await pin_outbound_url("http://127.0.0.1:9/mock")
         assert reason is None
-        assert pinned == "127.0.0.1"
+        assert pinned == ("127.0.0.1",)
 
     @pytest.mark.anyio
-    async def test_sandbox_reaches_local_mock_server_with_a_pin(
+    async def test_sandbox_reaches_local_mock_server_via_localhost(
         self, engine, monkeypatch
     ):
-        """Private allowlist still pins: a real localhost server answers."""
+        """Hostname localhost still works when the first pin is IPv6-only.
+
+        ``localhost`` often resolves to ``::1`` then ``127.0.0.1``. An
+        IPv4-only mock must stay reachable by falling through validated pins
+        without resolving the name again.
+        """
         import threading
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -152,13 +157,17 @@ class TestPrivateTargetsAllowed:
             def log_message(self, *args):
                 pass
 
+        async def resolver(_host):
+            return ("::1", "127.0.0.1")
+
         monkeypatch.setattr(get_settings(), "ALLOW_PRIVATE_NETWORK_TARGETS", True)
+        monkeypatch.setattr(url_guard, "_default_resolver", resolver)
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             result = await engine._execute_http_proxy(
                 "http_get",
-                {"url": f"http://127.0.0.1:{server.server_address[1]}/mock"},
+                {"url": f"http://localhost:{server.server_address[1]}/mock"},
                 False,
                 5,
                 network_access=True,

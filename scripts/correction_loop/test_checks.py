@@ -274,6 +274,14 @@ class RouterImportTests(TreeCase):
             ],
         )
 
+    def test_a_relative_import_with_more_dots_than_packages_is_left_alone(self) -> None:
+        # Three dots from app.services leave app, and Python refuses the import.
+        self.write(
+            "gateway/app/services/demo.py",
+            "from ...routers import mcp\nfrom ....routers import mcp\n",
+        )
+        self.assertEqual(self.found(), [])
+
     def test_reads_import_statements_and_not_calls(self) -> None:
         # The README names calls as a limit. No commit on main imports a router
         # through one.
@@ -346,6 +354,23 @@ class RouterImportTests(TreeCase):
         self.write("sdk/python/src/amw/client.py", "from app.routers import mcp\n")
         self.write("gateway/app/routers.md", "from app.routers import mcp\n")
         self.assertEqual(self.found(), [])
+
+    def test_a_file_is_read_in_the_encoding_python_reads_it_in(self) -> None:
+        path = "gateway/app/services/demo.py"
+        statement = b"from app.routers import mcp\n"
+        sources = {
+            "declared": b"# coding: latin-1\nlabel = 'caf\xe9'\n" + statement,
+            "byte order mark": b"\xef\xbb\xbf" + statement,
+        }
+        for name, source in sources.items():
+            with self.subTest(name):
+                compile(source, path, "exec")
+                self.write(path, "")
+                (self.root / path).write_bytes(source)
+                line = source.count(b"\n")
+                self.assertEqual(
+                    self.found(), [(path, line, "from app.routers import ...")]
+                )
 
     def test_a_file_python_cannot_parse_is_skipped(self) -> None:
         self.write("gateway/app/services/broken.py", "from app.routers import (\n")

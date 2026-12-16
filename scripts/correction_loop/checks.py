@@ -474,7 +474,9 @@ def is_test_module(path: str) -> bool:
     )
 
 
-def imported_router_modules(source: str, path: str) -> Iterable[tuple[int, int, str]]:
+def imported_router_modules(
+    source: str | bytes, path: str
+) -> Iterable[tuple[int, int, str]]:
     """Yield each `import` and `from ... import` of `app.routers` in a gateway module."""
     try:
         tree = ast.parse(source)
@@ -519,10 +521,12 @@ def scan_router_imports(root: Path, files: list[str]) -> list[Finding]:
             or is_test_module(path)
         ):
             continue
-        text = read_text(root, path)
-        if text is None:
+        try:
+            # Bytes, so that Python reads the encoding the file declares.
+            source = (root / path).read_bytes()
+        except OSError:
             continue
-        for line, col, what in imported_router_modules(text, path):
+        for line, col, what in imported_router_modules(source, path):
             findings.append(Finding("AMW006", path, line, col + 1, what))
     return findings
 

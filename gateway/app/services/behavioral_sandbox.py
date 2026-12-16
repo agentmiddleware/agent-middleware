@@ -20,6 +20,7 @@ import logging
 import resource
 import sys
 import tempfile
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -55,7 +56,8 @@ class _PinnedOutboundTransport(httpx.AsyncBaseTransport):
     lookup can return a private address after validation saw a public one).
     When several pins are supplied (for example ``localhost`` resolving to
     ``::1`` then ``127.0.0.1``), connect failures fall through to the next
-    pin without a fresh DNS lookup.
+    pin without a fresh DNS lookup. All attempts share one deadline so a
+    multi-address host cannot stack a full client timeout per pin.
     """
 
     def __init__(
@@ -63,12 +65,14 @@ class _PinnedOutboundTransport(httpx.AsyncBaseTransport):
         *,
         server_name: str,
         pinned_addresses: tuple[str, ...],
+        deadline: float,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         if not pinned_addresses:
             raise ValueError("pinned_addresses must be non-empty")
         self._server_name = server_name
         self._pinned_addresses = pinned_addresses
+        self._deadline = deadline
         self._transport = transport or httpx.AsyncHTTPTransport(
             verify=True,
             retries=0,
@@ -80,6 +84,9 @@ class _PinnedOutboundTransport(httpx.AsyncBaseTransport):
         extensions["sni_hostname"] = self._server_name
         last_error: Exception | None = None
         for pinned_address in self._pinned_addresses:
+            remaining = self._deadline - time.monotonic()
+            if remaining <= 0:
+                break
             pinned_request = httpx.Request(
                 request.method,
                 request.url.copy_with(host=pinned_address),
@@ -88,12 +95,25 @@ class _PinnedOutboundTransport(httpx.AsyncBaseTransport):
                 extensions=extensions,
             )
             try:
-                return await self._transport.handle_async_request(pinned_request)
+                return await asyncio.wait_for(
+                    self._transport.handle_async_request(pinned_request),
+                    timeout=remaining,
+                )
+            except TimeoutError:
+                last_error = httpx.ConnectTimeout(
+                    "Pinned connect budget exhausted",
+                    request=pinned_request,
+                )
+                break
             except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
                 last_error = exc
                 continue
-        assert last_error is not None
-        raise last_error
+        if last_error is not None:
+            raise last_error
+        raise httpx.ConnectTimeout(
+            "Pinned connect budget exhausted",
+            request=request,
+        )
 
     async def aclose(self) -> None:
         await self._transport.aclose()
@@ -711,6 +731,10 @@ print(json.dumps(result))
             pinned_transport = _PinnedOutboundTransport(
                 server_name=server_name,
                 pinned_addresses=pinned_addresses,
+                # One budget for every pin attempt: without this, each
+                # address would get a fresh client timeout and a dual-stack
+                # miss could run for roughly timeout × address count.
+                deadline=time.monotonic() + timeout_seconds,
                 transport=transport,
             )
             async with httpx.AsyncClient(

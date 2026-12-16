@@ -14,6 +14,8 @@ address to prove the validated IP is the one connected to.
 
 from __future__ import annotations
 
+import asyncio
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -178,6 +180,34 @@ class TestPrivateTargetsAllowed:
 
         assert result["success"] is True, result
         assert result["output"]["status_code"] == 204
+
+    @pytest.mark.anyio
+    async def test_pin_fallback_shares_one_connect_budget(self, engine, monkeypatch):
+        """Several slow pins must not stack a full client timeout each."""
+
+        async def resolver(_host):
+            return ("203.0.113.1", "203.0.113.2", "203.0.113.3")
+
+        monkeypatch.setattr(url_guard, "_default_resolver", resolver)
+
+        class SlowFailTransport(httpx.AsyncBaseTransport):
+            async def handle_async_request(self, request: httpx.Request):
+                await asyncio.sleep(10)
+                raise httpx.ConnectError("unreachable", request=request)
+
+        started = time.monotonic()
+        result = await engine._execute_http_proxy(
+            "http_get",
+            {"url": "https://example.com/data", "method": "GET"},
+            False,
+            0.4,
+            network_access=True,
+            transport=SlowFailTransport(),
+        )
+        elapsed = time.monotonic() - started
+
+        assert result["success"] is False, result
+        assert elapsed < 1.5
 
 
 class TestSandboxRebindingPinning:

@@ -225,6 +225,177 @@ class ApacheImportsGatewayTests(TreeCase):
         self.assertEqual(self.scan("AMW002"), [])
 
 
+class RouterImportTests(TreeCase):
+    def found(self) -> list[tuple[str, int, str]]:
+        return sorted((f.path, f.line, f.detail) for f in self.scan("AMW006"))
+
+    def test_flags_every_way_a_lower_package_imports_a_router(self) -> None:
+        self.write(
+            "gateway/app/services/demo.py",
+            "import app.routers.mcp\n"
+            "from app.routers.mcp_standard import ttl\n"
+            "from app import routers\n"
+            "from ..routers.mcp import run\n"
+            "from .. import routers as http\n"
+            "def lazy():\n"
+            "    from ..routers import mcp\n",
+        )
+        path = "gateway/app/services/demo.py"
+        self.assertEqual(
+            self.found(),
+            [
+                (path, 1, "import app.routers.mcp"),
+                (path, 2, "from app.routers.mcp_standard import ..."),
+                (path, 3, "from app import routers"),
+                (path, 4, "from app.routers.mcp import ..."),
+                (path, 5, "from app import routers"),
+                (path, 7, "from app.routers import ..."),
+            ],
+        )
+
+    def test_a_relative_import_is_read_from_where_the_file_sits(self) -> None:
+        self.write(
+            "gateway/app/services/billing/ledger.py",
+            "from ...routers.mcp import run\nfrom ..routers import local\n",
+        )
+        self.write("gateway/app/trust/__init__.py", "from ..routers import mcp\n")
+        self.write("gateway/app/worker.py", "from .routers import mcp\n")
+        self.assertEqual(
+            self.found(),
+            [
+                # Two dots from services/billing name app.services, not app.
+                (
+                    "gateway/app/services/billing/ledger.py",
+                    1,
+                    "from app.routers.mcp import ...",
+                ),
+                ("gateway/app/trust/__init__.py", 1, "from app.routers import ..."),
+                ("gateway/app/worker.py", 1, "from app.routers import ..."),
+            ],
+        )
+
+    def test_a_relative_import_with_more_dots_than_packages_is_left_alone(self) -> None:
+        # Three dots from app.services leave app, and Python refuses the import.
+        self.write(
+            "gateway/app/services/demo.py",
+            "from ...routers import mcp\nfrom ....routers import mcp\n",
+        )
+        self.assertEqual(self.found(), [])
+
+    def test_reads_import_statements_and_not_calls(self) -> None:
+        # The README names calls as a limit. No commit on main imports a router
+        # through one.
+        self.write(
+            "gateway/app/services/demo.py",
+            "import importlib\n"
+            "from importlib import import_module\n"
+            'a = importlib.import_module("app.routers.mcp")\n'
+            'b = import_module("..routers", __package__)\n'
+            'c = __import__("app", fromlist=["routers"])\n',
+        )
+        self.assertEqual(self.found(), [])
+
+    def test_tests_kept_beside_the_code_may_import_routers(self) -> None:
+        self.write(
+            "gateway/app/services/tests/test_router.py", "from app import routers\n"
+        )
+        self.write("gateway/app/services/test_mcp.py", "from app.routers import mcp\n")
+        self.write("gateway/app/services/conftest.py", "from app.routers import mcp\n")
+        # "test_" inside a longer name does not make a module a test.
+        self.write(
+            "gateway/app/services/latest_prices.py", "from app.routers import mcp\n"
+        )
+        self.assertEqual(
+            self.found(),
+            [
+                (
+                    "gateway/app/services/latest_prices.py",
+                    1,
+                    "from app.routers import ...",
+                )
+            ],
+        )
+
+    def test_routers_and_the_entry_point_may_import_routers(self) -> None:
+        self.write(
+            "gateway/app/routers/mcp.py",
+            "from .mcp_standard import ttl\nfrom app.routers import health\n",
+        )
+        self.write(
+            "gateway/app/main.py",
+            "from app.routers import mcp\nfrom .routers import health\n",
+        )
+        self.assertEqual(self.found(), [])
+
+    def test_a_path_that_only_starts_like_the_entry_point_is_checked(self) -> None:
+        paths = [
+            "gateway/app/main.py/helpers.py",
+            "gateway/app/main.py_helpers.py",
+            "gateway/app/main_helpers.py",
+            "gateway/app/routers_helpers.py",
+            "gateway/app/services/main.py",
+        ]
+        for path in paths:
+            self.write(path, "from app import routers\n")
+        self.assertEqual(
+            self.found(), [(path, 1, "from app import routers") for path in paths]
+        )
+
+    def test_leaves_other_imports_and_other_trees_alone(self) -> None:
+        self.write(
+            "gateway/app/services/demo.py",
+            "import app.routerset\n"
+            "from app.core import routers\n"
+            "from .routers import local\n"
+            "from app.services import permits\n"
+            'name = "from app.routers import mcp"\n',
+        )
+        self.write("gateway/tests/test_mcp.py", "from app.routers import mcp\n")
+        self.write("sdk/python/src/amw/client.py", "from app.routers import mcp\n")
+        self.write("gateway/app/routers.md", "from app.routers import mcp\n")
+        self.assertEqual(self.found(), [])
+
+    def test_a_file_is_read_in_the_encoding_python_reads_it_in(self) -> None:
+        path = "gateway/app/services/demo.py"
+        statement = b"from app.routers import mcp\n"
+        sources = {
+            "declared": b"# coding: latin-1\nlabel = 'caf\xe9'\n" + statement,
+            "byte order mark": b"\xef\xbb\xbf" + statement,
+        }
+        for name, source in sources.items():
+            with self.subTest(name):
+                compile(source, path, "exec")
+                self.write(path, "")
+                (self.root / path).write_bytes(source)
+                line = source.count(b"\n")
+                self.assertEqual(
+                    self.found(), [(path, line, "from app.routers import ...")]
+                )
+
+    def test_a_file_python_cannot_parse_is_skipped(self) -> None:
+        self.write("gateway/app/services/broken.py", "from app.routers import (\n")
+        self.assertEqual(self.found(), [])
+
+    def test_a_new_router_import_fails_and_says_how_to_fix_the_cause(self) -> None:
+        self.write("gateway/app/services/demo.py", "from ..routers.mcp import run\n")
+        code, output = self.run_main("--rule", "AMW006")
+        self.assertEqual(code, 1)
+        self.assertIn("gateway/app/services/demo.py:1:1: AMW006", output)
+        self.assertIn(checks.RULES["AMW006"].fix, output)
+
+    def test_a_router_import_in_the_baseline_is_not_reported_again(self) -> None:
+        self.write("gateway/app/services/demo.py", "from ..routers.mcp import run\n")
+        self.assertEqual(self.run_main("--update-baseline")[0], 0)
+        self.assertEqual(self.run_main("--rule", "AMW006")[0], 0)
+        self.write(
+            "gateway/app/services/demo.py",
+            "from ..routers.mcp import run\nfrom ..routers.health import ping\n",
+        )
+        code, output = self.run_main("--rule", "AMW006")
+        self.assertEqual(code, 1)
+        self.assertIn("2 here, 1 in the baseline: 1 over", output)
+
+
 class SuppressionCommentTests(TreeCase):
     def test_flags_comments_that_silence_a_checker(self) -> None:
         self.write(

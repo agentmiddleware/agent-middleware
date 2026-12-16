@@ -183,31 +183,45 @@ class TestPrivateTargetsAllowed:
 
     @pytest.mark.anyio
     async def test_pin_fallback_shares_one_connect_budget(self, engine, monkeypatch):
-        """Several slow pins must not stack a full client timeout each."""
+        """Several slow pins must not stack a full connect timeout each."""
 
         async def resolver(_host):
-            return ("203.0.113.1", "203.0.113.2", "203.0.113.3")
+            # Globally routable addresses so validation reaches the transport.
+            return (_PUBLIC, "93.184.216.35", "93.184.216.36")
 
         monkeypatch.setattr(url_guard, "_default_resolver", resolver)
+        attempts: list[float | None] = []
 
         class SlowFailTransport(httpx.AsyncBaseTransport):
             async def handle_async_request(self, request: httpx.Request):
-                await asyncio.sleep(10)
-                raise httpx.ConnectError("unreachable", request=request)
+                timeout = request.extensions.get("timeout")
+                if isinstance(timeout, dict):
+                    connect = timeout.get("connect")
+                elif isinstance(timeout, httpx.Timeout):
+                    connect = timeout.connect
+                else:
+                    connect = None
+                attempts.append(connect)
+                # Honour the per-attempt connect budget the pinned transport set.
+                await asyncio.sleep(connect if connect is not None else 10)
+                raise httpx.ConnectTimeout("unreachable", request=request)
 
         started = time.monotonic()
         result = await engine._execute_http_proxy(
             "http_get",
             {"url": "https://example.com/data", "method": "GET"},
             False,
-            0.4,
+            0.5,
             network_access=True,
             transport=SlowFailTransport(),
         )
         elapsed = time.monotonic() - started
 
         assert result["success"] is False, result
-        assert elapsed < 1.5
+        assert attempts, "pinned transport must dial at least one address"
+        # Shared budget: total connect wait is about one timeout, not 3×.
+        assert elapsed < 1.2
+        assert sum(a or 0 for a in attempts) <= 0.6
 
 
 class TestSandboxRebindingPinning:

@@ -45,6 +45,34 @@ from ..schemas.sandbox_behavioral import (
 logger = logging.getLogger(__name__)
 
 
+def _connect_budget_timeout(
+    original: httpx.Timeout | dict[str, float | None] | None, remaining: float
+) -> dict[str, float | None]:
+    """Cap only the connect phase to the shared pin-fallback budget.
+
+    httpx stores request timeouts as a dict in ``request.extensions``.
+    Read/write/pool stay as the client configured them so a slow response
+    after a successful connect is not misreported as ConnectTimeout.
+    """
+    if isinstance(original, httpx.Timeout):
+        read, write, pool, connect = (
+            original.read,
+            original.write,
+            original.pool,
+            original.connect,
+        )
+    elif isinstance(original, dict):
+        read = original.get("read")
+        write = original.get("write")
+        pool = original.get("pool")
+        connect = original.get("connect")
+    else:
+        read = write = pool = connect = None
+    if connect is None or connect > remaining:
+        connect = remaining
+    return {"connect": connect, "read": read, "write": write, "pool": pool}
+
+
 class _PinnedOutboundTransport(httpx.AsyncBaseTransport):
     """Connect to validated addresses while keeping Host header and TLS SNI.
 
@@ -56,8 +84,9 @@ class _PinnedOutboundTransport(httpx.AsyncBaseTransport):
     lookup can return a private address after validation saw a public one).
     When several pins are supplied (for example ``localhost`` resolving to
     ``::1`` then ``127.0.0.1``), connect failures fall through to the next
-    pin without a fresh DNS lookup. All attempts share one deadline so a
-    multi-address host cannot stack a full client timeout per pin.
+    pin without a fresh DNS lookup. Connect attempts share one deadline so a
+    multi-address host cannot stack a full connect timeout per pin; read
+    time after a successful connect still uses the client timeout.
     """
 
     def __init__(
@@ -80,31 +109,27 @@ class _PinnedOutboundTransport(httpx.AsyncBaseTransport):
         )
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        extensions = dict(request.extensions)
-        extensions["sni_hostname"] = self._server_name
+        base_extensions = dict(request.extensions)
+        base_extensions["sni_hostname"] = self._server_name
+        original_timeout = request.extensions.get("timeout")
         last_error: Exception | None = None
         for pinned_address in self._pinned_addresses:
             remaining = self._deadline - time.monotonic()
             if remaining <= 0:
                 break
+            attempt_extensions = dict(base_extensions)
+            attempt_extensions["timeout"] = _connect_budget_timeout(
+                original_timeout, remaining
+            )
             pinned_request = httpx.Request(
                 request.method,
                 request.url.copy_with(host=pinned_address),
                 headers=request.headers,
                 stream=request.stream,
-                extensions=extensions,
+                extensions=attempt_extensions,
             )
             try:
-                return await asyncio.wait_for(
-                    self._transport.handle_async_request(pinned_request),
-                    timeout=remaining,
-                )
-            except TimeoutError:
-                last_error = httpx.ConnectTimeout(
-                    "Pinned connect budget exhausted",
-                    request=pinned_request,
-                )
-                break
+                return await self._transport.handle_async_request(pinned_request)
             except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
                 last_error = exc
                 continue

@@ -760,6 +760,32 @@ test('a PASS does not survive an added commit that changes the PR diff', async (
   })), NO_PASS);
 });
 
+// GitHub omits `patch` for binary files and very large diffs. The fingerprint
+// must still change when the blob SHA changes, or an old PASS would stick.
+test('a PASS does not survive a no-patch file whose content SHA changed', async () => {
+  expectVerdict(await evaluate(survival({
+    compareCommits: compareMock({
+      oldFiles: [
+        ...PR_FILES,
+        {
+          filename: 'assets/logo.png',
+          status: 'modified',
+          sha: 'c'.repeat(40),
+        },
+      ],
+      headFiles: [
+        ...PR_FILES,
+        {
+          filename: 'assets/logo.png',
+          status: 'modified',
+          sha: 'd'.repeat(40),
+        },
+      ],
+    }),
+    reviews: [review('deepseek', { body: `REVIEW: PASS deepseek ${OLD_HEAD}` })],
+  })), NO_PASS);
+});
+
 test('a PASS does not survive an amended commit (marker SHA is not an ancestor)', async () => {
   expectVerdict(await evaluate(survival({
     compareCommits: compareMock({ oldStatus: 'diverged' }),

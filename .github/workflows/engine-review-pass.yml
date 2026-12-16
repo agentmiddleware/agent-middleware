@@ -365,7 +365,8 @@ jobs:
               }
               h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
               h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
-              return `${(h2 >>> 0).toString(16)}${(h1 >>> 0).toString(16)}`;
+              // Zero-pad each 32-bit half so the fingerprint has a fixed width.
+              return `${(h2 >>> 0).toString(16).padStart(8, '0')}${(h1 >>> 0).toString(16).padStart(8, '0')}`;
             }
 
             async function prDiffFingerprint(sha) {
@@ -398,7 +399,17 @@ jobs:
               if (files.length >= 300) {
                 throw new Error('PR diff is too large to fingerprint reliably');
               }
-              const parts = files.map((f) => `${f.filename}\n${f.patch || ''}`).sort();
+              // GitHub omits `patch` for binary files and very large diffs.
+              // Fold blob sha, status, and previous_filename into the
+              // fingerprint so a content or rename change still invalidates
+              // survival when the patch text is absent.
+              const parts = files.map((f) => [
+                f.filename,
+                f.status || '',
+                f.previous_filename || '',
+                f.sha || '',
+                f.patch || '',
+              ].join('\n')).sort();
               return diffHash(parts.join('\n'));
             }
 

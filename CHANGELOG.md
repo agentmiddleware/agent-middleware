@@ -4,6 +4,33 @@ This repository starts with a fresh history. Releases are listed here once tagge
 
 ## [Unreleased]
 
+- Gateway: arguments to a local tool are checked against its advertised
+  `inputSchema` before any reservation or debit. Arguments that do not match
+  now answer JSON-RPC `-32602` (REST `400`) with `invalid_arguments` and a
+  `violations` list, with no ledger entry and no receipt. They used to reach
+  the tool and answer `tool_execution_failed` (REST `500`) with a debit, a
+  refund and a `failed_refunded` receipt. An explicit `null` for a parameter
+  whose schema type is not nullable is now refused. Action-permit calls and
+  upstream tools are unchanged. Two advertised schemas are corrected so they
+  match their handlers: a handler that takes `**kwargs` no longer advertises
+  `additionalProperties: false`, and `awi_dom_state` now declares the
+  `session_id` its handler requires. A derived schema now declares an
+  unannotated parameter as an unconstrained property, so a handler with no
+  annotations advertises a closed object that lists its parameters where it
+  used to advertise an open one. A parameter that defaults to `None` now
+  advertises that it accepts `null`, and a union with a member that has no
+  schema (a `Literal`, a `datetime`, an `Enum`) is advertised as unconstrained
+  where it used to narrow to its other members. Arguments nested deeper than
+  64 levels are refused with the keyword `maxDepth`, and, only for a schema
+  that mentions `uniqueItems: true`, oversized arguments are refused with
+  `maxSize`. No regular expression from a schema is run, because a
+  backtracking pattern cannot be interrupted: when validation would reach one
+  it stops, violations found before that point are still reported, and
+  otherwise the check for that call is skipped. `partner.notes.write` now declares its 2,000
+  character limit as `maxLength`, so an oversized note is refused before the
+  debit and without a receipt; `gateway/scripts/stress_test_live.py` accepts
+  that refusal as well as the older zero-credit receipt. `jsonschema` is now
+  a declared dependency (it was already installed through `mcp`).
 - Upstream MCP: optional reference status lookup (`register_reference_status_lookup`)
   performs a read-only `GET {origin}/amw/dispatch-status/{invocation_id}`. It is
   opt-in and registers nothing on import. The request sends `Accept-Encoding:

@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 (unreleased)
+
+The source now has a separate version from the 0.5.1 tag. It includes the
+receipt timestamp fix from that tag, plus the new action APIs below.
+Both HTTP clients report the SDK version in their User-Agent header.
 
 ### Added
 
@@ -29,24 +33,21 @@
   verifier now normalizes timestamps before comparison (PR #368, fixes #358,
   commit 4bf3fd4f).
 
-## Unreleased — 0.5.0
+## 0.5.0
 
-`pyproject.toml` carries `0.5.0` from here on. `0.4.0` is published and
-tagged `python-sdk-v0.4.0`, and the entries below are new surface area on
-top of it, so leaving the source at `0.4.0` would have shipped something
-materially different under a version already in the wild. This minor bump
-includes compatibility changes: `settle_402()` now prefers `amount_usd` over
+Published on [PyPI](https://pypi.org/project/amw-sdk/0.5.0/) as `amw-sdk`.
+The source tag is `python-sdk-v0.5.0`.
+
+`settle_402()` now prefers `amount_usd` over
 the legacy `amount` alias when both differ, `charge()` now raises
 `IdempotencyConflictError` for every 409 response, and
 `B2AEdgeClient.execute_awi_action()` requires a permit and key.
 `parse_402_response()` always sets the two amounts equal, so its normal path
-is unchanged. The tag is not cut by this change. `python-v0.5.0` is still a
-release decision.
+is unchanged.
 
 ### Distribution name
 
-The Python distribution is now `amw-sdk`. After publication, install it with
-`pip install amw-sdk`.
+Install the Python distribution with `pip install amw-sdk`.
 Both `amw` and `b2a_sdk` remain available as import packages.
 
 ### Migrating from b2a-sdk
@@ -78,8 +79,7 @@ remain unchanged.
 
 Security and correctness fixes from the 2026-08-27 repository audit. The
 incompatible changes are `B2AEdgeClient.execute_awi_action()` and the 409
-exception type from `AgentMiddlewareClient.charge()`. Version 0.5.0 is still
-unreleased.
+exception type from `AgentMiddlewareClient.charge()`.
 
 - **Replay-safe legacy charges**: `AgentMiddlewareClient.charge()` takes a
   keyword-only `idempotency_key`, validated before anything is sent and

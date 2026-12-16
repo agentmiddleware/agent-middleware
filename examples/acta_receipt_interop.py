@@ -214,7 +214,9 @@ def verify_portable_bundle(
     except json.JSONDecodeError as exc:
         raise TranscodeError("signing_input is not valid JSON") from exc
     except RecursionError as exc:
-        raise TranscodeError("signing_input exceeds the supported JSON nesting depth") from exc
+        raise TranscodeError(
+            "signing_input exceeds the supported JSON nesting depth"
+        ) from exc
     if not isinstance(claims, dict):
         raise TranscodeError("signing_input is not a JSON object")
 
@@ -349,7 +351,9 @@ def _reject_bad_payload_hash(claims: dict[str, Any]) -> None:
         return
     inner = {key: value for key, value in claims.items() if key != "payload_hash"}
     try:
-        canonical = json.dumps(inner, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        canonical = json.dumps(
+            inner, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        )
     except (TypeError, ValueError) as exc:
         raise TranscodeError("payload_hash cannot be checked for this payload") from exc
     computed = hashlib.sha256(canonical.encode("utf-8")).hexdigest()

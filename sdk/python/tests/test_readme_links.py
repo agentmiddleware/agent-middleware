@@ -11,9 +11,12 @@ from pathlib import Path
 README = Path(__file__).resolve().parents[1] / "README.md"
 
 _INLINE_LINK = re.compile(r"!?\[[^\]]*\]\(\s*<?([^)\s>]+)")
-# A reference definition may carry a title, and the title may sit on the next line.
+# A reference definition may carry a title. The title may sit on the next line or span
+# several lines, but it cannot contain a blank line.
+_TITLE_LINE = r"(?:[^\n]|\n(?!\s*\n))"
 _REFERENCE_LINK = re.compile(
-    r"""^\s{0,3}\[[^\]]+\]:\s*<?([^\s>]+)>?(?:\s+(?:"[^"\n]*"|'[^'\n]*'|\([^)\n]*\)))?\s*$""",
+    r"^\s{0,3}\[[^\]]+\]:\s*<?([^\s>]+)>?"
+    rf"""(?:\s+(?:"{_TITLE_LINE}*?"|'{_TITLE_LINE}*?'|\({_TITLE_LINE}*?\)))?\s*$""",
     re.MULTILINE,
 )
 # HTML allows spaces around the equals sign and any case in the attribute name.
@@ -91,6 +94,9 @@ def test_link_scan_flags_reference_definitions_that_carry_a_title():
     assert _relative("[g]: docs/guide.md 'Guide'\n") == ["docs/guide.md"]
     assert _relative("[g]: docs/guide.md (Guide)\n") == ["docs/guide.md"]
     assert _relative('[g]:\n  docs/guide.md\n  "Guide"\n') == ["docs/guide.md"]
+    assert _relative('[g]: docs/guide.md "Guide\ncontinued"\n') == ["docs/guide.md"]
+    assert _relative("[g]: docs/guide.md 'Guide\ncontinued'\n") == ["docs/guide.md"]
+    assert _relative("[g]: docs/guide.md (Guide\ncontinued)\n") == ["docs/guide.md"]
     assert _relative('[g]: https://example.com/guide "Guide"\n') == []
 
 

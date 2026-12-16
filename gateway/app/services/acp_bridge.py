@@ -625,12 +625,12 @@ class ACPCommerceAdapter:
                     order_id,
                 )
 
-        async def _record_rollback_evidence(
+        async def _record_failure_evidence(
             event: str,
             failure: BaseException,
             extra_metadata: dict[str, Any] | None = None,
         ) -> None:
-            # A rollback after the charge attempt may be hiding real money
+            # A failure after the charge attempt may be hiding real money
             # movement: a transport failure (timeout/connection reset) can
             # land AFTER Stripe captured, and a definitively non-settled
             # status can still resolve later on Stripe's side. Best-effort
@@ -694,7 +694,7 @@ class ACPCommerceAdapter:
                 )
                 raise RuntimeError("acp_spt_not_settled")
         except Exception as exc:
-            await _record_rollback_evidence(
+            await _record_failure_evidence(
                 "acp_checkout_charge_failed", exc, charge_evidence
             )
             await _rollback()
@@ -715,6 +715,16 @@ class ACPCommerceAdapter:
         except IdempotencyInProgressError as exc:
             # Settlement already happened. Never roll back or finalize a
             # replacement owner's intent when our checkpoint lost its row.
+            await _record_failure_evidence(
+                "acp_charge_owner_lost",
+                exc,
+                {
+                    "idempotency_record_id": begun.record_id,
+                    "permit_id": permit.permit_id,
+                    "stripe_payment_intent_id": charge.get("payment_intent_id"),
+                    "stripe_payment_status": charge.get("status"),
+                },
+            )
             raise ACPBridgeError("acp_intent_in_progress") from exc
 
         try:
@@ -776,14 +786,14 @@ class ACPCommerceAdapter:
         except _ReceiptCommitUncertain as exc:
             # Keep both the charged intent and its reservation. The existing
             # stale-intent recovery path can later verify and complete it.
-            await _record_rollback_evidence("acp_receipt_commit_uncertain", exc)
+            await _record_failure_evidence("acp_receipt_commit_uncertain", exc)
             raise ACPBridgeError("acp_intent_in_progress") from exc
         except ACPBridgeError as exc:
-            await _record_rollback_evidence("acp_settlement_record_failed", exc)
+            await _record_failure_evidence("acp_settlement_record_failed", exc)
             await _rollback()
             raise
         except Exception as exc:
-            await _record_rollback_evidence("acp_settlement_record_failed", exc)
+            await _record_failure_evidence("acp_settlement_record_failed", exc)
             await _rollback()
             raise ACPBridgeError("acp_settlement_record_failed") from exc
 

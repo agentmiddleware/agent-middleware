@@ -365,6 +365,18 @@ async def test_acp_late_checkpoint_cannot_modify_a_replacement_owner(
     assert len(spt_stub) == 1
     old_id, new_id = owners
     assert old_id != new_id
+    events = await list_audit_events(request_id=f"acp-{request.intent_id}")
+    assert [event.event for event in events] == ["acp_charge_owner_lost"]
+    evidence = events[0]
+    assert evidence.wallet_id == ctx["agent_wallet_id"]
+    assert evidence.ok is False
+    assert evidence.metadata["idempotency_record_id"] == old_id
+    assert evidence.metadata["stripe_payment_intent_id"] == "pi_acp_1"
+    assert evidence.metadata["stripe_payment_status"] == "succeeded"
+    assert evidence.metadata["stripe_idempotency_key"] == spt_stub[0]["idempotency_key"]
+    assert SPT_TOKEN not in json.dumps(evidence.metadata, default=str)
+    permit = await get_permit_service().get_permit(evidence.metadata["permit_id"])
+    assert permit.spent_credits == permit.max_credits
     # Late recovery and cleanup from the old checkout cannot finalize or
     # release the new owner's key either.
     await service.complete(

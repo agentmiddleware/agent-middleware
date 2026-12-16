@@ -124,25 +124,23 @@ class TestPinOutboundUrl:
 
 
 class TestPrivateTargetsAllowed:
-    """``ALLOW_PRIVATE_NETWORK_TARGETS`` returns no pin; callers dial by name."""
+    """``ALLOW_PRIVATE_NETWORK_TARGETS`` skips private refusal but still pins."""
 
     @pytest.mark.anyio
-    async def test_pin_returns_no_address_when_private_targets_allowed(
+    async def test_pin_returns_private_address_when_private_targets_allowed(
         self, monkeypatch
     ):
         monkeypatch.setattr(get_settings(), "ALLOW_PRIVATE_NETWORK_TARGETS", True)
 
-        async def resolver(_host):
-            raise AssertionError("allowed private mode must not resolve")
-
-        result = await pin_outbound_url("http://localhost:9/mock", resolver=resolver)
-        assert result == (None, None)
+        reason, pinned = await pin_outbound_url("http://127.0.0.1:9/mock")
+        assert reason is None
+        assert pinned == "127.0.0.1"
 
     @pytest.mark.anyio
-    async def test_sandbox_reaches_local_mock_server_without_a_pin(
+    async def test_sandbox_reaches_local_mock_server_with_a_pin(
         self, engine, monkeypatch
     ):
-        """The unpinned path still connects: a real localhost server answers."""
+        """Private allowlist still pins: a real localhost server answers."""
         import threading
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -160,7 +158,7 @@ class TestPrivateTargetsAllowed:
         try:
             result = await engine._execute_http_proxy(
                 "http_get",
-                {"url": f"http://localhost:{server.server_address[1]}/mock"},
+                {"url": f"http://127.0.0.1:{server.server_address[1]}/mock"},
                 False,
                 5,
                 network_access=True,

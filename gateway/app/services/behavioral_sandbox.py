@@ -681,20 +681,25 @@ print(json.dumps(result))
                 "success": False,
                 "error": f"request blocked ({block_reason}): {url}",
             }
+        # Fail closed: never dial the original URL without a validated pin.
+        # An unpinned AsyncClient would resolve the hostname again (DNS
+        # rebinding) and is the path CodeQL flags as py/full-ssrf.
+        if pinned_address is None:
+            return {
+                "success": False,
+                "error": f"request blocked (missing_pinned_address): {url}",
+            }
 
         try:
             server_name = (urlsplit(url).hostname or "").strip("[]").rstrip(".").lower()
-            pinned_transport: httpx.AsyncBaseTransport | None = None
-            if pinned_address is not None:
-                # Connect to the IP that passed validation instead of
-                # resolving the hostname a second time: a fresh lookup here
-                # could return a private address after validation saw a
-                # public one (DNS rebinding).
-                pinned_transport = _PinnedOutboundTransport(
-                    server_name=server_name,
-                    pinned_address=pinned_address,
-                    transport=transport,
-                )
+            # Connect to the IP that passed validation instead of resolving
+            # the hostname a second time: a fresh lookup here could return a
+            # private address after validation saw a public one (DNS rebinding).
+            pinned_transport = _PinnedOutboundTransport(
+                server_name=server_name,
+                pinned_address=pinned_address,
+                transport=transport,
+            )
             async with httpx.AsyncClient(
                 transport=pinned_transport,
                 # Don't follow redirects: the URL guard only vetted the

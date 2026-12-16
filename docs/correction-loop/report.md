@@ -36,3 +36,4 @@ Baseline taken 2026-12-13 at `bdd480947b77`. Latest taken 2026-12-13 at `bdd4809
 | AMW003 | 1 | 0 | 0 |
 | AMW004 | 9 | 0 | 0 |
 | AMW005 | 2 | 2 | 0 |
+| AMW006 | 0 | 0 | 0 |

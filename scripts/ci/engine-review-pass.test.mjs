@@ -19,7 +19,7 @@ const INVALID_AUTHOR = 'Invalid author engine. Please use an engine branch prefi
 const blockedBy = (engine) => `Engine Review Pass blocked: Blocked by ${engine}`;
 const changesRequestedBy = (login) => `Engine Review Pass blocked: Changes requested by ${login}`;
 
-function review(engine = 'deepseek', overrides = {}) {
+function review(engine = 'qwen', overrides = {}) {
   return {
     id: 1,
     state: 'APPROVED',
@@ -104,13 +104,13 @@ function expectVerdict(result, failure = null) {
 
 const reviewerEngines = [
   'claude', 'codex', 'cursor', 'gemini', 'grok', 'muse', 'kimi', 'pi',
-  'deepseek', 'hermes', 'antigravity', 'visual-designer', 'product-designer', 'oz',
+  'qwen', 'hermes', 'antigravity', 'visual-designer', 'product-designer', 'oz',
 ];
 const branchPrefixes = [...reviewerEngines, 'ci', 'dependabot'];
 
 for (const engine of branchPrefixes) {
   test(`${engine}/ accepts a current-head PASS from another allowed engine`, async () => {
-    const reviewer = engine === 'deepseek' ? 'codex' : 'deepseek';
+    const reviewer = engine === 'qwen' ? 'codex' : 'qwen';
     expectVerdict(await evaluate({ branch: `${engine}/fix`, reviews: [review(reviewer)] }));
   });
 }
@@ -155,18 +155,22 @@ test('unknown/fix without an Author-Engine declaration fails before reading revi
 
 for (const sha of ['0'.repeat(40), HEAD.slice(0, 39), `${HEAD}0`, `g${HEAD.slice(1)}`]) {
   test(`cursor/ rejects stale or malformed SHA ${sha}`, async () => {
-    expectVerdict(await evaluate({ reviews: [review('deepseek', { body: `REVIEW: PASS deepseek ${sha}` })] }), NO_PASS);
+    expectVerdict(await evaluate({ reviews: [review('qwen', { body: `REVIEW: PASS qwen ${sha}` })] }), NO_PASS);
   });
 }
 
 for (const association of ['CONTRIBUTOR', 'NONE', '']) {
   test(`cursor/ rejects a PASS from untrusted association ${JSON.stringify(association)}`, async () => {
-    expectVerdict(await evaluate({ reviews: [review('deepseek', { author_association: association })] }), NO_PASS);
+    expectVerdict(await evaluate({ reviews: [review('qwen', { author_association: association })] }), NO_PASS);
   });
 }
 
 test('unknown reviewer engine cannot supply a PASS', async () => {
   expectVerdict(await evaluate({ reviews: [review('unknown')] }), NO_PASS);
+});
+
+test('removed deepseek engine cannot supply a PASS', async () => {
+  expectVerdict(await evaluate({ reviews: [review('deepseek')] }), NO_PASS);
 });
 
 for (const name of ['ci', 'dependabot']) {
@@ -192,7 +196,7 @@ test('ci and dependabot markers cannot block a valid non-author PASS', async () 
         submitted_at: '2026-11-18T12:30:00Z',
         body: `REVIEW: FAIL dependabot ${HEAD}`,
       }),
-      review('deepseek', {
+      review('qwen', {
         id: 3,
         submitted_at: '2026-11-18T13:00:00Z',
       }),
@@ -201,8 +205,8 @@ test('ci and dependabot markers cannot block a valid non-author PASS', async () 
 });
 
 test('dismissed and unsubmitted reviews cannot supply a PASS', async () => {
-  expectVerdict(await evaluate({ reviews: [review('deepseek', { state: 'DISMISSED' })] }), NO_PASS);
-  expectVerdict(await evaluate({ reviews: [review('deepseek', { submitted_at: null })] }), NO_PASS);
+  expectVerdict(await evaluate({ reviews: [review('qwen', { state: 'DISMISSED' })] }), NO_PASS);
+  expectVerdict(await evaluate({ reviews: [review('qwen', { submitted_at: null })] }), NO_PASS);
 });
 
 test('PASS markers in comments are not read or counted', async () => {
@@ -215,51 +219,51 @@ test('PASS markers in comments are not read or counted', async () => {
 test('later marker on current head supersedes an earlier one from the same engine', async () => {
   expectVerdict(await evaluate({
     reviews: [
-      review('deepseek', {
+      review('qwen', {
         id: 1,
         submitted_at: '2026-11-18T12:00:00Z',
-        body: `REVIEW: BLOCKED deepseek ${HEAD}`,
+        body: `REVIEW: BLOCKED qwen ${HEAD}`,
       }),
-      review('deepseek', {
+      review('qwen', {
         id: 2,
         submitted_at: '2026-11-18T13:00:00Z',
-        body: `REVIEW: PASS deepseek ${HEAD}`,
+        body: `REVIEW: PASS qwen ${HEAD}`,
       }),
     ],
   }));
   expectVerdict(await evaluate({
     reviews: [
-      review('deepseek', {
+      review('qwen', {
         id: 1,
         submitted_at: '2026-11-18T12:00:00Z',
-        body: `REVIEW: PASS deepseek ${HEAD}`,
+        body: `REVIEW: PASS qwen ${HEAD}`,
       }),
-      review('deepseek', {
+      review('qwen', {
         id: 2,
         submitted_at: '2026-11-18T13:00:00Z',
-        body: `REVIEW: BLOCKED deepseek ${HEAD}`,
+        body: `REVIEW: BLOCKED qwen ${HEAD}`,
       }),
     ],
-  }), blockedBy('deepseek'));
+  }), blockedBy('qwen'));
   expectVerdict(await evaluate({
     reviews: [
-      review('deepseek', {
+      review('qwen', {
         id: 1,
         submitted_at: '2026-11-18T12:00:00Z',
-        body: `REVIEW: PASS deepseek ${HEAD}`,
+        body: `REVIEW: PASS qwen ${HEAD}`,
       }),
-      review('deepseek', {
+      review('qwen', {
         id: 2,
         submitted_at: '2026-11-18T13:00:00Z',
-        body: `REVIEW: FAIL deepseek ${HEAD}`,
+        body: `REVIEW: FAIL qwen ${HEAD}`,
       }),
     ],
-  }), blockedBy('deepseek'));
+  }), blockedBy('qwen'));
 });
 
 test('native CHANGES_REQUESTED blocks even when a valid PASS marker is present', async () => {
   expectVerdict(
-    await evaluate({ reviews: [review('deepseek', { state: 'CHANGES_REQUESTED' })] }),
+    await evaluate({ reviews: [review('qwen', { state: 'CHANGES_REQUESTED' })] }),
     changesRequestedBy('trusted-reviewer'),
   );
 });
@@ -267,13 +271,13 @@ test('native CHANGES_REQUESTED blocks even when a valid PASS marker is present',
 test('a later APPROVED from the same user clears native CHANGES_REQUESTED', async () => {
   expectVerdict(await evaluate({
     reviews: [
-      review('deepseek', {
+      review('qwen', {
         id: 1,
         state: 'CHANGES_REQUESTED',
         submitted_at: '2026-11-18T12:00:00Z',
         body: '',
       }),
-      review('deepseek', {
+      review('qwen', {
         id: 2,
         state: 'APPROVED',
         submitted_at: '2026-11-18T13:00:00Z',
@@ -285,8 +289,8 @@ test('a later APPROVED from the same user clears native CHANGES_REQUESTED', asyn
 test('untrusted CHANGES_REQUESTED does not block a valid PASS', async () => {
   expectVerdict(await evaluate({
     reviews: [
-      review('deepseek', { id: 1 }),
-      review('deepseek', {
+      review('qwen', { id: 1 }),
+      review('qwen', {
         id: 2,
         state: 'CHANGES_REQUESTED',
         author_association: 'CONTRIBUTOR',

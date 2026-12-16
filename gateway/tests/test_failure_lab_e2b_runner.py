@@ -3,6 +3,8 @@
 import json
 import runpy
 import subprocess
+import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -122,6 +124,106 @@ def test_report_diagnostic_survives_nonzero_exit(dry_run):
     assert fields == ["unavailable", "unknown", "FAIL"]
     assert "report is for T99, expected T03" in output
     assert "command exited with status 1" in output
+
+
+@pytest.fixture
+def create_twice(monkeypatch):
+    """Run two scenarios against one slot with a Sandbox.create that raises."""
+    runner = runpy.run_path(str(RUNNER))
+
+    class SandboxException(Exception):
+        def __init__(self, *args, status_code=None):
+            super().__init__(*args)
+            self.status_code = status_code
+
+    class TimeoutException(SandboxException):
+        pass
+
+    class InvalidArgumentException(SandboxException):
+        pass
+
+    class AuthenticationException(Exception):
+        pass
+
+    class Sandbox:
+        fault = None
+        calls = 0
+
+        @classmethod
+        def create(cls, **kwargs):
+            cls.calls += 1
+            raise cls.fault
+
+    sdk = types.ModuleType("e2b")
+    sdk.Sandbox = Sandbox
+    sdk.SandboxException = SandboxException
+    sdk.TimeoutException = TimeoutException
+    sdk.InvalidArgumentException = InvalidArgumentException
+    sdk.AuthenticationException = AuthenticationException
+    monkeypatch.setitem(sys.modules, "e2b", sdk)
+
+    def invoke(make_fault):
+        Sandbox.fault = make_fault(sdk)
+        runner["_init_slots"](1)
+        scenario = runner["Scenario"]("T01", "title", "tier", RUNNER)
+        results = [
+            runner["run_in_e2b"](
+                None,
+                scenario,
+                b"",
+                sandbox_timeout_s=60,
+                command_timeout_s=60,
+                api_key="injected-key",
+            )
+            for _ in range(2)
+        ]
+        return [result.error for result in results], Sandbox.calls
+
+    return invoke
+
+
+@pytest.mark.parametrize(
+    "make_fault",
+    [
+        lambda sdk: sdk.AuthenticationException("401: Unauthorized"),
+        lambda sdk: sdk.InvalidArgumentException("bad idempotency key"),
+        lambda sdk: sdk.SandboxException("400: bad template", status_code=400),
+        lambda sdk: sdk.SandboxException("404: no template", status_code=404),
+    ],
+    ids=["authentication", "invalid-argument", "status-400", "status-404"],
+)
+def test_refused_create_releases_the_sandbox_slot(create_twice, make_fault):
+    errors, calls = create_twice(make_fault)
+    assert calls == 2
+    assert errors[0] == errors[1]
+    assert "no free sandbox slot" not in errors[1]
+
+
+@pytest.mark.parametrize(
+    "make_fault",
+    [
+        lambda sdk: sdk.TimeoutException("request timed out"),
+        lambda sdk: sdk.TimeoutException("request timed out", status_code=400),
+        lambda sdk: ConnectionResetError("connection reset by peer"),
+        lambda sdk: sdk.SandboxException("500: internal", status_code=500),
+        lambda sdk: sdk.SandboxException("429: rate limit", status_code=429),
+        lambda sdk: sdk.SandboxException("request failed"),
+        lambda sdk: RuntimeError("Body of the request is None"),
+    ],
+    ids=[
+        "timeout",
+        "timeout-with-status",
+        "connection-reset",
+        "status-500",
+        "status-429",
+        "no-status",
+        "unknown-type",
+    ],
+)
+def test_create_with_unknown_outcome_keeps_the_sandbox_slot(create_twice, make_fault):
+    errors, calls = create_twice(make_fault)
+    assert calls == 1
+    assert errors[1] == "no free sandbox slot: earlier sandboxes could not be killed"
 
 
 def test_default_sandbox_timeout_covers_oom_retry():

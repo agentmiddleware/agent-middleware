@@ -822,7 +822,8 @@ def run_in_e2b(
                 ),
             )
         # If create raises, E2B may still have provisioned a sandbox whose
-        # handle never reached us, so the outcome is unknown.
+        # handle never reached us, so the outcome is unknown unless the error
+        # is a refusal that cannot leave a sandbox behind.
         create_outcome_unknown = True
         create_kwargs: dict[str, Any] = {
             "api_key": api_key,
@@ -830,7 +831,11 @@ def run_in_e2b(
         }
         if sandbox_template:
             create_kwargs["template"] = sandbox_template
-        sandbox = Sandbox.create(**create_kwargs)
+        try:
+            sandbox = Sandbox.create(**create_kwargs)
+        except Exception as exc:
+            create_outcome_unknown = not _create_was_refused(exc)
+            raise
         create_outcome_unknown = False
         _register_live_sandbox(sandbox)
         if _SHUTTING_DOWN.is_set():
@@ -948,6 +953,42 @@ def run_in_e2b(
             killed = False
         if slot_held:
             _release_slot(killed=killed)
+
+
+# HTTP statuses with which the E2B API refuses a create request outright: bad
+# request, bad credentials, forbidden, unknown template, invalid body. Rate
+# limits (429), conflicts (409) and every 5xx are left out on purpose.
+_CREATE_REFUSED_STATUSES = frozenset({400, 401, 403, 404, 422})
+
+
+def _create_was_refused(exc: BaseException) -> bool:
+    """True only when a Sandbox.create error proves no sandbox was created.
+
+    Authentication and invalid argument errors are raised before a sandbox is
+    provisioned, and so is an API answer with a client error status. Anything
+    else (timeouts, connection resets, rate limits, server errors, unknown
+    types) may hide a sandbox that did start, so the caller keeps the slot.
+    """
+    import e2b
+
+    refused_types = tuple(
+        cls
+        for cls in (
+            getattr(e2b, "AuthenticationException", None),
+            getattr(e2b, "InvalidArgumentException", None),
+        )
+        if isinstance(cls, type)
+    )
+    if refused_types and isinstance(exc, refused_types):
+        return True
+    timeout_type = getattr(e2b, "TimeoutException", None)
+    if isinstance(timeout_type, type) and isinstance(exc, timeout_type):
+        return False
+    sandbox_error = getattr(e2b, "SandboxException", None)
+    if not (isinstance(sandbox_error, type) and isinstance(exc, sandbox_error)):
+        return False
+    status = getattr(exc, "status_code", None)
+    return type(status) is int and status in _CREATE_REFUSED_STATUSES
 
 
 def shlex_quote(value: str) -> str:

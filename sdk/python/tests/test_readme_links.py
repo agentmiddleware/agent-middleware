@@ -11,30 +11,47 @@ from pathlib import Path
 README = Path(__file__).resolve().parents[1] / "README.md"
 
 _INLINE_LINK = re.compile(r"!?\[[^\]]*\]\(\s*<?([^)\s>]+)")
-_REFERENCE_LINK = re.compile(r"^\s{0,3}\[[^\]]+\]:\s*<?(\S+?)>?\s*$", re.MULTILINE)
-_HTML_TARGET = re.compile(r"""\b(?:href|src)=["']([^"']+)["']""")
+# A reference definition may carry a title, and the title may sit on the next line.
+_REFERENCE_LINK = re.compile(
+    r"""^\s{0,3}\[[^\]]+\]:\s*<?([^\s>]+)>?(?:\s+(?:"[^"\n]*"|'[^'\n]*'|\([^)\n]*\)))?\s*$""",
+    re.MULTILINE,
+)
+# HTML allows spaces around the equals sign and any case in the attribute name.
+_HTML_TARGET = re.compile(r"""\b(?:href|src)\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
+_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _ALLOWED_PREFIXES = ("https://", "http://", "mailto:", "#")
 
 
 def _prose_without_code_fences(text: str) -> str:
+    """Drop fenced code. A closing fence repeats the opener's character, at least as long."""
     kept: list[str] = []
-    fence: str | None = None
+    opener: str | None = None
     for line in text.splitlines():
-        marker = line.lstrip()[:3]
-        if fence is None and marker in ("```", "~~~"):
-            fence = marker
-        elif fence is not None and line.lstrip().startswith(fence):
-            fence = None
-        elif fence is None:
-            kept.append(line)
+        match = _FENCE.match(line)
+        if opener is None:
+            if match and not (match.group(1)[0] == "`" and "`" in match.group(2)):
+                opener = match.group(1)
+            else:
+                kept.append(line)
+        elif (
+            match
+            and match.group(1)[0] == opener[0]
+            and len(match.group(1)) >= len(opener)
+            and not match.group(2).strip()
+        ):
+            opener = None
     return "\n".join(kept)
 
 
-def _link_targets() -> list[str]:
-    prose = _prose_without_code_fences(README.read_text(encoding="utf-8"))
+def _targets_in(text: str) -> list[str]:
+    prose = _prose_without_code_fences(text)
     return (
         _INLINE_LINK.findall(prose) + _REFERENCE_LINK.findall(prose) + _HTML_TARGET.findall(prose)
     )
+
+
+def _link_targets() -> list[str]:
+    return _targets_in(README.read_text(encoding="utf-8"))
 
 
 def test_readme_has_links_to_check():
@@ -52,6 +69,10 @@ def test_readme_links_work_off_the_repository():
     )
 
 
+def _relative(text: str) -> list[str]:
+    return sorted(t for t in _targets_in(text) if not t.startswith(_ALLOWED_PREFIXES))
+
+
 def test_link_scan_flags_relative_targets_and_skips_code_fences():
     sample = (
         "[a](../../gateway/docs/README.md) [b](https://example.com) [c](#top)\n"
@@ -60,11 +81,29 @@ def test_link_scan_flags_relative_targets_and_skips_code_fences():
         '<a href="x/y.md">z</a>\n'
         "```\n[skipped](../in/a/fence.md)\n```\n"
     )
-    prose = _prose_without_code_fences(sample)
-    found = (
-        _INLINE_LINK.findall(prose) + _REFERENCE_LINK.findall(prose) + _HTML_TARGET.findall(prose)
-    )
-    flagged = [t for t in found if not t.startswith(_ALLOWED_PREFIXES)]
-    assert sorted(flagged) == sorted(
+    assert _relative(sample) == sorted(
         ["../../gateway/docs/README.md", "img/logo.png", "docs/guide.md", "x/y.md"]
     )
+
+
+def test_link_scan_flags_reference_definitions_that_carry_a_title():
+    assert _relative('[g]: docs/guide.md "Guide"\n') == ["docs/guide.md"]
+    assert _relative("[g]: docs/guide.md 'Guide'\n") == ["docs/guide.md"]
+    assert _relative("[g]: docs/guide.md (Guide)\n") == ["docs/guide.md"]
+    assert _relative('[g]:\n  docs/guide.md\n  "Guide"\n') == ["docs/guide.md"]
+    assert _relative('[g]: https://example.com/guide "Guide"\n') == []
+
+
+def test_link_scan_keeps_a_long_fence_open_until_an_equal_or_longer_close():
+    inside = "````\n```\n[hidden](inside.md)\n````\n[bad](relative.md)\n"
+    assert _relative(inside) == ["relative.md"]
+    assert _relative("~~~\n[hidden](a.md)\n```\n[still](b.md)\n~~~\n[bad](c.md)\n") == ["c.md"]
+    assert _relative("```\n[hidden](a.md)\n```  \n[bad](c.md)\n") == ["c.md"]
+    assert _relative("```\n[hidden](a.md)\n``` trailing\n[still](b.md)\n```\n") == []
+
+
+def test_link_scan_flags_html_targets_with_spacing_and_any_case():
+    assert _relative('<a href = "docs/x.md">x</a>') == ["docs/x.md"]
+    assert _relative('<a HREF="docs/x.md">x</a>') == ["docs/x.md"]
+    assert _relative("<img SRC = 'img/x.png'>") == ["img/x.png"]
+    assert _relative('<a href="https://example.com/x">x</a>') == []

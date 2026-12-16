@@ -124,6 +124,32 @@ def test_report_diagnostic_survives_nonzero_exit(dry_run):
     assert "command exited with status 1" in output
 
 
+@pytest.mark.parametrize(
+    "timeouts",
+    [["--command-timeout", "100000"], ["--sandbox-timeout", "1"]],
+)
+def test_list_ignores_sandbox_timeout_check(monkeypatch, capsys, timeouts):
+    runner = runpy.run_path(str(RUNNER))
+    monkeypatch.delenv("E2B_API_KEY", raising=False)
+    assert runner["main"](["--list", "--test", "T03", *timeouts]) == 0
+    output = capsys.readouterr().out
+    assert any(line.startswith("T03") for line in output.splitlines())
+    assert "1 scenario(s)" in output
+
+
+@pytest.mark.parametrize(
+    "timeouts",
+    [["--command-timeout", "100000"], ["--sandbox-timeout", "1"]],
+)
+def test_real_run_still_rejects_short_sandbox_timeout(monkeypatch, capsys, timeouts):
+    runner = runpy.run_path(str(RUNNER))
+    monkeypatch.delenv("E2B_API_KEY", raising=False)
+    with pytest.raises(SystemExit) as excinfo:
+        runner["main"](["--test", "T03", *timeouts])
+    assert excinfo.value.code not in (0, None)
+    assert "--sandbox-timeout must cover" in capsys.readouterr().err
+
+
 def test_default_sandbox_timeout_covers_oom_retry():
     runner = runpy.run_path(str(RUNNER))
     command = runner["DEFAULT_COMMAND_TIMEOUT_S"]

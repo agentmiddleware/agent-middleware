@@ -1103,7 +1103,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.concurrency < 1:
         die("--concurrency must be at least 1")
     min_sandbox_timeout = ((2 + OOM_COMMAND_RETRIES) * args.command_timeout) + 60
-    if not args.dry_run and args.sandbox_timeout < min_sandbox_timeout:
+    # Listing never creates a sandbox, so its lifetime does not matter there.
+    needs_sandbox = not (args.dry_run or args.list)
+    if needs_sandbox and args.sandbox_timeout < min_sandbox_timeout:
         die(
             "--sandbox-timeout must cover setup, the scenario command, and one "
             "OOM retry "

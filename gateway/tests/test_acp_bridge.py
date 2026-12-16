@@ -284,15 +284,22 @@ async def test_acp_checkout_reads_each_wallet_pair_and_receipt_permit_once(
     ctx = await provision_agent_wallet(client)
     engine = get_engine().sync_engine
     wallet_reads = 0
+    pre_charge_permit_reads = 0
     settled_permit_reads = 0
+    post_charge_owner_reads = 0
 
     def observe(conn, cursor, statement, parameters, context, executemany):
-        nonlocal wallet_reads, settled_permit_reads
+        nonlocal wallet_reads, pre_charge_permit_reads
+        nonlocal settled_permit_reads, post_charge_owner_reads
         sql = " ".join(statement.lower().split())
         if " from wallets " in sql:
             wallet_reads += 1
+        if not spt_stub and " from permits " in sql:
+            pre_charge_permit_reads += 1
         if spt_stub and " from permits " in sql:
             settled_permit_reads += 1
+        if spt_stub and " from idempotency_records " in sql:
+            post_charge_owner_reads += 1
 
     sql_event.listen(engine, "before_cursor_execute", observe)
     try:
@@ -309,13 +316,73 @@ async def test_acp_checkout_reads_each_wallet_pair_and_receipt_permit_once(
     assert len(spt_stub) == 1
     # One tenant query and a fresh funding query, each for both wallets.
     assert wallet_reads == 2
+    # Only the locked authorization read, no mint or reservation refresh.
+    assert pre_charge_permit_reads == 1
     # The receipt's action binding and artifact digest use one permit read.
     assert settled_permit_reads == 1
+    # Charge and replay writes use the row id obtained before settlement.
+    assert post_charge_owner_reads == 0
     receipt = await get_receipt_service().get_receipt(response.receipt_id)
     assert receipt is not None and receipt.permit_digest is not None
     assert receipt.permit_digest == await permit_digest_for_permit_id(
         response.permit_id
     )
+
+
+@pytest.mark.anyio
+async def test_acp_late_checkpoint_cannot_modify_a_replacement_owner(
+    client, spt_stub, clean_database, monkeypatch
+):
+    ctx = await provision_agent_wallet(client)
+    adapter = get_acp_commerce_adapter()
+    service = get_idempotency_service()
+    request = ACPCheckoutRequest(**checkout_body("intent-replaced"))
+    coords = {
+        "wallet_id": ctx["agent_wallet_id"],
+        "endpoint": ACP_CHECKOUT_ENDPOINT,
+        "idempotency_key": request.intent_id,
+    }
+    charge = StripeIntegration.charge_shared_payment_token
+    owners = []
+
+    async def replace_during_charge(self, **kwargs):
+        original = await service.get_record(**coords)
+        assert await service.abandon(**coords, expected_record_id=original.record_id)
+        replacement = await service.begin_with_record(**coords, request_payload={})
+        owners.extend([original.record_id, replacement.record_id])
+        return await charge(self, **kwargs)
+
+    monkeypatch.setattr(
+        StripeIntegration, "charge_shared_payment_token", replace_during_charge
+    )
+    with pytest.raises(ACPBridgeError, match="acp_intent_in_progress"):
+        await adapter.execute_checkout(
+            request,
+            sponsor_wallet_id=ctx["sponsor_wallet_id"],
+            agent_wallet_id=ctx["agent_wallet_id"],
+            key_id=ctx["key_id"],
+        )
+    assert len(spt_stub) == 1
+    old_id, new_id = owners
+    assert old_id != new_id
+    # Late recovery and cleanup from the old checkout cannot finalize or
+    # release the new owner's key either.
+    await service.complete(
+        **coords,
+        expected_record_id=old_id,
+        response_reference="old-receipt",
+        response_json={"status": "settled"},
+    )
+    await adapter._abandon_intent(
+        agent_wallet_id=ctx["agent_wallet_id"],
+        intent_id=request.intent_id,
+        record_id=old_id,
+    )
+    owner = await service.get_record(**coords)
+    assert owner is not None and owner.record_id == new_id
+    assert owner.ledger_entry_id is None
+    assert owner.response_json is None
+    assert owner.response_reference is None
 
 
 @pytest.mark.anyio

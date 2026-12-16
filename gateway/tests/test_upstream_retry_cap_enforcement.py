@@ -1055,7 +1055,7 @@ def _inject_one_lost_counter_cas(
     """Make the first permit UPDATE that carries the counter CAS predicate miss.
 
     Stands in for a concurrent writer between the read and the guarded UPDATE:
-    the statement is not executed and reports ``rowcount`` 0, exactly what the
+    the statement is not executed and returns no rows, exactly what the
     database returns when the predicate no longer matches. Every later
     statement runs normally, so a replayed transaction succeeds and a
     non-replayed one surfaces the miss.
@@ -1080,7 +1080,7 @@ def _inject_one_lost_counter_cas(
             and "tool_call_counts_json" in rendered
         ):
             misses["count"] += 1
-            return SimpleNamespace(rowcount=0)
+            return SimpleNamespace(rowcount=0, scalar_one_or_none=lambda: None)
         return await original_execute(self, statement, *args, **kwargs)
 
     async def refresh(

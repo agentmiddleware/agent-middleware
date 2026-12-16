@@ -330,6 +330,129 @@ async def test_acp_checkout_reads_each_wallet_pair_and_receipt_permit_once(
 
 
 @pytest.mark.anyio
+async def test_acp_checkout_abandon_keeps_a_charged_or_completed_owner(
+    client, spt_stub, clean_database, monkeypatch
+):
+    """Checkout cleanup deletes only the unfinished owner it still holds.
+
+    The checkout path deletes in one statement, and that statement is the
+    only place the charge checkpoint and the stored replay are protected.
+    A stale recovery of a receiptless charge calls abandon with the original
+    record id. Dropping the charge predicate deletes that checkpoint, and
+    the recovery opens a new row. Dropping the replay predicate deletes a
+    completed row whose charge id was cleared, so the same intent can
+    charge again. A settled row is not used for either check: its receipt
+    foreign key would hide a delete that should have been refused.
+    """
+    import app.services.acp_bridge as acp_module
+    from sqlalchemy import update
+
+    from app.db.database import get_session_factory
+    from app.db.models import IdempotencyRecordModel
+
+    ctx = await provision_agent_wallet(client)
+    service = get_idempotency_service()
+    wallet_id = ctx["agent_wallet_id"]
+    settled_intent = "intent-abandon-settled"
+    charged_intent = "intent-abandon-charged"
+
+    async def abandon(key: str, record_id: str) -> bool:
+        return await service.abandon(
+            wallet_id=wallet_id,
+            endpoint=ACP_CHECKOUT_ENDPOINT,
+            idempotency_key=key,
+            expected_record_id=record_id,
+        )
+
+    async def stored(key: str):
+        return await service.get_record(
+            wallet_id=wallet_id,
+            endpoint=ACP_CHECKOUT_ENDPOINT,
+            idempotency_key=key,
+        )
+
+    fresh = await service.begin_with_record(
+        wallet_id=wallet_id,
+        endpoint=ACP_CHECKOUT_ENDPOINT,
+        idempotency_key="intent-unfinished",
+        request_payload={"intent_id": "intent-unfinished"},
+    )
+    assert await abandon("intent-unfinished", fresh.record_id) is True
+    assert await stored("intent-unfinished") is None
+
+    settled = await client.post(
+        checkout_url(ctx),
+        json=checkout_body(settled_intent),
+        headers=ctx["agent_headers"],
+    )
+    assert settled.status_code == 201, settled.text
+    settled_row = await stored(settled_intent)
+    assert settled_row is not None and settled_row.response_json
+    replay = json.loads(settled_row.response_json)
+    assert replay["status"] == "settled"
+    assert replay["receipt_id"] == settled.json()["receipt_id"]
+    reference = settled_row.response_reference
+    assert reference == replay["receipt_id"]
+
+    # Death after the charge and before the receipt leaves a checkpoint and
+    # no receipt row. Cleanup has to refuse this row on its own.
+    adapter = get_acp_commerce_adapter()
+    request = ACPCheckoutRequest.model_validate(checkout_body(charged_intent))
+    original_audit = acp_module.record_audit_event
+
+    async def _hard_death(**audit_kwargs):
+        raise KeyboardInterrupt("induced hard death before the receipt")
+
+    monkeypatch.setattr(acp_module, "record_audit_event", _hard_death)
+    with pytest.raises(KeyboardInterrupt):
+        await adapter.execute_checkout(
+            request,
+            sponsor_wallet_id=ctx["sponsor_wallet_id"],
+            agent_wallet_id=wallet_id,
+            key_id=ctx["key_id"],
+        )
+    monkeypatch.setattr(acp_module, "record_audit_event", original_audit)
+    assert len(spt_stub) == 2
+
+    open_charge = await stored(charged_intent)
+    assert open_charge is not None
+    record_id = open_charge.record_id
+    charge_id = open_charge.ledger_entry_id
+    assert charge_id and open_charge.response_json is None
+    assert await abandon(charged_intent, record_id) is False
+    kept = await stored(charged_intent)
+    assert kept is not None
+    assert kept.record_id == record_id
+    assert kept.ledger_entry_id == charge_id
+    assert kept.response_json is None
+
+    await service.complete(
+        wallet_id=wallet_id,
+        endpoint=ACP_CHECKOUT_ENDPOINT,
+        idempotency_key=charged_intent,
+        expected_record_id=record_id,
+        response_reference=reference,
+        response_json=replay,
+        status_code=200,
+    )
+    factory = get_session_factory()
+    async with factory() as session:
+        await session.execute(
+            update(IdempotencyRecordModel)
+            .where(IdempotencyRecordModel.record_id == record_id)
+            .values(ledger_entry_id=None)
+        )
+        await session.commit()
+    assert await abandon(charged_intent, record_id) is False
+    finished = await stored(charged_intent)
+    assert finished is not None
+    assert finished.record_id == record_id
+    assert finished.ledger_entry_id is None
+    assert finished.response_reference == reference
+    assert json.loads(finished.response_json) == replay
+
+
+@pytest.mark.anyio
 async def test_acp_late_checkpoint_cannot_modify_a_replacement_owner(
     client, spt_stub, clean_database, monkeypatch
 ):

@@ -56,7 +56,7 @@ from app.services.ownership import CallerIdentity
 from app.services.permits import PermitError, get_permit_service
 from app.services.receipts import ReceiptWriteContendedError, get_receipt_service
 from app.services.signing_keys import sha256_hex
-from app.services.stripe_integration import get_stripe_integration
+from app.services.stripe_integration import StripeIntegration, get_stripe_integration
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +69,11 @@ _SETTLED_STRIPE_STATUSES = frozenset({"succeeded"})
 # payments require review, even when the provider might allow cancellation.
 _CANCELABLE_STRIPE_STATUSES = frozenset(
     {"requires_action", "requires_confirmation", "requires_payment_method"}
+)
+_KNOWN_STRIPE_STATUSES = (
+    _SETTLED_STRIPE_STATUSES
+    | _CANCELABLE_STRIPE_STATUSES
+    | {"canceled", "processing", "requires_capture"}
 )
 
 # Age permits a receipt lookup or takeover of a proven pre-dispatch owner.
@@ -337,7 +342,7 @@ class ACPCommerceAdapter:
                 else "cancel_unverified"
             )
         except Exception:
-            logger.exception(
+            logger.error(
                 "Failed to cancel unsettled PaymentIntent %s for order %s",
                 payment_intent_id,
                 order_id,
@@ -658,7 +663,8 @@ class ACPCommerceAdapter:
                     },
                 )
             except Exception:
-                logger.exception(
+                # A chained provider exception may contain payment secrets.
+                logger.error(
                     "Failed to record %s audit evidence for order %s",
                     event,
                     order_id,
@@ -687,27 +693,35 @@ class ACPCommerceAdapter:
                 currency=currency,
                 idempotency_key=stripe_idem_key,
             )
+            reference = StripeIntegration.payment_intent_reference(
+                charge.get("payment_intent_id")
+            )
+            status = charge.get("status")
+            if not isinstance(status, str) or status not in _KNOWN_STRIPE_STATUSES:
+                status = None
             if (
-                not isinstance(charge.get("payment_intent_id"), str)
-                or not charge["payment_intent_id"].strip()
+                reference is None
+                or status is None
                 or type(charge.get("amount")) is not int
                 or charge["amount"] != total_minor
                 or charge.get("currency") != currency
                 or (
-                    charge.get("status") in _SETTLED_STRIPE_STATUSES
+                    status in _SETTLED_STRIPE_STATUSES
                     and (
                         type(charge.get("amount_received")) is not int
                         or charge["amount_received"] != total_minor
                     )
                 )
             ):
+                if reference is not None:
+                    await _preserve_reference(reference)
                 charge_evidence = {
-                    "stripe_payment_intent_id": charge.get("payment_intent_id"),
-                    "stripe_payment_status": charge.get("status"),
+                    "stripe_payment_intent_id": reference,
+                    "stripe_payment_status": status,
                 }
                 raise RuntimeError("acp_spt_settlement_mismatch")
-            if charge.get("status") not in _SETTLED_STRIPE_STATUSES:
-                await _preserve_reference(charge["payment_intent_id"])
+            if status not in _SETTLED_STRIPE_STATUSES:
+                await _preserve_reference(reference)
                 charge_evidence = await self._cancel_unsettled_charge(
                     charge,
                     order_id=order_id,
@@ -715,6 +729,12 @@ class ACPCommerceAdapter:
                 )
                 raise RuntimeError("acp_spt_not_settled")
         except Exception as exc:
+            # A failed confirmation can carry an intent even without a
+            # charge response. Its id never authorizes a release or retry.
+            attached = StripeIntegration.payment_intent_reference(exc)
+            if attached is not None:
+                await _preserve_reference(attached)
+                charge_evidence["stripe_payment_intent_id"] = attached
             await _record_failure_evidence(
                 "acp_checkout_charge_failed", exc, charge_evidence
             )

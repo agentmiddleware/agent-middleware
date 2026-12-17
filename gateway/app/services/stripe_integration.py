@@ -12,6 +12,7 @@ Architecture:
 
 import json
 import logging
+import re
 from decimal import Decimal, InvalidOperation
 from typing import Any, Optional, cast
 from uuid import uuid4
@@ -105,6 +106,21 @@ class StripeIntegration:
             return container[key]
         except (KeyError, TypeError, AttributeError):
             return default
+
+    @staticmethod
+    def payment_intent_reference(value: object) -> str | None:
+        """Accept only a PaymentIntent id that fits the reconciliation marker."""
+        if isinstance(value, stripe.StripeError):
+            value = StripeIntegration._stripe_value(value.error, "payment_intent")
+            if not isinstance(value, str):
+                value = StripeIntegration._stripe_value(value, "id")
+        if (
+            isinstance(value, str)
+            and re.fullmatch(r"pi_[A-Za-z0-9][A-Za-z0-9_]{0,60}", value)
+            and "_secret_" not in value
+        ):
+            return value
+        return None
 
     @staticmethod
     def _is_duplicate_payment_intent_error(exc: IntegrityError) -> bool:
@@ -368,7 +384,7 @@ class StripeIntegration:
         # thread so it never blocks the event loop mid-checkout.
         intent = await to_thread.run_sync(_create_payment_intent)
 
-        intent_id = self._stripe_value(intent, "id")
+        intent_id = self.payment_intent_reference(self._stripe_value(intent, "id"))
         logger.info(
             "Confirmed shared-payment-token PaymentIntent %s for %s minor units",
             intent_id,

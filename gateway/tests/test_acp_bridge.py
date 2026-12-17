@@ -1606,6 +1606,99 @@ async def test_acp_ambiguous_charge_failure_leaves_audit_evidence(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("source", "audit_down"),
+    [
+        ("missing_received", True),
+        ("secret_response", False),
+        ("malformed_status", False),
+        ("stripe_object", True),
+        ("stripe_object", False),
+        ("stripe_string", False),
+        ("secret", False),
+        ("no_attachment", False),
+    ],
+)
+async def test_acp_unconfirmed_reference_is_only_reconciliation_evidence(
+    monkeypatch, crash_recovery_ctx, caplog, source, audit_down
+):
+    import stripe
+
+    kwargs = crash_recovery_ctx["kwargs"]
+    wallet = kwargs["agent_wallet_id"]
+    adapter = crash_recovery_ctx["adapter"]
+    request = ACPCheckoutRequest(**checkout_body("intent-provider-evidence"))
+    calls = []
+    reference = "pi_acp_unconfirmed"
+    secret = f"{reference}_secret_{SPT_TOKEN}"
+
+    def create(**params):
+        calls.append(params["idempotency_key"])
+        intent = {
+            "id": reference,
+            "object": "payment_intent",
+            "status": "succeeded",
+            "amount": params["amount"],
+            "currency": params["currency"],
+            "client_secret": secret,
+        }
+        if source == "missing_received":
+            return intent
+        if source == "secret_response":
+            return {**intent, "id": secret, "amount_received": params["amount"]}
+        if source == "malformed_status":
+            return {**intent, "status": {"private": SPT_TOKEN}}
+        attachment = {
+            "stripe_object": intent,
+            "stripe_string": reference,
+            "secret": secret,
+        }.get(source)
+        raise stripe.APIError(
+            SPT_TOKEN, json_body={"error": {"payment_intent": attachment}}
+        )
+
+    async def fail_audit(**fields):
+        raise RuntimeError("audit unavailable")
+
+    def unexpected_cancel(*args, **fields):
+        pytest.fail("a reference cannot authorize cancellation")
+
+    monkeypatch.setattr(stripe.PaymentIntent, "create", create)
+    monkeypatch.setattr(stripe.PaymentIntent, "cancel", unexpected_cancel)
+    if audit_down:
+        monkeypatch.setattr("app.services.acp_bridge.record_audit_event", fail_audit)
+    with pytest.raises(ACPBridgeError, match="acp_intent_in_progress"):
+        await adapter.execute_checkout(request, **kwargs)
+    await _backdate_intent_record(request.intent_id, wallet_id=wallet)
+    with pytest.raises(ACPBridgeError, match="acp_intent_in_progress"):
+        await adapter.execute_checkout(request, **kwargs)
+    assert len(calls) == 1
+    expected = (
+        None if source in ("no_attachment", "secret", "secret_response") else reference
+    )
+    service = get_idempotency_service()
+    coords = dict(wallet_id=wallet, idempotency_key=request.intent_id)
+    guard = await service.get_record(**coords, endpoint=ACP_LOST_SETTLEMENT_ENDPOINT)
+    owner = await service.get_record(**coords, endpoint=ACP_CHECKOUT_ENDPOINT)
+    assert guard.ledger_entry_id == expected
+    assert owner.ledger_entry_id is None and owner.response_json is None
+    assert (
+        SPT_TOKEN not in guard.model_dump_json() + owner.model_dump_json() + caplog.text
+    )
+    events = await list_audit_events(request_id=f"acp-{request.intent_id}")
+    if audit_down:
+        assert not events
+    else:
+        assert len(events) == 1 and events[0].event == "acp_checkout_charge_failed"
+        assert events[0].metadata.get("stripe_payment_intent_id") == expected
+        assert events[0].metadata["stripe_idempotency_key"] == calls[0]
+        assert SPT_TOKEN not in json.dumps(events[0].metadata)
+    permits, count = await get_permit_service().list_permits(wallet_id=wallet)
+    assert count == 1 and permits[0].spent_credits == permits[0].max_credits > 0
+    assert (await get_receipt_service().list_receipts())[1] == 0
+
+
+@pytest.mark.anyio
 async def test_charge_shared_payment_token_runs_stripe_io_off_the_event_loop(
     monkeypatch,
 ):

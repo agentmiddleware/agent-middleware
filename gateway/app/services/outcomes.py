@@ -51,6 +51,7 @@ logger = logging.getLogger(__name__)
 
 OBSERVATION_WINDOW = timedelta(hours=24)
 _CONFIRMED = {"confirmed_success", "confirmed_effect_mismatch"}
+_QUEUED = ("observing", "rechecking")
 _SOURCES = {
     adapters.CALENDAR_CONTRACT: adapters.CALENDAR_SOURCE,
     adapters.STRIPE_CONTRACT: adapters.STRIPE_SOURCE,
@@ -399,6 +400,15 @@ async def _append(
 
 def _status(binding: _Binding, outcome: OutcomeResponse, now: datetime) -> str:
     attempt = binding.attempt
+    if (
+        outcome.outcome == "confirmed_success"
+        and outcome.observation_trust == "provider_readback"
+        and get_settings().OUTCOME_RECHECK_SUCCESSES
+        and now < binding.deadline
+    ):
+        # Distinguish a known effect from an unresolved attempt. An operator
+        # can stop follow-up reads without stopping first observations.
+        return "rechecking"
     # A configured API can independently check a signed provider observation.
     # Failure to obtain a stronger observation never undoes a proven effect.
     waiting_for_api = (
@@ -414,6 +424,29 @@ def _status(binding: _Binding, outcome: OutcomeResponse, now: datetime) -> str:
     ):
         return outcome.outcome
     return "observing"
+
+
+def _keep_verified_observation(
+    latest: OutcomeResponse,
+    fields: ObservationFields,
+    trust: Trust,
+    decision: Outcome,
+    binding: _Binding,
+) -> bool:
+    """A later direct contradiction can qualify a prior direct success once."""
+    if latest.observation_trust != "provider_readback":
+        # Preserve the existing stronger-source rule for signed statements.
+        return decision not in _CONFIRMED
+    return not (
+        binding.attempt.reconcile_status == "rechecking"
+        and get_settings().OUTCOME_RECHECK_SUCCESSES
+        and latest.outcome == "confirmed_success"
+        and decision == "confirmed_effect_mismatch"
+        and trust == "provider_readback"
+        and to_naive_utc(datetime.fromisoformat(latest.observed_at))
+        < to_naive_utc(datetime.fromisoformat(fields.observed_at))
+        < binding.deadline
+    )
 
 
 async def _schedule(
@@ -433,14 +466,14 @@ async def _schedule(
     if lease is not None:
         statement = statement.where(col(Attempt.reconcile_lease_owner) == lease)
         values["reconcile_probe_count"] = probe_count + 1
-        if status == "observing":
+        if status in _QUEUED:
             backoff = min(60, 2 ** min(6, probe_count))
             values["reconcile_next_probe_at"] = min(
                 deadline, now + timedelta(minutes=backoff)
             )
-    if status != "observing":
+    if status not in _QUEUED:
         values.update(reconciled_at=now, reconcile_next_probe_at=None)
-    if lease is not None or status != "observing":
+    if lease is not None or status not in _QUEUED:
         values.update(reconcile_lease_owner=None, reconcile_lease_expires_at=None)
     released = await session.scalar(
         statement.values(**values).returning(col(Attempt.attempt_id))
@@ -493,9 +526,8 @@ async def _record(
                 and (
                     (
                         latest.outcome in _CONFIRMED
-                        and (
-                            latest.observation_trust == "provider_readback"
-                            or decision not in _CONFIRMED
+                        and _keep_verified_observation(
+                            latest, fields, trust, decision, binding
                         )
                     )
                     or (
@@ -557,7 +589,7 @@ def _due(now: datetime) -> tuple[Any, ...]:
         ),
         or_(
             col(Attempt.reconcile_status).is_(None),
-            col(Attempt.reconcile_status) == "observing",
+            col(Attempt.reconcile_status).in_(_QUEUED),
         ),
         or_(
             col(Attempt.reconcile_next_probe_at).is_(None),
@@ -574,17 +606,22 @@ async def _probe(receipt_id: str, attempt_id: str, created_at: datetime) -> bool
     now = utc_now()
     lease = uuid.uuid4().hex
     async with get_session_factory()() as session, session.begin():
-        claimed = await session.scalar(
-            update(Attempt)
-            .where(col(Attempt.attempt_id) == attempt_id, *_due(now))
-            .values(
-                reconcile_lease_owner=lease,
-                reconcile_lease_expires_at=now + timedelta(minutes=1),
+        claimed = (
+            await session.execute(
+                update(Attempt)
+                .where(col(Attempt.attempt_id) == attempt_id, *_due(now))
+                .values(
+                    reconcile_lease_owner=lease,
+                    reconcile_lease_expires_at=now + timedelta(minutes=1),
+                )
+                .returning(
+                    col(Attempt.reconcile_probe_count), col(Attempt.reconcile_status)
+                )
             )
-            .returning(col(Attempt.reconcile_probe_count))
-        )
+        ).one_or_none()
         if claimed is None:
             return False
+        probe_count, prior_status = claimed
     try:
         await _observe(receipt_id, attempt_id, lease, now)
     except Exception as exc:
@@ -601,13 +638,18 @@ async def _probe(receipt_id: str, attempt_id: str, created_at: datetime) -> bool
         }
         now = utc_now()
         deadline = created_at + OBSERVATION_WINDOW
+        status = "observing"
+        if invalid or now >= deadline:
+            status = "operator_review"
+        elif prior_status == "rechecking":
+            status = "rechecking"
         async with get_session_factory()() as session, session.begin():
             await _schedule(
                 session,
                 attempt_id,
                 lease=lease,
-                probe_count=claimed,
-                status="operator_review" if invalid or now >= deadline else "observing",
+                probe_count=probe_count,
+                status=status,
                 now=now,
                 deadline=deadline,
             )
@@ -627,7 +669,10 @@ async def _observe(receipt_id: str, attempt_id: str, lease: str, now: datetime) 
     # No database transaction spans network I/O. Revalidate every binding and
     # compare the lease again when committing the independently fetched result.
     result = None
-    if now < binding.deadline:
+    if now < binding.deadline and (
+        binding.attempt.reconcile_status != "rechecking"
+        or get_settings().OUTCOME_RECHECK_SUCCESSES
+    ):
         try:
             result = await asyncio.wait_for(
                 adapters.read_back(
@@ -642,6 +687,20 @@ async def _observe(receipt_id: str, attempt_id: str, lease: str, now: datetime) 
             )
         except (TimeoutError, ValueError):
             pass
+        except Exception as exc:
+            # A failed last read must not send an already confirmed effect
+            # to manual review. Use the normal no-evidence path, which checks
+            # the signed head and lease again before closing the schedule.
+            if (
+                binding.attempt.reconcile_status != "rechecking"
+                or utc_now() < binding.deadline
+            ):
+                raise
+            logger.warning(
+                "outcome_recheck_expired receipt_id=%s error=%s",
+                receipt_id,
+                type(exc).__name__,
+            )
     if not result or result.observation_source != _SOURCES[binding.contract]:
         result = adapters.Observation("NO_EVIDENCE", "unavailable", None, None, [])
     fields = ObservationFields.model_validate(

@@ -83,7 +83,7 @@ approvals, frozen wallets, refunds and uncertain dispatches.
 | `success` | Tool returned a valid result; receipt committed | **Charged** | A valid response reached the gateway; the downstream effect is not independently proven | 200 | `test_governed_mcp_invoke_returns_receipt_and_replay_does_not_double_charge`, `test_governed_upstream_success_replays_without_second_debit_or_dispatch` |
 | `denied` | Permit, wallet-policy, recipient-domain, or human-approval denial — all evaluated **before money moves** | Never debited; reservation released | No gateway dispatch | 403 / `-32003` | `test_frozen_wallet_denial_returns_receipt_and_replays_without_charge`, `test_out_of_scope_governed_mcp_denial_returns_receipt`, `test_rejected_approval_is_terminal_and_replays`, `test_upstream_permit_denials_never_charge_or_dispatch` |
 | `insufficient_funds` | The charge itself was refused (balance, child-wallet cap, daily limit) | Never debited; reservation released | No gateway dispatch | 402 / `-32004` | `test_insufficient_funds_returns_receipt_and_replays_without_charge` |
-| `failed_refunded` | A **confirmed** failure: local tool raised; upstream returned `isError: true`; DNS/TLS/`initialize` failed before the remote dispatch claim; charge refused on the upstream path; or a crash before dispatch, finalized by the reconciler | Debit refunded (or never taken). The receipt signs `credits_charged = 0`; the ledger separately proves the correlated refund | An `isError` response may have reached the gateway; pre-claim cases were not dispatched; no downstream effect is independently proven | 500 or 502 / `-32006` (402/403 for refused charges) | Pre-claim failure, guarded completion, and reconciliation tests in `tests/test_mcp_upstream_governed.py`, `tests/test_mcp_dispatch_router_claim.py`, and `tests/test_mcp_dispatch_reconciliation.py` |
+| `failed_refunded` | The gateway recorded a failure. The local tool raised, the upstream returned `isError: true`, DNS/TLS/`initialize` failed before the remote dispatch claim, the charge was refused on the upstream path, or the reconciler finalized a pre-dispatch crash | Debit refunded (or never taken). The receipt signs `credits_charged = 0`; the ledger separately proves the correlated refund | An `isError` response may have reached the gateway; pre-claim cases were not dispatched; no downstream effect is independently proven | 500 or 502 / `-32006` (402/403 for refused charges) | Pre-claim failure, guarded completion, and reconciliation tests in `tests/test_mcp_upstream_governed.py`, `tests/test_mcp_dispatch_router_claim.py`, and `tests/test_mcp_dispatch_reconciliation.py` |
 | `delivery_uncertain` | The one-shot remote dispatch claim was committed, then a timeout, transport failure, or process death left the outcome unknowable | **Stays charged.** Never redispatched | **Unknown** — that is the definition | 504 / `-32005` | Stale-claim reconciliation and PostgreSQL process-kill cases |
 | `response_rejected` | The upstream **did** respond, but the response is unusable: invalid shape, reflected bearer token, non-serializable, or over the byte cap (wire-level or at persistence) | **Stays charged** | A response reached the gateway; the downstream effect is not independently proven | 502 / `-32006` | `test_confirmed_result_rejected_by_persistence_is_terminal_and_replayable`, `test_terminal_response_rejected_retains_charge_and_is_replayable` |
 | `failed_unrefunded` | A refund was owed and the refund **itself** failed | Charged; a durable operator work item is created atomically with the receipt | Depends on the underlying failure | 500 / `-32603` | `test_governed_refund_failure_keeps_permit_budget_reserved`, `test_refund_reconciliation_retries_exactly_once_and_preserves_agent_replay` |
@@ -449,9 +449,11 @@ over-nested body with `-32602`; a plain syntax error is the SDK's own
 
 ## Refunds are written at most once
 
-`failed_refunded` means the correlated refund is already durable — the receipt
-signs a net charge of zero, and the evidence layer independently requires the
-refund ledger row to exist. When the refund itself fails, the system does not
+`failed_refunded` signs a net charge of zero. When a debit occurred, the
+evidence layer independently requires a correlated refund ledger row.
+An `upstream_returned_error` can follow a completed tool action. Reconcile
+the [original operation](denial-details.md#dispatch-tool-execution-and-refund)
+before authorizing a replacement. If the AMW credit refund itself fails, the system does not
 pretend: it signs `failed_unrefunded` **atomically with** a durable
 reconciliation work item, and an operator (bootstrap-admin only) retries it
 later. That retry cannot double-refund under concurrency: the refund entry id is

@@ -6,9 +6,12 @@ import base64
 import hashlib
 import json
 import math
+import re
 import warnings
 from dataclasses import dataclass
 from typing import Any
+
+from .jcs import dumps
 
 _DEFAULT_DROPPED = frozenset(
     {
@@ -181,6 +184,33 @@ def _filter_args(
 
 
 class _RequestKeyHelper:
+    @staticmethod
+    def for_operation(*, principal: str, provider_target: str, business_operation_id: str) -> str:
+        """Derive a stable request key from the signed intent's identity fields.
+
+        Use trusted, durable values. This local helper grants no authority and
+        cannot enforce uniqueness across wallets or permits. Keep the original
+        key and complete request unchanged on retry.
+        """
+        for label, value in (("principal", principal), ("provider_target", provider_target)):
+            if (
+                type(value) is not str
+                or not value.strip()
+                or value != value.strip()
+                or not value.isprintable()
+            ):
+                raise ValueError(f"{label} must be a nonempty, unpadded printable string")
+        # Mirror the gateway's single-operation permit identifier constraints.
+        if type(business_operation_id) is not str or not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", business_operation_id
+        ):
+            raise ValueError("invalid business_operation_id")
+
+        # Domain-separate this caller key from both the signed intent hash and
+        # the existing argument-derived request key. No attempt data enters it.
+        identity = ["amw-operation-key-v1", principal, provider_target, business_operation_id]
+        return "amwop1_" + hashlib.sha256(dumps(identity)).hexdigest()
+
     def __call__(
         self,
         tool: str,

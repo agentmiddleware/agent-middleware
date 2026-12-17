@@ -278,6 +278,35 @@ use them only when those inputs uniquely identify one intended action.
 the [request keys guide](https://github.com/agentmiddleware/agent-middleware/blob/main/gateway/docs/concepts/request-keys.md) for
 gateway retry behavior and error shapes.
 
+### Recover the same request key after a restart
+
+For a new operation, use the principal and provider target from trusted
+configuration and allocate one durable `business_operation_id` per action.
+Keep those three values in your workflow record before sending. A restarted
+worker can derive the same key without asking a model to reproduce the arguments.
+
+```python
+from amw import request_key
+
+key = request_key.for_operation(
+    principal=principal,
+    provider_target=provider_target,
+    business_operation_id=business_operation_id,
+)
+```
+
+Pass `idempotency_key=key` to both `preflight_tool()` and `invoke_tool()`.
+Retry with the original tool, arguments, wallet, permit and key. Changing the
+arguments leaves this key unchanged so the gateway can detect a conflict.
+Keep the original key for operations already in flight, even if another
+method generated it.
+
+A request key grants no authority. For protection across wallets or replacement
+permits, configure the [signed intent pilot](https://github.com/agentmiddleware/agent-middleware/blob/main/gateway/docs/intent-pilot.md)
+on every tool alias in the same deployment. Bind the same operation ID into
+the permit and signed grant and pass the grant via `intent=`. If delivery is
+uncertain, reconcile the original attempt before considering another dispatch.
+
 The client defaults to `http://localhost:8000`, never a hosted server.
 Pass `base_url` explicitly for any other deployment.
 

@@ -113,6 +113,31 @@ backoff up to one hour. At 24 hours from receipt issuance the next sweep
 ends inconclusive polling with `operator_review`. Later trusted evidence can
 still resolve the case. Missing evidence never proves non-delivery.
 
+### Recheck a direct confirmation
+
+A direct success describes the matching records visible at `observed_at`.
+For a bounded follow-up, enable `OUTCOME_RECHECK_SUCCESSES=true` on every
+worker before testing. It is off by default. It only affects new direct
+confirmations on outcome-enabled tools. It never reopens closed attempts.
+Budget for additional provider reads on the existing backoff schedule.
+The original 24-hour deadline stays fixed, including across restarts.
+
+The internal `rechecking` state counts as open and resolved. A strictly
+later direct read before the deadline can establish a mismatch, including
+a second correlated effect. AMW appends one signed
+`confirmed_effect_mismatch` revision linked by `previous_outcome_digest`
+and stops polling. Unchanged success, inconclusive evidence and older reads
+leave the current signed observation intact. Manual submissions cannot
+override it. The receipt, debit, replay response and authorization are unchanged.
+
+Turning the switch off closes scheduled follow-ups on their next sweep
+without another provider read. Drain follow-ups this way before reverting
+to workers that do not recognize `rechecking`. A cutoff limits the cost
+of polling. It cannot establish historical uniqueness or catch effects
+that become visible after the last read. See the
+[provider contract checklist](provider-recovery.md) and
+[aggregate report](outcome-metrics.md).
+
 The worker prioritizes expired cases, then takes the oldest due checks
 across new dispatches and retries. If the gateway cannot authenticate a
 receipt, binding or prior revision, it flags the attempt for operator

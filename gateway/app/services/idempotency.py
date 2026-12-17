@@ -1297,6 +1297,66 @@ class IdempotencyService:
         if cast(Any, result).rowcount != 1:
             raise IdempotencyInProgressError("idempotency_in_progress")
 
+    async def cancelled_invoke_is_unspent(
+        self,
+        *,
+        wallet_id: str,
+        endpoint: str,
+        idempotency_key: str,
+        expected_record_id: str,
+        approval: tuple[str, str] | None = None,
+    ) -> bool:
+        """Resolve a cancelled local debit or interrupted approval before unwind.
+
+        The charging coroutine has exited. Its transaction may still be
+        committing: take the same owner lock as billing before inspecting the
+        checkpoint and operation ledger. The no-op write also acquires a
+        SQLite writer lock, where FOR UPDATE alone would not wait.
+        """
+        factory = get_session_factory()
+        async with factory() as session, session.begin():
+            locked = await session.execute(
+                update(IdempotencyRecordModel)
+                .where(
+                    *_idempotency_predicates(wallet_id, endpoint, idempotency_key),
+                    col(IdempotencyRecordModel.record_id) == expected_record_id,
+                    col(IdempotencyRecordModel.ledger_entry_id).is_(None),
+                    col(IdempotencyRecordModel.response_reference).is_(None),
+                    col(IdempotencyRecordModel.response_json).is_(None),
+                )
+                .values(status_code=IdempotencyRecordModel.status_code)
+                .returning(col(IdempotencyRecordModel.operation_kind))
+                .execution_options(synchronize_session=False)
+            )
+            kind = locked.scalar_one_or_none()
+            if kind is None or (approval is None and kind != "local"):
+                return False
+            if (
+                await session.scalar(
+                    select(col(LedgerEntryModel.entry_id))
+                    .where(col(LedgerEntryModel.operation_key) == expected_record_id)
+                    .limit(1)
+                )
+                is not None
+            ):
+                return False
+            if approval is None:
+                return True
+            # The approval commit can have landed even when its result never
+            # reached the caller. Serialize this read with the single-use CAS.
+            permit_id, tool = approval
+            status = await session.scalar(
+                select(col(HumanApprovalModel.status))
+                .where(
+                    col(HumanApprovalModel.wallet_id) == wallet_id,
+                    col(HumanApprovalModel.permit_id) == permit_id,
+                    col(HumanApprovalModel.tool) == tool,
+                    col(HumanApprovalModel.idempotency_key) == idempotency_key,
+                )
+                .with_for_update()
+            )
+            return status != "consumed"
+
     async def abandon(
         self,
         *,

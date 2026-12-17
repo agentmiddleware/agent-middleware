@@ -4,6 +4,12 @@ This repository starts with a fresh history. Releases are listed here once tagge
 
 ## [Unreleased]
 
+- Gateway: requests refused on `/mcp/messages` before permit evaluation can
+  leave one durable `mcp.preperm_reject` audit record (reason code and
+  non-secret identifiers only; no receipt ID). Defaults
+  `AUDIT_PREPERM_REJECTS=true` and `AUDIT_PREPERM_REJECT_UNAUTHENTICATED=false`.
+  Origin verification is not implemented. AMW remains a pre-revenue Preview
+  under Fair Source FSL-1.1-ALv2.
 - Gateway: arguments to a local tool are checked against its advertised
   `inputSchema` before any reservation or debit. Arguments that do not match
   now answer JSON-RPC `-32602` (REST `400`) with `invalid_arguments` and a

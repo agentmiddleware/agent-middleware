@@ -2519,7 +2519,11 @@ async def _execute_registered_tool_inner(
                                 "request_hash": effective_request_hash,
                             },
                         )
-                        receipt_payload = await _finalize_governed_denial(
+                        # Local name: do not bind receipt_payload here. The
+                        # first assignment in this function would pin mypy to
+                        # dict[str, Any] and break later receipt_payload = None
+                        # branches that already exist below.
+                        intent_denial_receipt = await _finalize_governed_denial(
                             unaccepted_action_owner_id=idem_begin.record_id,
                             idem=idem,
                             effects_committed=False,
@@ -2542,7 +2546,7 @@ async def _execute_registered_tool_inner(
                         )
                         raise ToolPermissionDenied(
                             reason,
-                            receipt=receipt_payload,
+                            receipt=intent_denial_receipt,
                             details=denial_validation.details,
                         )
 
@@ -6108,6 +6112,7 @@ async def _invoke_tool_response(
             permit_id=None,
             quote_id=None,
             idempotency_key=None,
+            intent_id=None,
         )
 
     wallet_id = mcp_context.wallet_id or auth.wallet_id

@@ -571,7 +571,9 @@ class PermitService:
             signer = get_signing_key_service()
             key = None
             if not refresh_after_commit:
-                key = await signer.configured_key_for_signing(session=session)
+                key = await signer.configured_key_for_signing(
+                    session=session, hold_for_mint=True
+                )
                 if key is None:
                     # Bootstrap needs a connection of its own. Finish it before
                     # reading funding and revalidate in the mint transaction.

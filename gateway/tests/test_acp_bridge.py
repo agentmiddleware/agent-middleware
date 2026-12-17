@@ -849,7 +849,8 @@ async def test_acp_rechecks_funding_after_signer_bootstrap(
     ensure = signer.ensure_active_key
     bootstrapped = False
 
-    async def first_lookup(*, session):
+    async def first_lookup(*, session, hold_for_mint):
+        assert hold_for_mint
         monkeypatch.setattr(signer, "configured_key_for_signing", lookup)
         return None  # Simulate a cold registry on the checkout connection.
 

@@ -324,12 +324,19 @@ class SigningKeyService:
             raise SigningKeyError("signing_key_status_invalid")
 
     async def configured_key_for_signing(
-        self, *, session: AsyncSession
+        self, *, session: AsyncSession, hold_for_mint: bool = False
     ) -> SigningKeyModel | None:
-        """Read fresh signing authority without writing in a caller's transaction."""
+        """Read fresh signing authority in the caller's transaction."""
         # Loading a development key first establishes its content-based ID.
         public_key_b64 = self._public_key_b64()
-        key = await self.get_public_key(self._key_id, session=session)
+        # PostgreSQL FOR SHARE lets concurrent mints use the key but blocks
+        # retirement or disablement until the mint commits or rolls back.
+        key = await session.get(
+            SigningKeyModel,
+            self._key_id,
+            populate_existing=True,
+            with_for_update={"read": True} if hold_for_mint else None,
+        )
         if key is not None:
             self._assert_public_key_mapping(key, public_key_b64)
             self._assert_configured_key_can_sign(key)

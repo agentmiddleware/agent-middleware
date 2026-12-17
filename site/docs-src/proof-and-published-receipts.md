@@ -9,7 +9,13 @@ description: Verify the published sample Receipt offline and understand what it 
 
 Verify the historical sample from the [published proof page](https://www.agentmiddleware.dev/proof/). It is a self issued `partner.echo` Receipt. It is not customer evidence or a test of the deployment running today.
 
-## Verify the sample
+## Try a signature check
+
+Open the [payout retry receipt](/proof/?sample=replay#inspector) and select **Verify signature**. Select **Tamper with copy** to change one digit in the charge. The browser checks the edited bytes against the same signature. Select **Restore original** to check the original bytes again.
+
+The [retry demo](/#retry-demo) uses a local payout simulator. No money moved. Its call and debit counts are separate test observations. The signed receipt covers one gateway result. For this payout sample the expected issuer label is `http://sandbox`. Use its own matching downloads for offline verification.
+
+## Verify the historical echo sample
 
 Download the Receipt, matching public key snapshot, and standalone verifier. Then verify the saved files:
 

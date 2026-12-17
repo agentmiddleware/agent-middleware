@@ -9,7 +9,7 @@
       content="Reuse the same request key and payload to retrieve a finalized call’s receipt without another gateway dispatch."
     />
     <meta name="robots" content="index, follow" />
-    <meta name="theme-color" content="#ffffff" />
+    <meta name="theme-color" content="#fcfcfa" />
     <link rel="canonical" href="https://www.agentmiddleware.dev/" />
     <!-- One language, stated rather than guessed: hreflang plus x-default keeps
          a search engine from inventing a regional variant of a single-locale
@@ -41,7 +41,7 @@
     <meta property="og:image:height" content="630" />
     <meta
       property="og:image:alt"
-      content="Agent Middleware API: authorize one agent action and retry with the same key"
+      content="Agent Middleware gateway layers. Let agents retry safely."
     />
     <meta name="twitter:card" content="summary_large_image" />
     <meta
@@ -159,6 +159,8 @@
     @@FONT_PRELOADS@@
     <link rel="stylesheet" href="/fonts.css?v=@@FONTS_CSS_VERSION@@" />
     <link rel="stylesheet" href="/styles.css?v=@@STYLES_CSS_VERSION@@" />
+    <link rel="stylesheet" href="/experience.css" />
+    <script defer src="/retry-demo.js"></script>
     <!-- Blocking on purpose: saved accessibility preferences must apply before
          first paint. Kept in a file rather than inline so the Content-Security-
          Policy can be script-src 'self' with no 'unsafe-inline'. -->
@@ -181,63 +183,107 @@
 
     <main id="main">
       <header class="hero-v2" id="top">
-        <div class="hero-v2-inner">
+        <div class="hero-v2-inner home-width">
           <div class="hero-v2-intro">
-            <h1>Let agents retry safely.</h1>
-            <p class="hero-v2-audience">For developers whose AI agents call real tools and APIs, and who need every call permitted, logged and safe to retry.</p>
-            <p class="hero-v2-boundary">For each accepted request key, the gateway calls the configured upstream tool at most once and debits at most once. Finalized or reconciled calls have a signed receipt.</p>
+            <div class="home-kicker">MCP gateway</div>
+            <h1>Let agents<br /> retry safely<span>.</span></h1>
+            <p class="hero-v2-audience">Set permissions and budgets for AI agents. Retry with the same key and payload. The gateway won’t send or charge for the call twice.</p>
             <div class="hero-v2-actions">
-              <button class="hero-v2-action hero-v2-action-primary" id="home-key-trigger" type="button" aria-haspopup="dialog" aria-controls="home-key-panel" data-analytics-event="demo_key_click" data-cta-id="home-key-trigger" hidden>Get a demo key</button>
-              <a class="hero-v2-action hero-v2-action-primary" id="home-key-fallback" href="#home-hero-curl">Get a demo key with curl</a>
-              <a class="hero-v2-action hero-v2-action-secondary" href="https://github.com/agentmiddleware/amw-demo" rel="noopener noreferrer">Run the quickstart: amw-demo <span aria-hidden="true">→</span></a>
+              <a class="hero-v2-action hero-v2-action-primary" href="#retry-demo" id="see-retry">See a retry</a>
+              <button class="hero-v2-action hero-v2-action-secondary" id="home-key-trigger" type="button" aria-haspopup="dialog" aria-controls="home-key-panel" data-analytics-event="demo_key_click" data-cta-id="home-key-trigger" hidden>Get a demo key</button>
+              <a class="hero-v2-action hero-v2-action-secondary" id="home-key-fallback" href="#home-hero-curl">Get a demo key with curl</a>
             </div>
           </div>
-          <section class="hero-v2-code" id="retry-demo" aria-label="Quickstart commands">
-            <div class="hero-v2-tabs">
-              <span class="hero-v2-tab hero-v2-tab-active">Python</span>
-              <span class="hero-v2-tab"><code>curl</code></span>
-            </div>
-            <div class="hero-v2-command-row">
-              <pre id="home-hero-python" tabindex="0"><code>git clone https://github.com/agentmiddleware/amw-demo.git
-cd amw-demo
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -e .
-export AMW_API_KEY='YOUR_DEMO_KEY'
-export AMW_WALLET_ID='YOUR_WALLET_ID'
-python examples/permit_echo_retry.py</code></pre>
-              <button id="home-hero-python-copy" type="button" aria-label="Copy Python commands" hidden disabled>Copy</button>
-            </div>
-            <div class="hero-v2-command-row hero-v2-curl-row">
-              <pre id="home-hero-curl" tabindex="0"><code>curl -s -X POST https://api.agentmiddleware.dev/v1/demo/keys</code></pre>
-              <button id="home-hero-curl-copy" type="button" aria-label="Copy curl command" hidden>Copy</button>
-            </div>
-            <p class="hero-v2-code-note"><span id="home-copy-help" hidden>After you get a demo key, Copy includes the key and wallet ID in the Python commands. </span>With curl, replace both export placeholders using <code>api_key</code> and <code>wallet_id</code> from the response.</p>
-            <p class="hero-v2-copy-status" id="home-hero-copy-status" role="status" aria-live="polite"></p>
-          </section>
-          <section class="hero-v2-flow" aria-label="Four step request flow">
-            <article class="hero-v2-step">
-              <div class="hero-v2-step-heading"><span>1</span><h2>Permit</h2></div>
-              <p>tool <code>partner.echo</code>, budget, expiry.</p>
-            </article>
-            <article class="hero-v2-step">
-              <div class="hero-v2-step-heading"><span>2</span><h2>Call</h2></div>
-              <p>An accepted request key allows at most one gateway dispatch and one debit.</p>
-            </article>
-            <article class="hero-v2-step hero-v2-step-retry">
-              <div class="hero-v2-step-heading"><span>3</span><h2>Retry</h2></div>
-              <p>Repeat the same key and payload to retrieve the finalized receipt.</p>
-              <div class="hero-v2-retry-confirm"><span aria-hidden="true">✓</span>No second gateway dispatch.</div>
-            </article>
-            <article class="hero-v2-step">
-              <div class="hero-v2-step-heading"><span>4</span><h2>Receipt</h2></div>
-              <p>signed, can be checked offline.</p>
-              <span class="hero-v2-signed" role="img" aria-label="signed">✓</span>
-            </article>
-          </section>
-          <p class="hero-v2-license">Apache 2.0 (gateway is Fair Source, FSL-1.1)</p>
+          <div class="gateway-diagram" aria-hidden="true">@@GATEWAY_DIAGRAM@@</div>
         </div>
       </header>
+
+      <section id="retry-demo" class="lab" aria-labelledby="lab-title" tabindex="-1">
+        <div class="home-width lab-grid">
+          <div class="lab-copy">
+            <p class="home-kicker">Interactive demo</p>
+            <h2 id="lab-title">Payout sent.<br /> Reply lost.</h2>
+            <p>The tool records a payout, but the agent times out. Retry the request and see how many times the tool runs.</p>
+            <p class="lab-context" id="lab-mode">Recorded sandbox run. No money moves.</p>
+            <button type="button" id="lab-fresh" hidden>Run a fresh local test</button>
+            <span id="lab-notice" role="status"></span>
+          </div>
+          <div class="console-demo" id="lab-console" data-step="ready">
+            <div class="lab-head">
+              <span id="lab-step">Sandbox payout</span>
+              <button type="button" id="lab-reset" hidden>
+                <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M3 2v6h6M3 8a7.2 7.2 0 1 1 .5 5"/></svg>
+                Reset
+              </button>
+            </div>
+            <div class="lab-flow" role="group" aria-label="Explore the request path">
+              <button disabled type="button" data-part="agent" aria-pressed="false">
+                <svg viewBox="0 0 40 40" aria-hidden="true"><rect x="4" y="7" width="32" height="26" rx="5"/><path d="m11 15 5 5-5 5m9 0h8"/></svg>
+                Agent
+              </button>
+              <span class="flow-track entry" aria-hidden="true"></span>
+              <button disabled type="button" data-part="gateway" aria-pressed="false">
+                <svg viewBox="0 0 40 40" aria-hidden="true"><path d="m2 12 18-9 18 9-18 9zM2 20l18 9 18-9m-36 8 18 9 18-9"/></svg>
+                Gateway
+              </button>
+              <span class="flow-track exit" aria-hidden="true"></span>
+              <button disabled type="button" data-part="tool" aria-pressed="false">
+                <svg viewBox="0 0 40 40" aria-hidden="true"><rect x="3" y="8" width="34" height="24" rx="4"/><path d="M3 15h34M9 25h8"/></svg>
+                Payout tool
+              </button>
+            </div>
+            <p class="lab-part" id="lab-part" role="status" hidden></p>
+            <div class="lab-message" role="status" aria-atomic="true">
+              <h3 id="lab-event">Follow the request</h3>
+              <p id="lab-story">The gateway finalizes the call before the reply is lost. A retry with the original key and payload recovers its receipt.</p>
+            </div>
+            <dl class="lab-counters" hidden>
+              <div><dt>Tool calls</dt><dd id="lab-sends"></dd></div>
+              <div><dt>Debits</dt><dd id="lab-debits"></dd></div>
+              <div><dt>Original receipt</dt><dd id="lab-first"></dd></div>
+              <div><dt>Retry receipt</dt><dd id="lab-second"></dd></div>
+            </dl>
+            <div class="lab-buttons">
+              <button type="button" class="lab-action" id="lab-action" hidden>Send sandbox payout</button>
+              <a href="/proof/replay/receipt.json" id="lab-proof">Inspect receipt <span aria-hidden="true">↗</span></a>
+            </div>
+          </div>
+          <div class="lab-evidence">
+            <a href="/proof/retry-trace.json" id="lab-log">Recorded results <span aria-hidden="true">↗</span></a>
+            <a href="https://github.com/agentmiddleware/agent-middleware/tree/main/examples/retry-safe-refund" rel="noopener noreferrer">Reproduce this test <span aria-hidden="true">↗</span></a>
+            <span>Uses a local payout simulator. Dispatch and debit counts come from the test run.</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="home-features" aria-label="Gateway capabilities">
+        <div class="home-width">
+          <article class="hero-v2-step">
+            <svg viewBox="0 0 36 36" aria-hidden="true">
+              <path d="M18 3 31 8v9q0 10-13 16Q5 27 5 17V8Z"/>
+              <path class="accent-stroke" d="m12 17 4 4 8-8"/>
+            </svg>
+            <h2>Scoped permits</h2>
+            <p>Limit each permit to a specific tool, a spending cap, and an expiration time.</p>
+          </article>
+          <article class="hero-v2-step">
+            <svg viewBox="0 0 36 36" aria-hidden="true">
+              <path d="M5 14a13.6 13.6 0 0 1 24-4l2 4m0-8v8h-8"/>
+              <path class="accent-stroke" d="M31 22A13.6 13.6 0 0 1 7 26l-2-4m0 8v-8h8"/>
+            </svg>
+            <h2>Safe retries</h2>
+            <p>Reuse the same key and payload to retrieve the finalized receipt without calling the tool again.</p>
+          </article>
+          <article class="hero-v2-step">
+            <svg viewBox="0 0 36 36" aria-hidden="true">
+              <path d="M27 15V4H6v28l4-3 4 3 4-3M12 11h9m-9 6h6"/>
+              <path class="accent-stroke" d="m21 25 4 4 8-10"/>
+            </svg>
+            <h2>Signed receipts</h2>
+            <p>Verify the gateway’s record of a finalized call offline using its Ed25519 signature.</p>
+          </article>
+        </div>
+      </section>
 
       <dialog class="home-key-drawer" id="home-key-panel" aria-labelledby="home-key-title" aria-describedby="home-key-status">
         <div class="home-key-drawer-head">
@@ -265,6 +311,7 @@ python examples/permit_echo_retry.py</code></pre>
           <p><span id="home-key-budget"></span> demo credits. This key only works in the demo sandbox.</p>
           <p class="home-key-warning">Save the key now. We show it only once.</p>
           <button class="button button-primary" id="home-key-copy-both" type="button">Copy both as shell commands</button>
+          <a class="text-link home-key-next" id="home-key-next" href="#quickstart">Continue to the quickstart <span aria-hidden="true">↓</span></a>
         </div>
         <div class="home-key-error" id="home-key-error" hidden>
           <button class="button button-secondary" id="home-key-retry" type="button">Try again</button>
@@ -272,34 +319,147 @@ python examples/permit_echo_retry.py</code></pre>
         </div>
       </dialog>
 
-      <section class="home-v2-glossary" aria-label="Glossary">
-        <article><h2>Permit</h2><p>A permit says which tool an agent may use, how much it may spend, and when that ends.</p></article>
-        <article><h2>Request key</h2><p>A request key is a name you give one action so a retry is recognized as the same action.</p></article>
-        <article><h2>Receipt</h2><p>A receipt records the gateway decision and linked outcome. You can check its signature offline. It does not prove the downstream effect.</p></article>
+      <section class="scenario-section home-width" aria-labelledby="scenario-title">
+        <div>
+          <p class="home-kicker">Failure scenarios</p>
+          <h2 id="scenario-title">Where a second call matters.</h2>
+        </div>
+        <div class="scenario-list">
+          <article>
+            <h3>Customer refunds</h3>
+            <p>The refund times out. Retry with the original key and arguments to recover the finalized result, then check the provider’s record.</p>
+            <a class="text-link" href="/docs/put-a-refund-tool-behind-amw/">Connect a refund tool <span aria-hidden="true">↗</span></a>
+          </article>
+          <article>
+            <h3>Vendor payouts</h3>
+            <p>A worker restarts after sending a payout. Save the request key before sending so the worker can reuse it when it recovers.</p>
+            <a class="text-link" href="/docs/calls-and-request-keys/">Plan retry recovery <span aria-hidden="true">↗</span></a>
+          </article>
+          <article>
+            <h3>Deployments</h3>
+            <p>An agent loses its connection during a rollout. If delivery is uncertain, check deployment status before starting a new release.</p>
+            <a class="text-link" href="/docs/limits/">Review the gateway limits <span aria-hidden="true">↗</span></a>
+          </article>
+        </div>
+        <a class="text-link" href="/pilot/#economic-fit">Estimate the cost of duplicates <span aria-hidden="true">↗</span></a>
       </section>
 
-      <section class="home-v2-section home-v2-how" id="how-it-works" aria-labelledby="how-title">
-        <div class="home-v2-section-heading"><p>How it works</p><h2 id="how-title">From demo key to checked receipt</h2></div>
-        <ul class="home-v2-steps">
-          <li>Get a demo key and save the API key and wallet ID.</li>
-          <li id="quickstart">Set the key and wallet ID in the Python commands above, then run the example.</li>
-          <li>The example creates a permit, calls <code>partner.echo</code> and prints the receipt ID.</li>
-          <li>The example retries with the same key and payload and checks that both receipt IDs match. Running the script again starts a new action.</li>
-          <li>It verifies the receipt signature offline. <a href="/proof/">See a published sample and verifier.</a></li>
-        </ul>
+      <section class="home-section home-width" id="how-it-works" aria-labelledby="how-title">
+        <div>
+          <p class="home-kicker">How it works</p>
+          <h2 id="how-title">What happens on retry?</h2>
+          <p>For a configured upstream tool, each accepted request key allows at most one gateway dispatch and one debit.</p>
+          <p>Check a real signature in your browser, change one signed field, and see why the altered copy fails verification.</p>
+          <a class="text-link" href="/proof/" data-analytics-event="proof_click" data-cta-id="home-proof">Try the receipt inspector <span aria-hidden="true">↗</span></a>
+        </div>
+        <div class="retry-cases" id="limits">
+          <details name="retry" open>
+            <summary>Same key, same payload</summary>
+            <p>If the response gets lost after the call is finalized, your agent can retry to recover the original signed receipt. The gateway won’t call the tool or debit the wallet again.</p>
+          </details>
+          <details name="retry">
+            <summary>Same key, changed arguments</summary>
+            <p>The gateway rejects the conflicting call before dispatch. Use a new request key only if you intend to start a separate action.</p>
+          </details>
+          <details name="retry">
+            <summary>Delivery is uncertain</summary>
+            <p><code>delivery_uncertain</code> means the gateway charged the call and cannot confirm whether the tool finished. It will not resend the call automatically. Check the tool directly before taking further action.</p>
+          </details>
+          <details name="retry">
+            <summary>What does the receipt prove?</summary>
+            <p>The signature covers the gateway’s record, including hashes of the request and response. Only the downstream system can confirm the real-world effect. <a href="https://api.agentmiddleware.dev/SECURITY_LIMITATIONS.md">Read the limits.</a></p>
+          </details>
+        </div>
       </section>
 
-      <section class="home-v2-section home-v2-limits" id="limits" aria-labelledby="limits-title">
-        <div class="home-v2-section-heading"><p>Limits</p><h2 id="limits-title">Know where the boundary ends</h2></div>
-        <p>AMW is not exactly once. For a configured upstream tool, one accepted request key permits at most one gateway dispatch and one debit.</p>
-        <p><code>delivery_uncertain</code> means we charged this call but do not know if the tool finished. Check the tool directly before you try again. We never resend it on our own.</p>
-        <p>Receipts sign hashes of the request and response, not the content, and do not prove the tool was right. <a href="https://api.agentmiddleware.dev/SECURITY_LIMITATIONS.md" rel="noopener noreferrer">Read the limits.</a></p>
+      <section class="integration-section home-width" aria-labelledby="integration-title">
+        <div>
+          <p class="home-kicker">Integrations</p>
+          <h2 id="integration-title">Connect your stack.</h2>
+          <p>Use MCP directly, call the Python SDK, or install a framework wrapper from source.</p>
+          <a class="text-link" href="/docs/">Browse documentation <span aria-hidden="true">↗</span></a>
+        </div>
+        <div class="integration-index">
+          <div>
+            <h3>
+              <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M12 6 2 16l10 10M20 6l10 10-10 10"/><path class="accent-stroke" d="M18 3 14 29"/></svg>
+              APIs and SDKs
+            </h3>
+            <a href="/docs/mcp-client-setup/">MCP client</a>
+            <a href="/docs/http-api/">HTTP API</a>
+            <a href="/docs/python-sdk/">Python SDK</a>
+            <a href="/docs/ts-verifier/">TypeScript verifier</a>
+          </div>
+          <div>
+            <h3>
+              <svg viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="2" width="11" height="11" rx="2"/><rect x="2" y="19" width="11" height="11" rx="2"/><rect x="19" y="19" width="11" height="11" rx="2"/><path class="accent-stroke" d="M24.5 2v11M19 7.5h11"/></svg>
+              Source wrappers
+            </h3>
+            <a href="/docs/openai-agents/">OpenAI</a>
+            <a href="/docs/langchain/">LangChain</a>
+            <a href="/docs/crewai/">CrewAI</a>
+            <a href="/docs/autogen/">AutoGen <small>AG2 Classic</small></a>
+          </div>
+        </div>
       </section>
 
-      <section class="home-v2-section home-v2-source" aria-labelledby="source-title">
-        <div class="home-v2-section-heading"><p>Source</p><h2 id="source-title">Read the code</h2></div>
-        <p><a href="https://github.com/agentmiddleware" rel="noopener noreferrer">github.com/agentmiddleware</a></p>
-        <p>Apache 2.0 (gateway is Fair Source, FSL-1.1)</p>
+      <section class="home-setup" aria-labelledby="setup-title" id="quickstart" tabindex="-1">
+        <div class="home-section home-width">
+          <div>
+            <p class="home-kicker">Sandbox quickstart</p>
+            <h2 id="setup-title">Run it with Python.</h2>
+            <p>The Python demo creates a permit for <code>partner.echo</code>, calls the tool, retries with the same key, and verifies the signature offline.</p>
+            <ol>
+              <li>
+                <button hidden id="home-setup-key" type="button" aria-haspopup="dialog" aria-controls="home-key-panel" data-analytics-event="demo_key_click" data-cta-id="home-setup-key">Get a demo key</button><a id="home-setup-key-curl" href="#home-hero-curl">Get a demo key with curl</a>. Save the API key and wallet ID.
+              </li>
+              <li>Run the commands with Git and Python 3.10 or later.</li>
+              <li>Look for the same receipt ID twice. Running the script again starts a new action.</li>
+            </ol>
+            <a class="text-link" href="https://github.com/agentmiddleware/amw-demo" rel="noopener noreferrer">View the demo on GitHub <span aria-hidden="true">↗</span></a>
+          </div>
+          <div class="hero-v2-code">
+            <div class="hero-v2-command-row hero-v2-curl-row">
+              <div class="command-head">
+                <span class="hero-v2-tab"><code>curl</code></span>
+                <button id="home-hero-curl-copy" type="button" aria-label="Copy curl command" hidden>Copy</button>
+              </div>
+              <pre id="home-hero-curl" tabindex="0"><code>curl -s -X POST https://api.agentmiddleware.dev/v1/demo/keys</code></pre>
+            </div>
+            <div class="hero-v2-command-row">
+              <div class="command-head">
+                <span class="hero-v2-tab">Python</span>
+                <button id="home-hero-python-copy" type="button" aria-label="Copy Python commands" hidden disabled>Copy</button>
+              </div>
+              <pre id="home-hero-python" tabindex="0"><code>git clone https://github.com/agentmiddleware/amw-demo.git
+cd amw-demo
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e .
+export AMW_API_KEY='YOUR_DEMO_KEY'
+export AMW_WALLET_ID='YOUR_WALLET_ID'
+python examples/permit_echo_retry.py</code></pre>
+            </div>
+            <p class="hero-v2-copy-status" id="home-hero-copy-status" role="status" aria-live="polite"></p>
+            <p class="hero-v2-code-note"><span id="home-copy-help" hidden>When you use the demo key button, Copy adds your key and wallet ID to the Python commands. </span>With curl, replace both placeholders using <code>api_key</code> and <code>wallet_id</code> from the response.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="home-pilot home-width" aria-labelledby="pilot-title">
+        <div>
+          <p class="home-kicker">Paid pilot</p>
+          <h2 id="pilot-title">Start with one MCP tool.</h2>
+          <p>Test one remote tool in a dedicated, single-tenant environment. Send a synthetic or redacted example of a costly retry. We’ll reply by email.</p>
+          <div class="pilot-guides">
+            <a class="text-link" href="/docs/security-limitations/">Security limits <span aria-hidden="true">↗</span></a>
+            <a class="text-link" href="/docs/pilot-operations/">Pilot handbook <span aria-hidden="true">↗</span></a>
+          </div>
+        </div>
+        <div class="hero-v2-actions">
+          <a class="hero-v2-action hero-v2-action-primary" href="@@PILOT_EMAIL_HREF@@" data-analytics-event="email_click" data-cta-id="home-pilot-email">Email about a pilot</a>
+          <a class="text-link" href="/pilot/">See pilot details <span aria-hidden="true">↗</span></a>
+        </div>
       </section>
 
       <div class="waiting-room">
@@ -307,7 +467,7 @@ python examples/permit_echo_retry.py</code></pre>
           <button type="button" id="arcade-launch" class="arcade-launch" data-arcade-script="/arcade.js?v=home-light-2" data-arcade-style="/arcade.css?v=home-light-1" hidden>
             <span aria-hidden="true">▶</span> HUMANS: PRESS START
           </button>
-          <p class="footer-arcade-note">Built for agents. The human has nothing to do. Nothing in there is billed, metered, or real.</p>
+          <p class="footer-arcade-note">Play in the arcade. No keys or credits needed.</p>
         </div>
       </div>
     </main>

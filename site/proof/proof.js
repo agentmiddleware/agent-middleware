@@ -1,70 +1,216 @@
 (function () {
   "use strict";
 
-  const fieldNodes = Array.from(document.querySelectorAll("[data-proof-field]"));
-  if (fieldNodes.length === 0) return;
+  const byId = (id) => document.getElementById(id);
+  const inspector = byId("inspector");
+  if (!inspector) return;
 
-  const statusNodes = document.querySelectorAll("[data-proof-status]");
-  const messageNodes = document.querySelectorAll("[data-proof-message]");
+  const status = byId("proof-status");
+  const message = document.querySelector("[data-proof-message]");
+  const fields = document.querySelectorAll("[data-proof-field]");
+  const verify = byId("proof-verify");
+  const tamper = byId("proof-tamper");
+  const params = new URLSearchParams(location.search);
+  const replay = params.get("sample") === "replay";
+  const run = params.get("run");
+  const local = location.origin === "http://127.0.0.1:8744";
+  const issuer = replay ? "http://sandbox" : "https://api.thisisatest.tech";
+  const receiptId = /^rcpt-[a-f0-9]{16}$/;
+  const canonical = "awi-canonical-json/1";
+  const algorithm = "Ed25519";
 
-  function setStatus(status, message) {
-    statusNodes.forEach(function (node) {
-      node.textContent = status;
-    });
-    messageNodes.forEach(function (node) {
-      node.textContent = message;
-    });
+  function verdict(result, label, text) {
+    inspector.dataset.result = result;
+    status.textContent = label;
+    message.textContent = text;
   }
 
-  function showSample() {
-    // Keep the fields embedded at build time if either download fails.
-    setStatus(
-      "sample",
-      "The receipt or key snapshot could not be loaded. Showing the sample from this page. Retry the downloads before verifying offline."
-    );
+  // Only these two sample formats are accepted here. Use verify_receipt.py
+  // for other bundles, including tagged signatures over large envelopes.
+  function decode(value, size) {
+    if (typeof value !== "string") throw new Error("Missing base64");
+    const raw = atob(value);
+    if (raw.length !== size || btoa(raw) !== value) throw new Error("Invalid base64");
+    return Uint8Array.from(raw, (byte) => byte.charCodeAt(0));
   }
 
-  Promise.all([
-    fetch("/proof/receipt.json", { credentials: "omit" }).then(function (response) {
-      if (!response.ok) throw new Error("receipt unavailable");
-      return response.json();
-    }),
-    fetch("/proof/trust-keys.json", { credentials: "omit" }).then(function (response) {
-      if (!response.ok) throw new Error("key snapshot unavailable");
-      return response.json();
-    }),
-  ])
-    .then(function (artifacts) {
-      const bundle = artifacts[0];
-      const keyDocument = artifacts[1];
-      if (typeof bundle.signing_input !== "string") {
-        throw new Error("missing signed payload");
-      }
-      const claims = JSON.parse(bundle.signing_input);
-      if (typeof claims.kid !== "string" || !claims.kid) {
-        throw new Error("signed key id absent");
-      }
-      const matchingKey = Array.isArray(keyDocument.keys)
-        ? keyDocument.keys.some(function (key) {
-            return (key.kid || key.key_id) === claims.kid;
-          })
-        : false;
-      if (!matchingKey) {
-        setStatus(
-          "key unavailable",
-          "The downloaded snapshot has no matching key for this receipt. The sample below remains unverified."
-        );
-        return;
-      }
+  function readSample(bundle, snapshot) {
+    const original = bundle.signing_input;
+    if (typeof original !== "string" || original.length > 4096 ||
+        (globalThis.TextEncoder && new TextEncoder().encode(original).length > 4096)) {
+      throw new Error("Unsupported signing input");
+    }
+    // These two sample payloads are flat string maps. Reject lone surrogates
+    // before TextEncoder could replace them and verify different bytes.
+    const claims = JSON.parse(original);
+    if (!claims || !Array.isArray(snapshot.keys) ||
+        Object.entries(claims).flat().some((value) =>
+          typeof value !== "string" || /[\uD800-\uDFFF]/u.test(value)) ||
+        !receiptId.test(claims.receipt_id) ||
+        [...fields].some(({ dataset }) => {
+          const value = claims[dataset.proofField];
+          return typeof value !== "string" || !value;
+        }) ||
+        claims.tool !== (replay ? "sandbox.payout.send" : "partner.echo") ||
+        !/^\d+$/.test(claims.credits_charged) ||
+        !Number.isFinite(Date.parse(claims.created_at)) ||
+        ![claims.request_hash, claims.response_hash].every((hash) => /^[a-f0-9]{64}$/.test(hash))) {
+      throw new Error("Unexpected sample");
+    }
+    // The signed key ID selects the key. The outer labels are consistency
+    // checks only. A snapshot downloaded here cannot authenticate its issuer.
+    if (bundle.issuer !== issuer || snapshot.issuer !== issuer ||
+        bundle.kid !== claims.kid || bundle.receipt_id !== claims.receipt_id ||
+        (run !== null && run !== claims.receipt_id) ||
+        [claims, bundle, snapshot].some((item) => item.alg !== algorithm) ||
+        bundle.canonicalization !== canonical || snapshot.canonicalization !== canonical ||
+        ("canonicalization" in claims && claims.canonicalization !== canonical)) {
+      verdict("unavailable", "metadata mismatch",
+        "The sample labels do not match the signed fields or expected issuer. No signature verdict is available.");
+      return;
+    }
+    const keys = snapshot.keys.filter((key) => key?.kid === claims.kid);
+    if (keys.length !== 1 || keys[0].status !== "active" || keys[0].alg !== algorithm) {
+      verdict("unavailable", "key unavailable",
+        "The snapshot needs one active Ed25519 key matching this receipt. No signature check ran.");
+      return;
+    }
+    // Change a single digit and preserve all other bytes in the signed input.
+    const altered = original.replace(/("credits_charged"\s*:\s*")(\d)/,
+      (_, prefix, digit) => prefix + (Number(digit) ^ 1));
+    const alteredClaims = JSON.parse(altered);
+    if (alteredClaims.credits_charged === claims.credits_charged) {
+      throw new Error("Cannot isolate signed amount");
+    }
+    return {
+      claims, altered, alteredClaims,
+      signature: decode(bundle.signature, 64),
+      publicKey: decode(keys[0].public_key_b64, 32),
+    };
+  }
 
-      fieldNodes.forEach(function (node) {
-        const value = claims[node.dataset.proofField];
-        node.textContent = value === undefined || value === null ? "not signed" : String(value);
-      });
-      setStatus(
-        "artifacts loaded",
-        "The receipt and matching key snapshot loaded. Run the offline verifier for a cryptographic verdict."
-      );
-    })
-    .catch(showSample);
+  function renderCopy(bundle, sample, changed) {
+    const input = changed ? sample.altered : bundle.signing_input;
+    const claims = changed ? sample.alteredClaims : sample.claims;
+    fields.forEach((field) => { field.textContent = claims[field.dataset.proofField]; });
+    byId("previous-charge").hidden = !changed;
+    byId("receipt-state").textContent = changed ? "Edited copy" : "Original";
+    inspector.dataset.edited = String(changed);
+    tamper.textContent = changed ? "Restore original" : "Tamper with copy";
+    byId("receipt-raw").textContent = JSON.stringify({ ...bundle, signing_input: input }, null, 2);
+    return input;
+  }
+
+  function enableCheck(bundle, sample) {
+    if (!globalThis.crypto?.subtle || !globalThis.TextEncoder) {
+      verdict("unavailable", "check unavailable",
+        "Your browser cannot run this signature check here. Use the offline verifier below.");
+      return;
+    }
+
+    const encoder = new TextEncoder();
+    let changed = false;
+    let pending = false;
+    async function check(edit) {
+      if (pending) return;
+      pending = true;
+      verify.setAttribute("aria-disabled", "true");
+      tamper.setAttribute("aria-disabled", "true");
+      verdict("pending", "checking", "Checking the signed bytes with the sample’s public key.");
+      try {
+        if (edit) changed = !changed;
+        const input = renderCopy(bundle, sample, changed);
+        const key = await crypto.subtle.importKey("raw", sample.publicKey, algorithm, false, ["verify"]);
+        const valid = await crypto.subtle.verify(algorithm, key, sample.signature, encoder.encode(input));
+        if (valid) {
+          verdict("valid", "signature valid",
+            "The signature matches this public key. Confirm who owns the key through a trusted source.");
+        } else {
+          verdict("invalid", "signature invalid", changed
+            ? `The charge changed from ${sample.claims.credits_charged} to ${sample.alteredClaims.credits_charged}. The original signature no longer matches.`
+            : "The original receipt failed verification against this key. Do not rely on it.");
+        }
+      } catch {
+        // An unsupported algorithm or failed verifier is never evidence of tampering.
+        verdict("unavailable", "check unavailable",
+          "This browser could not complete the Ed25519 check. Use the offline verifier below.");
+      } finally {
+        pending = false;
+        verify.removeAttribute("aria-disabled");
+        tamper.removeAttribute("aria-disabled");
+      }
+    }
+    verify.addEventListener("click", () => check(false));
+    tamper.addEventListener("click", () => check(true));
+    byId("proof-actions").hidden = false;
+    verdict("ready", "ready to verify",
+      "Your browser has the receipt and public key. The signature check runs locally.");
+  }
+
+  function displaySample(bundle, snapshot, sample, base) {
+    const { claims, signature } = sample;
+    const date = claims.created_at.slice(0, 10);
+    byId("sample-date").textContent = date + " UTC";
+    byId("sample-date").dateTime = date;
+    byId("previous-charge").textContent = claims.credits_charged;
+    byId("request-hash").textContent = claims.request_hash;
+    byId("response-hash").textContent = claims.response_hash;
+    byId("key-raw").textContent = JSON.stringify(snapshot, null, 2);
+    renderCopy(bundle, sample, false);
+
+    // One bar per set bit, most significant bit first. The strip should
+    // remain identical when the user changes a field, just like the signature.
+    const bits = [...signature].map((byte) => byte.toString(2).padStart(8, "0")).join("");
+    byId("signature-bits").setAttribute("d", [...bits].map((bit, x) =>
+      bit === "1" ? "M" + (x + 0.5) + " 0v38" : "").join(""));
+    for (const id of ["signature-strip", "key-json", "receipt-json", "signed-hashes"]) {
+      byId(id).hidden = false;
+    }
+
+    if (replay) {
+      byId("sample-label").textContent = run ? "Local payout" : "Recorded payout";
+      byId("sample-context").textContent =
+        "This sandbox payout used a local tool. No money moved. The expected issuer label is http://sandbox." +
+        (run ? " Download the files before this local run expires." : "");
+      document.querySelector('[href="/proof/receipt.json"]').href = base + "receipt.json";
+      document.querySelector('[href="/proof/trust-keys.json"]').href = base + "trust-keys.json";
+      byId("proof-check-command").textContent = byId("proof-check-command").textContent
+        .replace("https://api.thisisatest.tech", issuer);
+    }
+    const origin = local || location.origin === "http://127.0.0.1:8743"
+      ? location.origin : "https://www.agentmiddleware.dev";
+    byId("proof-download-command").textContent = [...document.querySelectorAll("a[download]")]
+      .map((link) => "curl -fsSLO " + origin + link.getAttribute("href")).join("\n");
+    if (!run) byId(replay ? "replay-sample" : "echo-sample").setAttribute("aria-current", "page");
+    enableCheck(bundle, sample);
+  }
+
+  async function load() {
+    byId("sample-links").hidden = false;
+    // No user-controlled URL or hostname may participate in retrieval.
+    if (run !== null && (!local || !replay || !receiptId.test(run) ||
+        params.getAll("run").length !== 1 || params.getAll("sample").length !== 1)) {
+      verdict("unavailable", "run unavailable",
+        "Open a valid run on the local sandbox. Only the historical echo sample is shown here.");
+      return;
+    }
+    const base = run ? "/_local/replay/" + run + "/" : replay ? "/proof/replay/" : "/proof/";
+    try {
+      const [bundle, snapshot] = await Promise.all(["receipt.json", "trust-keys.json"].map(async (file) => {
+        const response = await fetch(base + file, { credentials: "omit", redirect: "error", cache: "no-store" });
+        if (!response.ok) throw new Error("Sample unavailable");
+        return response.json();
+      }));
+      const sample = readSample(bundle, snapshot);
+      if (sample) displaySample(bundle, snapshot, sample, base);
+    } catch {
+      // Leave the build-time historical sample and its offline instructions intact.
+      byId("start-another").hidden = !run;
+      verdict("unavailable", run ? "run unavailable" : "sample", run
+        ? "This local run may have expired. Showing the historical echo sample instead."
+        : "Could not read this receipt or key. Showing the historical echo sample. Retry the downloads before verifying offline.");
+    }
+  }
+
+  load();
 })();

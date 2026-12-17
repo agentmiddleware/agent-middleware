@@ -17,17 +17,30 @@ the one-tool pilot funnel and through the static pointer files.
 
 ## Shared page design
 
-All six HTML pages use `styles.css` for colors, typography, spacing, buttons,
+The public pages use `styles.css` for colors, typography, spacing, buttons,
 focus states, and accessibility preferences. `partials/nav.html` and
 `partials/footer.html` render into every page during the build, so navigation
 and contact links also work without JavaScript. Edit those shared files once;
 do not duplicate their markup in a page. Proof always opens `/proof/`, and the
-Proof, Compare, and Demo key pages mark their current navigation link.
+Proof, Compare, Pilot, and Docs pages mark their current navigation link.
+The Demo key link lives in the shared footer. On small screens, `a11y.js`
+turns the always-visible links into a keyboard-accessible menu.
 
 The stylesheet URL includes a content hash generated at build time. A style
 change therefore refreshes consistently across cached pages. The archived
 `/concept/` study stays unlisted but uses the same brand and controls, with
 only its content width in `concept/concept.css`.
+
+The pilot page uses native radio controls to show the first call and the
+same-key retry. Its small diagram comes from `pilot/test-path.svg`. The
+comparison table filters the underlying HTML by alternative and capability.
+On smaller screens it initially compares one alternative at a time. With
+JavaScript disabled all columns remain available in a scrollable table.
+
+The docs search in `docs-ui.js` uses each guide's title and description
+from the built directory. It requires no remote index. Enter opens the top
+result, the arrow keys move through results, and Escape clears the search.
+The ordinary guide list, snippets and previous/next links work without JS.
 
 ## Launch gate
 
@@ -56,7 +69,7 @@ These inputs must still be exercised manually before production because
 syntax validation cannot prove that a mailbox is monitored or a booking
 calendar works.
 
-Primary pilot links open a draft with the five intake questions; the builder
+The header leads to the pilot details. Pilot email links open a draft with the five intake questions; the builder
 URL-encodes the subject, body, and address. No email is sent by the site.
 Optional booking links identify the accountable contact and product, and
 nothing else: whatever calendar the operator runs, the note names the product
@@ -72,8 +85,10 @@ measurements, and an end date with a named renewal decision owner.
 
 `/pilot/#economic-fit` uses `/pilot-fit.js` to estimate monthly avoided duplicate loss
 from actions, baseline duplicate percentage, actual loss per duplicate, and
-expected reduction. Inputs start blank; there is no assumed performance or
-price. An optional total monthly cost enables a break-even comparison and
+expected reduction. Inputs start blank. Load example uses the worked example below, and
+Restore inputs reinstates the previous values. The chart compares estimated
+duplicate losses before and after the assumed reduction. It excludes service
+costs, which appear separately in the comparison. An optional total monthly cost enables a break-even comparison and
 loss-per-duplicate threshold. Include the service quote, buyer operations, and
 amortized setup/integration costs. Unknown cost stays unqualified; zero avoided
 duplicates never produces an infinite threshold or a positive fit recommendation.
@@ -94,7 +109,7 @@ node --test 'site/test_*.mjs'
 uv run --no-project --isolated --python 3.12 \
   --with pytest --with "cryptography>=50.0.0" --with playwright \
   bash -ec 'python -m playwright install chromium
-            python -m pytest site/test_verify_receipt.py site/browser_smoke.py -q'
+            python -m pytest site/test_verify_receipt.py site/test_preview_sandbox.py site/browser_smoke.py -q'
 ```
 
 [Site tests](../.github/workflows/ci.yml) runs the Node suites on Node 22
@@ -122,7 +137,10 @@ Open `http://127.0.0.1:8765/`.
   index, and machine-readable docs index expose it. The handbook remains a
   draft until operators supply deployment evidence and approval.
 - `/` offers a free demo key and a Python quickstart for `partner.echo`.
-  The panel masks the key and wallet until the visitor chooses Reveal.
+  The optional retry guide explains matching calls, conflicts, and uncertain
+  delivery using native disclosures. Both key buttons open the same panel
+  and reuse a pending or issued key on the page. The panel masks the key
+  and wallet until the visitor chooses Reveal.
   The visible setup block keeps its placeholders. Copy fills in both export
   lines on the clipboard. The waiting room arcade loads on demand.
 - `/docs/` uses a native disclosure for the documentation index. On narrow
@@ -206,11 +224,35 @@ headers. Confirmed on the deployed site.
 site contract tests; verify the HTTP redirect after deployment because the
 plain Python preview server does not implement Vercel routing rules.
 
-The proof page reads fields from `/proof/receipt.json`; it does not hard-code a
-receipt ID, amount, or verification verdict. If either proof file is absent or
-does not contain the receipt's matching key, the page says the artifact is not
-published and makes no validity claim. Cryptographic validity comes only from
-the offline verifier.
+## Interactive retry and receipt inspection
+
+The homepage plays a recorded sandbox payout from `proof/retry-trace.json`.
+The counts are gateway test observations. The separate signed bundle lives in
+`proof/replay/`. The walkthrough checks that the original and retry reference
+that receipt before it enables the controls. `/proof/?sample=replay#inspector`
+loads this bundle, while `/proof/` defaults to the historical echo. In browsers
+with Ed25519 support the inspector checks the actual signed bytes via Web Crypto.
+A visitor can change a digit in a temporary copy and restore the original.
+The matching snapshot cannot independently establish who controls the key.
+Both samples have a downloadable offline verification path.
+
+For a fresh local test, build the site and run this command from the repository
+root in an environment with the gateway and Python SDK verification dependencies installed.
+
+```sh
+python -B site/preview_sandbox.py --port 8744
+```
+
+Open `http://127.0.0.1:8744/#retry-demo`. Only **Run a fresh local test**
+starts the isolated gateway. It uses a temporary database, per-run signing key
+and an in-memory payout simulator. No real payment is attempted. The preview
+keeps the latest 12 public bundles in memory. Save a run's files before closing
+the server to verify it later. The static site includes neither Python utility.
+
+To refresh the published payout sample, run
+`python -B site/record_retry_trace.py --output <empty-directory>`. Review the
+trace, receipt and matching public keys together before replacing the three
+files in `site/proof/`. The browser and verifier tests check the artifacts.
 
 ## The waiting room
 
@@ -461,15 +503,10 @@ does not synthesise the weight. An interrupted vendoring run that empties
 
 ## Brand graphics
 
-`styles.css` is the palette's source of truth. `favicon.svg` and
-`social-card.svg` draw exclusively from its `:root` tokens — ink ground,
-text-light letterform and headline, gold seal marks (the same mark the nav
-brand carries). The favicon is a 16×16 pixel letterform, because a favicon
-is a pixel grid whatever the page looks like; the social card is set in the
-page's own Instrument Serif and IBM Plex Mono on soft corners, matching the
-pages it previews.
-Keep both graphics on the design system palette; a retired palette would make
-the tab icon and link preview disagree with the page that loaded.
+`favicon.svg` is the layered logo in the header and footer. `gateway.svg`
+is a self-contained illustration. The homepage and the social preview use
+the same two SVGs, a warm white page, and orange accents. The gateway
+artwork is decorative. All capabilities and limits appear in the text.
 
 `social-card.png` — the 1200×630 raster the `og:image`/`twitter:image` tags
 serve, because link crawlers do not rasterize SVG — is **generated**:
@@ -481,14 +518,14 @@ python3 render_social_card.py    # rasterize social-card.svg → social-card.png
 
 The script (stdlib-only, like `vendor_fonts.py`) inlines the SVG into a shim
 page, loads the vendored woff2 faces from `fonts/`, and screenshots it with
-headless Chromium, so the card's Instrument Serif headline and IBM Plex Mono
+headless Chromium, so the card's Public Sans headline and IBM Plex Mono
 labels are the site's own typography rather than an exporting machine's
 substitutes. It prefers a Playwright `headless_shell` build (found under
 `$PLAYWRIGHT_BROWSERS_PATH`; or point `$CHROMIUM` at any binary), whose
 viewport matches `--window-size`; a full-UI Chromium reserves toolbar
 height inside that size, so the script probes the render's bottom row for the
-ink ground and refuses a short viewport instead of committing a card with a
-blank band. Re-run it whenever `social-card.svg` or the vendored fonts
+off-white background and refuses a short viewport instead of committing a card with a
+blank band. Re-run it whenever the card, logo, gateway illustration, or vendored fonts
 change, and commit the SVG and PNG together. Neither the SVG nor the script
 deploys; `dist/` gets only the PNG.
 

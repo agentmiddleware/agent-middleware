@@ -6,7 +6,7 @@
     <title>Try Agent Middleware | Agent Middleware API</title>
     <meta name="description" content="Get a free test key and try the Agent Middleware demo with synthetic credits." />
     <meta name="robots" content="index, follow" />
-    <meta name="theme-color" content="#ffffff" />
+    <meta name="theme-color" content="#fcfcfa" />
     <link rel="canonical" href="https://www.agentmiddleware.dev/try/" />
     <link rel="alternate" hreflang="en" href="https://www.agentmiddleware.dev/try/" />
     <link rel="alternate" hreflang="x-default" href="https://www.agentmiddleware.dev/try/" />
@@ -55,6 +55,7 @@
     <link rel="stylesheet" href="/fonts.css?v=@@FONTS_CSS_VERSION@@" />
     <link rel="stylesheet" href="/styles.css?v=@@STYLES_CSS_VERSION@@" />
     <link rel="stylesheet" href="/try/try.css?v=try-3" />
+    <link rel="stylesheet" href="/demo-key/access.css" />
     <script src="/a11y-preload.js?v=gateway-19"></script>
     @@POSTHOG_CONFIG@@
     <script defer src="/analytics.js?v=posthog-2"></script>
@@ -66,50 +67,82 @@
   <body class="site-light">
     <a class="skip-link" href="#main">Skip to content</a>
     @@SITE_NAV@@
-    <main id="main" class="section try-page">
-      <div class="page-intro">
-        <p class="eyebrow">Preview / Free demo access</p>
-        <h1>Try one governed tool call.</h1>
-        <p>Use the quickstart to create a permit, call a tool and check its receipt with synthetic demo credits.</p>
-        <p>After a restart, reuse your saved API key and wallet ID while the key is valid.
-          A new demo key creates a separate wallet. If you have both values, <a href="/docs/three-minute-quickstart/#run-the-example">skip to the example</a>.</p>
-      </div>
+    <main id="main" class="access-page try-page">
+      <section class="access-grid access-hero" aria-labelledby="try-title">
+        <div>
+          <p class="section-kicker">Free demo access</p>
+          <h1 id="try-title">Try one governed tool call<span>.</span></h1>
+          <p class="access-lead">Use the Python quickstart to create a permit, call a tool and check its receipt with synthetic demo credits.</p>
+          <p>Already have a key and wallet ID? You can <a href="/docs/three-minute-quickstart/#run-the-example">skip to the example</a>.</p>
+          <a class="access-replay text-link" href="/#retry-demo">
+            <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+              <circle cx="12" cy="12" r="10"/>
+              <path d="M10 8.4v7.2l5.6-3.6z" fill="currentColor" stroke="none"/>
+            </svg>
+            See a recorded retry
+            <span>No key needed</span>
+          </a>
+        </div>
+        <div class="access-mat">
+          <div class="access-sheet">
+            <h2 class="access-title">
+              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M14 14a6 6 0 1 0-4-4l-8 8v4h4v-3h3v-3h3z"/>
+                <circle cx="16.75" cy="7.25" r="1" fill="currentColor"/>
+              </svg>
+              Sandbox credentials
+            </h2>
+            <p>After a restart, reuse your saved API key and wallet ID while the key is valid. A new demo key creates a separate wallet.</p>
+            <div id="try-key-fallback">
+              <a class="access-action" href="/demo-key/#demo-key-terminal">Get a free test key with curl</a>
+              <p>Save the API key and wallet ID, then follow the <a href="/docs/three-minute-quickstart/#run-the-example">quickstart</a>.</p>
+            </div>
+            <section class="key-panel" id="try-key-panel" aria-label="Get your test key" hidden>
+              <label for="try-email">Email (optional)</label>
+              <input id="try-email" class="email-input" type="email" autocomplete="email" aria-describedby="try-email-help try-email-error" />
+              <p id="try-email-help" class="email-help">Add your email if you want updates from us about AMW. Leave it blank to continue without sharing an email.</p>
+              <p id="try-email-error" class="email-error" role="status" hidden></p>
+              <button id="get-try-key" class="button button-primary primary-button" type="button">Get a free test key</button>
+              <p id="try-key-status" role="status" aria-live="polite">No account or payment needed.</p>
 
-      <p id="try-key-fallback"><a href="/demo-key/#demo-key-terminal">Get a free test key with curl</a>, save the API key and wallet ID, then follow the <a href="/docs/three-minute-quickstart/#run-the-example">quickstart</a>.</p>
-      <section class="key-panel" id="try-key-panel" aria-label="Get your test key" hidden>
-        <label for="try-email">Email (optional)</label>
-        <input id="try-email" class="email-input" type="email" autocomplete="email" aria-describedby="try-email-help try-email-error" />
-        <p id="try-email-help" class="email-help">Add your email if you want updates from us about AMW. Leave it blank to continue without sharing an email.</p>
-        <p id="try-email-error" class="email-error" role="status" hidden></p>
-        <button id="get-try-key" class="button button-primary primary-button" type="button">Get a free test key</button>
-        <p id="try-key-status" role="status" aria-live="polite">No account or payment needed.</p>
+              <div id="try-key-result" hidden>
+                <p class="result-heading">Your test key is ready.</p>
+                <p class="result-note">The API key appears only once. Save it securely with your wallet ID.</p>
 
-        <div id="try-key-result" hidden>
-          <p class="result-heading">Your test key is ready.</p>
-          <p class="result-note">The API key appears only once. Save it securely with your wallet ID.</p>
+                <label for="try-api-key">API key</label>
+                <div class="copy-row">
+                  <input id="try-api-key" type="text" readonly autocomplete="off" autocapitalize="off" spellcheck="false" />
+                  <button id="copy-try-key" class="button button-secondary copy-button" type="button" aria-label="Copy API key">Copy</button>
+                </div>
 
-          <label for="try-api-key">API key</label>
-          <div class="copy-row">
-            <input id="try-api-key" type="text" readonly autocomplete="off" autocapitalize="off" spellcheck="false" />
-            <button id="copy-try-key" class="button button-secondary copy-button" type="button" aria-label="Copy API key">Copy</button>
+                <label for="try-wallet-id">Wallet ID</label>
+                <div class="copy-row">
+                  <input id="try-wallet-id" type="text" readonly autocomplete="off" autocapitalize="off" spellcheck="false" />
+                  <button id="copy-try-wallet" class="button button-secondary copy-button" type="button" aria-label="Copy wallet ID">Copy</button>
+                </div>
+
+                <a id="quickstart-link" class="quickstart-link" href="https://github.com/agentmiddleware/amw-demo#quickstart-under-5-minutes" rel="noopener noreferrer">Continue with the quickstart</a>
+              </div>
+            </section>
           </div>
-
-          <label for="try-wallet-id">Wallet ID</label>
-          <div class="copy-row">
-            <input id="try-wallet-id" type="text" readonly autocomplete="off" autocapitalize="off" spellcheck="false" />
-            <button id="copy-try-wallet" class="button button-secondary copy-button" type="button" aria-label="Copy wallet ID">Copy</button>
-          </div>
-
-          <a id="quickstart-link" class="quickstart-link" href="https://github.com/agentmiddleware/amw-demo#quickstart-under-5-minutes" rel="noopener noreferrer">Continue with the quickstart</a>
         </div>
       </section>
-      <p>If a call is interrupted, <a href="/demo-key/#check-call">check its outcome</a> before retrying.
-        To <a href="/docs/calls-and-request-keys/">retry the same call</a> after a restart,
-        reuse the original request key, permit ID, wallet and arguments.
-        Starting the quickstart again creates a new request key and can debit your demo wallet again.</p>
-      <p>If you saved the Python demo operation,
-        <a href="https://github.com/agentmiddleware/amw-demo#recover-an-interrupted-run" rel="noopener noreferrer">recover an interrupted run</a>
-        with the original file.</p>
+
+      <section class="access-grid access-recovery" aria-labelledby="recovery-title">
+        <div>
+          <p class="section-kicker">Recovery</p>
+          <h2 id="recovery-title">Call interrupted?</h2>
+          <p class="access-warning">Starting the quickstart again creates a new request key and can debit your demo wallet again.</p>
+        </div>
+        <div>
+          <p>If a call is interrupted, <a href="/demo-key/#check-call">check its outcome</a> before retrying.
+            To <a href="/docs/calls-and-request-keys/">retry the same call</a> after a restart,
+            reuse the original request key, permit ID, wallet and arguments.</p>
+          <p>If you saved the Python demo operation,
+            <a href="https://github.com/agentmiddleware/amw-demo#recover-an-interrupted-run" rel="noopener noreferrer">recover an interrupted run</a>
+            with the original file.</p>
+        </div>
+      </section>
     </main>
     @@SITE_FOOTER@@
   </body>

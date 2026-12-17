@@ -21,6 +21,8 @@ def output(tmp_path_factory):
     subprocess.run(
         [sys.executable, str(SITE / "build_site.py"), "--output", str(target)],
         env={
+            # Use pytest's build root so the output guard resolves the same path on macOS.
+            "TMPDIR": str(target.parent),
             "PUBLIC_DISPLAY_NAME": "AMW build validation",
             "PUBLIC_CONTACT_EMAIL": "build-validation@agentmiddleware.dev",
         },
@@ -259,6 +261,120 @@ def test_demo_retry_is_manual_and_dialog_restores_focus(page):
     expect(trigger).to_be_focused()
 
 
+@pytest.fixture
+def retry_trace():
+    proof = SITE / "proof"
+    trace = json.loads((proof / "retry-trace.json").read_text(encoding="utf-8"))
+    bundle = json.loads((proof / "replay/receipt.json").read_text(encoding="utf-8"))
+    claims = json.loads(bundle["signing_input"])
+    assert (
+        trace["original"]["receipt_id"]
+        == trace["retry"]["receipt_id"]
+        == claims["receipt_id"]
+    )
+    for field in ("tool", "credits_charged", "created_at"):
+        assert trace[field] == claims[field]
+    return trace
+
+
+@pytest.mark.parametrize("page", [False], indirect=True)
+def test_payout_without_javascript_links_to_the_matching_receipt(page, retry_trace):
+    page.goto(ORIGIN + "/#retry-demo")
+    expect(page.locator("#lab-proof")).to_have_attribute(
+        "href", "/proof/replay/receipt.json"
+    )
+    expect(page.locator("#lab-action")).to_be_hidden()
+    expect(page.locator("#lab-log")).to_have_attribute(
+        "href", "/proof/retry-trace.json"
+    )
+    expect(page.locator("#lab-fresh")).to_be_hidden()
+
+
+@pytest.mark.parametrize("width", [390, 1440])
+def test_recorded_retry_recovers_one_receipt_and_checks_its_signature(
+    page, retry_trace, width
+):
+    page.set_viewport_size({"width": width, "height": 900})
+    page.goto(ORIGIN + "/")
+    action = page.locator("#lab-action")
+    proof = page.locator("#lab-proof")
+    receipt = retry_trace["original"]["receipt_id"]
+    expect(action).to_contain_text("$" + retry_trace["amount_usd"])
+    expect(page.locator("#lab-mode")).to_contain_text("Recorded")
+    expect(page.locator("#lab-fresh")).to_be_hidden()
+    for stage in ("original", "retry", "conflict"):
+        action.click()
+        expect(page.locator("#lab-console")).to_have_attribute("data-step", stage)
+        expect(page.locator(".lab-counters")).to_be_visible()
+        assert retry_trace[stage]["dispatches"] == retry_trace[stage]["debits"] == 1
+        expect(page.locator("#lab-sends")).to_have_text("1")
+        expect(page.locator("#lab-debits")).to_have_text("1")
+        expect(page.locator("#lab-first")).to_have_text(receipt)
+        if stage == "original":
+            expect(page.locator("#lab-second")).to_have_text("Awaiting retry")
+            expect(proof).to_be_hidden()
+            expect(action).to_contain_text("Retry")
+        else:
+            expect(page.locator("#lab-second")).to_have_text(receipt)
+            expect(proof).to_be_visible()
+        if stage == "retry":
+            expect(action).to_contain_text("$" + retry_trace["changed_amount_usd"])
+    expect(page.locator("#lab-story")).to_contain_text(retry_trace["conflict"]["error"])
+
+    proof.click()
+    expect(page).to_have_url(ORIGIN + "/proof/?sample=replay#inspector")
+    page.emulate_media(reduced_motion="reduce")
+    status = page.locator("#proof-status")
+    charge = page.locator('[data-proof-field="credits_charged"]')
+    tamper = page.locator("#proof-tamper")
+    expect(status).to_have_text("ready to verify")
+    expect(page.locator('[data-proof-field="receipt_id"]')).to_have_text(receipt)
+    expect(page.locator('[data-proof-field="tool"]')).to_have_text(retry_trace["tool"])
+    expect(charge).to_have_text(retry_trace["credits_charged"])
+    page.locator("#proof-verify").click()
+    expect(status).to_have_text("signature valid")
+    tamper.click()
+    expect(status).to_have_text("signature invalid")
+    expect(status).to_have_css("transition-property", "none")
+    expect(status).to_have_css("color", "rgb(176, 40, 26)")
+    expect(charge).not_to_have_text(retry_trace["credits_charged"])
+    tamper.click()
+    expect(status).to_have_text("signature valid")
+    expect(status).to_have_css("color", "rgb(22, 101, 52)")
+    expect(charge).to_have_text(retry_trace["credits_charged"])
+
+
+def test_hero_starts_recording_and_reset_returns_focus(page, retry_trace):
+    page.goto(ORIGIN + "/")
+    page.locator("#see-retry").click()
+    expect(page.locator("#lab-console")).to_have_attribute("data-step", "original")
+    page.locator('[data-part="agent"]').click()
+    expect(page.locator("#lab-part")).to_contain_text(retry_trace["request_key"])
+    page.locator("#lab-reset").click()
+    expect(page.locator("#lab-console")).to_have_attribute("data-step", "ready")
+    expect(page.locator("#lab-part")).to_be_hidden()
+    expect(page.locator(".lab-counters")).to_be_hidden()
+    expect(page.locator("#lab-action")).to_be_focused()
+
+
+def test_mismatched_trace_keeps_only_the_published_proof_available(page, retry_trace):
+    # Both recorded IDs agree with each other but refer to a different receipt.
+    other = json.loads((SITE / "proof/receipt.json").read_text(encoding="utf-8"))
+    for stage in ("original", "retry"):
+        retry_trace[stage]["receipt_id"] = other["receipt_id"]
+    page.route(
+        ORIGIN + "/proof/retry-trace.json",
+        lambda route: route.fulfill(json=retry_trace),
+    )
+    page.goto(ORIGIN + "/")
+    expect(page.locator("#lab-notice")).to_contain_text("could not be loaded")
+    expect(page.locator("#lab-action")).to_be_hidden()
+    expect(page.locator(".lab-counters")).to_be_hidden()
+    page.locator("#lab-proof").click()
+    expect(page.locator("#proof-status")).to_have_text("ready to verify")
+    expect(page.locator('[data-proof-field="tool"]')).to_have_text(retry_trace["tool"])
+
+
 @pytest.mark.parametrize("width", [390, 1440])
 def test_proof_link_flows_with_the_text_and_wave_stays_unloaded(page, width):
     page.set_viewport_size({"width": width, "height": 900})
@@ -271,7 +387,7 @@ def test_proof_link_flows_with_the_text_and_wave_stays_unloaded(page, width):
         "performance.getEntriesByType('resource').some(r => new URL(r.name).pathname === '/wave.js')"
     )
     proof.click()
-    expect(page.locator("[data-proof-status]").first).to_have_text("artifacts loaded")
+    expect(page.locator("[data-proof-status]").first).to_have_text("ready to verify")
 
 
 def test_proof_without_javascript_shows_the_published_sample(browser, output):
@@ -323,7 +439,7 @@ def test_docs_skip_navigation_and_reflow(page):
     "path, width, height, selector",
     [
         ("/demo-key/", 1024, 800, ".footer-directory"),
-        ("/pilot/", 320, 640, ".pilot-links"),
+        ("/pilot/", 320, 640, ".pilot-contact"),
     ],
 )
 def test_contact_email_stays_in_its_column_at_large_text_size(
@@ -383,3 +499,317 @@ def test_high_contrast_retry_and_evidence_badges(page):
         expect(label).to_be_visible()
         expect(label).to_have_css("background-color", "rgb(0, 0, 0)")
         expect(label).to_have_css("color", "rgb(255, 255, 255)")
+
+
+@pytest.mark.parametrize("width", [320, 390, 768, 1050, 1440])
+def test_homepage_reflows_with_large_text_and_mobile_menu(page, width):
+    page.set_viewport_size({"width": width, "height": 800})
+    page.add_init_script(
+        'localStorage.setItem("amw-a11y", JSON.stringify({scale: 1.4, spacing: true}))'
+    )
+    page.goto(ORIGIN + "/")
+    page.evaluate("document.fonts.ready")
+    expect(page.locator(".gateway-diagram svg .tier-top")).to_be_visible()
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    menu = page.get_by_role("button", name="Menu")
+    if width <= 1050:
+        expect(menu).to_be_visible()
+        menu.focus()
+        page.keyboard.press("Enter")
+        expect(page.locator("#nav-links")).to_be_visible()
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        page.keyboard.press("Tab")
+        expect(page.get_by_role("link", name="How it works")).to_be_focused()
+        page.keyboard.press("Escape")
+        expect(menu).to_be_focused()
+        expect(page.locator("#nav-links")).to_be_hidden()
+        menu.click()
+    page.get_by_role("link", name="How it works").click()
+    expect(page.locator("#how-title")).to_be_in_viewport()
+    expect(page.locator(".nav-toggle")).to_have_attribute("aria-expanded", "false")
+
+
+@pytest.mark.parametrize(
+    "page", [False, True], indirect=True, ids=["no-js", "enhanced"]
+)
+def test_retry_guide_and_pilot_intake(page):
+    page.goto(ORIGIN + "/")
+    for summary in page.locator("#limits summary").all():
+        summary.focus()
+        if not summary.evaluate("el => el.parentElement.open"):
+            page.keyboard.press("Enter")
+        expect(summary.locator("+ p")).to_be_visible()
+    menu = page.get_by_role("button", name="Menu")
+    if menu.is_visible():
+        menu.click()
+    pilot = page.locator(".site-nav .nav-agent")
+    pilot.click()
+    expect(page.locator("#pilot-title")).to_be_visible()
+    expect(page.locator(".pilot-links .button-primary")).to_have_attribute(
+        "href", page.locator(".footer-directory .button-primary").get_attribute("href")
+    )
+    if menu.is_visible():
+        menu.click()
+    expect(pilot).to_have_attribute("aria-current", "page")
+    assert pilot.evaluate(
+        "el => getComputedStyle(el).color !== getComputedStyle(el).backgroundColor"
+    )
+
+
+def test_demo_key_continues_to_commands_without_reissuing(page):
+    requests = []
+
+    def issue(route):
+        requests.append(route.request.method)
+        route.fulfill(
+            status=201,
+            headers={"Access-Control-Allow-Origin": ORIGIN},
+            json={
+                "api_key": "test-key",
+                "wallet_id": "test-wallet",
+                "budget_credits": 1,
+            },
+        )
+
+    page.route(ISSUE, issue)
+    page.goto(ORIGIN + "/")
+    trigger = page.locator("#home-key-trigger")
+    trigger.click()
+    page.locator("#home-key-reveal").click()
+    page.locator("#home-key-next").click()
+    expect(page.get_by_role("dialog")).to_be_hidden()
+    expect(page.locator("#quickstart")).to_be_focused()
+    expect(page.locator("#setup-title")).to_be_in_viewport()
+    expect(page.locator("#home-hero-python-copy")).to_be_enabled()
+    expect(page.locator("#home-hero-python")).to_contain_text("YOUR_DEMO_KEY")
+    trigger.click()
+    expect(page.locator("#home-key-value")).to_have_attribute("type", "password")
+    page.keyboard.press("Escape")
+    setup = page.locator("#home-setup-key")
+    expect(setup).to_have_text("View demo key")
+    setup.click()
+    expect(page.get_by_role("dialog")).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(setup).to_be_focused()
+    assert requests == ["POST"]
+
+
+def test_docs_search_keyboard_and_empty_results(page):
+    page.set_viewport_size({"width": 320, "height": 700})
+    page.goto(ORIGIN + "/docs/")
+    page.evaluate("document.fonts.ready")
+    search = page.get_by_role("searchbox", name="Search docs")
+    status = page.locator("#docs-search-status")
+    results = page.locator("#docs-results a")
+    browse = page.locator(".docs-sidebar details")
+    search.fill("reconciliation")
+    expect(status).to_have_text("1 result")
+    expect(results).to_contain_text("Pilot operational handbook")
+    expect(browse).to_be_hidden()
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    search.press("ArrowDown")
+    expect(results.first).to_be_focused()
+    page.keyboard.press("Escape")
+    expect(search).to_be_focused()
+    expect(search).to_have_value("")
+    expect(results).to_have_count(0)
+    expect(browse).to_be_visible()
+
+    search.fill("no-such-guide-zqx")
+    expect(status).to_contain_text("No matches")
+    expect(results).to_have_count(0)
+    page.locator("#docs-clear").click()
+    expect(search).to_be_focused()
+    expect(status).to_be_empty()
+    expect(browse).to_be_visible()
+
+    search.fill("reconciliation")
+    search.press("Enter")
+    expect(page).to_have_url(ORIGIN + "/docs/pilot-operations/")
+    search.fill("three-minute quickstart")
+    search.press("Enter")
+    expect(page).to_have_url(ORIGIN + "/docs/three-minute-quickstart/")
+
+
+@pytest.mark.parametrize(
+    "page", [False, True], indirect=True, ids=["no-js", "enhanced"]
+)
+def test_docs_quickstart_keeps_commands_accessible(page, request):
+    page.add_init_script(
+        "Object.defineProperty(navigator, 'clipboard', {value: undefined})"
+    )
+    page.goto(ORIGIN + "/docs/")
+    page.locator(".docs-start").click()
+    expect(page).to_have_url(ORIGIN + "/docs/three-minute-quickstart/")
+    snippet = page.locator(".docs-snippet").first
+    pre = snippet.locator("pre")
+    expect(pre).to_contain_text(ISSUE)
+    copy = snippet.get_by_role("button")
+    if request.node.callspec.params["page"]:
+        expect(page.locator("#docs-search")).to_be_visible()
+        copy.click()
+        expect(pre).to_be_focused()
+        assert page.evaluate("getSelection().toString()") == pre.text_content()
+    else:
+        expect(page.locator("#docs-search")).to_be_hidden()
+        expect(copy).to_have_count(0)
+        page.locator(".docs-sidebar summary").click()
+        expect(page.locator(".docs-sidebar-home")).to_be_visible()
+
+
+def test_compare_filters_match_headings_and_rows(page):
+    page.set_viewport_size({"width": 1280, "height": 900})
+    page.goto(ORIGIN + "/compare/")
+    against = page.locator("#compare-against")
+    focus = page.locator("#compare-focus")
+    table = page.locator("#compare-matrix")
+    headers = table.get_by_role("columnheader")
+    rows = table.locator("tbody tr:visible")
+    expect(against).to_have_value("all")
+    expect(focus).to_have_value("all")
+    expect(headers).to_have_count(5)
+    expect(rows).to_have_count(11)
+    for option, topic, count in [
+        ("audit", "evidence", 3),
+        ("policy", "access", 3),
+        ("library", "retry", 3),
+        ("library", "fit", 2),
+        ("all", "all", 11),
+    ]:
+        against.select_option(option)
+        focus.select_option(topic)
+        expect(rows).to_have_count(count)
+        expect(headers).to_have_count(5 if option == "all" else 3)
+        expect(table.get_by_role("cell")).to_have_count(
+            count * (4 if option == "all" else 2)
+        )
+        if option != "all":
+            expect(headers.last).to_have_attribute("data-option", option)
+            expect(table.locator(f'tr[data-focus="{topic}"]:visible')).to_have_count(
+                count
+            )
+        expect(page.locator("#compare-summary")).to_contain_text(
+            f"{count} capabilities"
+        )
+
+
+def test_compare_compact_defaults_preserve_an_explicit_choice(page):
+    page.set_viewport_size({"width": 320, "height": 700})
+    page.goto(ORIGIN + "/compare/")
+    page.evaluate("document.fonts.ready")
+    against = page.locator("#compare-against")
+    expect(against).to_have_value("policy")
+    expect(page.locator("#compare-matrix").get_by_role("columnheader")).to_have_count(3)
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    assert page.locator(".matrix-scroll").evaluate(
+        "el => el.scrollWidth <= el.clientWidth"
+    )
+    page.set_viewport_size({"width": 1280, "height": 900})
+    expect(against).to_have_value("all")
+    against.select_option("audit")
+    page.set_viewport_size({"width": 800, "height": 800})
+    expect(against).to_have_value("audit")
+    expect(page.locator('th[data-option="audit"]')).to_be_visible()
+
+
+@pytest.mark.parametrize("page", [False], indirect=True)
+def test_compare_without_js_exposes_the_complete_scrollable_table(page):
+    page.set_viewport_size({"width": 320, "height": 700})
+    page.goto(ORIGIN + "/compare/")
+    page.evaluate("document.fonts.ready")
+    expect(page.locator("#compare-against")).to_be_hidden()
+    expect(page.locator("#compare-focus")).to_be_hidden()
+    region = page.locator(".matrix-scroll")
+    expect(region).to_have_accessible_name("Compare capabilities")
+    table = region.get_by_role("table", name="Compare capabilities")
+    expect(table.get_by_role("columnheader")).to_have_count(5)
+    expect(table.get_by_role("rowheader")).to_have_count(11)
+    expect(table.get_by_role("cell")).to_have_count(44)
+    expect(region).to_have_attribute("tabindex", "0")
+    region.focus()
+    expect(region).to_be_focused()
+    expect(region).to_have_css("overflow-x", "auto")
+    assert region.evaluate("el => el.scrollWidth > el.clientWidth")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
+
+@pytest.mark.parametrize("path", ["/docs/", "/compare/"])
+def test_docs_and_compare_link_directly_to_the_retry_demo(page, path):
+    page.goto(ORIGIN + path)
+    page.locator('main a[href="/#retry-demo"]').click()
+    expect(page).to_have_url(ORIGIN + "/#retry-demo")
+    expect(page.locator("#lab-title")).to_be_in_viewport()
+    expect(page.locator("#lab-action")).to_be_visible()
+
+
+@pytest.mark.parametrize(
+    "page", [False, True], indirect=True, ids=["no-js", "enhanced"]
+)
+def test_pilot_path_is_keyboard_accessible(page, request):
+    page.goto(ORIGIN + "/pilot/")
+    first = page.locator("#path-first")
+    expect(first).to_be_checked()
+    expect(page.locator("#first-call-note")).to_be_visible()
+    first.focus()
+    first.press("ArrowRight")
+    expect(page.locator("#path-repeat")).to_be_checked()
+    expect(page.locator("#first-call-note")).to_be_hidden()
+    expect(page.locator("#repeat-call-note")).to_be_visible()
+    expect(page.locator(".to-agent")).to_have_css("stroke", "rgb(255, 100, 26)")
+    if not request.node.callspec.params["page"]:
+        expect(page.locator("#fit-example-load")).to_be_hidden()
+        page.locator(".fit-example summary").click()
+        expect(page.locator(".fit-example")).to_contain_text("$35 per duplicate")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
+
+@pytest.mark.parametrize("width", [320, 1280])
+def test_fit_example_is_local_and_restores_visitor_inputs(page, width):
+    page.set_viewport_size({"width": width, "height": 850})
+    page.goto(ORIGIN + "/pilot/#economic-fit")
+    load = page.locator("#fit-example-load")
+    email = page.locator(".pilot-contact .button-primary")
+    original = email.get_attribute("href")
+    requests = []
+    page.on("request", lambda request: requests.append(request.url))
+    expect(page.locator("#fit-actions")).to_have_value("")
+    expect(page.locator(".fit-dashboard")).to_be_hidden()
+    page.locator("#fit-actions").fill("34567")
+    load.click()
+    expect(page.locator("#fit-avoided")).to_have_text("$4,000.00")
+    expect(page.locator("#fit-current")).to_have_text("$5,000.00")
+    expect(page.locator("#fit-remaining")).to_have_text("$1,000.00")
+    expect(page.locator("[data-fit-guidance]")).to_contain_text("$35.00")
+    expect(page.locator("[data-fit-next]")).to_be_visible()
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    page.locator("#fit-rate").fill("0.01")
+    expect(page.locator("[data-fit-guidance]")).to_contain_text("$350.00")
+    expect(page.locator("[data-fit-alternative]")).to_be_visible()
+    expect(page.locator("#fit-source")).to_have_text("Edited example")
+    expect(email).to_have_attribute("href", original)
+    load.click()
+    expect(page.locator("#fit-actions")).to_have_value("34567")
+    expect(page.locator("#fit-rate")).to_have_value("")
+    expect(page.locator(".fit-dashboard")).to_be_hidden()
+    page.locator("#fit-clear").click()
+    expect(page.locator("#fit-actions")).to_be_focused()
+    expect(page.locator("#fit-actions")).to_have_value("")
+    assert all("/fonts/" in url for url in requests)
+
+
+def test_fit_model_handles_invalid_zero_and_unknown_cost(page):
+    page.goto(ORIGIN + "/pilot/#economic-fit")
+    page.locator("#fit-example-load").click()
+    page.locator("#fit-rate").fill("101")
+    expect(page.locator("#fit-rate")).to_have_attribute("aria-invalid", "true")
+    expect(page.locator(".fit-dashboard")).to_be_hidden()
+    page.locator("#fit-rate").fill("0")
+    expect(page.locator("#fit-avoided")).to_have_text("$0.00")
+    expect(page.locator("[data-fit-guidance]")).to_contain_text("no avoided duplicates")
+    page.locator("#fit-rate").fill("0.1")
+    page.locator("#fit-cost").fill("")
+    expect(page.locator("[data-fit-guidance]")).to_contain_text(
+        "Add total monthly cost"
+    )
+    expect(page.locator("[data-fit-alternative]")).to_be_hidden()
+    expect(page.locator("[data-fit-next]")).to_be_hidden()

@@ -81,8 +81,6 @@ SITE_PARTIALS = {
 }
 STYLES_CSS_VERSION_TOKEN = "@@STYLES_CSS_VERSION@@"
 CONCEPT_CSS_VERSION_TOKEN = "@@CONCEPT_CSS_VERSION@@"
-COMPARE_CSS_VERSION_TOKEN = "@@COMPARE_CSS_VERSION@@"
-COMPARE_JS_VERSION_TOKEN = "@@COMPARE_JS_VERSION@@"
 BUILD_DATE_TOKEN = "@@BUILD_DATE@@"
 FAQ_JSONLD_TOKEN = "@@FAQ_JSONLD@@"
 HERO_CONSOLE_TOKEN = "@@HERO_CONSOLE@@"
@@ -131,6 +129,10 @@ COPY_ASSETS = (
     "posthog.js",
     "demo-client.js",
     "home-key.js",
+    "experience.css",
+    "retry-demo.js",
+    "docs-ui.css",
+    "docs-ui.js",
     "pilot-fit.js",
     "pilot",
     "compare",
@@ -139,6 +141,7 @@ COPY_ASSETS = (
     "try",
     "favicon.svg",
     "e2b-startups-badge-black.svg",
+    "gateway.svg",
     "social-card.png",
     "proof",
     "robots.txt",
@@ -155,6 +158,9 @@ REQUIRED_PUBLIC_ASSETS = (
     "try/try.css",
     "try/try.js",
     "proof/receipt.json",
+    "proof/retry-trace.json",
+    "proof/replay/receipt.json",
+    "proof/replay/trust-keys.json",
     "proof/trust-keys.json",
     # The standalone offline verifier ships with the page that documents it.
     # COPY_ASSETS already copies the whole proof/ directory; listing the file
@@ -694,7 +700,7 @@ def render_latency_line(transcript: dict) -> str:
 def published_receipt_fields() -> tuple[str, dict[str, str]]:
     """Render the sample from signing_input even if the proof script never runs.
 
-    Use the same claims as proof.js. Only the offline verifier gives a verdict.
+    Building the sample does not itself establish a signature verdict.
     """
     try:
         bundle = json.loads(LIVE_RECEIPT.read_text(encoding="utf-8"))
@@ -941,6 +947,13 @@ def render_site(output: Path, environment: dict[str, str]) -> None:
     markup_replacements[PROOF_RECEIPT_ISSUED_TOKEN] = issued_date
     text_replacements[PROOF_RECEIPT_ISSUED_TOKEN] = issued_date
     markup_replacements.update(proof_fields)
+    # Inline the local drawing so layer motion honors saved accessibility settings.
+    markup_replacements["@@GATEWAY_DIAGRAM@@"] = (SITE_ROOT / "gateway.svg").read_text(
+        encoding="utf-8"
+    )
+    markup_replacements["@@PILOT_PATH@@"] = (
+        SITE_ROOT / "pilot/test-path.svg"
+    ).read_text(encoding="utf-8")
     _require_declared_fonts()
     partials = {
         token: (SITE_ROOT / path).read_text(encoding="utf-8").strip()
@@ -951,12 +964,6 @@ def render_site(output: Path, environment: dict[str, str]) -> None:
     ).hexdigest()[:8]
     concept_version = hashlib.sha256(
         (SITE_ROOT / "concept/concept.css").read_bytes()
-    ).hexdigest()[:8]
-    compare_css_version = hashlib.sha256(
-        (SITE_ROOT / "compare/compare.css").read_bytes()
-    ).hexdigest()[:8]
-    compare_js_version = hashlib.sha256(
-        (SITE_ROOT / "compare/compare.js").read_bytes()
     ).hexdigest()[:8]
     try:
         generated_docs = build_docs()
@@ -1019,8 +1026,6 @@ def render_site(output: Path, environment: dict[str, str]) -> None:
                 )
             rendered = rendered.replace(STYLES_CSS_VERSION_TOKEN, styles_version)
             rendered = rendered.replace(CONCEPT_CSS_VERSION_TOKEN, concept_version)
-            rendered = rendered.replace(COMPARE_CSS_VERSION_TOKEN, compare_css_version)
-            rendered = rendered.replace(COMPARE_JS_VERSION_TOKEN, compare_js_version)
         if posthog_config:
             rendered = rendered.replace(POSTHOG_CONFIG_TOKEN, posthog_config)
         else:

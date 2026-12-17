@@ -1,0 +1,277 @@
+/* Both the paper and the verification result use the shared site palette. */
+.proof-page {
+  --sheet: #fff;
+  --good: var(--home-verify);
+  --bad: var(--home-error);
+  overflow-wrap: anywhere;
+}
+html[data-a11y-contrast="high"] .proof-page { --sheet: var(--home-soft); }
+html[data-a11y-contrast="high"] .receipt-head img { filter: invert(1) hue-rotate(180deg); }
+.proof-page [hidden] { display: none; }
+.proof-page > section { padding: clamp(3rem, 5vw, 5rem) var(--gutter); }
+.inspection,
+.proof-offline,
+.proof-boundary {
+  display: grid;
+  grid-template-columns: minmax(0, .92fr) minmax(0, 1.08fr);
+  gap: clamp(2.5rem, 6vw, 6rem);
+}
+.inspection { align-items: start; scroll-margin-top: 6rem; }
+.inspection-intro { padding-top: clamp(.25rem, 2.65vw, 2.5rem); }
+body.site-light #main.proof-page .inspection h1 {
+  font-size: clamp(3rem, 5.4vw, 5rem);
+  letter-spacing: -.055em;
+  line-height: 1.015;
+  margin: 0 0 1.5rem -.04em;
+}
+.inspection h1 span { color: var(--orange); }
+.inspection-lead {
+  max-width: 24em;
+  color: var(--home-muted);
+  font-size: clamp(1.075rem, 1.43vw, 1.25rem);
+  line-height: 1.5;
+  letter-spacing: -.02em;
+  text-wrap: pretty;
+}
+.inspection-actions {
+  display: flex;
+  align-items: stretch;
+  gap: .75rem;
+  margin: 1.8rem 0 0;
+  flex-wrap: wrap;
+}
+.inspection-actions button {
+  padding-inline: 1.2rem;
+  background: var(--home-bg);
+  color: var(--home-text);
+  border: 1px solid var(--edge);
+  cursor: pointer;
+  letter-spacing: -.015em;
+}
+.inspection-actions button:hover { background: var(--home-soft); border-color: var(--home-muted); }
+.inspection-actions button[aria-disabled="true"] { cursor: wait; }
+#proof-verify {
+  background: var(--orange);
+  color: var(--on-orange);
+  border-color: transparent;
+}
+#proof-verify:hover { background: var(--orange-hover); }
+#proof-verify svg {
+  width: 1.32rem;
+  height: 1.32rem;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+  fill: none;
+  flex: none;
+}
+.inspection-verdict {
+  display: grid;
+  grid-template-columns: 1.25rem auto;
+  align-items: center;
+  column-gap: .65rem;
+  margin-top: 1.9rem;
+  max-width: 27rem;
+  padding-top: 1.35rem;
+  border-top: 1px solid var(--home-line);
+}
+#proof-status {
+  font-weight: 600;
+  letter-spacing: -.025em;
+}
+#proof-status::first-letter { text-transform: uppercase; }
+.inspection-verdict::before {
+  content: "";
+  display: inline-grid;
+  place-content: center;
+  width: 1.25rem;
+  height: 1.25rem;
+  border-radius: 50%;
+  border: 1.5px dashed var(--home-muted);
+  font: 600 .9rem var(--font-mono);
+  color: var(--home-bg);
+}
+.inspection-verdict p {
+  grid-column: 1 / -1;
+  margin: .5rem 0 0;
+  font-size: .97rem;
+  color: var(--home-muted);
+  line-height: 1.55;
+}
+/* A changed verdict must never have the previous verdict's color, even
+   for the first frame under the global reduced motion rules. */
+.inspection-verdict::before, #proof-status, #receipt-state, .receipt-charge dd span {
+  transition-property: none;
+}
+[data-result="valid"] #proof-status { color: var(--good); }
+[data-result="valid"] .inspection-verdict::before { content: "✓"; border: 0; background: var(--good); }
+[data-result="invalid"] #proof-status { color: var(--bad); }
+[data-result="invalid"] .inspection-verdict::before { content: "×"; border: 0; background: var(--bad); }
+.inspection-intro .text-link { margin: .65rem 1rem 0 0; }
+
+/* The receipt uses its actual signature bits as the machine-readable stripe. */
+.receipt-mat {
+  background-image: radial-gradient(var(--edge) .7px, transparent .9px);
+  background-size: 14px 14px;
+  padding: 2rem clamp(1.25rem, 4.2vw, 4rem) 1.5rem;
+}
+.receipt-paper {
+  position: relative;
+  background: var(--sheet);
+  padding: clamp(1.15rem, 2.2vw, 2rem);
+  border: 1px solid var(--home-line);
+  border-radius: .6rem .6rem 0 0;
+  box-shadow: 0 22px 28px -15px #25282226, 0 2px 8px #25282208;
+}
+.receipt-paper::after {
+  content: "";
+  position: absolute;
+  inset: auto -1px -8px;
+  height: 9px;
+  background: radial-gradient(circle at 50% 113%, transparent 5px, var(--home-line) 5.5px, var(--sheet) 6.5px) repeat-x;
+  background-size: 16px 100%;
+}
+.receipt-head,
+.receipt-source,
+.receipt-rows > div,
+.receipt-signature > div,
+.receipt-details summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: .25rem .65rem;
+}
+.receipt-head {
+  padding-bottom: 1.15rem;
+  border-bottom: 1px dashed var(--edge);
+}
+body.site-light #main.proof-page .receipt-head h2 { font-size: 1.22rem; margin: 0 auto 0 0; letter-spacing: -.04em; }
+.receipt-head span,
+.receipt-signature div,
+.receipt-source {
+  font: 500 .7rem/1.55 var(--font-mono);
+  text-transform: uppercase;
+  letter-spacing: .07em;
+  color: var(--home-muted);
+}
+.receipt-head span { padding: .18rem .45rem; background: var(--home-soft); border-radius: .15rem; }
+.receipt-source { margin-top: 1.25rem; }
+.receipt-rows { margin: .7rem 0 .95rem; }
+.receipt-rows > div { padding: .47rem 0; font-size: .925rem; }
+.receipt-rows dt { color: var(--home-muted); }
+.receipt-rows dd { margin: 0; font: 500 .88rem/1.5 var(--font-mono); }
+.receipt-charge s { color: var(--home-muted); margin-right: .6rem; }
+[data-edited="true"] .receipt-charge dd span,
+[data-edited="true"] #receipt-state {
+  color: var(--bad);
+  font-weight: 600;
+  background: color-mix(in srgb, var(--bad) 9%, var(--sheet));
+  padding: .18rem .45rem;
+}
+.receipt-signature { padding: 1rem 0; border-top: 1px dashed var(--edge); }
+.receipt-signature svg { display: block; width: 100%; height: 2rem; margin-bottom: .35rem; }
+.receipt-signature > div { font-size: .66rem; }
+.receipt-details { border-top: 1px solid var(--home-line); font-size: .935rem; }
+.receipt-details summary {
+  cursor: pointer;
+  min-height: 44px;
+  padding-block: .65rem;
+  font-weight: 500;
+  letter-spacing: -.02em;
+  list-style: none;
+}
+.receipt-details summary::-webkit-details-marker { display: none; }
+.receipt-details summary::after { content: "+"; font: 500 1rem var(--font-mono); }
+.receipt-details[open] summary::after { content: "−"; color: var(--orange); }
+.receipt-details pre { white-space: pre-wrap; font-size: .89rem; max-height: 22rem; }
+#signed-hashes p { margin: .8rem 0 .22rem; color: var(--home-muted); }
+#signed-hashes { padding-bottom: 1rem; }
+.sample-links {
+  display: flex;
+  margin: 1.8rem auto 0;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: .25rem;
+  font-size: .88rem;
+}
+.sample-links a {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: .5rem;
+  background: var(--home-bg);
+  min-height: 40px;
+  padding-inline: .75rem;
+  font-weight: 500;
+}
+.sample-links a::before { content: ""; width: 8px; height: 8px; border-radius: 50%; border: 1px solid var(--home-muted); }
+.sample-links a[aria-current]::before { background: var(--orange); border-color: var(--orange); }
+.sample-links a[aria-current] { font-weight: 700; }
+
+.proof-page > .proof-boundary {
+  padding-block: clamp(2rem, 3.8vw, 3.5rem);
+  background: var(--home-soft);
+  border-block: 1px solid var(--home-line);
+}
+.proof-boundary h2 { font-size: 1.48rem; margin: 0 0 .9rem; }
+.proof-page > section:not(.inspection) p:not(.section-kicker) {
+  color: var(--home-muted);
+  line-height: 1.62;
+  font-size: 1rem;
+}
+.proof-boundary p { margin: 0 0 .35rem; }
+.proof-offline .artifact-downloads { padding: 1rem 1.25rem 1.5rem; margin-top: 1.8rem; }
+.proof-offline .artifact-downloads .button {
+  min-height: 43px;
+  justify-content: space-between;
+  background: var(--home-bg);
+  border-color: var(--edge);
+  font: 500 .86rem var(--font-mono);
+  padding: .6rem .8rem;
+  gap: .45rem;
+}
+.proof-offline .artifact-downloads .button::after { content: "↓"; font-size: 1rem; }
+.proof-offline .artifact-downloads .button:hover { border-color: var(--home-muted); }
+.proof-more { border-top: 1px solid var(--home-line); }
+.proof-page pre {
+  border: 1px solid var(--home-line);
+  padding: 1rem;
+  background: var(--home-soft);
+  margin: 1rem 0;
+  border-radius: .45rem;
+  max-width: 100%;
+  overflow-x: auto;
+  font-size: .92rem;
+  line-height: 1.6;
+}
+.offline-steps h3:not(:first-child) { margin-top: 2rem; }
+@media (max-width: 1050px) {
+  .receipt-mat { padding-inline: .9rem; }
+  .inspection, .proof-offline { gap: 1.7rem; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .inspection-actions .button { padding-inline: .85rem; font-size: .91rem; }
+}
+@media (max-width: 800px) {
+  .inspection, .proof-offline, .proof-boundary { grid-template-columns: minmax(0, 1fr); gap: 1.6rem; }
+  .proof-page > section { padding-block: 2.45rem; }
+  .inspection-intro { padding-top: 0; }
+  .inspection-actions, .inspection-verdict, .receipt-mat { max-width: 37rem; }
+  .receipt-mat { width: 100%; padding: .6rem 0 0; }
+  body.site-light #main.proof-page .inspection h1 { font-size: clamp(2.55rem, 10vw, 3.75rem); }
+  .inspection-actions { gap: .5rem; margin-top: 1.4rem; }
+  .inspection-actions .button { flex-grow: 1; font-size: .88rem; }
+  .inspection-verdict { margin-top: 1.25rem; padding-top: 1rem; }
+  .inspection-intro .text-link { margin-top: .2rem; }
+}
+@media (max-width: 480px) {
+  .proof-page > .inspection { padding-block-start: 1.8rem; gap: 1rem; }
+  body.site-light #main.proof-page .inspection h1 { margin-bottom: 1rem; }
+  .receipt-head { padding-bottom: .875rem; }
+  .receipt-source { margin-top: .875rem; }
+  .inspection-actions .button { padding-inline: .62rem; }
+  .receipt-head img { width: 22px; height: 22px; }
+  body.site-light #main.proof-page .receipt-head h2 { font-size: 1.05rem; }
+  .receipt-details dl dd { font-size: .8rem; }
+  .receipt-rows dd { font-size: .83rem; }
+}

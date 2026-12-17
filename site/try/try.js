@@ -1,5 +1,5 @@
 (function () {
-  if (typeof demoClient === "undefined") return;
+  if (typeof demoClient === "undefined" || demoClient.preview) return;
   const issueButton = document.getElementById("get-try-key");
   const status = document.getElementById("try-key-status");
   const result = document.getElementById("try-key-result");

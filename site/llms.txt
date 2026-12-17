@@ -78,6 +78,13 @@ not customer traction and not a test of the deployment running today. The exact 
 offline with the standalone verifier published next to them. The receipt, key,
 and verifier files are all public.
 
+The interactive sandbox walkthrough at https://www.agentmiddleware.dev/#retry-demo
+plays a recorded payout, lost reply, retry and changed amount. Its companion
+receipt is at https://www.agentmiddleware.dev/proof/?sample=replay#inspector.
+For that separate local sample, use the issuer label http://sandbox. The browser
+inspector verifies the signature against the supplied snapshot. The trace
+contains the dispatch and debit counts. No real money moved.
+
 ## Check it today, no access needed
 
 Verify the published receipt offline, as on /proof/:

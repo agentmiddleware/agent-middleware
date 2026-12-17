@@ -3,13 +3,13 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Verify this receipt yourself | Agent Middleware API</title>
+    <title>Receipt inspector | Agent Middleware</title>
     <meta
       name="description"
-      content="Download a portable Agent Middleware API receipt and verify its Ed25519 signature offline."
+      content="Verify a sample Ed25519 signature in your browser, try changing a signed field, or download the standalone offline verifier."
     />
     <meta name="robots" content="index, follow" />
-    <meta name="theme-color" content="#ffffff" />
+    <meta name="theme-color" content="#fcfcfa" />
     <link rel="canonical" href="https://www.agentmiddleware.dev/proof/" />
     <link
       rel="alternate"
@@ -46,7 +46,7 @@
     <meta property="og:title" content="Verify an agent-action receipt yourself" />
     <meta
       property="og:description"
-      content="Download the receipt and public-key snapshot, then verify the signature offline."
+      content="Check a receipt in your browser, alter one field, or verify the original offline."
     />
     <meta property="og:url" content="https://www.agentmiddleware.dev/proof/" />
     <meta
@@ -57,13 +57,13 @@
     <meta property="og:image:height" content="630" />
     <meta
       property="og:image:alt"
-      content="Agent Middleware API portable receipt verification"
+      content="Agent Middleware gateway layers. Let agents retry safely."
     />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:title" content="Verify an agent-action receipt yourself" />
     <meta
       name="twitter:description"
-      content="Download the receipt and public-key snapshot, then verify the signature offline."
+      content="Check a receipt in your browser, alter one field, or verify the original offline."
     />
     <meta
       name="twitter:image"
@@ -78,7 +78,7 @@
             "@id": "https://www.agentmiddleware.dev/proof/#webpage",
             "name": "Verify an agent-action receipt yourself",
             "url": "https://www.agentmiddleware.dev/proof/",
-            "description": "Download a portable Agent Middleware API receipt and verify its Ed25519 signature offline.",
+            "description": "Verify a sample Ed25519 signature in your browser, try changing a signed field, or download the standalone offline verifier.",
             "inLanguage": "en",
             "isPartOf": { "@id": "https://www.agentmiddleware.dev/#website" },
             "about": { "@id": "https://www.agentmiddleware.dev/#software" },
@@ -169,6 +169,7 @@
     @@FONT_PRELOADS@@
     <link rel="stylesheet" href="/fonts.css?v=@@FONTS_CSS_VERSION@@" />
     <link rel="stylesheet" href="/styles.css?v=@@STYLES_CSS_VERSION@@" />
+    <link rel="stylesheet" href="/proof/inspector.css" />
     <!-- Blocking on purpose: saved accessibility preferences must apply before
          first paint. Kept in a file rather than inline so the Content-Security-
          Policy can be script-src 'self' with no 'unsafe-inline'. -->
@@ -184,172 +185,178 @@
     @@SITE_NAV@@
 
     <main id="main" class="proof-page">
-      <header class="section proof-page-header">
-        <p class="section-kicker">Portable receipt / Public evidence</p>
-        <h1>Verify this receipt yourself.</h1>
-        <p class="proof-page-lead">
-          This receipt is self-issued from a non-sensitive
-          <code>partner.echo</code> call and was issued on
-          <time datetime="@@PROOF_RECEIPT_ISSUED@@">@@PROOF_RECEIPT_ISSUED@@</time>.
-          It is a published historical sample: verifying it proves the gateway
-          path signed this receipt with the published key. It is not customer
-          evidence, and it is not a test of the deployment running today.
-        </p>
-      </header>
-
-      <section class="section proof-artifact-section" aria-labelledby="artifact-title">
-        <div class="proof-heading">
-          <div>
-            <p class="section-kicker">01 / Published artifact</p>
-            <h2 id="artifact-title">Signed claims from the portable bundle.</h2>
-          </div>
-          <p data-proof-message>
-            These fields come from the published receipt. Download all four files
-            and run the offline verifier to check the signature.
+      <section class="inspection" id="inspector" aria-labelledby="inspector-title">
+        <header class="inspection-intro">
+          <p class="section-kicker">Receipt inspector</p>
+          <h1 id="inspector-title">Verify a signed receipt<span>.</span></h1>
+          <p class="inspection-lead">
+            Check the signature. Then change one digit in a copy of the receipt.
           </p>
-        </div>
-        <div class="proof-grid artifact-grid" aria-live="polite">
-          <article class="proof-col">
-            <div class="proof-label">
-              <span>Receipt</span>
-              <span class="badge" data-proof-status>sample</span>
+          <div class="inspection-actions" id="proof-actions" hidden>
+            <button type="button" id="proof-verify" class="button">
+              <svg viewBox="0 0 22 22" aria-hidden="true"><path d="m11 2 8 3v6q0 6-8 9-8-3-8-9V5Z"/><path d="m7.5 10.5 2.5 2.5 5-5"/></svg>
+              Verify signature
+            </button>
+            <button type="button" id="proof-tamper" class="button">Tamper with copy</button>
+          </div>
+          <div class="inspection-verdict" role="status" aria-atomic="true">
+            <span id="proof-status" data-proof-status>sample</span>
+            <p data-proof-message>Use the offline verifier below to check this published receipt against its key snapshot.</p>
+          </div>
+          <a class="text-link" href="/#retry-demo" id="start-another" hidden>Start another run <span aria-hidden="true">↗</span></a>
+          <a class="text-link" href="#artifact-title">Verify offline <span aria-hidden="true">↓</span></a>
+        </header>
+
+        <div class="receipt-mat">
+          <article class="receipt-paper" aria-labelledby="receipt-name">
+            <header class="receipt-head">
+              <img src="/favicon.svg" width="27" height="27" alt="" />
+              <h2 id="receipt-name">Gateway receipt</h2>
+              <span id="receipt-state">Original</span>
+            </header>
+            <div class="receipt-source">
+              <span id="sample-label">Historical echo</span>
+              <time id="sample-date" datetime="@@PROOF_RECEIPT_ISSUED@@">@@PROOF_RECEIPT_ISSUED@@ UTC</time>
             </div>
-            <dl>
-              <div class="row"><dt>receipt</dt><dd data-proof-field="receipt_id">@@PROOF_CLAIM_RECEIPT_ID@@</dd></div>
-              <div class="row"><dt>tool</dt><dd data-proof-field="tool">@@PROOF_CLAIM_TOOL@@</dd></div>
-              <div class="row"><dt>outcome</dt><dd data-proof-field="outcome">@@PROOF_CLAIM_OUTCOME@@</dd></div>
-              <div class="row"><dt>charged</dt><dd data-proof-field="credits_charged">@@PROOF_CLAIM_CREDITS_CHARGED@@</dd></div>
-              <div class="row"><dt>permit</dt><dd data-proof-field="permit_id">@@PROOF_CLAIM_PERMIT_ID@@</dd></div>
-              <div class="row"><dt>idempotency</dt><dd data-proof-field="idempotency_record_id">@@PROOF_CLAIM_IDEMPOTENCY_RECORD_ID@@</dd></div>
-              <div class="row"><dt>issued</dt><dd data-proof-field="created_at">@@PROOF_CLAIM_CREATED_AT@@</dd></div>
-              <div class="row"><dt>key</dt><dd data-proof-field="kid">@@PROOF_CLAIM_KID@@</dd></div>
+            <dl class="receipt-rows">
+              <div><dt>Tool</dt><dd data-proof-field="tool">@@PROOF_CLAIM_TOOL@@</dd></div>
+              <div><dt>Outcome</dt><dd data-proof-field="outcome">@@PROOF_CLAIM_OUTCOME@@</dd></div>
+              <div class="receipt-charge">
+                <dt>Credits charged</dt>
+                <dd><s id="previous-charge" hidden></s><span data-proof-field="credits_charged">@@PROOF_CLAIM_CREDITS_CHARGED@@</span></dd>
+              </div>
+              <div><dt>Receipt ID</dt><dd data-proof-field="receipt_id">@@PROOF_CLAIM_RECEIPT_ID@@</dd></div>
             </dl>
+            <div class="receipt-signature" id="signature-strip" hidden>
+              <svg viewBox="0 0 512 38" preserveAspectRatio="none" aria-hidden="true">
+                <path id="signature-bits" fill="none" stroke="currentColor"/>
+              </svg>
+              <div><span>Ed25519 signature</span><span>64 bytes</span></div>
+            </div>
+            <details class="receipt-details">
+              <summary>Inspect signed fields</summary>
+              <dl class="receipt-rows">
+                <div><dt>Permit ID</dt><dd data-proof-field="permit_id">@@PROOF_CLAIM_PERMIT_ID@@</dd></div>
+                <div><dt>Request record</dt><dd data-proof-field="idempotency_record_id">@@PROOF_CLAIM_IDEMPOTENCY_RECORD_ID@@</dd></div>
+                <div><dt>Issued</dt><dd data-proof-field="created_at">@@PROOF_CLAIM_CREATED_AT@@</dd></div>
+                <div><dt>Key ID</dt><dd data-proof-field="kid">@@PROOF_CLAIM_KID@@</dd></div>
+              </dl>
+              <div id="signed-hashes" hidden>
+                <p>Request hash</p><code id="request-hash"></code>
+                <p>Response hash</p><code id="response-hash"></code>
+              </div>
+            </details>
+            <details class="receipt-details" id="receipt-json" hidden>
+              <summary>Receipt JSON</summary>
+              <pre tabindex="0"><code id="receipt-raw"></code></pre>
+            </details>
+            <details class="receipt-details" id="key-json" hidden>
+              <summary>Public key snapshot</summary>
+              <pre tabindex="0"><code id="key-raw"></code></pre>
+            </details>
           </article>
+          <nav class="sample-links" id="sample-links" aria-label="Choose a sample" hidden>
+            <a href="/proof/#inspector" id="echo-sample">Echo call</a>
+            <a href="/proof/?sample=replay#inspector" id="replay-sample">Payout retry</a>
+          </nav>
+        </div>
+      </section>
+
+      <section class="proof-boundary" aria-label="Scope of verification">
+        <div>
+          <h2>What a valid signature tells you</h2>
+          <p>The signed fields, including the request and response hashes, match the supplied key. Confirm that key through a trusted channel before relying on the signer’s identity.</p>
+        </div>
+        <div>
+          <h2>Did the tool run twice?</h2>
+          <p>A single receipt cannot establish the number of dispatches or the downstream result. The retry demo shows the gateway’s behavior with a local payout tool.</p>
+          <a href="/#retry-demo" class="text-link">Explore the retry demo <span aria-hidden="true">↗</span></a>
+        </div>
+      </section>
+
+      <section class="proof-offline" aria-labelledby="artifact-title">
+        <div>
+          <p class="section-kicker">Independent check</p>
+          <h2 id="artifact-title">Verify offline.</h2>
+          <p id="sample-context">
+            This historical <code>partner.echo</code> sample uses the gateway’s former issuer label,
+            <code>https://api.thisisatest.tech</code>. Keep this label for the sample.
+          </p>
           <article class="proof-col replay artifact-downloads">
             <div class="proof-label">
-              <span>Downloads</span>
-              <span class="badge">exact files</span>
+              <span>Download originals</span>
+              <span class="badge">4 files</span>
             </div>
-            <p>
-              Keep all four files together. The receipt contains the signed
-              bytes and the snapshot contains the matching Ed25519 public key.
-            </p>
             <a
-              class="button button-primary"
+              class="button button-secondary"
               href="/proof/receipt.json"
               download
               data-analytics-event="proof_click" data-cta-id="proof-download-receipt"
-              aria-label="Download receipt.json: sample Ed25519 receipt"
-              >Download receipt.json</a
+              aria-label="receipt.json: sample Ed25519 receipt"
+              >receipt.json</a
             >
             <a
               class="button button-secondary"
               href="/proof/trust-keys.json"
               download
               data-analytics-event="proof_click" data-cta-id="proof-download-trust-keys"
-              aria-label="Download trust-keys.json: Ed25519 public keys"
-              >Download trust-keys.json</a
+              aria-label="trust-keys.json: Ed25519 public keys"
+              >trust-keys.json</a
             >
             <a
               class="button button-secondary"
               href="/proof/verify_receipt.py"
               download
               data-analytics-event="proof_click" data-cta-id="proof-download-verifier"
-              aria-label="Download verify_receipt.py: standalone offline verifier"
-              >Download verify_receipt.py</a
+              aria-label="verify_receipt.py: standalone offline verifier"
+              >verify_receipt.py</a
             >
             <a
               class="button button-secondary"
               href="/proof/jcs.py"
               download
               data-analytics-event="proof_click" data-cta-id="proof-download-jcs"
-              aria-label="Download jcs.py: RFC 8785 canonicalization helper required by verify_receipt.py"
-              >Download jcs.py</a
+              aria-label="jcs.py: RFC 8785 canonicalization helper required by verify_receipt.py"
+              >jcs.py</a
             >
           </article>
         </div>
-      </section>
-
-      <section class="protocol-section verify-section" aria-labelledby="verify-title">
-        <div class="section protocol-heading">
-          <p class="section-kicker section-kicker-inverse">02 / Offline verification</p>
-          <h2 id="verify-title">Check the signed bytes fully offline.</h2>
-          <p>
-            Download the receipt, the key snapshot, and the standalone
-            verifier below. The downloads need no account and no key. After
-            the downloads, run the verification with networking disabled.
-            Exit 0 means verified, 1 means the signature is invalid, and 2
-            means the verifier cannot determine. Exit 0 proves that the
-            receipt matches the supplied key snapshot; it does not
-            independently authenticate who supplied that snapshot. Pin the
-            key through a trusted channel before relying on issuer identity.
-            <code>--expect-issuer</code> checks the claimed origin as an
-            additional consistency guard.
-          </p>
-          <pre tabindex="0"><code>curl -fsSLO https://www.agentmiddleware.dev/proof/receipt.json
+        <div class="offline-steps">
+          <h3 id="verify-title">1. Prepare the files</h3>
+          <p>In an empty folder, use curl or save all four files together. Install the Python dependency while online. This takes Python 3.9 or later.</p>
+          <pre tabindex="0"><code id="proof-download-command">curl -fsSLO https://www.agentmiddleware.dev/proof/receipt.json
 curl -fsSLO https://www.agentmiddleware.dev/proof/trust-keys.json
 curl -fsSLO https://www.agentmiddleware.dev/proof/verify_receipt.py
-curl -fsSLO https://www.agentmiddleware.dev/proof/jcs.py
-python3 -m pip install cryptography
-python3 verify_receipt.py \
+curl -fsSLO https://www.agentmiddleware.dev/proof/jcs.py</code></pre>
+          <pre tabindex="0"><code>python3 -m pip install cryptography</code></pre>
+          <h3>2. Disconnect and verify</h3>
+          <p>The verifier reads the original files on disk. Edits to the browser copy stay on this page.</p>
+          <pre tabindex="0"><code id="proof-check-command">python3 verify_receipt.py \
   --bundle receipt.json \
   --keys trust-keys.json \
   --expect-issuer https://api.thisisatest.tech</code></pre>
-          <p>
-            The gateway signed this receipt while it answered at
-            <code>api.thisisatest.tech</code>, so the receipt and the key
-            snapshot name that earlier hostname as the issuer. Keep it in
-            <code>--expect-issuer</code> for this sample. Send live requests to
-            <code>api.agentmiddleware.dev</code> and pin the expected receipt issuer
-            separately from the API hostname.
-          </p>
-          <p>
-            The verifier is a standalone script published on this page: it
-            checks the signature over the receipt's hashes using the supplied
-            key snapshot, with no account and no call back to the gateway.
-            If you installed <code>amw-sdk[verify]</code>, you can also run
-            <code>amw verify</code> with the same arguments.
-            For a current receipt, download the gateway key document from
-            <code>https://api.agentmiddleware.dev/.well-known/trust-keys.json</code>
-            and pass that file to <code>--keys</code>. The separate
-            <code>/.well-known/jwks.json</code> endpoint serves JOSE clients.
-          </p>
+          <p>Exit code <code>0</code> means verified, <code>1</code> means a signature or metadata mismatch, and <code>2</code> means the verifier could not reach a verdict.</p>
+          <details class="receipt-details">
+            <summary>Issuer labels and current keys</summary>
+            <p><code>--expect-issuer</code> checks the claimed origin. The issuer label is outside the signed bytes. For a current receipt, get the <a href="https://api.agentmiddleware.dev/.well-known/trust-keys.json">current key document</a> over a trusted channel and pin the expected issuer separately from the API hostname.</p>
+            <p>The <a href="/docs/receipts/">SDK</a> also supports <code>amw verify</code> with the same arguments. JOSE clients can use the <a href="https://api.agentmiddleware.dev/.well-known/jwks.json">JWKS endpoint</a>.</p>
+          </details>
         </div>
       </section>
 
-      <section class="section proof-live-section" aria-labelledby="live-title">
-        <div>
-          <p class="section-kicker">Try the API</p>
-          <h2 id="live-title">Two calls that need no key.</h2>
-        </div>
-        <p>
-          These read-only calls work with no account and no key. Get a free
-          sandbox demo key at <a href="/demo-key/">/demo-key/</a> with no account
-          needed to try permits and the demo tool. Production keys are issued
-          during the Preview pilot through the pilot contact below.
-        </p>
+      <section class="proof-more" aria-labelledby="live-title">
+        <p class="section-kicker">Public API</p>
+        <h2 id="live-title">Check the current gateway.</h2>
+        <p>These read-only requests need no credentials. The historical sample cannot tell you whether the gateway is running today. To call a sandbox tool, <a href="/demo-key/">get a demo key</a>.</p>
         <pre tabindex="0"><code>curl -sS https://api.agentmiddleware.dev/health
 curl -sS https://api.agentmiddleware.dev/.well-known/trust-keys.json</code></pre>
       </section>
 
-      <section class="section pilot-section proof-contact" aria-labelledby="proof-contact-title">
+      <section class="proof-more proof-contact" aria-labelledby="proof-contact-title">
+        <p class="section-kicker">Paid pilot</p>
+        <h2 id="proof-contact-title">Test one MCP tool in staging.</h2>
         <div>
-          <p class="section-kicker">03 / Preview / Bring your own action</p>
-          <h2 id="proof-contact-title">Test the same loop on one MCP tool.</h2>
-        </div>
-        <div class="pilot-copy">
-          <p>
-            If this evidence shape maps to a real authorization, retry, or
-            audit problem in your stack, email the tool scenario: the tool or
-            action, what goes wrong when it is retried, and how you currently
-            check whether it ran. Include the cost of one duplicate or unproven
-            call, the budget owner, and a decision date. Synthetic or redacted
-            examples only. The pilot is a paid Preview offer, bounded to one tool, and priced
-            after fit is established, with setup and recurring service quoted
-            separately in writing. A call happens only when a scenario needs
-            one. <a href="/pilot/">Read the pilot scope</a> and
-            <a href="/pilot/#economic-fit">estimate economic fit</a>.
-          </p>
+          <p>Send a redacted example of what could go wrong on retry and how you check the outcome. We’ll assess fit by email and quote setup and recurring costs in writing. <a href="/pilot/">Read the scope</a> or <a href="/pilot/#economic-fit">estimate the cost of duplicate calls</a>.</p>
           <div class="pilot-links">
             <a
               class="button button-primary"

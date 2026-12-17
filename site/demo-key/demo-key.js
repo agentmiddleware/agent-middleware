@@ -1,5 +1,5 @@
 (function () {
-  if (typeof demoClient === "undefined") return;
+  if (typeof demoClient === "undefined" || demoClient.preview) return;
   const byId = (id) => document.getElementById(id);
   const issueButton = byId("get-demo-key");
   const copyButton = byId("copy-demo-key");

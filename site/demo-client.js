@@ -101,5 +101,9 @@ const demoClient = (() => {
       (_, field) => shellQuote(field === "YOUR_DEMO_KEY" ? key : wallet));
   }
 
-  return { issue, showFailure, shellQuote, fillCommands };
+  // The local walkthroughs can't issue hosted keys. Keep the terminal paths
+  // usable and send visitors to the public site for browser-based issuance.
+  const preview = ["127.0.0.1", "localhost"].includes(globalThis.location?.hostname) &&
+    ["8743", "8744"].includes(globalThis.location?.port);
+  return { issue, showFailure, shellQuote, fillCommands, preview };
 })();

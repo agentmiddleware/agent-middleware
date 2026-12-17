@@ -20,8 +20,10 @@ any pilot. Use consistent settings and pinned key material across replicas.
 
 The missing-permit retry fix applies to ordinary governed requests. The
 other retry behavior, provider observers, transparency writes and signed
-intents are independently opt-in. Duplicate enforcement still defaults to
-`log`. Keep production on its deployed settings during staging validation.
+intents are independently opt-in. The duplicate guard defaults to `auto`.
+It logs duplicates for operator-declared read-only tools and enforces all
+other tools unless a per-tool override applies. Keep production on its
+deployed settings during staging validation.
 
 ## Rollout order
 
@@ -67,7 +69,7 @@ intents are independently opt-in. Duplicate enforcement still defaults to
 Bootstrap administrators can read `GET /v1/pilot/status` with any pilot
 switch enabled or with either duplicate enforcement mode (`enforce` or
 `protect_pending`) alone.
-The default `log` setting alone leaves this endpoint disabled. The report
+The default `auto` mode, `log` and `off` alone leave this endpoint disabled. The report
 contains deployment totals without customer identifiers.
 
 Investigate overdue dispatches and observations past their deadline.

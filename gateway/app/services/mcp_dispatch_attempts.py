@@ -20,7 +20,11 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
-from app.core.config import DuplicateGuardMode, get_settings
+from app.core.config import (
+    DuplicateGuardMode,
+    effective_duplicate_guard_mode,
+    get_settings,
+)
 from app.core.resilience import (
     run_with_write_conflict_retry,
     WRITE_CONFLICT_MAX_ATTEMPTS,
@@ -44,14 +48,16 @@ from app.services.intents import (
     reserve_intent,
     transition_intent,
 )
+from app.services.outcome_metrics import dispatch_state_counts, outcome_counts
 from app.services.permits import (
     PermitService,
     PermitValidation,
     PermitWriteContendedError,
     get_permit_service,
 )
+from app.services.service_registry import get_service_registry
 from app.services.signing_keys import canonical_json, sha256_hex
-from app.services.refund_reconciliation import UNSIGNED_RECEIPT_KEY
+from app.services.refund_ownership import UNSIGNED_RECEIPT_KEY
 
 logger = logging.getLogger(__name__)
 
@@ -145,6 +151,22 @@ async def count_duplicate_denial_receipts() -> tuple[int | None, str | None]:
         logger.warning("duplicate_denial_count_unavailable: %s", type(exc).__name__)
         return None, type(exc).__name__
     return count, None
+
+
+def governed_tool_is_read_only(public_tool_id: str) -> bool:
+    """Whether the operator registry declares this tool free of side effects.
+
+    This is the same ``read_only`` flag the unkeyed retry key consults. It is
+    an operator declaration, never the upstream ``readOnlyHint`` (a remote
+    server could set that hint to dodge duplicate enforcement). A tool with
+    no registry record, or with the flag missing or not True, is treated as
+    non-read-only so an unknown or unannotated tool fails safe into enforce
+    when the guard mode is ``auto``.
+    """
+    record = get_service_registry().get_local(public_tool_id)
+    if not record:
+        return False
+    return record.get("read_only") is True
 
 
 async def get_duplicate_guard_metrics() -> dict[str, Any]:
@@ -312,6 +334,7 @@ class DispatchAttemptMetrics:
     """Payload-free operator metrics for the remote dispatch state machine."""
 
     state_counts: dict[str, int]
+    unresolved_delivery_count: int
     stale_active: int
     unfinalized_terminal: int
     terminal_idempotency_incomplete: int
@@ -496,6 +519,24 @@ def _matching_operation_debit(*, linked_by_entry_id: bool) -> ColumnElement[bool
     return cast(
         ColumnElement[bool],
         exists(select(cast(Any, LedgerEntryModel.entry_id)).where(*predicates)),
+    )
+
+
+def _dispatch_owns_checkpoint() -> ColumnElement[bool]:
+    """Exclude unsigned pending refunds before applying either sweep's limit.
+
+    Each alternative stands alone so that a NULL response keeps the attempt
+    listed. A signed refund can still need the budget-only sweep (#434).
+    """
+    return or_(
+        cast(Any, IdempotencyRecordModel.response_json).is_(None),
+        cast(Any, IdempotencyRecordModel.response_reference).is_not(None),
+        cast(Any, IdempotencyRecordModel.ledger_entry_id).is_(None),
+        not_(
+            cast(Any, IdempotencyRecordModel.response_json).contains(
+                f'"{UNSIGNED_RECEIPT_KEY}"', autoescape=True
+            )
+        ),
     )
 
 
@@ -953,10 +994,16 @@ class McpDispatchAttemptService:
                         return validation, None
 
                     # Cross-key duplicate detection: check for prior attempts with the
-                    # same (permit_id, public_tool_id, request_hash). Filter
-                    # unresolved attempts under the permit lock before reserving.
+                    # same (permit_id, public_tool_id, request_hash) under the permit
+                    # lock. Same-key replay already returned above. The effective
+                    # mode selects unresolved attempts or all relevant attempts.
                     settings = get_settings()
-                    duplicate_mode = settings.MCP_UPSTREAM_DUPLICATE_GUARD
+                    duplicate_mode = effective_duplicate_guard_mode(
+                        settings.MCP_UPSTREAM_DUPLICATE_GUARD,
+                        read_only=governed_tool_is_read_only(public_tool_id),
+                        overrides_raw=settings.MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES,
+                        tool_name=public_tool_id,
+                    )
                     if (
                         duplicate_mode != DuplicateGuardMode.OFF
                         and not permit.allow_identical_repeats
@@ -975,7 +1022,8 @@ class McpDispatchAttemptService:
                                 f"identical request hash (permit={permit_id}, "
                                 f"tool={public_tool_id}, request_hash={request_hash[:16]}..., "
                                 f"prior_attempt={blocking_prior.attempt_id}, "
-                                f"prior_state={blocking_prior.state})"
+                                f"prior_state={blocking_prior.state}, "
+                                f"effective_mode={duplicate_mode.value})"
                             )
                             if duplicate_mode == DuplicateGuardMode.LOG:
                                 logger.warning(f"{msg} - allowing in observe mode")
@@ -2285,29 +2333,7 @@ class McpDispatchAttemptService:
                             ColumnElement[bool],
                             cast(Any, ReceiptModel.receipt_id).is_(None),
                         ),
-                        # A pending refund recorded without a receipt ID
-                        # (RefundReconciliationService.create_pending) is
-                        # owned by sign_unsigned_pending and the operator
-                        # retry, exactly as a signed failed_unrefunded receipt
-                        # is: compensating it here as well could refund money
-                        # that the unsigned item still lists as owed. Only a
-                        # charged record with no receipt reference can be such
-                        # an item, so no other attempt is left out, whatever
-                        # text its stored response contains. Each test stands
-                        # alone so that a NULL response_json keeps the attempt
-                        # listed.
-                        or_(
-                            cast(Any, IdempotencyRecordModel.response_json).is_(None),
-                            cast(Any, IdempotencyRecordModel.response_reference).is_not(
-                                None
-                            ),
-                            cast(Any, IdempotencyRecordModel.ledger_entry_id).is_(None),
-                            not_(
-                                cast(
-                                    Any, IdempotencyRecordModel.response_json
-                                ).contains(f'"{UNSIGNED_RECEIPT_KEY}"', autoescape=True)
-                            ),
-                        ),
+                        _dispatch_owns_checkpoint(),
                     )
                     .order_by(
                         cast(ColumnElement[Any], McpDispatchAttemptModel.updated_at)
@@ -2430,6 +2456,14 @@ class McpDispatchAttemptService:
                 (
                     await session.execute(
                         select(McpDispatchAttemptModel)
+                        .join(
+                            IdempotencyRecordModel,
+                            cast(
+                                ColumnElement[bool],
+                                IdempotencyRecordModel.record_id
+                                == McpDispatchAttemptModel.idempotency_record_id,
+                            ),
+                        )
                         .where(
                             cast(
                                 ColumnElement[bool],
@@ -2445,6 +2479,7 @@ class McpDispatchAttemptService:
                                 ColumnElement[bool],
                                 McpDispatchAttemptModel.updated_at < cutoff,
                             ),
+                            _dispatch_owns_checkpoint(),
                             _releasable_budget_reservation(),
                         )
                         .order_by(
@@ -2476,14 +2511,7 @@ class McpDispatchAttemptService:
         terminal_cutoff = utc_now() - timedelta(seconds=terminal_idle)
         factory = get_session_factory()
         async with factory() as session:
-            state_rows = (
-                await session.execute(
-                    select(
-                        cast(Any, McpDispatchAttemptModel.state),
-                        func.count(),
-                    ).group_by(cast(Any, McpDispatchAttemptModel.state))
-                )
-            ).all()
+            state_rows = (await outcome_counts(session, dispatch_state_counts)).all()
             stale_active = await session.scalar(
                 select(func.count())
                 .select_from(McpDispatchAttemptModel)
@@ -2565,7 +2593,10 @@ class McpDispatchAttemptService:
                 )
             )
         return DispatchAttemptMetrics(
-            state_counts={str(state): int(count) for state, count in state_rows},
+            state_counts={str(state): int(count) for state, count, _ in state_rows},
+            unresolved_delivery_count=sum(
+                unresolved for _, _, unresolved in state_rows
+            ),
             stale_active=int(stale_active or 0),
             unfinalized_terminal=int(unfinalized_terminal or 0),
             terminal_idempotency_incomplete=int(terminal_idempotency_incomplete or 0),

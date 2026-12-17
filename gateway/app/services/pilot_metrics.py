@@ -4,6 +4,8 @@ The status endpoint projects counts and times only. No tool arguments, provider
 references, wallet labels or signatures cross the reporting boundary.
 """
 
+from __future__ import annotations
+
 import asyncio
 from datetime import datetime, timezone
 import json
@@ -11,9 +13,10 @@ import os
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import JSON, case, cast, func, or_, select, text, type_coerce
+from sqlalchemy import JSON, Select, case, cast, func, or_, select, text, type_coerce
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import col
 
 from app.core.db_urls import as_sqlalchemy_url
@@ -30,6 +33,7 @@ from app.services.mcp_dispatch_attempts import (
     get_mcp_dispatch_attempt_service,
 )
 from app.services.outcome_adapters import CALENDAR_ASSERTIONS, STRIPE_ASSERTIONS
+from app.services.outcome_metrics import outcome_counts
 from app.services.outcomes import OBSERVATION_WINDOW
 from app.services.transparency import BATCH_SECONDS
 
@@ -46,56 +50,44 @@ def _revision_json(session: AsyncSession):
 async def _outcomes(session: AsyncSession, now: datetime) -> dict[str, int]:
     # A confirmed effect may be queued for a direct read or a later recheck.
     # Count it as open, but do not classify a known effect as unresolved.
-    data = _revision_json(session)
-    latest = (
-        select(data["outcome"].as_string())
-        .where(col(Revision.receipt_id) == col(Receipt.receipt_id))
-        .order_by(col(Revision.sequence).desc())
-        .limit(1)
-        .scalar_subquery()
-    )
     queued = or_(
         col(Attempt.reconcile_status).is_(None),
         col(Attempt.reconcile_status).in_(("observing", "rechecking")),
     )
     review = col(Attempt.reconcile_status) == "operator_review"
-    unresolved = func.coalesce(latest, "delivery_uncertain") == "delivery_uncertain"
-    results = (
-        (
-            await session.execute(
-                select(
-                    func.count().filter(queued).label("open"),
-                    func.count().filter(queued, unresolved).label("unresolved"),
-                    func.count().filter(review).label("review_required"),
-                    func.count()
-                    .filter(latest == "confirmed_effect_mismatch")
-                    .label("confirmed_mismatches"),
-                    func.count()
-                    .filter(
-                        queued,
-                        unresolved,
-                        col(Receipt.created_at) <= now - OBSERVATION_WINDOW,
-                    )
-                    .label("past_observation_window"),
+
+    def query(latest: ColumnElement[str]) -> Select[int, int, int, int, int]:
+        unresolved = latest.is_(None)
+        return (
+            select(
+                func.count().filter(queued).label("open"),
+                func.count().filter(queued, unresolved).label("unresolved"),
+                func.count().filter(review).label("review_required"),
+                func.count()
+                .filter(latest == "confirmed_effect_mismatch")
+                .label("confirmed_mismatches"),
+                func.count()
+                .filter(
+                    queued,
+                    unresolved,
+                    col(Receipt.created_at) <= now - OBSERVATION_WINDOW,
                 )
-                .select_from(Attempt)
-                .join(
-                    Receipt, col(Receipt.dispatch_attempt_id) == col(Attempt.attempt_id)
-                )
-                .where(
-                    col(Attempt.outcome_contract).is_not(None),
-                    col(Attempt.dispatched_at).is_not(None),
-                    or_(
-                        queued,
-                        review,
-                        col(Attempt.reconcile_status) == "confirmed_effect_mismatch",
-                    ),
-                )
+                .label("past_observation_window"),
+            )
+            .select_from(Attempt)
+            .join(Receipt, col(Receipt.dispatch_attempt_id) == col(Attempt.attempt_id))
+            .where(
+                col(Attempt.outcome_contract).is_not(None),
+                col(Attempt.dispatched_at).is_not(None),
+                or_(
+                    queued,
+                    review,
+                    col(Attempt.reconcile_status) == "confirmed_effect_mismatch",
+                ),
             )
         )
-        .mappings()
-        .one()
-    )
+
+    results = (await outcome_counts(session, query)).mappings().one()
     return dict(results)
 
 

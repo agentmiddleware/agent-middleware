@@ -12,7 +12,7 @@ from app.core.config import get_settings
 from app.core.time import utc_now
 from app.db.database import get_session_factory
 from app.db.transparency_models import TransparencyLeaf
-from app.services import outcomes
+from app.services import mcp_dispatch_attempts, outcomes
 from app.services.pilot_metrics import pilot_status
 from app.services.signing_keys import get_signing_key_service, sha256_hex
 from b2a_sdk.outcome_verifier import verify_outcome
@@ -73,6 +73,9 @@ async def test_observe_through_settlement(
         history.append(second)
         totals = (await pilot_status())["outcomes"]
         assert totals["open"] == 1 and totals["unresolved"] == 0
+        if case["row"].attempt.state == "delivery_uncertain":
+            summary = await mcp_dispatch_attempts.get_mcp_dispatch_attempt_service().summarize()
+            assert summary.unresolved_delivery_count == 0
     elif visibility == "late":
         history.append(first)
     visible[:] = history

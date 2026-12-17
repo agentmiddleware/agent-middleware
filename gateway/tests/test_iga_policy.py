@@ -1559,7 +1559,17 @@ async def test_retryable_approval_returns_iga_use_before_same_key_retry(
 
 
 @pytest.mark.parametrize(
-    "stage", ["gate", "consume_ack", "quote", "charge", "before_gate"]
+    "stage",
+    [
+        "gate",
+        "consume_ack",
+        "quote",
+        "charge",
+        "before_gate",
+        "rollback",
+        "approved_rollback",
+        "unknown_reservation",
+    ],
 )
 async def test_cancelled_approval_holds_exact_owner_and_enterprise_use(
     iga_config, clean_database, rsa_key, client, monkeypatch, stage
@@ -1570,6 +1580,7 @@ async def test_cancelled_approval_holds_exact_owner_and_enterprise_use(
     from app.routers import mcp as mcp_router
     from app.services.agent_money import AgentMoney
     from app.services.human_approval import get_human_approval_service
+    from app.services.permits import PermitService, PermitWriteContendedError
     from app.services.quotes import get_quote_service
     from tests.test_human_approval_gate import _sentinel_env
     from tests.test_ledger_write_contention import (
@@ -1578,6 +1589,8 @@ async def test_cancelled_approval_holds_exact_owner_and_enterprise_use(
         _record,
         _spent_credits,
     )
+
+    from tests.test_permit_reservation_unwind import _calls_made
 
     calls: list[dict] = []
     registry = _register_e2e_tool(calls)
@@ -1595,7 +1608,7 @@ async def test_cancelled_approval_holds_exact_owner_and_enterprise_use(
             wallet_id=wallet,
             key_id=setup["key_id"],
             tool_name=E2E_TOOL,
-            requires_human_approval=True,
+            requires_human_approval=stage not in {"rollback", "unknown_reservation"},
         )
         token = _mint(rsa_key, extra={"groups": ["payments-ops"]})
         headers = {**setup["agent_headers"], "Authorization": f"Bearer {token}"}
@@ -1617,7 +1630,10 @@ async def test_cancelled_approval_holds_exact_owner_and_enterprise_use(
                 headers=headers,
             )
 
-        if stage == "consume_ack":
+        reserving = stage in {"rollback", "approved_rollback", "unknown_reservation"}
+        if reserving:
+            service, method = PermitService, "authorize_and_reserve"
+        elif stage == "consume_ack":
             service, method = get_human_approval_service(), "_consume"
         elif stage == "quote":
             service, method = get_quote_service(), "consume"
@@ -1626,12 +1642,17 @@ async def test_cancelled_approval_holds_exact_owner_and_enterprise_use(
         else:
             service, method = mcp_router, "_require_human_approval"
         original = getattr(service, method)
-        paused = asyncio.Event()
+        paused, resume = asyncio.Event(), asyncio.Event()
 
         async def pause(*args, **kwargs):
             if stage in {"gate", "consume_ack"}:
                 assert await original(*args, **kwargs)
             paused.set()
+            if reserving:
+                await resume.wait()
+                if stage == "unknown_reservation":
+                    raise RuntimeError("reservation commit unknown")
+                raise PermitWriteContendedError()
             await asyncio.Future()
 
         with monkeypatch.context() as patch:
@@ -1643,6 +1664,7 @@ async def test_cancelled_approval_holds_exact_owner_and_enterprise_use(
                 assert owner is not None
             finally:
                 request.cancel()
+                resume.set()
                 with pytest.raises(asyncio.CancelledError):
                     await request
 
@@ -1650,10 +1672,20 @@ async def test_cancelled_approval_holds_exact_owner_and_enterprise_use(
         assert await _debit_count(client, wallet, setup["agent_headers"], E2E_TOOL) == 0
         assert await _spent_credits(permit["permit_id"]) == 0
         assert await _quote_status(quote.quote_id) == "active"
-        if stage == "before_gate":
+        assert await _calls_made(permit["permit_id"], E2E_TOOL) == 0
+        if stage in {"before_gate", "rollback"}:
             assert await _record(setup, key) is None
             assert oidc_iga._lifetime_uses == {}
+            assert oidc_iga._window_calls == {}
             assert "result" in await invoke()
+            assert calls == [{"message": "hello"}]
+            assert sum(oidc_iga._lifetime_uses.values()) == 1
+            return
+        if stage == "unknown_reservation":
+            assert (await _record(setup, key)).record_id == owner.record_id
+            assert sum(oidc_iga._lifetime_uses.values()) == 1
+            assert (await invoke())["error"]["message"] == "idempotency_in_progress"
+            assert calls == []
             return
         async with get_session_factory()() as session:
             approval = (

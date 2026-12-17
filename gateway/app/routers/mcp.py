@@ -3082,7 +3082,15 @@ async def _execute_registered_tool_inner(
             except asyncio.CancelledError as exc:
 
                 async def unwind_reservation() -> None:
-                    verdict = await reservation
+                    try:
+                        verdict = await reservation
+                    except PermitWriteContendedError:
+                        # The counter transaction rolled back. Restore the
+                        # wrapper's pre-reservation cleanup without decrementing
+                        # any other caller's counters or freeing a spent approval.
+                        if owned_record is not None and approval_check is None:
+                            owned_record.pop("past_precharge_span", None)
+                        return
                     if verdict.allowed:
                         if (
                             verdict.permit is None

@@ -323,24 +323,26 @@ class SigningKeyService:
             # status would only repeat on every restart.
             raise SigningKeyError("signing_key_status_invalid")
 
+    async def configured_key_for_signing(
+        self, *, session: AsyncSession
+    ) -> SigningKeyModel | None:
+        """Read fresh signing authority without writing in a caller's transaction."""
+        # Loading a development key first establishes its content-based ID.
+        public_key_b64 = self._public_key_b64()
+        key = await self.get_public_key(self._key_id, session=session)
+        if key is not None:
+            self._assert_public_key_mapping(key, public_key_b64)
+            self._assert_configured_key_can_sign(key)
+        return key
+
     async def ensure_active_key(self) -> SigningKeyModel:
         factory = get_session_factory()
-        public_key_b64 = self._public_key_b64()
         async with factory() as session:
-            result = await session.execute(
-                select(SigningKeyModel).where(
-                    cast(ColumnElement[bool], SigningKeyModel.key_id == self._key_id)
-                )
-            )
-            key = result.scalar_one_or_none()
-            # An existing row is only ever read here, never rewritten: an
-            # active key signs with no write, and a retired, disabled or
-            # mismatched one refuses. Only a key id with no row yet is
-            # inserted, as active (the first-time bootstrap below).
-            if key:
-                self._assert_public_key_mapping(key, public_key_b64)
-                self._assert_configured_key_can_sign(key)
+            key = await self.configured_key_for_signing(session=session)
+            if key is not None:
                 return key
+            # Bootstrap only when the configured id has no registry entry.
+            public_key_b64 = self._public_key_b64()
             key = SigningKeyModel(
                 key_id=self._key_id,
                 public_key_b64=public_key_b64,

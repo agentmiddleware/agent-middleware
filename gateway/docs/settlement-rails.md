@@ -215,12 +215,52 @@ total) and settles it through the **existing Stripe rail** via a Shared
 Payment Token charge — no second rail is introduced. The charged amount is
 derived server-side from the line items; the client-asserted total must equal
 it exactly or the checkout is refused; the currency passes a fail-closed
-allowlist at the schema boundary. Redelivery cannot double-charge: the intent
-id is a durable idempotency record on our side, and the Stripe PaymentIntent
-idempotency key is deterministic per (agent wallet, intent id) — scoped by
-wallet so two tenants reusing one client-chosen intent id never share a
-Stripe key. The order id is bound into the tamper-evident audit chain, and
-the signed receipt again carries `ledger_entry_id = None`.
+allowlist at the schema boundary. The intent id is scoped to the agent wallet.
+The order id is bound into the tamper-evident audit chain and the signed
+receipt carries `ledger_entry_id = None`.
+
+**ACP recovery.** A reservation and its permission to send the payment
+commit together. If a worker stops before that transaction commits, a
+same-request retry after 300 seconds can replace the preparing owner. The
+old worker must win a conditional update to send, so a replaced worker
+cannot charge. After dispatch, the intent stays bound permanently. A valid
+signed receipt can restore the original response. A settled payment must
+report the exact amount received, requested amount and currency. A timeout, processing status, failed
+cancellation, failed receipt write or missing evidence cannot justify
+another Stripe create, even after the provider forgets its idempotency key.
+
+**Confirmed cancellation.** When Stripe confirms the same PaymentIntent
+was canceled with zero received, AMW releases the budget and commits a
+terminal `400 acp_spt_charge_failed` response together. The single-use call
+slot remains consumed. The same request replays that refusal even with a
+replacement token. Use a new `intent_id` only for a newly authorized
+purchase after confirmed cancellation. A failed cancellation checkpoint
+retains the owner for review.
+
+**Operator review.** On `409 acp_intent_in_progress`, preserve the original
+wallet and intent id. After 300 seconds, unresolved records count toward
+`idempotency_records_needing_review`. Inspect the wallet's ACP idempotency
+record and the audit events for the order. While a dispatched record lacks
+a response, `response_reference` holds the permit id. The record's
+`ledger_entry_id`, when present, holds the Stripe PaymentIntent id.
+Compare Stripe's read-only evidence with the recorded wallet-scoped
+idempotency key, amount and currency. Escalate any missing or conflicting
+evidence. Do not delete the record, mint another intent, refund on timeout
+or release its reservation. An unchanged retry can recover an existing
+signed receipt and replaces the pending reference with its receipt id.
+
+If the checkout owner disappears before a successful payment can be
+recorded, look up the same wallet and intent under
+`/internal/acp/charge-owner-lost` in `idempotency_records`. This internal
+record preserves the original permit, request hash and PaymentIntent even
+if audit signing fails. It contains no payment token. Use it only for
+manual reconciliation. The reservation stays held and a new dispatch is
+blocked.
+
+Keep ACP disabled while replacing older workers. Drain them before
+enabling the new checkout path. Older versions can reissue stale payments
+and cannot recognize the dispatch claim. Unmarked legacy records without
+a signed receipt require manual review.
 
 Against the checklist above, read the two surfaces this way:
 

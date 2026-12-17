@@ -2546,10 +2546,12 @@ async def test_confirmed_upstream_failures_refund_and_replay_without_redispatch(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("committed", [False, True])
 async def test_charge_failure_is_immediately_signed_and_releases_remote_budget(
     client: AsyncClient,
     clean_database: None,
     monkeypatch: pytest.MonkeyPatch,
+    committed: bool,
 ) -> None:
     provisioned = await provision_agent_wallet(client)
     tool_name = "partner-upstream-charge-failure"
@@ -2565,10 +2567,20 @@ async def test_charge_failure_is_immediately_signed_and_releases_remote_budget(
             idem_key="partner-upstream-charge-failure-permit",
         )
 
-        async def fail_charge(**_kwargs):
+        quotes = get_quote_service()
+        quote = await quotes.create_quote(
+            wallet_id=provisioned["agent_wallet_id"],
+            tool=tool_name,
+            quoted_credits=Decimal("2"),
+            category=ServiceCategory.AGENT_COMMS.value,
+        )
+        charge = get_agent_money().charge
+
+        async def fail_charge(**kwargs):
+            if committed:
+                await charge(**kwargs)
             raise RuntimeError("simulated_charge_failure")
 
-        monkeypatch.setattr(get_agent_money(), "charge", fail_charge)
         body = _call_body(
             tool_name=tool_name,
             wallet_id=provisioned["agent_wallet_id"],
@@ -2576,17 +2588,20 @@ async def test_charge_failure_is_immediately_signed_and_releases_remote_budget(
             idempotency_key=idempotency_key,
         )
 
-        response = await client.post(
-            "/mcp/messages",
-            json=body,
-            headers=provisioned["agent_headers"],
-        )
+        body["params"]["mcpContext"]["quote_id"] = quote.quote_id
+        with monkeypatch.context() as patch:
+            patch.setattr(get_agent_money(), "charge", fail_charge)
+            response = await client.post(
+                "/mcp/messages",
+                json=body,
+                headers=provisioned["agent_headers"],
+            )
 
         error = response.json()["error"]
         assert error["message"] == "upstream_pre_dispatch_failed"
         receipt_payload = error["data"]["receipt"]
         assert receipt_payload["outcome"] == "failed_refunded"
-        assert receipt_payload["ledger_entry_id"] is None
+        assert (receipt_payload["ledger_entry_id"] is not None) == committed
         assert receipt_payload["credits_charged"] == "0"
         assert executor.calls == []
         assert executor.dispatch_count == 0
@@ -2625,7 +2640,18 @@ async def test_charge_failure_is_immediately_signed_and_releases_remote_budget(
             )
         assert attempt.state == "returned_error"
         assert attempt.budget_released_at is not None
-        assert int(debit_count or 0) == 0
+        assert int(debit_count or 0) == int(committed)
+        assert (attempt.debit_refunded_at is not None) == committed
+        stored_quote = await quotes.get_quote(quote.quote_id)
+        assert stored_quote is not None
+        assert stored_quote.status == ("consumed" if committed else "active")
+        if not committed:
+            body["params"]["mcpContext"]["idempotency_key"] = idempotency_key + "-retry"
+            retry = await client.post(
+                "/mcp/messages", json=body, headers=provisioned["agent_headers"]
+            )
+            assert "result" in retry.json(), retry.text
+            assert executor.dispatch_count == 1
     finally:
         get_service_registry().unregister_local(tool_name)
 

@@ -25,6 +25,7 @@ or the retry would be a way to hide real faults.
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
@@ -926,9 +927,18 @@ async def test_a_fault_after_the_charge_keeps_the_record_and_the_quote(
         monkeypatch, IdempotencyService, "mark_charged", RuntimeError("checkpoint lost")
     )
 
+    attempted = []
+    abandon = IdempotencyService.abandon
+
+    async def observe_abandon(self, **kwargs):
+        attempted.append(kwargs["idempotency_key"])
+        return await abandon(self, **kwargs)
+
+    monkeypatch.setattr(IdempotencyService, "abandon", observe_abandon)
     first = await client.post("/mcp/messages", json=body, headers=ctx["agent_headers"])
     assert first.json()["error"]["message"] == "internal_error", first.text
     assert state["calls"] == 1
+    assert attempted == []
     monkeypatch.undo()
 
     assert (
@@ -1022,17 +1032,177 @@ async def test_abandon_never_deletes_a_record_with_a_response_or_a_ledger_entry(
         assert await _record(ctx, key) is not None
 
 
-@pytest.mark.anyio
-async def test_a_fault_after_the_reserve_does_not_free_the_key_over_a_held_reservation(
-    client: AsyncClient, clean_database: None, governed_tool, monkeypatch
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stage", ["policy", "consuming", "consumed", "cleanup", "charged"]
+)
+async def test_cancelled_invocation_returns_only_unspent_holds(
+    client: AsyncClient, clean_database: None, governed_tool, monkeypatch, stage: str
 ) -> None:
-    """Negative: the generic abandon stops at the reserve.
+    """Cancel the request at real checkpoints, including during compensation."""
+    from app.routers import mcp as mcp_router
+    from app.services.permits import PermitService
+    from tests.test_permit_reservation_unwind import _calls_made
 
-    Past the reserve the call holds a permit reservation that this wrapper cannot
-    hand back without risking a second release, so freeing the key there would
-    let the retry reserve a second time on top of the first. The record stays,
-    as it did before.
-    """
+    tool_name, runs = governed_tool
+    key = "cancel-mcp-1"
+    ctx, body, permit_id, quote_id = await _capped_governed_call(
+        client, tool_name, with_quote=True, idem_key=key
+    )
+    assert quote_id is not None
+    paused, unwinding, resume = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    consume = QuoteService.consume
+    release = PermitService.release_tool_call
+    abandon = IdempotencyService.abandon
+    releases = []
+
+    async def pause(*args, **kwargs):
+        if stage == "cleanup":
+            raise RuntimeError("consume unavailable")
+        if stage == "consumed":
+            assert await consume(*args, **kwargs)
+        paused.set()
+        await asyncio.Future()
+
+    async def pause_release(*args, **kwargs):
+        releases.append("call")
+        if stage in {"consuming", "cleanup"}:
+            unwinding.set()
+            await resume.wait()
+        return await release(*args, **kwargs)
+
+    async def pause_abandon(*args, **kwargs):
+        if stage == "policy":
+            unwinding.set()
+            await resume.wait()
+        return await abandon(*args, **kwargs)
+
+    async def send():
+        return await client.post(
+            "/mcp/messages", json=body, headers=ctx["agent_headers"]
+        )
+
+    with monkeypatch.context() as patch:
+        if stage == "policy":
+            patch.setattr(mcp_router, "evaluate_wallet_policy", pause)
+        elif stage == "charged":
+            patch.setattr(IdempotencyService, "mark_charged", pause)
+        else:
+            patch.setattr(QuoteService, "consume", pause)
+        patch.setattr(PermitService, "release_tool_call", pause_release)
+        patch.setattr(IdempotencyService, "abandon", pause_abandon)
+        request = asyncio.create_task(send())
+        try:
+            if stage != "cleanup":
+                await asyncio.wait_for(paused.wait(), timeout=10)
+                request.cancel()
+            if stage in {"policy", "consuming", "cleanup"}:
+                await asyncio.wait_for(unwinding.wait(), timeout=10)
+                request.cancel()
+        finally:
+            resume.set()
+            with pytest.raises(asyncio.CancelledError):
+                await request
+
+    charged = stage == "charged"
+    assert (await _record(ctx, key) is not None) == charged
+    assert releases == ([] if stage in {"policy", "charged"} else ["call"])
+    assert await _spent_credits(permit_id) == (
+        Decimal(str(TOOL_COST)) if charged else 0
+    )
+    assert await _calls_made(permit_id, tool_name) == int(charged)
+    assert await _debit_count(
+        client, ctx["agent_wallet_id"], ctx["agent_headers"], tool_name
+    ) == int(charged)
+    assert await _quote_status(quote_id) == (
+        "consumed" if stage in {"consumed", "charged"} else "active"
+    )
+    assert runs["count"] == 0
+    if not charged:
+        if stage == "consumed":
+            del body["params"]["mcpContext"]["quote_id"]
+        retry = await send()
+        assert "result" in retry.json(), retry.text
+        assert await _calls_made(permit_id, tool_name) == 1
+        assert runs["count"] == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("committed", [False, True])
+async def test_consume_fault_returns_permit_and_key_but_does_not_reopen_quote(
+    client: AsyncClient,
+    clean_database: None,
+    governed_tool,
+    monkeypatch,
+    committed: bool,
+) -> None:
+    """The consume may have committed. A charge has not even been attempted."""
+    from app.routers import mcp as mcp_router
+    from tests.test_permit_reservation_unwind import _calls_made
+
+    tool_name, runs = governed_tool
+    key = "consume-1"
+    ctx, body, permit_id, quote_id = await _capped_governed_call(
+        client, tool_name, with_quote=True, idem_key=key
+    )
+    assert quote_id is not None
+    consume = QuoteService.consume
+
+    async def fault(*args, **kwargs):
+        if committed:
+            assert await consume(*args, **kwargs)
+        raise RuntimeError("quote store down")
+
+    releases = []
+    release = mcp_router._release_local_permit_reservation
+
+    async def counted(*args, **kwargs):
+        releases.append(kwargs["reason"])
+        return await release(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mcp_router, "_release_local_permit_reservation", counted)
+        patch.setattr(QuoteService, "consume", fault)
+        first = await client.post(
+            "/mcp/messages", json=body, headers=ctx["agent_headers"]
+        )
+    assert first.json()["error"]["message"] == "internal_error", first.text
+    assert releases == ["quote_consume_failed"]
+    assert await _record(ctx, key) is None
+    assert await _spent_credits(permit_id) == 0
+    assert await _calls_made(permit_id, tool_name) == 0
+    assert await _quote_status(quote_id) == ("consumed" if committed else "active")
+    assert (
+        await _debit_count(
+            client, ctx["agent_wallet_id"], ctx["agent_headers"], tool_name
+        )
+        == 0
+    )
+    assert runs["count"] == 0
+
+    if committed:
+        # Never reuse a price lock whose commit acknowledgement was lost.
+        del body["params"]["mcpContext"]["quote_id"]
+    retry = await client.post("/mcp/messages", json=body, headers=ctx["agent_headers"])
+    assert "result" in retry.json(), retry.text
+    assert await _spent_credits(permit_id) == Decimal(str(TOOL_COST))
+    assert await _calls_made(permit_id, tool_name) == 1
+    assert await _quote_status(quote_id) == "consumed"
+    assert (
+        await _debit_count(
+            client, ctx["agent_wallet_id"], ctx["agent_headers"], tool_name
+        )
+        == 1
+    )
+    assert runs["count"] == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("failed", ["release_budget", "release_tool_call"])
+async def test_consume_fault_keeps_owner_when_compensation_fails(
+    client: AsyncClient, clean_database: None, governed_tool, monkeypatch, failed: str
+) -> None:
+    from app.services.permits import PermitService
     from tests.test_permit_reservation_unwind import _calls_made
 
     tool_name, runs = governed_tool
@@ -1040,18 +1210,25 @@ async def test_a_fault_after_the_reserve_does_not_free_the_key_over_a_held_reser
     ctx, body, permit_id, quote_id = await _capped_governed_call(
         client, tool_name, with_quote=True, idem_key=key
     )
-    state = _fail_once_on(
+    assert quote_id is not None
+    _fail_once_on(
         monkeypatch, QuoteService, "consume", RuntimeError("quote store down")
+    )
+    state = _fail_once_on(
+        monkeypatch, PermitService, failed, RuntimeError("permit store down")
     )
 
     first = await client.post("/mcp/messages", json=body, headers=ctx["agent_headers"])
     assert first.json()["error"]["message"] == "internal_error", first.text
     assert state["calls"] == 1
-    monkeypatch.undo()
-
     assert await _record(ctx, key) is not None
-    assert await _spent_credits(permit_id) == Decimal(str(TOOL_COST))
-    assert await _calls_made(permit_id, tool_name) == 1
+    assert await _quote_status(quote_id) == "active"
+    assert await _spent_credits(permit_id) == (
+        Decimal(str(TOOL_COST)) if failed == "release_budget" else 0
+    )
+    assert await _calls_made(permit_id, tool_name) == int(failed == "release_tool_call")
+    retry = await client.post("/mcp/messages", json=body, headers=ctx["agent_headers"])
+    assert retry.json()["error"]["message"] == "idempotency_in_progress"
     assert runs["count"] == 0
 
 

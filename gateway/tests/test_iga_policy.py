@@ -9,6 +9,7 @@ FastAPI dependency behavior is tested by calling the dependencies directly.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
@@ -939,6 +940,7 @@ async def _invoke_tool_call(
     idem_key: str,
     headers: dict[str, str],
     tool_name: str = E2E_TOOL,
+    quote_id: str | None = None,
 ) -> dict:
     resp = await client.post(
         "/mcp/messages",
@@ -953,6 +955,7 @@ async def _invoke_tool_call(
                     "wallet_id": wallet_id,
                     "permit_id": permit_id,
                     "idempotency_key": idem_key,
+                    **({"quote_id": quote_id} if quote_id else {}),
                 },
             },
         },
@@ -1256,7 +1259,18 @@ async def test_ledger_contention_releases_iga_use(
 
 @pytest.mark.parametrize(
     "fault",
-    ["generic", "value_error", "json_decode", "audit_contended", "reserve_contended"],
+    [
+        "generic",
+        "value_error",
+        "json_decode",
+        "permission",
+        "http",
+        "classified_text",
+        "audit_contended",
+        "reserve_contended",
+        "denied_audit",
+        "denied_receipt",
+    ],
 )
 async def test_generic_precharge_fault_releases_iga_use_and_frees_the_key(
     iga_config, clean_database, rsa_key, client, monkeypatch, fault
@@ -1272,6 +1286,8 @@ async def test_generic_precharge_fault_releases_iga_use_and_frees_the_key(
     from app.routers import mcp as mcp_router
     from app.services.audit_chain import AuditChainContendedError
     from app.services.permits import PermitService, PermitWriteContendedError
+    from app.services.receipts import ReceiptService, ReceiptWriteContendedError
+    from tests.test_ledger_write_contention import _record, _spent_credits
 
     calls: list[dict] = []
     registry = _register_e2e_tool(calls)
@@ -1281,11 +1297,26 @@ async def test_generic_precharge_fault_releases_iga_use_and_frees_the_key(
         policy_id = await _make_bundle(bundle_wallet, allowed_tools=[E2E_TOOL])
         iga_config(
             _okta_issuers(rsa_key),
-            {"payments-ops": {"policy_id": policy_id, "max_uses": 1}},
+            {
+                "payments-ops": {
+                    "policy_id": policy_id,
+                    "max_uses": 1,
+                    "velocity_window_seconds": 60,
+                    "velocity_max_calls": 1,
+                }
+            },
         )
         token = _mint(rsa_key, extra={"groups": ["payments-ops"]})
         headers = {**setup["agent_headers"], "Authorization": f"Bearer {token}"}
 
+        releases = []
+        release = mcp_router._release_iga_use
+
+        async def counted(*args, **kwargs):
+            releases.append(kwargs["reason"])
+            return await release(*args, **kwargs)
+
+        monkeypatch.setattr(mcp_router, "_release_iga_use", counted)
         real = mcp_router.evaluate_wallet_policy
         state = {"calls": 0}
 
@@ -1296,23 +1327,50 @@ async def test_generic_precharge_fault_releases_iga_use_and_frees_the_key(
                     raise AuditChainContendedError("head contended")
                 if fault == "value_error":
                     raise ValueError("stored value could not be read")
+                if fault == "permission":
+                    raise PermissionError("backend refused access")
+                if fault == "http":
+                    raise HTTPException(status_code=503, detail="unavailable")
+                if fault == "classified_text":
+                    raise ValueError("Tool not found: backend")
                 if fault == "json_decode":
                     raise json.JSONDecodeError("Expecting value", "", 0)
                 raise RuntimeError("policy backend down")
             return await real(*args, **kwargs)
 
-        if fault == "reserve_contended":
+        if fault in {"reserve_contended", "denied_audit", "denied_receipt"}:
             real_reserve = PermitService.authorize_and_reserve
 
             async def one_shot_reserve(self, *args, **kwargs):
                 state["calls"] += 1
                 if state["calls"] == 1:
-                    raise PermitWriteContendedError()
+                    if fault == "reserve_contended":
+                        raise PermitWriteContendedError()
+                    # Force the real reserve to deny after the read-only gate.
+                    kwargs["estimated_credits"] = Decimal("100000000")
                 return await real_reserve(self, *args, **kwargs)
 
             monkeypatch.setattr(
                 PermitService, "authorize_and_reserve", one_shot_reserve
             )
+            if fault == "denied_audit":
+                audit = mcp_router._audit_mcp_invocation
+
+                async def contend_audit(**kwargs):
+                    if kwargs.get("error") == "permit_budget_exceeded":
+                        raise AuditChainContendedError("head contended")
+                    return await audit(**kwargs)
+
+                monkeypatch.setattr(mcp_router, "_audit_mcp_invocation", contend_audit)
+            elif fault == "denied_receipt":
+                create = ReceiptService.create_receipt
+
+                async def contend_receipt(self, **kwargs):
+                    if kwargs["outcome"] == "denied":
+                        raise ReceiptWriteContendedError()
+                    return await create(self, **kwargs)
+
+                monkeypatch.setattr(ReceiptService, "create_receipt", contend_receipt)
         else:
             monkeypatch.setattr(mcp_router, "evaluate_wallet_policy", one_shot)
         first = await _invoke_tool_call(
@@ -1325,6 +1383,11 @@ async def test_generic_precharge_fault_releases_iga_use_and_frees_the_key(
         assert "error" in first, first
         assert state["calls"] == 1
         assert calls == []
+        if fault.startswith("denied_"):
+            assert first["error"]["code"] == -32005, first
+        assert await _record(setup, f"iga-e2e-precharge-{fault}-1") is None
+        assert await _spent_credits(setup["permit_id"]) == 0
+        assert releases == ["precharge_fault"]
         assert oidc_iga._lifetime_uses == {}
         assert oidc_iga._window_calls == {}
 
@@ -1338,8 +1401,267 @@ async def test_generic_precharge_fault_releases_iga_use_and_frees_the_key(
         assert "result" in retry, retry
         assert calls == [{"message": "hello"}]
         assert sum(oidc_iga._lifetime_uses.values()) == 1
+        assert sum(map(len, oidc_iga._window_calls.values())) == 1
     finally:
         registry.unregister_local(E2E_TOOL)
+
+
+async def test_same_key_retry_waits_for_iga_after_abandon(
+    iga_config, clean_database, rsa_key, client, monkeypatch
+):
+    """Interleave a real retry between owner deletion and IGA compensation."""
+    from app.routers import mcp as mcp_router
+    from tests.test_ledger_write_contention import _record, _spent_credits
+
+    calls: list[dict] = []
+    registry = _register_e2e_tool(calls)
+    try:
+        setup = await _provision_for_e2e(client, idem_key="iga-gap-permit")
+        policy_id = await _make_bundle(await _make_wallet(), allowed_tools=[E2E_TOOL])
+        iga_config(
+            _okta_issuers(rsa_key),
+            {"payments-ops": {"policy_id": policy_id, "max_uses": 1}},
+        )
+        token = _mint(rsa_key, extra={"groups": ["payments-ops"]})
+        headers = {**setup["agent_headers"], "Authorization": f"Bearer {token}"}
+        key = "iga-gap-1"
+        abandoned = asyncio.Event()
+        finish_release = asyncio.Event()
+        retry_verified = asyncio.Event()
+        evaluated = []
+        policy = mcp_router.evaluate_wallet_policy
+        release = mcp_router._release_iga_use
+        verify = mcp_router._verified_enterprise_principal
+        enforce = mcp_router.enforce_tool_call
+
+        async def fail_once(*args, **kwargs):
+            monkeypatch.setattr(mcp_router, "evaluate_wallet_policy", policy)
+            raise RuntimeError("policy unavailable")
+
+        async def pause(*args, **kwargs):
+            abandoned.set()
+            await finish_release.wait()
+            await release(*args, **kwargs)
+
+        def verified(*args, **kwargs):
+            principal = verify(*args, **kwargs)
+            if abandoned.is_set():
+                retry_verified.set()
+            return principal
+
+        async def counted(*args, **kwargs):
+            evaluated.append(finish_release.is_set())
+            return await enforce(*args, **kwargs)
+
+        monkeypatch.setattr(mcp_router, "evaluate_wallet_policy", fail_once)
+        monkeypatch.setattr(mcp_router, "_release_iga_use", pause)
+        monkeypatch.setattr(mcp_router, "_verified_enterprise_principal", verified)
+        monkeypatch.setattr(mcp_router, "enforce_tool_call", counted)
+
+        async def invoke():
+            return await _invoke_tool_call(
+                client,
+                wallet_id=setup["agent_wallet_id"],
+                permit_id=setup["permit_id"],
+                idem_key=key,
+                headers=headers,
+            )
+
+        async with asyncio.TaskGroup() as tasks:
+            first = tasks.create_task(invoke())
+            try:
+                await asyncio.wait_for(abandoned.wait(), timeout=10)
+                assert await _record(setup, key) is None
+                assert sum(oidc_iga._lifetime_uses.values()) == 1
+                retry = tasks.create_task(invoke())
+                await asyncio.wait_for(retry_verified.wait(), timeout=10)
+                assert await _record(setup, key) is not None
+            finally:
+                finish_release.set()
+        assert evaluated == [False, True]
+        assert first.result()["error"]["message"] == "internal_error"
+        assert "result" in retry.result(), retry.result()
+        assert calls == [{"message": "hello"}]
+        assert await _spent_credits(setup["permit_id"]) == Decimal("2")
+        assert sum(oidc_iga._lifetime_uses.values()) == 1
+    finally:
+        registry.unregister_local(E2E_TOOL)
+
+
+@pytest.mark.parametrize("unavailable", [False, True])
+async def test_retryable_approval_returns_iga_use_before_same_key_retry(
+    iga_config, clean_database, rsa_key, client, monkeypatch, unavailable
+):
+    from app.services.human_approval import (
+        HumanApprovalUnavailableError,
+        get_human_approval_service,
+    )
+    from tests.test_human_approval_gate import FakeSentinel, _sentinel_env
+    from tests.test_ledger_write_contention import _record, _spent_credits
+
+    sentinel = FakeSentinel(status="pending")
+    if unavailable:
+        sentinel.fail_with = HumanApprovalUnavailableError()
+    monkeypatch.setattr(get_human_approval_service(), "_sentinel", lambda: sentinel)
+
+    calls: list[dict] = []
+    registry = _register_e2e_tool(calls)
+    try:
+        policy_id = await _make_bundle(await _make_wallet(), allowed_tools=[E2E_TOOL])
+        iga_config(
+            _okta_issuers(rsa_key),
+            {"payments-ops": {"policy_id": policy_id, "max_uses": 1}},
+        )
+        settings = _sentinel_env(monkeypatch, simulated=False)
+        monkeypatch.setattr(settings, "MCP_RELEASE_EFFECT_FREE_DENIALS", False)
+        setup = await provision_agent_wallet(client)
+        wallet = setup["agent_wallet_id"]
+        permit = await create_tool_permit(
+            client,
+            wallet_id=wallet,
+            key_id=setup["key_id"],
+            tool_name=E2E_TOOL,
+            requires_human_approval=True,
+        )
+        token = _mint(rsa_key, extra={"groups": ["payments-ops"]})
+        headers = {**setup["agent_headers"], "Authorization": f"Bearer {token}"}
+        key = "iga-e2e-approval-1"
+
+        async def invoke():
+            return await _invoke_tool_call(
+                client,
+                wallet_id=wallet,
+                permit_id=permit["permit_id"],
+                idem_key=key,
+                headers=headers,
+            )
+
+        first = await invoke()
+        assert first["error"]["message"] == (
+            "human_approval_unavailable" if unavailable else "human_approval_pending"
+        ), first
+        assert await _record(setup, key) is None
+        assert await _spent_credits(permit["permit_id"]) == 0
+        assert calls == []
+        assert oidc_iga._lifetime_uses == {}
+        sentinel.fail_with = None
+        if unavailable:
+            pending = await invoke()
+            assert pending["error"]["message"] == "human_approval_pending", pending
+            assert oidc_iga._lifetime_uses == {}
+        sentinel.status = "approved"
+        retry = await invoke()
+        assert "result" in retry, retry
+        assert calls == [{"message": "hello"}]
+        assert sum(oidc_iga._lifetime_uses.values()) == 1
+    finally:
+        registry.unregister_local(E2E_TOOL)
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+@pytest.mark.parametrize("conflict", [False, True])
+async def test_remote_consume_fault_releases_only_a_proven_unspent_attempt(
+    iga_config, clean_database, rsa_key, client, monkeypatch, conflict, cancel
+):
+    from sqlmodel import select
+
+    from app.db.models import McpDispatchAttemptModel
+    from app.services.mcp_dispatch_attempts import (
+        DispatchClaimUnavailableError,
+        McpDispatchAttemptService,
+    )
+    from app.services.quotes import get_quote_service
+    from tests.test_ledger_write_contention import (
+        _quote_status,
+        _record,
+        _spent_credits,
+    )
+
+    registry = _register_e2e_upstream_tool()
+    try:
+        key = "iga-e2e-quote-1"
+        setup = await _provision_for_e2e(
+            client, idem_key="iga-e2e-quote-permit", tool_name=E2E_UPSTREAM_TOOL
+        )
+        policy_id = await _make_bundle(
+            await _make_wallet(), allowed_tools=[E2E_UPSTREAM_TOOL]
+        )
+        iga_config(
+            _okta_issuers(rsa_key),
+            {"payments-ops": {"policy_id": policy_id, "max_uses": 1}},
+        )
+        token = _mint(rsa_key, extra={"groups": ["payments-ops"]})
+        headers = {**setup["agent_headers"], "Authorization": f"Bearer {token}"}
+        service = get_quote_service()
+        quote = await service.create_quote(
+            wallet_id=setup["agent_wallet_id"],
+            tool=E2E_UPSTREAM_TOOL,
+            quoted_credits=Decimal("2"),
+            category=ServiceCategory.AGENT_COMMS.value,
+        )
+
+        consuming = asyncio.Event()
+
+        async def fail(*args, **kwargs):
+            if cancel:
+                consuming.set()
+                await asyncio.Future()
+            raise RuntimeError("quote store down")
+
+        async def uncertain(*args, **kwargs):
+            raise DispatchClaimUnavailableError("dispatch_attempt_advanced")
+
+        monkeypatch.setattr(service, "consume", fail)
+        if conflict:
+            monkeypatch.setattr(
+                McpDispatchAttemptService,
+                "abandon_effect_free_prepared_attempt",
+                uncertain,
+            )
+
+        request = asyncio.create_task(
+            _invoke_tool_call(
+                client,
+                wallet_id=setup["agent_wallet_id"],
+                permit_id=setup["permit_id"],
+                tool_name=E2E_UPSTREAM_TOOL,
+                quote_id=quote.quote_id,
+                idem_key=key,
+                headers=headers,
+            )
+        )
+        if cancel:
+            await asyncio.wait_for(consuming.wait(), timeout=10)
+            request.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await request
+        else:
+            first = await request
+            assert first["error"]["message"] == (
+                "idempotency_in_progress" if conflict else "internal_error"
+            ), first
+        assert (await _record(setup, key) is not None) == conflict
+        assert await _quote_status(quote.quote_id) == "active"
+        assert await _spent_credits(setup["permit_id"]) == (2 if conflict else 0)
+        assert sum(oidc_iga._lifetime_uses.values()) == int(conflict)
+        async with get_session_factory()() as session:
+            attempts = (
+                (
+                    await session.execute(
+                        select(McpDispatchAttemptModel).where(
+                            McpDispatchAttemptModel.permit_id == setup["permit_id"]
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert len(attempts) == int(conflict)
+            if conflict:
+                assert attempts[0].ledger_entry_id is None
+                assert attempts[0].dispatched_at is None
+    finally:
+        registry.unregister_local(E2E_UPSTREAM_TOOL)
 
 
 async def test_a_contended_remote_charge_keeps_the_use_it_cannot_prove_unspent(

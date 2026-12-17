@@ -1463,6 +1463,48 @@ class IdempotencyService:
         except IntegrityError as exc:
             raise IdempotencyInProgressError("idempotency_in_progress") from exc
 
+    async def verify_acp_cancellation(
+        self,
+        session: AsyncSession,
+        *,
+        wallet_id: str,
+        record_id: str,
+        permit_id: str | None,
+        request_hash: str,
+        response: dict[str, Any],
+    ) -> bool:
+        """Verify the unique signed denial before release and again on replay."""
+        from app.services.receipts import get_receipt_service
+
+        if (
+            response.get("status") != "canceled"
+            or type(response.get("amount_received")) is not int
+            or response["amount_received"] != 0
+            or not isinstance(response.get("payment_intent_id"), str)
+            or not response["payment_intent_id"].strip()
+        ):
+            return False
+        receipt = await session.scalar(
+            select(ReceiptModel).where(
+                col(ReceiptModel.idempotency_record_id) == record_id
+            )
+        )
+        if (
+            receipt is None
+            or receipt.wallet_id != wallet_id
+            or receipt.permit_id != permit_id
+            or receipt.tool != "acp.checkout"
+            or receipt.request_hash != request_hash
+            or receipt.response_hash != sha256_hex(response)
+            or receipt.outcome != "denied"
+            or receipt.reason_code != "acp_payment_canceled"
+            or receipt.ledger_entry_id is not None
+            or receipt.credits_charged != 0
+            or not receipt.audit_event_id
+        ):
+            return False
+        return await get_receipt_service().verify_model(receipt, session=session)
+
     async def complete_acp_cancellation(
         self,
         session: AsyncSession,
@@ -1471,28 +1513,37 @@ class IdempotencyService:
         intent_id: str,
         record_id: str,
         permit_id: str,
-        payment_intent_id: str,
+        request_hash: str,
+        response: dict[str, Any],
     ) -> None:
         """Commit a terminal refusal in the permit release transaction.
 
         Stripe can replay the original create response after cancellation,
         so neither the same SPT nor a replacement can reuse this intent id.
         """
+        if not await self.verify_acp_cancellation(
+            session,
+            wallet_id=wallet_id,
+            record_id=record_id,
+            permit_id=permit_id,
+            request_hash=request_hash,
+            response=response,
+        ):
+            raise IdempotencyInProgressError("idempotency_in_progress")
         result = await session.execute(
             update(IdempotencyRecordModel)
             .where(
                 *_idempotency_predicates(wallet_id, ACP_CHECKOUT_ENDPOINT, intent_id),
                 col(IdempotencyRecordModel.record_id) == record_id,
                 col(IdempotencyRecordModel.operation_kind) == ACP_DISPATCHED,
+                col(IdempotencyRecordModel.request_hash) == request_hash,
                 col(IdempotencyRecordModel.response_reference) == permit_id,
                 col(IdempotencyRecordModel.response_json).is_(None),
                 col(IdempotencyRecordModel.ledger_entry_id).is_(None),
             )
             .values(
                 operation_kind="acp_canceled",
-                response_json=json.dumps(
-                    {"status": "canceled", "payment_intent_id": payment_intent_id}
-                ),
+                response_json=json.dumps(response),
                 status_code=400,
             )
             .execution_options(synchronize_session=False)

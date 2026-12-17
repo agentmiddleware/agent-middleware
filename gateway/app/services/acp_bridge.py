@@ -43,7 +43,7 @@ from app.core.time import utc_now
 from app.db.database import get_session_factory
 from app.schemas.acp import ACPCheckoutRequest, ACPCheckoutResponse, ACPLineItem
 from app.schemas.trust import PermitCreateRequest, ReceiptResponse
-from app.services.audit_log import record_audit_event
+from app.services.audit_log import AuditEvent, record_audit_event
 from app.services.idempotency import (
     ACP_CHECKOUT_ENDPOINT,
     ACP_PREPARING,
@@ -530,6 +530,22 @@ class ACPCommerceAdapter:
             if not isinstance(payload, dict):
                 raise ACPBridgeError("acp_intent_conflict")
             if begun.replay.status_code == 400 and payload.get("status") == "canceled":
+                # Legacy or damaged cancellation rows cannot authorize a new
+                # purchase. Never advise changing intent without signed proof.
+                try:
+                    async with get_session_factory()() as session:
+                        proven = await idem.verify_acp_cancellation(
+                            session,
+                            wallet_id=agent_wallet_id,
+                            record_id=begun.record_id,
+                            permit_id=begun.replay.response_reference,
+                            request_hash=begun.request_hash,
+                            response=payload,
+                        )
+                except Exception as lookup_error:
+                    raise ACPBridgeError("acp_intent_in_progress") from lookup_error
+                if not proven:
+                    raise ACPBridgeError("acp_intent_in_progress")
                 raise ACPBridgeError("acp_spt_charge_failed")
             try:
                 return ACPCheckoutResponse.model_validate(payload)
@@ -607,15 +623,45 @@ class ACPCommerceAdapter:
             raise ACPBridgeError(validation.reason or "acp_authorization_denied")
 
         # 5. Only verified cancellation proves no payment remains possible.
-        async def _release_canceled(payment_intent_id: str) -> None:
+        async def _release_canceled(
+            payment_intent_id: str, evidence: AuditEvent
+        ) -> None:
+            response = {
+                "status": "canceled",
+                "payment_intent_id": payment_intent_id,
+                "amount_received": 0,
+                "amount": total_minor,
+                "currency": currency,
+            }
+
             async def finish(session: AsyncSession) -> None:
+                # Zero received means no debit or refund. Sign the refusal in
+                # the release transaction so a rollback cannot leave a receipt.
+                await get_receipt_service().create_receipt(
+                    session=session,
+                    prepared_signing_key_id=evidence.signature_key_id,
+                    permit_id=permit.permit_id,
+                    wallet_id=agent_wallet_id,
+                    key_id=key_id,
+                    tool=ACP_CHECKOUT_TOOL,
+                    request_payload=idem_payload,
+                    response_payload=response,
+                    ledger_entry_id=None,
+                    credits_authorized=credits,
+                    credits_charged=Decimal("0"),
+                    outcome="denied",
+                    reason_code="acp_payment_canceled",
+                    audit_event_id=evidence.event_id,
+                    idempotency_record_id=begun.record_id,
+                )
                 await idem.complete_acp_cancellation(
                     session,
                     wallet_id=agent_wallet_id,
                     intent_id=request.intent_id,
                     record_id=begun.record_id,
                     permit_id=permit.permit_id,
-                    payment_intent_id=payment_intent_id,
+                    request_hash=begun.request_hash,
+                    response=response,
                 )
 
             # The single-use permit was dispatched, so its call slot stays
@@ -631,17 +677,15 @@ class ACPCommerceAdapter:
             event: str,
             failure: BaseException,
             extra_metadata: dict[str, Any] | None = None,
-        ) -> None:
+        ) -> AuditEvent | None:
             # A failure after the charge attempt may be hiding real money
             # movement: a transport failure (timeout/connection reset) can
             # land AFTER Stripe captured, and a definitively non-settled
-            # status can still resolve later on Stripe's side. Best-effort
-            # append an ok=False audit event carrying the Stripe idempotency
-            # key so any orphaned charge is always discoverable from the
-            # audit chain. Guarded so this write can never mask the original
-            # error — and it never includes the token.
+            # status can still resolve later on Stripe's side. A confirmed
+            # cancellation needs this signed link before the release. Other
+            # failures keep the owner even when audit signing fails.
             try:
-                await record_audit_event(
+                return await record_audit_event(
                     event=event,
                     wallet_id=agent_wallet_id,
                     tool=ACP_CHECKOUT_TOOL,
@@ -669,6 +713,7 @@ class ACPCommerceAdapter:
                     event,
                     order_id,
                 )
+                return None
 
         async def _preserve_reference(payment_intent_id: str) -> None:
             # The guard stores a provider reference for reconciliation, never
@@ -735,12 +780,20 @@ class ACPCommerceAdapter:
             if attached is not None:
                 await _preserve_reference(attached)
                 charge_evidence["stripe_payment_intent_id"] = attached
-            await _record_failure_evidence(
+            failure_event = await _record_failure_evidence(
                 "acp_checkout_charge_failed", exc, charge_evidence
             )
             if charge_evidence.get("payment_intent_cancel") == "canceled":
+                if (
+                    not failure_event
+                    or not failure_event.signature
+                    or not failure_event.signature_key_id
+                ):
+                    raise ACPBridgeError("acp_intent_in_progress") from exc
                 try:
-                    await _release_canceled(charge_evidence["stripe_payment_intent_id"])
+                    await _release_canceled(
+                        charge_evidence["stripe_payment_intent_id"], failure_event
+                    )
                 except Exception as release_error:
                     # An uncertain database commit may already have persisted
                     # cancellation. Replay reads the owner without re-sending.

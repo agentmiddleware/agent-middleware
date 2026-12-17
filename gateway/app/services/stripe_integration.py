@@ -97,7 +97,7 @@ class StripeIntegration:
     def checkout_configured() -> bool:
         """Check both the current setting and the SDK used by this worker."""
         key = get_settings().STRIPE_SECRET_KEY
-        return bool(key and key.strip()) and stripe.api_key == key
+        return bool(key) and key == key.strip() and stripe.api_key == key
 
     @staticmethod
     def _stripe_value(container: Any, key: str, default: Any = None) -> Any:

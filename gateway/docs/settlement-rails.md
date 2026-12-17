@@ -219,7 +219,8 @@ allowlist at the schema boundary. The intent id is scoped to the agent wallet.
 The order id is bound into the tamper-evident audit chain and the signed
 receipt carries `ledger_entry_id = None`.
 
-**Payment configuration.** A worker without a configured Stripe key
+**Payment configuration.** A worker with a missing, whitespace-padded
+or mismatched Stripe key in the application or SDK
 returns `503 payments_not_configured` before issuing a new permit.
 Restore the configuration and retry the original intent. An existing
 checkout result remains available without provider credentials.
@@ -230,24 +231,31 @@ same-request retry after 300 seconds can replace the preparing owner. The
 old worker must win a conditional update to send, so a replaced worker
 cannot charge. After dispatch, the intent stays bound permanently. A valid
 signed receipt can restore the original response. A settled payment must
-report the exact amount received, requested amount and currency. A timeout, processing status, failed
-cancellation, failed receipt write or missing evidence cannot justify
+report the exact amount received, requested amount and currency. A timeout,
+processing status, failed cancellation, failed receipt write or missing evidence cannot justify
 another Stripe create, even after the provider forgets its idempotency key.
 
 **Confirmed cancellation.** For a matching amount and currency, AMW
 attempts to cancel a PaymentIntent in `requires_action`,
 `requires_confirmation` or `requires_payment_method` even when the initial
 response omits `amount_received` or reports null. A nonzero or malformed
-value requires review. AMW also attempts to save the provider id on the dispatch marker
-before cancellation. This reference alone cannot prove settlement.
+value requires review. AMW also attempts to save the provider id on the
+dispatch marker before cancellation. This reference alone cannot prove settlement.
 
 When Stripe confirms the same PaymentIntent was canceled with the
-original amount and currency and zero received, AMW releases the budget and commits a
-terminal `400 acp_spt_charge_failed` response together. The single-use call
-slot remains consumed. The same request replays that refusal even with a
-replacement token. Use a new `intent_id` only for a newly authorized
-purchase after confirmed cancellation. A failed cancellation checkpoint
-retains the owner for review.
+original amount and currency and zero received, AMW signs a failure audit
+event. One transaction writes a signed `denied` receipt with reason
+`acp_payment_canceled`, releases the budget, retires the marker and stores
+the terminal `400 acp_spt_charge_failed` response. The receipt records zero
+credits charged and binds the PaymentIntent id, amount, currency and zero
+received through the response hash. The single-use call slot stays consumed.
+
+If either signature or the transaction fails, the owner, dispatch marker
+and reservation stay in place for review. Replays verify the signed
+cancellation receipt before returning the refusal, even with a replacement
+token. Missing or invalid proof returns `409 acp_intent_in_progress`
+without sending another payment. Use a new `intent_id` only for a newly
+authorized purchase after confirmed cancellation.
 
 **Operator review.** On `409 acp_intent_in_progress`, preserve the original
 wallet and intent id. After 300 seconds, unresolved records count toward

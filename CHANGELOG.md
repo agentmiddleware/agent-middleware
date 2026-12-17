@@ -31,6 +31,31 @@ This repository starts with a fresh history. Releases are listed here once tagge
   debit and without a receipt; `gateway/scripts/stress_test_live.py` accepts
   that refusal as well as the older zero-credit receipt. `jsonschema` is now
   a declared dependency (it was already installed through `mcp`).
+- Rate limiting: requests whose credentials the app does not accept are now
+  also counted against a deployment-wide ceiling, `RATE_LIMIT_REJECTED_GLOBAL_MULTIPLIER`
+  (default 10) times the per-client pre-auth ceiling. Before, a flood of
+  invalid keys spread over many addresses was bounded per address only. The
+  ceiling never refuses a request before authentication: over it, a valid key
+  is still served, a route that never authenticates and a scope denial are
+  answered as before, and only a refused credential is answered `429` instead
+  of `401` or `403`, with `X-RateLimit-Limit` set to the ceiling. A client that
+  treats `403 invalid_api_key` as final can see `429` for the same bad key
+  during a flood. The ceiling caps refusals, not the work of checking a key,
+  and it is deployment-wide only with `REDIS_URL` set. Discovery publishes
+  `rejected_credentials_global_multiplier`. Part (c) of issue 276.
+- Upstream duplicate guard (breaking for callers that repeat an identical
+  action under a new idempotency key): `MCP_UPSTREAM_DUPLICATE_GUARD` now
+  defaults to `auto`. A tool the operator registry marks `read_only` is
+  still only logged. Every other tool, including a tool with no registry
+  record or no `read_only` flag, is enforced: the duplicate is refused with
+  `duplicate_request_new_key`, no credit is charged, and the upstream is not
+  called. The refusal still writes the denial receipt and audit event.
+  Same-key replay is unchanged. Set the global mode to `log` or `off` to
+  restore the old blanket behavior, or set
+  `MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES` to a JSON object of public tool
+  id to `log` or `enforce` for one tool. The classification does not use an
+  upstream `readOnlyHint`. A permit with `allow_identical_repeats` still
+  opts out.
 - Upstream MCP: optional reference status lookup (`register_reference_status_lookup`)
   performs a read-only `GET {origin}/amw/dispatch-status/{invocation_id}`. It is
   opt-in and registers nothing on import. The request sends `Accept-Encoding:

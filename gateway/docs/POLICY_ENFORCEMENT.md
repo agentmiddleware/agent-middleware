@@ -225,12 +225,19 @@ Preflight uses the same filter and is advisory.
 
 | `MCP_UPSTREAM_DUPLICATE_GUARD` | Behavior within the repeat window |
 | --- | --- |
-| `log` (default) | Log the matches that full enforcement would refuse and allow the call. |
+| `auto` (default) | Log duplicates for tools the operator marks `read_only`. Enforce all other tools, including unknown or unannotated tools. |
+| `log` | Log the matches that full enforcement would refuse and allow the call. |
 | `protect_pending` | Refuse a match in `prepared`, `dispatch_claimed`, legacy `dispatched`, `delivery_uncertain` or `response_rejected`. A completed success or a returned error alone permits a new call. |
 | `enforce` | Also refuse matches after success and after errors returned following dispatch. |
 | `off` | Disable the cross-key check. |
 
-Both enforcement modes return a zero-charge denial with reason
+The operator registry determines whether a tool is read-only. An upstream
+`readOnlyHint` cannot change this decision. `MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES`
+maps public tool IDs to `log` or `enforce` in a JSON object. A matching
+override takes precedence over any global setting, including `off` and
+`protect_pending`. Invalid overrides fail at startup.
+
+Both enforcement modes write an audit event and a denial receipt and return a zero-charge denial with reason
 `duplicate_request_new_key`. A later success cannot hide an older unresolved
 attempt. A pre-dispatch failure recorded as `returned_error` never blocks a
 new call. A signed permit with `allow_identical_repeats=true` bypasses this
@@ -245,7 +252,7 @@ Keep `enforce` if even confirmed successes must suppress fresh-key repeats.
 To roll back `protect_pending`, restore the previous value before starting
 any gateway revision that predates this mode.
 
-Observability: `/health/duplicate-guard` reports the current mode, configured
+`/health/duplicate-guard` reports the configured global mode, the default
 window, and counters for log-mode detections (`log_mode_blocks`) and denials in
 either enforcement mode (`enforce_mode_blocks`). Those two counters are process-local and reset
 on restart. `enforce_mode_denials_durable` counts the denied receipts carrying

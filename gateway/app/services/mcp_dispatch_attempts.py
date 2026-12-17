@@ -20,7 +20,11 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
-from app.core.config import DuplicateGuardMode, get_settings
+from app.core.config import (
+    DuplicateGuardMode,
+    effective_duplicate_guard_mode,
+    get_settings,
+)
 from app.core.resilience import (
     run_with_write_conflict_retry,
     WRITE_CONFLICT_MAX_ATTEMPTS,
@@ -50,6 +54,7 @@ from app.services.permits import (
     PermitWriteContendedError,
     get_permit_service,
 )
+from app.services.service_registry import get_service_registry
 from app.services.signing_keys import canonical_json, sha256_hex
 from app.services.refund_ownership import UNSIGNED_RECEIPT_KEY
 
@@ -145,6 +150,22 @@ async def count_duplicate_denial_receipts() -> tuple[int | None, str | None]:
         logger.warning("duplicate_denial_count_unavailable: %s", type(exc).__name__)
         return None, type(exc).__name__
     return count, None
+
+
+def governed_tool_is_read_only(public_tool_id: str) -> bool:
+    """Whether the operator registry declares this tool free of side effects.
+
+    This is the same ``read_only`` flag the unkeyed retry key consults. It is
+    an operator declaration, never the upstream ``readOnlyHint`` (a remote
+    server could set that hint to dodge duplicate enforcement). A tool with
+    no registry record, or with the flag missing or not True, is treated as
+    non-read-only so an unknown or unannotated tool fails safe into enforce
+    when the guard mode is ``auto``.
+    """
+    record = get_service_registry().get_local(public_tool_id)
+    if not record:
+        return False
+    return record.get("read_only") is True
 
 
 async def get_duplicate_guard_metrics() -> dict[str, Any]:
@@ -971,10 +992,16 @@ class McpDispatchAttemptService:
                         return validation, None
 
                     # Cross-key duplicate detection: check for prior attempts with the
-                    # same (permit_id, public_tool_id, request_hash). Filter
-                    # unresolved attempts under the permit lock before reserving.
+                    # same (permit_id, public_tool_id, request_hash) under the permit
+                    # lock. Same-key replay already returned above. The effective
+                    # mode selects unresolved attempts or all relevant attempts.
                     settings = get_settings()
-                    duplicate_mode = settings.MCP_UPSTREAM_DUPLICATE_GUARD
+                    duplicate_mode = effective_duplicate_guard_mode(
+                        settings.MCP_UPSTREAM_DUPLICATE_GUARD,
+                        read_only=governed_tool_is_read_only(public_tool_id),
+                        overrides_raw=settings.MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES,
+                        tool_name=public_tool_id,
+                    )
                     if (
                         duplicate_mode != DuplicateGuardMode.OFF
                         and not permit.allow_identical_repeats
@@ -993,7 +1020,8 @@ class McpDispatchAttemptService:
                                 f"identical request hash (permit={permit_id}, "
                                 f"tool={public_tool_id}, request_hash={request_hash[:16]}..., "
                                 f"prior_attempt={blocking_prior.attempt_id}, "
-                                f"prior_state={blocking_prior.state})"
+                                f"prior_state={blocking_prior.state}, "
+                                f"effective_mode={duplicate_mode.value})"
                             )
                             if duplicate_mode == DuplicateGuardMode.LOG:
                                 logger.warning(f"{msg} - allowing in observe mode")

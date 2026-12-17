@@ -217,7 +217,7 @@ class McpGenerator:
         # permit-less calls, and this manifest must not promise guarantees
         # that path does not provide. A require_permit tool is the exception:
         # the router forces the governed path for it even in permissive mode.
-        from ..core.config import DuplicateGuardMode, get_settings
+        from ..core.config import effective_duplicate_guard_mode, get_settings
 
         settings = get_settings()
         governed = bool(
@@ -254,8 +254,11 @@ class McpGenerator:
                 "releaseEffectFreeDenials": settings.MCP_RELEASE_EFFECT_FREE_DENIALS
                 and not action,
                 "uncertainDelivery": "reconcile_without_resend",
-                "duplicateGuard": DuplicateGuardMode(
-                    settings.MCP_UPSTREAM_DUPLICATE_GUARD
+                "duplicateGuard": effective_duplicate_guard_mode(
+                    settings.MCP_UPSTREAM_DUPLICATE_GUARD,
+                    read_only=service.get("read_only") is True,
+                    overrides_raw=settings.MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES,
+                    tool_name=service["service_id"],
                 ).value
                 if remote
                 else "off",

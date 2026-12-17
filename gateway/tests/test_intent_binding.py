@@ -45,7 +45,7 @@ from app.services.mcp_dispatch_attempts import (
 )
 from app.services.ownership import CallerIdentity
 from app.services.service_registry import get_service_registry
-from tests.support.db_gate import require_live_postgres
+from tests.support.db_gate import collection_mark, require_live_postgres
 from tests.test_mcp_idempotency_key_validation import MCP_HEADERS
 from tests.test_mcp_upstream_governed import (
     FakeUpstreamExecutor,
@@ -793,14 +793,19 @@ async def test_intent_race_across_authorizations(client, pilot):
     await _assert_single_operation_winner(client, pilot)
 
 
+_POSTGRES_REASON = (
+    "requires a disposable PostgreSQL database for concurrent reservations"
+)
+
+
 @pytest.mark.asyncio(loop_scope="session")
+@collection_mark(flag="RUN_POSTGRES_CONCURRENCY_TESTS", reason=_POSTGRES_REASON)
 async def test_postgres_competing_intents_serialize_independent_grants(
-    client, pilot, monkeypatch
+    pilot, monkeypatch
 ):
     """Force both callers past preflight and into distinct open transactions."""
     require_live_postgres(
-        flag="RUN_POSTGRES_CONCURRENCY_TESTS",
-        reason="requires a disposable PostgreSQL database for concurrent reservations",
+        flag="RUN_POSTGRES_CONCURRENCY_TESTS", reason=_POSTGRES_REASON
     )
     ready = asyncio.Barrier(2)
     backends = set()
@@ -814,7 +819,12 @@ async def test_postgres_competing_intents_serialize_independent_grants(
         await reserve(session, attempt_id, intent)
 
     monkeypatch.setattr(mcp_dispatch_attempts, "reserve_intent", reserve_together)
-    await _assert_single_operation_winner(client, pilot)
+    # Keep asyncpg on the session loop. The ordinary client fixture clears
+    # unrelated rows on a function loop. Here both wallets and intent are fresh.
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        await _assert_single_operation_winner(client, pilot)
     assert len(backends) == 2
 
 

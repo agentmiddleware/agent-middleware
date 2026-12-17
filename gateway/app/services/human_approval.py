@@ -513,9 +513,16 @@ class HumanApprovalService:
                 # Preserve decided_at (the human decision time) — only the
                 # status transitions to consumed.
                 .values(status=APPROVAL_STATUS_CONSUMED)
+                .returning(cast(ColumnElement[Any], HumanApprovalModel.expires_at))
             )
+            deadline = result.scalar_one_or_none()
+            # The UPDATE can wait on the row lock beyond the pre-wait clock
+            # check. Validate the locked row's deadline before spending it.
+            if deadline is None or utc_now() >= deadline:
+                await session.rollback()
+                return False
             await session.commit()
-            return cast(Any, result).rowcount == 1
+            return True
 
     async def preview_approval(
         self,

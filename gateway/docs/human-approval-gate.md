@@ -68,8 +68,9 @@ wait fails after creation, the gateway keeps the original action and returns
 Sentinel's `timeout_seconds` only expires its magic-link tokens; a timed-out
 approval stays `"pending"` in its API forever. The middleware stamps
 `expires_at = requested_at + SENTINEL_APPROVAL_TIMEOUT_SECONDS` on each
-approval and checks it **before** polling Sentinel, so a decision that
-arrives after the window is not honored.
+approval. It checks expiry before polling Sentinel and again when consuming
+the decision. An approval that expires while waiting on a database row lock
+cannot authorize the call, even if the reviewer approved it earlier.
 
 ## Configuration
 

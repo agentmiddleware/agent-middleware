@@ -4,6 +4,14 @@ This repository starts with a fresh history. Releases are listed here once tagge
 
 ## [Unreleased]
 
+- Receipts: bootstrap admins can settle a `delivery_uncertain` receipt with
+  `POST /v1/receipts/{receipt_id}/resolution` (`confirmed_success` keeps the
+  debit; `confirmed_not_delivered` refunds it and releases reserved permit
+  budget). The original receipt stays unsigned as `delivery_uncertain`; the
+  settlement is a separate signed resolution-v0.1 record. A registered status
+  lookup may later append `confirmed_success` when delivery is proven; a bare
+  not-delivered answer never auto-refunds. Same-outcome replays are
+  idempotent; conflicting outcomes return 409.
 - Gateway: arguments to a local tool are checked against its advertised
   `inputSchema` before any reservation or debit. Arguments that do not match
   now answer JSON-RPC `-32602` (REST `400`) with `invalid_arguments` and a
@@ -48,12 +56,12 @@ This repository starts with a fresh history. Releases are listed here once tagge
   opt-in and registers nothing on import. The request sends `Accept-Encoding:
   identity` and refuses any other `Content-Encoding`. The byte cap applies to
   the raw body. A completed result whose serialized JSON contains the status
-  bearer token is refused. The lookup is asked only about a stale
-  `dispatch_claimed` attempt, before `delivery_uncertain` is written, so a
-  signed `delivery_uncertain` receipt that already exists is never rewritten.
-  `completed` supplies the MCP result; HTTP 404 or `not_found` stays
-  `delivery_uncertain` with no refund. The partner must honor the forwarded
-  idempotency key.
+  bearer token is refused. The lookup is asked about a stale
+  `dispatch_claimed` attempt before `delivery_uncertain` is written, and may
+  later re-check an already signed `delivery_uncertain` receipt to append
+  `confirmed_success` without rewriting that receipt. `completed` supplies the
+  MCP result; HTTP 404 or `not_found` stays `delivery_uncertain` with no
+  refund. The partner must honor the forwarded idempotency key.
 - Breaking: `POST /mcp` no longer mints a self-issued single-tool permit for
   non-demo tenants unless the caller opts in. The default
   `MCP_AUTO_MINT_SELF_ISSUED_PERMIT` is false. Opt in for the whole gateway

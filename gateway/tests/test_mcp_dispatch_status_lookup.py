@@ -1,14 +1,13 @@
-"""SEL-351: optional per-upstream status lookup for stale claimed dispatches.
+"""SEL-351 / SEL-861: optional per-upstream status lookup for dispatches.
 
-The hook may only move a stale ``dispatch_claimed`` attempt to a
-provider-confirmed delivered result. The lookup is asked about that attempt
-before ``delivery_uncertain`` is written, so a signed ``delivery_uncertain``
-receipt that already exists is never rewritten. That result goes through the
-live path's result gate, so an ``isError`` result is refunded just like on
-the live path. The hook never re-sends, it decides the outcome before the
-single receipt is signed, and any doubt leaves the attempt
-``delivery_uncertain``, including a provider claim of non-delivery: a paused
-worker may still hold the claim.
+The hook may move a stale ``dispatch_claimed`` attempt to a provider-confirmed
+delivered result before any receipt is signed. After a signed
+``delivery_uncertain`` receipt exists, a later sweep may still probe and
+append a separate signed ``confirmed_success`` resolution when delivery is
+proven; it never rewrites that receipt and never auto-appends
+``confirmed_not_delivered`` from a bare not-delivered answer. An ``isError``
+result on a claimed attempt is refunded just like on the live path. The hook
+never re-sends.
 """
 
 from __future__ import annotations
@@ -51,11 +50,13 @@ from app.services.upstream_mcp import (
     UpstreamMcpAdapter,
     UpstreamMcpConfiguration,
 )
+from app.services.receipt_resolutions import get_resolution
 from tests.test_mcp_dispatch_reconciliation import (
     CREDITS,
     SeededAttempt,
     _attempt,
     _ledger_counts,
+    _make_stale,
     _replay,
     _seed_attempt,
     client as client,
@@ -549,17 +550,59 @@ async def test_lookup_for_another_origin_keeps_default_behaviour(
 
 
 @pytest.mark.anyio
-async def test_already_uncertain_receipt_is_never_rewritten(
+async def test_already_uncertain_proven_success_appends_resolution_keeps_debit(
     client: AsyncClient,
     clean_database,
 ) -> None:
-    """A signed delivery_uncertain receipt is left alone.
+    """A signed delivery_uncertain receipt gains a success resolution only.
 
-    The lookup is asked about a stale dispatch_claimed attempt before
-    delivery_uncertain is written. After that receipt exists, the lookup is
-    not called and the receipt is not rewritten.
+    The original receipt bytes stay unchanged. The debit stays. A later sweep
+    with a proven delivery answer appends confirmed_success.
     """
-    seed = await _seed_claimed(client, "lookup-after-receipt")
+    seed = await _seed_claimed(client, "lookup-after-receipt-success")
+    plain = McpDispatchReconciliationService(max_result_bytes=4096, status_lookups={})
+    await plain.reconcile(idle_seconds=300)
+    attempt = await _attempt(seed.attempt_id)
+    original = await get_receipt_service().get_receipt_by_idempotency_record_id(
+        attempt.idempotency_record_id
+    )
+    assert original is not None and original.outcome == "delivery_uncertain"
+    original_payload = await get_receipt_service().signing_input(original.receipt_id)
+    assert original_payload is not None
+    assert await get_resolution(original.receipt_id) is None
+
+    await _make_stale(seed.attempt_id)
+    lookup = RecordingLookup(
+        UpstreamDispatchStatus(delivered=True, result_payload=UPSTREAM_RESULT)
+    )
+    result = await _reconciler(lookup).reconcile(idle_seconds=0)
+
+    assert len(lookup.queries) == 1
+    assert result.uncertain_resolved == 1
+    after = await get_receipt_service().get_receipt_by_idempotency_record_id(
+        attempt.idempotency_record_id
+    )
+    assert after is not None
+    assert after.receipt_id == original.receipt_id
+    assert after.outcome == "delivery_uncertain"
+    assert after.signature == original.signature
+    assert (
+        await get_receipt_service().signing_input(after.receipt_id) == original_payload
+    )
+    resolution = await get_resolution(original.receipt_id)
+    assert resolution is not None
+    assert resolution.outcome == "confirmed_success"
+    assert await _ledger_counts(seed.wallet_id) == (1, 0)
+    assert await _receipt_count(attempt.idempotency_record_id) == 1
+
+
+@pytest.mark.anyio
+async def test_already_uncertain_not_delivered_does_not_auto_settle(
+    client: AsyncClient,
+    clean_database,
+) -> None:
+    """Bare delivered=False never refunds or appends confirmed_not_delivered."""
+    seed = await _seed_claimed(client, "lookup-after-receipt-missing")
     plain = McpDispatchReconciliationService(max_result_bytes=4096, status_lookups={})
     await plain.reconcile(idle_seconds=300)
     attempt = await _attempt(seed.attempt_id)
@@ -568,18 +611,19 @@ async def test_already_uncertain_receipt_is_never_rewritten(
     )
     assert original is not None and original.outcome == "delivery_uncertain"
 
-    lookup = RecordingLookup(
-        UpstreamDispatchStatus(delivered=True, result_payload=UPSTREAM_RESULT)
-    )
+    await _make_stale(seed.attempt_id)
+    lookup = RecordingLookup(UpstreamDispatchStatus(delivered=False))
     result = await _reconciler(lookup).reconcile(idle_seconds=0)
 
-    assert lookup.queries == []
+    assert len(lookup.queries) == 1
+    assert result.uncertain_resolved == 0
     assert result.repaired == 0
     after = await get_receipt_service().get_receipt_by_idempotency_record_id(
         attempt.idempotency_record_id
     )
     assert after == original
-    assert await _receipt_count(attempt.idempotency_record_id) == 1
+    assert await get_resolution(original.receipt_id) is None
+    assert await _ledger_counts(seed.wallet_id) == (1, 0)
     await _assert_stays_uncertain(seed)
 
 

@@ -34,6 +34,7 @@ from app.db.models import (
     McpDispatchAttemptModel,
     PermitModel,
     ReceiptModel,
+    ReceiptResolutionModel,
 )
 from app.services.intents import (
     IntentError,
@@ -2037,7 +2038,44 @@ class McpDispatchAttemptService:
                     raise DispatchAttemptConflictError(
                         "dispatch_refund_ledger_conflict"
                     )
-                if attempt.state != "returned_error":
+                # returned_error: live/reconciler compensation.
+                # delivery_uncertain: only after a signed
+                # confirmed_not_delivered resolution (settlement).
+                if attempt.state == "returned_error":
+                    pass
+                elif attempt.state == "delivery_uncertain":
+                    receipt = (
+                        await session.execute(
+                            select(ReceiptModel).where(
+                                cast(
+                                    ColumnElement[bool],
+                                    ReceiptModel.dispatch_attempt_id
+                                    == attempt.attempt_id,
+                                )
+                            )
+                        )
+                    ).scalar_one_or_none()
+                    resolution = None
+                    if receipt is not None:
+                        resolution = (
+                            await session.execute(
+                                select(ReceiptResolutionModel).where(
+                                    cast(
+                                        ColumnElement[bool],
+                                        ReceiptResolutionModel.receipt_id
+                                        == receipt.receipt_id,
+                                    )
+                                )
+                            )
+                        ).scalar_one_or_none()
+                    if (
+                        resolution is None
+                        or resolution.outcome != "confirmed_not_delivered"
+                    ):
+                        raise DispatchAttemptConflictError(
+                            "dispatch_refund_state_invalid"
+                        )
+                else:
                     raise DispatchAttemptConflictError("dispatch_refund_state_invalid")
                 refund = (
                     await session.execute(
@@ -2382,6 +2420,84 @@ class McpDispatchAttemptService:
             for attempt, record in rows
         ]
 
+    async def list_unresolved_uncertain_contexts(
+        self,
+        *,
+        idle_seconds: int = 300,
+        limit: int = 100,
+    ) -> list[DispatchAttemptContext]:
+        """Return delivery_uncertain attempts with a receipt and no resolution.
+
+        Used by the reconciler to re-probe registered status lookups and, when
+        the upstream proves delivery, append a signed confirmed_success
+        resolution without moving money. Attempts that already have a
+        resolution are excluded.
+        """
+        if idle_seconds < 0 or not 1 <= limit <= 500:
+            raise DispatchAttemptError("dispatch_reconciliation_query_invalid")
+        cutoff = utc_now() - timedelta(seconds=idle_seconds)
+        factory = get_session_factory()
+        async with factory() as session:
+            rows = (
+                await session.execute(
+                    select(McpDispatchAttemptModel, IdempotencyRecordModel)
+                    .join(
+                        IdempotencyRecordModel,
+                        cast(
+                            ColumnElement[bool],
+                            IdempotencyRecordModel.record_id
+                            == McpDispatchAttemptModel.idempotency_record_id,
+                        ),
+                    )
+                    .join(
+                        ReceiptModel,
+                        cast(
+                            ColumnElement[bool],
+                            ReceiptModel.dispatch_attempt_id
+                            == McpDispatchAttemptModel.attempt_id,
+                        ),
+                    )
+                    .outerjoin(
+                        ReceiptResolutionModel,
+                        cast(
+                            ColumnElement[bool],
+                            ReceiptResolutionModel.receipt_id
+                            == ReceiptModel.receipt_id,
+                        ),
+                    )
+                    .where(
+                        cast(
+                            ColumnElement[bool],
+                            McpDispatchAttemptModel.state == "delivery_uncertain",
+                        ),
+                        cast(
+                            ColumnElement[bool],
+                            ReceiptModel.outcome == "delivery_uncertain",
+                        ),
+                        cast(
+                            ColumnElement[bool],
+                            McpDispatchAttemptModel.updated_at < cutoff,
+                        ),
+                        cast(
+                            ColumnElement[bool],
+                            cast(Any, ReceiptResolutionModel.resolution_id).is_(None),
+                        ),
+                    )
+                    .order_by(
+                        cast(ColumnElement[Any], McpDispatchAttemptModel.updated_at)
+                    )
+                    .limit(limit)
+                )
+            ).all()
+        return [
+            DispatchAttemptContext(
+                attempt=attempt,
+                endpoint=record.endpoint,
+                idempotency_key=record.idempotency_key,
+            )
+            for attempt, record in rows
+        ]
+
     async def list_unreleased_budget_attempts(
         self,
         *,
@@ -2400,9 +2516,11 @@ class McpDispatchAttemptService:
         idempotency-incomplete. Without this query the reservation stayed held
         until the permit expired.
 
-        Only ``returned_error`` is selected. It is the sole state with a
-        reservation to give back. A succeeded dispatch spent its budget, and
-        ``release_dispatch_budget_once`` accepts only ``returned_error``.
+        Only ``returned_error`` is selected here. Operator settlement of
+        ``delivery_uncertain`` releases budget through
+        ``resolve_and_settle`` after a signed ``confirmed_not_delivered``
+        resolution, not through this sweep. A succeeded dispatch spent its
+        budget.
 
         Releasable means the debit was already refunded, or no operation debit
         exists because the call was refused before it was charged. Attempts

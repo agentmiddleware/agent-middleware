@@ -79,7 +79,12 @@ Keep these out of the wedge until a design partner requires them:
 - Multi-protocol governed adapters beyond MCP are not implemented (MCP only).
 - A timeout or disconnect after the durable dispatch checkpoint is inherently
   ambiguous. The gateway retains the debit, signs `delivery_uncertain`, never
-  redispatches automatically, and requires operator/upstream reconciliation.
+  redispatches automatically, and requires operator or upstream reconciliation.
+  Bootstrap admins settle via `POST /v1/receipts/{receipt_id}/resolution`
+  (`confirmed_success` keeps the debit; `confirmed_not_delivered` refunds it
+  and releases reserved permit budget). A registered status lookup may later
+  append `confirmed_success` when delivery is proven; a bare not-delivered
+  answer never auto-refunds.
 - The gateway's at-most-once dispatch and debit per key does not make a
   remote side effect happen only once unless the upstream honors the forwarded idempotency key.
 - The configured upstream path atomically enforces the permit's `max_credits`

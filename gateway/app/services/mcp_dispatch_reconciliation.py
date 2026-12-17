@@ -57,6 +57,10 @@ from app.services.permits import (
     get_permit_service,
     permit_constraints_snapshot,
 )
+from app.services.receipt_resolutions import (
+    ReceiptResolutionError,
+    resolve_and_settle,
+)
 from app.services.receipts import ReceiptError, ReceiptService, get_receipt_service
 from app.services.refund_ownership import OperatorRefundOwned
 from app.services.service_registry import get_service_registry
@@ -111,11 +115,13 @@ class UpstreamDispatchStatus:
 
     ``delivered`` must be a real ``bool``. ``delivered=True`` requires the raw
     MCP ``CallToolResult`` payload, which goes through the live path's result
-    checks: a normal result finalizes as ``succeeded`` (the charge stands), and
-    an ``isError`` result finalizes as ``returned_error`` and is refunded,
-    exactly as on the live path. ``delivered=False`` is logged but does not
-    change the outcome: the attempt stays ``delivery_uncertain`` (see
-    ``_proven_outcome``).
+    checks: on a stale claim, a normal result finalizes as ``succeeded`` (the
+    charge stands), and an ``isError`` result finalizes as ``returned_error``
+    and is refunded, exactly as on the live path. On an already signed
+    ``delivery_uncertain`` receipt, a proven success appends
+    ``confirmed_success`` without rewriting that receipt or moving money.
+    ``delivered=False`` is logged but does not change the outcome and never
+    auto-appends ``confirmed_not_delivered`` (see ``_proven_outcome``).
 
     The reflected-credential check compares against the binding's current
     bearer token only. The attempt does not record which token was used at
@@ -202,6 +208,7 @@ class DispatchReconciliationResult:
     budget_released: int
     failed_attempt_ids: tuple[str, ...]
     status_resolved: int = 0
+    uncertain_resolved: int = 0
 
     @property
     def repaired(self) -> int:
@@ -212,6 +219,7 @@ class DispatchReconciliationResult:
             + self.idempotency_recovered
             + self.budget_released
             + self.status_resolved
+            + self.uncertain_resolved
         )
 
 
@@ -272,6 +280,7 @@ class McpDispatchReconciliationService:
         idempotency_recovered = 0
         budget_released = 0
         status_resolved = 0
+        uncertain_resolved = 0
         failed: list[str] = []
         processed: set[str] = set()
 
@@ -401,6 +410,28 @@ class McpDispatchReconciliationService:
                     type(exc).__name__,
                 )
 
+        # Already-signed delivery_uncertain receipts. A registered status
+        # lookup may prove delivery and append confirmed_success without
+        # moving money. Bare delivered=False never auto-settles.
+        unresolved = await self._dispatch.list_unresolved_uncertain_contexts(
+            idle_seconds=terminal_idle,
+            limit=limit,
+        )
+        for context in unresolved:
+            attempt_id = context.attempt.attempt_id
+            if attempt_id in processed:
+                continue
+            try:
+                if await self._reconcile_uncertain_resolution(context):
+                    uncertain_resolved += 1
+            except Exception as exc:
+                failed.append(attempt_id)
+                logger.warning(
+                    "mcp_dispatch_uncertain_resolution_failed attempt_id=%s error=%s",
+                    attempt_id,
+                    type(exc).__name__,
+                )
+
         return DispatchReconciliationResult(
             prepared_finalized=prepared_finalized,
             dispatched_uncertain=dispatched_uncertain,
@@ -409,6 +440,7 @@ class McpDispatchReconciliationService:
             budget_released=budget_released,
             failed_attempt_ids=tuple(dict.fromkeys(failed)),
             status_resolved=status_resolved,
+            uncertain_resolved=uncertain_resolved,
         )
 
     async def reconcile_attempt(
@@ -533,9 +565,46 @@ class McpDispatchReconciliationService:
         else:
             raise DispatchAttemptError("dispatch_reconciliation_state_invalid")
 
+    async def _reconcile_uncertain_resolution(
+        self,
+        context: DispatchAttemptContext,
+    ) -> bool:
+        """Append confirmed_success when a status lookup proves delivery.
+
+        Returns True when a resolution was appended (or already present for
+        the same success outcome). Never refunds and never appends
+        confirmed_not_delivered from a bare not-delivered answer.
+        """
+        attempt = context.attempt
+        if attempt.state != "delivery_uncertain":
+            return False
+        proven = await self._lookup_status(context, allow_uncertain=True)
+        if proven is None or proven.get("state") != "succeeded":
+            return False
+        receipt = await self._receipts.get_receipt_by_idempotency_record_id(
+            attempt.idempotency_record_id
+        )
+        if receipt is None or receipt.outcome != "delivery_uncertain":
+            return False
+        try:
+            await resolve_and_settle(receipt.receipt_id, "confirmed_success")
+        except ReceiptResolutionError as exc:
+            if exc.reason == "resolution_outcome_conflict":
+                logger.warning(
+                    "mcp_dispatch_uncertain_resolution_conflict "
+                    "attempt_id=%s receipt_id=%s",
+                    attempt.attempt_id,
+                    receipt.receipt_id,
+                )
+                return False
+            raise
+        return True
+
     async def _lookup_status(
         self,
         context: DispatchAttemptContext,
+        *,
+        allow_uncertain: bool = False,
     ) -> dict[str, Any] | None:
         """Ask the optional per-upstream hook how a stale claim ended.
 
@@ -544,7 +613,9 @@ class McpDispatchReconciliationService:
         resends here and hands the hook only an immutable query, not the
         executor. The hook itself is operator code, so what it calls is the
         operator's responsibility. Legacy ``dispatched`` rows are skipped: ``complete()`` only lets them
-        become delivery_uncertain.
+        become delivery_uncertain. Already-signed ``delivery_uncertain``
+        attempts are probed only when ``allow_uncertain`` is set, and only for
+        appending a success resolution (never for refund).
         """
         attempt = context.attempt
         lookups = (
@@ -553,7 +624,10 @@ class McpDispatchReconciliationService:
             else _REGISTERED_STATUS_LOOKUPS
         )
         lookup = lookups.get(attempt.upstream_origin)
-        if lookup is None or attempt.state != DISPATCH_CLAIMED:
+        allowed_states = {DISPATCH_CLAIMED}
+        if allow_uncertain:
+            allowed_states.add("delivery_uncertain")
+        if lookup is None or attempt.state not in allowed_states:
             return None
         # Non-action calls forward the stored key unchanged. Action calls
         # forward a derived native key that is not persisted on the attempt.

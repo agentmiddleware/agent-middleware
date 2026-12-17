@@ -17,10 +17,16 @@ from app.core.resilience import is_retryable_write_conflict
 from app.core.time import utc_now
 from app.db.database import get_session_factory
 from app.db.models import (
+    LedgerEntryModel,
+    McpDispatchAttemptModel,
     ReceiptModel,
     ReceiptResolutionModel,
     ResolutionChainHeadModel,
 )
+from app.services.agent_money import get_agent_money
+from app.services.mcp_dispatch_attempts import get_mcp_dispatch_attempt_service
+from app.services.ownership import CallerIdentity
+from app.services.permits import get_permit_service
 from app.services.receipts import get_receipt_service
 from app.services.signing_keys import (
     canonical_json,
@@ -272,14 +278,91 @@ async def _assert_head_matches(
             await reject_or_retry()
 
 
+async def resolve_and_settle(receipt_id: str, outcome: str) -> ReceiptResolutionModel:
+    """Append a signed resolution and settle the debit for that outcome.
+
+    ``confirmed_success`` keeps the debit and only appends the resolution.
+    ``confirmed_not_delivered`` appends first, then refunds the ledger debit
+    and releases the permit reservation when a linked MCP dispatch attempt
+    holds one. Replays of the same outcome re-run settlement safely.
+    Conflicting outcomes raise ``resolution_outcome_conflict``.
+    """
+    if outcome not in RESOLUTION_OUTCOMES:
+        raise ReceiptResolutionError("resolution_outcome_invalid")
+    resolution = await append_resolution(receipt_id, outcome)
+    if outcome == "confirmed_not_delivered":
+        await _settle_not_delivered(receipt_id)
+    return resolution
+
+
+async def _settle_not_delivered(receipt_id: str) -> None:
+    """Refund and release budget after a durable confirmed_not_delivered row."""
+    factory = get_session_factory()
+    async with factory() as session:
+        receipt = await session.get(ReceiptModel, receipt_id)
+        if receipt is None:
+            raise ReceiptResolutionError("receipt_not_found")
+        if receipt.outcome != "delivery_uncertain":
+            raise ReceiptResolutionError("receipt_not_delivery_uncertain")
+        attempt = None
+        if receipt.dispatch_attempt_id is not None:
+            attempt = await session.get(
+                McpDispatchAttemptModel, receipt.dispatch_attempt_id
+            )
+        debit = None
+        if attempt is not None and attempt.ledger_entry_id is not None:
+            debit = await session.get(LedgerEntryModel, attempt.ledger_entry_id)
+        elif receipt.ledger_entry_id is not None and attempt is None:
+            # Charged without an MCP dispatch attempt (for example AWI HTTP).
+            # Settlement of the reservation path is MCP-dispatch specific.
+            raise ReceiptResolutionError("resolution_settlement_unsupported")
+        elif receipt.ledger_entry_id is not None:
+            debit = await session.get(LedgerEntryModel, receipt.ledger_entry_id)
+        attempt_id = attempt.attempt_id if attempt is not None else None
+        wallet_id = attempt.wallet_id if attempt is not None else None
+        idempotency_record_id = (
+            attempt.idempotency_record_id if attempt is not None else None
+        )
+        debit_entry_id = debit.entry_id if debit is not None else None
+        debit_wallet_id = debit.wallet_id if debit is not None else None
+        debit_action = debit.action if debit is not None else None
+        debit_amount = debit.amount if debit is not None else None
+        debit_refunded_at = attempt.debit_refunded_at if attempt is not None else None
+
+    if attempt_id is None or wallet_id is None:
+        # No reservation to release and no dispatch-linked debit to refund.
+        return
+    if debit_entry_id is not None:
+        if (
+            debit_wallet_id != wallet_id
+            or debit_action != "debit"
+            or debit_amount is None
+            or debit_amount >= 0
+        ):
+            raise ReceiptResolutionError("resolution_settlement_debit_invalid")
+        if debit_refunded_at is None:
+            await get_agent_money().refund_charge(
+                wallet_id=wallet_id,
+                dispatch_record_id=idempotency_record_id,
+                charge_entry_id=debit_entry_id,
+                description=(
+                    f"Settlement refund for delivery_uncertain dispatch {attempt_id}"
+                ),
+                caller=CallerIdentity.for_wallet(wallet_id),
+            )
+            await get_mcp_dispatch_attempt_service().mark_debit_refunded(
+                attempt_id=attempt_id,
+                ledger_entry_id=debit_entry_id,
+            )
+    await get_permit_service().release_dispatch_budget_once(
+        attempt_id,
+        compensating=True,
+        caller=CallerIdentity.for_wallet(wallet_id),
+    )
+
+
 async def append_resolution(receipt_id: str, outcome: str) -> ReceiptResolutionModel:
     """Sign and append one final outcome; exact webhook replays return its row."""
-    # TODO(SEL-351, PR #187, claude/sel-351): After #187 merges, hook
-    # append_resolution into gateway/app/services/mcp_dispatch_reconciliation.py.
-    # _lookup_status decides the provider outcome; _reconcile_active records it
-    # once via its guarded self._dispatch.complete() call. Append the matching
-    # resolution there after completion; not-delivered uses
-    # STATUS_NOT_DELIVERED_ERROR_CODE. Migration 044 may need renumbering.
     if outcome not in RESOLUTION_OUTCOMES:
         raise ReceiptResolutionError("resolution_outcome_invalid")
 

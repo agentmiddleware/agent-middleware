@@ -12,6 +12,10 @@ from app.db.models import ReceiptResolutionModel
 from app.services.signing_keys import RECEIPT_CANONICALIZATION
 
 
+class ResolutionCreateRequest(BaseModel):
+    outcome: Literal["confirmed_success", "confirmed_not_delivered"]
+
+
 class ResolutionResponse(BaseModel):
     version: Literal["resolution-v0.1"]
     issuer: str

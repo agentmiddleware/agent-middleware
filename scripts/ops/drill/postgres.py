@@ -66,7 +66,7 @@ def _run(statement, payload=b""):
             stderr=subprocess.DEVNULL,
             env={"PATH": os.environ["PATH"], "HOME": home},
             timeout=60,
-            check=False,
+            check=True,
         )
 
 

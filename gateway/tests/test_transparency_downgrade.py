@@ -62,6 +62,7 @@ async def test_refuses_to_erase_a_single_surviving_record(
     db.commit()
     with pytest.raises(RuntimeError, match="061 downgrade refused"):
         migration.downgrade()
+    assert not db.connection.driver_connection.in_transaction
     assert set(sa.inspect(db).get_table_names()) == TABLES
     assert db.execute(table.select()).mappings().one() == record
 
@@ -81,3 +82,31 @@ def test_empty_complete_registry_can_downgrade(registry):
     migration.downgrade()
     db.commit()
     assert sa.inspect(db).get_table_names() == []
+
+
+def test_refusal_preserves_an_existing_caller_transaction(registry):
+    db, migration = registry
+    db.exec_driver_sql("BEGIN IMMEDIATE")
+    db.exec_driver_sql("CREATE TABLE caller_work (id INTEGER)")
+    db.exec_driver_sql("DROP TABLE transparency_leaves")
+    with pytest.raises(RuntimeError, match="incomplete"):
+        migration.downgrade()
+    assert db.connection.driver_connection.in_transaction
+    assert sa.inspect(db).has_table("caller_work")
+    db.rollback()
+    assert set(sa.inspect(db).get_table_names()) == TABLES
+
+
+def test_failed_drop_releases_only_migration_owned_locks(registry, monkeypatch):
+    db, migration = registry
+    drop = migration.op.drop_table
+
+    def fail_after_drop(name):
+        drop(name)
+        raise RuntimeError("interrupted downgrade")
+
+    monkeypatch.setattr(migration.op, "drop_table", fail_after_drop)
+    with pytest.raises(RuntimeError, match="interrupted downgrade"):
+        migration.downgrade()
+    assert not db.connection.driver_connection.in_transaction
+    assert set(sa.inspect(db).get_table_names()) == TABLES

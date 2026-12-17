@@ -57,17 +57,33 @@ def downgrade() -> None:
     if not set(tables).issubset(sa.inspect(connection).get_table_names()):
         raise RuntimeError("061 downgrade refused for an incomplete transparency log")
 
-    # Keep writers out between checking all three tables and dropping any.
-    if connection.dialect.name == "postgresql":
-        connection.exec_driver_sql(
-            f"LOCK TABLE {', '.join(tables)} IN ACCESS EXCLUSIVE MODE NOWAIT"
-        )
-    elif connection.dialect.name == "sqlite":
-        if not connection.connection.driver_connection.in_transaction:
-            connection.exec_driver_sql("BEGIN IMMEDIATE")
+    # Never commit Alembic's transaction here. On success it must own the
+    # locks until both the schema and the version marker have committed.
+    started_sqlite = (
+        connection.dialect.name == "sqlite"
+        and not connection.connection.driver_connection.in_transaction
+    )
+    if started_sqlite:
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
 
-    for table in tables:
-        if connection.scalar(sa.select(1).select_from(sa.table(table)).limit(1)):
-            raise RuntimeError("061 downgrade refused while transparency records exist")
-    for table in reversed(tables):
-        op.drop_table(table)
+    try:
+        # Roll back only this revision on a refusal, a partially acquired
+        # PostgreSQL lock set or a failed drop. Preserve any caller work.
+        with connection.begin_nested():
+            if connection.dialect.name == "postgresql":
+                connection.exec_driver_sql(
+                    f"LOCK TABLE {', '.join(tables)} IN ACCESS EXCLUSIVE MODE NOWAIT"
+                )
+            for table in tables:
+                if connection.scalar(
+                    sa.select(1).select_from(sa.table(table)).limit(1)
+                ):
+                    raise RuntimeError(
+                        "061 downgrade refused while transparency records exist"
+                    )
+            for table in reversed(tables):
+                op.drop_table(table)
+    except BaseException:
+        if started_sqlite and connection.connection.driver_connection.in_transaction:
+            connection.exec_driver_sql("ROLLBACK")
+        raise

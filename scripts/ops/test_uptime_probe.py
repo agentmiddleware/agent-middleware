@@ -128,6 +128,9 @@ class SiteProbeTest(unittest.TestCase):
         for source, targets in (
             (self.home, (self.home,)),
             (self.apex, (self.docs,)),
+            (self.apex, ("http://www.agentmiddleware.dev/",)),
+            (self.apex, (self.home + "?query",)),
+            (self.apex, (self.home, self.home)),
             (self.apex, (self.home, self.docs)),
             (self.apex, ("https://example.com/",)),
             ("/health", (self.home,)),
@@ -146,6 +149,8 @@ class SiteProbeTest(unittest.TestCase):
             fetch = Mock(side_effect=URLError(cause))
             self.assertEqual(probe.check(fetch, self.apex), reason)
             self.assertEqual(probe.check(fetch, "/health"), "transport_error")
+            direct = Mock(side_effect=cause)
+            self.assertEqual(probe.check(direct, self.home), reason)
 
     def test_site_rejects_wrong_page_and_truncated_or_non_html(self):
         wrong_type = site_response(self.home)

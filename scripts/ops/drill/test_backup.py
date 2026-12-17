@@ -167,6 +167,7 @@ class LocalBackupTests(unittest.TestCase):
         self.assertIn("--pull=never", args)
         self.assertIn("--read-only", args)
         self.assertEqual(set(options["env"]), {"HOME", "PATH"})
+        self.assertTrue(options["check"])
         self.assertEqual(options["input"], self.dump.stdout)
         self.assertTrue(all(isinstance(arg, str) for arg in args))
 

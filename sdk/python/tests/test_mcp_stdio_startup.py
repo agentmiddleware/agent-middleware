@@ -53,10 +53,12 @@ def test_stdio_initializes_and_lists_tools():
     async def handshake():
         params = StdioServerParameters(command=sys.executable, args=_args("installed"))
         with tempfile.TemporaryFile(mode="w+") as errlog:
-            async with stdio_client(params, errlog=errlog) as (reader, writer):
-                async with ClientSession(reader, writer) as session:
-                    result = await session.initialize()
-                    assert result.serverInfo.name == "B2A Marketplace"
-                    assert (await session.list_tools()).tools == []
+            async with (
+                stdio_client(params, errlog=errlog) as (reader, writer),
+                ClientSession(reader, writer) as session,
+            ):
+                result = await session.initialize()
+                assert result.serverInfo.name == "B2A Marketplace"
+                assert (await session.list_tools()).tools == []
 
     asyncio.run(asyncio.wait_for(handshake(), timeout=20))

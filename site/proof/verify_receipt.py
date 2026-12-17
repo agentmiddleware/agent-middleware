@@ -108,15 +108,6 @@ def _b64decode(value, urlsafe=False):
         return None
 
 
-def split_signature(value):
-    """Return (scheme, base64). Standard base64 has no ':', so an untagged
-    signature is unambiguous."""
-    scheme, separator, encoded = value.partition(":")
-    if not separator:
-        return SIGNATURE_ALG, value
-    return scheme, encoded
-
-
 def signature_message(scheme, kid, signing_bytes):
     """The bytes a signature of `scheme` covers, or None if it cannot apply:
     an unknown scheme, or an envelope over a payload small enough to have
@@ -331,8 +322,12 @@ def verify_bundle(bundle, key_set, expected_issuer=None):
     if not isinstance(key_id, str) or not key_id:
         return ("malformed", "signed payload has no kid", None, envelope_key_id, {})
 
-    signature_scheme, encoded_signature = split_signature(signature_b64)
-    if signature_scheme not in (SIGNATURE_ALG, SIGNATURE_ENVELOPE_ALG):
+    # Direct Ed25519 signatures use bare base64. The only tagged wire form
+    # is the archived summary signature for a signing input above 4 KiB.
+    signature_scheme, separator, encoded_signature = signature_b64.partition(":")
+    if not separator:
+        signature_scheme, encoded_signature = SIGNATURE_ALG, signature_b64
+    elif signature_scheme != SIGNATURE_ENVELOPE_ALG:
         # The tag sits outside the signed bytes, so an unknown one is a
         # damaged signature field, not a statement about this verifier.
         return (

@@ -467,7 +467,22 @@ async def _check_signing_key() -> dict[str, Any]:
             "error": "signing_key_unavailable",
         }
 
-    row_problem = await _configured_key_row_problem()
+    # SELECT 1 can succeed while a lock or permissions prevent the signer
+    # from reading its row. Only a successful lookup may report no problem,
+    # including a missing row that the first signature would create.
+    try:
+        row_problem = await get_signing_key_service().configured_key_problem()
+    except Exception as exc:
+        # Driver messages and SQL parameters can include internal identifiers.
+        logger.warning(
+            "signing key row check raised", extra={"error_type": type(exc).__name__}
+        )
+        return {
+            "status": "down",
+            "state": "unreadable",
+            "error": "signing_key_row_unavailable",
+        }
+
     if row_problem is not None:
         return {"status": "down", "state": "unusable", "error": row_problem}
 
@@ -480,35 +495,13 @@ async def _check_signing_key() -> dict[str, Any]:
     return {"status": "up", "state": "loaded"}
 
 
-async def _configured_key_row_problem() -> str | None:
-    """Read the configured key's row and name why it cannot sign, if it cannot.
-
-    Uses ``SigningKeyService.configured_key_problem``, the same rule
-    ``ensure_active_key`` signs by, so readiness and signing cannot disagree:
-    a retired row (or an active row with ``retired_at`` set), a disabled row,
-    an unknown status, or a row bound to other key material is reported down.
-    Read-only: it never creates or rewrites the row. A row lookup that fails
-    (for example the database is down) is left to the postgres check rather
-    than reported twice here.
-    """
-
-    try:
-        return await get_signing_key_service().configured_key_problem()
-    except Exception:
-        # Not reported down here (the postgres check owns a database outage),
-        # but never silent: a failure that is not the database would otherwise
-        # leave readiness "up" with no trace of why the row went unread.
-        logger.warning("signing key row check raised", exc_info=True)
-        return None
-
-
 async def check_signing_key_readiness() -> dict[str, Any]:
     """``/health/ready`` entry for the signing key, shared with the full report.
 
     Down when this replica's configured key cannot sign: invalid or missing key
-    material, or a key row that is retired, disabled, in an unknown status or
-    bound to other key material. A load balancer that gates on readiness then
-    stops sending governed calls to a replica that would refuse them.
+    material, or a key row that is unreadable, retired, disabled, in an unknown
+    status or bound to other key material. A load balancer using readiness
+    then stops sending governed calls to a replica that would refuse them.
     """
     return await _run_check("signing_key", _check_signing_key)
 

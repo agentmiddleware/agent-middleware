@@ -102,10 +102,16 @@ from ..services.action_permits import (
 from ..db.database import get_session_factory
 from ..db.models import APIKeyModel, PermitModel, ReceiptModel, WalletModel
 from ..services.demo_tenant import DEMO_TOOL
+from ..services.mcp_replay import (
+    receipt_response_payload as _receipt_response_payload,
+    stable_receipt_reason as _stable_receipt_reason,
+    governed_error_payload as _governed_error_payload,
+)
 from ..services.mcp_generator import get_mcp_generator
 from ..services.tool_diagnostics import diagnostics_requested, invocation_diagnostics
 from ..services.dogfood_tool import sync_dogfood_tool_registration
 from ..services.mcp_phase9_tools import sync_proof_surface_mcp_registration
+from ..services.tool_arguments import argument_violations
 from ..services.mcp_dispatch_attempts import (
     DispatchAttemptConflictError,
     DispatchClaimUnavailableError,
@@ -138,6 +144,7 @@ from ..trust import (
     GOVERNED_MCP_IDEMPOTENCY_ENDPOINT,
     AgentMoney,
     GovernedRequestInvalid,
+    ToolArgumentsInvalid,
     HumanApprovalError,
     HumanApprovalUnavailableError,
     IdempotencyBegin,
@@ -1111,6 +1118,16 @@ async def handle_messages(
                 request=request,
                 rpc_id=request_id,
                 code=TOOL_FAILURE_JSONRPC_CODE,
+            )
+        except ToolArgumentsInvalid as e:
+            return await _public_jsonrpc_error(
+                e,
+                auth,
+                params,
+                request=request,
+                rpc_id=request_id,
+                code=-32602,
+                data=e.as_error_data(),
             )
         except ValueError as e:
             code = _value_error_jsonrpc_code(str(e))
@@ -2514,6 +2531,37 @@ async def _execute_registered_tool_inner(
             },
         )
         raise PermissionError("permit_required")
+
+    # Arguments are checked against the advertised inputSchema here: after the
+    # missing-permit gate, the permit scope checks (_deny_tool_outside_permit)
+    # and the tool invocation decision, so a caller without authority for the
+    # tool still gets its denial. The wallet policy bundle (allowed tools,
+    # cost and daily limits) is evaluated later, so a call that fails both
+    # reads invalid_arguments; the advertised schema is public, so this
+    # reveals nothing. It is before the permit budget check at the real cost,
+    # the IGA gate, the wallet policy bundle, human approval, the risk guard,
+    # the reservation, the quote consume and the debit. An action
+    # call is skipped because its arguments were already validated against the
+    # action binding above. An upstream tool is skipped because its schema is
+    # third-party text.
+    advertised_schema = service.get("input_schema")
+    if (
+        action_identity is None
+        and execution_backend == "local"
+        and isinstance(advertised_schema, dict)
+    ):
+        violations = argument_violations(advertised_schema, arguments)
+        if violations:
+            # Like "Tool not executable": the refusal depends on the current
+            # registry, so it must not become the key's stored answer.
+            await _release_unresolved_tool_idempotency(
+                idem=idem,
+                idem_begin=idem_begin if idem_started else None,
+                wallet_id=wallet_id,
+                endpoint=idempotency_endpoint,
+                idempotency_key=idempotency_key,
+            )
+            raise ToolArgumentsInvalid(violations)
 
     if action_identity is not None:
         existing = await idem.get_action_record(
@@ -4786,37 +4834,6 @@ def _charge_units_for_registered_cost(
     return charge_units_for(registered_cost, category)
 
 
-def _receipt_response_payload(receipt: Any) -> dict[str, Any]:
-    payload = receipt.model_dump(mode="json")
-    charged = payload.get("credits_charged")
-    if charged is not None and Decimal(str(charged)) == Decimal("0"):
-        payload["credits_charged"] = "0"
-    return payload
-
-
-def _stable_receipt_reason(reason: str) -> str:
-    """Collapse dynamic denial detail into a stable signed reason code."""
-    if reason.startswith("permit_forbidden_field:"):
-        return "permit_forbidden_field"
-    return reason
-
-
-def _governed_error_payload(
-    reason: str,
-    receipt: dict[str, Any] | None,
-    *,
-    extra_data: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    payload = {
-        "content": [],
-        "isError": True,
-        "error": reason,
-        "receipt": receipt,
-    }
-    payload.update(extra_data or {})
-    return payload
-
-
 _ACTION_PERMIT_FIELDS = (
     "action_contract_version",
     "action_payload_hash",
@@ -5311,9 +5328,9 @@ async def _assert_governed_replay_access(
         tool_name=tool_name,
         key_id=key_id,
     )
+    response = replay.response_json if replay is not None else None
+    receipt = response.get("receipt") if isinstance(response, dict) else None
     if not validation.allowed:
-        response = replay.response_json if replay is not None else None
-        receipt = response.get("receipt") if isinstance(response, dict) else None
         if (
             validation.reason == "permit_wallet_mismatch"
             and replay is not None
@@ -5331,6 +5348,14 @@ async def _assert_governed_replay_access(
             # though the foreign permit cannot authorize an execution.
             return
         raise ToolPermissionDenied(validation.reason or "permit_denied")
+    # A recovered refusal is evidence for the caller on its signed audit
+    # event, even if the permit itself allowed more than one key.
+    if (
+        response
+        and response.get("recovered_local_denial")
+        and (not isinstance(receipt, dict) or receipt.get("key_id") != key_id)
+    ):
+        raise ToolPermissionDenied("permit_key_mismatch")
 
 
 def _approval_metadata(approval_check: Any) -> dict[str, Any]:
@@ -6015,6 +6040,7 @@ _INVOKE_PUBLIC_MESSAGE_BY_TYPE: tuple[tuple[type[BaseException], str], ...] = (
     (ToolPermissionDenied, "Permission denied"),
     (PermissionError, "Permission denied"),
     (ToolExecutionError, "tool_execution_failed"),
+    (ToolArgumentsInvalid, "invalid_arguments"),
     (InvalidIdempotencyKeyError, "invalid_idempotency_key"),
 )
 
@@ -6305,6 +6331,13 @@ async def _invoke_tool_response(
             structuredContent={"error": public},
             isError=True,
         )
+    except ToolArgumentsInvalid as exc:
+        rid = _mcp_request_id(http_request)
+        raise HTTPException(
+            status_code=400,
+            detail={"message": _invoke_log_error(exc, rid), **exc.as_error_data()},
+            headers={"X-Request-ID": rid},
+        ) from exc
     except ValueError as exc:
         message = str(exc)
         if _value_error_jsonrpc_code(message) is None:

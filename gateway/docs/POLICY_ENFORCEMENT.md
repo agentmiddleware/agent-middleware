@@ -269,6 +269,8 @@ second dispatch for that intent is caught even under a different request key.
 | Same `intent_id` + different request hash | Zero-charge denial `intent_id_reused`. |
 | `intent_id` omitted | Today's behavior unchanged. |
 
+This applies to upstream MCP tools (durable dispatch attempts). A local tool
+that receives `intent_id` is refused with `intent_id_unsupported_for_backend`.
 This is distinct from the signed intent pilot (`intent_ref` / `intent_bindings`)
 and from the request-hash duplicate guard above. It does not fingerprint every
 identical tool and arguments pair by default.

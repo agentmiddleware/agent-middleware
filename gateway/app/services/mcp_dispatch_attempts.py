@@ -113,7 +113,7 @@ async def find_intent_binding(
     return (await session.execute(stmt)).scalar_one_or_none()
 
 
-async def _classify_intent_binding(
+async def classify_intent_binding(
     session: AsyncSession,
     *,
     prior: McpDispatchAttemptModel,
@@ -1090,20 +1090,10 @@ class McpDispatchAttemptService:
                         )
                         return replay_access, existing
 
-                    validation = await permits._validate_model_for_action(
-                        session=session,
-                        model=permit,
-                        wallet_id=wallet_id,
-                        tool_name=public_tool_id,
-                        estimated_credits=credits_authorized,
-                        key_id=key_id,
-                        arguments=arguments,
-                    )
-                    if not validation.allowed:
-                        return validation, None
-
-                    # Opt-in caller intent_id: bind (wallet, permit, intent_id)
-                    # before any reservation so a second key cannot debit twice.
+                    # Opt-in caller intent_id: resolve before new-execution
+                    # budget or call-cap checks so a settled same-hash replay
+                    # still returns the prior receipt after the first call
+                    # exhausted the permit.
                     if intent_id is not None:
                         prior_intent = await find_intent_binding(
                             session,
@@ -1121,7 +1111,7 @@ class McpDispatchAttemptService:
                                 # on the next prepare of this record.
                                 pass
                             else:
-                                classified = await _classify_intent_binding(
+                                classified = await classify_intent_binding(
                                     session,
                                     prior=prior_intent,
                                     request_hash=request_hash,
@@ -1129,6 +1119,18 @@ class McpDispatchAttemptService:
                                 )
                                 if classified is not None:
                                     return classified
+
+                    validation = await permits._validate_model_for_action(
+                        session=session,
+                        model=permit,
+                        wallet_id=wallet_id,
+                        tool_name=public_tool_id,
+                        estimated_credits=credits_authorized,
+                        key_id=key_id,
+                        arguments=arguments,
+                    )
+                    if not validation.allowed:
+                        return validation, None
 
                     # Cross-key duplicate detection: check for prior attempts with the
                     # same (permit_id, public_tool_id, request_hash) under the permit
@@ -1487,7 +1489,7 @@ class McpDispatchAttemptService:
                     raise IdempotencyInProgressError(
                         "idempotency_in_progress"
                     ) from None
-                classified = await _classify_intent_binding(
+                classified = await classify_intent_binding(
                     race_session,
                     prior=prior_intent,
                     request_hash=request_hash,

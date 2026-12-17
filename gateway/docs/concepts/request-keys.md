@@ -13,13 +13,16 @@ even if the agent retries under a new request key. Pass it as
 follows the same rules as a request key: non-blank string, at most 128
 characters, no control characters, recorded exactly as sent.
 
-When `intent_id` is present, the gateway binds it to `(wallet, permit)`. A
-later call with the same `intent_id` and the same request under a different
-key returns the prior receipt when that prior call finished, or
-`idempotency_in_progress` while it is still running. The same `intent_id` with
-a different request is refused with `intent_id_reused`. Omitting `intent_id`
-leaves today's behavior unchanged. This does not replace the request key, and
-it does not fingerprint every identical tool and arguments pair by default.
+When `intent_id` is present on an upstream MCP tool, the gateway binds it to
+`(wallet, permit)` on the durable dispatch attempt. A later call with the same
+`intent_id` and the same request under a different key returns the prior
+receipt when that prior call finished, or `idempotency_in_progress` while it
+is still running. The same `intent_id` with a different request is refused
+with `intent_id_reused`. Omitting `intent_id` leaves today's behavior
+unchanged. Local tools refuse a supplied `intent_id` with
+`intent_id_unsupported_for_backend` rather than accepting an unenforced
+binding. This does not replace the request key, and it does not fingerprint
+every identical tool and arguments pair by default.
 
 Use a stable key when a response may be lost. A request key does not prove that
 a remote tool ran exactly once. If delivery is uncertain, reconcile the remote

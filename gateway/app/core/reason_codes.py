@@ -125,6 +125,7 @@ ADMISSION_REASON_CODES: frozenset[str] = frozenset(
         "intent_id_control_characters",
         "intent_id_not_a_string",
         "intent_id_too_long",
+        "intent_id_unsupported_for_backend",
         "invalid_arguments",
         "key_tool_not_allowed",
         "self_issued_permit_auto_mint_disabled",

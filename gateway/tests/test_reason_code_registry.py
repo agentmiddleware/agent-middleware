@@ -55,6 +55,7 @@ PINNED = frozenset(
         "intent_id_not_a_string",
         "intent_id_reused",
         "intent_id_too_long",
+        "intent_id_unsupported_for_backend",
         "human_approval_consumed",
         "human_approval_expired",
         "human_approval_not_configured",

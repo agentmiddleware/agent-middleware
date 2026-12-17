@@ -5,11 +5,14 @@ This repository starts with a fresh history. Releases are listed here once tagge
 ## [Unreleased]
 
 - MCP: optional caller `intent_id` binds at most one dispatch for
-  `(wallet, permit, intent_id)` across request keys. Pass it as
-  `mcpContext.intent_id` or `params._meta["io.agentmiddleware/intent_id"]`.
-  Same intent and same request under a new key returns the prior receipt (or
-  `idempotency_in_progress` while flying). Same intent with a different request
-  is refused with `intent_id_reused`. Omitting `intent_id` leaves today's
+  `(wallet, permit, intent_id)` across request keys on upstream MCP tools.
+  Pass it as `mcpContext.intent_id` or
+  `params._meta["io.agentmiddleware/intent_id"]`. Same intent and same request
+  under a new key returns the prior receipt (or `idempotency_in_progress`
+  while flying), including after the first call exhausted permit budget or
+  call slots. Same intent with a different request is refused with
+  `intent_id_reused`. Local tools refuse a supplied `intent_id` with
+  `intent_id_unsupported_for_backend`. Omitting `intent_id` leaves today's
   per-key behavior unchanged. Distinct from the signed intent pilot
   (`intent_ref` / `intent_bindings`). Migration `064_caller_intent_id`.
 - Gateway: arguments to a local tool are checked against its advertised

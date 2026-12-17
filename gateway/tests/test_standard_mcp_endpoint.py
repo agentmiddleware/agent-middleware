@@ -991,6 +991,48 @@ async def test_unkeyed_retry_after_effective_window_dispatches_and_debits_again(
 
 
 @pytest.mark.anyio
+async def test_unkeyed_upstream_write_only_replays_while_the_auto_permit_is_reused(
+    client, standard_mcp_enabled, clean_database, monkeypatch
+):
+    import time
+
+    from app.routers import mcp_standard
+    from tests.test_duplicate_guard_effective_mode import _use_default_guard
+    from tests.test_upstream_retry_cap_enforcement import (
+        FakeUpstreamExecutor,
+        _register_upstream,
+    )
+
+    _use_default_guard(monkeypatch)
+    window = mcp_standard._effective_unkeyed_retry_window()
+    assert window > 0
+    start = time.time()
+    caller = await provision_agent_wallet(client)
+    headers = {**caller["agent_headers"], **MCP_HEADERS}
+    tool = "guard.window.write"
+    executor = FakeUpstreamExecutor("success")
+    _register_upstream(tool, executor, read_only=False)
+    try:
+        monkeypatch.setattr(mcp_standard, "_unkeyed_clock", lambda: start)
+        first = (await _call(client, headers, tool, 1)).json()["result"]["receipt"]
+        replay = (await _call(client, headers, tool, 2)).json()["result"]["receipt"]
+        assert replay["receipt_id"] == first["receipt_id"]
+        assert replay["permit_id"] == first["permit_id"]
+        assert executor.dispatch_count == 1
+        assert len(await _ledger_debits(client, caller, tool)) == 1
+
+        await _expire_unkeyed_window(caller["agent_wallet_id"], window)
+        monkeypatch.setattr(mcp_standard, "_unkeyed_clock", lambda: start + window + 1)
+        later = (await _call(client, headers, tool, 3)).json()["result"]["receipt"]
+        assert later["permit_id"] != first["permit_id"]
+        assert later["receipt_id"] != first["receipt_id"]
+        assert executor.dispatch_count == 2
+        assert len(await _ledger_debits(client, caller, tool)) == 2
+    finally:
+        get_service_registry().unregister_local(tool)
+
+
+@pytest.mark.anyio
 async def test_unkeyed_read_only_tool_is_refused_without_dispatch(
     client, standard_mcp_enabled, clean_database
 ):

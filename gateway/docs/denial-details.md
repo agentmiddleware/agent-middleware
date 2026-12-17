@@ -146,7 +146,7 @@ revocation case.
 | `permit_aggregate_value_cap_exceeded` | `required_credits`, `reserved_credits`, `aggregate_value_cap`; `charged_to_date` when the denial came from the read-time check | Request a higher aggregate cap or a replacement permit. `reserved_credits` includes in-flight reservations that have not yet produced a receipt, floored to the permit's receipt total so it is never below `charged_to_date`. |
 | `permit_max_calls_exceeded` | `tool`, `limit`, `calls_made` | Request a replacement permit with a higher per-tool call limit, then retry with a new idempotency key. Replaying the denied key returns the stored denial receipt. |
 | `permit_constraint_unsupported_for_upstream` | `execution_backend`, `unsupported_constraints` | Returned only for `aggregate_value_cap` on remote tools. Request a replacement permit that omits the aggregate cap constraint and uses `max_credits` as the atomic ceiling, then invoke with a new idempotency key. Replaying the denied key returns the stored denial. |
-| `duplicate_request_new_key` | `prior_attempt_id`, `prior_state`, `request_hash` | A new idempotency key carried arguments identical to a prior effectful call on the same permit and tool within the duplicate window (global `MCP_UPSTREAM_DUPLICATE_WINDOW_SECONDS` or permit-specific `repeat_window_seconds`). Returned under `MCP_UPSTREAM_DUPLICATE_GUARD=enforce` or, for active, delivery-uncertain or response-rejected attempts, `protect_pending`. The permit must not set `allow_identical_repeats`; in the default `log` mode the call is logged and dispatched. Repeating the identical request under another new key is denied again while the prior attempt is in the window, and replaying this denied key returns the stored denial. To get the prior call's result, replay the prior call's own idempotency key; to run the call again on purpose, change the arguments or use a permit with `allow_identical_repeats`. |
+| `duplicate_request_new_key` | `prior_attempt_id`, `prior_state`, `request_hash` | A new key repeated the arguments, permit and tool within the global or signed repeat window. The effective `enforce` mode refuses duplicates. The `protect_pending` mode refuses only active, delivery-uncertain or response-rejected attempts. The default `auto` mode enforces writes and unknown tools and logs operator-declared read-only tools. A per-tool `log` or `enforce` override takes precedence. A permit with `allow_identical_repeats` bypasses the check. The denial records an audit event and receipt without spending credits or calling the upstream. Reusing the denied key replays that denial. Use the original call's key to retrieve its result and reconcile uncertain outcomes before retrying. |
 | `permit_tool_not_allowed` | `requested_tool`, `allowed_tools` | Use an allowed tool or request a permit that names the requested tool. |
 | `permit_scope_missing` | `required_scopes`, `missing_scopes` | Request a permit containing every listed missing scope. |
 | `permit_expired` | `expired_at`, `checked_at` | Request a new, unexpired permit; do not retry the expired one. |
@@ -307,14 +307,15 @@ or Sentinel recovers.
 | `refund_failed` | The tool/dispatch failed and its debit could not be refunded; an operator work item is pending. | Do not retry the action; complete and verify refund reconciliation first. |
 | `failed_refunded` | Reconciliation finalized a stale prepared or otherwise confirmed failure and compensated any debit. | Inspect adjacent dispatch error/audit context for the underlying cause; use a new key only for an intentional retry. |
 
-For `refund_failed`, the API error names the tool's own error after the
-reason (`refund_failed; tool_error:…` for a local tool,
-`refund_failed; upstream_error:…` for a configured upstream tool) and may
-append `audit_failed`. The refund store's and audit store's own text never
-travels: it is kept in the server log only. The linked audit event stores the
-stable `refund_failed` code, because the wallet's own key can read its audit
-events and an event's error cannot be redacted after it is written. The
-portable receipt signs only the stable `refund_failed` reason; refund
+For a governed `refund_failed`, the API error is the bare code `refund_failed`
+on `POST /mcp`, `POST /mcp/messages` and the REST invoke route, on the first
+call and on every replay. The tool's own error, the upstream error code, and
+the refund and audit stores' text are not part of that error. The local-tool
+audit event stores only the stable code; an upstream audit event can include
+the upstream reason. A caller that can read the wallet's audit events can read
+their `error` fields. The stores' diagnostic text remains in the server log.
+When signed, the portable receipt carries only the stable `refund_failed`
+reason; refund
 reconciliation state remains adjacent API/audit context.
 
 `error.data.upstream_result` is sent by `POST /mcp` and `POST /mcp/messages`
@@ -340,8 +341,10 @@ new-key retry is a separate call: it can dispatch in addition to a retry of the
 original key, bounded only by the per-tool call cap when the permit sets
 `max_calls_per_tool` (otherwise by the permit's budget and expiry). The cap
 bounds the number of calls; it does not deduplicate across keys. The cross-key
-duplicate guard (`MCP_UPSTREAM_DUPLICATE_GUARD`, validated at startup to be `off`, `log`, `protect_pending`, or `enforce`) runs in log-only mode by default
-and does not prevent new-key retries. On Postgres, the permit row lock serializes
+duplicate guard defaults to `auto`. It enforces tools unless the operator
+marks them read-only. Other global modes are `off`, `log`, `protect_pending`
+and `enforce`. Per-tool `log` or `enforce` entries in
+`MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES` take precedence. On Postgres, the permit row lock serializes
 concurrent reservations, making this contention path practically unreachable; it
 remains reachable on SQLite under high concurrency.
 

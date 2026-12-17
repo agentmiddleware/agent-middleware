@@ -38,10 +38,13 @@ from app.trust import (
     PermitAccessDeniedError,
     PermitCreationRejectedError,
     PermitError,
+    SigningKeyError,
+    SigningKeyUnavailableError,
     get_agent_money,
     get_idempotency_service,
     get_permit_service,
     get_receipt_service,
+    get_signing_key_service,
     permit_model_to_response,
 )
 
@@ -50,6 +53,52 @@ action_router = APIRouter(prefix="/v1/action-permits", tags=["Trust Permits"])
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/v1/permits", tags=["Trust Permits"])
+
+
+async def _require_signing_key_ready() -> None:
+    """Refuse issuance, typed, while this replica's signing key cannot sign.
+
+    A permit is signed before it is stored. With the configured key retired,
+    disabled or bound to other key material, signing raised a bare
+    ``SigningKeyError`` that left the route as a 500, and the idempotency
+    record it had begun stayed in progress, so the same key was refused with
+    409 after the key could sign again (issue #486). Checked before the
+    idempotency record is begun, as the billing charge route does: nothing is
+    written, and the caller may retry the same key on a replica whose key can
+    sign. The underlying reason is logged by ``assert_ready_to_sign``.
+    """
+
+    try:
+        await get_signing_key_service().assert_ready_to_sign()
+    except SigningKeyUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"error": exc.reason},
+        ) from exc
+
+
+def _signing_key_lost_after_begin(
+    exc: SigningKeyError, released: bool
+) -> HTTPException:
+    """The typed answer when signing fails after the idempotency record began.
+
+    ``_require_signing_key_ready`` and the signing inside permit creation read
+    the key separately, so a key retired, disabled or swapped between the two
+    still raises a bare ``SigningKeyError`` from signing. A permit is signed
+    before it is stored, so no permit exists; the caller releases the record
+    it began and passes whether that release committed. Released, the same key
+    can be retried and the answer is the same 503 as the check gives. Not
+    released means the record moved on to another request, which is the 409
+    the other refusals on these routes give.
+    """
+
+    logger.warning("permit_signing_key_lost_after_begin reason=%s", exc)
+    if not released:
+        return HTTPException(status_code=409, detail="idempotency_in_progress")
+    return HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail={"error": SigningKeyUnavailableError.reason},
+    )
 
 
 def _authorize_permit_inspection(
@@ -155,6 +204,7 @@ async def create_permit(
     idempotency_key = resolve_idempotency_key_lines(
         idempotency_key_lines, required=True
     )
+    await _require_signing_key_ready()
     idem = get_idempotency_service()
     # Nullable action fields must not change historical envelope issuance hashes.
     request_payload = request.model_dump(
@@ -200,6 +250,14 @@ async def create_permit(
         raise HTTPException(status_code=400, detail=exc.reason)
     except PermitError as exc:
         raise HTTPException(status_code=400, detail=exc.reason)
+    except SigningKeyError as exc:
+        released = await idem.abandon(
+            wallet_id=request.issuer_wallet_id,
+            endpoint="/v1/permits",
+            idempotency_key=idempotency_key,
+            expected_record_id=begun.record_id,
+        )
+        raise _signing_key_lost_after_begin(exc, released) from exc
     await idem.complete(
         wallet_id=request.issuer_wallet_id,
         endpoint="/v1/permits",
@@ -361,6 +419,7 @@ async def issue_action_permit(
     idempotency_key = resolve_idempotency_key_lines(
         idempotency_key_lines, required=True
     )
+    await _require_signing_key_ready()
     idem = get_idempotency_service()
     identity: dict[str, Any] = dict(
         wallet_id=request.issuer_wallet_id,
@@ -383,6 +442,9 @@ async def issue_action_permit(
         raise HTTPException(status_code=400, detail=exc.reason)
     except PermitError as exc:
         raise HTTPException(status_code=400, detail=exc.reason)
+    except SigningKeyError as exc:
+        released = await idem.abandon(**identity, expected_record_id=begun.record_id)
+        raise _signing_key_lost_after_begin(exc, released) from exc
     await idem.complete(
         **identity,
         response_reference=permit.permit_id,

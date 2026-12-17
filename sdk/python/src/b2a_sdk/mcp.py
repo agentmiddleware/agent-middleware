@@ -281,11 +281,11 @@ async def invoke_service(
         ValueError: if a supplied key is blank, padded, overlong, or contains control
             characters (nothing is sent).
     """
+    from .client import AgentMiddlewareClient, _idempotency_headers
+
     if idempotency_key is None:
         key = uuid.uuid4().hex
     else:
-        from .client import AgentMiddlewareClient
-
         key = AgentMiddlewareClient._validate_idempotency_key(
             idempotency_key,
             reject_padding=True,
@@ -293,11 +293,9 @@ async def invoke_service(
     async with httpx.AsyncClient() as client:
         response = await client.post(
             f"{api_url}/mcp/tools/{service_id}/invoke",
-            headers={
-                "X-API-Key": api_key,
-                "Content-Type": "application/json",
-                "Idempotency-Key": key,
-            },
+            headers=_idempotency_headers(
+                key, {"X-API-Key": api_key, "Content-Type": "application/json"}
+            ),
             json={
                 "name": service_id,
                 "arguments": input_data,

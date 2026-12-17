@@ -414,7 +414,7 @@ async def _check_upstream_mcp() -> dict[str, Any]:
     )
     returned_errors = dispatch_metrics.state_counts.get("returned_error", 0)
     rejected = dispatch_metrics.state_counts.get("response_rejected", 0)
-    uncertainty_count = dispatch_metrics.state_counts.get("delivery_uncertain", 0)
+    uncertainty_count = dispatch_metrics.unresolved_delivery_count
     return {
         "status": "up",
         "enabled": True,

@@ -22,6 +22,7 @@ from app.core.config import get_settings
 from app.core.time import to_naive_utc, utc_now
 from app.db.database import get_session_factory
 from app.db.models import (
+    ControlPlaneAuditEventModel,
     HumanApprovalModel,
     IdempotencyRecordModel,
     LedgerEntryModel,
@@ -371,6 +372,14 @@ async def is_releasable_denial(
         or record.status_code < 400
     ):
         return False
+    # Recovery knows the denial, but cannot establish that the interrupted
+    # owner ever returned it. Preserve the original response for the retry.
+    try:
+        response = json.loads(record.response_json)
+    except ValueError:
+        return False
+    if not isinstance(response, dict) or response.get("recovered_local_denial"):
+        return False
     receipt = await session.get(ReceiptModel, record.response_reference)
     if (
         receipt is None
@@ -456,6 +465,91 @@ async def is_releasable_denial(
         and attempt.dispatch_claim_hash is None
         and attempt.dispatched_at is None
     )
+
+
+async def _recover_local_denial(
+    record: IdempotencyRecordModel, receipt: ReceiptModel, session: AsyncSession
+) -> bool:
+    """Bind a terminal refusal to its signed invocation, never infer from cost."""
+    from app.services.audit_chain import verify_audit_event_link
+    from app.services.mcp_replay import (
+        governed_error_payload,
+        receipt_response_payload,
+        stable_receipt_reason,
+    )
+    from app.services.receipts import get_receipt_service, receipt_model_to_response
+
+    if (
+        record.response_reference is not None
+        or receipt.idempotency_record_id != record.record_id
+        or receipt.wallet_id != record.wallet_id
+        or receipt.request_hash != record.request_hash
+        or receipt.dispatch_attempt_id is not None
+        or receipt.ledger_entry_id is not None
+        or receipt.credits_charged != 0
+        or receipt.outcome not in {"denied", "insufficient_funds"}
+        or not receipt.audit_event_id
+        or not await get_receipt_service().verify_model(receipt, session=session)
+    ):
+        return False
+
+    # Neither an upstream checkpoint nor any ledger movement belongs on this
+    # path, even if its link on the receipt or owner is missing.
+    if (
+        await session.scalar(
+            select(col(McpDispatchAttemptModel.attempt_id)).where(
+                col(McpDispatchAttemptModel.idempotency_record_id) == record.record_id
+            )
+        )
+        is not None
+        or await session.scalar(
+            select(col(LedgerEntryModel.entry_id)).where(
+                col(LedgerEntryModel.operation_key) == record.record_id
+            )
+        )
+        is not None
+    ):
+        return False
+
+    # The owner only stores the request hash. Corroborate the caller, tool,
+    # original key and exact error using the independently signed audit event.
+    event = await session.get(ControlPlaneAuditEventModel, receipt.audit_event_id)
+    if (
+        event is None
+        or event.event != "mcp.invoke"
+        or event.ok
+        or event.wallet_id != record.wallet_id
+        or event.key_id != receipt.key_id
+        or event.tool != receipt.tool
+        or not event.error
+        or stable_receipt_reason(event.error) != receipt.reason_code
+        or (event.error == "insufficient_funds")
+        != (receipt.outcome == "insufficient_funds")
+        or sha256_hex({"error": event.error}) != receipt.response_hash
+        or not (await verify_audit_event_link(event, session=session)).valid
+    ):
+        return False
+    try:
+        metadata = json.loads(event.metadata_json or "null")
+    except ValueError:
+        return False
+    if (
+        not isinstance(metadata, dict)
+        or metadata.get("idempotency_key") != record.idempotency_key
+        or metadata.get("permit_id") != receipt.permit_id
+        or metadata.get("request_hash") != record.request_hash
+    ):
+        return False
+
+    payload = governed_error_payload(
+        event.error,
+        receipt_response_payload(receipt_model_to_response(receipt)),
+        extra_data={"recovered_local_denial": True},
+    )
+    record.response_json = json.dumps(payload)
+    record.status_code = 402 if receipt.outcome == "insufficient_funds" else 403
+    record.response_reference = receipt.receipt_id
+    return True
 
 
 def _archive_denial(record: IdempotencyRecordModel) -> None:
@@ -1301,6 +1395,9 @@ class IdempotencyService:
         was never persisted) -- these are left untouched and counted
         separately for manual/operator review.
 
+        Local denials without a debit require the exact signed refusal and
+        corroborating audit event. Leave incomplete proof reserved for review.
+
         Returns (repaired_count, needs_manual_review_count).
         """
         # created_at is a naive-UTC DateTime column (see app.core.time.utc_now);
@@ -1470,13 +1567,28 @@ class IdempotencyService:
                         )
                     ).scalar_one_or_none()
                     if debit is None:
-                        # Nothing provably moved, and a local identity must NOT
-                        # be expired on that basis: local tools run their side
-                        # effect before the debit exists, so deleting the record
-                        # would let a retry execute it a second time. That
-                        # invariant is asserted by
-                        # test_stale_local_identity_is_not_deleted_without
-                        # _compensation_proof. Leave it exactly as found.
+                        # A local action can have effects without a debit.
+                        # Never release it. A unique signed denial can restore
+                        # its response without authorizing another invocation.
+                        if record.operation_kind == "local":
+                            receipts = (
+                                await session.scalars(
+                                    select(ReceiptModel)
+                                    .where(
+                                        col(ReceiptModel.idempotency_record_id)
+                                        == record.record_id,
+                                        col(ReceiptModel.ledger_entry_id).is_(None),
+                                    )
+                                    .limit(2)
+                                )
+                            ).all()
+                            if receipts:
+                                if len(receipts) == 1 and await _recover_local_denial(
+                                    record, receipts[0], session
+                                ):
+                                    repaired += 1
+                                else:
+                                    needs_review += 1
                         continue
                     # A committed debit is compensation proof: money moved under
                     # this identity. Link it, and the stuck pass below resolves
@@ -1560,7 +1672,12 @@ class IdempotencyService:
                                 )
                             )
                         ).scalar_one_or_none()
-                    if receipt is None:
+                    if receipt is None or (
+                        record.operation_kind == "local"
+                        and receipt.outcome in {"denied", "insufficient_funds"}
+                        and receipt.ledger_entry_id is None
+                    ):
+                        # A debit contradicts a pre-charge denial.
                         needs_review += 1
                         continue
                     # The receipt's outcome is the ground truth -- a crash can

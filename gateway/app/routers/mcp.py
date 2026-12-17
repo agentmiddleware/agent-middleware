@@ -83,6 +83,11 @@ from ..services.action_permits import (
 )
 from ..db.database import get_session_factory
 from ..db.models import PermitModel
+from ..services.mcp_replay import (
+    receipt_response_payload as _receipt_response_payload,
+    stable_receipt_reason as _stable_receipt_reason,
+    governed_error_payload as _governed_error_payload,
+)
 from ..services.mcp_generator import get_mcp_generator
 from ..services.tool_diagnostics import diagnostics_requested, invocation_diagnostics
 from ..services.dogfood_tool import sync_dogfood_tool_registration
@@ -4555,37 +4560,6 @@ def _charge_units_for_registered_cost(
     return charge_units_for(registered_cost, category)
 
 
-def _receipt_response_payload(receipt: Any) -> dict[str, Any]:
-    payload = receipt.model_dump(mode="json")
-    charged = payload.get("credits_charged")
-    if charged is not None and Decimal(str(charged)) == Decimal("0"):
-        payload["credits_charged"] = "0"
-    return payload
-
-
-def _stable_receipt_reason(reason: str) -> str:
-    """Collapse dynamic denial detail into a stable signed reason code."""
-    if reason.startswith("permit_forbidden_field:"):
-        return "permit_forbidden_field"
-    return reason
-
-
-def _governed_error_payload(
-    reason: str,
-    receipt: dict[str, Any] | None,
-    *,
-    extra_data: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    payload = {
-        "content": [],
-        "isError": True,
-        "error": reason,
-        "receipt": receipt,
-    }
-    payload.update(extra_data or {})
-    return payload
-
-
 _ACTION_PERMIT_FIELDS = (
     "action_contract_version",
     "action_payload_hash",
@@ -5080,9 +5054,9 @@ async def _assert_governed_replay_access(
         tool_name=tool_name,
         key_id=key_id,
     )
+    response = replay.response_json if replay is not None else None
+    receipt = response.get("receipt") if isinstance(response, dict) else None
     if not validation.allowed:
-        response = replay.response_json if replay is not None else None
-        receipt = response.get("receipt") if isinstance(response, dict) else None
         if (
             validation.reason == "permit_wallet_mismatch"
             and replay is not None
@@ -5100,6 +5074,14 @@ async def _assert_governed_replay_access(
             # though the foreign permit cannot authorize an execution.
             return
         raise ToolPermissionDenied(validation.reason or "permit_denied")
+    # A recovered refusal is evidence for the caller on its signed audit
+    # event, even if the permit itself allowed more than one key.
+    if (
+        response
+        and response.get("recovered_local_denial")
+        and (not isinstance(receipt, dict) or receipt.get("key_id") != key_id)
+    ):
+        raise ToolPermissionDenied("permit_key_mismatch")
 
 
 def _approval_metadata(approval_check: Any) -> dict[str, Any]:

@@ -613,6 +613,8 @@ def _local_command(
     if _SHUTTING_DOWN.is_set():
         raise InterruptedError("cancelled before local command")
     deadline = time.monotonic() + timeout
+    partial_stdout = None
+    partial_stderr = None
     with subprocess.Popen(
         command,
         cwd=cwd,
@@ -626,10 +628,16 @@ def _local_command(
             while not _SHUTTING_DOWN.is_set():
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise subprocess.TimeoutExpired(command, timeout)
+                    raise subprocess.TimeoutExpired(
+                        command, timeout, output=partial_stdout, stderr=partial_stderr
+                    )
                 try:
                     stdout, stderr = process.communicate(timeout=min(0.2, remaining))
-                except subprocess.TimeoutExpired:
+                except subprocess.TimeoutExpired as exc:
+                    # communicate returns cumulative output on each poll.
+                    # A descendant may keep a pipe open, so never drain unboundedly.
+                    partial_stdout = exc.stdout
+                    partial_stderr = exc.stderr
                     continue
                 return subprocess.CompletedProcess(
                     command, process.returncode, stdout, stderr
@@ -668,7 +676,12 @@ def run_local(
         )
     except subprocess.TimeoutExpired as exc:
         duration = time.monotonic() - started
-        excerpt = (exc.stdout or "")[-2000:] if isinstance(exc.stdout, str) else ""
+        # TimeoutExpired can contain bytes even with text=True, including
+        # an incomplete character at the point where the command stopped.
+        output = exc.stdout or ""
+        if isinstance(output, bytes):
+            output = output[-8000:].decode("utf-8", errors="replace")
+        excerpt = output[-2000:]
         return ScenarioResult(
             test_id=scenario.test_id,
             title=scenario.title,

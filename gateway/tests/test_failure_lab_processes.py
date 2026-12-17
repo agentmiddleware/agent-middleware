@@ -40,6 +40,24 @@ def test_timeout_stops_process_tree(tmp_path):
     assert not (tmp_path / "orphan").exists()
 
 
+def test_timeout_keeps_bounded_partial_stdout(tmp_path, monkeypatch):
+    runner = runpy.run_path(str(RUNNER))
+    layout = runner["LabLayout"](tmp_path, tmp_path, "monorepo", ())
+    scenario = runner["Scenario"]("T01", "timeout", "fast", RUNNER)
+    command = [
+        sys.executable,
+        "-c",
+        "import os, time; os.write(1, b'x' * 2200 + b'progress\\xe2'); time.sleep(30)",
+    ]
+    monkeypatch.setitem(
+        runner["run_local"].__globals__, "failure_lab_command", lambda *_: command
+    )
+    result = runner["run_local"](layout, scenario, command_timeout_s=1)
+    assert result.status == "TIMEOUT"
+    assert len(result.log_excerpt) == 2000
+    assert result.log_excerpt.endswith("progress\ufffd")
+
+
 def test_shutdown_skips_queued_local_commands(tmp_path):
     runner = runpy.run_path(str(RUNNER))
     runner["_SHUTTING_DOWN"].set()

@@ -130,6 +130,12 @@ and stops polling. Unchanged success, inconclusive evidence and older reads
 leave the current signed observation intact. Manual submissions cannot
 override it. The receipt, debit, replay response and authorization are unchanged.
 
+If a temporary failure interrupts a recheck at the deadline, the worker
+verifies the binding, lease and signed direct confirmation again before
+closing the schedule. It sends missing or invalid evidence to operator
+review. A contradiction observed before the deadline that cannot be
+recorded also requires review, even if the earlier success is still signed.
+
 Turning the switch off closes scheduled follow-ups on their next sweep
 without another provider read. Drain follow-ups this way before reverting
 to workers that do not recognize `rechecking`. A cutoff limits the cost

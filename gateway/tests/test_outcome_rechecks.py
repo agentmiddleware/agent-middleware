@@ -270,3 +270,109 @@ async def test_recheck_waiting_for_binding_cannot_start_a_read_at_cutoff(
     assert len(reads) == initial_reads
     assert await outcomes.get_outcome(receipt.receipt_id) == first
     assert (await _attempt(case)).reconcile_status == "confirmed_success"
+
+
+@pytest.mark.parametrize("failure", ["binding", "record", "invalid", "missing"])
+async def test_cutoff_failure_closes_only_a_verified_recheck(
+    clean_database, case, monkeypatch, failure
+):
+    monkeypatch.setattr(get_settings(), "OUTCOME_RECHECK_SUCCESSES", True)
+    reads = _install_stripe_observer(case, [_refund(case)])
+    assert await outcomes.reconcile_outcomes() == 1
+    receipt = case["row"].receipt
+    first = await outcomes.get_outcome(receipt.receipt_id)
+    assert first.outcome == "confirmed_success"
+    deadline = receipt.created_at + outcomes.OBSERVATION_WINDOW
+    initial_reads = len(reads)
+    _advance(monkeypatch, deadline)
+    binding = outcomes._binding
+
+    async def interrupted_lookup(session, receipt_id, *, writing=False):
+        if not writing:
+            raise RuntimeError("temporary lookup failure")
+        return await binding(session, receipt_id, writing=writing)
+
+    async def interrupted_write(*args, **kwargs):
+        raise RuntimeError("temporary recording failure")
+
+    async def unverifiable(*args, **kwargs):
+        if failure == "invalid":
+            raise outcomes.OutcomeError("outcome_integrity_invalid")
+        return None
+
+    with monkeypatch.context() as patch:
+        if failure == "binding":
+            patch.setattr(outcomes, "_binding", interrupted_lookup)
+        else:
+            patch.setattr(outcomes, "_record", interrupted_write)
+        verified = failure in ("binding", "record")
+        if not verified:
+            patch.setattr(outcomes, "_find", unverifiable)
+        assert await outcomes.reconcile_outcomes() == int(verified)
+    attempt = await _attempt(case)
+    assert attempt.reconcile_status == (
+        "confirmed_success" if verified else "operator_review"
+    )
+    assert attempt.reconcile_lease_owner is None
+    assert attempt.reconcile_next_probe_at is None
+    assert len(reads) == initial_reads
+    assert await outcomes.get_outcome(receipt.receipt_id) == first
+    assert await outcomes.reconcile_outcomes() == 0
+
+
+@pytest.mark.parametrize("at_cutoff", [False, True])
+async def test_failed_contradiction_write_cannot_hide_behind_prior_success(
+    clean_database, case, monkeypatch, at_cutoff
+):
+    monkeypatch.setattr(get_settings(), "OUTCOME_RECHECK_SUCCESSES", True)
+    refunds = [_refund(case)]
+    _install_stripe_observer(case, refunds)
+    assert await outcomes.reconcile_outcomes() == 1
+    receipt = case["row"].receipt
+    first = await outcomes.get_outcome(receipt.receipt_id)
+    refunds.append({**refunds[0], "id": "re_" + uuid4().hex})
+    deadline = receipt.created_at + outcomes.OBSERVATION_WINDOW
+    _advance(monkeypatch, deadline - timedelta(seconds=1))
+    writes = []
+
+    async def fail_append(session, binding, fields, trust, outcome, *args, **kwargs):
+        writes.append((trust, outcome))
+        if at_cutoff:
+            _advance(monkeypatch, deadline)
+        raise RuntimeError("lost write")
+
+    monkeypatch.setattr(outcomes, "_append", fail_append)
+    assert await outcomes.reconcile_outcomes() == 0
+    assert writes == [("provider_readback", "confirmed_effect_mismatch")]
+    assert (await _attempt(case)).reconcile_status == "operator_review"
+    assert await outcomes.get_outcome(receipt.receipt_id) == first
+    _advance(monkeypatch, deadline)
+    assert await outcomes.reconcile_outcomes() == 0
+
+
+async def test_cutoff_fallback_cannot_close_a_successor_lease(
+    clean_database, case, monkeypatch
+):
+    monkeypatch.setattr(get_settings(), "OUTCOME_RECHECK_SUCCESSES", True)
+    _install_stripe_observer(case, [_refund(case)])
+    assert await outcomes.reconcile_outcomes() == 1
+    receipt = case["row"].receipt
+    first = await outcomes.get_outcome(receipt.receipt_id)
+    deadline = receipt.created_at + outcomes.OBSERVATION_WINDOW
+    _advance(monkeypatch, deadline)
+    successor = uuid4().hex
+
+    async def interrupted_write(*args, lease, **kwargs):
+        async with get_session_factory()() as session, session.begin():
+            attempt = await session.get(outcomes.Attempt, receipt.dispatch_attempt_id)
+            assert attempt.reconcile_lease_owner == lease
+            attempt.reconcile_lease_owner = successor
+            attempt.reconcile_lease_expires_at = deadline + timedelta(minutes=2)
+        raise RuntimeError("temporary write failure after lease handoff")
+
+    monkeypatch.setattr(outcomes, "_record", interrupted_write)
+    assert await outcomes.reconcile_outcomes() == 0
+    attempt = await _attempt(case)
+    assert attempt.reconcile_lease_owner == successor
+    assert attempt.reconcile_status == "rechecking"
+    assert await outcomes.get_outcome(receipt.receipt_id) == first

@@ -602,6 +602,30 @@ def _due(now: datetime) -> tuple[Any, ...]:
     )
 
 
+async def _expired_recheck_status(
+    session: AsyncSession, receipt_id: str, attempt_id: str, lease: str
+) -> str:
+    """Close from authenticated evidence, never from the queue state alone."""
+    try:
+        binding = await _binding(session, receipt_id, writing=True)
+        attempt = binding.attempt
+        if attempt.attempt_id != attempt_id or attempt.reconcile_lease_owner != lease:
+            raise OutcomeError("outcome_lease_lost")
+        latest = await _find(session, binding)
+    except OutcomeError as exc:
+        if exc.reason == "outcome_lease_lost":
+            raise
+        return "operator_review"
+    if (
+        attempt.reconcile_status == "rechecking"
+        and latest is not None
+        and latest.observation_trust == "provider_readback"
+        and latest.outcome == "confirmed_success"
+    ):
+        return "confirmed_success"
+    return "operator_review"
+
+
 async def _probe(receipt_id: str, attempt_id: str, created_at: datetime) -> bool:
     now = utc_now()
     lease = uuid.uuid4().hex
@@ -622,8 +646,10 @@ async def _probe(receipt_id: str, attempt_id: str, created_at: datetime) -> bool
         if claimed is None:
             return False
         probe_count, prior_status = claimed
+    fields = None
     try:
-        await _observe(receipt_id, attempt_id, lease)
+        fields = await _observe(receipt_id, attempt_id, lease)
+        await _record(receipt_id, fields, lease=lease)
     except Exception as exc:
         if isinstance(exc, OutcomeError) and exc.reason == "outcome_lease_lost":
             raise
@@ -638,12 +664,26 @@ async def _probe(receipt_id: str, attempt_id: str, created_at: datetime) -> bool
         }
         now = utc_now()
         deadline = created_at + OBSERVATION_WINDOW
-        status = "observing"
-        if invalid or now >= deadline:
-            status = "operator_review"
-        elif prior_status == "rechecking":
-            status = "rechecking"
+        rechecking = prior_status == "rechecking"
+        # A timely contradiction can be lost if the revision write rolls
+        # back. A later empty read must not silently close that case.
+        unrecorded_mismatch = (
+            rechecking
+            and fields is not None
+            and fields.verdict == "FAIL"
+            and to_naive_utc(datetime.fromisoformat(fields.observed_at)) < deadline
+        )
         async with get_session_factory()() as session, session.begin():
+            if invalid or unrecorded_mismatch:
+                status = "operator_review"
+            elif now < deadline:
+                status = "rechecking" if rechecking else "observing"
+            elif rechecking:
+                status = await _expired_recheck_status(
+                    session, receipt_id, attempt_id, lease
+                )
+            else:
+                status = "operator_review"
             await _schedule(
                 session,
                 attempt_id,
@@ -653,11 +693,17 @@ async def _probe(receipt_id: str, attempt_id: str, created_at: datetime) -> bool
                 now=now,
                 deadline=deadline,
             )
-        raise
+        if status != "confirmed_success":
+            raise
+        logger.warning(
+            "outcome_recheck_expired receipt_id=%s error=%s",
+            receipt_id,
+            type(exc).__name__,
+        )
     return True
 
 
-async def _observe(receipt_id: str, attempt_id: str, lease: str) -> None:
+async def _observe(receipt_id: str, attempt_id: str, lease: str) -> ObservationFields:
     async with get_session_factory()() as session:
         binding = await _binding(session, receipt_id)
     if (
@@ -688,23 +734,9 @@ async def _observe(receipt_id: str, attempt_id: str, lease: str) -> None:
             )
         except (TimeoutError, ValueError):
             pass
-        except Exception as exc:
-            # A failed last read must not send an already confirmed effect
-            # to manual review. Use the normal no-evidence path, which checks
-            # the signed head and lease again before closing the schedule.
-            if (
-                binding.attempt.reconcile_status != "rechecking"
-                or utc_now() < binding.deadline
-            ):
-                raise
-            logger.warning(
-                "outcome_recheck_expired receipt_id=%s error=%s",
-                receipt_id,
-                type(exc).__name__,
-            )
     if not result or result.observation_source != _SOURCES[binding.contract]:
         result = adapters.Observation("NO_EVIDENCE", "unavailable", None, None, [])
-    fields = ObservationFields.model_validate(
+    return ObservationFields.model_validate(
         {
             **binding.identity(),
             "observed_at": utc_now().replace(tzinfo=timezone.utc).isoformat(),
@@ -715,7 +747,6 @@ async def _observe(receipt_id: str, attempt_id: str, lease: str) -> None:
             "observed_effect_digest": result.observed_effect_digest,
         }
     )
-    await _record(receipt_id, fields, lease=lease)
 
 
 async def reconcile_outcomes(*, limit: int = 100) -> int:

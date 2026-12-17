@@ -424,10 +424,13 @@ from `POST /v1/permits` and send its ID and a request key.
 Only the automatic permit path can derive a retry key. If you omit the
 key on this path, identical writes from the same caller can share one
 receipt during a [short retry window](failure-semantics.md#what-counts-as-a-key).
-The same write can run and charge again after that window. Supply a key for
-read-only tools, calls requiring human approval, or when the retry window
-is disabled. `tests/test_minimal_path_e2e.py` exercises the opted-in path
-and a keyed retry with the official Python SDK client.
+After that window the gateway can mint a new permit. The upstream
+duplicate guard only compares requests on the same permit, so the same
+write can run and charge again. Save and reuse your own key if you might
+retry later. Supply a key for read-only tools, calls requiring human
+approval, or when the retry window is disabled.
+`tests/test_minimal_path_e2e.py` exercises the opted-in path and a keyed
+retry with the official Python SDK client.
 
 ## 11. Call the demo tenant with curl (optional)
 

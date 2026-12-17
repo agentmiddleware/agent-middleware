@@ -37,6 +37,11 @@ runs the checks the default SQLite suite skips: `TestPostgresTrustLoop`
 with `TEST_POSTGRES_URL` (asyncpg driver proof) and
 `test_rapid_fire_invokes_all_accounted` with `DATABASE_URL` and
 `RUN_POSTGRES_CONCURRENCY_TESTS=1` (concurrent-invoke accounting proof).
+It also runs `test_refund_reconciliation_unsigned.py` and
+`test_unsigned_pending_refund_followups.py` against a separate migrated
+database. Those suites exercise signing failures, ownership races and
+refund recovery with PostgreSQL row locks. Both pytest-asyncio loop scopes
+use the session so asyncpg connections stay on the loop that opened them.
 The job sets `CI_STRICT=1` and its final step fails if any proof logged a
 skip. `postgres-concurrency` is the row-lock job
 (`RUN_POSTGRES_CONCURRENCY_TESTS=1`). Neither job is the multi-process

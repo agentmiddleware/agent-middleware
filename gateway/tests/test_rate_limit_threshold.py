@@ -1240,6 +1240,14 @@ def _worker(monkeypatch, shared: _SharedRedis) -> RateLimitMiddleware:
 async def test_the_ceiling_is_deployment_wide_across_workers_with_shared_counters(
     monkeypatch,
 ) -> None:
+    from types import SimpleNamespace
+
+    from app.core import rate_limiter
+
+    # Redis counters use fixed windows. Keep the burst in one window even
+    # if the test crosses a real minute boundary. Only the limiter sees this clock.
+    now = 59.5
+    monkeypatch.setattr(rate_limiter, "time", SimpleNamespace(time=lambda: now))
     shared = _SharedRedis()
     worker_a = _worker(monkeypatch, shared)
     worker_b = _worker(monkeypatch, shared)
@@ -1256,6 +1264,16 @@ async def test_the_ceiling_is_deployment_wide_across_workers_with_shared_counter
         worker_a, "/v1/wallets", key="one-more-unknown-key", client="198.51.100.77"
     )
     assert response.status_code == 429
+    assert response.headers["X-RateLimit-Limit"] == str(_DEPLOYMENT_CEILING)
+    assert response.headers["Retry-After"] == "1"
+
+    # At the boundary, the other worker should reach authentication again.
+    now = 60.0
+    response = await _send(
+        worker_b, "/v1/wallets", key="one-more-unknown-key", client="198.51.100.77"
+    )
+    assert response.status_code == 403
+    assert response.json()["detail"]["error"] == "invalid_api_key"
 
 
 @pytest.mark.anyio

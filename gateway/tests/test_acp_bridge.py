@@ -24,6 +24,7 @@ from typing import Any
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from app.core.config import get_settings
 from app.main import app
 from app.schemas.acp import ACPCheckoutRequest
 from app.services.acp_bridge import (
@@ -48,6 +49,14 @@ from tests.test_trust_helpers import provision_agent_wallet
 # A recognizable sentinel: every leak assertion scans persisted artifacts for
 # this exact string.
 SPT_TOKEN = "spt_test_secret_token_do_not_leak"
+
+
+@pytest.fixture(autouse=True)
+def _configured_stub_payments(monkeypatch):
+    # All payment calls in this module are stubbed. Exercise the same
+    # configuration gate as a worker initialized with a Stripe key.
+    monkeypatch.setattr(get_settings(), "STRIPE_SECRET_KEY", "offline-acp")
+    monkeypatch.setattr("app.services.stripe_integration.stripe.api_key", "offline-acp")
 
 
 @pytest.fixture
@@ -865,6 +874,51 @@ async def test_acp_rechecks_funding_after_signer_bootstrap(
     assert bootstrapped
     assert spt_stub == []
     assert (await get_permit_service().list_permits(wallet_id=wallet_id))[1] == 0
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("configured", "active"),
+    [("", ""), (" ", " "), ("offline-acp", None), ("", "offline-acp")],
+)
+async def test_acp_missing_payment_configuration_is_retryable_before_mint(
+    client, spt_stub, clean_database, monkeypatch, configured, active
+):
+    ctx = await provision_agent_wallet(client)
+    wallet_id = ctx["agent_wallet_id"]
+    body = checkout_body("intent-configuration")
+
+    async def post():
+        return await client.post(
+            checkout_url(ctx), json=body, headers=ctx["agent_headers"]
+        )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(get_settings(), "STRIPE_SECRET_KEY", configured)
+        patch.setattr("app.services.stripe_integration.stripe.api_key", active)
+        refused = await post()
+    assert refused.status_code == 503
+    assert refused.json()["detail"]["error"] == "payments_not_configured"
+    assert not spt_stub
+    assert (await get_permit_service().list_permits(wallet_id=wallet_id))[1] == 0
+    for endpoint in (ACP_CHECKOUT_ENDPOINT, ACP_LOST_SETTLEMENT_ENDPOINT):
+        assert (
+            await get_idempotency_service().get_record(
+                wallet_id=wallet_id,
+                endpoint=endpoint,
+                idempotency_key=body["intent_id"],
+            )
+            is None
+        )
+
+    settled = await post()
+    assert settled.status_code == 201
+    # Reading the stored result needs no provider credentials.
+    monkeypatch.setattr(get_settings(), "STRIPE_SECRET_KEY", "")
+    monkeypatch.setattr("app.services.stripe_integration.stripe.api_key", None)
+    replay = await post()
+    assert replay.status_code == 201 and replay.json() == settled.json()
+    assert len(spt_stub) == 1
 
 
 @pytest.mark.anyio

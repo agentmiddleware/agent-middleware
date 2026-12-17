@@ -531,6 +531,16 @@ class ACPCommerceAdapter:
             except ValueError as exc:
                 raise ACPBridgeError("acp_intent_conflict") from exc
 
+        # A stored replay needs no credentials. A new checkout must have
+        # a configured provider before it mints or reserves a permit.
+        if not get_stripe_integration().checkout_configured():
+            await self._abandon_intent(
+                agent_wallet_id=agent_wallet_id,
+                intent_id=request.intent_id,
+                record_id=begun.record_id,
+            )
+            raise ACPBridgeError("payments_not_configured")
+
         # 3. Translate to PermitV2 bounds and mint the single-use permit.
         try:
             permit = await get_permit_service().create_permit(

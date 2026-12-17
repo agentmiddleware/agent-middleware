@@ -219,6 +219,11 @@ allowlist at the schema boundary. The intent id is scoped to the agent wallet.
 The order id is bound into the tamper-evident audit chain and the signed
 receipt carries `ledger_entry_id = None`.
 
+**Payment configuration.** A worker without a configured Stripe key
+returns `503 payments_not_configured` before issuing a new permit.
+Restore the configuration and retry the original intent. An existing
+checkout result remains available without provider credentials.
+
 **ACP recovery.** A reservation and its permission to send the payment
 commit together. If a worker stops before that transaction commits, a
 same-request retry after 300 seconds can replace the preparing owner. The
@@ -232,8 +237,8 @@ another Stripe create, even after the provider forgets its idempotency key.
 **Confirmed cancellation.** For a matching amount and currency, AMW
 attempts to cancel a PaymentIntent in `requires_action`,
 `requires_confirmation` or `requires_payment_method` even when the initial
-response omits `amount_received`. A nonzero or malformed value requires
-review. AMW also attempts to save the provider id on the dispatch marker
+response omits `amount_received` or reports null. A nonzero or malformed
+value requires review. AMW also attempts to save the provider id on the dispatch marker
 before cancellation. This reference alone cannot prove settlement.
 
 When Stripe confirms the same PaymentIntent was canceled with the
@@ -246,8 +251,10 @@ retains the owner for review.
 
 **Operator review.** On `409 acp_intent_in_progress`, preserve the original
 wallet and intent id. After 300 seconds, unresolved records count toward
-`idempotency_records_needing_review`. Inspect the wallet's ACP idempotency
-record and the audit events for the order. While a dispatched record lacks
+`idempotency_records_needing_review`. For every unresolved checkout, inspect
+the wallet's ACP owner record, its independent marker and the order's audit
+events. Even when the owner exists, the marker may hold the only copy of
+the PaymentIntent id. While a dispatched record lacks
 a response, `response_reference` holds the permit id. The record's
 `ledger_entry_id`, when present, holds the Stripe PaymentIntent id.
 Compare Stripe's read-only evidence with the recorded wallet-scoped
@@ -263,14 +270,15 @@ marker and its matching owner count as one unresolved payment. Finalizing
 a signed receipt or confirming cancellation removes the marker in the same
 transaction that commits the terminal response.
 
+Read the marker's `ledger_entry_id` for the Stripe PaymentIntent id and
+compare it with the owner and audit evidence. If the charge checkpoint
+fails, AMW attempts to record that id separately, even when audit signing
+fails. An empty value does not establish a payment outcome. Keep the
+reservation held and verify the payment with Stripe. The marker also
+retains the original request hash and permit id without storing the token.
 If the owner disappears, preserve the marker for manual reconciliation.
 A new checkout cannot start, and even a competing preparer that began
-earlier cannot dispatch. The marker retains the original request hash
-and permit id without storing the payment token. Inspect its
-`ledger_entry_id` for the Stripe PaymentIntent id. If the charge checkpoint
-fails, AMW attempts to record that id separately, even when audit signing
-fails. An empty value leaves the payment outcome unknown. Keep the
-reservation held and verify the payment with Stripe.
+earlier cannot dispatch.
 
 **Read-only reconciliation for a missing owner.** A linked receipt prevents
 deletion of its owner through the receipt foreign key. If the receipt and
@@ -296,10 +304,32 @@ If the owner is missing, use the marker as evidence of a possible payment.
    a repeat purchase with that intent even after review. It cannot authorize
    a new charge, a refund, a replacement receipt or a budget release.
 
-Keep ACP disabled while replacing older workers. Drain them before
-enabling the new checkout path. Older versions can reissue stale payments
-and cannot recognize the dispatch claim. Unmarked legacy records without
-a signed receipt require manual review.
+**Rollout and rollback.** Disable ACP and drain all old checkout and
+background cleanup workers before enabling the new checkout path. An
+older budget reconciler can erase a pending reservation even while the
+checkout route is disabled. Unmarked legacy records without a signed
+receipt require manual review.
+
+After the new workers accept payments, keep the new dispatch and budget
+reconciliation logic together. If a rollback is needed, stop checkout
+traffic and drain in-flight requests. Keep old processes off the shared
+database, including jobs that run permit or idempotency cleanup. Check
+for unresolved payments with this read-only query:
+
+```sql
+SELECT endpoint, count(*) AS pending
+FROM idempotency_records
+WHERE endpoint = '/internal/acp/charge-owner-lost'
+   OR (endpoint = '/v1/billing/acp/checkout' AND response_json IS NULL)
+GROUP BY endpoint;
+```
+
+The counts can include two records for one payment. Investigate every
+row before resuming service. Do not delete markers or restore an older
+database snapshot to clear them. Use a forward fix or a rollback build
+that retains dispatch guards, signed replay checks and the guarded
+budget reconciler. A zero count alone cannot make older checkout code
+safe to re-enable.
 
 Against the checklist above, read the two surfaces this way:
 

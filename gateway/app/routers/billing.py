@@ -1381,6 +1381,9 @@ async def transfer_wallets(
                 "same intent is still being processed"
             ),
         },
+        status.HTTP_503_SERVICE_UNAVAILABLE: {
+            "description": "Checkout payments are not configured on this worker",
+        },
     },
 )
 async def acp_checkout(
@@ -1445,14 +1448,12 @@ async def acp_checkout(
                 "client_total": request.client_total,
             },
         )
-        # Conflict/retry conditions are 409, not 400: the request itself is
-        # well-formed, the intent id is just contended or already bound to a
-        # different body.
-        status_code = (
-            status.HTTP_409_CONFLICT
-            if exc.reason in {"acp_intent_conflict", "acp_intent_in_progress"}
-            else status.HTTP_400_BAD_REQUEST
-        )
+        if exc.reason == "payments_not_configured":
+            status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+        elif exc.reason in {"acp_intent_conflict", "acp_intent_in_progress"}:
+            status_code = status.HTTP_409_CONFLICT
+        else:
+            status_code = status.HTTP_400_BAD_REQUEST
         raise HTTPException(
             status_code=status_code,
             detail={"error": exc.reason, "message": str(exc)},

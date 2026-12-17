@@ -432,6 +432,50 @@ async def test_pending_then_approved_full_loop(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("wait_on_create", [False, True], ids=["poll", "wait"])
+async def test_only_the_requested_sentinel_action_can_authorize_invoke(
+    client, clean_database, registered_tool, fresh_service, monkeypatch, wait_on_create
+):
+    settings = _sentinel_env(monkeypatch, simulated=False)
+    fake = FakeSentinel(status="approved")
+    monkeypatch.setattr(fresh_service, "_sentinel", lambda: fake)
+    provisioned = await provision_agent_wallet(client)
+    permit = await _approval_permit(client, provisioned, idem_key="approval-binding")
+    body = _invoke_body(provisioned, permit, "approval-invoke")
+
+    async def invoke():
+        response = await client.post(
+            "/mcp/messages", json=body, headers=provisioned["agent_headers"]
+        )
+        return response.json()
+
+    if wait_on_create:
+        monkeypatch.setattr(settings, "SENTINEL_WAIT_SECONDS", 2.0)
+    else:
+        assert (await invoke())["error"]["message"] == "human_approval_pending"
+
+    # A stale or misrouted decision belongs to another approval, even when
+    # the original provider request itself was successful.
+    async def other_decision(action_id):
+        return {"action_id": "act_other", "status": "approved"}
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fake, "get_approval", other_decision)
+        result = await invoke()
+    assert result["error"]["message"] == (
+        "human_approval_pending" if wait_on_create else "human_approval_unavailable"
+    )
+    assert registered_tool["count"] == 0
+    assert await _ledger_debits(client, provisioned["agent_wallet_id"]) == 0
+
+    # Keep the original pending action for an ordinary same-key retry.
+    assert (await invoke())["result"]["receipt"]["outcome"] == "success"
+    assert len(fake.created) == 1
+    assert registered_tool["count"] == 1
+    assert await _ledger_debits(client, provisioned["agent_wallet_id"]) == 1
+
+
+@pytest.mark.anyio
 async def test_rejected_approval_is_terminal_and_replays(
     client, clean_database, registered_tool, fresh_service, monkeypatch
 ):
@@ -933,6 +977,72 @@ async def test_non_json_sentinel_response_is_retryable_not_stranded(
         "/mcp/messages", json=body, headers=provisioned["agent_headers"]
     )
     assert ok.json()["result"]["receipt"]["outcome"] == "success"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "wire",
+    [
+        '{"action_id":"act_other","action_id":"act_test","status":"approved"}',
+        '{"action_id":"act_test","status":"rejected","status":"approved"}',
+        '{"action_id":"act_test","decision":"rejected","decision":"approved"}',
+        '{"action_id":"act_test","id":"act_other","status":"approved"}',
+        '{"action_id":"act_test","status":"approved","decision":"rejected"}',
+        '{"action_id":"act_test","status":"approved","decision":false}',
+    ],
+    ids=[
+        "duplicate-action",
+        "duplicate-status",
+        "duplicate-decision",
+        "conflicting-action",
+        "conflicting-decision",
+        "malformed-decision",
+    ],
+)
+async def test_ambiguous_sentinel_response_never_spends_approval(
+    client, clean_database, registered_tool, fresh_service, monkeypatch, wire
+):
+    import httpx
+
+    _sentinel_env(monkeypatch, simulated=False)
+    payloads = iter(
+        [
+            '{"action_id":"act_test","status":"pending","decision":null}',
+            wire,
+            '{"id":"act_test","status":"pending","decision":"  "}',
+            '{"id":"act_test","decision":"approved"}',
+        ]
+    )
+    remote = human_approval_module.SentinelClient(
+        "https://sentinel.test", "sk_test_" + "0" * 64
+    )
+    async with AsyncClient(
+        base_url="https://sentinel.test",
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, text=next(payloads))
+        ),
+    ) as transport:
+        remote._client = transport
+        monkeypatch.setattr(fresh_service, "_sentinel", lambda: remote)
+        agent = await provision_agent_wallet(client)
+        permit = await _approval_permit(client, agent, idem_key="wire-permit")
+        body = _invoke_body(agent, permit, "wire-approval")
+
+        async def invoke():
+            response = await client.post(
+                "/mcp/messages", json=body, headers=agent["agent_headers"]
+            )
+            return response.json()
+
+        initial = (await invoke())["error"]
+        assert initial["message"] == "human_approval_pending"
+        assert (await invoke())["error"]["message"] == "human_approval_unavailable"
+        assert (await invoke())["error"]["message"] == "human_approval_pending"
+        assert registered_tool["count"] == 0
+        assert await _ledger_debits(client, agent["agent_wallet_id"]) == 0
+        receipt = (await invoke())["result"]["receipt"]
+        assert receipt["approval_id"] == initial["data"]["approval_id"]
+        assert registered_tool["count"] == 1
 
 
 @pytest.mark.anyio

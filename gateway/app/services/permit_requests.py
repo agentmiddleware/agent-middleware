@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import uuid
 from datetime import timedelta
 from decimal import Decimal
@@ -73,7 +74,9 @@ from app.services.human_approval import (
     HumanApprovalUnavailableError,
     SentinelClient,
     human_approval_available,
+    sentinel_action_id,
     sentinel_client_from_settings,
+    sentinel_decision,
 )
 from app.services.permits import PermitError, get_permit_service
 from app.services.signing_keys import sha256_hex
@@ -158,6 +161,26 @@ def permit_request_hash(
             "justification": justification,
         }
     )
+
+
+def _bind_subject_key(terms_hash: str, subject_key_id: str | None) -> str:
+    """Bind the credential that will receive authority, including an explicit null."""
+    return sha256_hex({"terms_hash": terms_hash, "subject_key_id": subject_key_id})
+
+
+def _matches_request(
+    model: PermitRequestModel, terms_hash: str, subject_key_id: str | None
+) -> bool:
+    # Only the original request ID format used an unbound terms hash. Do
+    # not fall back to that encoding for a new row with a mismatched key.
+    if model.subject_key_id != subject_key_id:
+        return False
+    expected = (
+        terms_hash
+        if re.fullmatch(r"preq-[a-f0-9]{16}", model.request_id)
+        else _bind_subject_key(terms_hash, subject_key_id)
+    )
+    return model.original_request_hash == model.request_hash == expected
 
 
 def sentinel_request_key(
@@ -348,7 +371,7 @@ class PermitRequestService:
         if "billing:charge" not in effective_scopes:
             effective_scopes = [*effective_scopes, "billing:charge"]
 
-        req_hash = permit_request_hash(
+        terms_hash = permit_request_hash(
             issuer_wallet_id=issuer_wallet_id,
             subject_wallet_id=subject_wallet_id,
             allowed_tools=allowed_tools,
@@ -359,10 +382,11 @@ class PermitRequestService:
             justification=justification,
         )
 
+        req_hash = _bind_subject_key(terms_hash, subject_key_id)
         existing = await self._load_by_idempotency(subject_wallet_id, idempotency_key)
         if existing is not None:
             # Same key, different ask: the human reviewed the first one.
-            if existing.request_hash != req_hash:
+            if not _matches_request(existing, terms_hash, subject_key_id):
                 raise PermitRequestConflictError()
             return await self._resume_matching(existing)
 
@@ -381,7 +405,7 @@ class PermitRequestService:
             raise PermitRequestError("max_credits_not_storable")
 
         model = PermitRequestModel(
-            request_id=f"preq-{uuid.uuid4().hex[:16]}",
+            request_id=f"preq-v2-{uuid.uuid4().hex[:16]}",
             issuer_wallet_id=issuer_wallet_id,
             subject_wallet_id=subject_wallet_id,
             subject_key_id=subject_key_id,
@@ -409,7 +433,7 @@ class PermitRequestService:
             model.decided_at = now
             stored, created = await self._persist_new(model)
             # A racing insert with different terms must not decide the winner.
-            if stored.request_hash != req_hash:
+            if not _matches_request(stored, terms_hash, subject_key_id):
                 raise PermitRequestConflictError()
             if not created:
                 return await self.advance(stored)
@@ -419,7 +443,7 @@ class PermitRequestService:
         # both call Sentinel, and the loser of the insert returns the winner's
         # row without comparing terms.
         stored, created = await self._persist_new(model)
-        if stored.request_hash != req_hash:
+        if not _matches_request(stored, terms_hash, subject_key_id):
             raise PermitRequestConflictError()
         if not created:
             return await self._resume_matching(stored)
@@ -434,6 +458,7 @@ class PermitRequestService:
                 arguments={
                     "request_id": model.request_id,
                     "agent_wallet_id": model.subject_wallet_id,
+                    "subject_key_id": model.subject_key_id,
                     "issuer_wallet_id": model.issuer_wallet_id,
                     "allowed_tools": json.loads(model.allowed_tools_json),
                     "scopes": json.loads(model.scopes_json),
@@ -467,11 +492,11 @@ class PermitRequestService:
         except httpx.HTTPError as exc:
             raise HumanApprovalUnavailableError() from exc
 
-        action_id = payload.get("action_id") or payload.get("id")
-        if not action_id:
+        try:
+            model.sentinel_action_id = sentinel_action_id(payload)
+        except HumanApprovalUnavailableError:
             logger.error("sentinel_permit_request_malformed: keys=%s", sorted(payload))
-            raise HumanApprovalUnavailableError()
-        model.sentinel_action_id = str(action_id)
+            raise
         url = payload.get("approval_url") or payload.get("url")
         if isinstance(url, str):
             # The link is rendered as the approver's primary action, so the
@@ -562,7 +587,7 @@ class PermitRequestService:
                 model, REQUEST_STATUS_EXPIRED, reason="approval_window_elapsed"
             )
 
-        decision = payload.get("status") or payload.get("decision") or ""
+        decision = sentinel_decision(payload, model.sentinel_action_id)
         if decision not in {REQUEST_STATUS_APPROVED, REQUEST_STATUS_REJECTED}:
             return model
 
@@ -733,7 +758,7 @@ class PermitRequestService:
             requires_human_approval=model.requires_human_approval,
             justification=model.justification,
         )
-        if verified_hash != model.request_hash:
+        if not _matches_request(model, verified_hash, model.subject_key_id):
             logger.error(
                 "permit_request_terms_tampered request_id=%s stored_hash=%s computed_hash=%s",
                 model.request_id,
@@ -927,6 +952,7 @@ def card_view(model: PermitRequestModel) -> ApprovalCardView:
     return ApprovalCardView(
         request_id=model.request_id,
         subject_wallet_id=model.subject_wallet_id,
+        subject_key_id=model.subject_key_id,
         issuer_wallet_id=model.issuer_wallet_id,
         allowed_tools=json.loads(model.allowed_tools_json),
         scopes=json.loads(model.scopes_json),

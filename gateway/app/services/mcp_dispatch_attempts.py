@@ -81,8 +81,10 @@ def assert_stored_intent_id_matches(
 
     No dispatch attempt is not a conflict: cross-key adopt-without-attempt and
     stored effect-free denials complete the idempotency key without creating
-    an attempt. The request fingerprint already binds intent_id for those
-    replays.
+    an attempt. Governed MCP request fingerprints include intent_id for those
+    replays. Action owners hash without intent_id, but effect-free action
+    denials abandon the owner instead of storing a no-attempt terminal
+    response, and a successful action always leaves an attempt for this check.
     """
     if attempt is None:
         return

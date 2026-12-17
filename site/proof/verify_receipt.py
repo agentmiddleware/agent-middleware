@@ -229,7 +229,7 @@ def _verify_p256_signature(
         from cryptography.hazmat.primitives import hashes, serialization
         from cryptography.hazmat.primitives.asymmetric import ec
         from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
-    except ImportError as exc:  # pragma: no cover - depends on install extras
+    except ImportError as exc:
         raise ValueError(
             "P-256 verification requires the 'cryptography' package. "
             "Install it with: pip install cryptography"

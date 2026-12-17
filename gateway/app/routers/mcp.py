@@ -75,7 +75,7 @@ from ..services.billing_engine import (
     LedgerWriteContendedError,
 )
 from ..services.ownership import CallerIdentity
-from ..services.intents import verify_intent, IntentError
+from ..services.intents import verify_intent, IntentError, VerifiedIntent
 from ..services.operation_binding import (
     OperationBindingError,
     operation_projection,
@@ -1855,39 +1855,19 @@ async def _deny_tool_outside_permit(
     raise ToolPermissionDenied(reason, receipt=receipt_payload, details=details)
 
 
-async def _execute_registered_tool_inner(
+async def _check_invocation_admission(
     *,
+    auth: AuthContext,
+    wallet_id: str,
     tool_name: str,
     arguments: dict[str, Any],
-    wallet_id: str | None,
-    auth: AuthContext,
-    money: AgentMoney,
-    transport: str,
-    endpoint: str,
+    permit_id: str | None,
+    intent_header: str | None,
     request_id: str | None,
-    permit_id: str | None = None,
-    quote_id: str | None = None,
-    idempotency_key: str | None = None,
-    intent_id: str | None = None,
-    intent_header: str | None = None,
-    request_payload: dict[str, Any] | None = None,
-    owned_record: dict[str, Any] | None = None,
-) -> dict:
-    if not tool_name:
-        raise _InvocationValueError("Missing tool name")
-    if not wallet_id:
-        raise _InvocationValueError("Missing wallet_id in mcpContext")
-
-    effective_request_payload: dict[str, Any] = {
-        "tool_name": tool_name,
-        "arguments": arguments,
-        "wallet_id": wallet_id,
-        "permit_id": permit_id,
-    }
-    audit_context = invocation_audit.get()
-    if audit_context:
-        audit_context.request_hash = sha256_hex(effective_request_payload)
-
+    endpoint: str,
+    transport: str,
+) -> tuple[PolicyDecision, VerifiedIntent | None]:
+    """Verify the caller and supplied intent before accessing a replay."""
     # Authorize wallet ownership BEFORE the idempotency store is touched. The
     # idempotency lookup key is (wallet_id, endpoint, key) with wallet_id taken
     # from the request body, so running idem.begin() first let an unauthorized
@@ -1959,6 +1939,53 @@ async def _execute_registered_tool_inner(
             },
         )
         raise OriginDenied(exc.reason) from exc
+    return tenant_decision, verified_intent
+
+
+async def _execute_registered_tool_inner(
+    *,
+    tool_name: str,
+    arguments: dict[str, Any],
+    wallet_id: str | None,
+    auth: AuthContext,
+    money: AgentMoney,
+    transport: str,
+    endpoint: str,
+    request_id: str | None,
+    permit_id: str | None = None,
+    quote_id: str | None = None,
+    idempotency_key: str | None = None,
+    intent_id: str | None = None,
+    intent_header: str | None = None,
+    request_payload: dict[str, Any] | None = None,
+    owned_record: dict[str, Any] | None = None,
+) -> dict:
+    if not tool_name:
+        raise _InvocationValueError("Missing tool name")
+    if not wallet_id:
+        raise _InvocationValueError("Missing wallet_id in mcpContext")
+
+    effective_request_payload: dict[str, Any] = {
+        "tool_name": tool_name,
+        "arguments": arguments,
+        "wallet_id": wallet_id,
+        "permit_id": permit_id,
+    }
+    audit_context = invocation_audit.get()
+    if audit_context:
+        audit_context.request_hash = sha256_hex(effective_request_payload)
+
+    tenant_decision, verified_intent = await _check_invocation_admission(
+        auth=auth,
+        wallet_id=wallet_id,
+        tool_name=tool_name,
+        arguments=arguments,
+        permit_id=permit_id,
+        intent_header=intent_header,
+        request_id=request_id,
+        endpoint=endpoint,
+        transport=transport,
+    )
 
     governed_call = bool(permit_id) or (
         settings.TRUST_MODE_ENABLED and not settings.ALLOW_LEGACY_UNPERMITTED_MCP

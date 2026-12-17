@@ -1016,7 +1016,7 @@ async def _governed_tools_call(
         logger.error("mcp_tool_execution_failed surface=/mcp request_id=%s", request_id)
         raise _mcp_error(TOOL_FAILURE_JSONRPC_CODE, "tool_execution_failed") from e
     except PermissionError as e:
-        raise _mcp_error(-32003, str(e)) from e
+        raise _mcp_error(-32003, _public_jsonrpc_message(e, code=-32003)) from e
     except InvalidIdempotencyKeyError as e:
         raise _mcp_error(-32602, str(e), e.as_error_data()) from e
     except ToolArgumentsInvalid as e:
@@ -1028,7 +1028,7 @@ async def _governed_tools_call(
         if code is None:
             error = _internal_error(e, surface="/mcp", request_id=request_id)
             raise _mcp_error(error["code"], error["message"], error["data"]) from e
-        raise _mcp_error(code, str(e)) from e
+        raise _mcp_error(code, _public_jsonrpc_message(e, code=code)) from e
     except McpError:
         raise
     except Exception as e:

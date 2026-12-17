@@ -1505,8 +1505,13 @@ async def _execute_registered_tool(
                     else {GOVERNED_MCP_IDEMPOTENCY_ENDPOINT, endpoint}
                 ):
                     try:
+                        # A retryable contention here proves no effect. The
+                        # approval stays consumed, but retrying the released key
+                        # can then obtain a signed human_approval_consumed denial.
+                        # An interrupted approval has no such rollback proof.
                         if (
-                            approval is not None
+                            not contended
+                            and approval is not None
                             and not await idem.cancelled_invoke_is_unspent(
                                 wallet_id=wallet_id,
                                 endpoint=record_endpoint,

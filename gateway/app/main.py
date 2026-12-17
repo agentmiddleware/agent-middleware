@@ -309,9 +309,7 @@ async def _cleanup_pass(last_success_utc: dict[str, str | None]) -> None:
                 idle_seconds=_dispatch_idle_seconds(),
                 terminal_idle_seconds=300,
             )
-            uncertainty_count = dispatch_metrics.state_counts.get(
-                "delivery_uncertain", 0
-            )
+            uncertainty_count = dispatch_metrics.unresolved_delivery_count
             if uncertainty_count or dispatch_metrics.reconciliation_backlog:
                 logger.warning(
                     "mcp_dispatch_operator_alert",

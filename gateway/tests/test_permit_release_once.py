@@ -40,6 +40,7 @@ from app.services.mcp_dispatch_reconciliation import (
     get_mcp_dispatch_reconciliation_service,
 )
 from app.services.receipts import ReceiptService
+from app.services.refund_ownership import OperatorRefundOwned
 from app.services.service_registry import get_service_registry
 from tests.test_mcp_upstream_governed import (
     FakeUpstreamExecutor,
@@ -294,6 +295,10 @@ def _fail_refund_once(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(AgentMoney, "refund_charge", failing_once)
 
 
+async def _legacy_refund_worker(*_args: Any, **_kwargs: Any) -> None:
+    """Reproduce the old compensation path to test recovery of existing records."""
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize("order", ["sweep_then_retry", "retry_then_sweep"])
 async def test_lost_refund_ack_releases_reservation_once(
@@ -401,10 +406,21 @@ async def test_reconcile_refunds_after_pending_item_releases_once(
         assert await case.refund_rows(ledger_entry_id) == 0
 
         listed = await case.failed_attempt()
-        with pytest.raises(DispatchAttemptError, match="outcome_conflict"):
+        with pytest.raises(OperatorRefundOwned):
             await get_mcp_dispatch_reconciliation_service()._compensate_returned_error(
                 listed
             )
+        assert await case.refund_rows(ledger_entry_id) == 0
+        assert await case.spent() == MAX_CREDITS
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                "app.services.refund_ownership.require_dispatch_owner",
+                _legacy_refund_worker,
+            )
+            with pytest.raises(DispatchAttemptError, match="outcome_conflict"):
+                await get_mcp_dispatch_reconciliation_service()._compensate_returned_error(
+                    listed
+                )
         attempt = await case.failed_attempt()
         assert attempt.debit_refunded_at is not None
         assert attempt.budget_released_at is None
@@ -462,9 +478,22 @@ async def test_reconcile_missing_late_receipt_releases_once(
             lookup_before_receipt,
         )
         listed = await case.failed_attempt()
-        await get_mcp_dispatch_reconciliation_service()._compensate_returned_error(
-            listed
-        )
+        with pytest.raises(OperatorRefundOwned):
+            await get_mcp_dispatch_reconciliation_service()._compensate_returned_error(
+                listed
+            )
+        assert await case.refund_rows(ledger_entry_id) == 0
+        assert await case.spent() == MAX_CREDITS
+        assert state["hidden"]
+        state["hidden"] = False
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                "app.services.refund_ownership.require_dispatch_owner",
+                _legacy_refund_worker,
+            )
+            await get_mcp_dispatch_reconciliation_service()._compensate_returned_error(
+                listed
+            )
         attempt = await case.failed_attempt()
         assert attempt.budget_released_at is not None
         assert await case.spent() == CALL_COST

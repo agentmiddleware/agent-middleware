@@ -200,6 +200,42 @@ _DISPATCH_RECONCILIATION_IDLE_SECONDS = max(
 )
 
 
+def snapshot_tool_contract(public_tool_id: str) -> tuple[bool | None, str | None]:
+    """Return the operator-declared contract for ``public_tool_id`` at prepare.
+
+    Unknown tools and undeclared fields yield ``(None, None)``. Never invents
+    ``True`` for ``honors_idempotency_key``.
+    """
+    # Late import: service_registry imports action_permits which can import
+    # dispatch helpers during package init.
+    from app.services.service_registry import get_service_registry
+
+    contract = get_service_registry().get_tool_contract(public_tool_id)
+    if contract is None:
+        return None, None
+    return contract.honors_idempotency_key, contract.status_endpoint
+
+
+def effective_duplicate_guard_mode(
+    configured: DuplicateGuardMode,
+    honors_idempotency_key: bool | None,
+) -> DuplicateGuardMode:
+    """Escalate soft duplicate-guard modes when a tool declares it ignores keys.
+
+    When ``honors_idempotency_key`` is ``False``, ``off`` and ``log`` become
+    ``enforce`` for that tool so a completed prior cannot be followed by a
+    second debit under a new key. ``protect_pending`` and ``enforce`` stay as
+    configured. ``None`` (unknown) and ``True`` leave the global mode alone;
+    unknown is never treated as True. See Linear SEL-863.
+    """
+    if honors_idempotency_key is False and configured in (
+        DuplicateGuardMode.OFF,
+        DuplicateGuardMode.LOG,
+    ):
+        return DuplicateGuardMode.ENFORCE
+    return configured
+
+
 async def find_blocking_duplicate(
     session: AsyncSession,
     permit: PermitModel,
@@ -712,6 +748,7 @@ class McpDispatchAttemptService:
                     )
                     return existing
 
+                honors_key, status_endpoint = snapshot_tool_contract(public_tool_id)
                 attempt = McpDispatchAttemptModel(
                     attempt_id=f"dsp-{uuid.uuid4().hex[:16]}",
                     idempotency_record_id=idempotency_record_id,
@@ -725,6 +762,8 @@ class McpDispatchAttemptService:
                     request_hash=request_hash,
                     credits_authorized=credits_authorized,
                     state=DISPATCH_PREPARED,
+                    honors_idempotency_key=honors_key,
+                    status_endpoint=status_endpoint,
                 )
                 session.add(attempt)
                 try:
@@ -973,8 +1012,14 @@ class McpDispatchAttemptService:
                     # Cross-key duplicate detection: check for prior attempts with the
                     # same (permit_id, public_tool_id, request_hash). Filter
                     # unresolved attempts under the permit lock before reserving.
+                    # Snapshot the tool contract once for this prepare so the
+                    # duplicate-guard decision and the durable row agree.
+                    honors_key, status_endpoint = snapshot_tool_contract(public_tool_id)
                     settings = get_settings()
-                    duplicate_mode = settings.MCP_UPSTREAM_DUPLICATE_GUARD
+                    configured_mode = settings.MCP_UPSTREAM_DUPLICATE_GUARD
+                    duplicate_mode = effective_duplicate_guard_mode(
+                        configured_mode, honors_key
+                    )
                     if (
                         duplicate_mode != DuplicateGuardMode.OFF
                         and not permit.allow_identical_repeats
@@ -1084,6 +1129,8 @@ class McpDispatchAttemptService:
                         credits_authorized=credits_authorized,
                         state=DISPATCH_PREPARED,
                         call_slot_reserved=call_slot_reserved,
+                        honors_idempotency_key=honors_key,
+                        status_endpoint=status_endpoint,
                     )
                     try:
                         check_binding(

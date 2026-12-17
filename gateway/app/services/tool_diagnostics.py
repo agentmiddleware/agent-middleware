@@ -84,14 +84,26 @@ def reason_code(message: str | None) -> str | None:
     return _MESSAGES.get(bare, "tool_call_refused")
 
 
-def guard_snapshot(permit: PermitModel | None, *, remote: bool) -> dict[str, Any]:
+def guard_snapshot(
+    permit: PermitModel | None,
+    *,
+    remote: bool,
+    honors_idempotency_key: bool | None = None,
+) -> dict[str, Any]:
+    # Late import: mcp_dispatch_attempts pulls a wide service graph.
+    from app.services.mcp_dispatch_attempts import effective_duplicate_guard_mode
+
     settings = get_settings()
-    configured = DuplicateGuardMode(settings.MCP_UPSTREAM_DUPLICATE_GUARD).value
+    configured_mode = DuplicateGuardMode(settings.MCP_UPSTREAM_DUPLICATE_GUARD)
+    effective_mode = effective_duplicate_guard_mode(
+        configured_mode, honors_idempotency_key
+    )
+    configured = configured_mode.value
     enabled = remote and not (permit and permit.allow_identical_repeats)
     window = permit.repeat_window_seconds if permit else None
     return {
         "configured": configured,
-        "effective": configured if enabled else "off",
+        "effective": effective_mode.value if enabled else "off",
         "window_seconds": (
             settings.MCP_UPSTREAM_DUPLICATE_WINDOW_SECONDS if window is None else window
         )
@@ -264,11 +276,19 @@ async def invocation_diagnostics(
                     ):
                         attempt = linked
                 _describe_execution(result, receipt, attempt)
-            service = get_service_registry().get_local(tool) if permit else None
+            registry = get_service_registry()
+            service = registry.get_local(tool) if permit else None
+            contract = registry.get_tool_contract(tool) if tool else None
+            honors = None
+            if attempt is not None and attempt.honors_idempotency_key is not None:
+                honors = attempt.honors_idempotency_key
+            elif contract is not None:
+                honors = contract.honors_idempotency_key
             result["duplicate_guard"] = guard_snapshot(
                 permit,
                 remote=attempt is not None
                 or bool(service and service.get("execution_backend") == "upstream_mcp"),
+                honors_idempotency_key=honors,
             )
             if not permit:
                 result["duplicate_guard"].update(effective=None, window_seconds=None)

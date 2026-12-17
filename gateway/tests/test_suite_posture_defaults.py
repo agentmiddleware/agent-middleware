@@ -81,6 +81,28 @@ def test_postgres_trust_regressions_run_in_proofs():
     assert "proof-logs-accounting" in workflow
 
 
+def test_unsigned_refund_suites_run_together_on_postgres():
+    """Both suites must share the migrated database and pooled connection loop."""
+    import yaml
+
+    steps = yaml.safe_load(CI_WORKFLOW.read_text())["jobs"]["postgres-proofs"]["steps"]
+    (proof,) = [
+        step
+        for step in steps
+        if "tests/test_refund_reconciliation_unsigned.py" in step.get("run", "")
+    ]
+    assert proof["env"]["DATABASE_URL"].startswith("postgresql+asyncpg://")
+    command = proof["run"]
+    assert "tests/test_unsigned_pending_refund_followups.py" in command
+    assert "asyncio_default_fixture_loop_scope=session" in command
+    assert "asyncio_default_test_loop_scope=session" in command
+    assert "proof-logs-refunds.txt" in command
+    (gate,) = [
+        step["run"] for step in steps if "proof_log_gate.py" in step.get("run", "")
+    ]
+    assert "refunds" in gate
+
+
 def test_trust_release_gate_is_separate_from_required_ci_result():
     """Keep the release gate visible without blocking unrelated changes.
 

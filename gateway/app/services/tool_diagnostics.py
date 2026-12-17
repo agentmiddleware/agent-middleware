@@ -287,8 +287,10 @@ async def invocation_diagnostics(
             registry = get_service_registry()
             service = registry.get_local(tool) if permit else None
             contract = registry.get_tool_contract(tool) if tool else None
+            # Linked attempt snapshot wins even when unknown (None). Live
+            # contract is only for diagnostics without a prepare-time row.
             honors = None
-            if attempt is not None and attempt.honors_idempotency_key is not None:
+            if attempt is not None:
                 honors = attempt.honors_idempotency_key
             elif contract is not None:
                 honors = contract.honors_idempotency_key

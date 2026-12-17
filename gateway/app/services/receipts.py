@@ -685,7 +685,7 @@ class ReceiptService:
                 constraints_evaluated = {**(constraints_evaluated or {}), **commitments}
             # Prefer the durable prepare-time snapshot over a caller guess.
             # Explicit create_receipt arguments win only when the attempt row
-            # has no snapshot (pre-063 attempts).
+            # is missing (orphan id). An existing unknown snapshot stays unknown.
             attempt_snapshot = await self._attempt_capability_snapshot(
                 dispatch_attempt_id, session=session
             )
@@ -695,22 +695,32 @@ class ReceiptService:
                     upstream_honors_idempotency_key = snap_honors
                 if upstream_status_check_supported is None:
                     upstream_status_check_supported = snap_status
-        # Denials refused before a new attempt row still know the live contract.
+        # Live contract only for pre-attempt upstream denials (no attempt row).
+        # Never replace a prepare-time unknown snapshot, and never sign
+        # upstream_* fields on local receipts that never prepared an attempt.
         if (
-            upstream_honors_idempotency_key is None
+            dispatch_attempt_id is None
+            and upstream_honors_idempotency_key is None
             and upstream_status_check_supported is None
         ):
             # Late import avoids service_registry <-> receipts init cycles.
             from app.services.service_registry import get_service_registry
 
-            contract = get_service_registry().get_tool_contract(tool)
-            if contract is not None:
-                upstream_honors_idempotency_key, upstream_status_check_supported = (
-                    capability_fields_from_attempt(
+            registry = get_service_registry()
+            service = registry.get_local(tool) if tool else None
+            if (
+                service is not None
+                and service.get("execution_backend") == "upstream_mcp"
+            ):
+                contract = registry.get_tool_contract(tool)
+                if contract is not None:
+                    (
+                        upstream_honors_idempotency_key,
+                        upstream_status_check_supported,
+                    ) = capability_fields_from_attempt(
                         honors_idempotency_key=contract.honors_idempotency_key,
                         status_endpoint=contract.status_endpoint,
                     )
-                )
         # Only a declared bool is signed. Unknown stays omitted; never invent True.
         effective_upstream_honors = (
             upstream_honors_idempotency_key

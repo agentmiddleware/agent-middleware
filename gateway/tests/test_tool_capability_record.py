@@ -12,6 +12,7 @@ import json
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import timedelta
+from decimal import Decimal
 from typing import Any
 
 import pytest
@@ -30,6 +31,7 @@ from app.services.mcp_dispatch_attempts import (
 from app.services.receipts import (
     ReceiptService,
     capability_fields_from_attempt,
+    get_receipt_service,
 )
 from app.services.service_registry import get_service_registry
 from app.services.upstream_mcp import UpstreamMcpResult
@@ -472,5 +474,177 @@ async def test_unknown_honors_keeps_log_mode_allow(client, clean_database, monke
             second_body["result"]["receipt"].get("upstream_honors_idempotency_key")
             is None
         )
+    finally:
+        get_service_registry().unregister_local(tool_name)
+
+
+@pytest.mark.anyio
+async def test_unknown_attempt_snapshot_not_replaced_by_live_contract(
+    client, clean_database, monkeypatch
+):
+    """Prepare-time unknown stays unknown even after the live contract changes."""
+    monkeypatch.setattr(
+        get_settings(), "MCP_UPSTREAM_DUPLICATE_GUARD", DuplicateGuardMode.ENFORCE
+    )
+    provisioned = await provision_agent_wallet(client)
+    wallet_id = provisioned["agent_wallet_id"]
+    key_id = provisioned["key_id"]
+    agent_headers = provisioned["agent_headers"]
+    tool_name = "test.capability.snapshot-sticky"
+
+    executor = FakeUpstreamExecutor()
+    _register_upstream(tool_name, executor)
+    try:
+        permit_resp = await client.post(
+            "/v1/permits",
+            json={
+                "issuer_wallet_id": wallet_id,
+                "subject_wallet_id": wallet_id,
+                "subject_key_id": key_id,
+                "allowed_tools": [tool_name],
+                "scopes": [f"tool:{tool_name}:invoke", "billing:charge"],
+                "max_credits": 100,
+                "expires_at": (utc_now() + timedelta(hours=1)).isoformat(),
+            },
+            headers={**BOOTSTRAP_HEADERS, "Idempotency-Key": "permit-cap-sticky"},
+        )
+        assert permit_resp.status_code == 201
+        permit_id = permit_resp.json()["permit_id"]
+
+        first = await client.post(
+            "/mcp/messages",
+            json=_call_body(
+                tool_name=tool_name,
+                wallet_id=wallet_id,
+                permit_id=permit_id,
+                idempotency_key="cap-sticky-1",
+            ),
+            headers=agent_headers,
+        )
+        assert first.status_code == 200
+        first_receipt = first.json()["result"]["receipt"]
+        assert first_receipt.get("upstream_honors_idempotency_key") is None
+        attempt_id = first_receipt["dispatch_attempt_id"]
+
+        async with get_session_factory()() as session:
+            source = await session.get(McpDispatchAttemptModel, attempt_id)
+            assert source is not None
+            assert source.honors_idempotency_key is None
+            assert source.status_endpoint is None
+            # Free the unique attempt link so a later receipt can reuse it.
+            stored = await session.get(ReceiptModel, first_receipt["receipt_id"])
+            assert stored is not None
+            stored.dispatch_attempt_id = None
+            session.add(stored)
+            await session.commit()
+
+        get_service_registry().unregister_local(tool_name)
+        _register_upstream(
+            tool_name,
+            FakeUpstreamExecutor(),
+            honors_idempotency_key=True,
+            status_endpoint="/amw/dispatch-status/{invocation_id}",
+        )
+
+        later = await get_receipt_service().create_receipt(
+            permit_id=permit_id,
+            wallet_id=wallet_id,
+            key_id=key_id,
+            tool=tool_name,
+            request_payload={"message": "sticky-replay"},
+            response_payload=None,
+            ledger_entry_id=None,
+            credits_authorized=Decimal("2"),
+            credits_charged=Decimal("0"),
+            outcome="denied",
+            reason_code="permit_tool_not_allowed",
+            audit_event_id=None,
+            dispatch_attempt_id=attempt_id,
+        )
+        assert later.upstream_honors_idempotency_key is None
+        assert later.upstream_status_check_supported is None
+    finally:
+        get_service_registry().unregister_local(tool_name)
+
+
+@pytest.mark.anyio
+async def test_local_receipt_does_not_sign_upstream_capability(
+    client, clean_database, monkeypatch
+):
+    """Local tools must not sign upstream_* capability fields from the live contract."""
+    monkeypatch.setattr(
+        get_settings(), "MCP_UPSTREAM_DUPLICATE_GUARD", DuplicateGuardMode.ENFORCE
+    )
+    provisioned = await provision_agent_wallet(client)
+    wallet_id = provisioned["agent_wallet_id"]
+    key_id = provisioned["key_id"]
+    agent_headers = provisioned["agent_headers"]
+    tool_name = "test.capability.local-no-upstream"
+
+    def _local_echo(message: str = "hi") -> dict[str, str]:
+        return {"echo": message}
+
+    get_service_registry().register_local(
+        service_id=tool_name,
+        name="Local Capability Echo",
+        description="Local tool that declares a contract",
+        category=ServiceCategory.AGENT_COMMS,
+        func=_local_echo,
+        credits_per_unit=1.0,
+        require_permit=True,
+        honors_idempotency_key=True,
+        status_endpoint="/local/status/{invocation_id}",
+    )
+    try:
+        permit_resp = await client.post(
+            "/v1/permits",
+            json={
+                "issuer_wallet_id": wallet_id,
+                "subject_wallet_id": wallet_id,
+                "subject_key_id": key_id,
+                "allowed_tools": [tool_name],
+                "scopes": [f"tool:{tool_name}:invoke", "billing:charge"],
+                "max_credits": 100,
+                "expires_at": (utc_now() + timedelta(hours=1)).isoformat(),
+            },
+            headers={**BOOTSTRAP_HEADERS, "Idempotency-Key": "permit-cap-local"},
+        )
+        assert permit_resp.status_code == 201
+        permit_id = permit_resp.json()["permit_id"]
+
+        response = await client.post(
+            "/mcp/messages",
+            json=_call_body(
+                tool_name=tool_name,
+                wallet_id=wallet_id,
+                permit_id=permit_id,
+                idempotency_key="cap-local-1",
+            ),
+            headers=agent_headers,
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert "result" in body
+        receipt = body["result"]["receipt"]
+        assert receipt.get("upstream_honors_idempotency_key") is None
+        assert receipt.get("upstream_status_check_supported") is None
+        assert receipt.get("dispatch_attempt_id") is None
+
+        later = await get_receipt_service().create_receipt(
+            permit_id=permit_id,
+            wallet_id=wallet_id,
+            key_id=key_id,
+            tool=tool_name,
+            request_payload={"message": "local-denial"},
+            response_payload=None,
+            ledger_entry_id=None,
+            credits_authorized=Decimal("1"),
+            credits_charged=Decimal("0"),
+            outcome="denied",
+            reason_code="permit_tool_not_allowed",
+            audit_event_id=None,
+        )
+        assert later.upstream_honors_idempotency_key is None
+        assert later.upstream_status_check_supported is None
     finally:
         get_service_registry().unregister_local(tool_name)

@@ -249,6 +249,10 @@ class ToolContract:
                 or not self.status_endpoint.strip()
             ):
                 raise ValueError("status_endpoint must be a non-empty str or None")
+            # Match mcp_dispatch_attempts.status_endpoint (String(512)) so a
+            # long declaration fails at registration, not at prepare.
+            if len(self.status_endpoint) > 512:
+                raise ValueError("status_endpoint must be at most 512 characters")
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "ToolContract":

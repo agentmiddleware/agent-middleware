@@ -50,12 +50,8 @@ settings = get_settings()
 
 stripe.api_key = settings.STRIPE_SECRET_KEY
 
-# Explicit HTTP timeout on the shared Stripe client (the SDK's RequestsClient
-# default, stated here so it is a contract rather than an accident). The ACP
-# bridge's stale-intent recovery depends on it: the only long-blocking step in
-# a live checkout is this client's call, so its timeout must stay well under
-# acp_bridge._INTENT_STALE_SECONDS (300s) for "idle past the threshold" to
-# imply "not a live attempt".
+# Bound worker occupancy. A transport timeout cannot establish whether
+# Stripe accepted the write. ACP retains the dispatch claim across timeouts.
 STRIPE_HTTP_TIMEOUT_SECONDS = 80
 stripe.default_http_client = stripe.new_default_http_client(
     timeout=STRIPE_HTTP_TIMEOUT_SECONDS
@@ -338,9 +334,8 @@ class StripeIntegration:
         touches wallets, the ledger, or ``_mint_credits`` — settlement
         evidence is recorded by the caller (permit reservation, signed
         receipt, audit chain), and no credits are ever minted from this path.
-        ``idempotency_key`` is passed through to Stripe so a retried checkout
-        with the same key cannot charge twice. The token itself is never
-        logged.
+        The caller owns the durable dispatch claim. The Stripe key provides
+        an additional guard during provider retention. Never log the token.
         """
         normalized_currency = currency.lower()
         if normalized_currency != SUPPORTED_TOP_UP_CURRENCY:

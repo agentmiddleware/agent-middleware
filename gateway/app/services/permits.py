@@ -4,6 +4,7 @@ import json
 import logging
 import re
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -741,6 +742,7 @@ class PermitService:
         estimated_credits: Decimal,
         key_id: str | None = None,
         arguments: dict[str, Any] | None = None,
+        on_reserved: Callable[[AsyncSession], Awaitable[None]] | None = None,
     ) -> PermitValidation:
         """Atomically authorize an action and reserve its permit budget.
 
@@ -748,6 +750,8 @@ class PermitService:
         through the ``spent_credits`` update. A revocation, expiry, scope
         change, key mismatch, signature failure, or concurrent reservation
         therefore cannot slip between a stale read and the budget mutation.
+        An optional database-only checkpoint shares the same transaction and
+        retry boundary. A failed checkpoint rolls the reservation back.
         """
         factory = get_session_factory()
 
@@ -1013,6 +1017,8 @@ class PermitService:
                         # authority remains. Restart the whole reservation;
                         # no debit or invocation has occurred at this boundary.
                         raise PermitWriteContendedError()
+                    if on_reserved is not None:
+                        await on_reserved(session)
                 return validation
 
         return await self._run_with_write_retry(_once)
@@ -2146,6 +2152,24 @@ class PermitService:
         committed so no lock outlives the write it protected. It changes
         nothing and is not counted; see the comment at the pass itself.
         """
+        from app.db.models import IdempotencyRecordModel
+        from app.services.idempotency import ACP_CHECKOUT_ENDPOINT, ACP_DISPATCHED
+
+        # A missing receipt can mean a lost acknowledgement after Stripe
+        # charged. Preserve this reservation through expiry and operator review.
+        pending_checkout = (
+            select(col(IdempotencyRecordModel.record_id))
+            .where(
+                col(IdempotencyRecordModel.endpoint) == ACP_CHECKOUT_ENDPOINT,
+                col(IdempotencyRecordModel.operation_kind) == ACP_DISPATCHED,
+                col(IdempotencyRecordModel.wallet_id)
+                == col(PermitModel.subject_wallet_id),
+                col(IdempotencyRecordModel.response_reference)
+                == col(PermitModel.permit_id),
+                col(IdempotencyRecordModel.response_json).is_(None),
+            )
+            .exists()
+        )
         # Persisted datetimes in this codebase are naive UTC (see
         # app.core.time.utc_now); the reconcile columns (expires_at,
         # updated_at, issued_at) are naive DateTime. Build the comparison
@@ -2164,6 +2188,7 @@ class PermitService:
                         await session.execute(
                             select(PermitModel)
                             .where(
+                                ~pending_checkout,
                                 or_(
                                     cast(
                                         ColumnElement[bool],
@@ -2206,6 +2231,7 @@ class PermitService:
                         repaired = await session.execute(
                             sa_update(PermitModel)
                             .where(
+                                ~pending_checkout,
                                 cast(
                                     ColumnElement[bool],
                                     PermitModel.permit_id == permit.permit_id,
@@ -2265,6 +2291,7 @@ class PermitService:
                 (
                     await session.execute(
                         select(PermitModel).where(
+                            ~pending_checkout,
                             cast(
                                 ColumnElement[bool],
                                 PermitModel.status == "active",

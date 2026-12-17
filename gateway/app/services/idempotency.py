@@ -34,6 +34,8 @@ from app.services.signing_keys import sha256_hex
 from app.services.action_permits import ActionExecutionIdentity
 
 ACP_CHECKOUT_ENDPOINT = "/v1/billing/acp/checkout"
+ACP_PREPARING = "acp_preparing"
+ACP_DISPATCHED = "acp_dispatched"
 GOVERNED_MCP_IDEMPOTENCY_ENDPOINT = "/mcp/invoke"
 ACTION_MCP_IDEMPOTENCY_ENDPOINT = "/mcp/action/v1"
 # Internal archival namespace. No invoke transport can address this endpoint.
@@ -1227,6 +1229,37 @@ class IdempotencyService:
         # the caller may have already committed effects before reaching here.
         await run_with_write_conflict_retry(_once, on_exhausted=lambda exc: exc)
 
+    async def claim_acp_dispatch(
+        self,
+        session: AsyncSession,
+        *,
+        wallet_id: str,
+        intent_id: str,
+        record_id: str,
+        permit_id: str,
+    ) -> None:
+        """Fence the outbound write in the permit reservation transaction.
+
+        A stale preparer can lose its owner before this update. In that case
+        abort the reservation too. Until completion replaces it with a receipt
+        id, response_reference links the in-flight payment to its permit.
+        """
+        result = await session.execute(
+            update(IdempotencyRecordModel)
+            .where(
+                *_idempotency_predicates(wallet_id, ACP_CHECKOUT_ENDPOINT, intent_id),
+                col(IdempotencyRecordModel.record_id) == record_id,
+                col(IdempotencyRecordModel.operation_kind) == ACP_PREPARING,
+                col(IdempotencyRecordModel.response_json).is_(None),
+                col(IdempotencyRecordModel.response_reference).is_(None),
+                col(IdempotencyRecordModel.ledger_entry_id).is_(None),
+            )
+            .values(operation_kind=ACP_DISPATCHED, response_reference=permit_id)
+            .execution_options(synchronize_session=False)
+        )
+        if cast(Any, result).rowcount != 1:
+            raise IdempotencyInProgressError("idempotency_in_progress")
+
     async def abandon(
         self,
         *,
@@ -1234,6 +1267,7 @@ class IdempotencyService:
         endpoint: str,
         idempotency_key: str,
         expected_record_id: str | None = None,
+        canceled_acp_permit_id: str | None = None,
     ) -> bool:
         """Release an in-progress record so the caller may retry the key.
 
@@ -1255,18 +1289,29 @@ class IdempotencyService:
         it means the row moved on and nothing is left to release. Returns true
         only when this call committed deletion of the eligible owner.
         """
-        if endpoint == ACTION_MCP_IDEMPOTENCY_ENDPOINT and expected_record_id is None:
+        if (
+            endpoint in {ACTION_MCP_IDEMPOTENCY_ENDPOINT, ACP_CHECKOUT_ENDPOINT}
+            and expected_record_id is None
+        ):
             return False
         factory = get_session_factory()
         async with factory() as session:
-            if endpoint == ACP_CHECKOUT_ENDPOINT and expected_record_id is not None:
-                # SQLite ignores FOR UPDATE. Check the charge and owner in
-                # the DELETE itself so a concurrent checkpoint cannot be lost.
+            if endpoint == ACP_CHECKOUT_ENDPOINT:
+                # The conditional DELETE races the dispatch UPDATE. Exactly one
+                # can win, even on SQLite. Legacy rows have no proof of non-send.
+                # Only the worker with a confirmed Stripe cancellation may
+                # release a dispatched owner and only for its original permit.
+                phase = (
+                    ACP_PREPARING if canceled_acp_permit_id is None else ACP_DISPATCHED
+                )
                 deleted = await session.execute(
                     delete(IdempotencyRecordModel)
                     .where(
                         *_idempotency_predicates(wallet_id, endpoint, idempotency_key),
                         col(IdempotencyRecordModel.record_id) == expected_record_id,
+                        col(IdempotencyRecordModel.operation_kind) == phase,
+                        col(IdempotencyRecordModel.response_reference)
+                        == canceled_acp_permit_id,
                         col(IdempotencyRecordModel.response_json).is_(None),
                         col(IdempotencyRecordModel.ledger_entry_id).is_(None),
                     )
@@ -1619,6 +1664,8 @@ class IdempotencyService:
                                         ).is_not(None),
                                         col(IdempotencyRecordModel.operation_kind)
                                         == "awi_http",
+                                        col(IdempotencyRecordModel.endpoint)
+                                        == ACP_CHECKOUT_ENDPOINT,
                                     ),
                                 ),
                                 cast(
@@ -1633,6 +1680,12 @@ class IdempotencyService:
                     .all()
                 )
                 for record in stuck:
+                    # Only ACP can verify a checkout receipt and reconstruct
+                    # the typed response against the caller's original request.
+                    # Its ledger_entry_id holds a Stripe id, never a ledger FK.
+                    if record.endpoint == ACP_CHECKOUT_ENDPOINT:
+                        needs_review += 1
+                        continue
                     # Remote MCP attempts retain a bounded canonical upstream
                     # result and have a state-aware reconciler that can rebuild
                     # the exact replay contract. A generic receipt-only repair

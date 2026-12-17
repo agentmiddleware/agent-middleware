@@ -10,7 +10,7 @@ events are not backfilled.
 
 A 060 image cannot restart against 061. Qualify the candidate on disposable
 PostgreSQL and follow the [coordinated upgrade](schema-059-rollout.md)
-through `062_intents` before starting this image. The migration returns early
+through `063_slack_hub_limiter_state` before starting this image. The migration returns early
 if the heads table exists. Check all three tables and both the next-period
 and batch indexes before enabling writes.
 

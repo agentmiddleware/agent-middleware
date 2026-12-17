@@ -12,7 +12,7 @@ A 061 image cannot restart against 062. Qualify the candidate on disposable
 PostgreSQL first. Check for an existing registry because the migration
 creates this table unconditionally. Follow the [coordinated upgrade](schema-059-rollout.md),
 then verify that `alembic current` and the image's single `alembic heads`
-result both identify `062_intents`.
+result both identify `063_slack_hub_limiter_state`.
 
 Configure the same `MCP_INTENT_POLICIES` on all serving replicas before
 opening protected tools. In isolation, check rejection of an invalid origin

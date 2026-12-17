@@ -15,9 +15,10 @@ Check for partially applied columns first because 059 adds them unconditionally.
 
 Follow the [recovery checks](backup-restore-runbook.md#railway-recovery-checks)
 before stopping any writers on Railway. For the release containing 059
-through 062, drain old writers, back up the
+through 063, drain old writers, back up the
 database, run `alembic upgrade head` once and verify the sole head is
-`062_intents` before starting the matching image. Keep pilots off initially.
+`063_slack_hub_limiter_state` before starting the matching image. Keep pilots
+off initially.
 Verify an existing permit signature and receipt, then check that ordinary
 calls still replay without another debit.
 

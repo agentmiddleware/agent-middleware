@@ -9,7 +9,7 @@ digests. The migration leaves original receipts and resolutions unchanged.
 
 A 059 image cannot restart against 060. Qualify the image on a disposable
 PostgreSQL upgrade before changing the serving database. This release ships
-through `062_intents`, so complete the coordinated upgrade described in
+through `063_slack_hub_limiter_state`, so complete the coordinated upgrade described in
 [schema 059](schema-059-rollout.md) before starting the new image. Verify
 the foreign key, sequence check and both unique constraints, especially
 if the table already existed. The migration skips an existing table.

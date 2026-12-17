@@ -271,7 +271,7 @@ async def _sweep(attempt_id: str) -> None:
     await get_mcp_dispatch_reconciliation_service().reconcile(idle_seconds=300)
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio
 @pytest.mark.parametrize("refund_fault", ["refund", "checkpoint"])
 @pytest.mark.parametrize(
     "competitor",
@@ -360,7 +360,7 @@ async def test_no_pending_refund_is_stored_for_a_charge_already_refunded(
         get_service_registry().unregister_local(case["tool_name"])
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio
 @pytest.mark.parametrize("signed_before_resume", [False, True])
 async def test_stale_reconciler_cannot_take_an_operator_refund(
     client: AsyncClient,
@@ -443,7 +443,7 @@ async def test_stale_reconciler_cannot_take_an_operator_refund(
         get_service_registry().unregister_local(case["tool_name"])
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio
 async def test_a_reservation_still_held_keeps_the_unsigned_pending_refund(
     client: AsyncClient, clean_database: None
 ) -> None:
@@ -503,7 +503,7 @@ async def test_a_reservation_still_held_keeps_the_unsigned_pending_refund(
         get_service_registry().unregister_local(case["tool_name"])
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio
 async def test_a_second_key_signs_while_the_permit_key_stays_disabled(
     client: AsyncClient, clean_database: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -568,7 +568,7 @@ async def test_a_second_key_signs_while_the_permit_key_stays_disabled(
         get_service_registry().unregister_local(case["tool_name"])
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio
 async def test_a_key_disabled_before_the_terminal_audit_leaves_it_to_the_reconciler(
     client: AsyncClient, clean_database: None
 ) -> None:
@@ -628,7 +628,7 @@ async def test_a_key_disabled_before_the_terminal_audit_leaves_it_to_the_reconci
         get_service_registry().unregister_local(case["tool_name"])
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio
 async def test_a_retired_key_stays_retired_during_refund_recovery(
     client: AsyncClient, clean_database: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -673,7 +673,7 @@ async def test_a_retired_key_stays_retired_during_refund_recovery(
         get_service_registry().unregister_local(case["tool_name"])
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio
 async def test_the_reconciler_lists_an_open_attempt_and_not_an_unsigned_item(
     client: AsyncClient, clean_database: None
 ) -> None:

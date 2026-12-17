@@ -47,15 +47,16 @@ async def test_call_mcp_tool_sends_minted_key_when_omitted():
 
 
 @pytest.mark.asyncio
-async def test_call_mcp_tool_forwards_caller_key():
+@pytest.mark.parametrize("key", ["legacy-key-1", "café-返金"])
+async def test_call_mcp_tool_forwards_caller_key(key):
     """A caller key is forwarded verbatim for header and rpc id."""
     edge, seen = _edge_client(_ok)
     try:
-        await edge.call_mcp_tool("echo", {"message": "hi"}, idempotency_key="legacy-key-1")
+        await edge.call_mcp_tool("echo", {"message": "hi"}, idempotency_key=key)
     finally:
         await edge.close()
 
-    assert seen[0].headers["idempotency-key"] == "legacy-key-1"
+    assert seen[0].headers["idempotency-key"] == key
 
 
 @pytest.mark.asyncio
@@ -125,7 +126,7 @@ class _FakeInvokeClient:
         return None
 
     async def post(self, url, *, headers=None, json=None, timeout=None, follow_redirects=False):
-        self.posts.append({"url": url, "headers": dict(headers or {}), "json": json})
+        self.posts.append({"url": url, "headers": httpx.Headers(headers), "json": json})
         return _FakeInvokeResponse()
 
 

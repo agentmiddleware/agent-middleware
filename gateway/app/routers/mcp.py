@@ -26,7 +26,7 @@ import unicodedata
 import uuid
 from collections.abc import Coroutine
 from contextlib import nullcontext
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from decimal import Decimal
 from typing import Any, NoReturn
 from weakref import WeakValueDictionary
@@ -37,7 +37,9 @@ from fastapi.responses import JSONResponse
 from pydantic import AliasChoices, BaseModel, Field, model_validator
 from sqlalchemy.exc import IntegrityError
 
+from ..audit.idempotency_digest import idempotency_key_audit_digest
 from ..audit.lightweight import record_audit
+from ..policy.decisions import audit_chain_wallet_for_event
 from ..middleware.refusal_audit import invocation_audit, note_refusal
 from ..core.config import DuplicateGuardMode, get_settings
 from ..core.time import to_naive_utc, utc_now
@@ -1157,6 +1159,16 @@ async def _begin_governed_mcp_idempotency(
             # historical denial before applying the normal conflict rule.
             if get_settings().MCP_RELEASE_EFFECT_FREE_DENIALS:
                 await idem.release_stored_denial(record=canonical, key_id=key_id)
+            else:
+                # Even with the general release policy off, a stored
+                # permit_expired denial goes stale when the permit is
+                # renewed: recheck that one reason against the permit
+                # presented on this retry before replaying or conflicting.
+                await idem.release_stale_permit_expired_denial(
+                    record=canonical,
+                    key_id=key_id,
+                    presented_permit_id=logical_request_payload.get("permit_id"),
+                )
             return await idem.begin_with_record(
                 wallet_id=wallet_id,
                 endpoint=GOVERNED_MCP_IDEMPOTENCY_ENDPOINT,
@@ -1852,13 +1864,7 @@ async def _execute_registered_tool_inner(
     if not tenant_decision.allowed:
         await _audit_mcp_invocation(
             effects_committed=False,
-            # Preserve the legacy target-wallet audit stream by default.
-            # A caller cannot inject a leaf into someone else's pilot log.
-            decision=(
-                replace(tenant_decision, wallet_id=auth.wallet_id or "")
-                if audit_context
-                else tenant_decision
-            ),
+            decision=tenant_decision,
             endpoint=endpoint,
             transport=transport,
             ok=False,
@@ -2323,7 +2329,15 @@ async def _execute_registered_tool_inner(
             ok=False,
             error="permit_required",
             extra_metadata={
-                "idempotency_key": idempotency_key,
+                **(
+                    {
+                        "idempotency_key_hmac": idempotency_key_audit_digest(
+                            idempotency_key
+                        )
+                    }
+                    if idempotency_key
+                    else {}
+                ),
                 "request_hash": effective_request_hash,
             },
         )
@@ -5673,18 +5687,25 @@ async def _audit_mcp_invocation(
     can actually make -- and a durable dispatch attempt makes that release
     impossible, because its NOT NULL foreign key pins the record.
     """
-    record_audit(
-        "mcp.invoke",
-        tool=decision.tool_name,
-        wallet_id=decision.wallet_id,
-        transport=transport,
-        auth_source=decision.auth_source,
-        key_id=decision.key_id,
-        policy_decision_id=decision.decision_id,
-        request_id=decision.request_id,
-        ok=ok,
-        error=error,
+    chain_wallet_id = audit_chain_wallet_for_event(decision, error=error)
+    # The requested wallet is payload, never the chain key, on this denial.
+    requested_wallet_id = (
+        decision.wallet_id if error == "wallet_access_denied" else None
     )
+    audit_log_fields: dict[str, Any] = {
+        "tool": decision.tool_name,
+        "wallet_id": chain_wallet_id,
+        "transport": transport,
+        "auth_source": decision.auth_source,
+        "key_id": decision.key_id,
+        "policy_decision_id": decision.decision_id,
+        "request_id": decision.request_id,
+        "ok": ok,
+        "error": error,
+    }
+    if requested_wallet_id is not None:
+        audit_log_fields["requested_wallet_id"] = requested_wallet_id
+    record_audit("mcp.invoke", **audit_log_fields)
     try:
         if dispatch_attempt is not None:
             metadata_attempt_id = (extra_metadata or {}).get("dispatch_attempt_id")
@@ -5704,9 +5725,17 @@ async def _audit_mcp_invocation(
                 "request_hash": audit_context.request_hash,
                 **(extra_metadata or {}),
             }
+        metadata: dict[str, Any] = {
+            "transport": transport,
+            **({"estimated_cost": decision.estimated_cost} if ok else {}),
+            "policy_reason": decision.reason,
+            **(extra_metadata or {}),
+        }
+        if requested_wallet_id is not None:
+            metadata["requested_wallet_id"] = requested_wallet_id
         event = await record_audit_event(
             event="mcp.invoke",
-            wallet_id=decision.wallet_id,
+            wallet_id=chain_wallet_id,
             tool=decision.tool_name,
             endpoint=endpoint,
             auth_source=decision.auth_source,
@@ -5715,12 +5744,7 @@ async def _audit_mcp_invocation(
             request_id=decision.request_id,
             ok=ok,
             error=error,
-            metadata={
-                "transport": transport,
-                **({"estimated_cost": decision.estimated_cost} if ok else {}),
-                "policy_reason": decision.reason,
-                **(extra_metadata or {}),
-            },
+            metadata=metadata,
         )
         if audit_context:
             audit_context.recorded = True

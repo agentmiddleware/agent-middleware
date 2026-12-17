@@ -17,8 +17,10 @@ from tests.test_trust_helpers import provision_agent_wallet
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("permit_key", ["sdk-permit-1", "sdk-permit-€"])
 async def test_python_sdk_permit_invoke_replay_receipt_and_evidence(
     clean_database,
+    permit_key,
 ) -> None:
     registry = get_service_registry()
     calls = 0
@@ -65,7 +67,7 @@ async def test_python_sdk_permit_invoke_replay_receipt_and_evidence(
                         max_credits=Decimal("20"),
                         expires_at=(datetime.now(timezone.utc) + timedelta(minutes=30)),
                     ),
-                    idempotency_key="sdk-permit-1",
+                    idempotency_key=permit_key,
                 )
 
                 first = await sdk.invoke_tool(
@@ -98,7 +100,10 @@ async def test_python_sdk_permit_invoke_replay_receipt_and_evidence(
 
 
 @pytest.mark.anyio
-async def test_python_sdk_charge_idempotency_key_debits_once(clean_database) -> None:
+@pytest.mark.parametrize("key", ["sdk-charge-1", "sdk-charge-€"])
+async def test_python_sdk_charge_idempotency_key_debits_once(
+    clean_database, key
+) -> None:
     """A retried legacy charge() with the same key is replayed, not re-billed."""
     async with AsyncClient(
         transport=ASGITransport(app=app),
@@ -114,19 +119,13 @@ async def test_python_sdk_charge_idempotency_key_debits_once(clean_database) -> 
         transport=ASGITransport(app=app),
     ) as sdk:
         before = Decimal(str(await sdk.get_balance(wallet_id)))
-        first = await sdk.charge(
-            wallet_id, "iot_bridge", units=3, idempotency_key="sdk-charge-1"
-        )
-        replay = await sdk.charge(
-            wallet_id, "iot_bridge", units=3, idempotency_key="sdk-charge-1"
-        )
+        first = await sdk.charge(wallet_id, "iot_bridge", units=3, idempotency_key=key)
+        replay = await sdk.charge(wallet_id, "iot_bridge", units=3, idempotency_key=key)
         after_replay = Decimal(str(await sdk.get_balance(wallet_id)))
 
         # Same key, different request: refused rather than silently replayed.
         with pytest.raises(IdempotencyConflictError) as conflict:
-            await sdk.charge(
-                wallet_id, "iot_bridge", units=4, idempotency_key="sdk-charge-1"
-            )
+            await sdk.charge(wallet_id, "iot_bridge", units=4, idempotency_key=key)
         assert conflict.value.detail == "idempotency_key_reused"
 
         # Another tenant's key cannot charge this wallet, and reusing the
@@ -138,7 +137,7 @@ async def test_python_sdk_charge_idempotency_key_debits_once(clean_database) -> 
         ) as intruder:
             with pytest.raises(httpx.HTTPStatusError) as denied:
                 await intruder.charge(
-                    wallet_id, "iot_bridge", units=3, idempotency_key="sdk-charge-1"
+                    wallet_id, "iot_bridge", units=3, idempotency_key=key
                 )
         assert denied.value.response.status_code == 403
         assert first["entry_id"] not in denied.value.response.text

@@ -48,6 +48,7 @@ from app.services.intents import (
     reserve_intent,
     transition_intent,
 )
+from app.services.outcome_metrics import dispatch_state_counts, outcome_counts
 from app.services.permits import (
     PermitService,
     PermitValidation,
@@ -333,6 +334,7 @@ class DispatchAttemptMetrics:
     """Payload-free operator metrics for the remote dispatch state machine."""
 
     state_counts: dict[str, int]
+    unresolved_delivery_count: int
     stale_active: int
     unfinalized_terminal: int
     terminal_idempotency_incomplete: int
@@ -2509,14 +2511,7 @@ class McpDispatchAttemptService:
         terminal_cutoff = utc_now() - timedelta(seconds=terminal_idle)
         factory = get_session_factory()
         async with factory() as session:
-            state_rows = (
-                await session.execute(
-                    select(
-                        cast(Any, McpDispatchAttemptModel.state),
-                        func.count(),
-                    ).group_by(cast(Any, McpDispatchAttemptModel.state))
-                )
-            ).all()
+            state_rows = (await outcome_counts(session, dispatch_state_counts)).all()
             stale_active = await session.scalar(
                 select(func.count())
                 .select_from(McpDispatchAttemptModel)
@@ -2598,7 +2593,10 @@ class McpDispatchAttemptService:
                 )
             )
         return DispatchAttemptMetrics(
-            state_counts={str(state): int(count) for state, count in state_rows},
+            state_counts={str(state): int(count) for state, count, _ in state_rows},
+            unresolved_delivery_count=sum(
+                unresolved for _, _, unresolved in state_rows
+            ),
             stale_active=int(stale_active or 0),
             unfinalized_terminal=int(unfinalized_terminal or 0),
             terminal_idempotency_incomplete=int(terminal_idempotency_incomplete or 0),

@@ -117,7 +117,14 @@ ends inconclusive polling with `operator_review`. Later trusted evidence can
 still resolve the case. Missing evidence never proves non-delivery.
 
 The worker prioritizes expired cases, then takes the oldest due checks
-across new dispatches and retries. If the gateway cannot authenticate a
+across new dispatches and retries. Each sweep checks at most 100 rows by
+default with up to four concurrent probes. It starts checks for 18 seconds,
+reserving another 12 seconds for the final provider reads. Individual reads
+stop after 12 seconds or when the receipt reaches 24 hours, whichever comes
+first. Database and signing work can add time. Unstarted checks stay due and
+unleased for the next sweep. The worker waits one minute between sweeps.
+
+If the gateway cannot authenticate a
 receipt, binding or prior revision, it flags the attempt for operator
 review without signing a new outcome. Check key history and record integrity
 before investigating the provider effect.
@@ -128,3 +135,50 @@ summaries. Use opaque evidence references and keep secrets, access tokens
 and personal content out of identifiers and references. Provider credentials
 stay with the observer. Disabling the pilot stops the worker and closes
 the outcome endpoints while preserving recorded evidence.
+
+## Choose the receipt API
+
+For new integrations tracking a permit's intended effect, use
+`GET /v1/receipts/{receipt_id}/outcome`. The contract and operation must be
+bound when the permit is issued. Both apparent successes and uncertain
+dispatches can have signed outcome revisions. Each receipt has its own
+sequence starting at one.
+
+Older verifiers can keep reading the separate
+[resolution chain](../../spec/resolution-v0.1.md). A
+`GET /v1/receipts/{receipt_id}/resolution` record applies only to an original
+`delivery_uncertain` receipt. It states `confirmed_success` or
+`confirmed_not_delivered`. Its sequence is the position in that wallet's
+chain, retrieved with `GET /v1/receipts/resolutions/wallet/{wallet_id}`.
+
+Writing an outcome never creates a resolution. Reading a resolution never
+substitutes for checking the pilot evidence. A `resolution_not_found` response
+can accompany a confirmed outcome. Likewise an `outcome_not_found` response
+can accompany a signed resolution. A missing record is no basis to replay an
+action or issue a refund.
+
+When migrating clients, retain the original receipt and each signed record
+under its own version. Verify each format separately and flag conflicting
+statements for review. Keep resolution readers available to historical
+clients. Before retiring either read path, inventory deployed consumers and
+check that they can still verify their historical records offline.
+
+## Read dispatch alerts
+
+The upstream health field `dispatch_metrics.state_counts.delivery_uncertain`
+counts original dispatches, including those later resolved. The separate
+`dispatch_metrics.uncertainty_count` and the cleanup warning
+`mcp_dispatch_operator_alert` count those dispatches still awaiting an
+answer. A trusted confirmation clears delivery uncertainty even while an
+independent API check is pending. A mismatch still needs investigation.
+Monitor `outcomes.confirmed_mismatches` and `outcomes.review_required` in
+`GET /v1/pilot/status` alongside dispatch alerts. Operator review alone
+does not establish delivery.
+
+These counts check the latest revision's identity, evidence digest, trust
+label and key availability. Use the authenticated outcome endpoint for
+signature verification. An unreadable revision cannot clear an alert.
+On PostgreSQL versions before 16, one invalid JSON document can prevent
+the aggregate from identifying any confirmations. In that case the
+affected query reports all uncertain deliveries as unresolved or omits
+confirmations from pilot totals until the data is repaired.

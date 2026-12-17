@@ -428,6 +428,13 @@ class ReceiptService:
             raise ReceiptError("receipt_idempotency_conflict")
         for name, value in expected.items():
             stored = getattr(model, name)
+            if name in (
+                "upstream_honors_idempotency_key",
+                "upstream_status_check_supported",
+            ):
+                # Sticky signed capability: prefer the stored receipt over a
+                # live registry recompute that may have changed after prepare.
+                continue
             if name in _ADDITIVE_PROVENANCE_FIELDS and stored is None:
                 # Pre-056 omission: adopt the existing receipt even when this
                 # retry would freshly compute or omit the additive field.
@@ -684,17 +691,16 @@ class ReceiptService:
             if commitments:
                 constraints_evaluated = {**(constraints_evaluated or {}), **commitments}
             # Prefer the durable prepare-time snapshot over a caller guess.
-            # Explicit create_receipt arguments win only when the attempt row
-            # is missing (orphan id). An existing unknown snapshot stays unknown.
+            # When the attempt row exists, the snapshot is authoritative
+            # (including unknown). Explicit create_receipt arguments win only
+            # when the attempt row is missing (orphan id).
             attempt_snapshot = await self._attempt_capability_snapshot(
                 dispatch_attempt_id, session=session
             )
             if attempt_snapshot is not None:
                 snap_honors, snap_status = attempt_snapshot
-                if upstream_honors_idempotency_key is None:
-                    upstream_honors_idempotency_key = snap_honors
-                if upstream_status_check_supported is None:
-                    upstream_status_check_supported = snap_status
+                upstream_honors_idempotency_key = snap_honors
+                upstream_status_check_supported = snap_status
         # Live contract only for pre-attempt upstream denials (no attempt row).
         # Never replace a prepare-time unknown snapshot, and never sign
         # upstream_* fields on local receipts that never prepared an attempt.

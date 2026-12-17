@@ -11,7 +11,7 @@ from datetime import timedelta
 from typing import Any, cast
 
 from fastapi.encoders import jsonable_encoder
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import and_, delete, or_, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
@@ -22,6 +22,7 @@ from app.core.config import get_settings
 from app.core.time import to_naive_utc, utc_now
 from app.db.database import get_session_factory
 from app.db.models import (
+    ControlPlaneAuditEventModel,
     HumanApprovalModel,
     IdempotencyRecordModel,
     LedgerEntryModel,
@@ -32,6 +33,7 @@ from app.db.models import (
 from app.services.signing_keys import sha256_hex
 from app.services.action_permits import ActionExecutionIdentity
 
+ACP_CHECKOUT_ENDPOINT = "/v1/billing/acp/checkout"
 GOVERNED_MCP_IDEMPOTENCY_ENDPOINT = "/mcp/invoke"
 ACTION_MCP_IDEMPOTENCY_ENDPOINT = "/mcp/action/v1"
 # Internal archival namespace. No invoke transport can address this endpoint.
@@ -309,6 +311,30 @@ def _idempotency_predicates(
     )
 
 
+async def _update_owner(
+    session: AsyncSession,
+    wallet_id: str,
+    endpoint: str,
+    idempotency_key: str,
+    record_id: str,
+    **values: Any,
+) -> bool:
+    """Commit a checkpoint only if this record still owns the key."""
+    result = await session.execute(
+        update(IdempotencyRecordModel)
+        .where(
+            *_idempotency_predicates(wallet_id, endpoint, idempotency_key),
+            col(IdempotencyRecordModel.record_id) == record_id,
+        )
+        .values(**values)
+        .execution_options(synchronize_session=False)
+    )
+    if cast(Any, result).rowcount != 1:
+        return False
+    await session.commit()
+    return True
+
+
 def _replay_from_record(
     existing: IdempotencyRecordModel, request_hash: str
 ) -> IdempotencyReplay | None:
@@ -345,6 +371,14 @@ async def is_releasable_denial(
         or not record.response_json
         or record.status_code < 400
     ):
+        return False
+    # Recovery knows the denial, but cannot establish that the interrupted
+    # owner ever returned it. Preserve the original response for the retry.
+    try:
+        response = json.loads(record.response_json)
+    except ValueError:
+        return False
+    if not isinstance(response, dict) or response.get("recovered_local_denial"):
         return False
     receipt = await session.get(ReceiptModel, record.response_reference)
     if (
@@ -431,6 +465,91 @@ async def is_releasable_denial(
         and attempt.dispatch_claim_hash is None
         and attempt.dispatched_at is None
     )
+
+
+async def _recover_local_denial(
+    record: IdempotencyRecordModel, receipt: ReceiptModel, session: AsyncSession
+) -> bool:
+    """Bind a terminal refusal to its signed invocation, never infer from cost."""
+    from app.services.audit_chain import verify_audit_event_link
+    from app.services.mcp_replay import (
+        governed_error_payload,
+        receipt_response_payload,
+        stable_receipt_reason,
+    )
+    from app.services.receipts import get_receipt_service, receipt_model_to_response
+
+    if (
+        record.response_reference is not None
+        or receipt.idempotency_record_id != record.record_id
+        or receipt.wallet_id != record.wallet_id
+        or receipt.request_hash != record.request_hash
+        or receipt.dispatch_attempt_id is not None
+        or receipt.ledger_entry_id is not None
+        or receipt.credits_charged != 0
+        or receipt.outcome not in {"denied", "insufficient_funds"}
+        or not receipt.audit_event_id
+        or not await get_receipt_service().verify_model(receipt, session=session)
+    ):
+        return False
+
+    # Neither an upstream checkpoint nor any ledger movement belongs on this
+    # path, even if its link on the receipt or owner is missing.
+    if (
+        await session.scalar(
+            select(col(McpDispatchAttemptModel.attempt_id)).where(
+                col(McpDispatchAttemptModel.idempotency_record_id) == record.record_id
+            )
+        )
+        is not None
+        or await session.scalar(
+            select(col(LedgerEntryModel.entry_id)).where(
+                col(LedgerEntryModel.operation_key) == record.record_id
+            )
+        )
+        is not None
+    ):
+        return False
+
+    # The owner only stores the request hash. Corroborate the caller, tool,
+    # original key and exact error using the independently signed audit event.
+    event = await session.get(ControlPlaneAuditEventModel, receipt.audit_event_id)
+    if (
+        event is None
+        or event.event != "mcp.invoke"
+        or event.ok
+        or event.wallet_id != record.wallet_id
+        or event.key_id != receipt.key_id
+        or event.tool != receipt.tool
+        or not event.error
+        or stable_receipt_reason(event.error) != receipt.reason_code
+        or (event.error == "insufficient_funds")
+        != (receipt.outcome == "insufficient_funds")
+        or sha256_hex({"error": event.error}) != receipt.response_hash
+        or not (await verify_audit_event_link(event, session=session)).valid
+    ):
+        return False
+    try:
+        metadata = json.loads(event.metadata_json or "null")
+    except ValueError:
+        return False
+    if (
+        not isinstance(metadata, dict)
+        or metadata.get("idempotency_key") != record.idempotency_key
+        or metadata.get("permit_id") != receipt.permit_id
+        or metadata.get("request_hash") != record.request_hash
+    ):
+        return False
+
+    payload = governed_error_payload(
+        event.error,
+        receipt_response_payload(receipt_model_to_response(receipt)),
+        extra_data={"recovered_local_denial": True},
+    )
+    record.response_json = json.dumps(payload)
+    record.status_code = 402 if receipt.outcome == "insufficient_funds" else 403
+    record.response_reference = receipt.receipt_id
+    return True
 
 
 def _archive_denial(record: IdempotencyRecordModel) -> None:
@@ -1042,9 +1161,37 @@ class IdempotencyService:
         SQLite WAL snapshot cannot poison the next attempt.
         """
 
+        def encode_response() -> str | None:
+            # Match the JSON FastAPI sends. Using default=str alone turns
+            # Decimal amounts into strings on transfer replay.
+            return (
+                json.dumps(jsonable_encoder(response_json), default=str)
+                if response_json
+                else None
+            )
+
         async def _once() -> None:
             factory = get_session_factory()
             async with factory() as session:
+                # Checkout knows the owner from begin or verified recovery.
+                # The UPDATE takes the write lock and checks ownership in one
+                # statement. Denial retirement still needs the locked row.
+                if (
+                    endpoint == ACP_CHECKOUT_ENDPOINT
+                    and expected_record_id is not None
+                    and not release_denial
+                ):
+                    await _update_owner(
+                        session,
+                        wallet_id,
+                        endpoint,
+                        idempotency_key,
+                        expected_record_id,
+                        response_reference=response_reference,
+                        response_json=encode_response(),
+                        status_code=status_code,
+                    )
+                    return
                 lookup = select(IdempotencyRecordModel).where(
                     *_idempotency_predicates(wallet_id, endpoint, idempotency_key)
                 )
@@ -1059,14 +1206,7 @@ class IdempotencyService:
                 if not record:
                     return
                 record.response_reference = response_reference
-                # Match the JSON FastAPI sends for this body. default=str
-                # turned Decimal amounts into strings, so a transfer retry
-                # did not equal the response the client already received.
-                record.response_json = (
-                    json.dumps(jsonable_encoder(response_json), default=str)
-                    if response_json
-                    else None
-                )
+                record.response_json = encode_response()
                 record.status_code = status_code
                 if (
                     release_denial
@@ -1086,6 +1226,66 @@ class IdempotencyService:
         # Exhaustion must not invent a completed outcome or release the key:
         # the caller may have already committed effects before reaching here.
         await run_with_write_conflict_retry(_once, on_exhausted=lambda exc: exc)
+
+    async def cancelled_invoke_is_unspent(
+        self,
+        *,
+        wallet_id: str,
+        endpoint: str,
+        idempotency_key: str,
+        expected_record_id: str,
+        approval: tuple[str, str] | None = None,
+    ) -> bool:
+        """Resolve a cancelled local debit or interrupted approval before unwind.
+
+        The charging coroutine has exited. Its transaction may still be
+        committing: take the same owner lock as billing before inspecting the
+        checkpoint and operation ledger. The no-op write also acquires a
+        SQLite writer lock, where FOR UPDATE alone would not wait.
+        """
+        factory = get_session_factory()
+        async with factory() as session, session.begin():
+            locked = await session.execute(
+                update(IdempotencyRecordModel)
+                .where(
+                    *_idempotency_predicates(wallet_id, endpoint, idempotency_key),
+                    col(IdempotencyRecordModel.record_id) == expected_record_id,
+                    col(IdempotencyRecordModel.ledger_entry_id).is_(None),
+                    col(IdempotencyRecordModel.response_reference).is_(None),
+                    col(IdempotencyRecordModel.response_json).is_(None),
+                )
+                .values(status_code=IdempotencyRecordModel.status_code)
+                .returning(col(IdempotencyRecordModel.operation_kind))
+                .execution_options(synchronize_session=False)
+            )
+            kind = locked.scalar_one_or_none()
+            if kind is None or (approval is None and kind != "local"):
+                return False
+            if (
+                await session.scalar(
+                    select(col(LedgerEntryModel.entry_id))
+                    .where(col(LedgerEntryModel.operation_key) == expected_record_id)
+                    .limit(1)
+                )
+                is not None
+            ):
+                return False
+            if approval is None:
+                return True
+            # The approval commit can have landed even when its result never
+            # reached the caller. Serialize this read with the single-use CAS.
+            permit_id, tool = approval
+            status = await session.scalar(
+                select(col(HumanApprovalModel.status))
+                .where(
+                    col(HumanApprovalModel.wallet_id) == wallet_id,
+                    col(HumanApprovalModel.permit_id) == permit_id,
+                    col(HumanApprovalModel.tool) == tool,
+                    col(HumanApprovalModel.idempotency_key) == idempotency_key,
+                )
+                .with_for_update()
+            )
+            return status != "consumed"
 
     async def abandon(
         self,
@@ -1119,6 +1319,23 @@ class IdempotencyService:
             return False
         factory = get_session_factory()
         async with factory() as session:
+            if endpoint == ACP_CHECKOUT_ENDPOINT and expected_record_id is not None:
+                # SQLite ignores FOR UPDATE. Check the charge and owner in
+                # the DELETE itself so a concurrent checkpoint cannot be lost.
+                deleted = await session.execute(
+                    delete(IdempotencyRecordModel)
+                    .where(
+                        *_idempotency_predicates(wallet_id, endpoint, idempotency_key),
+                        col(IdempotencyRecordModel.record_id) == expected_record_id,
+                        col(IdempotencyRecordModel.response_json).is_(None),
+                        col(IdempotencyRecordModel.ledger_entry_id).is_(None),
+                    )
+                    .execution_options(synchronize_session=False)
+                )
+                if cast(Any, deleted).rowcount != 1:
+                    return False
+                await session.commit()
+                return True
             await _lock_action_cleanup(session, endpoint)
             result = await session.execute(
                 select(IdempotencyRecordModel)
@@ -1151,6 +1368,7 @@ class IdempotencyService:
         endpoint: str,
         idempotency_key: str,
         ledger_entry_id: str,
+        expected_record_id: str | None = None,
     ) -> None:
         """Checkpoint the charge, restarting on a transient write conflict.
 
@@ -1167,6 +1385,7 @@ class IdempotencyService:
                 endpoint=endpoint,
                 idempotency_key=idempotency_key,
                 ledger_entry_id=ledger_entry_id,
+                expected_record_id=expected_record_id,
             )
 
         # On exhaustion, re-raise the driver error unchanged. The debit has
@@ -1183,6 +1402,7 @@ class IdempotencyService:
         endpoint: str,
         idempotency_key: str,
         ledger_entry_id: str,
+        expected_record_id: str | None = None,
     ) -> None:
         """Checkpoint that this idempotency record's charge has landed.
 
@@ -1193,6 +1413,17 @@ class IdempotencyService:
         """
         factory = get_session_factory()
         async with factory() as session:
+            if expected_record_id is not None:
+                if not await _update_owner(
+                    session,
+                    wallet_id,
+                    endpoint,
+                    idempotency_key,
+                    expected_record_id,
+                    ledger_entry_id=ledger_entry_id,
+                ):
+                    raise IdempotencyInProgressError("idempotency_in_progress")
+                return
             result = await session.execute(
                 select(IdempotencyRecordModel).where(
                     *_idempotency_predicates(wallet_id, endpoint, idempotency_key)
@@ -1223,6 +1454,9 @@ class IdempotencyService:
         be safely reconstructed after the fact (the original tool response
         was never persisted) -- these are left untouched and counted
         separately for manual/operator review.
+
+        Local denials without a debit require the exact signed refusal and
+        corroborating audit event. Leave incomplete proof reserved for review.
 
         Returns (repaired_count, needs_manual_review_count).
         """
@@ -1393,13 +1627,28 @@ class IdempotencyService:
                         )
                     ).scalar_one_or_none()
                     if debit is None:
-                        # Nothing provably moved, and a local identity must NOT
-                        # be expired on that basis: local tools run their side
-                        # effect before the debit exists, so deleting the record
-                        # would let a retry execute it a second time. That
-                        # invariant is asserted by
-                        # test_stale_local_identity_is_not_deleted_without
-                        # _compensation_proof. Leave it exactly as found.
+                        # A local action can have effects without a debit.
+                        # Never release it. A unique signed denial can restore
+                        # its response without authorizing another invocation.
+                        if record.operation_kind == "local":
+                            receipts = (
+                                await session.scalars(
+                                    select(ReceiptModel)
+                                    .where(
+                                        col(ReceiptModel.idempotency_record_id)
+                                        == record.record_id,
+                                        col(ReceiptModel.ledger_entry_id).is_(None),
+                                    )
+                                    .limit(2)
+                                )
+                            ).all()
+                            if receipts:
+                                if len(receipts) == 1 and await _recover_local_denial(
+                                    record, receipts[0], session
+                                ):
+                                    repaired += 1
+                                else:
+                                    needs_review += 1
                         continue
                     # A committed debit is compensation proof: money moved under
                     # this identity. Link it, and the stuck pass below resolves
@@ -1483,7 +1732,12 @@ class IdempotencyService:
                                 )
                             )
                         ).scalar_one_or_none()
-                    if receipt is None:
+                    if receipt is None or (
+                        record.operation_kind == "local"
+                        and receipt.outcome in {"denied", "insufficient_funds"}
+                        and receipt.ledger_entry_id is None
+                    ):
+                        # A debit contradicts a pre-charge denial.
                         needs_review += 1
                         continue
                     # The receipt's outcome is the ground truth -- a crash can

@@ -46,6 +46,7 @@ from ..schemas.billing import (
     WalletStatus,
     WalletType,
 )
+from . import refund_ownership
 from .ownership import CallerIdentity, require_wallet_owner
 from .pricing import PROOF_SURFACE_CATEGORIES
 from .shadow_ledger import SimulatedChargeResult, get_shadow_ledger
@@ -1073,11 +1074,16 @@ class BillingEngine:
         charge_entry_id: str,
         description: str = "",
         caller: CallerIdentity,
+        dispatch_record_id: str | None = None,
     ) -> LedgerEntry:
         """Reverse a prior debit with a correlated refund ledger entry."""
         require_wallet_owner(caller, wallet_id)
         async with self._session_factory()() as session:
             async with session.begin():
+                if dispatch_record_id is not None:
+                    await refund_ownership.require_dispatch_owner(
+                        session, dispatch_record_id
+                    )
                 refund_entry_id = f"refund-{charge_entry_id}"
                 wallet_result = await session.execute(
                     select(WalletModel)

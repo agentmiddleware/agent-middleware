@@ -1,11 +1,16 @@
 """Offline contract checks. No socket or external account required."""
 
 import io
+import json
+import socket
+import ssl
 import unittest
 from contextlib import redirect_stdout
+from email.message import Message
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError, URLError
 
 import uptime_probe as probe
 
@@ -97,3 +102,106 @@ class ProbeTest(unittest.TestCase):
                 with self.subTest(value=value):
                     path.write_text(value, encoding="ascii")
                     self.assertEqual(probe.heartbeat_status(path), 2)
+
+
+def site_response(url):
+    page = response(
+        f'<html><head><link rel="canonical" href="{url}" /></head></html>'.encode()
+    )
+    page.headers["Content-Type"] = "text/html; charset=utf-8"
+    return page
+
+
+def redirect(url, *targets):
+    headers = Message()
+    for target in targets:
+        headers["Location"] = target
+    return HTTPError(url, 308, "", headers, io.BytesIO())
+
+
+class SiteProbeTest(unittest.TestCase):
+    apex = "https://agentmiddleware.dev/"
+    home = "https://www.agentmiddleware.dev/"
+    docs = home + "docs/three-minute-quickstart/"
+
+    def test_only_apex_can_redirect_to_its_exact_www_page(self):
+        for source, targets in (
+            (self.home, (self.home,)),
+            (self.apex, (self.docs,)),
+            (self.apex, ("http://www.agentmiddleware.dev/",)),
+            (self.apex, (self.home + "?query",)),
+            (self.apex, (self.home, self.home)),
+            (self.apex, (self.home, self.docs)),
+            (self.apex, ("https://example.com/",)),
+            ("/health", (self.home,)),
+        ):
+            with self.subTest(source=source, targets=targets):
+                fetch = Mock(side_effect=redirect(source, *targets))
+                self.assertEqual(probe.check(fetch, source), "http_308")
+                fetch.assert_called_once()
+
+    def test_site_distinguishes_wrapped_transport_failures(self):
+        for cause, reason in (
+            (TimeoutError(), "timeout"),
+            (socket.gaierror(), "dns_error"),
+            (ssl.SSLError(), "tls_error"),
+        ):
+            fetch = Mock(side_effect=URLError(cause))
+            self.assertEqual(probe.check(fetch, self.apex), reason)
+            self.assertEqual(probe.check(fetch, "/health"), "transport_error")
+            direct = Mock(side_effect=cause)
+            self.assertEqual(probe.check(direct, self.home), reason)
+
+    def test_site_rejects_wrong_page_and_truncated_or_non_html(self):
+        wrong_type = site_response(self.home)
+        wrong_type.headers["Content-Type"] = "text/plain"
+        short = site_response(self.home)
+        short.truncate(len(short.getvalue()) - 7)
+        short.headers.pop("Content-Length")
+        for page in (site_response(self.docs), short, wrong_type):
+            self.assertNotEqual(probe.check(Mock(return_value=page), self.home), "ok")
+        self.assertEqual(
+            probe.check(Mock(return_value=site_response(self.home)), self.apex), "ok"
+        )
+
+    @patch.object(probe.time, "sleep")
+    @patch.object(probe, "build_opener")
+    def test_redirect_cannot_hide_failed_destination(self, opener, sleep):
+        def fetch(url, timeout):
+            self.assertEqual(timeout, 8)
+            canonical = probe.SITE_PAGES[url]
+            if canonical != url:
+                raise redirect(url, canonical)
+            if url == self.docs:
+                raise TimeoutError("sensitive message")
+            return site_response(url)
+
+        opener.return_value.open.side_effect = fetch
+        with redirect_stdout(io.StringIO()) as log:
+            self.assertEqual(probe.main(["--site"]), 1)
+        self.assertNotIn("sensitive message", log.getvalue())
+        events = [json.loads(line) for line in log.getvalue().splitlines()]
+        self.assertEqual(len(events), 6)
+        self.assertEqual(len({e["url"] for e in events[:4]}), 4)
+        self.assertEqual(
+            [e["url"] for e in events if e.get("result") == "timeout"],
+            [self.docs, self.docs],
+        )
+        sleep.assert_called_once_with(20)
+
+    @patch.object(probe.time, "sleep")
+    @patch.object(
+        probe.time, "monotonic", side_effect=[0, 8, 9, 10, 11, 12, 13, 14, 35, 36]
+    )
+    def test_slow_success_is_logged_and_retried(self, clock, sleep):
+        def fetch(url, timeout):
+            return site_response(probe.SITE_PAGES[url])
+
+        with redirect_stdout(io.StringIO()) as log:
+            self.assertEqual(probe.probe(fetch, site=True), 0)
+        events = [json.loads(line) for line in log.getvalue().splitlines()]
+        self.assertEqual(events[0]["result"], "timeout")
+        self.assertEqual(events[0]["latency_ms"], 8000)
+        self.assertEqual(events[-1]["url"], events[0]["url"])
+        self.assertEqual(events[-1]["result"], "ok")
+        self.assertEqual(events[-1]["attempt"], 2)

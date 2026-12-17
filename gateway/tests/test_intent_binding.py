@@ -15,7 +15,7 @@ import uuid
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from httpx import ASGITransport, AsyncClient
 import pytest
-from sqlalchemy import event, select
+from sqlalchemy import event, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.ext.asyncio import AsyncSessionTransaction
 
@@ -26,6 +26,7 @@ from app.db.intent_models import IntentBindingModel
 from app.db.models import LedgerEntryModel, McpDispatchAttemptModel, PermitModel
 from app.main import app
 from app.schemas.billing import ServiceCategory
+from app.services import mcp_dispatch_attempts
 from app.services.action_permits import ActionToolBinding, upstream_action_binding_hash
 from app.services.agent_money import get_agent_money
 from app.services.idempotency import get_idempotency_service
@@ -44,6 +45,7 @@ from app.services.mcp_dispatch_attempts import (
 )
 from app.services.ownership import CallerIdentity
 from app.services.service_registry import get_service_registry
+from tests.support.db_gate import require_live_postgres
 from tests.test_mcp_idempotency_key_validation import MCP_HEADERS
 from tests.test_mcp_upstream_governed import (
     FakeUpstreamExecutor,
@@ -744,6 +746,35 @@ async def test_standard_and_rest_apply_same_origin_gate_and_replay(client, pilot
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_intent_race_across_authorizations(client, pilot):
+    await _assert_single_operation_winner(client, pilot)
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_postgres_competing_intents_serialize_independent_grants(
+    client, pilot, monkeypatch
+):
+    """Force both callers past preflight and into distinct open transactions."""
+    require_live_postgres(
+        flag="RUN_POSTGRES_CONCURRENCY_TESTS",
+        reason="requires a disposable PostgreSQL database for concurrent reservations",
+    )
+    ready = asyncio.Barrier(2)
+    backends = set()
+    reserve = mcp_dispatch_attempts.reserve_intent
+
+    async def reserve_together(session, attempt_id, intent):
+        backends.add(await session.scalar(text("select pg_backend_pid()")))
+        # Both attempts have already reserved their separate permit budgets.
+        # Only the database uniqueness constraint can select the winner here.
+        await asyncio.wait_for(ready.wait(), timeout=10)
+        await reserve(session, attempt_id, intent)
+
+    monkeypatch.setattr(mcp_dispatch_attempts, "reserve_intent", reserve_together)
+    await _assert_single_operation_winner(client, pilot)
+    assert len(backends) == 2
+
+
+async def _assert_single_operation_winner(client, pilot):
     a, b = await pilot.issue(client), await pilot.issue(client)
     responses = await asyncio.gather(_invoke(client, a), _invoke(client, b))
     successes = [r["result"] for r in responses if "result" in r]

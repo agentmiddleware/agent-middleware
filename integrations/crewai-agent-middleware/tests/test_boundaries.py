@@ -745,3 +745,28 @@ async def test_permit_wait_cannot_change_tool_arguments(sync):
     finally:
         tool.close()
         await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["idempotency_key", "permit_idempotency_key"])
+@pytest.mark.parametrize(
+    "key", [" job-1", "job-1 ", "\tjob-1", "job-1\n", "\u00a0job-1", "jo\x00b-1"]
+)
+async def test_bad_key_does_not_reach_permit_or_invocation(field, key):
+    calls = []
+
+    async def handler(request):
+        calls.append(request.url.path)
+        return httpx.Response(201, json=_permit_payload())
+
+    tool, client = _tool(httpx.MockTransport(handler))
+    keys = {"idempotency_key": "invoke", "permit_idempotency_key": "permit", field: key}
+    try:
+        result = await tool._arun(
+            operation="call_tool", tool_name="partner.search", **keys
+        )
+        assert calls == []
+        assert result.startswith("Error: " + field)
+        assert not tool._permit_requests
+    finally:
+        await client.close()

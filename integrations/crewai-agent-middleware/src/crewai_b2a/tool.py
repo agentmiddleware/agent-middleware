@@ -66,10 +66,15 @@ def _required_text(value: object, name: str) -> str:
 
 
 def _idempotency_key(value: object, name: str) -> str:
-    key = _required_text(value, name)
-    if len(key) > _MAX_KEY_LENGTH:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} is required and must not be blank")
+    if value != value.strip():
+        raise ValueError(f"{name} must not have leading or trailing whitespace")
+    if any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise ValueError(f"{name} must not contain control characters")
+    if len(value) > _MAX_KEY_LENGTH:
         raise ValueError(f"{name} must be at most 128 characters")
-    return key
+    return value
 
 
 def _tool_arguments(value: object) -> dict[str, Any]:
@@ -283,7 +288,6 @@ class CrewAIB2ATool(BaseTool):
     def _begin_permit_call(self, operation: str, permit_key: str) -> bool:
         if operation != "call_tool" or not isinstance(permit_key, str):
             return False
-        permit_key = permit_key.strip()
         with self._permit_lock:
             active = self._active_permit_calls.get(permit_key, 0)
             self._active_permit_calls[permit_key] = active + 1
@@ -292,7 +296,6 @@ class CrewAIB2ATool(BaseTool):
     def _finish_permit_call(self, operation: str, permit_key: str) -> None:
         if operation != "call_tool" or not isinstance(permit_key, str):
             return
-        permit_key = permit_key.strip()
         with self._permit_lock:
             active = self._active_permit_calls[permit_key]
             if active == 1:

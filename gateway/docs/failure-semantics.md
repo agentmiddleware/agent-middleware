@@ -280,6 +280,22 @@ and a repeated sweep repairs zero rows. Crash-recovered receipts sign the
 same permit-constraint snapshot bytes a live receipt would
 (`test_reconciler_constraints_snapshot_matches_live_path`).
 
+## Monitoring the cleanup worker
+
+Each replica waits five minutes before every cleanup pass. Dispatch repair,
+dispatch metrics, permit budget repair, idempotency recovery and refund signing
+run in order when a database is configured. A failed stage logs `cleanup_error`
+with its stage name, exception type and previous successful completion time.
+Later stages still run. Shutdown cancellation stops the pass immediately.
+
+Look for `cleanup_heartbeat` in the replica logs after each pass. Its
+`last_success_utc` map holds the most recent UTC completion time for each
+enabled stage on this worker since startup. A null value means the stage has
+yet to complete successfully. Disabled stages are absent. A completed scan
+may still report individual records requiring action. Check
+`mcp_dispatch_reconciliation_failures` and the refund reconciliation logs
+alongside these timestamps.
+
 ## The replay contract
 
 A completed or terminalized invocation replays its stored envelope without

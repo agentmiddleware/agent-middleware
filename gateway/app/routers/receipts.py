@@ -89,7 +89,20 @@ async def get_receipt_resolution(
     return resolution_to_response(model)
 
 
-@router.post("/{receipt_id}/resolution", response_model=ResolutionResponse)
+@router.post(
+    "/{receipt_id}/resolution",
+    response_model=ResolutionResponse,
+    responses={
+        403: {"description": "Bootstrap administrator access required"},
+        404: {"description": "Receipt not found"},
+        409: {
+            "description": (
+                "Conflicting outcome, receipt not delivery_uncertain, or "
+                "settlement unsupported for this receipt"
+            )
+        },
+    },
+)
 async def create_receipt_resolution(
     receipt_id: str,
     body: ResolutionCreateRequest,

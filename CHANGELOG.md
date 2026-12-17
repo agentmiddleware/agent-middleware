@@ -7,7 +7,7 @@ This repository starts with a fresh history. Releases are listed here once tagge
 - Receipts: bootstrap admins can settle a `delivery_uncertain` receipt with
   `POST /v1/receipts/{receipt_id}/resolution` (`confirmed_success` keeps the
   debit; `confirmed_not_delivered` refunds it and releases reserved permit
-  budget). The original receipt stays unsigned as `delivery_uncertain`; the
+  budget). The original receipt stays signed as `delivery_uncertain`; the
   settlement is a separate signed resolution-v0.1 record. A registered status
   lookup may later append `confirmed_success` when delivery is proven; a bare
   not-delivered answer never auto-refunds. Same-outcome replays are

@@ -71,7 +71,7 @@ The Auth column repeats what the OpenAPI document declares. `not declared` means
 | --- | --- | --- | --- | --- | --- |
 | GET | `/v1/receipts/resolutions/wallet/{wallet_id}` | Get Wallet Resolution Chain | APIKeyHeader or HTTPBearer | 200 | 422 |
 | GET | `/v1/receipts/{receipt_id}/resolution` | Get Receipt Resolution | APIKeyHeader or HTTPBearer | 200 | 422 |
-| POST | `/v1/receipts/{receipt_id}/resolution` | Create Receipt Resolution | APIKeyHeader or HTTPBearer | 200 | 422 |
+| POST | `/v1/receipts/{receipt_id}/resolution` | Create Receipt Resolution | APIKeyHeader or HTTPBearer | 200 | 403, 404, 409, 422 |
 | GET | `/v1/receipts` | List Receipts | APIKeyHeader or HTTPBearer | 200 | 422 |
 | GET | `/v1/receipts/permit/{permit_id}` | List Receipts For Permit | APIKeyHeader or HTTPBearer | 200 | 422 |
 | GET | `/v1/receipts/reconciliation/refunds` | List Refund Reconciliations | APIKeyHeader or HTTPBearer | 200 | 422 |

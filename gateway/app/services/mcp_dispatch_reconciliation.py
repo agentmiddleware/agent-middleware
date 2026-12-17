@@ -440,6 +440,22 @@ class McpDispatchReconciliationService:
                     attempt_id,
                     type(exc).__name__,
                 )
+                # Rotate even when settle raises so a sticky error row cannot
+                # monopolize the lowest-probe-count front of the batch.
+                try:
+                    await self._dispatch.touch_uncertain_after_probe(
+                        attempt_id=attempt_id,
+                        expected_reconcile_probe_count=int(
+                            context.attempt.reconcile_probe_count
+                        ),
+                    )
+                except Exception as touch_exc:
+                    logger.warning(
+                        "mcp_dispatch_uncertain_probe_touch_failed "
+                        "attempt_id=%s error=%s",
+                        attempt_id,
+                        type(touch_exc).__name__,
+                    )
 
         return DispatchReconciliationResult(
             prepared_finalized=prepared_finalized,

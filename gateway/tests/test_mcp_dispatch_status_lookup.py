@@ -718,6 +718,98 @@ async def test_inconclusive_uncertain_probe_rotates_so_newer_can_resolve(
 
 
 @pytest.mark.anyio
+async def test_uncertain_settle_error_rotates_probe_so_newer_can_resolve(
+    client: AsyncClient,
+    clean_database,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A sticky settle error must not monopolize the lowest-probe-count front."""
+    older = await _seed_claimed(client, "lookup-settle-err-older")
+    newer = await _seed_claimed(client, "lookup-settle-err-newer")
+    plain = McpDispatchReconciliationService(max_result_bytes=4096, status_lookups={})
+    await plain.reconcile(idle_seconds=300)
+    older_attempt = await _attempt(older.attempt_id)
+    newer_attempt = await _attempt(newer.attempt_id)
+    older_receipt = await get_receipt_service().get_receipt_by_idempotency_record_id(
+        older_attempt.idempotency_record_id
+    )
+    newer_receipt = await get_receipt_service().get_receipt_by_idempotency_record_id(
+        newer_attempt.idempotency_record_id
+    )
+    assert older_receipt is not None and newer_receipt is not None
+
+    await _make_stale(older.attempt_id)
+    await _make_stale(newer.attempt_id)
+    older_stale_at = utc_now() - timedelta(minutes=20)
+    newer_stale_at = utc_now() - timedelta(minutes=10)
+    factory = get_session_factory()
+    async with factory() as session:
+        async with session.begin():
+            old_row = await session.get(McpDispatchAttemptModel, older.attempt_id)
+            new_row = await session.get(McpDispatchAttemptModel, newer.attempt_id)
+            assert old_row is not None and new_row is not None
+            old_row.updated_at = older_stale_at
+            new_row.updated_at = newer_stale_at
+            old_row.reconcile_probe_count = 0
+            new_row.reconcile_probe_count = 0
+            session.add(old_row)
+            session.add(new_row)
+
+    real_resolve = reconciliation_module.resolve_and_settle
+
+    async def _fail_older(receipt_id: str, outcome: str):
+        if receipt_id == older_receipt.receipt_id:
+            raise reconciliation_module.ReceiptResolutionError(
+                "receipt_signature_invalid"
+            )
+        return await real_resolve(receipt_id, outcome)
+
+    monkeypatch.setattr(reconciliation_module, "resolve_and_settle", _fail_older)
+
+    answers = {
+        older.attempt_id: UpstreamDispatchStatus(
+            delivered=True, result_payload=UPSTREAM_RESULT
+        ),
+        newer.attempt_id: UpstreamDispatchStatus(
+            delivered=True, result_payload=UPSTREAM_RESULT
+        ),
+    }
+
+    class _ByAttemptLookup:
+        def __init__(self) -> None:
+            self.queries: list[UpstreamDispatchStatusQuery] = []
+
+        async def __call__(
+            self, query: UpstreamDispatchStatusQuery
+        ) -> UpstreamDispatchStatus:
+            self.queries.append(query)
+            return answers[query.attempt_id]
+
+    lookup = _ByAttemptLookup()
+    reconciler = _reconciler(lookup)
+
+    first = await reconciler.reconcile(idle_seconds=0, limit=1)
+    assert first.uncertain_resolved == 0
+    assert older.attempt_id in first.failed_attempt_ids
+    assert [q.attempt_id for q in lookup.queries] == [older.attempt_id]
+    older_after = await _attempt(older.attempt_id)
+    assert older_after.reconcile_probe_count >= 1
+    assert older_after.updated_at == older_stale_at
+    assert await get_resolution(older_receipt.receipt_id) is None
+
+    second = await reconciler.reconcile(idle_seconds=0, limit=1)
+    assert second.uncertain_resolved == 1
+    assert [q.attempt_id for q in lookup.queries] == [
+        older.attempt_id,
+        newer.attempt_id,
+    ]
+    resolution = await get_resolution(newer_receipt.receipt_id)
+    assert resolution is not None
+    assert resolution.outcome == "confirmed_success"
+    assert await get_resolution(older_receipt.receipt_id) is None
+
+
+@pytest.mark.anyio
 async def test_uncertain_probe_touch_keeps_terminal_recovery_idle_clock(
     client: AsyncClient,
     clean_database,

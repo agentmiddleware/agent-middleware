@@ -2,7 +2,10 @@
 
 ## Overview
 
-GitHub Actions requests a production API check every five minutes. It also checks on pushes to main and on manual dispatch. Each run warns if the previous completed scheduled check started over 15 minutes ago or if no recent completed check is visible. Scheduled runs can be delayed or missed. Use the optional VM probe below to collect samples independently of GitHub.
+GitHub Actions requests a production API check every five minutes. It also
+checks on pushes to `main` and on manual dispatch. Scheduled runs can be
+delayed or missed. Use the optional VM probe below to collect samples
+independently of GitHub.
 
 ## What is Checked
 
@@ -41,11 +44,30 @@ Classify each completed GitHub run as follows.
 - **Success:** All checks pass (both endpoints return healthy, non-degraded responses, and TLS is valid)
 - **Failure:** Any check fails (curl error, non-200 HTTP status, invalid JSON, a body that is not exactly one JSON object, unhealthy status, degraded runtime, or TLS issues)
 
-## Limitations
+## Schedule coverage
 
-- **Resolution:** GitHub Actions scheduled workflows have a minimum interval of 5 minutes. This means outages shorter than 5 minutes may not be detected.
-- **Timing:** Scheduled workflows may experience delays of several minutes during peak GitHub usage. The actual check interval may vary.
-- **Alert Mechanism:** Failures trigger GitHub's built-in failed-workflow notifications. The VM probe requires a separate alert route.
+After the probes, each GitHub run reports the previous scheduled start time,
+the longest interval and the number of intervals lasting at least 15 minutes.
+The report reads up to 100 scheduled runs. Prior starts count only completed
+first attempts that succeeded or failed, even if some probes were skipped.
+For a scheduled first attempt, the interval ends when the run starts. If
+that timestamp is missing, coverage is unknown. Manual checks, pushes,
+reruns and the standalone CLI measure age at report time.
+
+A warning appears if the interval is **at least 15 minutes** or
+history is unavailable. Check the independent timer and its separate
+11-minute heartbeat. Service health between samples is unknown. Coverage
+warnings leave the probe verdict unchanged. GitHub failure notifications
+depend on account settings. GitHub cannot alert during complete workflow
+silence.
+
+To check the schedule from a checkout, use Node 22 and an authenticated
+GitHub CLI with Actions read access. This command reads history without
+contacting the AMW API. It exits nonzero for stale or unknown coverage.
+
+```sh
+node scripts/ci/uptime-cadence.mjs --check
+```
 
 ## Running the Check Manually
 
@@ -75,6 +97,27 @@ checks advance certificate expiry. The probe rejects redirects, incomplete
 responses, bodies over 64 KiB, duplicate JSON keys and nonstandard constants.
 After the first round it waits 20 seconds and retries failed URLs once.
 The socket timeout is 10 seconds. The service caps the entire run at 180 seconds.
+
+### Optional site checks
+
+Run `python3 -I scripts/ops/uptime_probe.py --site` from an approved probe
+host to diagnose intermittent page timeouts. This mode checks `/` and
+`/docs/three-minute-quickstart/` on both `agentmiddleware.dev` and
+`www.agentmiddleware.dev`. The API service and timer do not run it. Use a
+separate service, heartbeat path and alert stream if scheduling site checks.
+
+Both pages must serve complete HTML with the expected canonical link.
+The apex may instead return 301, 302, 307 or 308 pointing exactly to the
+same HTTPS path on www. The probe records `canonical_redirect` and checks
+the destination separately. It never follows a server-supplied URL.
+
+The socket timeout is eight seconds. A request that eventually completes
+in eight seconds or more also counts as a timeout. DNS resolution and slow
+transfers can exceed a socket timeout, so cap the whole service externally.
+Examine first attempts even after a successful retry. Compare `dns_error`,
+`tls_error`, `timeout` and HTTP status failures by host and path. Correlate
+their timestamps with resolver, hosting and edge logs before attributing a
+timeout to a component. Keep site samples separate from the API SLO.
 
 ### Test and install
 

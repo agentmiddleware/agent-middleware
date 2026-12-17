@@ -9,11 +9,12 @@ manifest, and ``tools/call`` runs the logical-action -> permit -> meter ->
 evidence pipeline. Configured upstream tools additionally use the at-most-one
 gateway dispatch and explicit outcome/uncertainty state machine.
 
-Standard clients cannot supply the wallet/permit context the governed adapter
-requires. When self-issued auto-mint is enabled for the caller, ``tools/call``
-mints a bounded, signed, single-tool, short-lived permit on behalf of the
-caller's wallet (derived from its API key) and then delegates to the same
-governed invoke path as ``/mcp/messages``. Auto-mint is off by default
+The wallet comes from the caller's API key. An existing permit can be supplied
+in ``params._meta["io.agentmiddleware/permit_id"]`` or legacy
+``params.mcpContext.permit_id``. Explicit permits require a caller-supplied
+idempotency key. Without a permit, eligible calls can use a bounded, signed,
+single-tool, short-lived permit minted for that wallet. Both paths use the
+governed invoke pipeline of ``/mcp/messages``. Auto-mint is off by default
 (``MCP_AUTO_MINT_SELF_ISSUED_PERMIT``). A tenant label in
 ``MCP_AUTO_MINT_SELF_ISSUED_PERMIT_TENANTS`` or a key id in
 ``MCP_AUTO_MINT_SELF_ISSUED_PERMIT_KEY_IDS`` opts that caller in. The demo
@@ -48,11 +49,10 @@ Python SDK also enforces), carrying control characters, or supplied in two
 sources that disagree — is refused with invalid params (``-32602``) before a
 permit is minted, anything is metered, or anything is dispatched. Generating
 a key on the caller's behalf in that case would silently defeat the retry
-protection the caller asked for. Only a genuinely absent key (no header, no
-metadata entry, or a JSON ``null`` entry) gets a generated one, and then
-every call, retries included, is a new charged operation — the same contract
-as an un-keyed governed invoke. Clients that retry must always send their own
-persistent key.
+protection the caller asked for. With no key, a mutating auto-permit call
+can reuse a derived key for a bounded retry window. After the window an
+identical call can run and charge again. Without a derived key the gateway
+refuses the unkeyed call. Clients that retry should send a persistent key.
 
 The endpoint is stateless: each POST gets a fresh SDK transport in JSON mode
 (no ``Mcp-Session-Id``, responses are plain JSON, never SSE), so there is no
@@ -124,6 +124,7 @@ from app.routers.mcp import (
     _internal_error,
     _json_nesting_depth_exceeds,
     _loads_strict_json,
+    _public_jsonrpc_message,
     _terminal_record_contended_data,
     _value_error_jsonrpc_code,
     _verified_enterprise_principal,
@@ -146,7 +147,7 @@ from app.services.permits import (
 )
 from app.services.service_registry import get_service_registry
 from app.trust import approval_window_seconds, wallet_human_approval_required
-from app.trust.adapters import GovernedRequestInvalid
+from app.trust.adapters import GovernedRequestInvalid, ToolArgumentsInvalid
 
 logger = logging.getLogger(__name__)
 
@@ -370,11 +371,8 @@ def _client_idempotency_key(
         if meta_source is not None:
             sources.append(meta_source)
         # A client written against the legacy transport may send its key in
-        # params.mcpContext. This endpoint mints its own permit and ignores
-        # the rest of that object, but a key the caller explicitly sent must
-        # not be silently dropped: it is one more source, validated and
-        # conflict-checked like the others. JSON null reads as absent, as
-        # everywhere else.
+        # params.mcpContext. Validate and conflict-check this source too.
+        # The permit reference is resolved separately. JSON null reads as absent.
         legacy_context = (params.model_extra or {}).get("mcpContext")
         if isinstance(legacy_context, dict):
             context_value = legacy_context.get("idempotency_key")
@@ -777,7 +775,7 @@ async def _governed_tools_call(
     permit_id: str | None = None,
     intent_header: str | None = None,
 ) -> dict[str, Any]:
-    """Auto-mint the permit, then run the single governed invoke pipeline."""
+    """Use the supplied permit or mint one when allowed, then invoke the tool."""
     if not tool_name:
         raise _mcp_error(-32602, "Missing tool name")
 
@@ -1008,16 +1006,20 @@ async def _governed_tools_call(
         data = dict(e.extra_data)
         if e.receipt:
             data["receipt"] = e.receipt
-        # The tool's own exception text stays in the server log: a tool
-        # failure answers the canned reason code, as on /mcp/messages.
-        message = "tool_execution_failed" if e.tool_originated else str(e)
+        # Same message as /mcp/messages for the same error: a stable reason
+        # code passes through bare, and a tool's own exception text never
+        # travels. That includes the text after ``refund_failed;``, which the
+        # stored reason carries for the audit trail.
+        message = _public_jsonrpc_message(e, code=e.jsonrpc_code)
         raise _mcp_error(e.jsonrpc_code, message, data or None) from e
     except ToolExecutionError as e:
         logger.error("mcp_tool_execution_failed surface=/mcp request_id=%s", request_id)
         raise _mcp_error(TOOL_FAILURE_JSONRPC_CODE, "tool_execution_failed") from e
     except PermissionError as e:
-        raise _mcp_error(-32003, str(e)) from e
+        raise _mcp_error(-32003, _public_jsonrpc_message(e, code=-32003)) from e
     except InvalidIdempotencyKeyError as e:
+        raise _mcp_error(-32602, str(e), e.as_error_data()) from e
+    except ToolArgumentsInvalid as e:
         raise _mcp_error(-32602, str(e), e.as_error_data()) from e
     except GovernedRequestInvalid as e:
         raise _mcp_error(-32602, str(e)) from e
@@ -1026,7 +1028,7 @@ async def _governed_tools_call(
         if code is None:
             error = _internal_error(e, surface="/mcp", request_id=request_id)
             raise _mcp_error(error["code"], error["message"], error["data"]) from e
-        raise _mcp_error(code, str(e)) from e
+        raise _mcp_error(code, _public_jsonrpc_message(e, code=code)) from e
     except McpError:
         raise
     except Exception as e:

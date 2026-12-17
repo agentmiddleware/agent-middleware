@@ -36,6 +36,7 @@ from app.db.database import get_session_factory
 from app.db.models import IdempotencyRecordModel, PermitModel
 from app.main import app
 from app.schemas.billing import ServiceCategory
+from app.services.idempotency import get_idempotency_service
 from app.services.service_registry import get_service_registry
 from tests.test_trust_helpers import (
     create_tool_permit,
@@ -325,6 +326,71 @@ async def test_permit_expired_denial_still_replays_while_permit_remains_expired(
         assert await _ledger_split(client, provisioned) == (0, 0)
     finally:
         registry.unregister_local(TOOL_NAME)
+
+
+@pytest.mark.parametrize("replacement", ["foreign_wallet", "revoked"])
+async def test_expired_denial_requires_an_active_same_wallet_replacement(
+    client: AsyncClient, clean_database: None, replacement: str
+) -> None:
+    counter = _Counter()
+    _register_tool(counter)
+    try:
+        caller = await provision_agent_wallet(client)
+        wallet_id = caller["agent_wallet_id"]
+        key = "a7-retained-denial"
+        expired = await create_tool_permit(
+            client, wallet_id=wallet_id, key_id=caller["key_id"], tool_name=TOOL_NAME
+        )
+        await _set_permit_expiry(expired["permit_id"], minutes=-1)
+        body = _call_body(
+            wallet_id=wallet_id, permit_id=expired["permit_id"], key=key, message=key
+        )
+        receipt = _receipt_of(await _post(client, caller, body))
+        assert receipt is not None and receipt["reason_code"] == "permit_expired"
+        idem = get_idempotency_service()
+        owner = await idem.get_governed_mcp_record(
+            wallet_id=wallet_id, idempotency_key=key
+        )
+        assert owner is not None and owner.response_reference == receipt["receipt_id"]
+
+        issuer = (
+            await provision_agent_wallet(client)
+            if replacement == "foreign_wallet"
+            else caller
+        )
+        permit = await create_tool_permit(
+            client,
+            wallet_id=issuer["agent_wallet_id"],
+            key_id=issuer["key_id"],
+            tool_name=TOOL_NAME,
+            idem_key="a7-replacement",
+        )
+        if replacement == "revoked":
+            revoked = await client.post(
+                f"/v1/permits/{permit['permit_id']}/revoke",
+                headers=issuer["agent_headers"],
+            )
+            assert revoked.status_code == 200
+            assert revoked.json()["status"] == "revoked"
+
+        released = await idem.release_stale_permit_expired_denial(
+            record=owner,
+            key_id=caller["key_id"],
+            presented_permit_id=permit["permit_id"],
+        )
+        assert released is False
+        retained = await idem.get_governed_mcp_record(
+            wallet_id=wallet_id, idempotency_key=key
+        )
+        assert retained is not None and retained.record_id == owner.record_id
+        replay = _receipt_of(await _post(client, caller, body))
+        assert replay is not None and replay["receipt_id"] == receipt["receipt_id"]
+        assert counter.runs == 0
+        assert await _ledger_split(client, caller) == (0, 0)
+        if replacement == "foreign_wallet":
+            assert await _ledger_split(client, issuer) == (0, 0)
+    finally:
+        get_service_registry().unregister_local(TOOL_NAME)
 
 
 async def test_non_expiry_denial_still_replays_after_permit_renewal(

@@ -52,8 +52,9 @@ Status, also from the README: Preview, solo maintainer.
    and 4.
 5. **Read what we claim and do not claim (1 minute).** [CLAIMS.md](CLAIMS.md).
 
-Install path today is `git clone`. The Python SDK package `amw-sdk` 0.5.0
-(`sdk/python/pyproject.toml`) is not on PyPI yet: TODO(T-01).
+Use `git clone` for the demo so the gateway, SDK and examples match.
+[amw-sdk 0.5.0](https://pypi.org/project/amw-sdk/0.5.0/) is also available
+for standalone Python clients.
 
 ## Kit contents
 

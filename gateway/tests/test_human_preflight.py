@@ -366,3 +366,36 @@ def test_release_requires_production_like_and_full_revision(stand_in):
     assert _run(url, AMW_EXPECTED_COMMIT=RELEASE_SHA[:7]).returncode == 1
     local, _ = stand_in(production_like=False, catalog_status=200)
     assert _run(local, AMW_EXPECTED_COMMIT=RELEASE_SHA).returncode == 1
+
+
+@pytest.mark.parametrize(
+    ("name", "state", "accepted"),
+    [
+        ("database", "down", False),
+        ("state_store", "down", False),
+        ("signing_key", "down", False),
+        ("mqtt", "down", False),
+        ("mqtt", "not_configured", True),
+        ("mqtt", "up", True),
+        ("mqtt", None, False),
+        ("signing_key", None, False),
+    ],
+)
+def test_ready_status_also_requires_each_dependency(stand_in, name, state, accepted):
+    checks = {
+        key: {"status": "up"}
+        for key in ("database", "state_store", "signing_key", "mqtt")
+    }
+    if state is None:
+        del checks[name]
+    else:
+        checks[name]["status"] = state
+    url, _ = stand_in(
+        production_like=True,
+        catalog_status=401,
+        overrides={"/health/ready": (200, {"status": "ready", "checks": checks})},
+    )
+    result = _run(url)
+    assert (result.returncode == 0) is accepted, result.stdout
+    if not accepted:
+        assert "BAD" in result.stdout and "/health/ready" in result.stdout

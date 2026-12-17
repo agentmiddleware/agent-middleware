@@ -26,7 +26,7 @@ import unicodedata
 import uuid
 from collections.abc import Coroutine
 from contextlib import nullcontext
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from decimal import Decimal
 from typing import Any, NoReturn
 from weakref import WeakValueDictionary
@@ -88,7 +88,7 @@ from ..services.action_permits import (
     validate_action_request,
 )
 from ..db.database import get_session_factory
-from ..db.models import PermitModel
+from ..db.models import McpDispatchAttemptModel, PermitModel
 from ..services.mcp_replay import (
     receipt_response_payload as _receipt_response_payload,
     stable_receipt_reason as _stable_receipt_reason,
@@ -135,6 +135,8 @@ from ..trust import (
     QUOTE_REASON_CONSUMED,
     GOVERNED_MCP_IDEMPOTENCY_ENDPOINT,
     AgentMoney,
+    ApprovalCheck,
+    IdempotencyService,
     GovernedRequestInvalid,
     ToolArgumentsInvalid,
     HumanApprovalError,
@@ -3231,295 +3233,44 @@ async def _execute_registered_tool_inner(
     # permit budget and create the recoverable prepared checkpoint in the same
     # transaction; a durable reservation can therefore never exist without an
     # attempt the reconciler knows how to compensate.
+    call = _InvocationContext(
+        tool_name=tool_name,
+        arguments=arguments,
+        effective_request_payload=effective_request_payload,
+        wallet_id=wallet_id,
+        key_id=auth.key_id,
+        permit_id=permit_id,
+        endpoint=endpoint,
+        transport=transport,
+        governed_call=governed_call,
+        idem=idem,
+        idem_begin=idem_begin,
+        idempotency_endpoint=idempotency_endpoint,
+        idempotency_key=idempotency_key,
+        registered_cost=registered_cost,
+        decision=decision,
+        policy_metadata=policy_metadata,
+        approval_check=approval_check,
+    )
     if governed_call:
-        if dispatch_service is not None:
-            if idem_begin is None or permit_model is None:
-                raise RuntimeError("upstream_governance_context_missing")
-            try:
-                (
-                    permit_validation,
-                    dispatch_attempt,
-                ) = await dispatch_service.authorize_reserve_and_prepare(
-                    verified_intent=verified_intent,
-                    idempotency_record_id=idem_begin.record_id,
-                    wallet_id=wallet_id,
-                    permit_id=permit_model.permit_id,
-                    approval_id=(
-                        approval_check.approval_id if approval_check else None
-                    ),
-                    key_id=auth.key_id,
-                    public_tool_id=tool_name,
-                    upstream_tool_name=str(service["upstream_tool_name"]),
-                    upstream_origin=str(service["upstream_origin"]),
-                    request_hash=idem_begin.request_hash,
-                    credits_authorized=registered_cost,
-                    arguments=arguments,
-                    intent_id=intent_id,
-                )
-            except IntentIdCrossKeyReplay as replay_exc:
-                # Same intent under a new key already finished: return the
-                # prior receipt without a second debit or dispatch, and bind
-                # that outcome to this key so retries of the new key also
-                # replay. Receipt retrieval must not keep the IGA use spent
-                # for an invocation that did not dispatch.
-                await _release_iga_use(
-                    iga_granted_use,
-                    tool_name,
-                    reason="intent_id_cross_key_replay",
-                )
-                adopted = IdempotencyReplay(
-                    response_reference=replay_exc.response_reference,
-                    response_json=replay_exc.response_json,
-                    status_code=replay_exc.status_code,
-                )
-                try:
-                    await _assert_governed_replay_access(
-                        permit_id=permit_id,
-                        wallet_id=wallet_id,
-                        tool_name=tool_name,
-                        key_id=auth.key_id,
-                        replay=adopted,
-                    )
-                    await _assert_replay_iga_access(auth=auth, tool_name=tool_name)
-                except ToolPermissionDenied:
-                    abandoned = await idem.abandon(
-                        wallet_id=wallet_id,
-                        endpoint=idempotency_endpoint,
-                        idempotency_key=idempotency_key or "",
-                        expected_record_id=idem_begin.record_id,
-                    )
-                    if owned_record is not None:
-                        owned_record.pop("record_id", None)
-                    if not abandoned:
-                        pass
-                    raise
-                await idem.complete(
-                    wallet_id=wallet_id,
-                    endpoint=idempotency_endpoint,
-                    idempotency_key=idempotency_key or "",
-                    response_reference=replay_exc.response_reference,
-                    response_json=replay_exc.response_json,
-                    status_code=replay_exc.status_code,
-                    expected_record_id=idem_begin.record_id,
-                )
-                if owned_record is not None:
-                    owned_record.pop("record_id", None)
-                await _raise_replayed_error(adopted)
-                return replay_exc.response_json
-            except IdempotencyInProgressError:
-                # Cross-key intent still flying (or prepare contention that
-                # surfaces as in-progress). Do not mint a terminal
-                # upstream_prepare_failed against this new key. Hand the IGA
-                # use back and abandon the claim so a later retry can adopt
-                # the prior outcome once it finishes.
-                await _release_iga_use(
-                    iga_granted_use,
-                    tool_name,
-                    reason="idempotency_in_progress",
-                )
-                abandoned = await idem.abandon(
-                    wallet_id=wallet_id,
-                    endpoint=idempotency_endpoint,
-                    idempotency_key=idempotency_key or "",
-                    expected_record_id=idem_begin.record_id,
-                )
-                if owned_record is not None:
-                    owned_record.pop("record_id", None)
-                if not abandoned:
-                    # Another owner may have claimed the row; still answer
-                    # retryable in-progress rather than a prepare failure.
-                    pass
-                raise
-            except DispatchPrepareCommitUncertainError:
-                # A durable attempt may already exist or have advanced. Only
-                # its owner/reconciler may classify it; this activation must
-                # not write a competing receipt or complete idempotency.
-                raise IdempotencyInProgressError("idempotency_in_progress") from None
-            except PermitWriteContendedError:
-                # The reservation's counter predicate lost to a concurrent
-                # move and its transaction rolled back: no attempt, no
-                # reservation, nothing to compensate. This is not a prepare
-                # failure to complete against the key (that would replay a
-                # transient loss forever for a call that is in budget and
-                # under its cap). It reaches the governed wrapper, which
-                # releases the in-progress record and answers -32005 so the
-                # caller retries the same key.
-                raise
-            except Exception as exc:
-                if action_identity is not None and not isinstance(
-                    exc, DispatchPrepareRolledBackError
-                ):
-                    # Unknown preparation failures cannot prove non-acceptance.
-                    raise IdempotencyInProgressError("idempotency_in_progress") from exc
-                reason = "upstream_prepare_failed"
-                audit_event = await _audit_mcp_invocation(
-                    effects_committed=False,
-                    decision=decision,
-                    endpoint=endpoint,
-                    transport=transport,
-                    ok=False,
-                    error=reason,
-                    extra_metadata={
-                        **policy_metadata,
-                        **_trust_metadata(
-                            permit_id=permit_id,
-                            idempotency_key=idempotency_key,
-                            request_payload=effective_request_payload,
-                            arguments=arguments,
-                        ),
-                        **_approval_metadata(approval_check),
-                    },
-                )
-                receipt_payload = await _finalize_governed_denial(
-                    unaccepted_iga_use=iga_granted_use,
-                    unaccepted_action_owner_id=idem_begin.record_id,
-                    idem=idem,
-                    effects_committed=False,
-                    approval_consumed=approval_check is not None,
-                    permit_model=permit_model,
-                    wallet_id=wallet_id,
-                    key_id=auth.key_id,
-                    endpoint=idempotency_endpoint,
-                    idempotency_key=idempotency_key,
-                    tool_name=tool_name,
-                    request_payload=effective_request_payload,
-                    arguments=arguments,
-                    registered_cost=registered_cost,
-                    audit_event_id=audit_event.event_id,
-                    reason=reason,
-                    reason_code=reason,
-                    outcome="failed_refunded",
-                    status_code=502,
-                    idempotency_record_id=idem_begin.record_id,
-                    approval_id=(
-                        approval_check.approval_id if approval_check else None
-                    ),
-                )
-                raise GovernedToolError(
-                    reason,
-                    receipt=receipt_payload,
-                    status_code=502,
-                    jsonrpc_code=-32006,
-                ) from exc
-        else:
-            # Permit counters are not keyed by invocation. Wait for the one
-            # reservation's verdict even if the requester disconnects during
-            # commit. Never infer ownership from an aggregate permit balance.
-            reservation = asyncio.create_task(
-                get_permit_service().authorize_and_reserve(
-                    permit_id=permit_id or "",
-                    wallet_id=wallet_id,
-                    tool_name=tool_name,
-                    estimated_credits=registered_cost,
-                    key_id=auth.key_id,
-                    arguments=arguments,
-                )
-            )
-            try:
-                permit_validation = await asyncio.shield(reservation)
-            except asyncio.CancelledError as exc:
-
-                async def unwind_reservation() -> None:
-                    try:
-                        verdict = await reservation
-                    except PermitWriteContendedError:
-                        # The counter transaction rolled back. Restore the
-                        # wrapper's pre-reservation cleanup without decrementing
-                        # any other caller's counters or freeing a spent approval.
-                        if owned_record is not None and approval_check is None:
-                            owned_record.pop("past_precharge_span", None)
-                        return
-                    if verdict.allowed:
-                        if (
-                            verdict.permit is None
-                            or not await _release_local_permit_reservation(
-                                verdict.permit,
-                                registered_cost,
-                                tool_name,
-                                reason="reservation_cancelled",
-                            )
-                        ):
-                            return
-                    if owned_record is not None and approval_check is None:
-                        owned_record.pop("past_precharge_span", None)
-
-                await _finish_precharge_cleanup(unwind_reservation(), exc)
-                raise
-        permit_model = permit_validation.permit
-        if not permit_validation.allowed:
-            # The final authorization refused the reservation. If the denial
-            # write fails, the wrapper still owns the unspent enterprise use.
-            if owned_record is not None and approval_check is None:
-                owned_record.pop("past_precharge_span", None)
-            audit_event = await _audit_mcp_invocation(
-                effects_committed=False,
-                decision=decision,
-                endpoint=endpoint,
-                transport=transport,
-                ok=False,
-                error=permit_validation.reason,
-                extra_metadata={
-                    "permit_id": permit_id,
-                    "idempotency_key": idempotency_key,
-                    "request_hash": effective_request_hash,
-                    **(
-                        {"denial_details": permit_validation.details}
-                        if permit_validation.details
-                        else {}
-                    ),
-                    **_approval_metadata(approval_check),
-                    **jev_metadata,
-                },
-            )
-            receipt_payload = None
-            reason = permit_validation.reason or "permit_denied"
-            if permit_model:
-                receipt_payload = await _finalize_governed_denial(
-                    unaccepted_iga_use=iga_granted_use,
-                    unaccepted_action_owner_id=idem_begin.record_id
-                    if idem_begin
-                    else None,
-                    idem=idem,
-                    effects_committed=False,
-                    approval_consumed=approval_check is not None,
-                    permit_model=permit_model,
-                    wallet_id=wallet_id,
-                    key_id=auth.key_id,
-                    endpoint=idempotency_endpoint,
-                    idempotency_key=idempotency_key,
-                    tool_name=tool_name,
-                    request_payload=effective_request_payload,
-                    arguments=arguments,
-                    registered_cost=registered_cost,
-                    audit_event_id=audit_event.event_id,
-                    reason=reason,
-                    reason_code=reason,
-                    outcome="denied",
-                    status_code=403,
-                    approval_id=(
-                        approval_check.approval_id if approval_check else None
-                    ),
-                )
-            elif permit_validation.reason:
-                await _complete_governed_denial_idempotency(
-                    approval_consumed=approval_check is not None,
-                    unaccepted_iga_use=iga_granted_use,
-                    tool_name=tool_name,
-                    unaccepted_action_owner_id=idem_begin.record_id
-                    if idem_begin
-                    else None,
-                    idem=idem,
-                    idem_started=idem_started,
-                    wallet_id=wallet_id,
-                    endpoint=idempotency_endpoint,
-                    idempotency_key=idempotency_key,
-                    reason=permit_validation.reason,
-                )
-            raise ToolPermissionDenied(
-                reason,
-                receipt=receipt_payload,
-                details=permit_validation.details,
-            )
+        reservation = await _reserve_governed_invocation(
+            call,
+            auth=auth,
+            intent_id=intent_id,
+            dispatch_service=dispatch_service,
+            service=service,
+            permit_model=permit_model,
+            owned_record=owned_record,
+            action_bound=action_identity is not None,
+            verified_intent=verified_intent,
+            effective_request_hash=effective_request_hash,
+            iga_granted_use=iga_granted_use,
+            jev_metadata=jev_metadata,
+            idem_started=idem_started,
+        )
+        if isinstance(reservation, _ReplayedInvocation):
+            return reservation.response
+        permit_model, dispatch_attempt = reservation
 
     description = f"MCP {transport} invoke {tool_name}"
     if quoted is not None and quote_id:
@@ -4391,6 +4142,344 @@ async def _execute_registered_tool_inner(
         # still uncovered. That was the original defect.
         raise last_exc
     return response_payload
+
+
+@dataclass(frozen=True, slots=True, kw_only=True, repr=False)
+class _InvocationContext:
+    """Inputs shared by budget reservation, execution and receipt persistence.
+
+    The permit returned by reservation and the subsequent charge travel
+    separately. An earlier permit snapshot cannot authorize execution.
+    """
+
+    tool_name: str
+    arguments: dict[str, Any]
+    effective_request_payload: dict[str, Any]
+    wallet_id: str
+    key_id: str | None
+    permit_id: str | None
+    endpoint: str
+    transport: str
+    governed_call: bool
+    idem: IdempotencyService
+    idem_begin: IdempotencyBegin | None
+    idempotency_endpoint: str
+    idempotency_key: str | None
+    registered_cost: Decimal
+    decision: PolicyDecision
+    policy_metadata: dict[str, Any]
+    approval_check: ApprovalCheck | None
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _ReplayedInvocation:
+    """Prepare discovered a completed intent. No charge or dispatch is due."""
+
+    response: dict[str, Any]
+
+
+async def _reserve_governed_invocation(
+    call: _InvocationContext,
+    *,
+    auth: AuthContext,
+    intent_id: str | None,
+    dispatch_service: McpDispatchAttemptService | None,
+    service: dict[str, Any],
+    permit_model: PermitModel | None,
+    owned_record: dict[str, Any] | None,
+    action_bound: bool,
+    verified_intent: VerifiedIntent | None,
+    effective_request_hash: str,
+    iga_granted_use: tuple[EnterprisePrincipal, str, str, IGAUseReservation | None]
+    | None,
+    jev_metadata: dict[str, Any],
+    idem_started: bool,
+) -> tuple[PermitModel | None, McpDispatchAttemptModel | None] | _ReplayedInvocation:
+    """Reserve once, return an authorized replay, or finish a denial."""
+    dispatch_attempt = None
+    if dispatch_service is not None:
+        if call.idem_begin is None or permit_model is None:
+            raise RuntimeError("upstream_governance_context_missing")
+        try:
+            (
+                permit_validation,
+                dispatch_attempt,
+            ) = await dispatch_service.authorize_reserve_and_prepare(
+                verified_intent=verified_intent,
+                idempotency_record_id=call.idem_begin.record_id,
+                wallet_id=call.wallet_id,
+                permit_id=permit_model.permit_id,
+                approval_id=(
+                    call.approval_check.approval_id if call.approval_check else None
+                ),
+                key_id=call.key_id,
+                public_tool_id=call.tool_name,
+                upstream_tool_name=str(service["upstream_tool_name"]),
+                upstream_origin=str(service["upstream_origin"]),
+                request_hash=call.idem_begin.request_hash,
+                credits_authorized=call.registered_cost,
+                arguments=call.arguments,
+                intent_id=intent_id,
+            )
+        except IntentIdCrossKeyReplay as replay_exc:
+            # Same intent under a new key already finished: return the
+            # prior receipt without a second debit or dispatch, and bind
+            # that outcome to this key so retries of the new key also
+            # replay. Receipt retrieval must not keep the IGA use spent
+            # for an invocation that did not dispatch.
+            await _release_iga_use(
+                iga_granted_use,
+                call.tool_name,
+                reason="intent_id_cross_key_replay",
+            )
+            adopted = IdempotencyReplay(
+                response_reference=replay_exc.response_reference,
+                response_json=replay_exc.response_json,
+                status_code=replay_exc.status_code,
+            )
+            try:
+                await _assert_governed_replay_access(
+                    permit_id=call.permit_id,
+                    wallet_id=call.wallet_id,
+                    tool_name=call.tool_name,
+                    key_id=call.key_id,
+                    replay=adopted,
+                )
+                await _assert_replay_iga_access(auth=auth, tool_name=call.tool_name)
+            except ToolPermissionDenied:
+                await call.idem.abandon(
+                    wallet_id=call.wallet_id,
+                    endpoint=call.idempotency_endpoint,
+                    idempotency_key=call.idempotency_key or "",
+                    expected_record_id=call.idem_begin.record_id,
+                )
+                if owned_record is not None:
+                    owned_record.pop("record_id", None)
+                raise
+            await call.idem.complete(
+                wallet_id=call.wallet_id,
+                endpoint=call.idempotency_endpoint,
+                idempotency_key=call.idempotency_key or "",
+                response_reference=replay_exc.response_reference,
+                response_json=replay_exc.response_json,
+                status_code=replay_exc.status_code,
+                expected_record_id=call.idem_begin.record_id,
+            )
+            if owned_record is not None:
+                owned_record.pop("record_id", None)
+            await _raise_replayed_error(adopted)
+            return _ReplayedInvocation(replay_exc.response_json)
+        except IdempotencyInProgressError:
+            # Cross-key intent still flying (or prepare contention that
+            # surfaces as in-progress). Do not mint a terminal
+            # upstream_prepare_failed against this new key. Hand the IGA
+            # use back and abandon the claim so a later retry can adopt
+            # the prior outcome once it finishes.
+            await _release_iga_use(
+                iga_granted_use,
+                call.tool_name,
+                reason="idempotency_in_progress",
+            )
+            await call.idem.abandon(
+                wallet_id=call.wallet_id,
+                endpoint=call.idempotency_endpoint,
+                idempotency_key=call.idempotency_key or "",
+                expected_record_id=call.idem_begin.record_id,
+            )
+            if owned_record is not None:
+                owned_record.pop("record_id", None)
+            # Even if another owner claimed the row, answer retryable
+            # in-progress rather than a prepare failure.
+            raise
+        except DispatchPrepareCommitUncertainError:
+            # A durable attempt may already exist or have advanced. Only
+            # its owner/reconciler may classify it; this activation must
+            # not write a competing receipt or complete idempotency.
+            raise IdempotencyInProgressError("idempotency_in_progress") from None
+        except PermitWriteContendedError:
+            # The reservation's counter predicate lost to a concurrent
+            # move and its transaction rolled back: no attempt, no
+            # reservation, nothing to compensate. This is not a prepare
+            # failure to complete against the key (that would replay a
+            # transient loss forever for a call that is in budget and
+            # under its cap). It reaches the governed wrapper, which
+            # releases the in-progress record and answers -32005 so the
+            # caller retries the same key.
+            raise
+        except Exception as exc:
+            if action_bound and not isinstance(exc, DispatchPrepareRolledBackError):
+                # Unknown preparation failures cannot prove non-acceptance.
+                raise IdempotencyInProgressError("idempotency_in_progress") from exc
+            reason = "upstream_prepare_failed"
+            audit_event = await _audit_mcp_invocation(
+                effects_committed=False,
+                decision=call.decision,
+                endpoint=call.endpoint,
+                transport=call.transport,
+                ok=False,
+                error=reason,
+                extra_metadata={
+                    **call.policy_metadata,
+                    **_trust_metadata(
+                        permit_id=call.permit_id,
+                        idempotency_key=call.idempotency_key,
+                        request_payload=call.effective_request_payload,
+                        arguments=call.arguments,
+                    ),
+                    **_approval_metadata(call.approval_check),
+                },
+            )
+            prepare_failure_receipt = await _finalize_governed_denial(
+                unaccepted_iga_use=iga_granted_use,
+                unaccepted_action_owner_id=call.idem_begin.record_id,
+                idem=call.idem,
+                effects_committed=False,
+                approval_consumed=call.approval_check is not None,
+                permit_model=permit_model,
+                wallet_id=call.wallet_id,
+                key_id=call.key_id,
+                endpoint=call.idempotency_endpoint,
+                idempotency_key=call.idempotency_key,
+                tool_name=call.tool_name,
+                request_payload=call.effective_request_payload,
+                arguments=call.arguments,
+                registered_cost=call.registered_cost,
+                audit_event_id=audit_event.event_id,
+                reason=reason,
+                reason_code=reason,
+                outcome="failed_refunded",
+                status_code=502,
+                idempotency_record_id=call.idem_begin.record_id,
+                approval_id=(
+                    call.approval_check.approval_id if call.approval_check else None
+                ),
+            )
+            raise GovernedToolError(
+                reason,
+                receipt=prepare_failure_receipt,
+                status_code=502,
+                jsonrpc_code=-32006,
+            ) from exc
+    else:
+        # Permit counters are not keyed by invocation. Wait for the one
+        # reservation's verdict even if the requester disconnects during
+        # commit. Never infer ownership from an aggregate permit balance.
+        reservation = asyncio.create_task(
+            get_permit_service().authorize_and_reserve(
+                permit_id=call.permit_id or "",
+                wallet_id=call.wallet_id,
+                tool_name=call.tool_name,
+                estimated_credits=call.registered_cost,
+                key_id=call.key_id,
+                arguments=call.arguments,
+            )
+        )
+        try:
+            permit_validation = await asyncio.shield(reservation)
+        except asyncio.CancelledError as exc:
+
+            async def unwind_reservation() -> None:
+                try:
+                    verdict = await reservation
+                except PermitWriteContendedError:
+                    # The counter transaction rolled back. Restore the
+                    # wrapper's pre-reservation cleanup without decrementing
+                    # any other caller's counters or freeing a spent approval.
+                    if owned_record is not None and call.approval_check is None:
+                        owned_record.pop("past_precharge_span", None)
+                    return
+                if verdict.allowed:
+                    if (
+                        verdict.permit is None
+                        or not await _release_local_permit_reservation(
+                            verdict.permit,
+                            call.registered_cost,
+                            call.tool_name,
+                            reason="reservation_cancelled",
+                        )
+                    ):
+                        return
+                if owned_record is not None and call.approval_check is None:
+                    owned_record.pop("past_precharge_span", None)
+
+            await _finish_precharge_cleanup(unwind_reservation(), exc)
+            raise
+    permit_model = permit_validation.permit
+    if not permit_validation.allowed:
+        # The final authorization refused the reservation. If the denial
+        # write fails, the wrapper still owns the unspent enterprise use.
+        if owned_record is not None and call.approval_check is None:
+            owned_record.pop("past_precharge_span", None)
+        audit_event = await _audit_mcp_invocation(
+            effects_committed=False,
+            decision=call.decision,
+            endpoint=call.endpoint,
+            transport=call.transport,
+            ok=False,
+            error=permit_validation.reason,
+            extra_metadata={
+                "permit_id": call.permit_id,
+                "idempotency_key": call.idempotency_key,
+                "request_hash": effective_request_hash,
+                **(
+                    {"denial_details": permit_validation.details}
+                    if permit_validation.details
+                    else {}
+                ),
+                **_approval_metadata(call.approval_check),
+                **jev_metadata,
+            },
+        )
+        receipt_payload = None
+        reason = permit_validation.reason or "permit_denied"
+        if permit_model:
+            receipt_payload = await _finalize_governed_denial(
+                unaccepted_iga_use=iga_granted_use,
+                unaccepted_action_owner_id=call.idem_begin.record_id
+                if call.idem_begin
+                else None,
+                idem=call.idem,
+                effects_committed=False,
+                approval_consumed=call.approval_check is not None,
+                permit_model=permit_model,
+                wallet_id=call.wallet_id,
+                key_id=call.key_id,
+                endpoint=call.idempotency_endpoint,
+                idempotency_key=call.idempotency_key,
+                tool_name=call.tool_name,
+                request_payload=call.effective_request_payload,
+                arguments=call.arguments,
+                registered_cost=call.registered_cost,
+                audit_event_id=audit_event.event_id,
+                reason=reason,
+                reason_code=reason,
+                outcome="denied",
+                status_code=403,
+                approval_id=(
+                    call.approval_check.approval_id if call.approval_check else None
+                ),
+            )
+        elif permit_validation.reason:
+            await _complete_governed_denial_idempotency(
+                approval_consumed=call.approval_check is not None,
+                unaccepted_iga_use=iga_granted_use,
+                tool_name=call.tool_name,
+                unaccepted_action_owner_id=call.idem_begin.record_id
+                if call.idem_begin
+                else None,
+                idem=call.idem,
+                idem_started=idem_started,
+                wallet_id=call.wallet_id,
+                endpoint=call.idempotency_endpoint,
+                idempotency_key=call.idempotency_key,
+                reason=permit_validation.reason,
+            )
+        raise ToolPermissionDenied(
+            reason,
+            receipt=receipt_payload,
+            details=permit_validation.details,
+        )
+    return permit_model, dispatch_attempt
 
 
 def _dispatch_audit_metadata(attempt: Any | None) -> dict[str, Any]:

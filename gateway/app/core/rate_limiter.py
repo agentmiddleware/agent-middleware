@@ -490,20 +490,6 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         )
         return f"{namespace}:{_PREAUTH_BUCKET_PREFIX}:client:{_client_id(request)}"
 
-    async def _reserve(
-        self,
-        bucket_key: str,
-        now: float,
-        limit: int,
-        *,
-        force_memory: bool = False,
-    ) -> tuple[bool, int]:
-        """Take one unit of a bucket's budget; see ``_reserve_counted``."""
-        exhausted, reset_in, _in_memory = await self._reserve_counted(
-            bucket_key, now, limit, force_memory=force_memory
-        )
-        return exhausted, reset_in
-
     async def _reserve_counted(
         self,
         bucket_key: str,
@@ -665,7 +651,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         """Take a deployment-wide reservation, but never refuse the request.
 
         Returns ``(reserved, over_ceiling_reset, in_memory)``. When the ceiling
-        is spent the unit is not taken (``_reserve`` hands it straight back, so
+        is spent the unit is not taken (``_reserve_counted`` returns it, so
         the counter keeps meaning "reservations held") and
         ``over_ceiling_reset`` is the seconds until the window resets. The
         request is not refused here: it still reaches authentication, so a

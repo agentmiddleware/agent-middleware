@@ -228,16 +228,22 @@ async def test_accepted_credentials_hand_their_reservation_back() -> None:
     now = time.time()
 
     for _ in range(limited.preauth_limit + 5):
-        exhausted, _reset = await limited._reserve(bucket, now, limited.preauth_limit)
+        exhausted, _reset, in_memory = await limited._reserve_counted(
+            bucket, now, limited.preauth_limit
+        )
         assert exhausted is False
-        await limited._release(bucket, now)
+        await limited._release(bucket, now, force_memory=in_memory)
 
     assert limited._requests.get(bucket) in (None, [])
 
     for _ in range(limited.preauth_limit):
-        exhausted, _reset = await limited._reserve(bucket, now, limited.preauth_limit)
+        exhausted, _reset, _ = await limited._reserve_counted(
+            bucket, now, limited.preauth_limit
+        )
         assert exhausted is False
-    exhausted, reset_in = await limited._reserve(bucket, now, limited.preauth_limit)
+    exhausted, reset_in, _ = await limited._reserve_counted(
+        bucket, now, limited.preauth_limit
+    )
     assert exhausted is True
     assert reset_in >= 1
 

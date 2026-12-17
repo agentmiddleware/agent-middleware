@@ -188,11 +188,11 @@
             <p class="hero-v2-boundary">For each accepted request key, the gateway calls the configured upstream tool at most once and debits at most once. Finalized or reconciled calls have a signed receipt.</p>
             <div class="hero-v2-actions">
               <button class="hero-v2-action hero-v2-action-primary" id="home-key-trigger" type="button" aria-haspopup="dialog" aria-controls="home-key-panel" data-analytics-event="demo_key_click" data-cta-id="home-key-trigger" hidden>Get a demo key</button>
-              <noscript><a class="hero-v2-action hero-v2-action-primary" href="/demo-key/">Get a demo key</a></noscript>
+              <a class="hero-v2-action hero-v2-action-primary" id="home-key-fallback" href="#home-hero-curl">Get a demo key with curl</a>
               <a class="hero-v2-action hero-v2-action-secondary" href="https://github.com/agentmiddleware/amw-demo" rel="noopener noreferrer">Run the quickstart: amw-demo <span aria-hidden="true">→</span></a>
             </div>
           </div>
-          <section class="hero-v2-code" aria-label="Quickstart commands">
+          <section class="hero-v2-code" id="retry-demo" aria-label="Quickstart commands">
             <div class="hero-v2-tabs">
               <span class="hero-v2-tab hero-v2-tab-active">Python</span>
               <span class="hero-v2-tab"><code>curl</code></span>
@@ -206,13 +206,13 @@ pip install -e .
 export AMW_API_KEY='YOUR_DEMO_KEY'
 export AMW_WALLET_ID='YOUR_WALLET_ID'
 python examples/permit_echo_retry.py</code></pre>
-              <button id="home-hero-python-copy" type="button" aria-label="Copy Python commands" disabled>Copy</button>
+              <button id="home-hero-python-copy" type="button" aria-label="Copy Python commands" hidden disabled>Copy</button>
             </div>
             <div class="hero-v2-command-row hero-v2-curl-row">
               <pre id="home-hero-curl" tabindex="0"><code>curl -s -X POST https://api.agentmiddleware.dev/v1/demo/keys</code></pre>
-              <button id="home-hero-curl-copy" type="button" aria-label="Copy curl command">Copy</button>
+              <button id="home-hero-curl-copy" type="button" aria-label="Copy curl command" hidden>Copy</button>
             </div>
-            <p class="hero-v2-code-note">After you get a demo key, Copy includes the key and wallet ID in the Python commands. With curl, replace both export placeholders using <code>api_key</code> and <code>wallet_id</code> from the response.</p>
+            <p class="hero-v2-code-note"><span id="home-copy-help" hidden>After you get a demo key, Copy includes the key and wallet ID in the Python commands. </span>With curl, replace both export placeholders using <code>api_key</code> and <code>wallet_id</code> from the response.</p>
             <p class="hero-v2-copy-status" id="home-hero-copy-status" role="status" aria-live="polite"></p>
           </section>
           <section class="hero-v2-flow" aria-label="Four step request flow">

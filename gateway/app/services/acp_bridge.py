@@ -29,18 +29,23 @@ metadata.
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable, Callable
 from datetime import timedelta
 from decimal import Decimal
-from typing import Any
+from typing import Any, cast
 
 from pydantic import ValidationError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
+from app.core.resilience import run_with_write_conflict_retry
 from app.core.time import utc_now
+from app.db.database import get_session_factory
 from app.schemas.acp import ACPCheckoutRequest, ACPCheckoutResponse, ACPLineItem
-from app.schemas.trust import PermitCreateRequest
+from app.schemas.trust import PermitCreateRequest, ReceiptResponse
 from app.services.audit_log import record_audit_event
 from app.services.idempotency import (
+    ACP_CHECKOUT_ENDPOINT,
     IdempotencyBegin,
     IdempotencyConflictError,
     IdempotencyInProgressError,
@@ -48,14 +53,13 @@ from app.services.idempotency import (
 )
 from app.services.ownership import CallerIdentity
 from app.services.permits import PermitError, get_permit_service
-from app.services.receipts import get_receipt_service
+from app.services.receipts import ReceiptWriteContendedError, get_receipt_service
 from app.services.signing_keys import sha256_hex
 from app.services.stripe_integration import get_stripe_integration
 
 logger = logging.getLogger(__name__)
 
 ACP_CHECKOUT_TOOL = "acp.checkout"
-ACP_CHECKOUT_ENDPOINT = "/v1/billing/acp/checkout"
 # Short expiry: the permit exists only to bound this one checkout, so it must
 # not remain reservable long after the settlement window has passed.
 ACP_PERMIT_TTL = timedelta(minutes=15)
@@ -189,6 +193,65 @@ def translate_to_permit_bounds(
         raise PermitError("acp_permit_bounds_invalid") from exc
 
 
+class _ReceiptCommitUncertain(RuntimeError):
+    """A settlement may already exist. Never compensate this reservation."""
+
+
+async def _commit_checkout_receipt(
+    record_id: str,
+    issue: Callable[[AsyncSession], Awaitable[ReceiptResponse]],
+) -> ReceiptResponse:
+    """Share one transaction across receipt checks, signing and insertion.
+
+    Only the receipt restarts on contention. The charge, charge checkpoint and
+    signed audit event have all completed before this transaction starts.
+    """
+    factory = get_session_factory()
+    commit_attempted = False
+
+    async def write_once() -> ReceiptResponse:
+        nonlocal commit_attempted
+        async with factory() as session:
+            receipt = await issue(session)
+            # Sticky across retries. A later error before commit cannot prove
+            # that an earlier ambiguous commit rolled back.
+            commit_attempted = True
+            await session.commit()
+            return receipt
+
+    try:
+        return cast(
+            ReceiptResponse,
+            await run_with_write_conflict_retry(
+                write_once,
+                on_exhausted=lambda exc: ReceiptWriteContendedError(
+                    "receipt_write_contended"
+                ),
+            ),
+        )
+    except Exception as write_error:
+        if not commit_attempted:
+            raise
+        # Recheck the durable link in a new transaction. A failed lookup,
+        # a temporarily missing row or an unverifiable receipt cannot prove
+        # that releasing the reservation is safe.
+        try:
+            existing = await get_receipt_service().get_receipt_by_idempotency_record_id(
+                record_id
+            )
+            if existing is None:
+                raise _ReceiptCommitUncertain from write_error
+            async with factory() as session:
+                adopted = await issue(session)
+                if adopted.receipt_id != existing.receipt_id:
+                    raise _ReceiptCommitUncertain from write_error
+                return adopted
+        except _ReceiptCommitUncertain:
+            raise
+        except Exception as recovery_error:
+            raise _ReceiptCommitUncertain from recovery_error
+
+
 class ACPCommerceAdapter:
     """Executes ACP checkouts through the governed trust-plane loop."""
 
@@ -215,7 +278,9 @@ class ACPCommerceAdapter:
         }
 
     @staticmethod
-    async def _abandon_intent(*, agent_wallet_id: str, intent_id: str) -> None:
+    async def _abandon_intent(
+        *, agent_wallet_id: str, intent_id: str, record_id: str
+    ) -> None:
         # Failed checkouts must not pin the intent id forever: abandon only
         # deletes an uncompleted, uncharged record, so a settled checkout's
         # replay is never destroyed by this call.
@@ -223,6 +288,7 @@ class ACPCommerceAdapter:
             wallet_id=agent_wallet_id,
             endpoint=ACP_CHECKOUT_ENDPOINT,
             idempotency_key=intent_id,
+            expected_record_id=record_id,
         )
 
     @staticmethod
@@ -285,9 +351,9 @@ class ACPCommerceAdapter:
         funded wallet. The wallet itself is never debited here — the permit
         reservation is the economic bound.
 
-        Any failure after the budget reservation releases the exact reserved
-        amount and abandons the intent's idempotency record before
-        re-raising, so no partial checkout state survives.
+        Release the reservation on a definite failure before receipt commit.
+        Hold it across ambiguous commits so the same intent can recover the
+        signed receipt without repeating the charge.
         """
         # 1. Server-side total; the client-asserted number is checked for
         # exact equality and never trusted (checklist items 3 and 4).
@@ -313,6 +379,12 @@ class ACPCommerceAdapter:
             agent_wallet_id=agent_wallet_id,
             key_id=key_id,
         )
+        receipt_request = {
+            "intent_id": request.intent_id,
+            "merchant_domain": request.merchant_domain,
+            "line_items_digest": idem_payload["line_items_digest"],
+            "client_total": request.client_total,
+        }
         try:
             begun = await idem.begin_with_record(
                 wallet_id=agent_wallet_id,
@@ -360,16 +432,40 @@ class ACPCommerceAdapter:
             if not stale:
                 raise ACPBridgeError("acp_intent_in_progress") from exc
             assert record is not None
-            receipt = await get_receipt_service().get_receipt_by_idempotency_record_id(
-                record.record_id
-            )
-            if receipt is not None and receipt.audit_event_id is not None:
+            service = get_receipt_service()
+            try:
+                receipt = await service.get_receipt_by_idempotency_record_id(
+                    record.record_id
+                )
+                if receipt is not None:
+                    valid, _, verified = await service.verify_receipt(
+                        receipt.receipt_id
+                    )
+            except Exception as lookup_error:
+                # An unavailable receipt store cannot prove it is safe to retry.
+                raise ACPBridgeError("acp_intent_in_progress") from lookup_error
+            if receipt is not None:
+                # Never turn a failed commit recheck into an unverified success
+                # when the record becomes stale. Use the verified row itself.
+                if (
+                    not valid
+                    or verified is None
+                    or verified.receipt_id != receipt.receipt_id
+                    or verified.idempotency_record_id != record.record_id
+                    or verified.wallet_id != agent_wallet_id
+                    or verified.key_id != key_id
+                    or verified.tool != ACP_CHECKOUT_TOOL
+                    or verified.outcome != "success"
+                    or not verified.audit_event_id
+                    or verified.request_hash != sha256_hex(receipt_request)
+                ):
+                    raise ACPBridgeError("acp_intent_in_progress") from exc
                 recovered = ACPCheckoutResponse(
                     order_id=order_id,
                     intent_id=request.intent_id,
-                    permit_id=receipt.permit_id,
-                    receipt_id=receipt.receipt_id,
-                    audit_event_id=receipt.audit_event_id,
+                    permit_id=verified.permit_id,
+                    receipt_id=verified.receipt_id,
+                    audit_event_id=verified.audit_event_id,
                     derived_total=derived_total,
                     status="settled",
                 )
@@ -377,7 +473,8 @@ class ACPCommerceAdapter:
                     wallet_id=agent_wallet_id,
                     endpoint=ACP_CHECKOUT_ENDPOINT,
                     idempotency_key=request.intent_id,
-                    response_reference=receipt.receipt_id,
+                    expected_record_id=record.record_id,
+                    response_reference=verified.receipt_id,
                     response_json=recovered.model_dump(mode="json"),
                     status_code=200,
                 )
@@ -408,7 +505,9 @@ class ACPCommerceAdapter:
                     order_id,
                 )
             await self._abandon_intent(
-                agent_wallet_id=agent_wallet_id, intent_id=request.intent_id
+                agent_wallet_id=agent_wallet_id,
+                intent_id=request.intent_id,
+                record_id=record.record_id,
             )
             try:
                 begun = await idem.begin_with_record(
@@ -449,11 +548,14 @@ class ACPCommerceAdapter:
                     sponsor_wallet_id=sponsor_wallet_id,
                     agent_wallet_id=agent_wallet_id,
                     key_id=key_id,
-                )
+                ),
+                refresh_after_commit=False,
             )
         except PermitError as exc:
             await self._abandon_intent(
-                agent_wallet_id=agent_wallet_id, intent_id=request.intent_id
+                agent_wallet_id=agent_wallet_id,
+                intent_id=request.intent_id,
+                record_id=begun.record_id,
             )
             raise ACPBridgeError(exc.reason) from exc
 
@@ -476,17 +578,21 @@ class ACPCommerceAdapter:
             )
         except PermitError as exc:
             await self._abandon_intent(
-                agent_wallet_id=agent_wallet_id, intent_id=request.intent_id
+                agent_wallet_id=agent_wallet_id,
+                intent_id=request.intent_id,
+                record_id=begun.record_id,
             )
             raise ACPBridgeError(exc.reason) from exc
         if not validation.allowed:
             await self._abandon_intent(
-                agent_wallet_id=agent_wallet_id, intent_id=request.intent_id
+                agent_wallet_id=agent_wallet_id,
+                intent_id=request.intent_id,
+                record_id=begun.record_id,
             )
             raise ACPBridgeError(validation.reason or "acp_authorization_denied")
 
-        # 5. From here on, every failure must release the exact reservation
-        # (and free the intent id) before re-raising: no partial state. Each
+        # 5. Compensate definite failures before receipt commit. Never
+        # compensate an ambiguous or committed receipt. Each
         # compensation step is guarded on its own: this runs inside an except
         # block, so an unguarded failure here would REPLACE the original
         # error being handled — and a failing release must never stop the
@@ -509,7 +615,9 @@ class ACPCommerceAdapter:
                 )
             try:
                 await self._abandon_intent(
-                    agent_wallet_id=agent_wallet_id, intent_id=request.intent_id
+                    agent_wallet_id=agent_wallet_id,
+                    intent_id=request.intent_id,
+                    record_id=begun.record_id,
                 )
             except Exception:
                 logger.exception(
@@ -517,12 +625,12 @@ class ACPCommerceAdapter:
                     order_id,
                 )
 
-        async def _record_rollback_evidence(
+        async def _record_failure_evidence(
             event: str,
             failure: BaseException,
             extra_metadata: dict[str, Any] | None = None,
         ) -> None:
-            # A rollback after the charge attempt may be hiding real money
+            # A failure after the charge attempt may be hiding real money
             # movement: a transport failure (timeout/connection reset) can
             # land AFTER Stripe captured, and a definitively non-settled
             # status can still resolve later on Stripe's side. Best-effort
@@ -586,7 +694,7 @@ class ACPCommerceAdapter:
                 )
                 raise RuntimeError("acp_spt_not_settled")
         except Exception as exc:
-            await _record_rollback_evidence(
+            await _record_failure_evidence(
                 "acp_checkout_charge_failed", exc, charge_evidence
             )
             await _rollback()
@@ -596,12 +704,28 @@ class ACPCommerceAdapter:
         # Sets ledger_entry_id on the idempotency record, preventing abandon()
         # from deleting it if audit/receipt creation fails below. This prevents
         # cart rebinding even if post-charge bookkeeping fails.
-        await idem.mark_charged(
-            wallet_id=agent_wallet_id,
-            endpoint=ACP_CHECKOUT_ENDPOINT,
-            idempotency_key=request.intent_id,
-            ledger_entry_id=charge.get("payment_intent_id") or "unknown",
-        )
+        try:
+            await idem.mark_charged(
+                wallet_id=agent_wallet_id,
+                endpoint=ACP_CHECKOUT_ENDPOINT,
+                idempotency_key=request.intent_id,
+                expected_record_id=begun.record_id,
+                ledger_entry_id=charge.get("payment_intent_id") or "unknown",
+            )
+        except IdempotencyInProgressError as exc:
+            # Settlement already happened. Never roll back or finalize a
+            # replacement owner's intent when our checkpoint lost its row.
+            await _record_failure_evidence(
+                "acp_charge_owner_lost",
+                exc,
+                {
+                    "idempotency_record_id": begun.record_id,
+                    "permit_id": permit.permit_id,
+                    "stripe_payment_intent_id": charge.get("payment_intent_id"),
+                    "stripe_payment_status": charge.get("status"),
+                },
+            )
+            raise ACPBridgeError("acp_intent_in_progress") from exc
 
         try:
             # 7. Bind the order to the tamper-evident chain: the order id is
@@ -633,38 +757,43 @@ class ACPCommerceAdapter:
             # ledger entry exists (the adapter never mints or debits
             # credits). The idempotency record link makes the receipt itself
             # replay-safe.
-            receipt = await get_receipt_service().create_receipt(
-                permit_id=permit.permit_id,
-                wallet_id=agent_wallet_id,
-                key_id=key_id,
-                tool=ACP_CHECKOUT_TOOL,
-                request_payload={
-                    "intent_id": request.intent_id,
-                    "merchant_domain": request.merchant_domain,
-                    "line_items_digest": line_items_digest(request.line_items),
-                    "client_total": request.client_total,
-                },
-                response_payload={
-                    "order_id": order_id,
-                    "stripe_payment_intent_id": charge.get("payment_intent_id"),
-                    "payment_status": charge.get("status"),
-                    "derived_total": derived_total,
-                    "currency": currency,
-                },
-                ledger_entry_id=None,
-                credits_authorized=credits,
-                credits_charged=credits,
-                outcome="success",
-                audit_event_id=event.event_id,
-                idempotency_record_id=begun.record_id,
-            )
+            async def issue_receipt(session: AsyncSession) -> ReceiptResponse:
+                return await get_receipt_service().create_receipt(
+                    session=session,
+                    prepared_signing_key_id=event.signature_key_id,
+                    permit_id=permit.permit_id,
+                    wallet_id=agent_wallet_id,
+                    key_id=key_id,
+                    tool=ACP_CHECKOUT_TOOL,
+                    request_payload=receipt_request,
+                    response_payload={
+                        "order_id": order_id,
+                        "stripe_payment_intent_id": charge.get("payment_intent_id"),
+                        "payment_status": charge.get("status"),
+                        "derived_total": derived_total,
+                        "currency": currency,
+                    },
+                    ledger_entry_id=None,
+                    credits_authorized=credits,
+                    credits_charged=credits,
+                    outcome="success",
+                    audit_event_id=event.event_id,
+                    idempotency_record_id=begun.record_id,
+                )
 
+            receipt = await _commit_checkout_receipt(begun.record_id, issue_receipt)
+
+        except _ReceiptCommitUncertain as exc:
+            # Keep both the charged intent and its reservation. The existing
+            # stale-intent recovery path can later verify and complete it.
+            await _record_failure_evidence("acp_receipt_commit_uncertain", exc)
+            raise ACPBridgeError("acp_intent_in_progress") from exc
         except ACPBridgeError as exc:
-            await _record_rollback_evidence("acp_settlement_record_failed", exc)
+            await _record_failure_evidence("acp_settlement_record_failed", exc)
             await _rollback()
             raise
         except Exception as exc:
-            await _record_rollback_evidence("acp_settlement_record_failed", exc)
+            await _record_failure_evidence("acp_settlement_record_failed", exc)
             await _rollback()
             raise ACPBridgeError("acp_settlement_record_failed") from exc
 
@@ -686,6 +815,7 @@ class ACPCommerceAdapter:
             wallet_id=agent_wallet_id,
             endpoint=ACP_CHECKOUT_ENDPOINT,
             idempotency_key=request.intent_id,
+            expected_record_id=begun.record_id,
             response_reference=receipt.receipt_id,
             response_json=response.model_dump(mode="json"),
             status_code=200,

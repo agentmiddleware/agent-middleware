@@ -22,10 +22,11 @@ from typing import Any
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 
+from app.core.config import get_settings
 from app.core.health import gather_dependency_report
-from app.db.database import get_session_factory
+from app.db.database import get_engine, get_session_factory
 from app.db.models import LedgerEntryModel, ReceiptModel, SigningKeyModel
 from app.main import app
 from app.schemas.billing import ServiceCategory
@@ -314,24 +315,77 @@ async def test_health_reports_a_key_row_bound_to_other_key_material(
 
 
 @pytest.mark.anyio
-async def test_health_logs_a_key_row_read_that_fails(
+@pytest.mark.parametrize("proof_surfaces", [False, True])
+async def test_unreadable_signing_row_blocks_readiness_until_reads_recover(
+    client: AsyncClient,
     clean_database: None,
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
+    proof_surfaces: bool,
 ) -> None:
-    async def broken(self: SigningKeyService) -> None:
-        raise RuntimeError("row read failed")
+    """A working SELECT 1 alone cannot establish signing readiness."""
+    monkeypatch.setattr(get_settings(), "ENABLE_PROOF_SURFACES", proof_surfaces)
+    signer = get_signing_key_service()
+    key = await signer.ensure_active_key()
+    engine = get_engine()
+    assert engine is not None
 
-    monkeypatch.setattr(SigningKeyService, "configured_key_problem", broken)
-    with caplog.at_level("WARNING", logger="app.core.health"):
-        report = await gather_dependency_report()
+    def fail_signing_read(conn, cursor, statement, params, context, many):
+        if "from signing_keys" in statement.lower():
+            raise RuntimeError("injected private driver detail")
 
-    assert report["dependencies"]["signing_key"]["status"] == "up"
+    event.listen(engine.sync_engine, "before_cursor_execute", fail_signing_read)
+    try:
+        with pytest.raises(RuntimeError, match="injected private driver detail"):
+            await signer.assert_ready_to_sign()
+        with caplog.at_level("WARNING", logger="app.core.health"):
+            ready = await client.get("/health/ready")
+            deps = await client.get("/health/dependencies")
+        live = await client.get("/health")
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", fail_signing_read)
+
+    assert live.status_code == 200, live.text
+    assert ready.status_code == 503, ready.text
+    assert ready.json()["status"] == "not_ready"
+    assert ready.json()["checks"]["database"]["status"] == "up"
+    assert deps.status_code == 200
+    report = deps.json()
+    assert report["status"] == "degraded"
+    assert report["dependencies"]["postgres"]["status"] == "up"
+    assert "signing_key" in report["unhealthy"]
+    for checks in (ready.json()["checks"], report["dependencies"]):
+        assert checks["signing_key"]["status"] == "down"
+        assert checks["signing_key"]["state"] == "unreadable"
+        assert checks["signing_key"]["error"] == "signing_key_row_unavailable"
+    assert "injected private driver detail" not in ready.text + deps.text + caplog.text
     assert any(
         record.levelname == "WARNING"
         and record.getMessage() == "signing key row check raised"
         for record in caplog.records
     ), caplog.records
+
+    ready = await client.get("/health/ready")
+    report = (await client.get("/health/dependencies")).json()
+    assert ready.status_code == 200, ready.text
+    assert ready.json()["checks"]["signing_key"]["status"] == "up"
+    assert report["dependencies"]["signing_key"]["status"] == "up"
+    assert "signing_key" not in report["unhealthy"]
+    await signer.assert_ready_to_sign()
+    assert (await _key_row(key.key_id)).activated_at == key.activated_at
+
+
+@pytest.mark.anyio
+async def test_health_accepts_a_successful_empty_lookup_without_creating_a_row(
+    client: AsyncClient, clean_database: None
+) -> None:
+    assert await _count(SigningKeyModel) == 0
+    ready = await client.get("/health/ready")
+    report = (await client.get("/health/dependencies")).json()
+    assert ready.status_code == 200, ready.text
+    assert ready.json()["checks"]["signing_key"]["status"] == "up"
+    assert report["dependencies"]["signing_key"]["status"] == "up"
+    assert await _count(SigningKeyModel) == 0
 
 
 @pytest.mark.anyio
@@ -346,8 +400,6 @@ async def test_health_reports_a_usable_key_as_up(
 
 @pytest.fixture
 def standard_mcp_enabled(monkeypatch):
-    from app.core.config import get_settings
-
     monkeypatch.setenv("ENABLE_STANDARD_MCP_ENDPOINT", "true")
     get_settings.cache_clear()
     yield

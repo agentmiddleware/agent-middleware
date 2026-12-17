@@ -13,7 +13,9 @@ A 058 image cannot restart once 059 is applied. Before migration, qualify
 the candidate image on a disposable PostgreSQL copy upgraded from 058.
 Check for partially applied columns first because 059 adds them unconditionally.
 
-For the release containing 059 through 063, drain old writers, back up the
+Follow the [recovery checks](backup-restore-runbook.md#railway-recovery-checks)
+before stopping any writers on Railway. For the release containing 059
+through 063, drain old writers, back up the
 database, run `alembic upgrade head` once and verify the sole head is
 `063_slack_hub_limiter_state` before starting the matching image. Keep pilots
 off initially.

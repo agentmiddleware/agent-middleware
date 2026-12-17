@@ -4,6 +4,8 @@ on:
   schedule:
     - cron: '*/5 * * * *'
   workflow_dispatch:
+  push:
+    branches: [main]
 
 concurrency:
   group: uptime-api
@@ -11,6 +13,7 @@ concurrency:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   check:
@@ -226,24 +229,50 @@ jobs:
       - name: Check TLS certificate expiry
         run: |
           echo "Checking TLS certificate for api.agentmiddleware.dev"
-          
+
           CERT_INFO=$(echo | openssl s_client -servername api.agentmiddleware.dev -connect api.agentmiddleware.dev:443 2>/dev/null | openssl x509 -noout -dates)
-          
+
           EXPIRY_DATE=$(echo "$CERT_INFO" | grep "notAfter=" | cut -d= -f2)
           EXPIRY_EPOCH=$(date -d "$EXPIRY_DATE" +%s)
           NOW_EPOCH=$(date +%s)
           DAYS_UNTIL_EXPIRY=$(( (EXPIRY_EPOCH - NOW_EPOCH) / 86400 ))
-          
+
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "### TLS Certificate" >> $GITHUB_STEP_SUMMARY
           echo "- Expires: $EXPIRY_DATE" >> $GITHUB_STEP_SUMMARY
           echo "- Days until expiry: $DAYS_UNTIL_EXPIRY" >> $GITHUB_STEP_SUMMARY
-          
+
           if [ $DAYS_UNTIL_EXPIRY -lt 7 ]; then
             echo "::error::TLS certificate expires in $DAYS_UNTIL_EXPIRY days (less than 7 days)"
             exit 1
           elif [ $DAYS_UNTIL_EXPIRY -lt 21 ]; then
             echo "::warning::TLS certificate expires in $DAYS_UNTIL_EXPIRY days (less than 21 days)"
           fi
-          
+
           echo "✅ TLS certificate valid for $DAYS_UNTIL_EXPIRY more days"
+
+      # Keep metadata lookup after all probes and independent of their verdict.
+      - name: Load cadence reporter
+        id: cadence
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci/uptime-cadence.mjs
+          sparse-checkout-cone-mode: false
+      - name: Report scheduled uptime gaps
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPORTER_LOAD: ${{ steps.cadence.outcome }}
+        run: |
+          if [ "$REPORTER_LOAD" != success ]; then
+            echo "::warning::Schedule coverage unknown. Could not load the reporter."
+            echo "### Schedule coverage unknown" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          node scripts/ci/uptime-cadence.mjs

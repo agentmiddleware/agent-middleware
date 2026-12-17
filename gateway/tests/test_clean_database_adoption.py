@@ -70,7 +70,6 @@ LEGACY_MODULES_WITHOUT_CLEANUP = frozenset(
         "test_permit_postgres_concurrency",
         "test_phase7_followups",
         "test_pods",
-        "test_production_trust_posture",
         "test_public_metadata",
         "test_rate_limit_threshold",
         "test_request_body_limit",

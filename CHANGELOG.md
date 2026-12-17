@@ -4,6 +4,58 @@ This repository starts with a fresh history. Releases are listed here once tagge
 
 ## [Unreleased]
 
+- Gateway: arguments to a local tool are checked against its advertised
+  `inputSchema` before any reservation or debit. Arguments that do not match
+  now answer JSON-RPC `-32602` (REST `400`) with `invalid_arguments` and a
+  `violations` list, with no ledger entry and no receipt. They used to reach
+  the tool and answer `tool_execution_failed` (REST `500`) with a debit, a
+  refund and a `failed_refunded` receipt. An explicit `null` for a parameter
+  whose schema type is not nullable is now refused. Action-permit calls and
+  upstream tools are unchanged. Two advertised schemas are corrected so they
+  match their handlers: a handler that takes `**kwargs` no longer advertises
+  `additionalProperties: false`, and `awi_dom_state` now declares the
+  `session_id` its handler requires. A derived schema now declares an
+  unannotated parameter as an unconstrained property, so a handler with no
+  annotations advertises a closed object that lists its parameters where it
+  used to advertise an open one. A parameter that defaults to `None` now
+  advertises that it accepts `null`, and a union with a member that has no
+  schema (a `Literal`, a `datetime`, an `Enum`) is advertised as unconstrained
+  where it used to narrow to its other members. Arguments nested deeper than
+  64 levels are refused with the keyword `maxDepth`, and, only for a schema
+  that mentions `uniqueItems: true`, oversized arguments are refused with
+  `maxSize`. No regular expression from a schema is run, because a
+  backtracking pattern cannot be interrupted: when validation would reach one
+  it stops, violations found before that point are still reported, and
+  otherwise the check for that call is skipped. `partner.notes.write` now declares its 2,000
+  character limit as `maxLength`, so an oversized note is refused before the
+  debit and without a receipt; `gateway/scripts/stress_test_live.py` accepts
+  that refusal as well as the older zero-credit receipt. `jsonschema` is now
+  a declared dependency (it was already installed through `mcp`).
+- Rate limiting: requests whose credentials the app does not accept are now
+  also counted against a deployment-wide ceiling, `RATE_LIMIT_REJECTED_GLOBAL_MULTIPLIER`
+  (default 10) times the per-client pre-auth ceiling. Before, a flood of
+  invalid keys spread over many addresses was bounded per address only. The
+  ceiling never refuses a request before authentication: over it, a valid key
+  is still served, a route that never authenticates and a scope denial are
+  answered as before, and only a refused credential is answered `429` instead
+  of `401` or `403`, with `X-RateLimit-Limit` set to the ceiling. A client that
+  treats `403 invalid_api_key` as final can see `429` for the same bad key
+  during a flood. The ceiling caps refusals, not the work of checking a key,
+  and it is deployment-wide only with `REDIS_URL` set. Discovery publishes
+  `rejected_credentials_global_multiplier`. Part (c) of issue 276.
+- Upstream duplicate guard (breaking for callers that repeat an identical
+  action under a new idempotency key): `MCP_UPSTREAM_DUPLICATE_GUARD` now
+  defaults to `auto`. A tool the operator registry marks `read_only` is
+  still only logged. Every other tool, including a tool with no registry
+  record or no `read_only` flag, is enforced: the duplicate is refused with
+  `duplicate_request_new_key`, no credit is charged, and the upstream is not
+  called. The refusal still writes the denial receipt and audit event.
+  Same-key replay is unchanged. Set the global mode to `log` or `off` to
+  restore the old blanket behavior, or set
+  `MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES` to a JSON object of public tool
+  id to `log` or `enforce` for one tool. The classification does not use an
+  upstream `readOnlyHint`. A permit with `allow_identical_repeats` still
+  opts out.
 - Upstream MCP: optional reference status lookup (`register_reference_status_lookup`)
   performs a read-only `GET {origin}/amw/dispatch-status/{invocation_id}`. It is
   opt-in and registers nothing on import. The request sends `Accept-Encoding:

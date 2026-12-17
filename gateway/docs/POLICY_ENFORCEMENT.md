@@ -218,27 +218,43 @@ out-of-scope tool itself remains replayable.
 ### Cross-key duplicate detection (remote tools only)
 
 For upstream (`upstream_mcp`) tools, an optional duplicate guard detects when a
-**new** idempotency key carries the same request body as a prior effectful call
-on the same permit and tool. Same-key retries are never blocked — they replay
-the stored receipt as always. The guard checks `(permit_id, tool,
-SHA-256(arguments), created_at ≥ window)` and ignores only pre-dispatch failures
-that never reached the upstream (attempts with `dispatched_at IS NULL` and state
-`returned_error`). Any older succeeded, delivery-uncertain, or sent attempt
-blocks the new key.
+**new** idempotency key carries the same request hash as a prior call on the
+same permit and tool. Same-key replay is unchanged. The check runs inside the
+permit reservation transaction before the new call can spend or dispatch.
+Preflight uses the same filter and is advisory.
 
-The guard runs in **watch-only mode** by default (`MCP_UPSTREAM_DUPLICATE_GUARD=log`):
-duplicate new-key retries are **allowed** and dispatched, but logged as
-warnings. Operators can enable enforcement (`MCP_UPSTREAM_DUPLICATE_GUARD=enforce`)
-to deny duplicates with `duplicate_request_new_key`, or disable detection
-entirely (`MCP_UPSTREAM_DUPLICATE_GUARD=off`). Invalid mode values (e.g.,
-"enforced") are rejected at startup. Individual permits can opt out with
-`allow_identical_repeats=true` regardless of the global setting. Per-permit
-windows can be configured via `repeat_window_seconds` to override the global
-`MCP_UPSTREAM_DUPLICATE_WINDOW_SECONDS` (default 24 hours).
+| `MCP_UPSTREAM_DUPLICATE_GUARD` | Behavior within the repeat window |
+| --- | --- |
+| `auto` (default) | Log duplicates for tools the operator marks `read_only`. Enforce all other tools, including unknown or unannotated tools. |
+| `log` | Log the matches that full enforcement would refuse and allow the call. |
+| `protect_pending` | Refuse a match in `prepared`, `dispatch_claimed`, legacy `dispatched`, `delivery_uncertain` or `response_rejected`. A completed success or a returned error alone permits a new call. |
+| `enforce` | Also refuse matches after success and after errors returned following dispatch. |
+| `off` | Disable the cross-key check. |
 
-Observability: `/health/duplicate-guard` reports the current mode, configured
-window, and counters for log-mode detections (`log_mode_blocks`) and enforce-mode
-denials (`enforce_mode_blocks`). Those two counters are process-local and reset
+The operator registry determines whether a tool is read-only. An upstream
+`readOnlyHint` cannot change this decision. `MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES`
+maps public tool IDs to `log` or `enforce` in a JSON object. A matching
+override takes precedence over any global setting, including `off` and
+`protect_pending`. Invalid overrides fail at startup.
+
+Both enforcement modes write an audit event and a denial receipt and return a zero-charge denial with reason
+`duplicate_request_new_key`. A later success cannot hide an older unresolved
+attempt. A pre-dispatch failure recorded as `returned_error` never blocks a
+new call. A signed permit with `allow_identical_repeats=true` bypasses this
+check. The window starts at attempt creation. A signed `repeat_window_seconds`
+overrides `MCP_UPSTREAM_DUPLICATE_WINDOW_SECONDS` (default 86400). Both accept
+1 through 31536000 seconds. Invalid global modes and windows fail at startup.
+
+Keep the original key and reconcile an uncertain effect with the provider.
+A changed payload, new permit or expired window can bypass this filter. For
+identity across permits use the [signed intent pilot](intent-pilot.md).
+Keep `enforce` if even confirmed successes must suppress fresh-key repeats.
+To roll back `protect_pending`, restore the previous value before starting
+any gateway revision that predates this mode.
+
+`/health/duplicate-guard` reports the configured global mode, the default
+window, and counters for log-mode detections (`log_mode_blocks`) and denials in
+either enforcement mode (`enforce_mode_blocks`). Those two counters are process-local and reset
 on restart. `enforce_mode_denials_durable` counts the denied receipts carrying
 `duplicate_request_new_key` across the service lifetime; it is `null` when no
 database is configured or the count fails or times out, with

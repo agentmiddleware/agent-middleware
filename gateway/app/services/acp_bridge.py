@@ -329,6 +329,9 @@ class ACPCommerceAdapter:
                 "canceled"
                 if canceled.get("payment_intent_id") == payment_intent_id
                 and canceled.get("status") == "canceled"
+                and type(canceled.get("amount")) is int
+                and canceled["amount"] == charge["amount"]
+                and canceled.get("currency") == charge["currency"]
                 and type(canceled.get("amount_received")) is int
                 and canceled["amount_received"] == 0
                 else "cancel_unverified"

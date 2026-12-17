@@ -416,6 +416,8 @@ class StripeIntegration:
         return {
             "payment_intent_id": self._stripe_value(intent, "id"),
             "status": self._stripe_value(intent, "status"),
+            "amount": self._stripe_value(intent, "amount"),
+            "currency": self._stripe_value(intent, "currency"),
             "amount_received": self._stripe_value(intent, "amount_received"),
         }
 

@@ -236,8 +236,8 @@ response omits `amount_received`. A nonzero or malformed value requires
 review. AMW also attempts to save the provider id on the dispatch marker
 before cancellation. This reference alone cannot prove settlement.
 
-When Stripe confirms the same PaymentIntent
-was canceled with zero received, AMW releases the budget and commits a
+When Stripe confirms the same PaymentIntent was canceled with the
+original amount and currency and zero received, AMW releases the budget and commits a
 terminal `400 acp_spt_charge_failed` response together. The single-use call
 slot remains consumed. The same request replays that refusal even with a
 replacement token. Use a new `intent_id` only for a newly authorized

@@ -1163,7 +1163,13 @@ async def test_acp_cancellation_is_terminal_even_with_a_new_token(
 
     def cancel(payment_intent_id, **params):
         cancels.append(payment_intent_id)
-        return {"id": payment_intent_id, "status": "canceled", "amount_received": 0}
+        return {
+            "id": payment_intent_id,
+            "status": "canceled",
+            "amount_received": 0,
+            "amount": 50,
+            "currency": "usd",
+        }
 
     monkeypatch.setattr(
         "app.services.stripe_integration.stripe.PaymentIntent.create", create
@@ -1248,7 +1254,12 @@ async def test_acp_missing_received_on_create_and_cancel_retains_reference(
 
     def cancel(payment_intent_id, **params):
         cancels.append((payment_intent_id, params["idempotency_key"]))
-        return {"id": payment_intent_id, "status": "canceled"}
+        return {
+            "id": payment_intent_id,
+            "status": "canceled",
+            "amount": 50,
+            "currency": "usd",
+        }
 
     async def fail_audit(**fields):
         raise RuntimeError("audit unavailable")
@@ -1354,6 +1365,8 @@ async def test_acp_unsettled_stripe_status_is_a_failure(
             "payment_intent_id": payment_intent_id,
             "status": "canceled",
             "amount_received": 0,
+            "amount": 50,
+            "currency": "usd",
         }
 
     monkeypatch.setattr(
@@ -1594,7 +1607,13 @@ async def test_cancel_payment_intent_runs_stripe_io_off_the_event_loop(
         seen["thread"] = threading.current_thread()
         seen["payment_intent_id"] = payment_intent_id
         seen["kwargs"] = kwargs
-        return {"id": payment_intent_id, "status": "canceled", "amount_received": 0}
+        return {
+            "id": payment_intent_id,
+            "status": "canceled",
+            "amount_received": 0,
+            "amount": 50,
+            "currency": "usd",
+        }
 
     monkeypatch.setattr(
         "app.services.stripe_integration.stripe.PaymentIntent.cancel",
@@ -1610,6 +1629,8 @@ async def test_cancel_payment_intent_runs_stripe_io_off_the_event_loop(
         "payment_intent_id": "pi_cancel_offload_1",
         "status": "canceled",
         "amount_received": 0,
+        "amount": 50,
+        "currency": "usd",
     }
     assert seen["payment_intent_id"] == "pi_cancel_offload_1"
     assert seen["kwargs"] == {"idempotency_key": "acp-intent-x:agt-1:cancel"}
@@ -2159,6 +2180,10 @@ async def test_acp_legacy_unmarked_owner_never_reexecutes(spt_stub, crash_recove
         "unknown",
         "cancel_partial",
         "cancel_unknown",
+        "cancel_amount",
+        "cancel_currency",
+        "cancel_missing_amount",
+        "cancel_missing_currency",
         "pending_partial",
         "canceled_unknown",
     ],
@@ -2194,6 +2219,12 @@ async def test_acp_unverified_provider_result_blocks_retry(
             raise TimeoutError()
         return {
             "status": "processing" if result == "pending" else "canceled",
+            "amount": {"cancel_amount": 51, "cancel_missing_amount": None}.get(
+                result, 50
+            ),
+            "currency": {"cancel_currency": "eur", "cancel_missing_currency": None}.get(
+                result, "usd"
+            ),
             "amount_received": {"cancel_partial": 1, "cancel_unknown": None}.get(
                 result, 0
             ),

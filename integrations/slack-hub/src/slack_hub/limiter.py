@@ -105,11 +105,60 @@ def _coerce_datetime(value: datetime | str) -> datetime:
     """Normalize driver-returned timestamps (SQLite may yield strings)."""
     if isinstance(value, datetime):
         return _as_utc_naive(value)
-    # SQLite default adapters often return "YYYY-MM-DD HH:MM:SS[.ffffff]"
-    text_value = value.replace("T", " ")
-    if "." in text_value:
-        return datetime.strptime(text_value, "%Y-%m-%d %H:%M:%S.%f")
-    return datetime.strptime(text_value, "%Y-%m-%d %H:%M:%S")
+    return _as_utc_naive(datetime.fromisoformat(value))
+
+
+@cache
+def _rate_stmt():
+    return text(
+        """
+        INSERT INTO slack_hub_rate_buckets (
+            workspace_id, agent_id, window_start, request_count, updated_at
+        )
+        VALUES (
+            :workspace_id, :agent_id, :window_start, 1, :window_start
+        )
+        ON CONFLICT (workspace_id, agent_id, window_start)
+        DO UPDATE SET
+            request_count = slack_hub_rate_buckets.request_count + 1,
+            updated_at = EXCLUDED.updated_at
+        WHERE slack_hub_rate_buckets.request_count < :rate_limit
+        RETURNING request_count
+        """
+    )
+
+
+@cache
+def _turn_stmt(dialect: str):
+    if dialect == "postgresql":
+        wall_predicate = (
+            "(EXCLUDED.updated_at - slack_hub_thread_limits.chain_started_at) "
+            "<= make_interval(secs => :max_wall_seconds)"
+        )
+    else:
+        # SQLite fixture path: compare unix epochs in seconds.
+        wall_predicate = (
+            "(strftime('%s', EXCLUDED.updated_at) - "
+            "strftime('%s', slack_hub_thread_limits.chain_started_at)) "
+            "<= :max_wall_seconds"
+        )
+    return text(
+        f"""
+        INSERT INTO slack_hub_thread_limits (
+            workspace_id, thread_id, turn_count, chain_started_at, updated_at
+        )
+        VALUES (
+            :workspace_id, :thread_id, 1, :now, :now
+        )
+        ON CONFLICT (workspace_id, thread_id)
+        DO UPDATE SET
+            turn_count = slack_hub_thread_limits.turn_count + 1,
+            updated_at = EXCLUDED.updated_at
+        WHERE slack_hub_thread_limits.turn_count < :max_turns
+          AND {wall_predicate}
+        RETURNING turn_count, chain_started_at
+        """
+    )
 
 
 class SlackHubLimiter:
@@ -224,22 +273,7 @@ class SlackHubLimiter:
     ) -> int:
         row = (
             await session.execute(
-                text(
-                    """
-                    INSERT INTO slack_hub_rate_buckets (
-                        workspace_id, agent_id, window_start, request_count, updated_at
-                    )
-                    VALUES (
-                        :workspace_id, :agent_id, :window_start, 1, :window_start
-                    )
-                    ON CONFLICT (workspace_id, agent_id, window_start)
-                    DO UPDATE SET
-                        request_count = slack_hub_rate_buckets.request_count + 1,
-                        updated_at = EXCLUDED.updated_at
-                    WHERE slack_hub_rate_buckets.request_count < :rate_limit
-                    RETURNING request_count
-                    """
-                ),
+                _rate_stmt(),
                 {
                     "workspace_id": workspace_id,
                     "agent_id": agent_id,
@@ -271,37 +305,9 @@ class SlackHubLimiter:
         now: datetime,
         dialect: str,
     ) -> tuple[int, datetime]:
-        if dialect == "postgresql":
-            wall_predicate = (
-                "(EXCLUDED.updated_at - slack_hub_thread_limits.chain_started_at) "
-                "<= make_interval(secs => :max_wall_seconds)"
-            )
-        else:
-            # SQLite fixture path: compare unix epochs in seconds.
-            wall_predicate = (
-                "(strftime('%s', EXCLUDED.updated_at) - "
-                "strftime('%s', slack_hub_thread_limits.chain_started_at)) "
-                "<= :max_wall_seconds"
-            )
         row = (
             await session.execute(
-                text(
-                    f"""
-                    INSERT INTO slack_hub_thread_limits (
-                        workspace_id, thread_id, turn_count, chain_started_at, updated_at
-                    )
-                    VALUES (
-                        :workspace_id, :thread_id, 1, :now, :now
-                    )
-                    ON CONFLICT (workspace_id, thread_id)
-                    DO UPDATE SET
-                        turn_count = slack_hub_thread_limits.turn_count + 1,
-                        updated_at = EXCLUDED.updated_at
-                    WHERE slack_hub_thread_limits.turn_count < :max_turns
-                      AND {wall_predicate}
-                    RETURNING turn_count, chain_started_at
-                    """
-                ),
+                _turn_stmt(dialect),
                 {
                     "workspace_id": workspace_id,
                     "thread_id": thread_id,

@@ -420,3 +420,22 @@ async def test_agent_budget_is_scoped_and_preserves_existing_ceilings(sqlite_lim
         await lower_default.check_and_consume(second)
     result = await original.check_and_consume(second)
     assert (result.turn_count, result.rate_count, result.spent_credits) == (1, 1, 4)
+
+
+def test_limiter_statement_cache_separates_wall_clock_dialects():
+    from slack_hub.limiter import _rate_stmt, _turn_stmt
+
+    assert _rate_stmt() is _rate_stmt()
+    sqlite = _turn_stmt("sqlite")
+    postgres = _turn_stmt("postgresql")
+    assert sqlite is _turn_stmt("sqlite") and "strftime" in str(sqlite)
+    assert postgres is _turn_stmt("postgresql") and "make_interval" in str(postgres)
+
+
+def test_driver_times_normalize_to_the_same_utc_instant():
+    from slack_hub.limiter import _coerce_datetime
+
+    expected = datetime(2026, 1, 1, 10, 0, 0, 456789)
+    assert _coerce_datetime("2026-01-01 10:00:00.456789") == expected
+    assert _coerce_datetime("2026-01-01T12:00:00.456789+02:00") == expected
+    assert _coerce_datetime(expected) == expected

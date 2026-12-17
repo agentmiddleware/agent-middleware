@@ -10381,6 +10381,28 @@
             ],
             "title": "Prev Receipt Digest"
           },
+          "upstream_honors_idempotency_key": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Upstream Honors Idempotency Key"
+          },
+          "upstream_status_check_supported": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Upstream Status Check Supported"
+          },
           "constraints_evaluated": {
             "additionalProperties": true,
             "type": "object",

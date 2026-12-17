@@ -86,7 +86,14 @@ Keep these out of the wedge until a design partner requires them:
   append `confirmed_success` when delivery is proven; a bare not-delivered
   answer never auto-refunds.
 - The gateway's at-most-once dispatch and debit per key does not make a
-  remote side effect happen only once unless the upstream honors the forwarded idempotency key.
+  remote side effect happen only once unless the upstream honors the forwarded
+  idempotency key. Operators may declare `honors_idempotency_key` on a tool;
+  when that declaration is `False`, the gateway escalates soft cross-key
+  duplicate-guard modes (`off` / `log`) to `enforce` for that tool only
+  (Preview; SEL-863). Unknown (`None`) is never treated as True. A declared
+  `status_endpoint` is snapshotted and, when a status lookup is also
+  registered for the origin, preferred during reconciliation; the declaration
+  alone does not invent a network call.
 - The configured upstream path atomically enforces the permit's `max_credits`
   ceiling and `max_calls_per_tool` counters (supported since 8c95229, PR #476).
   It rejects permits carrying `aggregate_value_cap` before reservation or

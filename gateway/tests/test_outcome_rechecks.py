@@ -25,7 +25,7 @@ from tests.test_outcomes import (
     client as client,
 )
 
-pytestmark = pytest.mark.anyio
+pytestmark = pytest.mark.asyncio(loop_scope="session")
 
 
 def _advance(monkeypatch, when):

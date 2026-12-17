@@ -9,7 +9,7 @@ from app.services.upstream_mcp import UpstreamMcpReturnedError
 from tests.test_tool_diagnostics import pilot as pilot
 from tests.test_upstream_retry_cap_enforcement import _upstream_result
 
-pytestmark = pytest.mark.anyio
+pytestmark = pytest.mark.asyncio(loop_scope="session")
 
 
 @pytest.mark.parametrize("surface", ["legacy", "rest", "standard"])

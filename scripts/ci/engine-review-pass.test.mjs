@@ -23,6 +23,7 @@ function review(engine = 'deepseek', overrides = {}) {
   return {
     id: 1,
     state: 'APPROVED',
+    commit_id: HEAD,
     submitted_at: '2026-11-18T12:00:00Z',
     author_association: 'OWNER',
     user: { login: 'trusted-reviewer' },
@@ -37,7 +38,9 @@ async function evaluate({
   comments = [],
   commits = [],
   commitCount = commits.length,
+  currentHead = HEAD,
   body = '',
+  currentBody = body,
   labels = [],
   createCommitStatus,
   allowWarnings = false,
@@ -63,7 +66,7 @@ async function evaluate({
           ?? (async (status) => { statuses.push(status); }),
       },
       pulls: {
-        get: async () => ({ data: pr }),
+        get: async () => ({ data: { ...pr, body: currentBody, head: { ...pr.head, sha: currentHead } } }),
         listReviews: 'reviews',
         listReviewComments: 'reviewComments',
         listCommits: 'commits',
@@ -208,7 +211,7 @@ test('dismissed and unsubmitted reviews cannot supply a PASS', async () => {
 test('PASS markers in comments are not read or counted', async () => {
   const result = await evaluate({ comments: [review()] });
   expectVerdict(result, NO_PASS);
-  assert.deepEqual(result.calls, ['reviews']);
+  assert.deepEqual(result.calls, ['commits', 'reviews']);
 });
 
 // Per-engine latest marker on the current head wins; earlier markers do not stick.
@@ -325,6 +328,7 @@ function commitWithTrailer(engine, { merge = false, extra = '' } = {}) {
     ? `fix a bug\n\nAuthor-Engine: ${engine}\n`
     : 'fix a bug\n');
   return {
+    sha: HEAD,
     parents: merge ? [{ sha: '1' }, { sha: '2' }] : [{ sha: '1' }],
     commit: { message },
   };
@@ -423,7 +427,7 @@ test('Oz non-author review still must be a submitted review, not a comment', asy
     comments: [review('claude')],
   });
   expectVerdict(result, NO_PASS);
-  assert.deepEqual(result.calls, ['reviews']);
+  assert.deepEqual(result.calls, ['commits', 'reviews']);
 });
 
 test('fix/ fails closed when the PR commit list is truncated', async () => {
@@ -563,18 +567,124 @@ test('fix/ rejects a declaration that is not an allowed reviewer engine', async 
   }), "Invalid author engine 'dependabot' in the commit trailer declaration. Use an allowed reviewer engine such as claude or grok.");
 });
 
-test('an engine-prefixed branch still uses the prefix, not a conflicting body declaration', async () => {
+for (const [source, metadata] of Object.entries({
+  trailer: { commits: [commitWithTrailer('CoDeX')] },
+  body: { body: 'Author-Engine: codex\n' },
+  label: { labels: [{ name: 'author-engine:codex' }] },
+})) {
+  test(`claude/ excludes both the prefix and the ${source} author`, async () => {
+    const opts = { branch: 'claude/corrections', ...metadata };
+    for (const author of ['CLAUDE', 'codex']) {
+      expectVerdict(await evaluate({ ...opts, reviews: [review(author)] }), NO_PASS);
+    }
+    expectVerdict(await evaluate({ ...opts, reviews: [review('cursor')] }));
+  });
+}
+
+test('multiple contributors require an independent review on the current head', async () => {
+  const opts = {
+    branch: 'claude/corrections',
+    commits: [commitWithTrailer('codex'), commitWithTrailer('grok')],
+    body: 'Author-Engine: grok\nAuthor-Engine: codex\nAuthor-Engine: claude\n',
+  };
+  const stale = review('cursor', { body: `REVIEW: PASS cursor ${'0'.repeat(40)}` });
   expectVerdict(await evaluate({
-    branch: 'claude/sdk-billable-factory-none',
-    body: 'Author-Engine: grok\n',
-    reviews: [review('claude')],
+    ...opts, reviews: [review('claude'), review('codex'), review('grok'), stale],
   }), NO_PASS);
+  expectVerdict(await evaluate({ ...opts, reviews: [review('cursor')] }));
   expectVerdict(await evaluate({
-    branch: 'claude/sdk-billable-factory-none',
-    body: 'Author-Engine: grok\n',
-    reviews: [review('cursor')],
+    ...opts, reviews: [review('cursor'), review('grok', { body: `REVIEW: BLOCKED grok ${HEAD}` })],
+  }), blockedBy('grok'));
+});
+
+test('an undeclared follow-up needs a PR-wide author list even on an engine branch', async () => {
+  const commits = [commitWithTrailer(null), commitWithTrailer(null)];
+  const opts = { branch: 'claude/corrections', commits, reviews: [review('codex')] };
+  for (const first of [null, 'codex']) {
+    const result = await evaluate({ ...opts, commits: [commitWithTrailer(first), commits[1]] });
+    assert.equal(result.status.state, 'failure');
+    assert.match(result.failures[0], /Declare all contributing engines/);
+    assert.ok(!result.calls.includes('reviews'));
+  }
+  const body = 'Author-Engine: claude\nAuthor-Engine: codex\n';
+  expectVerdict(await evaluate({ ...opts, body }), NO_PASS);
+  expectVerdict(await evaluate({ ...opts, body, reviews: [review('grok')] }));
+  expectVerdict(await evaluate({
+    ...opts, labels: [{ name: 'author-engine:codex' }], reviews: [review('grok')],
+  }));
+  expectVerdict(await evaluate({
+    ...opts, commits: [commits[0], commitWithTrailer(null, { merge: true })],
   }));
 });
+
+test('the latest PR body can add a co-author after the original event', async () => {
+  expectVerdict(await evaluate({
+    branch: 'claude/topic', currentBody: 'Author-Engine: codex', reviews: [review('codex')],
+  }), NO_PASS);
+});
+
+test('a review attached to another commit cannot approve by editing its marker', async () => {
+  for (const commit_id of ['0'.repeat(40), null]) {
+    expectVerdict(await evaluate({
+      branch: 'claude/topic', reviews: [review('codex', { commit_id })],
+    }), NO_PASS);
+  }
+});
+
+test('a PR-wide author list must include every contributor from partial trailers', async () => {
+  const opts = {
+    branch: 'claude/topic',
+    commits: [commitWithTrailer(null), commitWithTrailer('codex')],
+    reviews: [review('grok')],
+  };
+  const partial = await evaluate({ ...opts, body: 'Author-Engine: cursor' });
+  assert.equal(partial.status.state, 'failure');
+  assert.match(partial.failures[0], /sources disagree/);
+  const body = 'Author-Engine: codex\nAuthor-Engine: cursor';
+  expectVerdict(await evaluate({ ...opts, body }));
+  expectVerdict(await evaluate({ ...opts, body, reviews: [review('codex')] }), NO_PASS);
+  expectVerdict(await evaluate({ ...opts, body, reviews: [review('cursor')] }), NO_PASS);
+  const conventional = await evaluate({ ...opts, branch: 'fix/topic', body });
+  assert.match(conventional.failures[0], /sources disagree/);
+});
+
+test('engine branch rejects conflicting metadata before reading reviews', async () => {
+  const result = await evaluate({
+    branch: 'claude/topic', commits: [commitWithTrailer('codex')],
+    labels: [{ name: 'author-engine:cursor' }], reviews: [review('grok')],
+  });
+  assert.equal(result.status.state, 'failure');
+  assert.match(result.failures[0], /sources disagree/);
+  assert.ok(!result.calls.includes('reviews'));
+});
+
+test('engine branch rejects unknown engines and malformed declarations', async () => {
+  for (const body of ['Author-Engine: unknown', 'Author-Engine: codex, grok', 'Author-Engine:']) {
+    const result = await evaluate({ body, reviews: [review('grok')] });
+    assert.equal(result.status.state, 'failure');
+    assert.ok(!result.calls.includes('reviews'));
+  }
+});
+
+test('a truncated commit list or moved head cannot establish independence', async () => {
+  for (const metadata of [
+    { commitCount: 251 },
+    { currentHead: '0'.repeat(40) },
+    { commits: [{ ...commitWithTrailer('grok'), sha: '0'.repeat(40) }] },
+  ]) {
+    const result = await evaluate({ ...metadata, reviews: [review('codex')] });
+    assert.equal(result.status.state, 'failure');
+    assert.ok(!result.calls.includes('reviews'));
+  }
+});
+
+for (const prefix of ['ci', 'dependabot']) {
+  test(`${prefix}/ excludes declared contributors from approving their own work`, async () => {
+    expectVerdict(await evaluate({
+      branch: `${prefix}/fix`, commits: [commitWithTrailer('codex')], reviews: [review('codex')],
+    }), NO_PASS);
+  });
+}
 
 test('ci/ and dependabot/ still do not require an Author-Engine declaration', async () => {
   expectVerdict(await evaluate({

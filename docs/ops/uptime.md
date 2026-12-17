@@ -98,6 +98,27 @@ responses, bodies over 64 KiB, duplicate JSON keys and nonstandard constants.
 After the first round it waits 20 seconds and retries failed URLs once.
 The socket timeout is 10 seconds. The service caps the entire run at 180 seconds.
 
+### Optional site checks
+
+Run `python3 -I scripts/ops/uptime_probe.py --site` from an approved probe
+host to diagnose intermittent page timeouts. This mode checks `/` and
+`/docs/three-minute-quickstart/` on both `agentmiddleware.dev` and
+`www.agentmiddleware.dev`. The API service and timer do not run it. Use a
+separate service, heartbeat path and alert stream if scheduling site checks.
+
+Both pages must serve complete HTML with the expected canonical link.
+The apex may instead return 301, 302, 307 or 308 pointing exactly to the
+same HTTPS path on www. The probe records `canonical_redirect` and checks
+the destination separately. It never follows a server-supplied URL.
+
+The socket timeout is eight seconds. A request that eventually completes
+in eight seconds or more also counts as a timeout. DNS resolution and slow
+transfers can exceed a socket timeout, so cap the whole service externally.
+Examine first attempts even after a successful retry. Compare `dns_error`,
+`tls_error`, `timeout` and HTTP status failures by host and path. Correlate
+their timestamps with resolver, hosting and edge logs before attributing a
+timeout to a component. Keep site samples separate from the API SLO.
+
 ### Test and install
 
 Use a Linux VM outside the API hosting environment. From the repository root

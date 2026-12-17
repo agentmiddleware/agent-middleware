@@ -365,6 +365,7 @@ async def test_upstream_health_uses_global_reconciliation_window(
         summarize=AsyncMock(
             return_value=SimpleNamespace(
                 state_counts={},
+                unresolved_delivery_count=0,
                 stale_active=0,
                 unfinalized_terminal=0,
                 terminal_idempotency_incomplete=0,

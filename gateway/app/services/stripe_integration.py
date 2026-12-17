@@ -372,6 +372,7 @@ class StripeIntegration:
         return {
             "payment_intent_id": intent_id,
             "status": self._stripe_value(intent, "status"),
+            "amount_received": self._stripe_value(intent, "amount_received"),
             "amount": self._stripe_value(intent, "amount"),
             "currency": self._stripe_value(intent, "currency"),
         }
@@ -384,9 +385,9 @@ class StripeIntegration:
         """Cancel a not-yet-settled PaymentIntent.
 
         Used by the ACP commerce bridge when a Shared Payment Token charge
-        confirms but does not settle (e.g. "requires_action"): the refused
-        checkout is rolled back on our side, so the still-live PaymentIntent
-        must not be left able to settle later with no governance record.
+        confirms but does not settle (e.g. "requires_action"). The caller
+        releases its budget only after confirming cancellation with no
+        amount received. All other results require review.
         Only cancelable statuses should reach this call (Stripe refuses to
         cancel e.g. a "processing" intent); the caller treats failure as
         best-effort evidence, never as a masking error. No wallet, ledger,
@@ -415,6 +416,7 @@ class StripeIntegration:
         return {
             "payment_intent_id": self._stripe_value(intent, "id"),
             "status": self._stripe_value(intent, "status"),
+            "amount_received": self._stripe_value(intent, "amount_received"),
         }
 
     async def handle_webhook(

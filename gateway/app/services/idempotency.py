@@ -1260,6 +1260,43 @@ class IdempotencyService:
         if cast(Any, result).rowcount != 1:
             raise IdempotencyInProgressError("idempotency_in_progress")
 
+    async def complete_acp_cancellation(
+        self,
+        session: AsyncSession,
+        *,
+        wallet_id: str,
+        intent_id: str,
+        record_id: str,
+        permit_id: str,
+        payment_intent_id: str,
+    ) -> None:
+        """Commit a terminal refusal in the permit release transaction.
+
+        Stripe can replay the original create response after cancellation,
+        so neither the same SPT nor a replacement can reuse this intent id.
+        """
+        result = await session.execute(
+            update(IdempotencyRecordModel)
+            .where(
+                *_idempotency_predicates(wallet_id, ACP_CHECKOUT_ENDPOINT, intent_id),
+                col(IdempotencyRecordModel.record_id) == record_id,
+                col(IdempotencyRecordModel.operation_kind) == ACP_DISPATCHED,
+                col(IdempotencyRecordModel.response_reference) == permit_id,
+                col(IdempotencyRecordModel.response_json).is_(None),
+                col(IdempotencyRecordModel.ledger_entry_id).is_(None),
+            )
+            .values(
+                operation_kind="acp_canceled",
+                response_json=json.dumps(
+                    {"status": "canceled", "payment_intent_id": payment_intent_id}
+                ),
+                status_code=400,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        if cast(Any, result).rowcount != 1:
+            raise IdempotencyInProgressError("idempotency_in_progress")
+
     async def abandon(
         self,
         *,
@@ -1267,7 +1304,6 @@ class IdempotencyService:
         endpoint: str,
         idempotency_key: str,
         expected_record_id: str | None = None,
-        canceled_acp_permit_id: str | None = None,
     ) -> bool:
         """Release an in-progress record so the caller may retry the key.
 
@@ -1299,19 +1335,13 @@ class IdempotencyService:
             if endpoint == ACP_CHECKOUT_ENDPOINT:
                 # The conditional DELETE races the dispatch UPDATE. Exactly one
                 # can win, even on SQLite. Legacy rows have no proof of non-send.
-                # Only the worker with a confirmed Stripe cancellation may
-                # release a dispatched owner and only for its original permit.
-                phase = (
-                    ACP_PREPARING if canceled_acp_permit_id is None else ACP_DISPATCHED
-                )
                 deleted = await session.execute(
                     delete(IdempotencyRecordModel)
                     .where(
                         *_idempotency_predicates(wallet_id, endpoint, idempotency_key),
                         col(IdempotencyRecordModel.record_id) == expected_record_id,
-                        col(IdempotencyRecordModel.operation_kind) == phase,
-                        col(IdempotencyRecordModel.response_reference)
-                        == canceled_acp_permit_id,
+                        col(IdempotencyRecordModel.operation_kind) == ACP_PREPARING,
+                        col(IdempotencyRecordModel.response_reference).is_(None),
                         col(IdempotencyRecordModel.response_json).is_(None),
                         col(IdempotencyRecordModel.ledger_entry_id).is_(None),
                     )

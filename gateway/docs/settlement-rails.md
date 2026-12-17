@@ -223,11 +223,19 @@ receipt carries `ledger_entry_id = None`.
 commit together. If a worker stops before that transaction commits, a
 same-request retry after 300 seconds can replace the preparing owner. The
 old worker must win a conditional update to send, so a replaced worker
-cannot charge. Once the transaction commits, only a confirmed cancellation
-can release the intent for another attempt. A valid signed receipt can
-restore the original response. A timeout, processing status, failed
+cannot charge. After dispatch, the intent stays bound permanently. A valid
+signed receipt can restore the original response. A settled payment must
+report the exact amount received, requested amount and currency. A timeout, processing status, failed
 cancellation, failed receipt write or missing evidence cannot justify
 another Stripe create, even after the provider forgets its idempotency key.
+
+**Confirmed cancellation.** When Stripe confirms the same PaymentIntent
+was canceled with zero received, AMW releases the budget and commits a
+terminal `400 acp_spt_charge_failed` response together. The single-use call
+slot remains consumed. The same request replays that refusal even with a
+replacement token. Use a new `intent_id` only for a newly authorized
+purchase after confirmed cancellation. A failed cancellation checkpoint
+retains the owner for review.
 
 **Operator review.** On `409 acp_intent_in_progress`, preserve the original
 wallet and intent id. After 300 seconds, unresolved records count toward

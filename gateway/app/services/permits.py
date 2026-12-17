@@ -1513,8 +1513,14 @@ class PermitService:
         await self._run_with_write_retry(_once)
 
     async def release_budget(
-        self, permit_id: str, amount: Decimal, *, caller: CallerIdentity
+        self,
+        permit_id: str,
+        amount: Decimal,
+        *,
+        caller: CallerIdentity,
+        on_released: Callable[[AsyncSession], Awaitable[None]] | None = None,
     ) -> None:
+        """Release budget together with an optional database-only checkpoint."""
         if not _storable_reservation_amount(amount):
             raise PermitError("permit_credits_invalid")
         factory = get_session_factory()
@@ -1530,6 +1536,8 @@ class PermitService:
                         PermitModel, permit_id, with_for_update=True
                     )
                     if owner is None:
+                        if on_released is not None:
+                            raise PermitError("permit_not_found")
                         return
                     require_permit_party(
                         caller,
@@ -1541,7 +1549,7 @@ class PermitService:
                     # Atomic clamped decrement: a single UPDATE so a concurrent
                     # reservation on the same permit cannot be lost to a
                     # read-modify-write refund. A missing permit is a no-op.
-                    await session.execute(
+                    released = await session.execute(
                         sa_update(PermitModel)
                         .where(
                             cast(
@@ -1565,6 +1573,11 @@ class PermitService:
                         )
                         .execution_options(synchronize_session=False)
                     )
+
+                    if on_released is not None:
+                        if cast(Any, released).rowcount != 1:
+                            raise PermitWriteContendedError()
+                        await on_released(session)
 
         await self._run_with_write_retry(_once)
 

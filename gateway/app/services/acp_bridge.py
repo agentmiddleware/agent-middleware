@@ -80,7 +80,12 @@ _INTENT_STALE_SECONDS = 300
 class ACPBridgeError(RuntimeError):
     def __init__(self, reason: str) -> None:
         self.reason = reason
-        super().__init__(reason)
+        super().__init__(
+            "Stripe confirmed cancellation without payment. "
+            "Use a new intent_id only for a newly authorized purchase."
+            if reason == "acp_spt_charge_failed"
+            else reason
+        )
 
 
 def derive_total_minor(line_items: list[ACPLineItem]) -> int:
@@ -295,11 +300,20 @@ class ACPCommerceAdapter:
             "stripe_payment_intent_id": payment_intent_id,
             "stripe_payment_status": payment_status,
         }
-        if payment_intent_id and payment_status == "canceled":
-            evidence["payment_intent_cancel"] = "canceled"
-            return evidence
-        if not payment_intent_id or payment_status not in _CANCELABLE_STRIPE_STATUSES:
+        if not payment_intent_id or (
+            payment_status != "canceled"
+            and payment_status not in _CANCELABLE_STRIPE_STATUSES
+        ):
             evidence["payment_intent_cancel"] = "not_cancelable"
+            return evidence
+        if (
+            type(charge.get("amount_received")) is not int
+            or charge["amount_received"] != 0
+        ):
+            evidence["payment_intent_cancel"] = "cancel_unverified"
+            return evidence
+        if payment_status == "canceled":
+            evidence["payment_intent_cancel"] = "canceled"
             return evidence
         try:
             canceled = await get_stripe_integration().cancel_payment_intent(
@@ -312,6 +326,8 @@ class ACPCommerceAdapter:
                 "canceled"
                 if canceled.get("payment_intent_id") == payment_intent_id
                 and canceled.get("status") == "canceled"
+                and type(canceled.get("amount_received")) is int
+                and canceled["amount_received"] == 0
                 else "cancel_unverified"
             )
         except Exception:
@@ -500,6 +516,8 @@ class ACPCommerceAdapter:
             payload = begun.replay.response_json
             if not isinstance(payload, dict):
                 raise ACPBridgeError("acp_intent_conflict")
+            if begun.replay.status_code == 400 and payload.get("status") == "canceled":
+                raise ACPBridgeError("acp_spt_charge_failed")
             try:
                 return ACPCheckoutResponse.model_validate(payload)
             except ValueError as exc:
@@ -566,34 +584,25 @@ class ACPCommerceAdapter:
             raise ACPBridgeError(validation.reason or "acp_authorization_denied")
 
         # 5. Only verified cancellation proves no payment remains possible.
-        async def _release_canceled() -> None:
-            try:
-                await get_permit_service().release_budget(
-                    permit.permit_id,
-                    credits,
-                    caller=CallerIdentity.for_wallet(agent_wallet_id),
-                )
-            except Exception:
-                logger.exception(
-                    "ACP rollback failed to release %s credits on permit %s "
-                    "for order %s",
-                    credits,
-                    permit.permit_id,
-                    order_id,
-                )
-            try:
-                await idem.abandon(
+        async def _release_canceled(payment_intent_id: str) -> None:
+            async def finish(session: AsyncSession) -> None:
+                await idem.complete_acp_cancellation(
+                    session,
                     wallet_id=agent_wallet_id,
-                    endpoint=ACP_CHECKOUT_ENDPOINT,
-                    idempotency_key=request.intent_id,
-                    expected_record_id=begun.record_id,
-                    canceled_acp_permit_id=permit.permit_id,
+                    intent_id=request.intent_id,
+                    record_id=begun.record_id,
+                    permit_id=permit.permit_id,
+                    payment_intent_id=payment_intent_id,
                 )
-            except Exception:
-                logger.exception(
-                    "ACP rollback failed to abandon the intent record for order %s",
-                    order_id,
-                )
+
+            # The single-use permit was dispatched, so its call slot stays
+            # consumed. Release only the budget and never delete the owner.
+            await get_permit_service().release_budget(
+                permit.permit_id,
+                credits,
+                caller=CallerIdentity.for_wallet(agent_wallet_id),
+                on_released=finish,
+            )
 
         async def _record_failure_evidence(
             event: str,
@@ -652,6 +661,13 @@ class ACPCommerceAdapter:
                 or type(charge.get("amount")) is not int
                 or charge["amount"] != total_minor
                 or charge.get("currency") != currency
+                or (
+                    charge.get("status") in _SETTLED_STRIPE_STATUSES
+                    and (
+                        type(charge.get("amount_received")) is not int
+                        or charge["amount_received"] != total_minor
+                    )
+                )
             ):
                 charge_evidence = {
                     "stripe_payment_intent_id": charge.get("payment_intent_id"),
@@ -670,7 +686,15 @@ class ACPCommerceAdapter:
                 "acp_checkout_charge_failed", exc, charge_evidence
             )
             if charge_evidence.get("payment_intent_cancel") == "canceled":
-                await _release_canceled()
+                try:
+                    await _release_canceled(charge_evidence["stripe_payment_intent_id"])
+                except Exception as release_error:
+                    # An uncertain database commit may already have persisted
+                    # cancellation. Replay reads the owner without re-sending.
+                    await _record_failure_evidence(
+                        "acp_cancel_checkpoint_failed", release_error, charge_evidence
+                    )
+                    raise ACPBridgeError("acp_intent_in_progress") from release_error
                 raise ACPBridgeError("acp_spt_charge_failed") from exc
             raise ACPBridgeError("acp_intent_in_progress") from exc
 
@@ -760,12 +784,11 @@ class ACPCommerceAdapter:
             # stale-intent recovery path can later verify and complete it.
             await _record_failure_evidence("acp_receipt_commit_uncertain", exc)
             raise ACPBridgeError("acp_intent_in_progress") from exc
-        except ACPBridgeError as exc:
-            await _record_failure_evidence("acp_settlement_record_failed", exc)
-            raise
         except Exception as exc:
+            # The payment landed. A terminal refusal here would invite a
+            # second purchase under another intent.
             await _record_failure_evidence("acp_settlement_record_failed", exc)
-            raise ACPBridgeError("acp_settlement_record_failed") from exc
+            raise ACPBridgeError("acp_intent_in_progress") from exc
 
         response = ACPCheckoutResponse(
             order_id=order_id,

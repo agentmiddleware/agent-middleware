@@ -78,15 +78,35 @@ def assert_stored_intent_id_matches(
     A completed key that never bound an intent_id must not later claim one
     (and vice versa). Otherwise a new key with the claimed intent_id can
     dispatch a second time under the opt-in binding.
+
+    No dispatch attempt is not a conflict: cross-key adopt-without-attempt and
+    stored effect-free denials complete the idempotency key without creating
+    an attempt. The request fingerprint already binds intent_id for those
+    replays.
     """
-    stored = None if attempt is None else attempt.intent_id
-    if stored == intent_id:
+    if attempt is None:
+        return
+    if attempt.intent_id == intent_id:
         return
     raise InvalidIntentIdError(
         "intent_id_conflict",
         "invalid_intent_id: same request key already bound to a different "
         "intent_id (or none); reuse the original intent_id or a new key",
         source="intent_id",
+    )
+
+
+def _is_intent_id_unique_conflict(exc: IntegrityError) -> bool:
+    """True when the DB rejected a duplicate (wallet, permit, intent_id)."""
+    message = str(getattr(exc, "orig", exc)).lower()
+    if "uq_dispatch_wallet_permit_intent_id" in message:
+        return True
+    # SQLite: UNIQUE constraint failed: ...wallet_id, ...permit_id, ...intent_id
+    return (
+        "intent_id" in message
+        and "permit_id" in message
+        and "wallet_id" in message
+        and ("unique" in message or "duplicate" in message)
     )
 
 
@@ -1521,10 +1541,11 @@ class McpDispatchAttemptService:
             # adopt: not a commit-uncertain case. The router classifies it as
             # retryable and releases the in-progress idempotency record.
             raise
-        except IntegrityError:
+        except IntegrityError as exc:
             # Lost a race on the partial unique intent_id index. The insert
             # (and reservation) rolled back; classify against the winner.
-            if intent_id is None:
+            # Unrelated constraint failures must surface as persistence errors.
+            if intent_id is None or not _is_intent_id_unique_conflict(exc):
                 raise
             async with factory() as race_session:
                 prior_intent = await find_intent_binding(

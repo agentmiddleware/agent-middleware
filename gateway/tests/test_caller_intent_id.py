@@ -7,15 +7,18 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any
+from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy.exc import IntegrityError
 
 from app.core.config import get_settings
 from app.core.time import utc_now
 from app.main import app
 from app.schemas.billing import ServiceCategory
+from app.services.mcp_dispatch_attempts import _is_intent_id_unique_conflict
 from app.services.service_registry import get_service_registry
 from app.services.upstream_mcp import UpstreamMcpResult
 from tests.test_trust_helpers import BOOTSTRAP_HEADERS
@@ -882,3 +885,319 @@ async def test_rest_invoke_forwards_intent_id(client, clean_database, monkeypatc
         assert executor.dispatch_count == 1
     finally:
         get_service_registry().unregister_local(tool_name)
+
+
+@pytest.mark.anyio
+async def test_cross_key_intent_replay_checks_governed_access(
+    client, clean_database, monkeypatch
+):
+    """Cross-key intent replay must run governed permit/key/signature checks."""
+    monkeypatch.setattr(get_settings(), "MCP_UPSTREAM_DUPLICATE_GUARD", "off")
+
+    provisioned = await provision_agent_wallet(client)
+    wallet_id = provisioned["agent_wallet_id"]
+    key_id = provisioned["key_id"]
+    agent_headers = provisioned["agent_headers"]
+    tool_name = f"test.intent.governed.{uuid4().hex[:8]}"
+    intent_id = f"intent-{uuid4().hex}"
+
+    executor = FakeUpstreamExecutor("success")
+    _register_upstream(tool_name, executor)
+    try:
+        permit_id = await _permit(
+            client, wallet_id=wallet_id, key_id=key_id, tool_name=tool_name
+        )
+
+        first = await client.post(
+            "/mcp/messages",
+            json=_call_body(
+                tool_name=tool_name,
+                wallet_id=wallet_id,
+                permit_id=permit_id,
+                idempotency_key="intent-gov-1",
+                intent_id=intent_id,
+            ),
+            headers=agent_headers,
+        )
+        assert first.status_code == 200, first.text
+        first_body = first.json()
+        assert "error" not in first_body
+        first_receipt = first_body["result"]["receipt"]["receipt_id"]
+
+        with patch(
+            "app.routers.mcp._assert_governed_replay_access",
+            new_callable=AsyncMock,
+        ) as governed:
+            governed.return_value = None
+            second = await client.post(
+                "/mcp/messages",
+                json=_call_body(
+                    tool_name=tool_name,
+                    wallet_id=wallet_id,
+                    permit_id=permit_id,
+                    idempotency_key="intent-gov-2",
+                    intent_id=intent_id,
+                ),
+                headers=agent_headers,
+            )
+        assert second.status_code == 200, second.text
+        second_body = second.json()
+        assert "error" not in second_body
+        assert second_body["result"]["receipt"]["receipt_id"] == first_receipt
+        assert executor.dispatch_count == 1
+        governed.assert_awaited()
+    finally:
+        get_service_registry().unregister_local(tool_name)
+
+
+@pytest.mark.anyio
+async def test_key_bound_permit_wrong_api_key_cannot_read_intent_receipt(
+    client, clean_database, monkeypatch
+):
+    """A second API key must not read a key-bound permit's intent receipt."""
+    monkeypatch.setattr(get_settings(), "MCP_UPSTREAM_DUPLICATE_GUARD", "off")
+
+    provisioned = await provision_agent_wallet(client)
+    wallet_id = provisioned["agent_wallet_id"]
+    key_id = provisioned["key_id"]
+    agent_headers = provisioned["agent_headers"]
+    tool_name = f"test.intent.keybound.{uuid4().hex[:8]}"
+    intent_id = f"intent-{uuid4().hex}"
+
+    executor = FakeUpstreamExecutor("success")
+    _register_upstream(tool_name, executor)
+    try:
+        permit_id = await _permit(
+            client, wallet_id=wallet_id, key_id=key_id, tool_name=tool_name
+        )
+
+        first = await client.post(
+            "/mcp/messages",
+            json=_call_body(
+                tool_name=tool_name,
+                wallet_id=wallet_id,
+                permit_id=permit_id,
+                idempotency_key="intent-bound-1",
+                intent_id=intent_id,
+            ),
+            headers=agent_headers,
+        )
+        assert first.status_code == 200, first.text
+        first_body = first.json()
+        assert "error" not in first_body
+        first_receipt = first_body["result"]["receipt"]["receipt_id"]
+        assert executor.dispatch_count == 1
+
+        second_key_resp = await client.post(
+            "/v1/api-keys",
+            json={
+                "wallet_id": wallet_id,
+                "key_name": f"intent-wrong-key-{uuid4().hex[:8]}",
+                "expires_in_days": 30,
+            },
+            headers=BOOTSTRAP_HEADERS,
+        )
+        assert second_key_resp.status_code == 201, second_key_resp.text
+        wrong_headers = {"X-API-Key": second_key_resp.json()["api_key"]}
+
+        refused = await client.post(
+            "/mcp/messages",
+            json=_call_body(
+                tool_name=tool_name,
+                wallet_id=wallet_id,
+                permit_id=permit_id,
+                idempotency_key="intent-bound-2",
+                intent_id=intent_id,
+            ),
+            headers=wrong_headers,
+        )
+        assert refused.status_code == 200, refused.text
+        refused_body = refused.json()
+        assert "error" in refused_body
+        assert refused_body["error"]["message"] == "permit_key_mismatch"
+        assert (
+            refused_body["error"].get("data", {}).get("receipt", {}).get("receipt_id")
+            != first_receipt
+        )
+        assert executor.dispatch_count == 1
+    finally:
+        get_service_registry().unregister_local(tool_name)
+
+
+@pytest.mark.anyio
+async def test_adopted_intent_same_key_retry_replays(
+    client, clean_database, monkeypatch
+):
+    """After cross-key adopt-without-attempt, the new key must replay."""
+    monkeypatch.setattr(get_settings(), "MCP_UPSTREAM_DUPLICATE_GUARD", "off")
+
+    provisioned = await provision_agent_wallet(client)
+    wallet_id = provisioned["agent_wallet_id"]
+    key_id = provisioned["key_id"]
+    agent_headers = provisioned["agent_headers"]
+    tool_name = f"test.intent.adopt.retry.{uuid4().hex[:8]}"
+    intent_id = f"intent-{uuid4().hex}"
+
+    executor = FakeUpstreamExecutor("success")
+    _register_upstream(tool_name, executor)
+    try:
+        permit_id = await _permit(
+            client, wallet_id=wallet_id, key_id=key_id, tool_name=tool_name
+        )
+
+        first = await client.post(
+            "/mcp/messages",
+            json=_call_body(
+                tool_name=tool_name,
+                wallet_id=wallet_id,
+                permit_id=permit_id,
+                idempotency_key="intent-adopt-1",
+                intent_id=intent_id,
+            ),
+            headers=agent_headers,
+        )
+        assert first.status_code == 200, first.text
+        first_body = first.json()
+        assert "error" not in first_body
+        first_receipt = first_body["result"]["receipt"]["receipt_id"]
+
+        adopted = await client.post(
+            "/mcp/messages",
+            json=_call_body(
+                tool_name=tool_name,
+                wallet_id=wallet_id,
+                permit_id=permit_id,
+                idempotency_key="intent-adopt-2",
+                intent_id=intent_id,
+            ),
+            headers=agent_headers,
+        )
+        assert adopted.status_code == 200, adopted.text
+        adopted_body = adopted.json()
+        assert "error" not in adopted_body
+        assert adopted_body["result"]["receipt"]["receipt_id"] == first_receipt
+        assert executor.dispatch_count == 1
+
+        retry = await client.post(
+            "/mcp/messages",
+            json=_call_body(
+                tool_name=tool_name,
+                wallet_id=wallet_id,
+                permit_id=permit_id,
+                idempotency_key="intent-adopt-2",
+                intent_id=intent_id,
+            ),
+            headers=agent_headers,
+        )
+        assert retry.status_code == 200, retry.text
+        retry_body = retry.json()
+        assert "error" not in retry_body
+        assert retry_body["result"]["receipt"]["receipt_id"] == first_receipt
+        assert executor.dispatch_count == 1
+    finally:
+        get_service_registry().unregister_local(tool_name)
+
+
+@pytest.mark.anyio
+async def test_intent_id_denial_same_key_retry_replays(
+    client, clean_database, monkeypatch
+):
+    """Stored denial with intent_id and no attempt must replay, not conflict."""
+    monkeypatch.setattr(get_settings(), "MCP_UPSTREAM_DUPLICATE_GUARD", "off")
+    monkeypatch.setattr(get_settings(), "MCP_RELEASE_EFFECT_FREE_DENIALS", False)
+
+    provisioned = await provision_agent_wallet(client)
+    wallet_id = provisioned["agent_wallet_id"]
+    key_id = provisioned["key_id"]
+    agent_headers = provisioned["agent_headers"]
+    allowed_tool = f"test.intent.denial.allowed.{uuid4().hex[:8]}"
+    denied_tool = f"test.intent.denial.retry.{uuid4().hex[:8]}"
+    intent_id = f"intent-{uuid4().hex}"
+
+    allowed_executor = FakeUpstreamExecutor("success")
+    denied_executor = FakeUpstreamExecutor("success")
+    _register_upstream(allowed_tool, allowed_executor)
+    _register_upstream(denied_tool, denied_executor)
+    try:
+        # Permit allows a different tool so this call is refused before any
+        # dispatch attempt exists, while wallet/key identity still matches.
+        permit_id = await _permit(
+            client, wallet_id=wallet_id, key_id=key_id, tool_name=allowed_tool
+        )
+
+        first = await client.post(
+            "/mcp/messages",
+            json=_call_body(
+                tool_name=denied_tool,
+                wallet_id=wallet_id,
+                permit_id=permit_id,
+                idempotency_key="intent-denial-1",
+                intent_id=intent_id,
+            ),
+            headers=agent_headers,
+        )
+        assert first.status_code == 200, first.text
+        first_body = first.json()
+        assert "error" in first_body
+        assert first_body["error"]["message"] == "permit_tool_not_allowed"
+        first_receipt = first_body["error"]["data"]["receipt"]["receipt_id"]
+        assert first_receipt
+        assert denied_executor.dispatch_count == 0
+
+        retry = await client.post(
+            "/mcp/messages",
+            json=_call_body(
+                tool_name=denied_tool,
+                wallet_id=wallet_id,
+                permit_id=permit_id,
+                idempotency_key="intent-denial-1",
+                intent_id=intent_id,
+            ),
+            headers=agent_headers,
+        )
+        assert retry.status_code == 200, retry.text
+        retry_body = retry.json()
+        assert "error" in retry_body
+        assert retry_body["error"]["message"] == "permit_tool_not_allowed"
+        assert retry_body["error"]["data"]["receipt"]["receipt_id"] == first_receipt
+        assert "intent_id_conflict" not in retry.text
+        assert denied_executor.dispatch_count == 0
+    finally:
+        get_service_registry().unregister_local(allowed_tool)
+        get_service_registry().unregister_local(denied_tool)
+
+
+def test_only_intent_unique_integrity_errors_are_remapped():
+    """Unrelated IntegrityError must not be treated as an intent race."""
+    duplicate = IntegrityError(
+        "insert",
+        {},
+        Exception(
+            "UNIQUE constraint failed: "
+            "mcp_dispatch_attempts.wallet_id, "
+            "mcp_dispatch_attempts.permit_id, "
+            "mcp_dispatch_attempts.intent_id"
+        ),
+    )
+    named = IntegrityError(
+        "insert",
+        {},
+        Exception(
+            "duplicate key value violates unique constraint "
+            '"uq_dispatch_wallet_permit_intent_id"'
+        ),
+    )
+    foreign_key = IntegrityError(
+        "insert",
+        {},
+        Exception("FOREIGN KEY constraint failed"),
+    )
+    other_unique = IntegrityError(
+        "insert",
+        {},
+        Exception("UNIQUE constraint failed: mcp_dispatch_attempts.attempt_id"),
+    )
+    assert _is_intent_id_unique_conflict(duplicate) is True
+    assert _is_intent_id_unique_conflict(named) is True
+    assert _is_intent_id_unique_conflict(foreign_key) is False
+    assert _is_intent_id_unique_conflict(other_unique) is False

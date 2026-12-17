@@ -2578,7 +2578,34 @@ async def _execute_registered_tool_inner(
                             permit=prior_permit,
                         )
                     except IntentIdCrossKeyReplay as replay_exc:
-                        await _assert_replay_iga_access(auth=auth, tool_name=tool_name)
+                        adopted = IdempotencyReplay(
+                            response_reference=replay_exc.response_reference,
+                            response_json=replay_exc.response_json,
+                            status_code=replay_exc.status_code,
+                        )
+                        try:
+                            await _assert_governed_replay_access(
+                                permit_id=permit_id,
+                                wallet_id=wallet_id,
+                                tool_name=tool_name,
+                                key_id=auth.key_id,
+                                replay=adopted,
+                            )
+                            await _assert_replay_iga_access(
+                                auth=auth, tool_name=tool_name
+                            )
+                        except ToolPermissionDenied:
+                            abandoned = await idem.abandon(
+                                wallet_id=wallet_id,
+                                endpoint=idempotency_endpoint,
+                                idempotency_key=idempotency_key or "",
+                                expected_record_id=idem_begin.record_id,
+                            )
+                            if owned_record is not None:
+                                owned_record.pop("record_id", None)
+                            if not abandoned:
+                                pass
+                            raise
                         await idem.complete(
                             wallet_id=wallet_id,
                             endpoint=idempotency_endpoint,
@@ -2590,11 +2617,6 @@ async def _execute_registered_tool_inner(
                         )
                         if owned_record is not None:
                             owned_record.pop("record_id", None)
-                        adopted = IdempotencyReplay(
-                            response_reference=replay_exc.response_reference,
-                            response_json=replay_exc.response_json,
-                            status_code=replay_exc.status_code,
-                        )
                         await _raise_replayed_error(adopted)
                         return replay_exc.response_json
                     except IdempotencyInProgressError:
@@ -3218,7 +3240,32 @@ async def _execute_registered_tool_inner(
                     tool_name,
                     reason="intent_id_cross_key_replay",
                 )
-                await _assert_replay_iga_access(auth=auth, tool_name=tool_name)
+                adopted = IdempotencyReplay(
+                    response_reference=replay_exc.response_reference,
+                    response_json=replay_exc.response_json,
+                    status_code=replay_exc.status_code,
+                )
+                try:
+                    await _assert_governed_replay_access(
+                        permit_id=permit_id,
+                        wallet_id=wallet_id,
+                        tool_name=tool_name,
+                        key_id=auth.key_id,
+                        replay=adopted,
+                    )
+                    await _assert_replay_iga_access(auth=auth, tool_name=tool_name)
+                except ToolPermissionDenied:
+                    abandoned = await idem.abandon(
+                        wallet_id=wallet_id,
+                        endpoint=idempotency_endpoint,
+                        idempotency_key=idempotency_key or "",
+                        expected_record_id=idem_begin.record_id,
+                    )
+                    if owned_record is not None:
+                        owned_record.pop("record_id", None)
+                    if not abandoned:
+                        pass
+                    raise
                 await idem.complete(
                     wallet_id=wallet_id,
                     endpoint=idempotency_endpoint,
@@ -3230,11 +3277,6 @@ async def _execute_registered_tool_inner(
                 )
                 if owned_record is not None:
                     owned_record.pop("record_id", None)
-                adopted = IdempotencyReplay(
-                    response_reference=replay_exc.response_reference,
-                    response_json=replay_exc.response_json,
-                    status_code=replay_exc.status_code,
-                )
                 await _raise_replayed_error(adopted)
                 return replay_exc.response_json
             except IdempotencyInProgressError:

@@ -1489,6 +1489,7 @@ async def _execute_registered_tool(
         )
         record_id = owned_record.get("record_id")
         record_key = owned_record.get("key", idempotency_key)
+        approval = owned_record.get("approval")
         if record_id and wallet_id and record_key:
             idem = get_idempotency_service()
 
@@ -1504,6 +1505,17 @@ async def _execute_registered_tool(
                     else {GOVERNED_MCP_IDEMPOTENCY_ENDPOINT, endpoint}
                 ):
                     try:
+                        if (
+                            approval is not None
+                            and not await idem.cancelled_invoke_is_unspent(
+                                wallet_id=wallet_id,
+                                endpoint=record_endpoint,
+                                idempotency_key=record_key,
+                                expected_record_id=record_id,
+                                approval=approval,
+                            )
+                        ):
+                            continue
                         if await _abandon_unaccepted_owner(
                             idem=idem,
                             wallet_id=wallet_id,
@@ -2859,6 +2871,11 @@ async def _execute_registered_tool_inner(
         and permit_model
         and (permit_model.requires_human_approval or jev_escalated)
     ):
+        # A disconnect can interrupt the single-use commit acknowledgement.
+        # Record the exact approval scope before entering the gate so cleanup
+        # can distinguish a still-retryable wait from a consumed decision.
+        if owned_record is not None:
+            owned_record["approval"] = (permit_model.permit_id, tool_name)
         approval_check = await _require_human_approval(
             decision=decision,
             permit_model=permit_model,
@@ -3047,14 +3064,41 @@ async def _execute_registered_tool_inner(
                     jsonrpc_code=-32006,
                 ) from exc
         else:
-            permit_validation = await get_permit_service().authorize_and_reserve(
-                permit_id=permit_id or "",
-                wallet_id=wallet_id,
-                tool_name=tool_name,
-                estimated_credits=registered_cost,
-                key_id=auth.key_id,
-                arguments=arguments,
+            # Permit counters are not keyed by invocation. Wait for the one
+            # reservation's verdict even if the requester disconnects during
+            # commit. Never infer ownership from an aggregate permit balance.
+            reservation = asyncio.create_task(
+                get_permit_service().authorize_and_reserve(
+                    permit_id=permit_id or "",
+                    wallet_id=wallet_id,
+                    tool_name=tool_name,
+                    estimated_credits=registered_cost,
+                    key_id=auth.key_id,
+                    arguments=arguments,
+                )
             )
+            try:
+                permit_validation = await asyncio.shield(reservation)
+            except asyncio.CancelledError as exc:
+
+                async def unwind_reservation() -> None:
+                    verdict = await reservation
+                    if verdict.allowed:
+                        if (
+                            verdict.permit is None
+                            or not await _release_local_permit_reservation(
+                                verdict.permit,
+                                registered_cost,
+                                tool_name,
+                                reason="reservation_cancelled",
+                            )
+                        ):
+                            return
+                    if owned_record is not None and approval_check is None:
+                        owned_record.pop("past_precharge_span", None)
+
+                await _finish_precharge_cleanup(unwind_reservation(), exc)
+                raise
         permit_model = permit_validation.permit
         if not permit_validation.allowed:
             # The final authorization refused the reservation. If the denial
@@ -3175,6 +3219,8 @@ async def _execute_registered_tool_inner(
                 # reopen it. No charge was attempted, so return the permit, then
                 # let the wrapper abandon only the exact owner and its IGA use.
                 if await release_quote_reservation("quote_consume_failed"):
+                    if approval_check is not None:
+                        return
                     if owned_record is not None and owned_record.get("record_id"):
                         owned_record.pop("past_precharge_span", None)
                     else:
@@ -3316,6 +3362,41 @@ async def _execute_registered_tool_inner(
             registered_cost=registered_cost,
             tool_name=tool_name,
         )
+    except asyncio.CancelledError as exc:
+        # Only local reservations have no durable dispatch owner. A missing
+        # charge return is not evidence of rollback, even before mark_charged.
+        if (
+            governed_call
+            and dispatch_service is None
+            and action_identity is None
+            and permit_model is not None
+            and idem_begin is not None
+            and idempotency_key
+        ):
+
+            async def unwind_cancelled_charge() -> None:
+                if not await idem.cancelled_invoke_is_unspent(
+                    wallet_id=wallet_id,
+                    endpoint=idempotency_endpoint,
+                    idempotency_key=idempotency_key,
+                    expected_record_id=idem_begin.record_id,
+                ):
+                    return
+                if not await _release_local_permit_reservation(
+                    permit_model, registered_cost, tool_name, reason="charge_cancelled"
+                ):
+                    return
+                # Unlike a cancellation inside consume(), this call received
+                # the successful consume result. Return only its own quote.
+                if quoted is not None and quote_id:
+                    await get_quote_service().release(
+                        quote_id, idempotency_key=idempotency_key
+                    )
+                if owned_record is not None and approval_check is None:
+                    owned_record.pop("past_precharge_span", None)
+
+            await _finish_precharge_cleanup(unwind_cancelled_charge(), exc)
+        raise
     except LedgerOperationConflictError:
         # A durable owner (a concurrent activation, or the reconciler) advanced
         # this operation while we were working, so this activation may not

@@ -1558,6 +1558,121 @@ async def test_retryable_approval_returns_iga_use_before_same_key_retry(
         registry.unregister_local(E2E_TOOL)
 
 
+@pytest.mark.parametrize(
+    "stage", ["gate", "consume_ack", "quote", "charge", "before_gate"]
+)
+async def test_cancelled_approval_holds_exact_owner_and_enterprise_use(
+    iga_config, clean_database, rsa_key, client, monkeypatch, stage
+):
+    from sqlmodel import select
+
+    from app.db.models import HumanApprovalModel
+    from app.routers import mcp as mcp_router
+    from app.services.agent_money import AgentMoney
+    from app.services.human_approval import get_human_approval_service
+    from app.services.quotes import get_quote_service
+    from tests.test_human_approval_gate import _sentinel_env
+    from tests.test_ledger_write_contention import (
+        _debit_count,
+        _quote_status,
+        _record,
+        _spent_credits,
+    )
+
+    calls: list[dict] = []
+    registry = _register_e2e_tool(calls)
+    try:
+        policy_id = await _make_bundle(await _make_wallet(), allowed_tools=[E2E_TOOL])
+        iga_config(
+            _okta_issuers(rsa_key),
+            {"payments-ops": {"policy_id": policy_id, "max_uses": 1}},
+        )
+        _sentinel_env(monkeypatch, simulated=True, configured=False)
+        setup = await provision_agent_wallet(client)
+        wallet = setup["agent_wallet_id"]
+        permit = await create_tool_permit(
+            client,
+            wallet_id=wallet,
+            key_id=setup["key_id"],
+            tool_name=E2E_TOOL,
+            requires_human_approval=True,
+        )
+        token = _mint(rsa_key, extra={"groups": ["payments-ops"]})
+        headers = {**setup["agent_headers"], "Authorization": f"Bearer {token}"}
+        key = "iga-cancel"
+        quote = await get_quote_service().create_quote(
+            wallet_id=wallet,
+            tool=E2E_TOOL,
+            quoted_credits=Decimal("2"),
+            category=ServiceCategory.AGENT_COMMS.value,
+        )
+
+        async def invoke():
+            return await _invoke_tool_call(
+                client,
+                wallet_id=wallet,
+                permit_id=permit["permit_id"],
+                quote_id=quote.quote_id,
+                idem_key=key,
+                headers=headers,
+            )
+
+        if stage == "consume_ack":
+            service, method = get_human_approval_service(), "_consume"
+        elif stage == "quote":
+            service, method = get_quote_service(), "consume"
+        elif stage == "charge":
+            service, method = AgentMoney, "charge"
+        else:
+            service, method = mcp_router, "_require_human_approval"
+        original = getattr(service, method)
+        paused = asyncio.Event()
+
+        async def pause(*args, **kwargs):
+            if stage in {"gate", "consume_ack"}:
+                assert await original(*args, **kwargs)
+            paused.set()
+            await asyncio.Future()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(service, method, pause)
+            request = asyncio.create_task(invoke())
+            try:
+                await asyncio.wait_for(paused.wait(), timeout=10)
+                owner = await _record(setup, key)
+                assert owner is not None
+            finally:
+                request.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await request
+
+        assert calls == []
+        assert await _debit_count(client, wallet, setup["agent_headers"], E2E_TOOL) == 0
+        assert await _spent_credits(permit["permit_id"]) == 0
+        assert await _quote_status(quote.quote_id) == "active"
+        if stage == "before_gate":
+            assert await _record(setup, key) is None
+            assert oidc_iga._lifetime_uses == {}
+            assert "result" in await invoke()
+            return
+        async with get_session_factory()() as session:
+            approval = (
+                await session.execute(
+                    select(HumanApprovalModel).where(
+                        HumanApprovalModel.idempotency_key == key
+                    )
+                )
+            ).scalar_one()
+            assert approval.status == "consumed"
+        assert (await _record(setup, key)).record_id == owner.record_id
+        assert sum(oidc_iga._lifetime_uses.values()) == 1
+        retry = await invoke()
+        assert retry["error"]["message"] == "idempotency_in_progress"
+        assert calls == []
+    finally:
+        registry.unregister_local(E2E_TOOL)
+
+
 @pytest.mark.parametrize("cancel", [False, True])
 @pytest.mark.parametrize("conflict", [False, True])
 async def test_remote_consume_fault_releases_only_a_proven_unspent_attempt(

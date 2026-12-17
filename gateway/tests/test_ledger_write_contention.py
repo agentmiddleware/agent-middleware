@@ -1034,7 +1034,19 @@ async def test_abandon_never_deletes_a_record_with_a_response_or_a_ledger_entry(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "stage", ["policy", "consuming", "consumed", "cleanup", "charged"]
+    "stage",
+    [
+        "policy",
+        "consuming",
+        "consumed",
+        "cleanup",
+        "charged",
+        "reserve_ack",
+        "before_charge",
+        "no_quote",
+        "charge_ack",
+        "unreadable",
+    ],
 )
 async def test_cancelled_invocation_returns_only_unspent_holds(
     client: AsyncClient, clean_database: None, governed_tool, monkeypatch, stage: str
@@ -1047,16 +1059,27 @@ async def test_cancelled_invocation_returns_only_unspent_holds(
     tool_name, runs = governed_tool
     key = "cancel-mcp-1"
     ctx, body, permit_id, quote_id = await _capped_governed_call(
-        client, tool_name, with_quote=True, idem_key=key
+        client, tool_name, with_quote=stage != "no_quote", idem_key=key
     )
-    assert quote_id is not None
     paused, unwinding, resume = asyncio.Event(), asyncio.Event(), asyncio.Event()
     consume = QuoteService.consume
+    reserve = PermitService.authorize_and_reserve
+    charge = AgentMoney.charge
     release = PermitService.release_tool_call
     abandon = IdempotencyService.abandon
     releases = []
 
+    async def observe_failure(*args, **kwargs):
+        raise RuntimeError("unknown debit status")
+
     async def pause(*args, **kwargs):
+        if stage == "reserve_ack":
+            result = await reserve(*args, **kwargs)
+            paused.set()
+            await resume.wait()
+            return result
+        if stage == "charge_ack":
+            await charge(*args, **kwargs)
         if stage == "cleanup":
             raise RuntimeError("consume unavailable")
         if stage == "consumed":
@@ -1085,6 +1108,14 @@ async def test_cancelled_invocation_returns_only_unspent_holds(
     with monkeypatch.context() as patch:
         if stage == "policy":
             patch.setattr(mcp_router, "evaluate_wallet_policy", pause)
+        elif stage == "reserve_ack":
+            patch.setattr(PermitService, "authorize_and_reserve", pause)
+        elif stage in {"before_charge", "no_quote", "charge_ack", "unreadable"}:
+            patch.setattr(AgentMoney, "charge", pause)
+            if stage == "unreadable":
+                patch.setattr(
+                    IdempotencyService, "cancelled_invoke_is_unspent", observe_failure
+                )
         elif stage == "charged":
             patch.setattr(IdempotencyService, "mark_charged", pause)
         else:
@@ -1096,6 +1127,8 @@ async def test_cancelled_invocation_returns_only_unspent_holds(
             if stage != "cleanup":
                 await asyncio.wait_for(paused.wait(), timeout=10)
                 request.cancel()
+                if stage == "reserve_ack":
+                    await asyncio.sleep(0)
             if stage in {"policy", "consuming", "cleanup"}:
                 await asyncio.wait_for(unwinding.wait(), timeout=10)
                 request.cancel()
@@ -1104,21 +1137,21 @@ async def test_cancelled_invocation_returns_only_unspent_holds(
             with pytest.raises(asyncio.CancelledError):
                 await request
 
-    charged = stage == "charged"
-    assert (await _record(ctx, key) is not None) == charged
-    assert releases == ([] if stage in {"policy", "charged"} else ["call"])
-    assert await _spent_credits(permit_id) == (
-        Decimal(str(TOOL_COST)) if charged else 0
-    )
-    assert await _calls_made(permit_id, tool_name) == int(charged)
+    charged = stage in {"charged", "charge_ack"}
+    held = charged or stage == "unreadable"
+    assert (await _record(ctx, key) is not None) == held
+    assert releases == ([] if held or stage == "policy" else ["call"])
+    assert await _spent_credits(permit_id) == (Decimal(str(TOOL_COST)) if held else 0)
+    assert await _calls_made(permit_id, tool_name) == int(held)
     assert await _debit_count(
         client, ctx["agent_wallet_id"], ctx["agent_headers"], tool_name
     ) == int(charged)
-    assert await _quote_status(quote_id) == (
-        "consumed" if stage in {"consumed", "charged"} else "active"
-    )
+    if quote_id is not None:
+        assert await _quote_status(quote_id) == (
+            "consumed" if held or stage == "consumed" else "active"
+        )
     assert runs["count"] == 0
-    if not charged:
+    if not held:
         if stage == "consumed":
             del body["params"]["mcpContext"]["quote_id"]
         retry = await send()

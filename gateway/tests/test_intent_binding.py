@@ -830,7 +830,9 @@ async def test_postgres_competing_intents_serialize_independent_grants(
 
 async def _assert_single_operation_winner(client, pilot):
     a, b = await pilot.issue(client), await pilot.issue(client)
-    responses = await asyncio.gather(_invoke(client, a), _invoke(client, b))
+    async with asyncio.TaskGroup() as group:
+        calls = [group.create_task(_invoke(client, agent)) for agent in (a, b)]
+    responses = [call.result() for call in calls]
     successes = [r["result"] for r in responses if "result" in r]
     assert len(successes) == 1, responses
     denial = next(r["error"] for r in responses if "error" in r)
@@ -845,6 +847,12 @@ async def _assert_single_operation_winner(client, pilot):
         loser = b if dispatch.wallet_id == a["agent_wallet_id"] else a
         permit = await session.get(PermitModel, loser["permit_id"])
         assert permit.spent_credits == 0 and not permit.tool_call_counts_json
+        losing_attempt = await session.scalar(
+            select(McpDispatchAttemptModel).where(
+                McpDispatchAttemptModel.permit_id == loser["permit_id"]
+            )
+        )
+        assert losing_attempt is None
         debits = (
             (
                 await session.execute(

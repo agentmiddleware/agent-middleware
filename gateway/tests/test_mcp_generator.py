@@ -677,7 +677,14 @@ class TestMcpInvokeRoute:
                     },
                     headers={"X-API-Key": key_resp.json()["api_key"]},
                 )
-                audit_resp = await client.get(
+                caller_audit = await client.get(
+                    (
+                        f"/v1/audit/events?wallet_id={owned_wallet_id}"
+                        "&tool=cross-wallet-echo"
+                    ),
+                    headers={"X-API-Key": "test-key"},
+                )
+                victim_audit = await client.get(
                     (
                         f"/v1/audit/events?wallet_id={other_wallet_id}"
                         "&tool=cross-wallet-echo"
@@ -689,11 +696,15 @@ class TestMcpInvokeRoute:
             payload = response.json()
             assert payload["error"]["code"] == -32003
             assert "wallet_access_denied" in payload["error"]["message"]
-            assert audit_resp.status_code == 200
-            audit_events = audit_resp.json()["events"]
+            assert victim_audit.status_code == 200
+            assert victim_audit.json()["events"] == []
+            assert caller_audit.status_code == 200
+            audit_events = caller_audit.json()["events"]
             assert len(audit_events) == 1
+            assert audit_events[0]["wallet_id"] == owned_wallet_id
             assert audit_events[0]["ok"] is False
             assert audit_events[0]["error"] == "wallet_access_denied"
+            assert audit_events[0]["metadata"]["requested_wallet_id"] == other_wallet_id
             assert audit_events[0]["policy_decision_id"].startswith("pol-")
         finally:
             registry.unregister_local("cross-wallet-echo")

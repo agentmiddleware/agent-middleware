@@ -101,6 +101,7 @@ from ..services.mcp_dispatch_attempts import (
     DispatchPrepareRolledBackError,
     DispatchResultRejectedError,
     DispatchResultTooLargeError,
+    IntentIdCrossKeyReplay,
     McpDispatchAttemptService,
     get_mcp_dispatch_attempt_service,
 )
@@ -131,7 +132,9 @@ from ..trust import (
     IdempotencyBegin,
     IdempotencyConflictError,
     IdempotencyInProgressError,
+    IdempotencyReplay,
     InvalidIdempotencyKeyError,
+    InvalidIntentIdError,
     decode_idempotency_key_header,
     McpGovernedAdapter,
     PermitValidation,
@@ -697,6 +700,14 @@ class McpContext(BaseModel):
     idempotency_key: str | None = Field(
         None, description="Replay key for governed calls"
     )
+    intent_id: str | None = Field(
+        None,
+        description=(
+            "Optional caller binding for cross-key at-most-once. When set, a "
+            "second dispatch for the same intent under a different request key "
+            "is caught."
+        ),
+    )
 
 
 class ToolCallRequest(BaseModel):
@@ -872,6 +883,16 @@ async def handle_messages(
                 ]
             )
         except InvalidIdempotencyKeyError as e:
+            return await _public_jsonrpc_error(
+                e,
+                auth,
+                params,
+                request=request,
+                rpc_id=request_id,
+                code=-32602,
+                data=e.as_error_data(),
+            )
+        except InvalidIntentIdError as e:
             return await _public_jsonrpc_error(
                 e,
                 auth,
@@ -1313,6 +1334,7 @@ async def _execute_registered_tool(
     permit_id: str | None = None,
     quote_id: str | None = None,
     idempotency_key: str | None = None,
+    intent_id: str | None = None,
     intent_header: str | None = None,
     request_payload: dict[str, Any] | None = None,
 ) -> dict:
@@ -1368,6 +1390,7 @@ async def _execute_registered_tool(
             permit_id=permit_id,
             quote_id=quote_id,
             idempotency_key=idempotency_key,
+            intent_id=intent_id,
             request_payload=request_payload,
             owned_record=owned_record,
             intent_header=intent_header,
@@ -1744,6 +1767,7 @@ async def _execute_registered_tool_inner(
     permit_id: str | None = None,
     quote_id: str | None = None,
     idempotency_key: str | None = None,
+    intent_id: str | None = None,
     intent_header: str | None = None,
     request_payload: dict[str, Any] | None = None,
     owned_record: dict[str, Any] | None = None,
@@ -2919,7 +2943,32 @@ async def _execute_registered_tool_inner(
                     request_hash=idem_begin.request_hash,
                     credits_authorized=registered_cost,
                     arguments=arguments,
+                    intent_id=intent_id,
                 )
+            except IntentIdCrossKeyReplay as replay_exc:
+                # Same intent under a new key already finished: return the
+                # prior receipt without a second debit or dispatch, and bind
+                # that outcome to this key so retries of the new key also
+                # replay.
+                await _assert_replay_iga_access(auth=auth, tool_name=tool_name)
+                await idem.complete(
+                    wallet_id=wallet_id,
+                    endpoint=idempotency_endpoint,
+                    idempotency_key=idempotency_key or "",
+                    response_reference=replay_exc.response_reference,
+                    response_json=replay_exc.response_json,
+                    status_code=replay_exc.status_code,
+                    expected_record_id=idem_begin.record_id,
+                )
+                if owned_record is not None:
+                    owned_record.pop("record_id", None)
+                adopted = IdempotencyReplay(
+                    response_reference=replay_exc.response_reference,
+                    response_json=replay_exc.response_json,
+                    status_code=replay_exc.status_code,
+                )
+                await _raise_replayed_error(adopted)
+                return replay_exc.response_json
             except DispatchPrepareCommitUncertainError:
                 # A durable attempt may already exist or have advanced. Only
                 # its owner/reconciler may classify it; this activation must
@@ -5695,6 +5744,8 @@ _INVOKE_PUBLIC_REASONS: frozenset[str] = frozenset(
         "quote_already_consumed",
         "jev_risk_review_required",
         "duplicate_request_new_key",
+        "intent_id_reused",
+        "invalid_intent_id",
         "action_permit_required",
         "action_quote_unsupported",
         "action_tool_binding_required",
@@ -5912,7 +5963,7 @@ async def _invoke_tool_response(
             headers={"X-Request-ID": rid},
         ) from exc
 
-    mcp_payload = {
+        mcp_payload = {
         "name": service_id,
         "arguments": request.arguments,
         "mcpContext": {
@@ -5920,6 +5971,7 @@ async def _invoke_tool_response(
             "permit_id": mcp_context.permit_id,
             "quote_id": mcp_context.quote_id,
             "idempotency_key": mcp_context.idempotency_key,
+            "intent_id": mcp_context.intent_id,
         },
     }
     try:

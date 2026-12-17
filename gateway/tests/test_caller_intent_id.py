@@ -1,0 +1,335 @@
+"""Caller-supplied intent_id binds at most one dispatch across request keys."""
+
+from __future__ import annotations
+
+from datetime import timedelta
+from typing import Any
+from uuid import uuid4
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+
+from app.core.config import get_settings
+from app.core.time import utc_now
+from app.main import app
+from app.services.service_registry import get_service_registry
+from tests.test_trust_helpers import BOOTSTRAP_HEADERS
+from tests.test_trust_helpers import provision_agent_wallet
+from tests.test_upstream_retry_cap_enforcement import (
+    FakeUpstreamExecutor,
+    _register_upstream,
+)
+
+
+@pytest.fixture
+async def client():
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as c:
+        yield c
+
+
+def _call_body(
+    *,
+    tool_name: str,
+    wallet_id: str,
+    permit_id: str,
+    idempotency_key: str,
+    message: str = "intent-payload",
+    intent_id: str | None = None,
+) -> dict[str, Any]:
+    context: dict[str, Any] = {
+        "wallet_id": wallet_id,
+        "permit_id": permit_id,
+        "idempotency_key": idempotency_key,
+    }
+    if intent_id is not None:
+        context["intent_id"] = intent_id
+    return {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": tool_name,
+            "arguments": {"message": message},
+            "mcpContext": context,
+        },
+    }
+
+
+async def _permit(
+    client,
+    *,
+    wallet_id: str,
+    key_id: str,
+    tool_name: str,
+) -> str:
+    resp = await client.post(
+        "/v1/permits",
+        json={
+            "issuer_wallet_id": wallet_id,
+            "subject_wallet_id": wallet_id,
+            "subject_key_id": key_id,
+            "allowed_tools": [tool_name],
+            "scopes": [f"tool:{tool_name}:invoke", "billing:charge"],
+            "max_credits": 100,
+            "expires_at": (utc_now() + timedelta(hours=1)).isoformat(),
+        },
+        headers={**BOOTSTRAP_HEADERS, "Idempotency-Key": f"permit-{uuid4().hex}"},
+    )
+    assert resp.status_code == 201, resp.text
+    return resp.json()["permit_id"]
+
+
+@pytest.mark.anyio
+async def test_same_intent_new_key_same_args_replays_without_second_dispatch(
+    client, clean_database, monkeypatch
+):
+    """Second key + same intent_id + same args: prior receipt, no second debit."""
+    # Keep the hash duplicate guard off so only intent_id can catch this.
+    monkeypatch.setattr(get_settings(), "MCP_UPSTREAM_DUPLICATE_GUARD", "off")
+
+    provisioned = await provision_agent_wallet(client)
+    wallet_id = provisioned["agent_wallet_id"]
+    key_id = provisioned["key_id"]
+    agent_headers = provisioned["agent_headers"]
+    tool_name = f"test.intent.replay.{uuid4().hex[:8]}"
+    intent_id = f"intent-{uuid4().hex}"
+
+    executor = FakeUpstreamExecutor("success")
+    _register_upstream(tool_name, executor)
+    try:
+        permit_id = await _permit(
+            client, wallet_id=wallet_id, key_id=key_id, tool_name=tool_name
+        )
+
+        first = await client.post(
+            "/mcp/messages",
+            json=_call_body(
+                tool_name=tool_name,
+                wallet_id=wallet_id,
+                permit_id=permit_id,
+                idempotency_key="intent-key-1",
+                intent_id=intent_id,
+            ),
+            headers=agent_headers,
+        )
+        assert first.status_code == 200, first.text
+        first_body = first.json()
+        assert "error" not in first_body
+        assert executor.dispatch_count == 1
+        first_receipt = first_body["result"]["receipt"]["receipt_id"]
+
+        second = await client.post(
+            "/mcp/messages",
+            json=_call_body(
+                tool_name=tool_name,
+                wallet_id=wallet_id,
+                permit_id=permit_id,
+                idempotency_key="intent-key-2",
+                intent_id=intent_id,
+            ),
+            headers=agent_headers,
+        )
+        assert second.status_code == 200, second.text
+        second_body = second.json()
+        assert "error" not in second_body
+        assert executor.dispatch_count == 1
+        assert second_body["result"]["receipt"]["receipt_id"] == first_receipt
+    finally:
+        get_service_registry().unregister_local(tool_name)
+
+
+@pytest.mark.anyio
+async def test_same_intent_different_args_rejected(
+    client, clean_database, monkeypatch
+):
+    """Same intent_id + different args is refused with intent_id_reused."""
+    monkeypatch.setattr(get_settings(), "MCP_UPSTREAM_DUPLICATE_GUARD", "off")
+
+    provisioned = await provision_agent_wallet(client)
+    wallet_id = provisioned["agent_wallet_id"]
+    key_id = provisioned["key_id"]
+    agent_headers = provisioned["agent_headers"]
+    tool_name = f"test.intent.conflict.{uuid4().hex[:8]}"
+    intent_id = f"intent-{uuid4().hex}"
+
+    executor = FakeUpstreamExecutor("success")
+    _register_upstream(tool_name, executor)
+    try:
+        permit_id = await _permit(
+            client, wallet_id=wallet_id, key_id=key_id, tool_name=tool_name
+        )
+
+        first = await client.post(
+            "/mcp/messages",
+            json=_call_body(
+                tool_name=tool_name,
+                wallet_id=wallet_id,
+                permit_id=permit_id,
+                idempotency_key="intent-conflict-1",
+                message="alpha",
+                intent_id=intent_id,
+            ),
+            headers=agent_headers,
+        )
+        assert first.status_code == 200, first.text
+        assert "error" not in first.json()
+        assert executor.dispatch_count == 1
+
+        second = await client.post(
+            "/mcp/messages",
+            json=_call_body(
+                tool_name=tool_name,
+                wallet_id=wallet_id,
+                permit_id=permit_id,
+                idempotency_key="intent-conflict-2",
+                message="beta",
+                intent_id=intent_id,
+            ),
+            headers=agent_headers,
+        )
+        assert second.status_code == 200, second.text
+        body = second.json()
+        assert "error" in body
+        assert body["error"]["message"] == "intent_id_reused"
+        assert executor.dispatch_count == 1
+    finally:
+        get_service_registry().unregister_local(tool_name)
+
+
+@pytest.mark.anyio
+async def test_omitting_intent_id_preserves_cross_key_behavior(
+    client, clean_database, monkeypatch
+):
+    """Without intent_id, two keys with identical args both dispatch when guard is off."""
+    monkeypatch.setattr(get_settings(), "MCP_UPSTREAM_DUPLICATE_GUARD", "off")
+
+    provisioned = await provision_agent_wallet(client)
+    wallet_id = provisioned["agent_wallet_id"]
+    key_id = provisioned["key_id"]
+    agent_headers = provisioned["agent_headers"]
+    tool_name = f"test.intent.absent.{uuid4().hex[:8]}"
+
+    executor = FakeUpstreamExecutor("success")
+    _register_upstream(tool_name, executor)
+    try:
+        permit_id = await _permit(
+            client, wallet_id=wallet_id, key_id=key_id, tool_name=tool_name
+        )
+
+        first = await client.post(
+            "/mcp/messages",
+            json=_call_body(
+                tool_name=tool_name,
+                wallet_id=wallet_id,
+                permit_id=permit_id,
+                idempotency_key="no-intent-1",
+            ),
+            headers=agent_headers,
+        )
+        assert first.status_code == 200, first.text
+        assert "error" not in first.json()
+
+        second = await client.post(
+            "/mcp/messages",
+            json=_call_body(
+                tool_name=tool_name,
+                wallet_id=wallet_id,
+                permit_id=permit_id,
+                idempotency_key="no-intent-2",
+            ),
+            headers=agent_headers,
+        )
+        assert second.status_code == 200, second.text
+        assert "error" not in second.json()
+        assert executor.dispatch_count == 2
+    finally:
+        get_service_registry().unregister_local(tool_name)
+
+
+@pytest.mark.anyio
+async def test_original_key_still_replays_with_intent_id(
+    client, clean_database, monkeypatch
+):
+    """Idempotent replay of the original key still works when intent_id was set."""
+    monkeypatch.setattr(get_settings(), "MCP_UPSTREAM_DUPLICATE_GUARD", "off")
+
+    provisioned = await provision_agent_wallet(client)
+    wallet_id = provisioned["agent_wallet_id"]
+    key_id = provisioned["key_id"]
+    agent_headers = provisioned["agent_headers"]
+    tool_name = f"test.intent.samekey.{uuid4().hex[:8]}"
+    intent_id = f"intent-{uuid4().hex}"
+    key = "intent-same-key"
+
+    executor = FakeUpstreamExecutor("success")
+    _register_upstream(tool_name, executor)
+    try:
+        permit_id = await _permit(
+            client, wallet_id=wallet_id, key_id=key_id, tool_name=tool_name
+        )
+
+        first = await client.post(
+            "/mcp/messages",
+            json=_call_body(
+                tool_name=tool_name,
+                wallet_id=wallet_id,
+                permit_id=permit_id,
+                idempotency_key=key,
+                intent_id=intent_id,
+            ),
+            headers=agent_headers,
+        )
+        assert first.status_code == 200, first.text
+        first_body = first.json()
+        assert "error" not in first_body
+        first_receipt = first_body["result"]["receipt"]["receipt_id"]
+
+        retry = await client.post(
+            "/mcp/messages",
+            json=_call_body(
+                tool_name=tool_name,
+                wallet_id=wallet_id,
+                permit_id=permit_id,
+                idempotency_key=key,
+                intent_id=intent_id,
+            ),
+            headers=agent_headers,
+        )
+        assert retry.status_code == 200, retry.text
+        retry_body = retry.json()
+        assert "error" not in retry_body
+        assert retry_body["result"]["receipt"]["receipt_id"] == first_receipt
+        assert executor.dispatch_count == 1
+    finally:
+        get_service_registry().unregister_local(tool_name)
+
+
+@pytest.mark.anyio
+async def test_blank_intent_id_refused(client, clean_database):
+    provisioned = await provision_agent_wallet(client)
+    wallet_id = provisioned["agent_wallet_id"]
+    agent_headers = provisioned["agent_headers"]
+
+    resp = await client.post(
+        "/mcp/messages",
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "any.tool",
+                "arguments": {},
+                "mcpContext": {
+                    "wallet_id": wallet_id,
+                    "idempotency_key": "k1",
+                    "intent_id": "   ",
+                },
+            },
+        },
+        headers=agent_headers,
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["error"]["code"] == -32602
+    assert body["error"]["data"]["reason_code"] == "intent_id_blank"

@@ -1,7 +1,25 @@
 # Request keys
 
-A request key names one action. When the full request is identical and the
-first call completed, a retry with the same key returns the original receipt instead of dispatching again.
+A request key names one action. At most one dispatch per request key. When the
+full request is identical and the first call completed, a retry with the same
+key returns the original receipt instead of dispatching again.
+
+## Optional caller intent_id
+
+Supply an optional `intent_id` when a logical action must stay at most once
+even if the agent retries under a new request key. Pass it as
+`mcpContext.intent_id` (legacy `/mcp/messages` and REST invoke) or
+`params._meta["io.agentmiddleware/intent_id"]` on standard `/mcp`. The value
+follows the same rules as a request key: non-blank string, at most 128
+characters, no control characters, recorded exactly as sent.
+
+When `intent_id` is present, the gateway binds it to `(wallet, permit)`. A
+later call with the same `intent_id` and the same request under a different
+key returns the prior receipt when that prior call finished, or
+`idempotency_in_progress` while it is still running. The same `intent_id` with
+a different request is refused with `intent_id_reused`. Omitting `intent_id`
+leaves today's behavior unchanged. This does not replace the request key, and
+it does not fingerprint every identical tool and arguments pair by default.
 
 Use a stable key when a response may be lost. A request key does not prove that
 a remote tool ran exactly once. If delivery is uncertain, reconcile the remote

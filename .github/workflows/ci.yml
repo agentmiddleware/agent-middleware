@@ -517,6 +517,7 @@ jobs:
               "amw_action_pgproofs",
               "amw_pg_pgloop",
               "amw_pg_accounting",
+              "amw_pg_unsigned_refunds",
               "amw_action_migration",
               "amw_action_dispatch",
               "amw_pg_stress",
@@ -549,7 +550,7 @@ jobs:
           EOF
       - name: Migrate proof databases
         run: |
-          for db in amw_pg_concurrency amw_action_pgproofs amw_pg_pgloop amw_pg_accounting amw_pg_stress amw_action_multiprocess; do
+          for db in amw_pg_concurrency amw_action_pgproofs amw_pg_pgloop amw_pg_accounting amw_pg_unsigned_refunds amw_pg_stress amw_action_multiprocess; do
             DATABASE_URL="postgresql+asyncpg://sellers@127.0.0.1:55439/$db" \
               uv run --no-sync python -m alembic upgrade head
           done
@@ -600,6 +601,17 @@ jobs:
           uv run --no-sync pytest -q -rs --timeout 300 \
             tests/test_security_fuzz_battery.py::test_rapid_fire_invokes_all_accounted 2>&1 | tee "$GITHUB_WORKSPACE/proof-logs-accounting.txt"
           test "${PIPESTATUS[0]}" -eq 0
+      - name: Run unsigned refund recovery proofs
+        env:
+          DATABASE_URL: postgresql+asyncpg://sellers@127.0.0.1:55439/amw_pg_unsigned_refunds
+        run: |
+          # Reuse the setup loop for every pooled asyncpg connection.
+          uv run --no-sync pytest -q -rs --timeout 300 \
+            -o asyncio_default_fixture_loop_scope=session \
+            -o asyncio_default_test_loop_scope=session \
+            tests/test_refund_reconciliation_unsigned.py \
+            tests/test_unsigned_pending_refund_followups.py 2>&1 | tee "$GITHUB_WORKSPACE/proof-logs-refunds.txt"
+          test "${PIPESTATUS[0]}" -eq 0
       - name: Run multiprocess crash proofs
         env:
           STATE_BACKEND: postgres
@@ -618,7 +630,7 @@ jobs:
         working-directory: .
         run: |
           python3 gateway/tests/support/proof_log_gate.py \
-            "$GITHUB_WORKSPACE"/proof-logs-{concurrency,action,migration,driver,accounting,stress,action-mp}.txt
+            "$GITHUB_WORKSPACE"/proof-logs-{concurrency,action,migration,driver,accounting,refunds,stress,action-mp}.txt
 
   gateway-image-smoke:
     name: Gateway image import smoke
@@ -758,6 +770,8 @@ jobs:
           package-manager-cache: false
       - name: Test Engine Review Pass gate
         run: node --test scripts/ci/engine-review-pass.test.mjs
+      - name: Test MCP registry publish gates
+        run: bash scripts/ci/publish-mcp-registry-gates.test.sh
 
   trust_release_gate:
     # Non-required while trust coverage and committed OpenAPI parity fail.

@@ -187,6 +187,7 @@ async def preflight_tool(
         reply.duplicate_guard = guard_snapshot(
             permit,
             remote=remote,
+            tool_name=body.tool,
             honors_idempotency_key=(
                 None if contract is None else contract.honors_idempotency_key
             ),

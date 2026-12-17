@@ -15,11 +15,16 @@ from typing import Any
 from fastapi import Request
 
 from app.core.auth import AuthContext
-from app.core.config import DuplicateGuardMode, get_settings
+from app.core.config import (
+    DuplicateGuardMode,
+    effective_duplicate_guard_mode,
+    get_settings,
+)
 from app.core.reason_codes import REFUSAL_REASON_CODES
 from app.core.time import to_naive_utc, utc_now
 from app.db.database import get_session_factory
 from app.db.models import McpDispatchAttemptModel, PermitModel, WalletModel
+from app.services.mcp_dispatch_attempts import governed_tool_is_read_only
 from app.services.permits import get_permit_service
 from app.services.service_registry import get_service_registry
 
@@ -88,22 +93,25 @@ def guard_snapshot(
     permit: PermitModel | None,
     *,
     remote: bool,
+    tool_name: str,
     honors_idempotency_key: bool | None = None,
 ) -> dict[str, Any]:
-    # Late import: mcp_dispatch_attempts pulls a wide service graph.
-    from app.services.mcp_dispatch_attempts import effective_duplicate_guard_mode
-
     settings = get_settings()
-    configured_mode = DuplicateGuardMode(settings.MCP_UPSTREAM_DUPLICATE_GUARD)
-    effective_mode = effective_duplicate_guard_mode(
-        configured_mode, honors_idempotency_key
-    )
-    configured = configured_mode.value
+    configured = DuplicateGuardMode(settings.MCP_UPSTREAM_DUPLICATE_GUARD).value
     enabled = remote and not (permit and permit.allow_identical_repeats)
+    effective = DuplicateGuardMode.OFF
+    if enabled:
+        effective = effective_duplicate_guard_mode(
+            configured,
+            honors_idempotency_key,
+            read_only=governed_tool_is_read_only(tool_name),
+            overrides_raw=settings.MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES,
+            tool_name=tool_name,
+        )
     window = permit.repeat_window_seconds if permit else None
     return {
         "configured": configured,
-        "effective": effective_mode.value if enabled else "off",
+        "effective": effective.value,
         "window_seconds": (
             settings.MCP_UPSTREAM_DUPLICATE_WINDOW_SECONDS if window is None else window
         )
@@ -286,6 +294,7 @@ async def invocation_diagnostics(
                 honors = contract.honors_idempotency_key
             result["duplicate_guard"] = guard_snapshot(
                 permit,
+                tool_name=tool,
                 remote=attempt is not None
                 or bool(service and service.get("execution_backend") == "upstream_mcp"),
                 honors_idempotency_key=honors,

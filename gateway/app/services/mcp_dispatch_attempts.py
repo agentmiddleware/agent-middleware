@@ -20,7 +20,11 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
-from app.core.config import DuplicateGuardMode, get_settings
+from app.core.config import (
+    DuplicateGuardMode,
+    effective_duplicate_guard_mode,
+    get_settings,
+)
 from app.core.resilience import (
     run_with_write_conflict_retry,
     WRITE_CONFLICT_MAX_ATTEMPTS,
@@ -50,6 +54,7 @@ from app.services.permits import (
     PermitWriteContendedError,
     get_permit_service,
 )
+from app.services.service_registry import get_service_registry
 from app.services.signing_keys import canonical_json, sha256_hex
 from app.services.refund_ownership import UNSIGNED_RECEIPT_KEY
 
@@ -147,6 +152,22 @@ async def count_duplicate_denial_receipts() -> tuple[int | None, str | None]:
     return count, None
 
 
+def governed_tool_is_read_only(public_tool_id: str) -> bool:
+    """Whether the operator registry declares this tool free of side effects.
+
+    This is the same ``read_only`` flag the unkeyed retry key consults. It is
+    an operator declaration, never the upstream ``readOnlyHint`` (a remote
+    server could set that hint to dodge duplicate enforcement). A tool with
+    no registry record, or with the flag missing or not True, is treated as
+    non-read-only so an unknown or unannotated tool fails safe into enforce
+    when the guard mode is ``auto``.
+    """
+    record = get_service_registry().get_local(public_tool_id)
+    if not record:
+        return False
+    return record.get("read_only") is True
+
+
 async def get_duplicate_guard_metrics() -> dict[str, Any]:
     """Return the effective duplicate guard mode and its metrics.
 
@@ -214,26 +235,6 @@ def snapshot_tool_contract(public_tool_id: str) -> tuple[bool | None, str | None
     if contract is None:
         return None, None
     return contract.honors_idempotency_key, contract.status_endpoint
-
-
-def effective_duplicate_guard_mode(
-    configured: DuplicateGuardMode,
-    honors_idempotency_key: bool | None,
-) -> DuplicateGuardMode:
-    """Escalate soft duplicate-guard modes when a tool declares it ignores keys.
-
-    When ``honors_idempotency_key`` is ``False``, ``off`` and ``log`` become
-    ``enforce`` for that tool so a completed prior cannot be followed by a
-    second debit under a new key. ``protect_pending`` and ``enforce`` stay as
-    configured. ``None`` (unknown) and ``True`` leave the global mode alone;
-    unknown is never treated as True. See Linear SEL-863.
-    """
-    if honors_idempotency_key is False and configured in (
-        DuplicateGuardMode.OFF,
-        DuplicateGuardMode.LOG,
-    ):
-        return DuplicateGuardMode.ENFORCE
-    return configured
 
 
 async def find_blocking_duplicate(
@@ -1010,15 +1011,17 @@ class McpDispatchAttemptService:
                         return validation, None
 
                     # Cross-key duplicate detection: check for prior attempts with the
-                    # same (permit_id, public_tool_id, request_hash). Filter
-                    # unresolved attempts under the permit lock before reserving.
-                    # Snapshot the tool contract once for this prepare so the
-                    # duplicate-guard decision and the durable row agree.
+                    # same (permit_id, public_tool_id, request_hash) under the permit
+                    # lock. Same-key replay already returned above. The effective
+                    # mode selects unresolved attempts or all relevant attempts.
                     honors_key, status_endpoint = snapshot_tool_contract(public_tool_id)
                     settings = get_settings()
-                    configured_mode = settings.MCP_UPSTREAM_DUPLICATE_GUARD
                     duplicate_mode = effective_duplicate_guard_mode(
-                        configured_mode, honors_key
+                        settings.MCP_UPSTREAM_DUPLICATE_GUARD,
+                        honors_key,
+                        read_only=governed_tool_is_read_only(public_tool_id),
+                        overrides_raw=settings.MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES,
+                        tool_name=public_tool_id,
                     )
                     if (
                         duplicate_mode != DuplicateGuardMode.OFF
@@ -1038,7 +1041,8 @@ class McpDispatchAttemptService:
                                 f"identical request hash (permit={permit_id}, "
                                 f"tool={public_tool_id}, request_hash={request_hash[:16]}..., "
                                 f"prior_attempt={blocking_prior.attempt_id}, "
-                                f"prior_state={blocking_prior.state})"
+                                f"prior_state={blocking_prior.state}, "
+                                f"effective_mode={duplicate_mode.value})"
                             )
                             if duplicate_mode == DuplicateGuardMode.LOG:
                                 logger.warning(f"{msg} - allowing in observe mode")

@@ -97,6 +97,81 @@ async def _snapshot(params):
         return wallet.balance, permit.spent_credits, counts
 
 
+@pytest.mark.parametrize(
+    ("configured", "read_only", "override", "honors", "effective"),
+    [
+        ("auto", False, None, None, "enforce"),
+        ("auto", True, None, None, "log"),
+        ("auto", False, "log", None, "log"),
+        ("auto", True, "enforce", None, "enforce"),
+        ("protect_pending", False, None, None, "protect_pending"),
+        ("protect_pending", False, "enforce", None, "enforce"),
+        ("protect_pending", False, "log", None, "log"),
+        ("off", False, "enforce", None, "enforce"),
+        ("off", False, None, False, "enforce"),
+        ("log", False, None, False, "enforce"),
+        ("log", False, "log", False, "log"),
+        ("auto", True, None, False, "log"),
+    ],
+)
+async def test_preflight_and_invocation_use_effective_guard(
+    pilot, monkeypatch, configured, read_only, override, honors, effective
+):
+    client, agent, executor, body = pilot
+    params = body["params"]
+    name, args, ctx = params["name"], params["arguments"], params["mcpContext"]
+    settings = get_settings()
+    service = get_service_registry().get_local(name)
+    assert service is not None
+    monkeypatch.setitem(service, "read_only", read_only)
+    monkeypatch.setitem(service, "honors_idempotency_key", honors)
+    monkeypatch.setattr(
+        settings, "MCP_UPSTREAM_DUPLICATE_GUARD", DuplicateGuardMode(configured)
+    )
+    monkeypatch.setattr(
+        settings,
+        "MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES",
+        json.dumps({name: override}) if override else "",
+    )
+    async with AgentMiddlewareClient(
+        api_key=agent["agent_headers"]["X-API-Key"],
+        transport=ASGITransport(app=app),
+        base_url="http://test",
+    ) as sdk:
+        tools = await sdk.discover_tools()
+        annotations = next(t.annotations for t in tools if t.name == name)["replay"]
+        assert annotations["duplicateGuard"] == effective
+        first = await sdk.invoke_tool(name, args, **ctx)
+        retry = {**ctx, "idempotency_key": uuid4().hex}
+        before = await _snapshot(params)
+        preview = await sdk.preflight_tool(name, args, **retry)
+        assert await _snapshot(params) == before
+        for guard in (first.diagnostics["duplicate_guard"], preview["duplicate_guard"]):
+            assert guard["configured"] == configured
+            assert guard["effective"] == effective
+        # A completed success matches full enforcement and logging, but
+        # protect_pending filters it out before selecting a prior attempt.
+        assert preview["duplicate_guard"]["prior_match"] is (
+            effective != "protect_pending"
+        )
+        response = await client.post(
+            "/mcp/messages",
+            json={**body, "params": {**params, "mcpContext": retry}},
+            headers=agent["agent_headers"],
+        )
+        assert response.status_code == 200
+        if effective == "enforce":
+            assert preview["decision"] == "deny"
+            assert preview["reason_code"] == "duplicate_request_new_key"
+            assert response.json()["error"]["message"] == "duplicate_request_new_key"
+            assert executor.dispatch_count == 1
+            assert (await _snapshot(params))[:2] == before[:2]
+        else:
+            assert preview["decision"] == "would_dispatch"
+            assert response.json()["result"]["receipt"]["outcome"] == "success"
+            assert executor.dispatch_count == 2
+
+
 async def test_preflight_replay_diagnostics_and_caller_scoped_audit(pilot):
     client, agent, executor, body = pilot
     params = body["params"]

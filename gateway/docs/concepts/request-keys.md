@@ -263,7 +263,8 @@ Gateway use of the snapshot (Preview):
 - When `honors_idempotency_key` is `False`, cross-key duplicate detection for
   that tool escalates soft global modes (`off` / `log`) to `enforce`, so a
   second debit under a new key is refused even if `MCP_UPSTREAM_DUPLICATE_GUARD`
-  is `log`. Tools with unknown or `True` keep the global mode.
+  is `log`. Tools with unknown or `True` keep the global mode. Per-tool
+  overrides take precedence; `auto` still uses the read-only classification.
 - When `status_endpoint` is declared and a status lookup is registered for the
   attempt's upstream origin, the reconciler prefers that lookup path. The
   declaration alone does not open a network call; without a registered lookup

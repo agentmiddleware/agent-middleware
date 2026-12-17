@@ -759,6 +759,8 @@ jobs:
           package-manager-cache: false
       - name: Test Engine Review Pass gate
         run: node --test scripts/ci/engine-review-pass.test.mjs
+      - name: Test MCP registry publish gates
+        run: bash scripts/ci/publish-mcp-registry-gates.test.sh
 
   trust_release_gate:
     # Non-required while trust coverage and committed OpenAPI parity fail.

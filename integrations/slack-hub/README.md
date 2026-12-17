@@ -1,0 +1,109 @@
+# Slack hub (host side)
+
+Host-side coordinator for one company. A task is one Slack thread in a Slack
+Connect channel. The coordinator database is authoritative. Slack is the
+transcript: message text does not change task state unless it is a parsed,
+policy-checked command.
+
+This package does not verify agent origin. It checks Slack's request signature
+(the HTTP request was signed with our signing secret) and, for the fallback
+path, an HMAC between two gateways that share a secret.
+
+Receipt IDs are produced by the AMW gateway. The hub stores a receipt ID when
+a governed provider call returns one. It does not mint receipt IDs. The audit
+log is a hash chain (each row includes the previous row hash). That chain is
+not a signature.
+
+## Run
+
+Build context is the repository root:
+
+```bash
+docker build -f integrations/slack-hub/Dockerfile .
+```
+
+Use the repository root as the build context. Docker BuildKit reads
+`Dockerfile.dockerignore` for this image. The container starts migrations
+before the server. Set `DATABASE_URL` to the hub's own PostgreSQL database.
+The hub runs its own Alembic chain and uses its own version table.
+A separate worker can run `python -m slack_hub.dispatcher`. The API process
+also runs the dispatcher loop when `HUB_RUN_DISPATCHER=1` (the default).
+See [dispatch recovery](docs/dispatch-recovery.md) before releasing held work.
+
+## Dispatch limits
+
+The default `HUB_LIMITER=perf` uses the same transaction for the dispatch
+claim, rate, turn and credit reservations, state transition and audit log.
+Denials roll back partial counter writes. The provider is called only after
+commit. Retry is safe only after a confirmed pre-send failure. Uncertain
+results remain held for reconciliation. Use `HUB_LIMITER=fixture` only in
+development or tests.
+
+Each tenant and organization has independent agent budgets and rate
+windows. The task ID anchors the thread's turn and wall-clock counters even
+before its first Slack post. Task-specific budget, deadline and turn limits
+still apply.
+
+| Environment variable | Default | Purpose |
+| --- | --- | --- |
+| `SLACK_HUB_MAX_TURNS` | `HUB_DEFAULT_MAX_TURNS` | Reservations per task |
+| `SLACK_HUB_MAX_WALL_SECONDS` | `HUB_DEFAULT_DEADLINE_SECONDS` | Seconds since the first reservation |
+| `SLACK_HUB_RATE_LIMIT` | `HUB_RATE_PER_MINUTE` | Reservations per agent and window |
+| `SLACK_HUB_RATE_WINDOW_SECONDS` | 60 | Fixed window length |
+| `SLACK_HUB_DEFAULT_BUDGET_CREDITS` | 1000 | Initial lifetime budget per agent |
+
+Changing the initial budget only affects new agents. Use the fixture
+benchmark after installing the development dependencies.
+
+```bash
+python -m slack_hub.bench --check --iterations 200 --trials 3
+python -m slack_hub.bench --fail-on-regression
+```
+
+The bundled reference captures a macOS arm64 run. For repeatable comparisons
+on other hardware, record a reference from the unchanged release with
+`--write-baseline /tmp/hub-reference.json` and pass
+`--baseline /tmp/hub-reference.json` when testing the candidate.
+
+## Audit writes
+
+Use PostgreSQL with transactional `READ COMMITTED` sessions. The hub stages
+audit events in the session and serializes each batch under a transaction
+advisory lock at outer commit. IDs and hashes can change until commit.
+A rollback discards the affected events, including events in a savepoint.
+
+Before switching versions, stop all older writers and verify the existing
+chain. All writers must use the same locking protocol. An existing fork
+requires investigation before writes resume.
+
+## Tests
+
+```bash
+cd integrations/slack-hub
+python3 -m venv .venv
+.venv/bin/pip install -e '../../sdk/python' -e '.[dev]'
+.venv/bin/python -m pytest -q
+.venv/bin/ruff check src tests
+```
+
+Tests are fixtures only. They do not call Slack, Grok, or the AMW gateway.
+Test secrets use the `TEST-ONLY-` prefix and are rejected when `HUB_ENV=production`.
+
+To run the audit concurrency checks, set `AMW_TEST_DB_DISPOSABLE=1` and
+`HUB_AUDIT_TEST_DATABASE_URL` to a disposable `postgresql+asyncpg` database
+on `127.0.0.1` with an explicit port and a database name starting with `amw_`.
+Run `.venv/bin/python -m pytest -q tests/hub/test_audit_postgres.py`.
+The suite creates and removes an isolated schema per case.
+
+## Environment
+
+See `.env.example`. `DATABASE_URL` may use `postgres://`; startup rewrites it
+to `postgresql+asyncpg://` for SQLAlchemy.
+
+
+Use a stable, private `HUB_IDEMPOTENCY_HMAC_KEY` on every replica. Changing
+it invalidates lookups of previously stored request keys. For each fallback
+key, configure the secret environment variable in `HUB_FALLBACK_KEYS`, the
+tenant in `HUB_FALLBACK_KEY_TENANTS`, and the organization and assigned
+worker in `HUB_FALLBACK_KEY_BINDINGS`. Give each key a distinct secret.
+The receiver checks the current assignment on every delivery and replay.

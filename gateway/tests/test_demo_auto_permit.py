@@ -558,11 +558,16 @@ async def test_demo_preflight_wallet_denial_skips_audit_inner_denial_writes_both
         )
     _error(inner_response, transport, "wallet_access_denied")
     assert "receipt_id" not in inner_response.text
-    audits = await _mcp_invoke_audits(victim["agent_wallet_id"], tool)
+    assert await _mcp_invoke_audits(victim["agent_wallet_id"], tool) == []
+    audits = await _mcp_invoke_audits(caller["agent_wallet_id"], tool)
     assert len(audits) == 1
     assert audits[0].ok is False
     assert audits[0].error == "wallet_access_denied"
     assert audits[0].chain_hash
+    assert (
+        json.loads(audits[0].metadata_json or "{}")["requested_wallet_id"]
+        == (victim["agent_wallet_id"])
+    )
     assert await _receipts_for(victim["agent_wallet_id"], tool) == []
     assert len(_audit_denial_lines(caplog)) == 1
     assert echo_tools == []
@@ -576,6 +581,8 @@ def test_permit_docs_match_preflight_audit_and_leave_spec_pending_rfc() -> None:
     assert "agent cannot mint its own permit" in spec
     assert "checked after permit validation" not in spec
     assert "demo caller who sends no Permit" in receipts
+    assert "authenticated caller's hash chain" in receipts
+    assert "requested_wallet_id" in receipts
     assert (
         "Wallet access denied before the Permit is consulted is written" not in receipts
     )

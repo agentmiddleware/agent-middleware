@@ -118,5 +118,7 @@ async def test_foreign_wallet_rejection_commits_only_to_caller(
             "permit_id": params["mcpContext"]["permit_id"],
         }
     )
-    assert json.loads(event.metadata_json)["request_hash"] == leaf.action_hash
+    metadata = json.loads(event.metadata_json)
+    assert metadata["request_hash"] == leaf.action_hash
+    assert metadata["requested_wallet_id"] == agent["agent_wallet_id"]
     assert not executor.calls

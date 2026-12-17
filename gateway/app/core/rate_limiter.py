@@ -628,18 +628,18 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         now: float,
         *,
         force_memory: bool = False,
-    ) -> tuple[JSONResponse | None, bool]:
-        """Take a pre-auth reservation, or the 429 that refuses it."""
+    ) -> tuple[JSONResponse | None, bool, bool]:
+        """Return the rejection, reservation status and owning counter location."""
         if preauth_bucket is None:
-            return None, False
-        exhausted, reset_in = await self._reserve(
+            return None, False, False
+        exhausted, reset_in, in_memory = await self._reserve_counted(
             preauth_bucket,
             now,
             self.preauth_limit,
             force_memory=force_memory,
         )
         if not exhausted:
-            return None, True
+            return None, True, in_memory
         return (
             _rate_limited_response(
                 self.preauth_limit,
@@ -652,6 +652,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                 ),
             ),
             False,
+            in_memory,
         )
 
     async def _preauth_global_reserve(
@@ -861,9 +862,11 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
 
         try:
             try:
-                rejection, preauth_reserved = await self._preauth_reserve(
-                    preauth_bucket, now
-                )
+                (
+                    rejection,
+                    preauth_reserved,
+                    preauth_in_memory,
+                ) = await self._preauth_reserve(preauth_bucket, now)
                 if rejection is not None:
                     return rejection
                 (
@@ -941,14 +944,17 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                 if not preauth_reserved:
                     # Redis failed before the reservation landed; take it from
                     # memory so the ceiling does not vanish for the outage.
-                    rejection, preauth_reserved = await self._preauth_reserve(
+                    (
+                        rejection,
+                        preauth_reserved,
+                        preauth_in_memory,
+                    ) = await self._preauth_reserve(
                         preauth_bucket,
                         now,
                         force_memory=True,
                     )
                     if rejection is not None:
                         return rejection
-                    preauth_in_memory = preauth_reserved
                 if not global_decided:
                     # Same for the deployment-wide ceiling: decide it from memory
                     # rather than leave it undecided for the outage.

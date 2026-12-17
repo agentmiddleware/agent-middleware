@@ -28,6 +28,7 @@ from app.schemas.billing import ServiceCategory
 from app.services.mcp_dispatch_attempts import (
     effective_duplicate_guard_mode,
 )
+from app.services.idempotency import get_idempotency_service
 from app.services.receipts import (
     ReceiptService,
     capability_fields_from_attempt,
@@ -182,6 +183,20 @@ def test_effective_duplicate_guard_escalates_only_when_honors_false() -> None:
     )
     assert (
         effective_duplicate_guard_mode(DuplicateGuardMode.ENFORCE, False)
+        == DuplicateGuardMode.ENFORCE
+    )
+    # auto is resolved after the soft-mode escalation check, so read_only
+    # keeps auto+honors=False at log rather than escalating to enforce.
+    assert (
+        effective_duplicate_guard_mode(
+            DuplicateGuardMode.AUTO, False, read_only=True
+        )
+        == DuplicateGuardMode.LOG
+    )
+    assert (
+        effective_duplicate_guard_mode(
+            DuplicateGuardMode.AUTO, False, read_only=False
+        )
         == DuplicateGuardMode.ENFORCE
     )
 
@@ -560,9 +575,105 @@ async def test_unknown_attempt_snapshot_not_replaced_by_live_contract(
             reason_code="permit_tool_not_allowed",
             audit_event_id=None,
             dispatch_attempt_id=attempt_id,
+            # Explicit caller values must not override the prepare snapshot.
+            upstream_honors_idempotency_key=True,
+            upstream_status_check_supported=True,
         )
         assert later.upstream_honors_idempotency_key is None
         assert later.upstream_status_check_supported is None
+    finally:
+        get_service_registry().unregister_local(tool_name)
+
+
+@pytest.mark.anyio
+async def test_pre_attempt_capability_replay_adopts_signed_receipt(
+    client, clean_database, monkeypatch
+):
+    """Live contract drift must not conflict an idempotent pre-attempt denial."""
+    monkeypatch.setattr(
+        get_settings(), "MCP_UPSTREAM_DUPLICATE_GUARD", DuplicateGuardMode.ENFORCE
+    )
+    provisioned = await provision_agent_wallet(client)
+    wallet_id = provisioned["agent_wallet_id"]
+    key_id = provisioned["key_id"]
+    tool_name = "test.capability.pre-attempt-replay"
+
+    _register_upstream(
+        tool_name,
+        FakeUpstreamExecutor(),
+        honors_idempotency_key=False,
+        status_endpoint="/amw/dispatch-status/{invocation_id}",
+    )
+    try:
+        permit_resp = await client.post(
+            "/v1/permits",
+            json={
+                "issuer_wallet_id": wallet_id,
+                "subject_wallet_id": wallet_id,
+                "subject_key_id": key_id,
+                "allowed_tools": [tool_name],
+                "scopes": [f"tool:{tool_name}:invoke", "billing:charge"],
+                "max_credits": 100,
+                "expires_at": (utc_now() + timedelta(hours=1)).isoformat(),
+            },
+            headers={**BOOTSTRAP_HEADERS, "Idempotency-Key": "permit-cap-pre"},
+        )
+        assert permit_resp.status_code == 201
+        permit_id = permit_resp.json()["permit_id"]
+
+        request_payload = {"message": "pre-attempt"}
+        begun = await get_idempotency_service().begin_with_record(
+            wallet_id=wallet_id,
+            endpoint="/mcp/messages",
+            idempotency_key="cap-pre-attempt-1",
+            request_payload=request_payload,
+        )
+        assert begun.replay is None
+
+        first = await get_receipt_service().create_receipt(
+            permit_id=permit_id,
+            wallet_id=wallet_id,
+            key_id=key_id,
+            tool=tool_name,
+            request_payload=request_payload,
+            response_payload=None,
+            ledger_entry_id=None,
+            credits_authorized=Decimal("2"),
+            credits_charged=Decimal("0"),
+            outcome="denied",
+            reason_code="permit_tool_not_allowed",
+            audit_event_id=None,
+            idempotency_record_id=begun.record_id,
+        )
+        assert first.upstream_honors_idempotency_key is False
+        assert first.upstream_status_check_supported is True
+
+        get_service_registry().unregister_local(tool_name)
+        _register_upstream(
+            tool_name,
+            FakeUpstreamExecutor(),
+            honors_idempotency_key=True,
+            status_endpoint=None,
+        )
+
+        replay = await get_receipt_service().create_receipt(
+            permit_id=permit_id,
+            wallet_id=wallet_id,
+            key_id=key_id,
+            tool=tool_name,
+            request_payload=request_payload,
+            response_payload=None,
+            ledger_entry_id=None,
+            credits_authorized=Decimal("2"),
+            credits_charged=Decimal("0"),
+            outcome="denied",
+            reason_code="permit_tool_not_allowed",
+            audit_event_id=None,
+            idempotency_record_id=begun.record_id,
+        )
+        assert replay.receipt_id == first.receipt_id
+        assert replay.upstream_honors_idempotency_key is False
+        assert replay.upstream_status_check_supported is True
     finally:
         get_service_registry().unregister_local(tool_name)
 

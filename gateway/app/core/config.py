@@ -74,10 +74,13 @@ def effective_duplicate_guard_mode(
 
     A per-tool override wins, including over a global ``off``. Otherwise
     ``off`` and ``log`` escalate to ``enforce`` when the tool declares that it
-    does not honor keys. Other explicit modes apply directly.
-    ``auto`` (the default) logs a tool the operator registry marks
-    ``read_only`` and enforces every other tool. Callers must pass
-    ``read_only=False`` for an unknown or unannotated tool.
+    does not honor keys. Other explicit modes (``protect_pending``,
+    ``enforce``) apply directly and are not escalated.
+    ``auto`` (the default) is resolved after that escalation check: it logs a
+    tool the operator registry marks ``read_only`` and enforces every other
+    tool. So ``auto`` plus ``honors_idempotency_key=False`` plus
+    ``read_only=True`` stays ``log`` (read_only wins for ``auto``). Callers
+    must pass ``read_only=False`` for an unknown or unannotated tool.
     """
     overrides = parse_duplicate_guard_overrides(overrides_raw)
     if tool_name in overrides:

@@ -564,10 +564,11 @@ class McpDispatchReconciliationService:
         # When the prepare snapshot declared a status_endpoint, prefer this
         # registered lookup path before falling back to delivery_uncertain.
         if attempt.status_endpoint:
+            # Log declaration only; never echo the URL (may carry a token).
             logger.info(
-                "mcp_dispatch_status_lookup_preferred attempt_id=%s endpoint=%s",
+                "mcp_dispatch_status_lookup_preferred attempt_id=%s "
+                "status_endpoint_declared=true",
                 attempt.attempt_id,
-                attempt.status_endpoint,
             )
         # Non-action calls forward the stored key unchanged. Action calls
         # forward a derived native key that is not persisted on the attempt.

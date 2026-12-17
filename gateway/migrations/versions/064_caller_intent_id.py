@@ -87,5 +87,16 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    bind = op.get_bind()
+    non_null = bind.scalar(
+        sa.text(f"SELECT COUNT(*) FROM {_TABLE} WHERE intent_id IS NOT NULL")
+    )
+    if int(non_null or 0):
+        raise RuntimeError(
+            "cannot downgrade 064_caller_intent_id: "
+            f"{int(non_null)} row(s) still store a non-null intent_id; "
+            "quiesce writers and clear bindings, or roll forward per "
+            "schema-064-rollout.md"
+        )
     op.drop_index(_INDEX_NAME, table_name=_TABLE)
     op.drop_column(_TABLE, "intent_id")

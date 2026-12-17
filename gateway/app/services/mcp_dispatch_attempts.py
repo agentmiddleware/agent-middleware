@@ -56,12 +56,37 @@ from app.services.permits import (
 )
 from app.services.service_registry import get_service_registry
 from app.services.signing_keys import canonical_json, sha256_hex
-from app.services.idempotency import IdempotencyInProgressError
+from app.services.idempotency import (
+    IdempotencyInProgressError,
+    InvalidIntentIdError,
+)
 from app.services.refund_ownership import UNSIGNED_RECEIPT_KEY
 
 logger = logging.getLogger(__name__)
 
 INTENT_ID_REUSED_REASON_CODE = "intent_id_reused"
+
+
+def assert_stored_intent_id_matches(
+    attempt: McpDispatchAttemptModel | None,
+    *,
+    intent_id: str | None,
+) -> None:
+    """Refuse when a same-key request's intent_id differs from the stored binding.
+
+    A completed key that never bound an intent_id must not later claim one
+    (and vice versa). Otherwise a new key with the claimed intent_id can
+    dispatch a second time under the opt-in binding.
+    """
+    stored = None if attempt is None else attempt.intent_id
+    if stored == intent_id:
+        return
+    raise InvalidIntentIdError(
+        "intent_id_conflict",
+        "invalid_intent_id: same request key already bound to a different "
+        "intent_id (or none); reuse the original intent_id or a new key",
+        source="intent_id",
+    )
 
 
 class IntentIdCrossKeyReplay(Exception):
@@ -758,6 +783,7 @@ class McpDispatchAttemptService:
         upstream_origin: str,
         request_hash: str,
         credits_authorized: Decimal,
+        intent_id: str | None = None,
     ) -> None:
         expected = {
             "idempotency_record_id": idempotency_record_id,
@@ -770,6 +796,7 @@ class McpDispatchAttemptService:
             "upstream_origin": upstream_origin,
             "request_hash": request_hash,
             "credits_authorized": credits_authorized,
+            "intent_id": intent_id,
         }
         if any(getattr(attempt, name) != value for name, value in expected.items()):
             raise DispatchAttemptConflictError("dispatch_idempotency_conflict")
@@ -1081,6 +1108,7 @@ class McpDispatchAttemptService:
                             upstream_origin=upstream_origin,
                             request_hash=request_hash,
                             credits_authorized=credits_authorized,
+                            intent_id=intent_id,
                         )
                         if not await binding_matches(
                             session, existing, verified_intent
@@ -1614,6 +1642,7 @@ class McpDispatchAttemptService:
                     upstream_origin=upstream_origin,
                     request_hash=request_hash,
                     credits_authorized=credits_authorized,
+                    intent_id=intent_id,
                 )
             except DispatchAttemptError as invariant_exc:
                 raise DispatchPrepareCommitUncertainError(

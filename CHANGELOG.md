@@ -11,7 +11,10 @@ This repository starts with a fresh history. Releases are listed here once tagge
   under a new key returns the prior receipt (or `idempotency_in_progress`
   while flying), including after the first call exhausted permit budget or
   call slots. Same intent with a different request is refused with
-  `intent_id_reused`. Local tools refuse a supplied `intent_id` with
+  `intent_id_reused`. A same-key retry that changes or newly supplies
+  `intent_id` is refused (`intent_id_conflict` or `idempotency_key_reused`)
+  so a silent key replay cannot leave a second key free to dispatch that
+  intent. Local tools refuse a supplied `intent_id` with
   `intent_id_unsupported_for_backend`. Omitting `intent_id` leaves today's
   per-key behavior unchanged. Distinct from the signed intent pilot
   (`intent_ref` / `intent_bindings`). Migration `064_caller_intent_id`.

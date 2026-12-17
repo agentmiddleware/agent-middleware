@@ -21,7 +21,11 @@ on cross-key intent binding.
 ## Rollback boundary
 
 Quiesce writers that issue new attempts with a non-null `intent_id`.
-Downgrade to 063 may drop the column and index when no row stores a non-null
-`intent_id`, or after operators accept losing that binding history. Prefer
-rolling forward with a 064-compatible image when callers already depend on
-intent binding. Never invent an `intent_id` during recovery.
+Downgrade to 063 refuses while any row stores a non-null `intent_id`. Clear
+those bindings only when operators accept losing that history, then downgrade.
+Prefer rolling forward with a 064-compatible image when callers already depend
+on intent binding. Never invent an `intent_id` during recovery.
+
+The upgrade duplicate-group check runs after `add_column` under a table lock.
+New rows cannot set a non-null `intent_id` until the lock drops, so the check
+is belt-and-suspenders for a partial re-run rather than a live data scan.

@@ -213,7 +213,7 @@ marked API-only occur before a signed denial receipt can be created.
 | `intent_id_blank` | API-only: the `intent_id` is empty or only whitespace. | Send a non-blank `intent_id`, or omit the field. |
 | `intent_id_too_long` | API-only: the `intent_id` exceeds the allowed length. | Send a shorter `intent_id`, or omit the field. |
 | `intent_id_control_characters` | API-only: the `intent_id` contains a control character. | Remove control characters and resend, or omit the field. |
-| `intent_id_conflict` | API-only: header and body supply different `intent_id` values. | Send the same `intent_id` in both places, use one source, or omit the field. |
+| `intent_id_conflict` | API-only: header and body supply different `intent_id` values, or a same-key retry supplies an `intent_id` that differs from the stored binding (including absent versus present). | Send the same `intent_id` in both places, reuse the original binding on the same key, use a new key for a new intent, or omit the field. |
 | `intent_id_unsupported_for_backend` | API-only: the caller supplied an `intent_id` for a local tool. Caller intent binding is upstream-only. | Omit `intent_id` for local tools, or call an upstream MCP tool. |
 | `invalid_arguments` | API-only: the arguments to a local tool do not match its advertised `inputSchema`. Refused before any reservation or debit. `violations` lists each failing path and JSON Schema keyword, never a value. | Send arguments that match the `inputSchema` from `tools/list`. The same request key can be reused. |
 | `idempotency_key_reused` | API-only: the idempotency key was already used for a different request; no signed receipt is created. | Use a new idempotency key. |

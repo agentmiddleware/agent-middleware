@@ -202,6 +202,164 @@ async def test_same_intent_different_args_rejected(client, clean_database, monke
 
 
 @pytest.mark.anyio
+async def test_same_key_intent_id_change_refused_before_cross_key_bind(
+    client, clean_database, monkeypatch
+):
+    """Same-key retry that changes intent_id must refuse, not silent-replay.
+
+    Without this check a key-A success under intent-X can be replayed with
+    intent-Y (no new binding recorded), then key-B with intent-Y dispatches
+    again so intent-Y has two upstream calls.
+    """
+    monkeypatch.setattr(get_settings(), "MCP_UPSTREAM_DUPLICATE_GUARD", "off")
+
+    provisioned = await provision_agent_wallet(client)
+    wallet_id = provisioned["agent_wallet_id"]
+    key_id = provisioned["key_id"]
+    agent_headers = provisioned["agent_headers"]
+    tool_name = f"test.intent.keybind.{uuid4().hex[:8]}"
+    intent_x = f"intent-x-{uuid4().hex}"
+    intent_y = f"intent-y-{uuid4().hex}"
+
+    executor = FakeUpstreamExecutor("success")
+    _register_upstream(tool_name, executor)
+    try:
+        permit_id = await _permit(
+            client, wallet_id=wallet_id, key_id=key_id, tool_name=tool_name
+        )
+
+        first = await client.post(
+            "/mcp/messages",
+            json=_call_body(
+                tool_name=tool_name,
+                wallet_id=wallet_id,
+                permit_id=permit_id,
+                idempotency_key="intent-key-a",
+                intent_id=intent_x,
+            ),
+            headers=agent_headers,
+        )
+        assert first.status_code == 200, first.text
+        assert "error" not in first.json()
+        assert executor.dispatch_count == 1
+
+        changed = await client.post(
+            "/mcp/messages",
+            json=_call_body(
+                tool_name=tool_name,
+                wallet_id=wallet_id,
+                permit_id=permit_id,
+                idempotency_key="intent-key-a",
+                intent_id=intent_y,
+            ),
+            headers=agent_headers,
+        )
+        assert changed.status_code == 200, changed.text
+        changed_body = changed.json()
+        assert "error" in changed_body
+        err = changed_body["error"]
+        assert err["message"] in {
+            "invalid_intent_id",
+            "idempotency_key_reused",
+        } or str(err.get("message", "")).startswith("invalid_intent_id")
+        data = err.get("data") or {}
+        if data.get("reason_code"):
+            assert data["reason_code"] in {
+                "intent_id_conflict",
+                "idempotency_key_reused",
+            }
+        assert executor.dispatch_count == 1
+
+        # A new key may still bind intent-Y once; that is a first dispatch for Y,
+        # not a second success for a silently claimed Y on key-A.
+        third = await client.post(
+            "/mcp/messages",
+            json=_call_body(
+                tool_name=tool_name,
+                wallet_id=wallet_id,
+                permit_id=permit_id,
+                idempotency_key="intent-key-b",
+                intent_id=intent_y,
+            ),
+            headers=agent_headers,
+        )
+        assert third.status_code == 200, third.text
+        assert "error" not in third.json()
+        assert executor.dispatch_count == 2
+    finally:
+        get_service_registry().unregister_local(tool_name)
+
+
+@pytest.mark.anyio
+async def test_same_key_absent_to_present_intent_id_refused(
+    client, clean_database, monkeypatch
+):
+    """Same-key retry that newly supplies intent_id must refuse."""
+    monkeypatch.setattr(get_settings(), "MCP_UPSTREAM_DUPLICATE_GUARD", "off")
+
+    provisioned = await provision_agent_wallet(client)
+    wallet_id = provisioned["agent_wallet_id"]
+    key_id = provisioned["key_id"]
+    agent_headers = provisioned["agent_headers"]
+    tool_name = f"test.intent.absent2present.{uuid4().hex[:8]}"
+    intent_y = f"intent-y-{uuid4().hex}"
+
+    executor = FakeUpstreamExecutor("success")
+    _register_upstream(tool_name, executor)
+    try:
+        permit_id = await _permit(
+            client, wallet_id=wallet_id, key_id=key_id, tool_name=tool_name
+        )
+
+        first = await client.post(
+            "/mcp/messages",
+            json=_call_body(
+                tool_name=tool_name,
+                wallet_id=wallet_id,
+                permit_id=permit_id,
+                idempotency_key="intent-key-a",
+            ),
+            headers=agent_headers,
+        )
+        assert first.status_code == 200, first.text
+        assert "error" not in first.json()
+        assert executor.dispatch_count == 1
+
+        changed = await client.post(
+            "/mcp/messages",
+            json=_call_body(
+                tool_name=tool_name,
+                wallet_id=wallet_id,
+                permit_id=permit_id,
+                idempotency_key="intent-key-a",
+                intent_id=intent_y,
+            ),
+            headers=agent_headers,
+        )
+        assert changed.status_code == 200, changed.text
+        changed_body = changed.json()
+        assert "error" in changed_body
+        assert executor.dispatch_count == 1
+
+        third = await client.post(
+            "/mcp/messages",
+            json=_call_body(
+                tool_name=tool_name,
+                wallet_id=wallet_id,
+                permit_id=permit_id,
+                idempotency_key="intent-key-b",
+                intent_id=intent_y,
+            ),
+            headers=agent_headers,
+        )
+        assert third.status_code == 200, third.text
+        assert "error" not in third.json()
+        assert executor.dispatch_count == 2
+    finally:
+        get_service_registry().unregister_local(tool_name)
+
+
+@pytest.mark.anyio
 async def test_omitting_intent_id_preserves_cross_key_behavior(
     client, clean_database, monkeypatch
 ):

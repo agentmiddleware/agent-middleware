@@ -1274,8 +1274,9 @@ class McpDispatchAttemptModel(SQLModel, table=True):
     intent_ref: str | None = Field(default=None, max_length=64)
     # Opt-in caller binding for cross-key at-most-once (Gap 2). Distinct from
     # intent_ref (signed intent pilot). Partial unique index installed by
-    # migration 063: (wallet_id, permit_id, intent_id) WHERE intent_id IS NOT NULL.
-    intent_id: str | None = Field(default=None, max_length=128, index=True)
+    # migration 064: (wallet_id, permit_id, intent_id) WHERE intent_id IS NOT NULL.
+    # No plain index=True: only the partial unique index exists.
+    intent_id: str | None = Field(default=None, max_length=128)
     execution_ref: str | None = Field(default=None, max_length=256)
     # Hash of the process-local dispatch claim. The raw claim is never stored.
     # NULL preserves attempts created before claim fencing was introduced.

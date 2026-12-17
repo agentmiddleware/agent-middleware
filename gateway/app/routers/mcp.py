@@ -104,6 +104,7 @@ from ..services.mcp_dispatch_attempts import (
     DispatchResultTooLargeError,
     IntentIdCrossKeyReplay,
     McpDispatchAttemptService,
+    assert_stored_intent_id_matches,
     classify_intent_binding,
     find_intent_binding,
     get_mcp_dispatch_attempt_service,
@@ -1314,6 +1315,7 @@ _RECORD_KEEPING_ERRORS: tuple[type[BaseException], ...] = (
     HTTPException,
     IdempotencyInProgressError,
     IdempotencyConflictError,
+    InvalidIntentIdError,
     HumanApprovalPendingSignal,
     ToolExecutionError,
     TerminalRecordContendedError,
@@ -1894,8 +1896,14 @@ async def _execute_registered_tool_inner(
     # Idempotency describes the logical invocation, not transport framing.
     # In particular, JSON-RPC correlation IDs and REST-vs-JSON-RPC routing
     # must not create a second gateway dispatch for the same caller key.
+    # Caller intent_id is part of that fingerprint: a same-key retry that
+    # changes or newly supplies intent_id must conflict, not silently replay
+    # a prior success that never bound the new intent (which would let a
+    # later key dispatch that intent a second time).
     if verified_intent:
         effective_request_payload["intent_ref"] = verified_intent.intent_hash
+    if intent_id is not None:
+        effective_request_payload["intent_id"] = intent_id
     idempotency_endpoint = (
         GOVERNED_MCP_IDEMPOTENCY_ENDPOINT if governed_call else endpoint
     )
@@ -2056,7 +2064,9 @@ async def _execute_registered_tool_inner(
         governed_call = True
         idempotency_endpoint = action_identity.endpoint
         idempotency_key = action_identity.idempotency_key
-        effective_request_payload = action_identity.request_payload
+        effective_request_payload = dict(action_identity.request_payload)
+        if intent_id is not None:
+            effective_request_payload["intent_id"] = intent_id
         effective_request_hash = sha256_hex(effective_request_payload)
         if audit_context:
             audit_context.request_hash = effective_request_hash
@@ -2154,6 +2164,14 @@ async def _execute_registered_tool_inner(
                 raise
             raise ValueError(str(exc)) from exc
         if replay and replay.response_json:
+            async with get_session_factory()() as intent_session:
+                prior_attempt = (
+                    await McpDispatchAttemptService._get_by_idempotency_record(
+                        intent_session,
+                        idem_begin.record_id,
+                    )
+                )
+            assert_stored_intent_id_matches(prior_attempt, intent_id=intent_id)
             if permit_id:
                 await _assert_governed_replay_access(
                     permit_id=permit_id,
@@ -2413,6 +2431,14 @@ async def _execute_registered_tool_inner(
                 raise
             raise ValueError(str(exc))
         if replay and replay.response_json:
+            async with get_session_factory()() as intent_session:
+                prior_attempt = (
+                    await McpDispatchAttemptService._get_by_idempotency_record(
+                        intent_session,
+                        idem_begin.record_id,
+                    )
+                )
+            assert_stored_intent_id_matches(prior_attempt, intent_id=intent_id)
             # A waiter may observe completion after authority was revoked.
             # This denial must never finalize or overwrite the accepted owner.
             await _assert_action_current_access(

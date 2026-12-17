@@ -71,7 +71,9 @@ The payload uploaded to each sandbox contains only files committed at HEAD, so
 untracked local files and local edits never leave the machine. The runner needs git and a git
 checkout, and exits 2 without one. On top of that, any path component that
 matches a secret, database or virtualenv pattern (`.env*` including
-`.env.example`, `*.pem`, `*.key`, `*.db`, `.venv*`, and similar) is excluded.
+`.env.example`, `*.pem`, `*.key`, `*.db`, `.venv*`, and similar) is excluded,
+filters apply to the committed git path before any rename into the tarball, and
+a pack path that is a symlink (or resolves through one) is refused.
 
 Useful flags:
 

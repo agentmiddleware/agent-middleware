@@ -4,7 +4,7 @@
 What it checks: that the Ed25519 signature in the bundle verifies over the
 bundle's `signing_input` bytes with the public key named by the signed `kid`,
 that the envelope around those bytes agrees with them, that an optional
-expected issuer label matches, and and treats an embedded `payload_hash` as advisory (already covered by the
+expected issuer label matches, and treats an embedded `payload_hash` as advisory (already covered by the
 signature over signing_input). Exit 0 means verified, 1 means the bundle is well-formed
 but does not hold together (bad signature or contradicting envelope - treat
 as tampered), 2 means verification could not run (unknown key, malformed
@@ -44,6 +44,7 @@ import binascii
 import hashlib
 import json
 import sys
+from typing import NamedTuple
 
 CANONICALIZATION = "awi-canonical-json/1"
 ED25519_RAW_LEN = 32
@@ -156,8 +157,12 @@ class KeySetError(ValueError):
     """The JSON document is not a valid key set."""
 
 
+class _P256Key(NamedTuple):
+    der: bytes
+
+
 def key_set_from_document(document):
-    """Map kid to raw 32-byte keys. Drops `disabled` keys: the gateway
+    """Map kid to Ed25519 bytes or a tagged P-256 key. Drops `disabled` keys: the gateway
     refuses to verify against them, so a cached copy must not either."""
     if not isinstance(document, dict):
         raise KeySetError("key set document must be a JSON object")
@@ -172,6 +177,9 @@ def key_set_from_document(document):
         if not isinstance(kid, str) or not kid:
             continue
         if entry.get("status") == "disabled":
+            continue
+        if entry.get("alg") == "ECDSA-P256-SHA256":
+            keys[kid] = _P256Key(_b64decode(entry.get("public_key_b64")) or b"")
             continue
         if entry.get("alg") not in (None, "Ed25519"):
             continue
@@ -208,6 +216,55 @@ def _ed25519_verify(raw_public_key, signature, signing_bytes):
         # "could not determine", never as forgery.
         raise ValueError("Ed25519 verifier failed unexpectedly") from exc
     return True
+
+
+def _verify_p256_signature(
+    der_public_key: bytes,
+    signature: bytes,
+    signing_bytes: bytes,
+):
+    """Return None for malformed P-256 key/signature material."""
+    try:
+        from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+    except ImportError as exc:  # pragma: no cover - depends on install extras
+        raise ValueError(
+            "P-256 verification requires the 'cryptography' package. "
+            "Install it with: pip install cryptography"
+        ) from exc
+
+    try:
+        public_key = serialization.load_der_public_key(der_public_key)
+        decode_dss_signature(signature)
+    except (ValueError, UnsupportedAlgorithm):
+        return None
+    if not isinstance(public_key, ec.EllipticCurvePublicKey) or not isinstance(
+        public_key.curve, ec.SECP256R1
+    ):
+        return None
+    try:
+        public_key.verify(signature, signing_bytes, ec.ECDSA(hashes.SHA256()))
+    except InvalidSignature:
+        return False
+    except Exception as exc:
+        raise ValueError("P-256 verifier failed unexpectedly") from exc
+    return True
+
+
+def _check_signature(key, signature, message, scheme):
+    if isinstance(key, _P256Key):
+        if scheme != SIGNATURE_ALG:
+            return None
+        return _verify_p256_signature(key.der, signature, message)
+    if (
+        not isinstance(key, bytes)
+        or len(key) != ED25519_RAW_LEN
+        or len(signature) != ED25519_SIGNATURE_LEN
+    ):
+        return None
+    return _ed25519_verify(key, signature, message)
 
 
 def verify_bundle(bundle, key_set, expected_issuer=None):
@@ -288,15 +345,6 @@ def verify_bundle(bundle, key_set, expected_issuer=None):
     signature = _b64decode(encoded_signature)
     if signature is None:
         return ("malformed", "signature is not valid base64", None, key_id, {})
-    if len(signature) != ED25519_SIGNATURE_LEN:
-        return (
-            "malformed",
-            "signature is not a 64-byte Ed25519 signature",
-            None,
-            key_id,
-            {},
-        )
-
     raw_public_key = key_set.get(key_id)
     if raw_public_key is None:
         # The payload names a key we do not hold - normally "cannot judge".
@@ -306,14 +354,18 @@ def verify_bundle(bundle, key_set, expected_issuer=None):
         envelope_key = (
             key_set.get(envelope_key_id) if envelope_key_id != key_id else None
         )
-        if envelope_key is not None and len(envelope_key) == ED25519_RAW_LEN:
+        if envelope_key is not None:
             try:
                 probe = signing_input.encode("utf-8")
             except UnicodeEncodeError:
                 probe = None
             if probe is not None:
                 probe = signature_message(signature_scheme, envelope_key_id, probe)
-            if probe is not None and _ed25519_verify(envelope_key, signature, probe):
+            if (
+                probe is not None
+                and _check_signature(envelope_key, signature, probe, signature_scheme)
+                is True
+            ):
                 return (
                     "mismatch",
                     (
@@ -331,15 +383,6 @@ def verify_bundle(bundle, key_set, expected_issuer=None):
             key_id,
             {},
         )
-    if len(raw_public_key) != ED25519_RAW_LEN:
-        return (
-            "malformed",
-            f"public key for kid {key_id!r} is not a 32-byte Ed25519 key",
-            None,
-            key_id,
-            {},
-        )
-
     try:
         signing_bytes = signing_input.encode("utf-8")
     except UnicodeEncodeError:
@@ -357,7 +400,12 @@ def verify_bundle(bundle, key_set, expected_issuer=None):
             key_id,
             {},
         )
-    if not _ed25519_verify(raw_public_key, signature, signed_message):
+    valid = _check_signature(
+        raw_public_key, signature, signed_message, signature_scheme
+    )
+    if valid is None:
+        return ("malformed", "invalid key or signature format", None, key_id, {})
+    if not valid:
         return (
             "invalid",
             "signature does not verify over signing_input",
@@ -366,6 +414,10 @@ def verify_bundle(bundle, key_set, expected_issuer=None):
             {},
         )
 
+    # Authenticate before reporting a format as unsupported. The receipt
+    # contract never accepts P-256, even if the signed payload claims Ed25519.
+    if isinstance(raw_public_key, _P256Key):
+        return ("unsupported", "unsupported P-256 key", None, key_id, {})
     if payload.get("alg", "Ed25519") != "Ed25519":
         return (
             "unsupported",

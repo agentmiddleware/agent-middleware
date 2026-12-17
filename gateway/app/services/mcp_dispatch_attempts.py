@@ -365,6 +365,8 @@ DISPATCH_TERMINAL_STATES = frozenset(
 )
 DISPATCH_SENT_STATES = frozenset({DISPATCH_LEGACY_DISPATCHED, DISPATCH_CLAIMED})
 DISPATCH_ACTIVE_STATES = frozenset({DISPATCH_PREPARED, *DISPATCH_SENT_STATES})
+# Terminal work cannot dispatch again and only needs a short repair grace.
+DISPATCH_TERMINAL_IDLE_SECONDS = 300
 _MIN_DISPATCH_IDLE_SECONDS = 300
 _DISPATCH_CLEANUP_MARGIN_SECONDS = 30
 # These maxima are a rolling-deployment safety contract. Reconciliation uses
@@ -514,6 +516,8 @@ class DispatchAttemptMetrics:
     releasable_budget: int
     # Only completed replays with a receipt are missing from the other counts.
     budget_only: int
+    active_idle_seconds: int
+    terminal_idle_seconds: int
 
     @property
     def reconciliation_backlog(self) -> int:
@@ -2752,8 +2756,9 @@ class McpDispatchAttemptService:
         )
         if idle_seconds < 0 or terminal_idle < 0:
             raise DispatchAttemptError("dispatch_reconciliation_query_invalid")
-        active_cutoff = utc_now() - timedelta(seconds=idle_seconds)
-        terminal_cutoff = utc_now() - timedelta(seconds=terminal_idle)
+        now = utc_now()
+        active_cutoff = now - timedelta(seconds=idle_seconds)
+        terminal_cutoff = now - timedelta(seconds=terminal_idle)
         factory = get_session_factory()
         async with factory() as session:
             state_rows = (await outcome_counts(session, dispatch_state_counts)).all()
@@ -2866,6 +2871,8 @@ class McpDispatchAttemptService:
             unresolved_delivery_count=sum(
                 unresolved for _, _, unresolved in state_rows
             ),
+            active_idle_seconds=idle_seconds,
+            terminal_idle_seconds=terminal_idle,
             stale_active=int(stale_active or 0),
             releasable_budget=int(releasable),
             budget_only=int(budget_only),

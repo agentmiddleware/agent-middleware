@@ -67,7 +67,10 @@ from .core.trust_mode import (
     warn_if_trust_mode_permissive,
 )
 from .db.database import SchemaInitError, init_db, close_db
-from .services.mcp_dispatch_attempts import get_duplicate_guard_metrics
+from .services.mcp_dispatch_attempts import (
+    DISPATCH_TERMINAL_IDLE_SECONDS,
+    get_duplicate_guard_metrics,
+)
 from .services.dogfood_tool import sync_dogfood_tool_registration
 from .services.mcp_phase9_tools import sync_proof_surface_mcp_registration
 from .services.demo_tenant_boundary import DemoRequestContextMiddleware
@@ -281,7 +284,7 @@ async def _cleanup_pass(last_success_utc: dict[str, str | None]) -> None:
 
             dispatch_result = await get_mcp_dispatch_reconciliation_service().reconcile(
                 idle_seconds=_dispatch_idle_seconds(),
-                terminal_idle_seconds=300,
+                terminal_idle_seconds=DISPATCH_TERMINAL_IDLE_SECONDS,
             )
             if dispatch_result.repaired:
                 logger.info(
@@ -308,7 +311,7 @@ async def _cleanup_pass(last_success_utc: dict[str, str | None]) -> None:
 
             dispatch_metrics = await get_mcp_dispatch_attempt_service().summarize(
                 idle_seconds=_dispatch_idle_seconds(),
-                terminal_idle_seconds=300,
+                terminal_idle_seconds=DISPATCH_TERMINAL_IDLE_SECONDS,
             )
             uncertainty_count = dispatch_metrics.unresolved_delivery_count
             if uncertainty_count or dispatch_metrics.reconciliation_backlog:
@@ -318,6 +321,8 @@ async def _cleanup_pass(last_success_utc: dict[str, str | None]) -> None:
                     stale_active=dispatch_metrics.stale_active,
                     releasable_budget=dispatch_metrics.releasable_budget,
                     budget_only=dispatch_metrics.budget_only,
+                    active_idle_seconds=dispatch_metrics.active_idle_seconds,
+                    terminal_idle_seconds=dispatch_metrics.terminal_idle_seconds,
                     unfinalized_terminal=dispatch_metrics.unfinalized_terminal,
                     terminal_idempotency_incomplete=(
                         dispatch_metrics.terminal_idempotency_incomplete

@@ -368,6 +368,7 @@ async def _check_upstream_mcp() -> dict[str, Any]:
 
     from ..services.service_registry import get_service_registry
     from ..services.mcp_dispatch_attempts import (
+        DISPATCH_TERMINAL_IDLE_SECONDS,
         dispatch_reconciliation_idle_seconds,
         get_mcp_dispatch_attempt_service,
     )
@@ -410,7 +411,8 @@ async def _check_upstream_mcp() -> dict[str, Any]:
         idle_seconds=dispatch_reconciliation_idle_seconds(
             connect_timeout_seconds=settings.MCP_UPSTREAM_CONNECT_TIMEOUT_SECONDS,
             call_timeout_seconds=settings.MCP_UPSTREAM_CALL_TIMEOUT_SECONDS,
-        )
+        ),
+        terminal_idle_seconds=DISPATCH_TERMINAL_IDLE_SECONDS,
     )
     returned_errors = dispatch_metrics.state_counts.get("returned_error", 0)
     rejected = dispatch_metrics.state_counts.get("response_rejected", 0)
@@ -436,6 +438,8 @@ async def _check_upstream_mcp() -> dict[str, Any]:
             "state_counts": dispatch_metrics.state_counts,
             "failures": returned_errors + rejected,
             "uncertainty_count": uncertainty_count,
+            "active_idle_seconds": dispatch_metrics.active_idle_seconds,
+            "terminal_idle_seconds": dispatch_metrics.terminal_idle_seconds,
             "stale_active": dispatch_metrics.stale_active,
             "releasable_budget": dispatch_metrics.releasable_budget,
             "budget_only": dispatch_metrics.budget_only,

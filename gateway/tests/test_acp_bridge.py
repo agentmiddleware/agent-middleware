@@ -587,6 +587,48 @@ async def test_acp_rechecks_funding_after_tenant_check(
 
 
 @pytest.mark.anyio
+async def test_acp_rechecks_funding_after_signer_bootstrap(
+    spt_stub, crash_recovery_ctx, monkeypatch
+):
+    from app.db.database import get_session_factory
+    from app.db.models import WalletModel
+    from app.services.signing_keys import get_signing_key_service
+
+    kwargs = crash_recovery_ctx["kwargs"]
+    wallet_id = kwargs["agent_wallet_id"]
+    signer = get_signing_key_service()
+    lookup = signer.configured_key_for_signing
+    ensure = signer.ensure_active_key
+    bootstrapped = False
+
+    async def first_lookup(*, session):
+        monkeypatch.setattr(signer, "configured_key_for_signing", lookup)
+        return None  # Simulate a cold registry on the checkout connection.
+
+    async def spend_during_bootstrap():
+        nonlocal bootstrapped
+        key = await ensure()
+        if not bootstrapped:
+            async with get_session_factory()() as session:
+                subject = await session.get(WalletModel, wallet_id)
+                assert subject.balance > 0
+                subject.balance = Decimal("0")
+                await session.commit()
+            bootstrapped = True
+        return key
+
+    monkeypatch.setattr(signer, "configured_key_for_signing", first_lookup)
+    monkeypatch.setattr(signer, "ensure_active_key", spend_during_bootstrap)
+    with pytest.raises(ACPBridgeError, match="permit_budget_exceeds_wallet_balance"):
+        await crash_recovery_ctx["adapter"].execute_checkout(
+            ACPCheckoutRequest(**checkout_body("intent-bootstrap-spend")), **kwargs
+        )
+    assert bootstrapped
+    assert spt_stub == []
+    assert (await get_permit_service().list_permits(wallet_id=wallet_id))[1] == 0
+
+
+@pytest.mark.anyio
 async def test_acp_duplicate_intent_id_does_not_double_charge(
     client, spt_stub, clean_database
 ):

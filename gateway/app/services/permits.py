@@ -566,14 +566,30 @@ class PermitService:
             action_public_tool_id=request.action_public_tool_id,
             action_upstream_binding_hash=request.action_upstream_binding_hash,
         )
+
         async with factory() as session:
+            signer = get_signing_key_service()
+            key = None
+            if not refresh_after_commit:
+                key = await signer.configured_key_for_signing(session=session)
+                if key is None:
+                    # Bootstrap needs a connection of its own. Finish it before
+                    # reading funding and revalidate in the mint transaction.
+                    await session.rollback()
+                    registered = await signer.ensure_active_key()
+                    key = await signer.validate_prepared_signing_key(
+                        registered.key_id, session=session
+                    )
+
             # Recheck funding here, independently of the earlier tenant check.
             wallet_id = col(WalletModel.wallet_id)
-            rows = await session.execute(
-                select(wallet_id, col(WalletModel.balance)).where(
-                    wallet_id.in_((request.issuer_wallet_id, request.subject_wallet_id))
-                )
+            query = select(wallet_id, col(WalletModel.balance)).where(
+                wallet_id.in_((request.issuer_wallet_id, request.subject_wallet_id))
             )
+            if not refresh_after_commit:
+                # Hold PostgreSQL wallet balances stable through checkout mint.
+                query = query.with_for_update(read=True)
+            rows = await session.execute(query)
             balances = dict(rows.all())
             if request.issuer_wallet_id not in balances:
                 raise PermitCreationRejectedError("issuer_wallet_not_found")
@@ -584,16 +600,8 @@ class PermitService:
                     "permit_budget_exceeds_wallet_balance"
                 )
 
-            # Checkout reads the configured signing key in the fresh funding
-            # transaction. It still validates the key on every signature.
-            signer = get_signing_key_service()
-            key = None
-            if not refresh_after_commit:
-                key = await signer.configured_key_for_signing(session=session)
             if key is None:
-                # The ordinary signing path can bootstrap the first key using
-                # its own transaction. No permit has been added yet. Return
-                # this connection before requesting another from the pool.
+                # Ordinary issuance resolves its own signer connection.
                 await session.rollback()
             try:
                 payload = self._unsigned_payload(model)

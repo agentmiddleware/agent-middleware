@@ -225,6 +225,26 @@ async def test_provider_done_resolves_to_success_once_and_keeps_charge(
 
 
 @pytest.mark.anyio
+async def test_recovered_result_preserves_only_bound_execution_reference(
+    client: AsyncClient, clean_database
+) -> None:
+    seed = await _seed_claimed(client, "lookup-operation-reference")
+    attempt = await _attempt(seed.attempt_id)
+    reference = {"io.agentmiddleware/execution_ref": "re_123"}
+    payload = {**UPSTREAM_RESULT, "_meta": {**reference, "other": "discard"}}
+    status = UpstreamDispatchStatus(delivered=True, result_payload=payload)
+
+    # Model the two bindings on a detached attempt. No durable evidence changes.
+    unbound = await McpDispatchReconciliationService._proven_outcome(attempt, status)
+    assert unbound is not None
+    assert "_meta" not in unbound["result_payload"]
+    attempt.business_operation_id = seed.idempotency_key
+    bound = await McpDispatchReconciliationService._proven_outcome(attempt, status)
+    assert bound is not None
+    assert bound["result_payload"]["_meta"] == reference
+
+
+@pytest.mark.anyio
 async def test_provider_done_with_is_error_is_refunded_like_the_live_path(
     client: AsyncClient,
     clean_database,
@@ -374,6 +394,12 @@ async def test_hanging_lookup_times_out_to_delivery_uncertain(
         ),
         UpstreamDispatchStatus(delivered="yes", result_payload=UPSTREAM_RESULT),  # type: ignore[arg-type]
         UpstreamDispatchStatus(delivered=1, result_payload=UPSTREAM_RESULT),  # type: ignore[arg-type]
+        UpstreamDispatchStatus(
+            delivered=True, result_payload={**UPSTREAM_RESULT, "isError": "false"}
+        ),
+        UpstreamDispatchStatus(
+            delivered=True, result_payload={**UPSTREAM_RESULT, "isError": 1}
+        ),
         {"delivered": True, "result_payload": UPSTREAM_RESULT},
         UpstreamDispatchStatus(
             delivered=True, result_payload={"content": "nope", "isError": False}
@@ -413,6 +439,8 @@ async def test_hanging_lookup_times_out_to_delivery_uncertain(
         "too-large",
         "delivered-not-bool-str",
         "delivered-not-bool-int",
+        "is-error-not-bool-str",
+        "is-error-not-bool-int",
         "not-a-status-object",
         "malformed-mcp-result",
         "reflects-bearer-token",

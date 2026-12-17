@@ -640,6 +640,10 @@ class McpDispatchReconciliationService:
         discovered = executor.discovered_tool
         if discovered is None:
             raise DispatchAttemptError("dispatch_status_lookup_executor_unavailable")
+        # This bit can trigger a refund. Do not let the SDK coerce a string
+        # or a number into a definitive answer from an operator lookup.
+        if type(status.result_payload.get("isError", False)) is not bool:
+            raise DispatchAttemptError("dispatch_status_lookup_answer_invalid")
         call_result = CallToolResult.model_validate(status.result_payload)
         if not call_result.isError:
             # The live path seeds ClientSession._tool_output_schemas with the
@@ -656,7 +660,11 @@ class McpDispatchReconciliationService:
             await ClientSession._validate_tool_result(
                 cast(ClientSession, seeded), attempt.upstream_tool_name, call_result
             )
-        result = executor._canonicalize_result(call_result)
+        # Match live dispatch: retain only the allowed execution reference
+        # for a bound operation, so later readback can compare provider IDs.
+        result = executor._canonicalize_result(
+            call_result, include_reference=attempt.business_operation_id is not None
+        )
         if result.is_error:
             # Same terminal shape as the live UpstreamMcpReturnedError path,
             # which _finalize_terminal refunds through compensation.

@@ -182,6 +182,29 @@ async def test_uncertain_answers_return_none(outcome: FetchedStatus) -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    "body",
+    [
+        b'{"invocation_id":"wrong",' + _payload()[1:],
+        b'{"status":"in_progress",' + _payload()[1:],
+        _payload().replace(b'"isError": false', b'"isError": true, "isError": false'),
+        b'{"unrelated":NaN,' + _payload()[1:],
+        b'{"unrelated":1e400,' + _payload()[1:],
+    ],
+    ids=[
+        "duplicate-invocation",
+        "duplicate-status",
+        "duplicate-result",
+        "nan",
+        "overflow",
+    ],
+)
+async def test_ambiguous_provider_json_is_not_proof(body: bytes) -> None:
+    lookup, _ = _lookup(FetchedStatus(200, body))
+    assert await lookup(_query()) is None
+
+
+@pytest.mark.anyio
 async def test_oversize_body_returns_none() -> None:
     body = _payload()
     lookup, _fetcher = _lookup(
@@ -524,6 +547,31 @@ async def test_reconciler_delivered_succeeds_and_keeps_charge(
     )
     assert receipt is not None
     assert receipt.outcome == "success"
+
+
+@pytest.mark.anyio
+async def test_reconciler_conflicting_error_flags_cannot_refund_a_claim(
+    client, clean_database
+) -> None:
+    seed = await _seed_claimed(client, "ref-conflicting-result")
+    attempt = await _attempt(seed.attempt_id)
+    body = _payload(
+        invocation_id=attempt.idempotency_record_id,
+        idempotency_key=seed.idempotency_key,
+        result=UPSTREAM_RESULT,
+    ).replace(b'"isError": false', b'"isError": false, "isError": true')
+    lookup, fetcher = _lookup(FetchedStatus(200, body))
+    reconciler = McpDispatchReconciliationService(
+        max_result_bytes=4096, status_lookups={ORIGIN: lookup}
+    )
+
+    result = await reconciler.reconcile(idle_seconds=300)
+
+    assert len(fetcher.urls) == 1
+    assert result.failed_attempt_ids == ()
+    assert result.status_resolved == 0
+    assert result.dispatched_uncertain == 1
+    await _assert_stays_uncertain(seed)
 
 
 @pytest.mark.anyio

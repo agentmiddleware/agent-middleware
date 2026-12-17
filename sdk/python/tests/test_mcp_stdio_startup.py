@@ -4,6 +4,7 @@ import asyncio
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,7 @@ from b2a_sdk import mcp
 # source checkout propagate only the import root of the module under test.
 _RUNNER = """
 import sys
+import tempfile
 sys.path.insert(0, sys.argv.pop(1))
 from b2a_sdk import mcp
 mcp.generate_manifest = lambda **kw: {"tools": []}
@@ -50,10 +52,11 @@ def test_stdio_initializes_and_lists_tools():
 
     async def handshake():
         params = StdioServerParameters(command=sys.executable, args=_args("installed"))
-        async with stdio_client(params) as (reader, writer):
-            async with ClientSession(reader, writer) as session:
-                result = await session.initialize()
-                assert result.serverInfo.name == "B2A Marketplace"
-                assert (await session.list_tools()).tools == []
+        with tempfile.TemporaryFile(mode="w+") as errlog:
+            async with stdio_client(params, errlog=errlog) as (reader, writer):
+                async with ClientSession(reader, writer) as session:
+                    result = await session.initialize()
+                    assert result.serverInfo.name == "B2A Marketplace"
+                    assert (await session.list_tools()).tools == []
 
     asyncio.run(asyncio.wait_for(handshake(), timeout=20))

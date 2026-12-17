@@ -12,7 +12,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, build_opener
 
 HOSTS = ("api.agentmiddleware.dev", "api.thisisatest.tech")
-PATHS = ("/health", "/health/dependencies")
+PATHS = ("/health", "/health/dependencies", "/health/ready")
 SITE_PAGES = {
     f"https://{host}{path}": f"https://www.agentmiddleware.dev{path}"
     for host in ("agentmiddleware.dev", "www.agentmiddleware.dev")
@@ -113,7 +113,24 @@ def check(open_url, url):
         return "transport_error"
     except (ValueError, RecursionError):
         return "invalid_response"
-    if not isinstance(data, dict) or data.get("status") != "healthy":
+    if not isinstance(data, dict):
+        return "unhealthy"
+    if url.endswith("/health/ready"):
+        checks = data.get("checks")
+        if data.get("status") != "ready" or not isinstance(checks, dict):
+            return "not_ready"
+        for name in ("state_store", "database", "signing_key", "mqtt"):
+            check_result = checks.get(name)
+            allowed = (
+                ("up", "not_used", "not_configured") if name == "mqtt" else ("up",)
+            )
+            if (
+                not isinstance(check_result, dict)
+                or check_result.get("status") not in allowed
+            ):
+                return f"{name}_not_ready"
+        return "ok"
+    if data.get("status") != "healthy":
         return "unhealthy"
     if url.endswith("/dependencies"):
         state = data.get("runtime_degradation")

@@ -226,6 +226,28 @@ jobs:
 
           echo "✅ Dependencies endpoint OK (${LATENCY_MS}ms)"
 
+      - name: Check /health/ready endpoint
+        id: readiness
+        run: |
+          URL="https://api.agentmiddleware.dev/health/ready"
+          BODY_FILE=$(mktemp)
+          trap 'rm -f "$BODY_FILE"' EXIT
+          for ATTEMPT in 1 2; do
+            CURL_RC=0
+            START_MS=$(date +%s%3N)
+            HTTP_CODE=$(curl -sS --max-time 10 --max-filesize 65536 -o "$BODY_FILE" -w '%{http_code}' "$URL") || CURL_RC=$?
+            LATENCY_MS=$(( $(date +%s%3N) - START_MS ))
+            echo "### /health/ready (attempt $ATTEMPT, HTTP $HTTP_CODE, ${LATENCY_MS}ms)" >> "$GITHUB_STEP_SUMMARY"
+            if [ "$CURL_RC" -eq 0 ] && jq -e -s 'length == 1 and (.[0] | type == "object")' "$BODY_FILE" >/dev/null &&
+               [ "$HTTP_CODE" = "200" ] &&
+               jq -e '.status == "ready" and (.checks | .state_store.status == "up" and .database.status == "up" and .signing_key.status == "up" and (.mqtt.status | IN("up", "not_used", "not_configured")))' "$BODY_FILE" >/dev/null; then
+              exit 0
+            fi
+            if [ "$ATTEMPT" -eq 1 ]; then sleep 20; fi
+          done
+          echo "::error::Gateway failed readiness twice (curl $CURL_RC, HTTP $HTTP_CODE)"
+          exit 1
+
       - name: Check TLS certificate expiry
         run: |
           echo "Checking TLS certificate for api.agentmiddleware.dev"

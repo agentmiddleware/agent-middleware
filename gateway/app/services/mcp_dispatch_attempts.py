@@ -2778,82 +2778,31 @@ class McpDispatchAttemptService:
                     ),
                 )
             )
-            unfinalized_terminal = await session.scalar(
-                select(func.count())
-                .select_from(McpDispatchAttemptModel)
-                .outerjoin(
-                    ReceiptModel,
-                    cast(
-                        ColumnElement[bool],
-                        ReceiptModel.dispatch_attempt_id
-                        == McpDispatchAttemptModel.attempt_id,
-                    ),
-                )
-                .where(
-                    cast(
-                        ColumnElement[bool],
-                        cast(Any, McpDispatchAttemptModel.state).in_(
-                            DISPATCH_TERMINAL_STATES
-                        ),
-                    ),
-                    cast(
-                        ColumnElement[bool],
-                        McpDispatchAttemptModel.updated_at < terminal_cutoff,
-                    ),
-                    cast(
-                        ColumnElement[bool],
-                        cast(Any, ReceiptModel.receipt_id).is_(None),
-                    ),
-                )
-            )
-            terminal_idempotency_incomplete = await session.scalar(
-                select(func.count())
-                .select_from(McpDispatchAttemptModel)
-                .join(
-                    IdempotencyRecordModel,
-                    cast(
-                        ColumnElement[bool],
-                        IdempotencyRecordModel.record_id
-                        == McpDispatchAttemptModel.idempotency_record_id,
-                    ),
-                )
-                .join(
-                    ReceiptModel,
-                    cast(
-                        ColumnElement[bool],
-                        ReceiptModel.dispatch_attempt_id
-                        == McpDispatchAttemptModel.attempt_id,
-                    ),
-                )
-                .where(
-                    cast(
-                        ColumnElement[bool],
-                        cast(Any, McpDispatchAttemptModel.state).in_(
-                            DISPATCH_TERMINAL_STATES
-                        ),
-                    ),
-                    cast(
-                        ColumnElement[bool],
-                        McpDispatchAttemptModel.updated_at < terminal_cutoff,
-                    ),
-                    cast(
-                        ColumnElement[bool],
-                        cast(Any, IdempotencyRecordModel.response_json).is_(None),
-                    ),
-                )
-            )
-            # A held budget can also be waiting for its receipt or replay.
-            # Count the hold in that breakdown but only add it to the total
-            # when neither of the other terminal counters includes it.
-            complete = and_(
-                col(ReceiptModel.receipt_id).is_not(None),
-                col(IdempotencyRecordModel.response_json).is_not(None),
-            )
-            releasable, budget_only = (
+            # PostgreSQL READ COMMITTED takes a new snapshot per statement.
+            # A receipt and replay can complete while the budget stays held.
+            # Read all terminal categories together so that transition cannot
+            # count one attempt both as unfinalized and as budget-only.
+            has_receipt = col(ReceiptModel.receipt_id).is_not(None)
+            has_record = col(IdempotencyRecordModel.record_id).is_not(None)
+            has_response = col(IdempotencyRecordModel.response_json).is_not(None)
+            pending = and_(has_record, _pending_budget_release(terminal_cutoff))
+            (
+                unfinalized_terminal,
+                terminal_idempotency_incomplete,
+                releasable,
+                budget_only,
+            ) = (
                 await session.execute(
-                    select(func.count(), func.count().filter(complete))
+                    select(
+                        func.count().filter(not_(has_receipt)),
+                        func.count().filter(
+                            has_receipt, has_record, not_(has_response)
+                        ),
+                        func.count().filter(pending),
+                        func.count().filter(has_receipt, has_response, pending),
+                    )
                     .select_from(McpDispatchAttemptModel)
-                    .join(
+                    .outerjoin(
                         IdempotencyRecordModel,
                         col(IdempotencyRecordModel.record_id)
                         == col(McpDispatchAttemptModel.idempotency_record_id),
@@ -2863,7 +2812,12 @@ class McpDispatchAttemptService:
                         col(ReceiptModel.dispatch_attempt_id)
                         == col(McpDispatchAttemptModel.attempt_id),
                     )
-                    .where(_pending_budget_release(terminal_cutoff))
+                    .where(
+                        col(McpDispatchAttemptModel.state).in_(
+                            DISPATCH_TERMINAL_STATES
+                        ),
+                        col(McpDispatchAttemptModel.updated_at) < terminal_cutoff,
+                    )
                 )
             ).one()
         return DispatchAttemptMetrics(

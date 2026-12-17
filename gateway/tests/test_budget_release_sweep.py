@@ -249,6 +249,55 @@ async def test_releasable_budget_counts_once_across_terminal_work(
 
 
 @pytest.mark.anyio
+async def test_receipt_committed_during_summary_cannot_count_a_hold_twice(
+    client, clean_database, monkeypatch
+):
+    """Complete a replay on a second connection after the first receipt read."""
+    from sqlalchemy.ext.asyncio import AsyncSession
+    from sqlalchemy.sql.util import find_tables
+
+    from app.db.models import ReceiptModel
+
+    dispatch = get_mcp_dispatch_attempt_service()
+    seed = await _seed_returned_error(client, "concurrent-receipt")
+    await _refund_without_releasing_budget(seed)
+    await _set_updated_at(seed.attempt_id, age=timedelta(hours=1))
+    completed = False
+
+    def interleave(read):
+        async def read_then_complete(session, statement, *args, **kwargs):
+            nonlocal completed
+            result = await read(session, statement, *args, **kwargs)
+            if (
+                not completed
+                and getattr(statement, "whereclause", None) is not None
+                and ReceiptModel.__table__ in find_tables(statement)
+            ):
+                completed = True
+                await _close_replay_without_budget_release(
+                    seed,
+                    outcome="failed_refunded",
+                    credits_charged=Decimal("0"),
+                )
+            return result
+
+        return read_then_complete
+
+    with monkeypatch.context() as patch:
+        for name in ("scalar", "execute"):
+            patch.setattr(AsyncSession, name, interleave(getattr(AsyncSession, name)))
+        during = await dispatch.summarize()
+
+    assert completed
+    assert during.reconciliation_backlog == 1
+    assert during.unfinalized_terminal == during.releasable_budget == 1
+    assert during.budget_only == 0
+    after = await dispatch.summarize()
+    assert after.reconciliation_backlog == after.budget_only == 1
+    assert after.unfinalized_terminal == 0
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("blocked", [1, 2])
 async def test_budget_repair_continues_past_failed_releases(
     client,

@@ -378,11 +378,14 @@ async def test_intent_release_only_before_debit_or_claim(pilot, client, monkeypa
 
 
 @pytest.mark.asyncio(loop_scope="session")
+@pytest.mark.usefixtures("action_permit_route")
+@pytest.mark.parametrize("action", [False, True], ids=["tool", "action"])
 async def test_uncertain_intent_survives_new_caller_and_grant_expiry(
-    client, pilot, monkeypatch
+    client, pilot, monkeypatch, action
 ):
     """The operation survives credential turnover without blocking a new intent."""
-    first = await pilot.issue(client)
+    issue = pilot.issue_action if action else pilot.issue
+    first = await issue(client)
     pilot.upstream.mode = "delivery_uncertain"
     original = (await _invoke(client, first))["error"]["data"]["receipt"]
     assert original["outcome"] == "delivery_uncertain"
@@ -393,7 +396,7 @@ async def test_uncertain_intent_survives_new_caller_and_grant_expiry(
     expiry = _verify(first).expires_at
     monkeypatch.setattr("app.services.intents.utc_now", lambda: expiry)
     pilot.upstream.mode = "success"
-    fresh = await pilot.issue(client)
+    fresh = await issue(client)
     fresh["header"] = pilot.sign(fresh, exp=int(time.time()) + 600)
     assert fresh["permit_id"] != first["permit_id"]
     assert fresh["agent_wallet_id"] != first["agent_wallet_id"]
@@ -413,7 +416,7 @@ async def test_uncertain_intent_survives_new_caller_and_grant_expiry(
 
     # The same arguments may legitimately belong to a distinct operation.
     pilot.operation = uuid.uuid4().hex
-    independent = await pilot.issue(client)
+    independent = await issue(client)
     independent["header"] = pilot.sign(independent, exp=int(time.time()) + 600)
     assert (await _invoke(client, independent))["result"]["receipt"][
         "outcome"

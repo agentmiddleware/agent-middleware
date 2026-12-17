@@ -8,6 +8,9 @@ Both HTTP clients report the SDK version in their User-Agent header.
 
 ### Fixed
 
+- Python clients encode retry keys as UTF-8 in the HTTP header. A non-ASCII
+  key now identifies the same operation in preflight, invocation and replay.
+  The MCP serving bridge still requires printable ASCII.
 - `b2a_sdk.mcp serve` authenticates discovery with the wallet key and carries
   `io.agentmiddleware/permit_id` in MCP request metadata. Explicit permits
   require a stable `io.agentmiddleware/idempotency_key`. Missing keys and

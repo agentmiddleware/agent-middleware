@@ -136,11 +136,11 @@ class B2AEdgeClient:
             use ``AgentMiddlewareClient.invoke_tool()`` instead, which requires
             a permit and an idempotency key.
         """
+        from .client import AgentMiddlewareClient, _idempotency_headers
+
         if idempotency_key is None:
             key = uuid.uuid4().hex
         else:
-            from .client import AgentMiddlewareClient
-
             key = AgentMiddlewareClient._validate_idempotency_key(
                 idempotency_key,
                 reject_padding=True,
@@ -160,7 +160,7 @@ class B2AEdgeClient:
         response = await self._client.post(
             f"{self.api_url}/mcp/messages",
             json=payload,
-            headers={**self._headers(), "Idempotency-Key": key},
+            headers=_idempotency_headers(key, self._headers()),
         )
         response.raise_for_status()
         return response.json()
@@ -202,7 +202,7 @@ class B2AEdgeClient:
         if not isinstance(idempotency_key, str):
             raise ValueError("idempotency_key must not be blank")
         # Same blank, length, and control-character rules as the governed client.
-        from .client import AgentMiddlewareClient
+        from .client import AgentMiddlewareClient, _idempotency_headers
 
         AgentMiddlewareClient._reject_header_controls(permit, "permit_id")
         key = AgentMiddlewareClient._validate_idempotency_key(idempotency_key)
@@ -214,11 +214,7 @@ class B2AEdgeClient:
         response = await self._client.post(
             f"{self.api_url}/v1/awi/execute",
             json=payload,
-            headers={
-                **self._headers(),
-                "X-Permit-Id": permit,
-                "Idempotency-Key": key,
-            },
+            headers=_idempotency_headers(key, {**self._headers(), "X-Permit-Id": permit}),
         )
         response.raise_for_status()
         return response.json()

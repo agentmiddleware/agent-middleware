@@ -129,8 +129,8 @@ states this limit. What they leave behind differs by reason:
   retry executes normally once the tool is registered or executable
   (`test_unresolved_tool_failure_is_not_replayed_after_fix`). This holds when
   the release runs. If the process dies between saving the claim and releasing
-  it, the row stays behind with `operation_kind` `unresolved` or `local`;
-  `reconcile_stuck_records` sweeps only `upstream_mcp` rows, and no TTL
+  it, the row stays behind with `operation_kind` `unresolved` or `local`.
+  There is no receipt or debit from which to recover this claim. No TTL
   applies to idempotency records, so a same-key retry answers
   `idempotency_in_progress` until an operator clears the row. Retrying under
   a new key is unaffected.
@@ -284,13 +284,24 @@ same permit-constraint snapshot bytes a live receipt would
 
 A completed or terminalized invocation replays its stored envelope without
 re-execution or a second charge, including the original receipt where one
-exists. An unfinished local manual-review record instead remains
-`idempotency_in_progress` and has no receipt. Replay access first re-checks
+exists. An unfinished local record awaiting manual review remains
+`idempotency_in_progress`. Replay access first re-checks
 that the permit belongs to the wallet, its key binding and its signature. A key
 of another wallet cannot read the stored receipt, and neither can a second key
 on the same wallet when the permit is bound to a key. Revocation, expiry and
 the remaining budget are not re-checked, so a call made before the permit was
 revoked can still be replayed.
+
+A local denial can be interrupted after its receipt commits but before
+the gateway saves the replay response. For an idle claim with no debit or
+dispatch, `reconcile_stuck_records` checks the linked receipt signature,
+the signed audit event and its chain link. The wallet, caller key, tool,
+permit, request hash, request key and denial must agree. A matching retry by
+the original caller gets the same reason, status and signed receipt, even
+with `MCP_RELEASE_EFFECT_FREE_DENIALS` enabled. The gateway cannot reconstruct
+optional error details absent from the signed evidence. A contradictory or
+unverifiable denial stays reserved for review. Neither outcome runs the
+tool or creates a debit. See `tests/test_local_denial_reconciliation.py`.
 
 | Stored terminal state | Replay returns |
 |---|---|

@@ -169,6 +169,20 @@ def test_wrong_inventory_or_cutoff_does_not_pass(drill, name):
     invoke(**{name: value})
 
 
+def test_isolated_pitr_copy_in_a_new_service_requires_a_new_volume_and_no_traffic(
+    drill,
+):
+    report, invoke, _ = drill
+    source = report["source"]
+    report["target"].update(environment=source["environment"], service=str(uuid4()))
+    invoke(blocked=False)
+    report["isolation"]["production_traffic"] = True
+    invoke()
+    report["isolation"]["production_traffic"] = False
+    report["target"]["volume_instance"] = source["volume_instance"]
+    invoke()
+
+
 @pytest.mark.parametrize("key", ["volume_instance", "environment"])
 def test_restore_must_be_isolated_from_source(drill, key):
     report, invoke, _ = drill

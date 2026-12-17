@@ -413,7 +413,7 @@ Include exactly the following objects and fields with no duplicate keys.
 
 | Object | Required fields and checks |
 | --- | --- |
-| `source`, `target` | Each has `project`, `environment`, `service`, `volume_instance` as lowercase hyphenated Railway UUIDs. The target needs a different environment and a different volume instance. |
+| `source`, `target` | Each has `project`, `environment`, `service`, `volume_instance` as lowercase hyphenated Railway UUIDs. Require a new volume instance and a distinct service instance. In the same environment, require a new service with no app routing or shared consumers. Never swap the source volume. |
 | `restore` | `provider` is `railway`, `method` is `snapshot` or `pitr`, `status` is `completed`. Use the provider's `operation_id` (1 to 128 letters, digits, underscores or hyphens) and the five timestamps below. |
 | `schema` | `source_revision`, `restored_revision`, `packaged_head` all equal the expected revision. Set `required_objects_present` to true only after checking required tables, columns and view. |
 | `receipts` | Include the four comparison fields below. `signatures_verified` counts distinct restored receipts verified with trusted public keys. |

@@ -109,8 +109,13 @@ def check(report, args, now):
                 raise Blocked("invalid Railway ID")
     if source != {key: getattr(args, key) for key in SCOPE}:
         raise Blocked("source differs from release inventory")
-    if any(source[key] == target[key] for key in ("environment", "volume_instance")):
-        raise Blocked("require a separate environment and restored volume")
+    # A Railway service can have multiple instances across environments.
+    # PITR can instead create a new service within the source environment.
+    same_instance = all(
+        source[key] == target[key] for key in ("environment", "service")
+    )
+    if same_instance or source["volume_instance"] == target["volume_instance"]:
+        raise Blocked("require a separate service instance and restored volume")
 
     restore = report["restore"]
     fields(restore, "provider", "method", "operation_id", "status", *TIMES)

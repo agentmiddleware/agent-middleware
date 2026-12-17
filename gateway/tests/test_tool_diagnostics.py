@@ -172,6 +172,29 @@ async def test_preflight_and_invocation_use_effective_guard(
             assert executor.dispatch_count == 2
 
 
+async def test_unicode_key_binds_preflight_dispatch_and_replay(pilot):
+    _, agent, executor, body = pilot
+    params = body["params"]
+    name, args = params["name"], params["arguments"]
+    ctx = {**params["mcpContext"], "idempotency_key": "café-返金"}
+    async with AgentMiddlewareClient(
+        api_key=agent["agent_headers"]["X-API-Key"],
+        transport=ASGITransport(app=app),
+        base_url="http://test",
+    ) as sdk:
+        preview = await sdk.preflight_tool(name, args, **ctx)
+        assert preview["decision"] == "would_dispatch"
+        assert not executor.calls
+        first = await sdk.invoke_tool(name, args, **ctx)
+        after = await _snapshot(params)
+        assert (await sdk.preflight_tool(name, args, **ctx))["decision"] == "replay"
+        replay = await sdk.invoke_tool(name, args, **ctx)
+        assert first.receipt.receipt_id == replay.receipt.receipt_id
+        assert first.receipt.ledger_entry_id == replay.receipt.ledger_entry_id
+        assert executor.dispatch_count == 1
+        assert await _snapshot(params) == after
+
+
 async def test_preflight_replay_diagnostics_and_caller_scoped_audit(pilot):
     client, agent, executor, body = pilot
     params = body["params"]

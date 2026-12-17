@@ -18,8 +18,8 @@ fi
 
 gate_needle="jq -e -s '${SINGLE_OBJECT_FILTER}' \"\$BODY_FILE\" >/dev/null"
 gate_count="$(grep -F -c "$gate_needle" "$WORKFLOW" || true)"
-if [[ "$gate_count" -ne 2 ]]; then
-  echo "expected the single-object jq gate in both HTTP steps, found ${gate_count}" >&2
+if [[ "$gate_count" -ne 3 ]]; then
+  echo "expected the single-object jq gate in all three HTTP steps, found ${gate_count}" >&2
   exit 1
 fi
 
@@ -34,8 +34,8 @@ if grep -F 'jq -e -s' "$WORKFLOW" | grep -F -q '|| true'; then
 fi
 
 curl_gates="$(grep -F -c 'if [ "$CURL_RC" -eq 0 ] && jq -e -s' "$WORKFLOW" || true)"
-if [[ "$curl_gates" -ne 2 ]]; then
-  echo "expected both HTTP steps to require CURL_RC 0 before the JSON gate, found ${curl_gates}" >&2
+if [[ "$curl_gates" -ne 3 ]]; then
+  echo "expected all three HTTP steps to require CURL_RC 0 before the JSON gate, found ${curl_gates}" >&2
   exit 1
 fi
 
@@ -49,6 +49,47 @@ done
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
+
+# Exercise the actual readiness step against a fake HTTP transport.
+# Only this step gets the test doubles. A failed first response must be retried.
+ready_step="$(sed -n '/^        id: readiness$/,/^      - name: Check TLS/{ /^          /s/^          //p; }' "$WORKFLOW")"
+if [[ -z "$ready_step" ]]; then
+  echo 'missing readiness step' >&2
+  exit 1
+fi
+check_ready() (
+  export GITHUB_STEP_SUMMARY="$TMP/summary"
+  expected="$1"
+  first="$2"
+  second="$3"
+  attempts="$4"
+  sleep() { [[ "$1" = 20 ]]; }
+  curl() {
+    local file
+    while [[ "$1" != "-o" ]]; do shift; done
+    file="$2"
+    [[ "${!#}" = https://api.agentmiddleware.dev/health/ready ]] || return 22
+    if [[ -f "$TMP/calls" ]]; then
+      printf '%s' "$second" > "$file"
+    else
+      printf '%s' "$first" > "$file"
+    fi
+    echo request >> "$TMP/calls"
+    printf '200'
+  }
+  export -f curl sleep
+  export TMP first second
+  rm -f "$TMP/calls"
+  actual=0
+  bash -eo pipefail -c "$ready_step" >/dev/null || actual=$?
+  [[ "$expected" = "$actual" && "$(wc -l < "$TMP/calls")" -eq "$attempts" ]]
+)
+ready='{"status":"ready","checks":{"state_store":{"status":"up"},"database":{"status":"up"},"signing_key":{"status":"up"},"mqtt":{"status":"not_used"}}}'
+broken="$(jq '.checks.state_store.status = "down"' <<< "$ready")"
+check_ready 0 "$ready" "$ready" 1
+check_ready 0 "$broken" "$ready" 2
+check_ready 1 "$broken" "$broken" 2
+check_ready 1 "$ready$ready" '{"status":"healthy"}' 2
 
 failures=0
 

@@ -1,30 +1,66 @@
 #!/usr/bin/env bash
 # Human preflight: verify discovery URLs and the public dependency report.
 # Usage: API_URL=http://localhost:8000 bash scripts/human_preflight.sh
-# Requires: curl, python3. Optional: jq for pretty JSON.
+# Requires: curl, python3.
 #
 # Sends only unauthenticated GETs. Production-like services lock their tool
 # catalogs behind the same credentials as invoke (#444), so there the catalog
 # routes must answer 401 and the /v1/discover comparison needs an operator key.
 
-set -u
+set -uo pipefail
 
 API_URL="${API_URL:-http://127.0.0.1:8000}"
 API_URL="${API_URL%/}"
+
+# Do not send a loopback probe through an ambient proxy. Hosted deployments
+# use the caller's proxy and bypass settings, including for agent_first.
+if ! scope="$(python3 -c '
+import ipaddress, sys
+from urllib.parse import urlsplit
+
+url = urlsplit(sys.stdin.read().strip())
+if (url.scheme not in {"http", "https"} or not url.hostname or
+        url.username is not None or url.query or url.fragment):
+    sys.exit(1)
+host = url.hostname.rstrip(".")
+try:
+    loopback = ipaddress.ip_address(host).is_loopback
+except ValueError:
+    loopback = host == "localhost"
+print("loopback" if loopback else "remote")
+' <<<"$API_URL" 2>/dev/null)"; then
+  echo "Invalid API_URL. Use an HTTP or HTTPS base URL without credentials, query or fragment."
+  exit 1
+fi
+if [[ "$scope" == "loopback" ]]; then
+  export no_proxy='*' NO_PROXY='*'
+fi
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 NC='\033[0m'
 
-http_code() {
-  local path="$1"
-  curl -sS -o /dev/null -w "%{http_code}" --connect-timeout 3 --max-time 10 \
-    --noproxy '*' \
-    "${API_URL}${path}" 2>/dev/null || echo "000"
+probe() {
+  # Ignore curlrc so a local config cannot attach credentials or follow
+  # redirects. Keep error bodies and proxy diagnostics out of the output.
+  curl -q -gsS --connect-timeout 3 --max-time 15 "$@" 2>/dev/null
 }
 
-echo "Human preflight — API_URL=${API_URL}"
+fetch_json() {
+  probe -w '\n%{http_code}' "${API_URL}$1" | python3 -c '
+import json, sys
+body, _, code = sys.stdin.buffer.read().rpartition(b"\n")
+if code != b"200":
+    sys.exit(1)
+report = json.loads(body)
+if not isinstance(report, dict):
+    sys.exit(1)
+print(json.dumps(report))
+' 2>/dev/null
+}
+
+echo "Human preflight"
 echo ""
 
 fail=0
@@ -33,7 +69,7 @@ check_http() {
   local path="$2"
   local want="${3:-200}"
   local code
-  code="$(http_code "$path")"
+  code="$(probe -o /dev/null -w "%{http_code}" "${API_URL}${path}")" || code=000
   if [[ "$code" == "$want" ]]; then
     echo -e "${GREEN}OK${NC}  ${code}  ${name}  ${path}"
   else
@@ -42,15 +78,14 @@ check_http() {
   fi
 }
 
-deps_json="$(curl -sS --noproxy '*' --connect-timeout 3 --max-time 15 "${API_URL}/health/dependencies" 2>/dev/null || true)"
-if [[ -z "$deps_json" ]]; then
-  echo -e "${RED}FAILED${NC} to fetch /health/dependencies"
+if ! deps_json="$(fetch_json /health/dependencies)"; then
+  echo -e "${RED}FAILED${NC} /health/dependencies requires HTTP 200 and a JSON object"
   exit 1
 fi
 
 # Tool catalogs answer 401 without a key on production-like services and 200
 # on local-compatible ones. An unreadable posture fails and expects the lock.
-production_like="$(echo "$deps_json" | python3 -c '
+production_like="$(printf '%s' "$deps_json" | python3 -c '
 import json, sys
 value = json.load(sys.stdin).get("production_like")
 print("true" if value is True else "false" if value is False else "unknown")
@@ -65,7 +100,46 @@ case "$production_like" in
     ;;
 esac
 
-check_http "Liveness" "/health" "200"
+if [[ ${AMW_EXPECTED_COMMIT+x} ]]; then
+  # A hosted release cannot opt out of its checks by reporting local posture.
+  if [[ "$production_like" == "true" && "$AMW_EXPECTED_COMMIT" =~ ^[0-9a-f]{40}$ ]] &&
+      live_json="$(fetch_json /health)" &&
+      printf '%s\n' "$deps_json" "$live_json" | python3 -c '
+import json, os, sys
+for line in sys.stdin:
+    report = json.loads(line)
+    if (report.get("commit_sha") != os.environ["AMW_EXPECTED_COMMIT"]
+            or report.get("build_provenance") != "stamped"
+            or report.get("status") != "healthy"):
+        sys.exit(1)
+' 2>/dev/null; then
+    echo -e "${GREEN}OK${NC}  200  Liveness and expected release  /health"
+  else
+    echo -e "${RED}BAD${NC} expected a healthy production-like release with the exact stamped commit"
+    fail=1
+  fi
+else
+  check_http "Liveness" "/health" "200"
+fi
+if [[ "$production_like" == "true" ]]; then
+  if fetch_json /health/ready | python3 -c '
+import json, sys
+report = json.load(sys.stdin)
+checks = report["checks"]
+if report.get("status") != "ready":
+    sys.exit(1)
+for name in ("database", "state_store", "signing_key"):
+    if checks[name]["status"] != "up":
+        sys.exit(1)
+if checks["mqtt"]["status"] not in ("up", "not_used", "not_configured"):
+    sys.exit(1)
+' 2>/dev/null; then
+    echo -e "${GREEN}OK${NC}  200  Readiness  /health/ready"
+  else
+    echo -e "${RED}BAD${NC} /health/ready requires HTTP 200 and ready status"
+    fail=1
+  fi
+fi
 check_http "OpenAPI" "/openapi.json" "200"
 check_http "Agent manifest" "/.well-known/agent.json" "200"
 check_http "Discover index" "/v1/discover" "$catalog_want"
@@ -79,7 +153,7 @@ fi
 
 echo ""
 
-dependency_shape="$(echo "$deps_json" | python3 -c '
+dependency_shape="$(printf '%s' "$deps_json" | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
 proof = d.get("enable_proof_surfaces")
@@ -96,27 +170,33 @@ if [[ "$dependency_shape" == "invalid" || -z "$dependency_shape" ]]; then
   fail=1
 fi
 
+# Only print a summary, including on hosts without jq. Never echo a raw
+# dependency response or any diagnostic fields from individual checks.
 echo "Dependency report summary:"
-if command -v jq >/dev/null 2>&1; then
-  echo "$deps_json" | jq '
-    {status, version, unhealthy}
-    + if .enable_proof_surfaces == true and has("simulation_modes")
-      then {simulation_modes}
-      elif .enable_proof_surfaces == false and (has("simulation_modes") | not)
-      then {simulation_modes: "omitted (enable_proof_surfaces=false)"}
-      else {simulation_modes: "inconsistent dependency response"}
-      end
-  '
-else
-  echo "$deps_json"
-  echo ""
-  echo -e "${YELLOW}Tip:${NC} install jq to print a compact dependency summary."
-fi
-
-overall="$(echo "$deps_json" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("status",""))' 2>/dev/null || true)"
-if [[ "$overall" == "degraded" ]]; then
-  echo ""
-  echo -e "${YELLOW}Warning:${NC} status is degraded — inspect unhealthy dependencies in the JSON above."
+if ! printf '%s' "$deps_json" | python3 -c '
+import json, sys
+report = json.load(sys.stdin)
+status = report.get("status")
+if report.get("production_like") is True:
+    if status != "healthy" or report.get("unhealthy") != []:
+        sys.exit(1)
+    dependencies = report["dependencies"]
+    if not {"postgres", "signing_key", "redis", "upstream_mcp"} <= dependencies.keys():
+        sys.exit(1)
+    for dependency in dependencies.values():
+        if dependency["status"] not in ("up", "not_configured", "not_used"):
+            sys.exit(1)
+    if report["runtime_degradation"]["degraded"] is not False:
+        sys.exit(1)
+elif status == "degraded":
+    print("Warning: status is degraded. Inspect the unhealthy dependencies below.")
+summary = {k: report.get(k) for k in ("status", "version", "unhealthy")}
+if report.get("enable_proof_surfaces") is True:
+    summary["simulation_modes"] = report.get("simulation_modes")
+print(json.dumps(summary, indent=2))
+' 2>/dev/null; then
+  echo -e "${RED}BAD${NC} /health/dependencies requires healthy status and no unhealthy dependencies in production"
+  fail=1
 fi
 
 if [[ "$fail" -eq 0 && "$catalog_want" != "200" ]]; then
@@ -126,39 +206,16 @@ if [[ "$fail" -eq 0 && "$catalog_want" != "200" ]]; then
 elif [[ "$fail" -eq 0 ]]; then
   echo ""
   echo "agent_first alignment:"
-  export API_URL
-  if python3 -c "
-import json
-import os
-import sys
-import urllib.request
-
-urllib.request.install_opener(
-    urllib.request.build_opener(urllib.request.ProxyHandler({}))
-)
-
-base = os.environ['API_URL'].rstrip('/')
-
-def load(path: str) -> dict:
-    req = urllib.request.Request(
-        f'{base}{path}', headers={'User-Agent': 'human_preflight'}
-    )
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        return json.load(resp)
-
-try:
-    a = load('/.well-known/agent.json')
-    d = load('/v1/discover')
-except Exception as exc:
-    print(exc, file=sys.stderr)
-    raise SystemExit(1) from exc
-if a.get('agent_first') != d.get('agent_first'):
-    print('agent_first mismatch between manifest and /v1/discover', file=sys.stderr)
-    raise SystemExit(1)
-"; then
+  if manifest="$(fetch_json /.well-known/agent.json)" &&
+     discovery="$(fetch_json /v1/discover)" &&
+     printf '%s\n%s\n' "$manifest" "$discovery" | python3 -c '
+import json, sys
+manifest, discovery = map(json.loads, sys.stdin)
+sys.exit(manifest.get("agent_first") != discovery.get("agent_first"))
+' 2>/dev/null; then
     echo -e "${GREEN}OK${NC}   /.well-known/agent.json and /v1/discover agree on agent_first"
   else
-    echo -e "${RED}BAD${NC}   agent_first alignment (see stderr above)"
+    echo -e "${RED}BAD${NC}   could not verify agent_first alignment"
     fail=1
   fi
 fi

@@ -275,10 +275,11 @@ async def test_action_transport_refusals_do_not_claim_authority(
             del client.headers["Content-Length"]
             assert response.status_code == 413
         elif refusal == "rate_limit":
-            patch.setattr(
-                RateLimitMiddleware, "_reserve", AsyncMock(return_value=(True, 60))
-            )
+            exhausted = AsyncMock(return_value=(True, 60, True))
+            patch.setattr(RateLimitMiddleware, "_reserve_counted", exhausted)
             response = await invoke_action(action_runtime, surface, "early-refusal")
+            exhausted.assert_awaited_once()
+            assert ":client:" in exhausted.await_args.args[0]
             assert response.status_code == 429
             assert response.headers["Retry-After"] == "60"
         else:

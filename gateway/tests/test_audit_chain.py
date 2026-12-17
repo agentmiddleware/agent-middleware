@@ -5,13 +5,14 @@ from datetime import timedelta, timezone
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from app.core.time import utc_now
 from app.db.database import get_session_factory
 from app.db.models import AuditChainHeadModel, ControlPlaneAuditEventModel
 from app.main import app
 from app.services.audit_chain import (
+    AuditChainAnchor,
     AuditEventConflictError,
     audit_payload,
     verify_audit_chain,
@@ -713,3 +714,87 @@ async def test_windowed_verify_of_valid_chain_is_valid(client, clean_database):
     assert tampered.valid is False
     assert tampered.reason == "audit_chain_hash_mismatch"
     assert tampered.broken_event_id == rows[1].event_id
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("erase_all", [False, True])
+async def test_trusted_anchor_detects_coherent_rollback(
+    client, clean_database, erase_all
+):
+    wallet = (await provision_agent_wallet(client))["agent_wallet_id"]
+    first = await record_audit_event(event="trust.first", wallet_id=wallet)
+    second = await record_audit_event(event="trust.second", wallet_id=wallet)
+    assert first.chain_hash and second.chain_hash
+    trusted = AuditChainAnchor(wallet, 2, second.chain_hash)
+    page = await verify_audit_chain(wallet_id=wallet, trusted_anchor=trusted, limit=1)
+    assert page.valid and not page.complete and page.checked_events == 1
+
+    async with get_session_factory()() as session:
+        head = await session.get(AuditChainHeadModel, wallet)
+        assert head is not None
+        if erase_all:
+            await session.execute(
+                delete(ControlPlaneAuditEventModel).where(
+                    ControlPlaneAuditEventModel.wallet_id == wallet
+                )
+            )
+            await session.delete(head)
+        else:
+            await session.execute(
+                delete(ControlPlaneAuditEventModel).where(
+                    ControlPlaneAuditEventModel.event_id == second.event_id
+                )
+            )
+            head.last_seq = 1
+            head.last_chain_hash = first.chain_hash
+        await session.commit()
+
+    local = await verify_audit_chain(wallet_id=wallet)
+    assert local.valid and local.complete
+    checked = await verify_audit_chain(wallet_id=wallet, trusted_anchor=trusted)
+    assert not checked.valid and not checked.complete
+    assert checked.reason == "audit_anchor_missing"
+    if not erase_all:
+        resumed = await verify_audit_chain(
+            wallet_id=wallet,
+            trusted_anchor=trusted,
+            after_seq=page.next_after_seq,
+            after_event_id=page.next_after_event_id,
+        )
+        assert not resumed.valid and resumed.reason == "audit_anchor_missing"
+
+
+@pytest.mark.anyio
+async def test_trusted_anchor_requires_matching_wallet_sequence_and_hash(
+    client,
+    clean_database,
+):
+    wallet = (await provision_agent_wallet(client))["agent_wallet_id"]
+    first = await record_audit_event(event="trust.first", wallet_id=wallet)
+    second = await record_audit_event(event="trust.second", wallet_id=wallet)
+    assert first.chain_hash and second.chain_hash
+    trusted = AuditChainAnchor(wallet, 1, first.chain_hash)
+    for other in (None, "", (await provision_agent_wallet(client))["agent_wallet_id"]):
+        with pytest.raises(ValueError, match="audit_anchor_wallet_mismatch"):
+            await verify_audit_chain(wallet_id=other, trusted_anchor=trusted)
+    with pytest.raises(ValueError, match="audit_anchor_requires_unfiltered_chain"):
+        await verify_audit_chain(
+            wallet_id=wallet, trusted_anchor=trusted, created_after=utc_now()
+        )
+    for seq, digest in ((True, first.chain_hash), (-1, first.chain_hash), (0, None)):
+        with pytest.raises(ValueError, match="invalid_audit_anchor"):
+            AuditChainAnchor(wallet, seq, digest)
+
+    for seq, digest in ((2, first.chain_hash), (1, second.chain_hash)):
+        wrong = AuditChainAnchor(wallet, seq, digest)
+        result = await verify_audit_chain(wallet_id=wallet, trusted_anchor=wrong)
+        assert not result.valid and result.reason == "audit_anchor_missing"
+    page = await verify_audit_chain(wallet_id=wallet, trusted_anchor=trusted, limit=1)
+    assert page.valid and not page.complete
+    resumed = await verify_audit_chain(
+        wallet_id=wallet,
+        trusted_anchor=trusted,
+        after_seq=page.next_after_seq,
+        after_event_id=page.next_after_event_id,
+    )
+    assert resumed.valid and resumed.complete and resumed.checked_events == 1

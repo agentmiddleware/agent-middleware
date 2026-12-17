@@ -114,7 +114,14 @@ ends inconclusive polling with `operator_review`. Later trusted evidence can
 still resolve the case. Missing evidence never proves non-delivery.
 
 The worker prioritizes expired cases, then takes the oldest due checks
-across new dispatches and retries. If the gateway cannot authenticate a
+across new dispatches and retries. Each sweep checks at most 100 rows by
+default with up to four concurrent probes. It starts checks for 18 seconds,
+reserving another 12 seconds for the final provider reads. Individual reads
+stop after 12 seconds or when the receipt reaches 24 hours, whichever comes
+first. Database and signing work can add time. Unstarted checks stay due and
+unleased for the next sweep. The worker waits one minute between sweeps.
+
+If the gateway cannot authenticate a
 receipt, binding or prior revision, it flags the attempt for operator
 review without signing a new outcome. Check key history and record integrity
 before investigating the provider effect.

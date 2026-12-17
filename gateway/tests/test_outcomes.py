@@ -629,3 +629,115 @@ async def test_other_key_on_same_wallet_cannot_access_outcome(case, client):
     ).status_code == 200
     assert (await client.get(case["get"], headers=other)).status_code == 403
     assert (await client.get(case["get"], headers=BOOTSTRAP_HEADERS)).status_code == 200
+
+
+@pytest.mark.anyio
+async def test_stalled_provider_cannot_extend_observation_window(
+    case, client, monkeypatch
+):
+    deadline = case["row"].receipt.created_at + outcomes.OBSERVATION_WINDOW
+    now = deadline - timedelta(milliseconds=50)
+    monkeypatch.setattr(outcomes, "utc_now", lambda: now)
+    cancelled = asyncio.Event()
+
+    async def stalled(**kwargs):
+        nonlocal now
+        try:
+            await asyncio.Event().wait()
+        finally:
+            now = deadline
+            cancelled.set()
+
+    monkeypatch.setattr(adapters, "read_back", stalled)
+    async with asyncio.timeout(5):
+        assert await outcomes.reconcile_outcomes() == 1
+    assert cancelled.is_set()
+    attempt = await _attempt(case)
+    assert attempt.reconcile_status == "operator_review"
+    assert attempt.reconcile_lease_owner is None
+    assert await outcomes.reconcile_outcomes() == 0
+    late = await client.post(
+        case["post"], headers=case["headers"], json=_provider_evidence(case)
+    )
+    assert late.json()["outcome"] == "confirmed_success"
+
+
+@pytest.mark.anyio
+async def test_sweep_bounds_workers_and_leaves_unstarted_checks_due(
+    case, client, monkeypatch
+):
+    # Both first reads must overlap. Once the sweep spends its budget, the
+    # third dispatch must stay eligible with no lease and no signed probe.
+    started = set()
+    both = asyncio.Event()
+    release = asyncio.Event()
+    elapsed = 0
+    monkeypatch.setattr(outcomes, "_PROBE_WORKERS", 2)
+    monkeypatch.setattr(outcomes, "monotonic", lambda: elapsed)
+
+    async def stalled(*, invocation_id, **kwargs):
+        started.add(invocation_id)
+        if len(started) == 2:
+            both.set()
+        await release.wait()
+
+    monkeypatch.setattr(adapters, "read_back", stalled)
+    async with (
+        _dispatch(client, monkeypatch) as second,
+        _dispatch(client, monkeypatch) as third,
+        asyncio.timeout(10),
+        asyncio.TaskGroup() as tasks,
+    ):
+        sweep = tasks.create_task(outcomes.reconcile_outcomes())
+        await both.wait()
+        assert started == {x["evidence"]["invocation_id"] for x in (case, second)}
+        elapsed += outcomes._SWEEP_SECONDS
+        release.set()
+        assert await sweep == 2
+        waiting = await _attempt(third)
+        assert waiting.reconcile_probe_count == 0
+        assert waiting.reconcile_lease_owner is None
+        assert await outcomes.reconcile_outcomes() == 1
+        assert (await _attempt(third)).reconcile_probe_count == 1
+        assert len(started) == 3
+
+
+@pytest.mark.anyio
+async def test_cancelling_a_sweep_drains_readers_and_respects_leases(
+    case, client, monkeypatch
+):
+    active = set()
+    ready = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def stall(*, invocation_id, **kwargs):
+        active.add(invocation_id)
+        if len(active) == 2:
+            ready.set()
+        try:
+            await resume.wait()
+        finally:
+            active.remove(invocation_id)
+
+    monkeypatch.setattr(adapters, "read_back", stall)
+    async with _dispatch(client, monkeypatch) as other, asyncio.timeout(10):
+        async with asyncio.TaskGroup() as tasks:
+            sweep = tasks.create_task(outcomes.reconcile_outcomes())
+            await ready.wait()
+            sweep.cancel()
+        assert sweep.cancelled()
+        assert not active
+        for dispatch in (case, other):
+            attempt = await _attempt(dispatch)
+            assert attempt.reconcile_probe_count == 0
+            assert attempt.reconcile_lease_owner is not None
+        assert await outcomes.reconcile_outcomes() == 0
+        resume.set()
+        monkeypatch.setattr(
+            outcomes, "utc_now", lambda: utc_now() + timedelta(minutes=2)
+        )
+        assert await outcomes.reconcile_outcomes() == 2
+        for dispatch in (case, other):
+            attempt = await _attempt(dispatch)
+            assert attempt.reconcile_probe_count == 1
+            assert attempt.reconcile_lease_owner is None

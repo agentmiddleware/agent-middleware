@@ -133,6 +133,33 @@ and personal content out of identifiers and references. Provider credentials
 stay with the observer. Disabling the pilot stops the worker and closes
 the outcome endpoints while preserving recorded evidence.
 
+## Choose the receipt API
+
+For new integrations tracking a permit's intended effect, use
+`GET /v1/receipts/{receipt_id}/outcome`. The contract and operation must be
+bound when the permit is issued. Both apparent successes and uncertain
+dispatches can have signed outcome revisions. Each receipt has its own
+sequence starting at one.
+
+Older verifiers can keep reading the separate
+[resolution chain](../../spec/resolution-v0.1.md). A
+`GET /v1/receipts/{receipt_id}/resolution` record applies only to an original
+`delivery_uncertain` receipt. It states `confirmed_success` or
+`confirmed_not_delivered`. Its sequence is the position in that wallet's
+chain, retrieved with `GET /v1/receipts/resolutions/wallet/{wallet_id}`.
+
+Writing an outcome never creates a resolution. Reading a resolution never
+substitutes for checking the pilot evidence. A `resolution_not_found` response
+can accompany a confirmed outcome. Likewise an `outcome_not_found` response
+can accompany a signed resolution. A missing record is no basis to replay an
+action or issue a refund.
+
+When migrating clients, retain the original receipt and each signed record
+under its own version. Verify each format separately and flag conflicting
+statements for review. Keep resolution readers available to historical
+clients. Before retiring either read path, inventory deployed consumers and
+check that they can still verify their historical records offline.
+
 ## Read dispatch alerts
 
 The upstream health field `dispatch_metrics.state_counts.delivery_uncertain`

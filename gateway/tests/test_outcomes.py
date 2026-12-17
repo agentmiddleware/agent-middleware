@@ -741,3 +741,49 @@ async def test_cancelling_a_sweep_drains_readers_and_respects_leases(
             attempt = await _attempt(dispatch)
             assert attempt.reconcile_probe_count == 1
             assert attempt.reconcile_lease_owner is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("case", ["delivery_uncertain"], indirect=True)
+@pytest.mark.parametrize("resolution_first", [False, True])
+async def test_resolution_and_outcome_are_distinct_signed_records(
+    case, client, monkeypatch, resolution_first
+):
+    from app.services.receipt_resolutions import append_resolution
+    from b2a_sdk.resolution_verifier import verify_resolution
+
+    receipt_id = case["row"].receipt.receipt_id
+    resolution_path = f"/v1/receipts/{receipt_id}/resolution"
+    outcome_path = case["get"]
+    headers = case["headers"]
+
+    if resolution_first:
+        await append_resolution(receipt_id, "confirmed_success")
+        missing = await client.get(outcome_path, headers=headers)
+        assert missing.status_code == 404
+        assert missing.json()["detail"] == "outcome_not_found"
+
+    evidence = await client.post(
+        case["post"], headers=headers, json=_provider_evidence(case)
+    )
+    assert evidence.status_code == 200, evidence.text
+    if not resolution_first:
+        missing = await client.get(resolution_path, headers=headers)
+        assert missing.status_code == 404
+        assert missing.json()["detail"] == "resolution_not_found"
+        await append_resolution(receipt_id, "confirmed_success")
+
+    outcome = (await client.get(outcome_path, headers=headers)).json()
+    resolution = (await client.get(resolution_path, headers=headers)).json()
+    assert outcome == evidence.json()
+    assert outcome["version"] == "outcome-v1"
+    assert resolution["version"] == "resolution-v0.1"
+    key_id, key = get_signing_key_service().offline_key_identity()
+    keys = {key_id: base64.b64decode(key)}
+    assert verify_outcome(outcome, case["portable"], keys).ok
+    assert verify_resolution(resolution, case["portable"], keys).ok
+
+    with monkeypatch.context() as patch:
+        patch.setattr(get_settings(), "OUTCOMES_ENABLED", False)
+        assert (await client.get(outcome_path, headers=headers)).status_code == 404
+        assert (await client.get(resolution_path, headers=headers)).json() == resolution

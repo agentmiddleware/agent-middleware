@@ -942,8 +942,8 @@ def render_site(output: Path, environment: dict[str, str]) -> None:
     markup_replacements[PROOF_RECEIPT_ISSUED_TOKEN] = issued_date
     text_replacements[PROOF_RECEIPT_ISSUED_TOKEN] = issued_date
     text_replacements["@@REQUEST_KEYS@@"] = (
-        SITE_ROOT / "partials/request-keys.txt"
-    ).read_text(encoding="utf-8").strip()
+        (SITE_ROOT / "partials/request-keys.txt").read_text(encoding="utf-8").strip()
+    )
     markup_replacements.update(proof_fields)
     _require_declared_fonts()
     partials = {

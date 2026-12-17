@@ -548,12 +548,16 @@ jobs:
           DATABASE_URL: postgresql+asyncpg://sellers@127.0.0.1:55439/amw_pg_concurrency
           RUN_POSTGRES_CONCURRENCY_TESTS: "1"
         run: |
+          # The pilot metrics fixtures and tests share the asyncpg pool's loop.
           uv run --no-sync pytest -q -rs --timeout 300 \
+            -o asyncio_default_fixture_loop_scope=session \
+            -o asyncio_default_test_loop_scope=session \
             tests/test_permit_postgres_concurrency.py \
             tests/test_receipt_resolutions.py::test_postgres_parallel_wallet_appends_preserve_one_chain \
             tests/test_intent_binding.py::test_postgres_competing_intents_serialize_independent_grants \
             tests/test_intent_restart.py \
-            tests/test_duplicate_guard_postgres_concurrency.py 2>&1 | tee "$GITHUB_WORKSPACE/proof-logs-concurrency.txt"
+            tests/test_duplicate_guard_postgres_concurrency.py \
+            tests/test_pilot_metrics.py 2>&1 | tee "$GITHUB_WORKSPACE/proof-logs-concurrency.txt"
           test "${PIPESTATUS[0]}" -eq 0
       - name: Run action accounting proofs
         env:

@@ -71,6 +71,11 @@ class _Flag:
 _SHUTTING_DOWN = _Flag()
 # One shared kill pass per cancellation, so a signal does not trigger two passes.
 _KILL_PASS_STARTED = _Flag()
+# Watcher started at install time; the signal handler only writes the wakeup pipe.
+_WATCHER: threading.Thread | None = None
+_WAKEUP_R: int | None = None
+_WAKEUP_W: int | None = None
+_PREVIOUS_HANDLERS: dict[int, Any] = {}
 
 # Sandbox slots enforce --concurrency. A sandbox whose kill failed keeps its
 # slot (it may still be running), so queued scenarios cannot exceed the cap.
@@ -197,6 +202,9 @@ class LabLayout:
 
 def die(message: str, code: int = 2) -> None:
     sys.stderr.write(f"{message}\n")
+    # Unblock the non-daemon signal watcher before exiting. atexit cannot do
+    # this: CPython joins non-daemon threads before running atexit hooks.
+    _stop_shutdown_watcher()
     raise SystemExit(code)
 
 
@@ -317,18 +325,50 @@ def _tar_filter(tarinfo: tarfile.TarInfo) -> tarfile.TarInfo | None:
     return tarinfo
 
 
+def _lexical_repo_relative(repo_root: Path, path: Path) -> str | None:
+    """Repo-relative path without following symlinks."""
+    root = repo_root.resolve()
+    abs_path = path if path.is_absolute() else root / path
+    try:
+        return abs_path.relative_to(root).as_posix()
+    except ValueError:
+        return None
+
+
+def _pack_path_traverses_symlink(repo_root: Path, path: Path) -> bool:
+    """True when path or any component under repo_root is a symlink.
+
+    Pack paths must be regular committed directories or files. A symlink pack
+    path (or one that reaches its target through a symlink) can make
+    path.resolve() archive a different tree, then rename members under the
+    original pack name and bypass the sensitive-name filter.
+    """
+    root = repo_root.resolve()
+    abs_path = path if path.is_absolute() else root / path
+    try:
+        parts = abs_path.relative_to(root).parts
+    except ValueError:
+        return True
+    cursor = root
+    for part in parts:
+        cursor = cursor / part
+        if cursor.is_symlink():
+            return True
+    return False
+
+
 def _committed_files(
     repo_root: Path, path: Path
 ) -> list[tuple[str, int, bytes]] | None:
     """(repo relative path, mode, content) of files committed at HEAD under path.
 
     Reads blobs from the HEAD commit, never from the working tree or index, so
-    local edits and staged changes are never uploaded. Returns None when git is
-    unavailable or the directory is not a git checkout.
+    local edits and staged changes are never uploaded. Uses the lexical pack
+    path (no symlink follow). Returns None when git is unavailable or the
+    directory is not a git checkout.
     """
-    try:
-        rel = path.resolve().relative_to(repo_root.resolve()).as_posix()
-    except ValueError:
+    rel = _lexical_repo_relative(repo_root, path)
+    if rel is None:
         return None
     spec = "HEAD" if rel in ("", ".") else f"HEAD:{rel}"
     try:
@@ -362,11 +402,19 @@ def build_payload_tarball(layout: LabLayout) -> bytes:
 
     Local edits, staged changes and untracked local files such as scratch
     notes, credentials or databases are never uploaded; the name and suffix
-    filter applies on top.
+    filter applies on top. Pack paths must not be symlinks or resolve through
+    one. Sensitive filters apply to the committed git path before renaming.
     """
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
         for path in layout.pack_paths:
+            if _pack_path_traverses_symlink(layout.repo_root, path):
+                die(
+                    "Refusing to pack "
+                    f"{path}: pack path or a path component is a symlink "
+                    "(or resolves through one). Upload only regular committed "
+                    "directories and files."
+                )
             if not path.exists():
                 continue
             if layout.style == "monorepo":
@@ -387,14 +435,14 @@ def build_payload_tarball(layout: LabLayout) -> bytes:
                     f"sandbox payload from an unverified directory walk ({path}). "
                     "Run from a git checkout with git installed."
                 )
+            pack_prefix = _lexical_repo_relative(layout.repo_root, path)
             for repo_rel, mode, content in sorted(committed, key=lambda item: item[0]):
+                # Filter the committed git path before renaming into the member.
+                if _is_sensitive_payload_path(repo_rel):
+                    continue
                 inner = repo_rel
                 if path.is_dir():
-                    prefix = (
-                        path.resolve()
-                        .relative_to(layout.repo_root.resolve())
-                        .as_posix()
-                    )
+                    prefix = pack_prefix or ""
                     if prefix not in ("", "."):
                         inner = repo_rel[len(prefix) + 1 :]
                     member = f"{arcname}/{inner}"
@@ -558,6 +606,55 @@ def _command_result(
     return status, matches, verdict, None
 
 
+def _local_command(
+    command: list[str], *, cwd: Path, timeout: int
+) -> subprocess.CompletedProcess[str]:
+    """Bound both the uv wrapper and its scenario, including shutdown races."""
+    if _SHUTTING_DOWN.is_set():
+        raise InterruptedError("cancelled before local command")
+    deadline = time.monotonic() + timeout
+    partial_stdout = None
+    partial_stderr = None
+    with subprocess.Popen(
+        command,
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={**os.environ, "FORCE_COLOR": "0"},
+        start_new_session=os.name == "posix",
+    ) as process:
+        try:
+            while not _SHUTTING_DOWN.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(
+                        command, timeout, output=partial_stdout, stderr=partial_stderr
+                    )
+                try:
+                    stdout, stderr = process.communicate(timeout=min(0.2, remaining))
+                except subprocess.TimeoutExpired as exc:
+                    # communicate returns cumulative output on each poll.
+                    # A descendant may keep a pipe open, so never drain unboundedly.
+                    partial_stdout = exc.stdout
+                    partial_stderr = exc.stderr
+                    continue
+                return subprocess.CompletedProcess(
+                    command, process.returncode, stdout, stderr
+                )
+            raise InterruptedError("cancelled during local command")
+        except BaseException:
+            # An exited wrapper can still have children holding both pipes.
+            # Reap the wrapper after signalling the entire private group.
+            with contextlib.suppress(ProcessLookupError):
+                if os.name == "posix":
+                    os.killpg(process.pid, signal.SIGKILL)
+                else:
+                    process.kill()
+            process.wait()
+            raise
+
+
 def run_local(
     layout: LabLayout,
     scenario: Scenario,
@@ -566,18 +663,25 @@ def run_local(
     started = time.monotonic()
     cmd = failure_lab_command(layout, scenario.test_id)
     try:
-        completed = subprocess.run(
-            cmd,
-            cwd=layout.work_dir,
-            capture_output=True,
-            text=True,
-            timeout=command_timeout_s,
-            check=False,
-            env={**os.environ, "FORCE_COLOR": "0"},
+        completed = _local_command(cmd, cwd=layout.work_dir, timeout=command_timeout_s)
+    except InterruptedError as exc:
+        return ScenarioResult(
+            test_id=scenario.test_id,
+            title=scenario.title,
+            tier=scenario.tier,
+            status="ERROR",
+            exit_code=None,
+            duration_s=time.monotonic() - started,
+            error=str(exc),
         )
     except subprocess.TimeoutExpired as exc:
         duration = time.monotonic() - started
-        excerpt = (exc.stdout or "")[-2000:] if isinstance(exc.stdout, str) else ""
+        # TimeoutExpired can contain bytes even with text=True, including
+        # an incomplete character at the point where the command stopped.
+        output = exc.stdout or ""
+        if isinstance(output, bytes):
+            output = output[-8000:].decode("utf-8", errors="replace")
+        excerpt = output[-2000:]
         return ScenarioResult(
             test_id=scenario.test_id,
             title=scenario.title,
@@ -675,18 +779,63 @@ def _unregister_live_sandbox(sandbox: Any) -> None:
         _LIVE_SANDBOXES.discard(sandbox)
 
 
-def _begin_shutdown() -> None:
-    """Stop new sandbox creates and start one kill pass (idempotent, lock-free).
+def _request_shutdown() -> None:
+    """Mark shutting down and wake the watcher. Async-signal-safe.
 
-    Safe to call from a signal handler, including a second signal: it takes no
-    lock, and the kill pass runs in a non-daemon thread that the interpreter
-    joins at exit, so a repeated signal cannot interrupt or deadlock it.
+    Takes no locks and starts no threads. Safe from a signal handler, including
+    a second SIGTERM/SIGINT while the first handler is still running.
     """
+    _SHUTTING_DOWN.set()
+    write_fd = _WAKEUP_W
+    if write_fd is None:
+        return
+    with contextlib.suppress(BlockingIOError, InterruptedError, OSError):
+        os.write(write_fd, b"\0")
+
+
+def _begin_shutdown() -> None:
+    """Stop new sandbox creates; the startup watcher runs the kill pass."""
+    _request_shutdown()
+
+
+def _shutdown_watcher() -> None:
+    """Wait for a shutdown notification, then run the kill pass once and exit."""
+    read_fd = _WAKEUP_R
+    if read_fd is None:
+        return
+    try:
+        if not os.read(read_fd, 256):
+            return
+    finally:
+        os.close(read_fd)
     _SHUTTING_DOWN.set()
     if _KILL_PASS_STARTED.is_set():
         return
     _KILL_PASS_STARTED.set()
-    threading.Thread(target=_kill_live_sandboxes, name="e2b-kill-pass").start()
+    _kill_live_sandboxes()
+
+
+def _stop_shutdown_watcher() -> None:
+    """Unblock the watcher so process exit is not stuck joining it.
+
+    Closing the write end yields EOF on the reader's os.read. Safe to call more
+    than once (main finally, die(), and tests). Do not rely on atexit: CPython
+    joins non-daemon threads before atexit hooks run.
+    """
+    global _WAKEUP_W, _WATCHER
+    write_fd = _WAKEUP_W
+    _WAKEUP_W = None
+    if write_fd is not None:
+        with contextlib.suppress(OSError):
+            os.close(write_fd)
+    if _WATCHER is not None:
+        # Startup itself can be interrupted before Thread.start succeeds.
+        if _WATCHER.ident is not None:
+            _WATCHER.join()
+        _WATCHER = None
+    for sig, handler in _PREVIOUS_HANDLERS.items():
+        signal.signal(sig, handler)
+    _PREVIOUS_HANDLERS.clear()
 
 
 def _init_slots(concurrency: int) -> None:
@@ -774,17 +923,43 @@ def _kill_live_sandboxes(deadline_s: float = 25.0) -> None:
 
 
 def _install_signal_handlers() -> None:
-    """Best-effort cleanup when CI cancels the job (SIGTERM) or the user hits Ctrl-C."""
+    """Best-effort cleanup when CI cancels the job (SIGTERM) or the user hits Ctrl-C.
+
+    Starts a watcher thread once at install time. The signal handler only sets a
+    flag and writes the wakeup pipe (async-signal-safe); it never starts threads
+    or takes locks, which avoids a race where a second signal sees the kill-pass
+    flag set before any cleanup thread has started, and avoids Py3.12 deadlocks
+    when a signal arrives during interpreter shutdown while a lock is held.
+    """
+    global _WAKEUP_R, _WAKEUP_W, _WATCHER
+    if _WATCHER is None:
+        _WAKEUP_R, _WAKEUP_W = os.pipe()
+        os.set_blocking(_WAKEUP_W, False)
+        # Only the installed handlers notify this pipe. Using set_wakeup_fd
+        # here would also trigger shutdown on unrelated handled signals.
+        _WATCHER = threading.Thread(
+            target=_shutdown_watcher,
+            name="e2b-signal-watcher",
+            daemon=False,
+        )
+        try:
+            _WATCHER.start()
+        except RuntimeError:
+            # A rejected thread start leaves no reader to close this descriptor.
+            os.close(_WAKEUP_R)
+            raise
 
     def _handler(signum: int, _frame: Any) -> None:
-        # No locks here: a second signal just raises again while the single
-        # kill pass keeps running in its own thread.
-        _begin_shutdown()
-        raise SystemExit(128 + signum)
+        # Async-signal-safe only: flag + non-blocking pipe write. No locks,
+        # no Thread.start. The watcher started above runs the kill pass.
+        repeated = _SHUTTING_DOWN.is_set()
+        _request_shutdown()
+        if not repeated:
+            raise SystemExit(128 + signum)
 
     for sig in (signal.SIGTERM, signal.SIGINT):
         with contextlib.suppress(ValueError, OSError):
-            signal.signal(sig, _handler)
+            _PREVIOUS_HANDLERS[sig] = signal.signal(sig, _handler)
 
 
 def run_in_e2b(
@@ -822,7 +997,8 @@ def run_in_e2b(
                 ),
             )
         # If create raises, E2B may still have provisioned a sandbox whose
-        # handle never reached us, so the outcome is unknown.
+        # handle never reached us, so the outcome is unknown unless the error
+        # is a refusal that cannot leave a sandbox behind.
         create_outcome_unknown = True
         create_kwargs: dict[str, Any] = {
             "api_key": api_key,
@@ -830,7 +1006,11 @@ def run_in_e2b(
         }
         if sandbox_template:
             create_kwargs["template"] = sandbox_template
-        sandbox = Sandbox.create(**create_kwargs)
+        try:
+            sandbox = Sandbox.create(**create_kwargs)
+        except Exception as exc:
+            create_outcome_unknown = not _create_was_refused(exc)
+            raise
         create_outcome_unknown = False
         _register_live_sandbox(sandbox)
         if _SHUTTING_DOWN.is_set():
@@ -948,6 +1128,30 @@ def run_in_e2b(
             killed = False
         if slot_held:
             _release_slot(killed=killed)
+
+
+def _create_was_refused(exc: BaseException) -> bool:
+    """True only when a Sandbox.create error proves no sandbox was created.
+
+    The SDK raises its authentication and invalid argument errors before it
+    asks for a sandbox, or when the create request itself is answered 401.
+    Every other error keeps the slot, including a create request answered
+    with another client error status: the SDK retries a create after 429,
+    502, 503 and 504, so a later refusal can follow an attempt that did
+    start a sandbox. Timeouts, connection resets, rate limits, server errors
+    and unknown types may also hide a sandbox that did start.
+    """
+    import e2b
+
+    refused_types = tuple(
+        cls
+        for cls in (
+            getattr(e2b, "AuthenticationException", None),
+            getattr(e2b, "InvalidArgumentException", None),
+        )
+        if isinstance(cls, type)
+    )
+    return bool(refused_types) and isinstance(exc, refused_types)
 
 
 def shlex_quote(value: str) -> str:
@@ -1095,7 +1299,9 @@ def _run_pool(
             future.cancel()
         raise
     finally:
-        pool.shutdown(wait=False, cancel_futures=True)
+        # Keep our cancellation handlers installed until the running workers
+        # have reaped their children. A second signal must not abort cleanup.
+        pool.shutdown(wait=True, cancel_futures=True)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1103,7 +1309,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.concurrency < 1:
         die("--concurrency must be at least 1")
     min_sandbox_timeout = ((2 + OOM_COMMAND_RETRIES) * args.command_timeout) + 60
-    if not args.dry_run and args.sandbox_timeout < min_sandbox_timeout:
+    # Listing never creates a sandbox, so its lifetime does not matter there.
+    needs_sandbox = not (args.dry_run or args.list)
+    if needs_sandbox and args.sandbox_timeout < min_sandbox_timeout:
         die(
             "--sandbox-timeout must cover setup, the scenario command, and one "
             "OOM retry "
@@ -1126,6 +1334,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{scenario.test_id:<6}{scenario.tier:<7}{scenario.title}")
         print(f"\n{len(scenarios)} scenario(s)")
         return 0
+
+    if args.command_timeout < 1:
+        die("--command-timeout must be at least 1")
 
     if args.dry_run:
         # Match the documented dry-run contract: do not read E2B_API_KEY.
@@ -1153,83 +1364,86 @@ def main(argv: list[str] | None = None) -> int:
                 code=2,
             )
 
-    _install_signal_handlers()
+    try:
+        _install_signal_handlers()
+        # Never put the key into argv, files, or logs. Threads only receive a local.
+        results: list[ScenarioResult] = []
+        lock = threading.Lock()
 
-    # Never put the key into argv, files, or logs. Threads only receive a local.
-    results: list[ScenarioResult] = []
-    lock = threading.Lock()
-
-    if args.dry_run:
-        print(
-            f"Dry run: {len(scenarios)} scenario(s), concurrency={args.concurrency}, "
-            f"layout={layout.style}",
-            flush=True,
-        )
-
-        def _local(scenario: Scenario) -> ScenarioResult:
-            print(f"  start {scenario.test_id} {scenario.title}", flush=True)
-            result = run_local(layout, scenario, args.command_timeout)
+        if args.dry_run:
             print(
-                f"  done  {scenario.test_id} runner={result.status} ({result.duration_s:.1f}s)",
+                f"Dry run: {len(scenarios)} scenario(s), concurrency={args.concurrency}, "
+                f"layout={layout.style}",
                 flush=True,
             )
-            return result
 
-        _init_slots(args.concurrency)
-        _run_pool(
-            _local,
-            scenarios,
-            concurrency=args.concurrency,
-            results=results,
-            lock=lock,
-        )
-    else:
-        template_note = (
-            f", template={args.sandbox_template}" if args.sandbox_template else ""
-        )
-        print(
-            f"E2B run: {len(scenarios)} sandbox(es), concurrency={args.concurrency}, "
-            f"layout={layout.style}{template_note}",
-            flush=True,
-        )
-        payload = build_payload_tarball(layout)
-        print(f"  payload bytes={len(payload)}", flush=True)
+            def _local(scenario: Scenario) -> ScenarioResult:
+                print(f"  start {scenario.test_id} {scenario.title}", flush=True)
+                result = run_local(layout, scenario, args.command_timeout)
+                print(
+                    f"  done  {scenario.test_id} runner={result.status} ({result.duration_s:.1f}s)",
+                    flush=True,
+                )
+                return result
 
-        def _remote(scenario: Scenario) -> ScenarioResult:
-            print(f"  start {scenario.test_id} {scenario.title}", flush=True)
-            result = run_in_e2b(
-                layout,
-                scenario,
-                payload,
-                sandbox_timeout_s=args.sandbox_timeout,
-                command_timeout_s=args.command_timeout,
-                api_key=api_key,
-                sandbox_template=args.sandbox_template,
+            _init_slots(args.concurrency)
+            _run_pool(
+                _local,
+                scenarios,
+                concurrency=args.concurrency,
+                results=results,
+                lock=lock,
+            )
+        else:
+            template_note = (
+                f", template={args.sandbox_template}" if args.sandbox_template else ""
             )
             print(
-                f"  done  {scenario.test_id} runner={result.status} ({result.duration_s:.1f}s)",
+                f"E2B run: {len(scenarios)} sandbox(es), concurrency={args.concurrency}, "
+                f"layout={layout.style}{template_note}",
                 flush=True,
             )
-            return result
+            payload = build_payload_tarball(layout)
+            print(f"  payload bytes={len(payload)}", flush=True)
 
-        _init_slots(args.concurrency)
-        _run_pool(
-            _remote,
-            scenarios,
-            concurrency=args.concurrency,
-            results=results,
-            lock=lock,
-        )
+            def _remote(scenario: Scenario) -> ScenarioResult:
+                print(f"  start {scenario.test_id} {scenario.title}", flush=True)
+                result = run_in_e2b(
+                    layout,
+                    scenario,
+                    payload,
+                    sandbox_timeout_s=args.sandbox_timeout,
+                    command_timeout_s=args.command_timeout,
+                    api_key=api_key,
+                    sandbox_template=args.sandbox_template,
+                )
+                print(
+                    f"  done  {scenario.test_id} runner={result.status} ({result.duration_s:.1f}s)",
+                    flush=True,
+                )
+                return result
 
-    print_summary(results, dry_run=args.dry_run)
-    if _KILL_FAILURES:
-        sys.stderr.write(
-            "WARNING: could not confirm kill for sandbox(es): "
-            + ", ".join(_KILL_FAILURES)
-            + " (they expire at the sandbox lifetime)\n"
-        )
-        return 1
-    return 0 if all(r.status == "PASS" for r in results) else 1
+            _init_slots(args.concurrency)
+            _run_pool(
+                _remote,
+                scenarios,
+                concurrency=args.concurrency,
+                results=results,
+                lock=lock,
+            )
+
+        print_summary(results, dry_run=args.dry_run)
+        if _KILL_FAILURES:
+            sys.stderr.write(
+                "WARNING: could not confirm kill for sandbox(es): "
+                + ", ".join(_KILL_FAILURES)
+                + " (they expire at the sandbox lifetime)\n"
+            )
+            return 1
+        return 0 if all(r.status == "PASS" for r in results) else 1
+    finally:
+        # Unblock the non-daemon watcher on every exit path, including exceptions.
+        _stop_shutdown_watcher()
 
 
 if __name__ == "__main__":

@@ -23,7 +23,10 @@ chmod +x scripts/e2b/run_failure_tests
 ```
 
 Dry run uses the same scenario selection and summary table as the E2B path.
-It does not create sandboxes and does not read `E2B_API_KEY`.
+It does not create sandboxes and does not read `E2B_API_KEY`. On POSIX each local
+scenario runs in a separate process group. A command timeout, SIGTERM or
+Ctrl-C stops the wrapper and its descendants in that group. On other
+platforms the runner terminates the direct child only.
 
 ## Reading the results
 
@@ -71,7 +74,9 @@ The payload uploaded to each sandbox contains only files committed at HEAD, so
 untracked local files and local edits never leave the machine. The runner needs git and a git
 checkout, and exits 2 without one. On top of that, any path component that
 matches a secret, database or virtualenv pattern (`.env*` including
-`.env.example`, `*.pem`, `*.key`, `*.db`, `.venv*`, and similar) is excluded.
+`.env.example`, `*.pem`, `*.key`, `*.db`, `.venv*`, and similar) is excluded,
+filters apply to the committed git path before any rename into the tarball, and
+a pack path that is a symlink (or resolves through one) is refused.
 
 Useful flags:
 

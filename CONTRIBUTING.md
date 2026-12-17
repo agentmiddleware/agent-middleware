@@ -1,6 +1,6 @@
 # Contributing to AMW
 
-Thank you for helping improve AMW, Agent Middleware. AMW is a pre-revenue, open-core project maintained by Chris Sellers, GitHub user PetrefiedThunder. The hosted AMW service is proprietary and is not part of this repository.
+Thank you for helping improve AMW, Agent Middleware. AMW is an open-core project maintained by Chris Sellers, GitHub user PetrefiedThunder. The hosted AMW service is proprietary and is not part of this repository.
 
 ## Open-core licensing split
 

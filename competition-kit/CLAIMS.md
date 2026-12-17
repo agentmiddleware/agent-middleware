@@ -56,7 +56,7 @@ Each claim points at where it is stated or implemented in this repository.
   party audit result.
 - **Not a standard.** The formats in [spec/](../spec/) are drafts. AMW is not a
   standard and is not endorsed by any standards body.
-- **No customer or deployment claims.** AMW is pre-revenue Preview software.
+- **No customer or deployment claims.** AMW is Preview software.
 - **No metrics or benchmarks.** We publish no performance, adoption, cost
   savings, or reliability numbers. Do not cite any.
 - **No uptime promise.** No public uptime SLA, RTO, RPO, tenant isolation
@@ -69,9 +69,9 @@ Each claim points at where it is stated or implemented in this repository.
   ([gateway/app/core/config.py](../gateway/app/core/config.py)) and must stay
   false in production-like environments. Do not treat them as part of the
   default product.
-- **Not on PyPI.** The Python SDK package `amw-sdk` 0.5.0
-  (`sdk/python/pyproject.toml`) is not published yet:
-  TODO(T-01). Install from source.
+- **SDK distribution.** [amw-sdk 0.5.0](https://pypi.org/project/amw-sdk/0.5.0/)
+  is on PyPI. Use the repository checkout for this demo so the SDK,
+  gateway and examples come from the same revision.
 - **Demo key permit fields not shipped.** `permit_id`, a permit level
   `expires_at`, and `demo_tool` in the demo key response: TODO(T-00).
 - **Stripe test mode demo not built.** No results exist: TODO(T-03). See

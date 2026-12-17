@@ -164,6 +164,9 @@ async def test_doc_index_describes_the_caller_supplied_permit_path(
 
     assert 'params._meta["io.agentmiddleware/permit_id"]' in (service["transport_note"])
     assert "only when none is supplied" in service["transport_note"]
+    assert "demo tenant" in service["transport_note"]
+    assert "explicitly enabled" in service["transport_note"]
+    assert "Idempotency-Key" in service["transport_note"]
     # The legacy note must not sell itself as the way to present a permit.
     assert "instead of self-issuing" not in service["legacy_json_rpc_note"]
     assert "params.mcpContext.permit_id" in service["legacy_json_rpc_note"]
@@ -208,6 +211,17 @@ async def test_request_keys_guide_is_listed_and_served(client):
         "/docs/concepts/request-keys"
     ]["get"]
     assert "text/markdown" in operation["responses"]["200"]["content"]
+
+
+@pytest.mark.anyio
+async def test_discover_openapi_explains_conditional_auth(client):
+    paths = (await client.get("/openapi.json")).json()["paths"]
+    operation = paths["/v1/discover"]["get"]
+    assert {"200", "401", "403"} <= operation["responses"].keys()
+    assert "production-like" in operation["description"].lower()
+    assert "X-API-Key" in operation["description"]
+    assert "Authorization" in operation["description"]
+    assert "anonymous" in operation["description"]
 
 
 @pytest.mark.anyio

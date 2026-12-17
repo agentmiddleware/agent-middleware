@@ -51,7 +51,7 @@ from app.services.permits import (
     get_permit_service,
 )
 from app.services.signing_keys import canonical_json, sha256_hex
-from app.services.refund_reconciliation import UNSIGNED_RECEIPT_KEY
+from app.services.refund_ownership import UNSIGNED_RECEIPT_KEY
 
 logger = logging.getLogger(__name__)
 
@@ -80,7 +80,7 @@ DUPLICATE_GUARD_METRIC_SCOPES: dict[str, dict[str, Any]] = {
         "scope": "process_local",
         "durable": False,
         "reset_on": "process_restart",
-        "description": "Enforce-mode refusals counted by this API process only.",
+        "description": "Refusals in both enforcement modes counted by this API process only.",
     },
     "enforce_mode_denials_durable": {
         "scope": "durable",
@@ -205,6 +205,8 @@ async def find_blocking_duplicate(
     permit: PermitModel,
     public_tool_id: str,
     request_hash: str,
+    *,
+    pending_only: bool = False,
 ) -> McpDispatchAttemptModel | None:
     """Read the same candidate set for advisory preflight and atomic admission.
 
@@ -217,6 +219,13 @@ async def find_blocking_duplicate(
     if window is None:
         window = get_settings().MCP_UPSTREAM_DUPLICATE_WINDOW_SECONDS
     attempt = McpDispatchAttemptModel
+    # Filter before selecting the latest row. A later success cannot hide
+    # an older unresolved send after a policy change or rolling upgrade.
+    states = (
+        DISPATCH_ACTIVE_STATES | {"delivery_uncertain", "response_rejected"}
+        if pending_only
+        else DISPATCH_ACTIVE_STATES | DISPATCH_TERMINAL_STATES
+    )
     stmt = (
         select(attempt)
         .where(
@@ -224,7 +233,7 @@ async def find_blocking_duplicate(
             col(attempt.public_tool_id) == public_tool_id,
             col(attempt.request_hash) == request_hash,
             col(attempt.created_at) >= utc_now() - timedelta(seconds=window),
-            col(attempt.state).in_(DISPATCH_ACTIVE_STATES | DISPATCH_TERMINAL_STATES),
+            col(attempt.state).in_(states),
             or_(
                 col(attempt.state) != "returned_error",
                 col(attempt.dispatched_at).is_not(None),
@@ -487,6 +496,24 @@ def _matching_operation_debit(*, linked_by_entry_id: bool) -> ColumnElement[bool
     return cast(
         ColumnElement[bool],
         exists(select(cast(Any, LedgerEntryModel.entry_id)).where(*predicates)),
+    )
+
+
+def _dispatch_owns_checkpoint() -> ColumnElement[bool]:
+    """Exclude unsigned pending refunds before applying either sweep's limit.
+
+    Each alternative stands alone so that a NULL response keeps the attempt
+    listed. A signed refund can still need the budget-only sweep (#434).
+    """
+    return or_(
+        cast(Any, IdempotencyRecordModel.response_json).is_(None),
+        cast(Any, IdempotencyRecordModel.response_reference).is_not(None),
+        cast(Any, IdempotencyRecordModel.ledger_entry_id).is_(None),
+        not_(
+            cast(Any, IdempotencyRecordModel.response_json).contains(
+                f'"{UNSIGNED_RECEIPT_KEY}"', autoescape=True
+            )
+        ),
     )
 
 
@@ -944,9 +971,8 @@ class McpDispatchAttemptService:
                         return validation, None
 
                     # Cross-key duplicate detection: check for prior attempts with the
-                    # same (permit_id, public_tool_id, request_hash) that are still
-                    # active or succeeded. This catches new-key retries with identical
-                    # arguments.
+                    # same (permit_id, public_tool_id, request_hash). Filter
+                    # unresolved attempts under the permit lock before reserving.
                     settings = get_settings()
                     duplicate_mode = settings.MCP_UPSTREAM_DUPLICATE_GUARD
                     if (
@@ -954,7 +980,12 @@ class McpDispatchAttemptService:
                         and not permit.allow_identical_repeats
                     ):
                         blocking_prior = await find_blocking_duplicate(
-                            session, permit, public_tool_id, request_hash
+                            session,
+                            permit,
+                            public_tool_id,
+                            request_hash,
+                            pending_only=duplicate_mode
+                            == DuplicateGuardMode.PROTECT_PENDING,
                         )
                         if blocking_prior is not None:
                             msg = (
@@ -967,7 +998,7 @@ class McpDispatchAttemptService:
                             if duplicate_mode == DuplicateGuardMode.LOG:
                                 logger.warning(f"{msg} - allowing in observe mode")
                                 _duplicate_guard_metrics["log_mode_blocks"] += 1
-                            else:  # DuplicateGuardMode.ENFORCE
+                            else:  # Both enforcement modes use the same zero-debit denial.
                                 logger.info(msg)
                                 _duplicate_guard_metrics["enforce_mode_blocks"] += 1
                                 return (
@@ -2272,29 +2303,7 @@ class McpDispatchAttemptService:
                             ColumnElement[bool],
                             cast(Any, ReceiptModel.receipt_id).is_(None),
                         ),
-                        # A pending refund recorded without a receipt ID
-                        # (RefundReconciliationService.create_pending) is
-                        # owned by sign_unsigned_pending and the operator
-                        # retry, exactly as a signed failed_unrefunded receipt
-                        # is: compensating it here as well could refund money
-                        # that the unsigned item still lists as owed. Only a
-                        # charged record with no receipt reference can be such
-                        # an item, so no other attempt is left out, whatever
-                        # text its stored response contains. Each test stands
-                        # alone so that a NULL response_json keeps the attempt
-                        # listed.
-                        or_(
-                            cast(Any, IdempotencyRecordModel.response_json).is_(None),
-                            cast(Any, IdempotencyRecordModel.response_reference).is_not(
-                                None
-                            ),
-                            cast(Any, IdempotencyRecordModel.ledger_entry_id).is_(None),
-                            not_(
-                                cast(
-                                    Any, IdempotencyRecordModel.response_json
-                                ).contains(f'"{UNSIGNED_RECEIPT_KEY}"', autoescape=True)
-                            ),
-                        ),
+                        _dispatch_owns_checkpoint(),
                     )
                     .order_by(
                         cast(ColumnElement[Any], McpDispatchAttemptModel.updated_at)
@@ -2417,6 +2426,14 @@ class McpDispatchAttemptService:
                 (
                     await session.execute(
                         select(McpDispatchAttemptModel)
+                        .join(
+                            IdempotencyRecordModel,
+                            cast(
+                                ColumnElement[bool],
+                                IdempotencyRecordModel.record_id
+                                == McpDispatchAttemptModel.idempotency_record_id,
+                            ),
+                        )
                         .where(
                             cast(
                                 ColumnElement[bool],
@@ -2432,6 +2449,7 @@ class McpDispatchAttemptService:
                                 ColumnElement[bool],
                                 McpDispatchAttemptModel.updated_at < cutoff,
                             ),
+                            _dispatch_owns_checkpoint(),
                             _releasable_budget_reservation(),
                         )
                         .order_by(

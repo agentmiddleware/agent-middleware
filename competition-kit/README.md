@@ -16,8 +16,7 @@ From the [repository README](../README.md):
 The "at most once per request key" wording refers to gateway dispatch and
 debit. It is not exactly-once delivery. See [CLAIMS.md](CLAIMS.md).
 
-Status, also from the README: pre-revenue, pre-release, solo maintained. There
-are no paying customers or production deployments to point to.
+Status, also from the README: Preview, solo maintainer.
 
 ### Concepts
 
@@ -53,8 +52,9 @@ are no paying customers or production deployments to point to.
    and 4.
 5. **Read what we claim and do not claim (1 minute).** [CLAIMS.md](CLAIMS.md).
 
-Install path today is `git clone`. The Python SDK package `amw-sdk` 0.5.0
-(`sdk/python/pyproject.toml`) is not on PyPI yet: TODO(T-01).
+Use `git clone` for the demo so the gateway, SDK and examples match.
+[amw-sdk 0.5.0](https://pypi.org/project/amw-sdk/0.5.0/) is also available
+for standalone Python clients.
 
 ## Kit contents
 

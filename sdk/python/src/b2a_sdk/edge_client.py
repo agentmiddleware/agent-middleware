@@ -141,7 +141,10 @@ class B2AEdgeClient:
         else:
             from .client import AgentMiddlewareClient
 
-            key = AgentMiddlewareClient._validate_idempotency_key(idempotency_key)
+            key = AgentMiddlewareClient._validate_idempotency_key(
+                idempotency_key,
+                reject_padding=True,
+            )
         payload: dict[str, Any] = {
             "jsonrpc": "2.0",
             "method": "tools/call",

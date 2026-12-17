@@ -1,6 +1,7 @@
 """Offline contract checks. No socket or external account required."""
 
 import io
+import json
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -10,7 +11,18 @@ from unittest.mock import Mock, patch
 import uptime_probe as probe
 
 HEALTH = b'{"status":"healthy"}'
-READY = b'{"status":"healthy","runtime_degradation":{"degraded":false}}'
+DEPENDENCIES = b'{"status":"healthy","runtime_degradation":{"degraded":false}}'
+
+
+READY = json.dumps(
+    {
+        "status": "ready",
+        "checks": {
+            name: {"status": "up"}
+            for name in ("database", "signing_key", "state_store", "mqtt")
+        },
+    }
+).encode()
 
 
 def response(body, status=200, length=None):
@@ -37,9 +49,9 @@ class ProbeTest(unittest.TestCase):
                 )
         for body in (
             HEALTH,
-            READY.replace(b"false", b"true"),
-            READY.replace(b"false", b"0"),
-            READY.replace(b"false", b'"false"'),
+            DEPENDENCIES.replace(b"false", b"true"),
+            DEPENDENCIES.replace(b"false", b"0"),
+            DEPENDENCIES.replace(b"false", b'"false"'),
         ):
             with self.subTest(body=body):
                 self.assertNotEqual(
@@ -48,6 +60,53 @@ class ProbeTest(unittest.TestCase):
                     ),
                     "ok",
                 )
+
+    def test_readiness_contract(self):
+        def check(body):
+            return probe.check(Mock(return_value=response(body)), "/health/ready")
+
+        for mode in ("up", "not_configured", "not_used"):
+            body = json.loads(READY)
+            body["checks"]["mqtt"]["status"] = mode
+            self.assertEqual(check(json.dumps(body).encode()), "ok")
+        for invalid in (
+            HEALTH,
+            DEPENDENCIES,
+            b'{"status":"ready"}',
+            READY + READY,
+            READY.replace(b'"ready"', b'"not_ready"'),
+        ):
+            self.assertNotEqual(check(invalid), "ok")
+        for name in json.loads(READY)["checks"]:
+            for invalid_check in (None, [], {}, {"status": "down"}):
+                with self.subTest(name=name, invalid=invalid_check):
+                    body = json.loads(READY)
+                    body["checks"][name] = invalid_check
+                    self.assertEqual(
+                        check(json.dumps(body).encode()), f"{name}_not_ready"
+                    )
+
+    @patch.object(probe.time, "sleep")
+    def test_state_store_outage_fails_even_with_healthy_dependencies(self, sleep):
+        broken = json.loads(READY)
+        broken["checks"]["state_store"]["status"] = "down"
+        url = f"https://{probe.HOSTS[0]}/health/ready"
+
+        def fetch(target, timeout):
+            if target == url:
+                return response(json.dumps(broken).encode())
+            if target.endswith("/ready"):
+                return response(READY)
+            return response(
+                DEPENDENCIES if target.endswith("/dependencies") else HEALTH
+            )
+
+        with redirect_stdout(io.StringIO()) as log:
+            self.assertEqual(probe.probe(fetch), 1)
+        sleep.assert_called_once_with(20)
+        events = [json.loads(line) for line in log.getvalue().splitlines()]
+        self.assertEqual([e["url"] for e in events if e["attempt"] == 2], [url])
+        self.assertEqual(events[-1]["result"], "state_store_not_ready")
 
     def test_http_and_incomplete_transfer(self):
         self.assertIsNone(
@@ -70,8 +129,10 @@ class ProbeTest(unittest.TestCase):
             fetch = opener.return_value.open
             fetch.side_effect = [
                 response(b"private body", 503),
+                response(DEPENDENCIES),
                 response(READY),
                 response(HEALTH),
+                response(DEPENDENCIES),
                 response(READY),
                 response(HEALTH),
             ]
@@ -79,9 +140,9 @@ class ProbeTest(unittest.TestCase):
             self.assertEqual(probe.heartbeat_status(path), 0)
             sleep.assert_called_once_with(20)
             calls = fetch.call_args_list
-            self.assertEqual(len(calls), 5)
+            self.assertEqual(len(calls), 7)
             self.assertEqual(calls[0], calls[-1])
-            self.assertEqual(len({c.args[0] for c in calls}), 4)
+            self.assertEqual(len({c.args[0] for c in calls}), 6)
             self.assertNotIn("private body", log.getvalue())
             with patch.object(probe.time, "time", return_value=probe.time.time() + 700):
                 self.assertEqual(probe.heartbeat_status(path), 2)

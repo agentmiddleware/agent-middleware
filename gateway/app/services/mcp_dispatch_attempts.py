@@ -19,6 +19,7 @@ from sqlalchemy import and_, exists, func, not_, or_, select, update as sa_updat
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
+from sqlmodel import col
 
 from app.core.config import (
     DuplicateGuardMode,
@@ -408,7 +409,6 @@ async def find_blocking_duplicate(
     A prepared attempt can still run. An error returned before dispatch cannot
     block an older effectful attempt in the same window.
     """
-    from sqlmodel import col
 
     window = permit.repeat_window_seconds
     if window is None:
@@ -511,6 +511,9 @@ class DispatchAttemptMetrics:
     stale_active: int
     unfinalized_terminal: int
     terminal_idempotency_incomplete: int
+    releasable_budget: int
+    # Only completed replays with a receipt are missing from the other counts.
+    budget_only: int
 
     @property
     def reconciliation_backlog(self) -> int:
@@ -518,6 +521,7 @@ class DispatchAttemptMetrics:
             self.stale_active
             + self.unfinalized_terminal
             + self.terminal_idempotency_incomplete
+            + self.budget_only
         )
 
 
@@ -736,6 +740,17 @@ def _releasable_budget_reservation() -> ColumnElement[bool]:
             cast(Any, McpDispatchAttemptModel.debit_refunded_at).is_not(None),
             not_(holds_unrefunded_debit),
         ),
+    )
+
+
+def _pending_budget_release(cutoff: datetime) -> ColumnElement[bool]:
+    """Use the same eligibility rules for the worker and backlog counters."""
+    return and_(
+        col(McpDispatchAttemptModel.state) == "returned_error",
+        col(McpDispatchAttemptModel.budget_released_at).is_(None),
+        col(McpDispatchAttemptModel.updated_at) < cutoff,
+        _dispatch_owns_checkpoint(),
+        _releasable_budget_reservation(),
     )
 
 
@@ -2668,6 +2683,7 @@ class McpDispatchAttemptService:
         *,
         idle_seconds: int = 300,
         limit: int = 100,
+        after: tuple[datetime, str] | None = None,
     ) -> list[McpDispatchAttemptModel]:
         """Return releasable terminal attempts whose reservation is still held.
 
@@ -2701,50 +2717,28 @@ class McpDispatchAttemptService:
         if idle_seconds < 0 or not 1 <= limit <= 500:
             raise DispatchAttemptError("dispatch_reconciliation_query_invalid")
         cutoff = utc_now() - timedelta(seconds=idle_seconds)
-        factory = get_session_factory()
-        async with factory() as session:
-            return list(
-                (
-                    await session.execute(
-                        select(McpDispatchAttemptModel)
-                        .join(
-                            IdempotencyRecordModel,
-                            cast(
-                                ColumnElement[bool],
-                                IdempotencyRecordModel.record_id
-                                == McpDispatchAttemptModel.idempotency_record_id,
-                            ),
-                        )
-                        .where(
-                            cast(
-                                ColumnElement[bool],
-                                McpDispatchAttemptModel.state == "returned_error",
-                            ),
-                            cast(
-                                ColumnElement[bool],
-                                cast(
-                                    Any, McpDispatchAttemptModel.budget_released_at
-                                ).is_(None),
-                            ),
-                            cast(
-                                ColumnElement[bool],
-                                McpDispatchAttemptModel.updated_at < cutoff,
-                            ),
-                            _dispatch_owns_checkpoint(),
-                            _releasable_budget_reservation(),
-                        )
-                        .order_by(
-                            cast(
-                                ColumnElement[Any],
-                                McpDispatchAttemptModel.updated_at,
-                            )
-                        )
-                        .limit(limit)
-                    )
-                )
-                .scalars()
-                .all()
+        updated = col(McpDispatchAttemptModel.updated_at)
+        attempt_id = col(McpDispatchAttemptModel.attempt_id)
+        query = (
+            select(McpDispatchAttemptModel)
+            .join(
+                IdempotencyRecordModel,
+                col(IdempotencyRecordModel.record_id)
+                == col(McpDispatchAttemptModel.idempotency_record_id),
             )
+            .where(_pending_budget_release(cutoff))
+        )
+        if after is not None:
+            timestamp, key = after
+            query = query.where(
+                updated >= timestamp,
+                or_(updated > timestamp, and_(updated == timestamp, attempt_id > key)),
+            )
+        async with get_session_factory()() as session:
+            rows = await session.execute(
+                query.order_by(updated, attempt_id).limit(limit)
+            )
+            return list(rows.scalars())
 
     async def summarize(
         self,
@@ -2843,12 +2837,38 @@ class McpDispatchAttemptService:
                     ),
                 )
             )
+            # A held budget can also be waiting for its receipt or replay.
+            # Count the hold in that breakdown but only add it to the total
+            # when neither of the other terminal counters includes it.
+            complete = and_(
+                col(ReceiptModel.receipt_id).is_not(None),
+                col(IdempotencyRecordModel.response_json).is_not(None),
+            )
+            releasable, budget_only = (
+                await session.execute(
+                    select(func.count(), func.count().filter(complete))
+                    .select_from(McpDispatchAttemptModel)
+                    .join(
+                        IdempotencyRecordModel,
+                        col(IdempotencyRecordModel.record_id)
+                        == col(McpDispatchAttemptModel.idempotency_record_id),
+                    )
+                    .outerjoin(
+                        ReceiptModel,
+                        col(ReceiptModel.dispatch_attempt_id)
+                        == col(McpDispatchAttemptModel.attempt_id),
+                    )
+                    .where(_pending_budget_release(terminal_cutoff))
+                )
+            ).one()
         return DispatchAttemptMetrics(
             state_counts={str(state): int(count) for state, count, _ in state_rows},
             unresolved_delivery_count=sum(
                 unresolved for _, _, unresolved in state_rows
             ),
             stale_active=int(stale_active or 0),
+            releasable_budget=int(releasable),
+            budget_only=int(budget_only),
             unfinalized_terminal=int(unfinalized_terminal or 0),
             terminal_idempotency_incomplete=int(terminal_idempotency_incomplete or 0),
         )

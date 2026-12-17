@@ -367,6 +367,8 @@ async def test_upstream_health_uses_global_reconciliation_window(
                 state_counts={},
                 unresolved_delivery_count=0,
                 stale_active=0,
+                releasable_budget=0,
+                budget_only=0,
                 unfinalized_terminal=0,
                 terminal_idempotency_incomplete=0,
                 reconciliation_backlog=0,

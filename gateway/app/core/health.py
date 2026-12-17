@@ -437,6 +437,8 @@ async def _check_upstream_mcp() -> dict[str, Any]:
             "failures": returned_errors + rejected,
             "uncertainty_count": uncertainty_count,
             "stale_active": dispatch_metrics.stale_active,
+            "releasable_budget": dispatch_metrics.releasable_budget,
+            "budget_only": dispatch_metrics.budget_only,
             "unfinalized_terminal": dispatch_metrics.unfinalized_terminal,
             "terminal_idempotency_incomplete": (
                 dispatch_metrics.terminal_idempotency_incomplete

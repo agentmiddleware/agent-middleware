@@ -290,6 +290,7 @@ async def _cleanup_pass(last_success_utc: dict[str, str | None]) -> None:
                     dispatch_marked_uncertain=dispatch_result.dispatched_uncertain,
                     dispatch_status_resolved=dispatch_result.status_resolved,
                     dispatch_terminal_recovered=dispatch_result.terminal_recovered,
+                    dispatch_budget_released=dispatch_result.budget_released,
                     dispatch_idempotency_recovered=(
                         dispatch_result.idempotency_recovered
                     ),
@@ -315,6 +316,8 @@ async def _cleanup_pass(last_success_utc: dict[str, str | None]) -> None:
                     "mcp_dispatch_operator_alert",
                     delivery_uncertain=uncertainty_count,
                     stale_active=dispatch_metrics.stale_active,
+                    releasable_budget=dispatch_metrics.releasable_budget,
+                    budget_only=dispatch_metrics.budget_only,
                     unfinalized_terminal=dispatch_metrics.unfinalized_terminal,
                     terminal_idempotency_incomplete=(
                         dispatch_metrics.terminal_idempotency_incomplete

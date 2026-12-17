@@ -139,6 +139,8 @@ async def pilot_status() -> dict[str, Any]:
             "dispatches": {
                 "overdue": dispatches.reconciliation_backlog,
                 "stale_active": dispatches.stale_active,
+                "releasable_budget": dispatches.releasable_budget,
+                "budget_only": dispatches.budget_only,
                 "unfinalized_terminal": dispatches.unfinalized_terminal,
                 "terminal_idempotency_incomplete": dispatches.terminal_idempotency_incomplete,
             },

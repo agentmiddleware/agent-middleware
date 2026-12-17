@@ -52,8 +52,14 @@ def test_shutdown_skips_queued_local_commands(tmp_path):
 def test_cancel_dry_run_stops_descendants_without_waiting_for_timeout(tmp_path, sig):
     # Exercise the CLI's own signal handler and real pool worker in isolation.
     script = f"""
-import runpy
+import os, runpy, time
 from pathlib import Path
+real_killpg = os.killpg
+def delayed_killpg(pid, sig):
+    Path("stopping").touch()
+    time.sleep(0.25)
+    real_killpg(pid, sig)
+os.killpg = delayed_killpg
 runner = runpy.run_path({str(RUNNER)!r})
 module = runner["main"].__globals__
 module["failure_lab_command"] = lambda *a: {_tree_command(tmp_path)!r}
@@ -69,9 +75,32 @@ raise SystemExit(runner["main"](["--dry-run", "--command-timeout", "60"]))
                 assert time.monotonic() < deadline
                 time.sleep(0.02)
             proc.send_signal(sig)
+            while not (tmp_path / "stopping").exists():
+                assert proc.poll() is None
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            proc.send_signal(sig)
             assert proc.wait(timeout=5) == 128 + sig
         finally:
             if proc.poll() is None:
                 proc.kill()
     time.sleep(1.9)
     assert not (tmp_path / "orphan").exists()
+
+
+def test_interrupt_during_signal_registration_unblocks_watcher():
+    # Isolate a non-daemon watcher leak so a regression cannot hang pytest.
+    script = f"""
+import runpy, signal, threading
+runner = runpy.run_path({str(RUNNER)!r})
+def interrupt(*args):
+    raise KeyboardInterrupt
+signal.signal = interrupt
+try:
+    runner["main"](["--dry-run", "--test", "T01"])
+except KeyboardInterrupt:
+    assert not any(t.name == "e2b-signal-watcher" for t in threading.enumerate())
+else:
+    raise AssertionError("signal registration did not run")
+"""
+    subprocess.run([sys.executable, "-c", script], timeout=8, check=True)

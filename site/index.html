@@ -196,7 +196,7 @@
               <h1>Every retry,<br />
               <em>accounted for.</em>
               </h1>
-              <p class="ledger-lede">Agent Middleware is a gate between your AI agents and the tools that move money. It authorizes one action, charges it once, and issues a receipt for whatever happened — including when the answer was no.</p>
+              <p class="ledger-lede">Agent Middleware is a gate between your AI agents and the tools that move money. It authorizes one action, charges it once, and issues a receipt for whatever happened, including when the answer was no.</p>
               <p class="hero-v2-boundary">For each accepted request key, the gateway calls the configured upstream tool at most once and debits at most once. Finalized or reconciled calls have a signed receipt.</p>
               <div class="hero-v2-actions">
                 <button class="hero-v2-action hero-v2-action-primary" id="home-key-trigger" type="button" aria-haspopup="dialog" aria-controls="home-key-panel" data-analytics-event="demo_key_click" data-cta-id="home-key-trigger" hidden>Get a demo key</button>
@@ -205,81 +205,58 @@
               </div>
             </div>
             <aside class="ledger-note">
-              <p class="ledger-note-title">Fig. 1 — The ledger below is the product.</p>
-              <p>One permit. Three attempts. One debit. Every row is a real outcome class the gateway can produce — settled, denied, reconciled — and every row ends in a receipt.</p>
+              <p class="ledger-note-title">Fig. 1. The ledger below is the product.</p>
+              <p>One permit. At most one dispatch. At most one debit. Every call is written down the same way, in the form below, and every statement ends in a signed receipt.</p>
               <p>No dashboards. No promises. A statement you can audit.</p>
             </aside>
           </div>
 
           <div class="ledger-wrap">
             <span class="ledger-stamp" aria-hidden="true">✓ Verified</span>
-            <div class="ledger-scroll">
+            <div class="ledger-scroll" tabindex="0" role="region" aria-label="The form of a gateway statement">
               <table class="ledger-table">
-                <caption>Ledger — staging gateway, excerpt. All amounts in USD.</caption>
+                <caption>Ledger: the form of every statement.</caption>
                 <thead>
                   <tr>
-                    <th scope="col">Time (UTC)</th>
-                    <th scope="col">Idempotency key</th>
-                    <th scope="col">Action</th>
-                    <th scope="col">Tries</th>
-                    <th scope="col">Outcome</th>
-                    <th scope="col">Receipt</th>
+                    <th scope="col">Step</th>
+                    <th scope="col">Entry</th>
+                    <th scope="col">What is guaranteed</th>
                   </tr>
                 </thead>
                 <tbody>
                   <tr>
-                    <td>09:41:07</td>
-                    <td>pay_01J…</td>
-                    <td>stripe_live_charge · $1.00</td>
                     <td>1</td>
-                    <td class="ledger-outcome">Settled</td>
-                    <td><a href="/proof/">rcpt-9f31…</a></td>
+                    <td>Permit issued</td>
+                    <td>Tool, spend cap, and expiry are fixed before anything runs</td>
                   </tr>
                   <tr>
-                    <td>09:41:09</td>
-                    <td>pay_01J…</td>
-                    <td>same key — retry</td>
                     <td>2</td>
-                    <td class="ledger-outcome ledger-outcome-muted">Receipt returned</td>
-                    <td><a href="/proof/">rcpt-9f31…</a></td>
+                    <td>Dispatch</td>
+                    <td>The upstream tool is called at most once for each accepted key</td>
                   </tr>
                   <tr>
-                    <td>09:41:14</td>
-                    <td>pay_01J…</td>
-                    <td>same key — retry</td>
                     <td>3</td>
-                    <td class="ledger-outcome ledger-outcome-muted">Receipt returned</td>
-                    <td><a href="/proof/">rcpt-9f31…</a></td>
+                    <td>Debit</td>
+                    <td>At most one debit, and only when a dispatch happened</td>
                   </tr>
                   <tr>
-                    <td>09:52:40</td>
-                    <td>ref_77K…</td>
-                    <td>refund_tool · $12.50</td>
-                    <td>1</td>
-                    <td class="ledger-outcome ledger-denied">Denied — no permit</td>
-                    <td><a href="/proof/">rcpt-a204…</a></td>
-                  </tr>
-                  <tr>
-                    <td>10:03:55</td>
-                    <td>pay_9Q2…</td>
-                    <td>stripe_live_charge · $4.20</td>
-                    <td>1</td>
-                    <td class="ledger-outcome">Uncertain → reconciled</td>
-                    <td><a href="/proof/">rcpt-c881…</a></td>
+                    <td>4</td>
+                    <td>Receipt issued</td>
+                    <td>A signed record of the outcome, denials included</td>
                   </tr>
                 </tbody>
                 <tfoot>
                   <tr>
-                    <th scope="row" colspan="4">Total debits posted: 2</th>
-                    <td colspan="2" class="ledger-total-clean">Duplicate debits: 0</td>
+                    <th scope="row" colspan="2">Every call, the same form</th>
+                    <td class="ledger-total-clean"><a href="/proof/">See a published receipt</a></td>
                   </tr>
                 </tfoot>
               </table>
             </div>
           </div>
-          <p class="ledger-footnote">Receipts are independently verifiable. Denied calls are receipted, never charged. Uncertain outcomes reconcile against the provider before the books close.</p>
+          <p class="ledger-footnote">This page prints the form only, never recorded values. One real receipt is published in full on the proof page, with an open-source verifier.</p>
 
-          <section class="hero-v2-code" id="retry-demo" tabindex="-1" aria-label="Retry demo — quickstart commands">
+          <section class="hero-v2-code" id="retry-demo" tabindex="-1" aria-label="Retry demo: quickstart commands">
             <div class="hero-v2-tabs">
               <span class="hero-v2-tab hero-v2-tab-active">Python</span>
               <span class="hero-v2-tab"><code>curl</code></span>
@@ -365,8 +342,8 @@ python examples/permit_echo_retry.py</code></pre>
           <h2 id="guarantee-title">Never a duplicate charge. <em>Not always a charge.</em></h2>
         </div>
         <div class="ledger-section-body">
-          <p>The guarantee is narrow on purpose. For any one accepted idempotency key, the gateway dispatches at most once and debits at most once — no matter how many times the caller retries, times out, or crashes mid-flight.</p>
-          <p>It does not promise the charge always happens. A denied permit, a failed dispatch, an uncertain provider — those end in receipts too, each one stating plainly what did and did not occur. That honesty is the product: a claims ceiling you can read before you sign, not after you are billed twice.</p>
+          <p>The guarantee is narrow on purpose. For any one accepted idempotency key, the gateway dispatches at most once and debits at most once, no matter how many times the caller retries, times out, or crashes mid-flight.</p>
+          <p>It does not promise the charge always happens. A denied permit, a failed dispatch, an uncertain provider: those end in receipts too, each one stating plainly what did and did not occur. That honesty is the product: a claims ceiling you can read before you sign, not after you are billed twice.</p>
         </div>
       </section>
 
@@ -380,17 +357,16 @@ python examples/permit_echo_retry.py</code></pre>
         <p class="ledger-marker" aria-hidden="true">§2</p>
         <div class="ledger-section-head">
           <h2 id="proof-title">Proof, not testimonials.</h2>
-          <p>On Dec 15 the staging gateway took a 127-call stress run against Stripe test mode: retries, timeouts, and replays included. Twenty payment intents were created. Zero duplicates. The receipts are published — check them instead of believing this page. <a href="/proof/">See a published sample and verifier.</a></p>
+          <p>On Dec 15 the staging gateway took a 127-call stress run against Stripe test mode: retries, timeouts, and replays included. Twenty payment intents were created. Zero duplicates. Do not take this page’s word for any of it. <a href="/proof/">See a published sample and verifier.</a></p>
         </div>
-        <div class="ledger-specimen" role="group" aria-label="Specimen receipt from the Dec 15 stress run">
-          <p class="ledger-specimen-title">Specimen — stress run, Dec 15 2026</p>
+        <div class="ledger-specimen" role="group" aria-label="Summary of the Dec 15 stress run">
+          <p class="ledger-specimen-title">Run summary: Dec 15 2026, staging</p>
           <dl class="ledger-specimen-rows">
             <div><dt>Calls governed</dt><dd>127</dd></div>
             <div><dt>Payment intents</dt><dd>20</dd></div>
-            <div><dt>Retries replayed</dt><dd>41</dd></div>
             <div><dt>Duplicate debits</dt><dd>0</dd></div>
           </dl>
-          <p class="ledger-specimen-note">Full receipts published. Verify them yourself — the verifier is open source.</p>
+          <p class="ledger-specimen-note">Staging run against Stripe test mode. The published sample and verifier live on the proof page.</p>
         </div>
       </section>
 
@@ -415,7 +391,7 @@ python examples/permit_echo_retry.py</code></pre>
           <ol class="ledger-limits">
             <li>AMW is a gateway, not a processor. Money moves on your own provider account, under your own keys.</li>
             <li>The guarantee covers calls routed through the gateway. Side channels are side channels.</li>
-            <li>This is preview software — Fair Source FSL-1.1-ALv2, one maintainer, no SLA yet. Pilots are scoped accordingly.</li>
+            <li>This is preview software: Fair Source FSL-1.1-ALv2, one maintainer, no SLA yet. Pilots are scoped accordingly.</li>
           </ol>
           <p>AMW is not exactly once. For a configured upstream tool, one accepted request key permits at most one gateway dispatch and one debit.</p>
           <p><code>delivery_uncertain</code> means we charged this call but do not know if the tool finished. Check the tool directly before you try again. We never resend it on our own.</p>
@@ -431,7 +407,7 @@ python examples/permit_echo_retry.py</code></pre>
 
       <section class="ledger-colophon" aria-label="Colophon">
         <p class="ledger-colophon-row">
-          <span>Start a pilot — one tool, synthetic data, a receipt for every call</span>
+          <span>Start a pilot: one tool, synthetic data, a receipt for every call</span>
           <a href="mailto:@@PUBLIC_CONTACT_EMAIL@@">@@PUBLIC_CONTACT_EMAIL@@</a>
         </p>
         <p class="ledger-colophon-note">Set in Instrument Serif, Public Sans &amp; IBM Plex Mono · Built on the permit-to-receipt loop · © 2026 Agent Middleware</p>

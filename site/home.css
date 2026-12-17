@@ -1,15 +1,38 @@
 /* Homepage "Ledger" design (v2 concept, approved 2026-12-16).
-   Scoped to the homepage body classes so no other page changes. The shared
-   palette tokens in styles.css still govern the accessibility themes; the
-   fixed ink/paper values below are the Ledger print palette and the
-   high-contrast theme explicitly falls back to the shared tokens. */
+   Scoped to the homepage body classes so no other page changes.
+   Every Ledger color is a --ledger-* token defined on the main element.
+   The high-contrast accessibility theme redefines those tokens from the
+   shared --home-* palette in styles.css, so every Ledger surface and text
+   color follows the theme; no Ledger rule hardcodes a color. */
 
 body.home-light #main.ledger-main {
-  background: #fbfaf6;
-  color: #121629;
+  --ledger-paper: #fbfaf6;
+  --ledger-card: #ffffff;
+  --ledger-ink: #121629;
+  --ledger-body: #333a52;
+  --ledger-muted: #4c526b;
+  --ledger-rule: #c9c3b0;
+  --ledger-faint: #efead9;
+  --ledger-dash: #a49e8a;
+  --ledger-red: #9e2b23;
+  --ledger-green: #0c6b3a;
+  --ledger-on-ink: #ffffff;
+  background: var(--ledger-paper);
+  color: var(--ledger-ink);
 }
 
 html[data-a11y-contrast="high"] body.home-light #main.ledger-main {
+  --ledger-paper: var(--home-bg);
+  --ledger-card: var(--home-bg);
+  --ledger-ink: var(--home-text);
+  --ledger-body: var(--home-text);
+  --ledger-muted: var(--home-muted);
+  --ledger-rule: var(--home-muted);
+  --ledger-faint: var(--home-muted);
+  --ledger-dash: var(--home-muted);
+  --ledger-red: var(--home-error);
+  --ledger-green: var(--home-text);
+  --ledger-on-ink: var(--home-primary-text);
   background: var(--home-bg);
   color: var(--home-text);
 }
@@ -26,11 +49,11 @@ body.home-light .ledger-inner {
 /* ---------- Masthead ---------- */
 
 .ledger-masthead {
-  border-top: 3px solid #121629;
-  border-bottom: 1px solid #121629;
+  border-top: 3px solid var(--ledger-ink);
+  border-bottom: 1px solid var(--ledger-ink);
   margin-top: 28px;
   padding: 10px 0 12px;
-  box-shadow: 0 4px 0 -3px #121629;
+  box-shadow: 0 4px 0 -3px var(--ledger-ink);
 }
 
 .ledger-masthead-row {
@@ -49,7 +72,7 @@ body.home-light .ledger-inner {
 
 .ledger-masthead-center {
   font-weight: 500;
-  color: #4c526b;
+  color: var(--ledger-muted);
 }
 
 /* ---------- Headline block ---------- */
@@ -61,8 +84,8 @@ body.home-light .ledger-inner {
   margin-top: 56px;
 }
 
-/* The ID is required: styles.css sets Public Sans 650 on
-   `body.site-light #main h1`, and only an ID-scoped rule outranks it. */
+/* Specificity: styles.css sets Public Sans 650 on
+   `body.site-light #main h1`; the added class below outranks that rule. */
 body.site-light #main .ledger-head-main h1 {
   margin: 0;
   font-family: var(--font-display);
@@ -70,7 +93,7 @@ body.site-light #main .ledger-head-main h1 {
   font-weight: 400;
   line-height: 1.04;
   letter-spacing: 0;
-  color: #121629;
+  color: var(--ledger-ink);
 }
 
 .ledger-lede {
@@ -78,7 +101,7 @@ body.site-light #main .ledger-head-main h1 {
   max-width: 620px;
   font-size: 1.14rem;
   line-height: 1.6;
-  color: #333a52;
+  color: var(--ledger-body);
 }
 
 body.home-light .ledger-head-main .hero-v2-boundary {
@@ -89,9 +112,9 @@ body.home-light .ledger-head-main .hero-v2-boundary {
 /* The one ink button: the demo-key actions keep their shared classes, the
    Ledger palette inks the primary instead of the shared blue. */
 body.home-light #main .hero-v2-action-primary {
-  background: #121629;
-  border-color: #121629;
-  color: #ffffff;
+  background: var(--ledger-ink);
+  border-color: var(--ledger-ink);
+  color: var(--ledger-on-ink);
 }
 
 html[data-a11y-contrast="high"] body.home-light #main .hero-v2-action-primary {
@@ -101,12 +124,12 @@ html[data-a11y-contrast="high"] body.home-light #main .hero-v2-action-primary {
 }
 
 .ledger-note {
-  border-left: 1px solid #c9c3b0;
+  border-left: 1px solid var(--ledger-rule);
   padding-left: 22px;
   font-family: var(--font-mono);
   font-size: 0.78rem;
   line-height: 1.65;
-  color: #4c526b;
+  color: var(--ledger-muted);
 }
 
 .ledger-note p {
@@ -115,7 +138,7 @@ html[data-a11y-contrast="high"] body.home-light #main .hero-v2-action-primary {
 
 .ledger-note-title {
   font-weight: 600;
-  color: #121629;
+  color: var(--ledger-ink);
   text-transform: uppercase;
   letter-spacing: 0.06em;
 }
@@ -133,10 +156,10 @@ html[data-a11y-contrast="high"] body.home-light #main .hero-v2-action-primary {
   right: 28px;
   z-index: 1;
   padding: 4px 14px;
-  border: 2px solid #0c6b3a;
+  border: 2px solid var(--ledger-green);
   border-radius: 3px;
-  background: #fbfaf6;
-  color: #0c6b3a;
+  background: var(--ledger-paper);
+  color: var(--ledger-green);
   font-family: var(--font-mono);
   font-size: 0.95rem;
   font-weight: 700;
@@ -147,9 +170,9 @@ html[data-a11y-contrast="high"] body.home-light #main .hero-v2-action-primary {
 
 .ledger-scroll {
   overflow-x: auto;
-  border: 1px solid #c9c3b0;
-  border-top: 3px solid #121629;
-  background: #ffffff;
+  border: 1px solid var(--ledger-rule);
+  border-top: 3px solid var(--ledger-ink);
+  background: var(--ledger-card);
 }
 
 .ledger-table {
@@ -158,7 +181,7 @@ html[data-a11y-contrast="high"] body.home-light #main .hero-v2-action-primary {
   border-collapse: collapse;
   font-family: var(--font-mono);
   font-size: 0.83rem;
-  color: #121629;
+  color: var(--ledger-ink);
 }
 
 .ledger-table caption {
@@ -178,42 +201,26 @@ html[data-a11y-contrast="high"] body.home-light #main .hero-v2-action-primary {
 }
 
 .ledger-table thead th {
-  border-top: 1px solid #c9c3b0;
-  border-bottom: 1px solid #c9c3b0;
+  border-top: 1px solid var(--ledger-rule);
+  border-bottom: 1px solid var(--ledger-rule);
   font-size: 0.68rem;
   font-weight: 600;
   letter-spacing: 0.12em;
   text-transform: uppercase;
-  color: #4c526b;
+  color: var(--ledger-muted);
 }
 
 .ledger-table tbody td {
-  border-bottom: 1px solid #efead9;
+  border-bottom: 1px solid var(--ledger-faint);
 }
 
 .ledger-table tbody tr:last-child td {
   border-bottom: none;
 }
 
-.ledger-outcome {
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  font-size: 0.76rem;
-}
-
-.ledger-outcome-muted {
-  color: #4c526b;
-  font-weight: 500;
-}
-
-.ledger-denied {
-  color: #9e2b23;
-}
-
 .ledger-table tfoot th,
 .ledger-table tfoot td {
-  border-top: 2px solid #121629;
+  border-top: 2px solid var(--ledger-ink);
   font-weight: 700;
   letter-spacing: 0.05em;
   text-transform: uppercase;
@@ -221,7 +228,7 @@ html[data-a11y-contrast="high"] body.home-light #main .hero-v2-action-primary {
 }
 
 .ledger-table tfoot .ledger-total-clean {
-  color: #0c6b3a;
+  color: var(--ledger-green);
   text-align: right;
 }
 
@@ -235,7 +242,7 @@ html[data-a11y-contrast="high"] body.home-light #main .hero-v2-action-primary {
   font-family: var(--font-mono);
   font-size: 0.76rem;
   line-height: 1.6;
-  color: #4c526b;
+  color: var(--ledger-muted);
 }
 
 /* The quickstart keeps its shared panel styling; give it air below the
@@ -261,7 +268,7 @@ body.home-light .ledger-inner .hero-v2-code {
   font-family: var(--font-mono);
   font-size: 0.85rem;
   font-weight: 700;
-  color: #9e2b23;
+  color: var(--ledger-red);
 }
 
 body.site-light #main .ledger-section-head h2 {
@@ -270,46 +277,46 @@ body.site-light #main .ledger-section-head h2 {
   font-size: clamp(2rem, 3.6vw, 2.8rem);
   font-weight: 400;
   line-height: 1.12;
-  color: #121629;
+  color: var(--ledger-ink);
 }
 
 .ledger-section-head p {
   margin: 20px 0 0;
   font-size: 1.05rem;
   line-height: 1.65;
-  color: #333a52;
+  color: var(--ledger-body);
 }
 
 .ledger-section-body p {
   margin: 10px 0 18px;
   font-size: 1.03rem;
   line-height: 1.68;
-  color: #333a52;
+  color: var(--ledger-body);
 }
 
 .ledger-section-body p:first-child {
-  color: #121629;
+  color: var(--ledger-ink);
 }
 
 .ledger-motto {
   font-family: var(--font-display);
   font-size: 1.3rem;
-  color: #4c526b;
+  color: var(--ledger-muted);
 }
 
 /* ---------- Specimen receipt (§2) ---------- */
 
 .ledger-specimen {
   align-self: start;
-  border: 1px dashed #a49e8a;
-  background: #ffffff;
+  border: 1px dashed var(--ledger-dash);
+  background: var(--ledger-card);
   padding: 22px 26px 18px;
 }
 
 .ledger-specimen-title {
   margin: 0 0 14px;
   padding-bottom: 12px;
-  border-bottom: 1px solid #c9c3b0;
+  border-bottom: 1px solid var(--ledger-rule);
   font-family: var(--font-mono);
   font-size: 0.72rem;
   font-weight: 700;
@@ -331,7 +338,7 @@ body.site-light #main .ledger-section-head h2 {
 }
 
 .ledger-specimen-rows dt {
-  color: #4c526b;
+  color: var(--ledger-muted);
   text-transform: uppercase;
   letter-spacing: 0.06em;
 }
@@ -344,11 +351,11 @@ body.site-light #main .ledger-section-head h2 {
 .ledger-specimen-note {
   margin: 14px 0 0;
   padding-top: 12px;
-  border-top: 1px solid #c9c3b0;
+  border-top: 1px solid var(--ledger-rule);
   font-family: var(--font-mono);
   font-size: 0.74rem;
   line-height: 1.6;
-  color: #4c526b;
+  color: var(--ledger-muted);
 }
 
 /* ---------- Limits (§3) ---------- */
@@ -367,7 +374,7 @@ body.site-light #main .ledger-section-head h2 {
   padding-left: 44px;
   font-size: 1.0rem;
   line-height: 1.6;
-  color: #121629;
+  color: var(--ledger-ink);
 }
 
 .ledger-limits li::before {
@@ -377,7 +384,7 @@ body.site-light #main .ledger-section-head h2 {
   font-family: var(--font-mono);
   font-size: 0.85rem;
   font-weight: 600;
-  color: #9e2b23;
+  color: var(--ledger-red);
 }
 
 /* ---------- Colophon ---------- */
@@ -396,8 +403,8 @@ body.site-light #main .ledger-section-head h2 {
   justify-content: space-between;
   margin: 0;
   padding-top: 18px;
-  border-top: 3px solid #121629;
-  box-shadow: 0 -5px 0 -4px #121629;
+  border-top: 3px solid var(--ledger-ink);
+  box-shadow: 0 -5px 0 -4px var(--ledger-ink);
   font-family: var(--font-mono);
   font-size: 0.78rem;
   font-weight: 600;
@@ -410,7 +417,7 @@ body.site-light #main .ledger-section-head h2 {
   font-family: var(--font-mono);
   font-size: 0.72rem;
   line-height: 1.6;
-  color: #4c526b;
+  color: var(--ledger-muted);
 }
 
 /* ---------- Small screens ---------- */
@@ -423,7 +430,7 @@ body.site-light #main .ledger-section-head h2 {
 
   .ledger-note {
     border-left: none;
-    border-top: 1px solid #c9c3b0;
+    border-top: 1px solid var(--ledger-rule);
     padding: 16px 0 0;
   }
 

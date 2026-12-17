@@ -24,18 +24,25 @@ no-permit-row case.
 from __future__ import annotations
 
 import json
+from datetime import timedelta
 from typing import Any
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select
 
+from app.core.time import utc_now
 from app.db.database import get_session_factory
-from app.db.models import IdempotencyRecordModel
+from app.db.models import IdempotencyRecordModel, PermitModel
 from app.main import app
 from app.schemas.billing import ServiceCategory
+from app.services.idempotency import get_idempotency_service
 from app.services.service_registry import get_service_registry
-from tests.test_trust_helpers import create_tool_permit, provision_agent_wallet
+from tests.test_trust_helpers import (
+    create_tool_permit,
+    provision_agent_wallet,
+    resign_permit_model,
+)
 
 TOOL_NAME = "f1-key-burn-tool"
 TOOL_COST = 2.0
@@ -190,5 +197,243 @@ async def test_permit_not_found_refusal_does_not_burn_idempotency_key(
         assert receipt is not None and receipt["outcome"] == "success", good
         assert counter.runs == 1
         assert await _ledger_split(client, provisioned) == (1, 0)
+    finally:
+        registry.unregister_local(TOOL_NAME)
+
+
+# ---------------------------------------------------------------------------
+# A7: a stored permit_expired denial goes stale when the permit is renewed.
+#
+# The F1 rule above covers a refusal about a permit row that does not exist.
+# A permit_expired refusal is different: the permit exists, the denial is
+# signed and stored, and under the default policy a same-key retry replayed
+# that denial forever -- even after the permit was renewed -- because the
+# stored response is consulted before the permit is re-validated. The
+# gateway now rechecks a stored denial whose signed reason is exactly
+# permit_expired against the permit presented on the retry: if that permit
+# is currently active and unexpired, the denial is archived (signed history
+# preserved) and the call is re-evaluated. These tests run under the default
+# policy (MCP_RELEASE_EFFECT_FREE_DENIALS off).
+# ---------------------------------------------------------------------------
+
+
+def _register_tool(counter: _Counter) -> None:
+    get_service_registry().register_local(
+        service_id=TOOL_NAME,
+        name="A7 stored-denial tool",
+        description="Counted local tool for the stored-denial staleness tests",
+        category=ServiceCategory.AGENT_COMMS,
+        func=counter.func,
+        credits_per_unit=TOOL_COST,
+        unit_name="call",
+    )
+
+
+async def _set_permit_expiry(permit_id: str, *, minutes: float) -> None:
+    async with get_session_factory()() as session:
+        model = await session.get(PermitModel, permit_id)
+        assert model is not None
+        model.expires_at = utc_now() + timedelta(minutes=minutes)
+        await resign_permit_model(model)
+        await session.commit()
+
+
+async def test_permit_expired_denial_does_not_replay_after_permit_renewal(
+    client: AsyncClient, clean_database: None
+) -> None:
+    counter = _Counter()
+    registry = get_service_registry()
+    _register_tool(counter)
+    try:
+        provisioned = await provision_agent_wallet(client)
+        permit = await create_tool_permit(
+            client,
+            wallet_id=provisioned["agent_wallet_id"],
+            key_id=provisioned["key_id"],
+            tool_name=TOOL_NAME,
+            idem_key="a7-renewal-permit",
+        )
+        wallet_id = provisioned["agent_wallet_id"]
+        key = "a7-renewal-key"
+        body = _call_body(
+            wallet_id=wallet_id,
+            permit_id=permit["permit_id"],
+            key=key,
+            message="renew me",
+        )
+
+        # The permit lapses, and the call is refused with a signed, stored
+        # permit_expired denial.
+        await _set_permit_expiry(permit["permit_id"], minutes=-1)
+        refused = await _post(client, provisioned, body)
+        receipt = _receipt_of(refused)
+        assert receipt is not None and receipt["outcome"] == "denied", refused
+        assert receipt["reason_code"] == "permit_expired", refused
+        assert counter.runs == 0
+        assert await _ledger_split(client, provisioned) == (0, 0)
+        assert await _record_count(wallet_id, key) == 1
+
+        # Renewal: the same permit is extended and re-signed. The same-key
+        # retry must be re-evaluated against the renewed permit, not served
+        # the stored denial.
+        await _set_permit_expiry(permit["permit_id"], minutes=30)
+        good = await _post(client, provisioned, body)
+        receipt = _receipt_of(good)
+        assert receipt is not None and receipt["outcome"] == "success", good
+        assert counter.runs == 1
+        assert await _ledger_split(client, provisioned) == (1, 0)
+    finally:
+        registry.unregister_local(TOOL_NAME)
+
+
+async def test_permit_expired_denial_still_replays_while_permit_remains_expired(
+    client: AsyncClient, clean_database: None
+) -> None:
+    counter = _Counter()
+    registry = get_service_registry()
+    _register_tool(counter)
+    try:
+        provisioned = await provision_agent_wallet(client)
+        permit = await create_tool_permit(
+            client,
+            wallet_id=provisioned["agent_wallet_id"],
+            key_id=provisioned["key_id"],
+            tool_name=TOOL_NAME,
+            idem_key="a7-still-expired-permit",
+        )
+        wallet_id = provisioned["agent_wallet_id"]
+        key = "a7-still-expired-key"
+        body = _call_body(
+            wallet_id=wallet_id,
+            permit_id=permit["permit_id"],
+            key=key,
+            message="still expired",
+        )
+
+        await _set_permit_expiry(permit["permit_id"], minutes=-1)
+        refused = await _post(client, provisioned, body)
+        receipt = _receipt_of(refused)
+        assert receipt is not None and receipt["outcome"] == "denied", refused
+        assert receipt["reason_code"] == "permit_expired", refused
+
+        # No renewal happened, so the retry returns the same stored denial:
+        # the identical signed receipt, and nothing executes or charges.
+        replayed = await _post(client, provisioned, body)
+        replay_receipt = _receipt_of(replayed)
+        assert replay_receipt is not None, replayed
+        assert replay_receipt["receipt_id"] == receipt["receipt_id"], replayed
+        assert counter.runs == 0
+        assert await _ledger_split(client, provisioned) == (0, 0)
+    finally:
+        registry.unregister_local(TOOL_NAME)
+
+
+@pytest.mark.parametrize("replacement", ["foreign_wallet", "revoked"])
+async def test_expired_denial_requires_an_active_same_wallet_replacement(
+    client: AsyncClient, clean_database: None, replacement: str
+) -> None:
+    counter = _Counter()
+    _register_tool(counter)
+    try:
+        caller = await provision_agent_wallet(client)
+        wallet_id = caller["agent_wallet_id"]
+        key = "a7-retained-denial"
+        expired = await create_tool_permit(
+            client, wallet_id=wallet_id, key_id=caller["key_id"], tool_name=TOOL_NAME
+        )
+        await _set_permit_expiry(expired["permit_id"], minutes=-1)
+        body = _call_body(
+            wallet_id=wallet_id, permit_id=expired["permit_id"], key=key, message=key
+        )
+        receipt = _receipt_of(await _post(client, caller, body))
+        assert receipt is not None and receipt["reason_code"] == "permit_expired"
+        idem = get_idempotency_service()
+        owner = await idem.get_governed_mcp_record(
+            wallet_id=wallet_id, idempotency_key=key
+        )
+        assert owner is not None and owner.response_reference == receipt["receipt_id"]
+
+        issuer = (
+            await provision_agent_wallet(client)
+            if replacement == "foreign_wallet"
+            else caller
+        )
+        permit = await create_tool_permit(
+            client,
+            wallet_id=issuer["agent_wallet_id"],
+            key_id=issuer["key_id"],
+            tool_name=TOOL_NAME,
+            idem_key="a7-replacement",
+        )
+        if replacement == "revoked":
+            revoked = await client.post(
+                f"/v1/permits/{permit['permit_id']}/revoke",
+                headers=issuer["agent_headers"],
+            )
+            assert revoked.status_code == 200
+            assert revoked.json()["status"] == "revoked"
+
+        released = await idem.release_stale_permit_expired_denial(
+            record=owner,
+            key_id=caller["key_id"],
+            presented_permit_id=permit["permit_id"],
+        )
+        assert released is False
+        retained = await idem.get_governed_mcp_record(
+            wallet_id=wallet_id, idempotency_key=key
+        )
+        assert retained is not None and retained.record_id == owner.record_id
+        replay = _receipt_of(await _post(client, caller, body))
+        assert replay is not None and replay["receipt_id"] == receipt["receipt_id"]
+        assert counter.runs == 0
+        assert await _ledger_split(client, caller) == (0, 0)
+        if replacement == "foreign_wallet":
+            assert await _ledger_split(client, issuer) == (0, 0)
+    finally:
+        get_service_registry().unregister_local(TOOL_NAME)
+
+
+async def test_non_expiry_denial_still_replays_after_permit_renewal(
+    client: AsyncClient, clean_database: None
+) -> None:
+    counter = _Counter()
+    registry = get_service_registry()
+    _register_tool(counter)
+    try:
+        provisioned = await provision_agent_wallet(client)
+        # A cap below the tool cost makes the denial about budget, not time.
+        permit = await create_tool_permit(
+            client,
+            wallet_id=provisioned["agent_wallet_id"],
+            key_id=provisioned["key_id"],
+            tool_name=TOOL_NAME,
+            max_credits=1,
+            idem_key="a7-budget-permit",
+        )
+        wallet_id = provisioned["agent_wallet_id"]
+        key = "a7-budget-key"
+        body = _call_body(
+            wallet_id=wallet_id,
+            permit_id=permit["permit_id"],
+            key=key,
+            message="over budget",
+        )
+
+        refused = await _post(client, provisioned, body)
+        receipt = _receipt_of(refused)
+        assert receipt is not None and receipt["outcome"] == "denied", refused
+        assert receipt["reason_code"] == "permit_budget_exceeded", refused
+        assert counter.runs == 0
+
+        # Renewing the permit (extending its expiry) does not touch the
+        # budget fact the denial recorded, so the same-key retry still
+        # returns the stored denial unchanged.
+        await _set_permit_expiry(permit["permit_id"], minutes=120)
+        replayed = await _post(client, provisioned, body)
+        replay_receipt = _receipt_of(replayed)
+        assert replay_receipt is not None, replayed
+        assert replay_receipt["receipt_id"] == receipt["receipt_id"], replayed
+        assert counter.runs == 0
+        assert await _ledger_split(client, provisioned) == (0, 0)
     finally:
         registry.unregister_local(TOOL_NAME)

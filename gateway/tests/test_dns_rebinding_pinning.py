@@ -101,6 +101,19 @@ class TestPinOutboundUrl:
         assert pinned == (_PUBLIC, "93.184.216.35")
 
     @pytest.mark.anyio
+    @pytest.mark.parametrize("allow_private", [False, True])
+    async def test_fallback_pins_must_be_addresses(self, monkeypatch, allow_private):
+        monkeypatch.setattr(
+            get_settings(), "ALLOW_PRIVATE_NETWORK_TARGETS", allow_private
+        )
+        resolver = AsyncMock(return_value=(_PUBLIC, "other.example.com"))
+        reason, pinned = await pin_outbound_url(
+            "https://example.com/data", resolver=resolver
+        )
+        assert reason == "dns_resolution_failed"
+        assert pinned is None
+
+    @pytest.mark.anyio
     async def test_pin_blocks_private_resolution(self):
         async def resolver(_host):
             return (_PRIVATE,)

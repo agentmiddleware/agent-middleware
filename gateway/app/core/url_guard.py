@@ -303,10 +303,15 @@ async def pin_outbound_url(
         return "dns_resolution_failed", None
     if not addresses:
         return "dns_resolution_failed", None
-    if not allow_private:
-        for address in addresses:
-            if _address_blocked(address):
-                return "private_address_blocked", None
+    for address in addresses:
+        # Even when private IPs are allowed, a fallback must never cause
+        # the transport to resolve another hostname.
+        try:
+            ip = ipaddress.ip_address(address)
+        except ValueError:
+            return "dns_resolution_failed", None
+        if not allow_private and address_is_blocked(ip):
+            return "private_address_blocked", None
 
     return None, addresses
 

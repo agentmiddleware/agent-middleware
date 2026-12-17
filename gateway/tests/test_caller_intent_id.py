@@ -339,6 +339,15 @@ async def test_blank_intent_id_refused(client, clean_database):
     assert body["error"]["data"]["reason_code"] == "intent_id_blank"
 
 
+@pytest.fixture
+def standard_mcp_enabled(monkeypatch):
+    monkeypatch.setenv("ENABLE_STANDARD_MCP_ENDPOINT", "true")
+    get_settings.cache_clear()
+    yield
+    monkeypatch.setenv("ENABLE_STANDARD_MCP_ENDPOINT", "false")
+    get_settings.cache_clear()
+
+
 @pytest.mark.anyio
 async def test_local_tool_rejects_intent_id(client, clean_database):
     """Local tools refuse intent_id rather than silently skipping enforcement."""
@@ -383,6 +392,69 @@ async def test_local_tool_rejects_intent_id(client, clean_database):
         assert body["error"]["data"]["reason_code"] == (
             "intent_id_unsupported_for_backend"
         )
+    finally:
+        get_service_registry().unregister_local(tool_name)
+
+
+@pytest.mark.anyio
+async def test_standard_mcp_local_intent_keeps_reason_code(
+    client, clean_database, standard_mcp_enabled
+):
+    """Standard /mcp keeps reason_code when a local tool rejects intent_id."""
+    provisioned = await provision_agent_wallet(client)
+    tool_name = f"test.intent.stdlocal.{uuid4().hex[:8]}"
+    intent_id = f"intent-{uuid4().hex}"
+
+    def _echo(message: str = "ok") -> dict[str, Any]:
+        return {"message": message}
+
+    get_service_registry().register_local(
+        service_id=tool_name,
+        name="Standard local intent refusal tool",
+        description="Local tool used to prove /mcp keeps intent error details",
+        category=ServiceCategory.AGENT_COMMS,
+        func=_echo,
+        credits_per_unit=2.0,
+        unit_name="call",
+    )
+    try:
+        permit_id = await _permit(
+            client,
+            wallet_id=provisioned["agent_wallet_id"],
+            key_id=provisioned["key_id"],
+            tool_name=tool_name,
+        )
+        resp = await client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": tool_name,
+                    "arguments": {"message": "hi"},
+                    "_meta": {
+                        "io.agentmiddleware/permit_id": permit_id,
+                        "io.agentmiddleware/intent_id": intent_id,
+                    },
+                },
+            },
+            headers={
+                **provisioned["agent_headers"],
+                "Accept": "application/json, text/event-stream",
+                "Content-Type": "application/json",
+                "Idempotency-Key": "std-local-intent-1",
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert "error" in body
+        assert body["error"]["code"] == -32602
+        assert body["error"]["data"]["reason_code"] == (
+            "intent_id_unsupported_for_backend"
+        )
+        assert body["error"]["data"]["error"] == "invalid_intent_id"
+        assert "remediation" in body["error"]["data"]
     finally:
         get_service_registry().unregister_local(tool_name)
 

@@ -1039,6 +1039,11 @@ async def _governed_tools_call(
         raise _mcp_error(-32003, str(e)) from e
     except InvalidIdempotencyKeyError as e:
         raise _mcp_error(-32602, str(e), e.as_error_data()) from e
+    except InvalidIntentIdError as e:
+        # Mid-execution refusals (for example local tools that reject
+        # intent_id) must keep reason_code/source/remediation on the wire,
+        # matching /mcp/messages and REST invoke.
+        raise _mcp_error(-32602, str(e), e.as_error_data()) from e
     except ToolArgumentsInvalid as e:
         raise _mcp_error(-32602, str(e), e.as_error_data()) from e
     except GovernedRequestInvalid as e:

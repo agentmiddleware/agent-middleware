@@ -786,9 +786,21 @@ def evidence_kind(body: str) -> str:
     section = checks.validation_section(body)
     if checks.evidence_blocks(section):
         return "evidence-block"
-    if any(in_fence for _, in_fence in checks.fenced(section)):
-        return "fenced-output"
-    return "prose" if len(HTML_COMMENT.sub("", section).strip()) >= 40 else "none"
+    # A missing closer can put the rest of the PR template inside the fence.
+    # Count output only after a nonempty block has closed.
+    prose: list[str] = []
+    has_output = False
+    for line, part, _ in checks.markdown_parts(section):
+        if part == "text":
+            prose.append(line)
+        elif part == "open":
+            has_output = False
+        elif part == "content" and line.strip():
+            has_output = True
+        elif part == "close" and has_output:
+            return "fenced-output"
+    visible = HTML_COMMENT.sub("", "".join(prose)).strip()
+    return "prose" if len(visible) >= 40 else "none"
 
 
 def checks_at_head(pr: dict) -> dict[str, str]:

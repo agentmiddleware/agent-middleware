@@ -1720,6 +1720,23 @@ class MetricsTests(unittest.TestCase):
         )
         self.assertEqual(corrections.evidence_kind(inline), "prose")
 
+    def test_empty_or_unclosed_fences_do_not_count_as_output(self) -> None:
+        for block in (
+            "``` text\n \t\n```",
+            "~~~\r\n~~~\r\n```sh\r\n```",
+            "```\n\n## Risk and compatibility\n\nNone.\n## Contributor checklist\n- [ ] Tested",
+            "~~~~\nlog\n~~~",
+        ):
+            body = f"## Validation\n\n{block}\n"
+            self.assertEqual(corrections.evidence_kind(body), "none", block)
+
+    def test_empty_fences_leave_other_evidence_intact(self) -> None:
+        body = "## Validation\n\n``` text\n\n```\n"
+        prose = "I ran the unit tests and checked the output manually.\n"
+        self.assertEqual(corrections.evidence_kind(body + prose), "prose")
+        output = "### Commands\n~~~text\n## Log heading\n~~~~\n"
+        self.assertEqual(corrections.evidence_kind(body + output), "fenced-output")
+
     def test_a_path_with_a_line_separator_stays_one_record(self) -> None:
         with TemporaryDirectory() as temp:
             folder = Path(temp)

@@ -183,7 +183,9 @@ async def preflight_tool(
     reply.permit = permit_snapshot(permit)
     remote = bool(tool and tool.get("execution_backend") == "upstream_mcp")
     if tool:
-        reply.duplicate_guard = guard_snapshot(permit, remote=remote)
+        reply.duplicate_guard = guard_snapshot(
+            permit, remote=remote, tool_name=body.tool
+        )
     arguments = body.arguments
 
     binding = registry.get_action_binding(tool) if tool else None

@@ -267,6 +267,30 @@ class RefundReconciliationService:
         async with factory() as preflight_session:
             await validated_checkpoint(preflight_session)
 
+        async def checkpoint_for_signature(
+            session: AsyncSession,
+        ) -> IdempotencyRecordModel:
+            record = await validated_checkpoint(session, lock=True)
+            if not _from_unsigned and dispatch_attempt_id:
+                # A competing dispatch can settle while the signer is unavailable.
+                # Fence fresh signed writes just like the unsigned fallback.
+                if session.get_bind().dialect.name == "sqlite":
+                    await lock_refund_checkpoint(session, record.record_id)
+                    record = await validated_checkpoint(session, lock=True)
+                landed, released = await self._refund_and_release_state(
+                    session,
+                    {
+                        "dispatch_attempt_id": dispatch_attempt_id,
+                        "ledger_entry_id": ledger_entry_id,
+                    },
+                    lock_attempt=True,
+                )
+                if landed and released:
+                    raise RefundReconciliationError(
+                        "refund_reconciliation_already_settled"
+                    )
+            return record
+
         async def attempt() -> tuple[ReceiptResponse, dict[str, Any]]:
             """One whole transaction: locked read, receipt, work item, record.
 
@@ -332,7 +356,7 @@ class RefundReconciliationService:
 
                 try:
                     async with session.begin():
-                        record = await validated_checkpoint(session, lock=True)
+                        record = await checkpoint_for_signature(session)
                         # Capture before create_receipt: SQLite IntegrityError adopt
                         # rolls back this begin() and expires the ORM record.
                         record_id = record.record_id
@@ -367,7 +391,7 @@ class RefundReconciliationService:
                         return receipt, reconciliation
                 except _AdoptedAfterCallerRollback as pending:
                     async with session.begin():
-                        record = await validated_checkpoint(session, lock=True)
+                        record = await checkpoint_for_signature(session)
                         if record.record_id != pending.record_id:
                             raise RefundReconciliationError(
                                 "refund_reconciliation_checkpoint_invalid"

@@ -102,6 +102,7 @@ async def _upstream_refund_failure(
     key_lost: str,
     key_status: str = "disabled",
     competitor: Competitor | None = None,
+    restore_after_competitor: bool = False,
 ) -> dict[str, Any]:
     """A real upstream call that errors and whose live refund fails once.
 
@@ -154,6 +155,8 @@ async def _upstream_refund_failure(
     async def compete_then_finalize(**kwargs: Any) -> Any:
         if competitor is not None:
             await competitor(kwargs["dispatch_attempt_id"])
+            if restore_after_competitor:
+                await _set_signing_key_status(signing_key.key_id, "active")
         return await real_finalize(**kwargs)
 
     async def refund_failing_once(self: AgentMoney, **kwargs: Any) -> Any:
@@ -275,11 +278,13 @@ async def _sweep(attempt_id: str) -> None:
     [_retry_of_the_same_key, _sweep_after_a_stall],
     ids=["same_key_retry", "sweep"],
 )
-async def test_no_unsigned_pending_refund_is_stored_for_a_charge_already_refunded(
+@pytest.mark.parametrize("restore_after_competitor", [False, True])
+async def test_no_pending_refund_is_stored_for_a_charge_already_refunded(
     client: AsyncClient,
     clean_database: None,
     refund_fault: str,
     competitor: Competitor,
+    restore_after_competitor: bool,
 ) -> None:
     """The record matches the ledger when the reconciler gets there first.
 
@@ -287,7 +292,8 @@ async def test_no_unsigned_pending_refund_is_stored_for_a_charge_already_refunde
     disabled. Before ``create_pending`` runs, the dispatch reconciler handles
     the attempt, through a retry of the same key or through its sweep: it
     refunds the charge and releases the reservation, and cannot write the
-    receipt. ``create_pending`` then cannot sign either. It used to store
+    receipt. Exercise both a key that stays disabled and one restored before
+    the original request tries to sign. The disabled path used to store
     "refund pending, receipt unsigned" for that charge: an item that no pass
     would ever sign, that the reconciler skipped and that no operator list
     showed, while a replay kept answering that a refund was pending.
@@ -302,6 +308,7 @@ async def test_no_unsigned_pending_refund_is_stored_for_a_charge_already_refunde
         refund_fault=refund_fault,
         key_lost="after_audit",
         competitor=competitor,
+        restore_after_competitor=restore_after_competitor,
     )
     try:
         # The competitor gave back the money and the reservation, once.

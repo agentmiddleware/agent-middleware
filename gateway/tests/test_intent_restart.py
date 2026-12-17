@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 from uuid import uuid4
@@ -46,6 +47,11 @@ def test_signed_intent_survives_gateway_restart(tmp_path):
         # out of the proof. Each interpreter gets the normal session fixtures.
         directory = tmp_path / phase
         directory.mkdir()
+        # Startup verifies the live schema against the packaged Alembic head.
+        # Make that check work in the isolated directory without a local .env.
+        gateway = Path(__file__).resolve().parents[1]
+        shutil.copyfile(gateway / "alembic.ini", directory / "alembic.ini")
+        shutil.copytree(gateway / "migrations", directory / "migrations")
         result = subprocess.run(
             [
                 sys.executable,

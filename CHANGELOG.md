@@ -18,6 +18,14 @@ This repository starts with a fresh history. Releases are listed here once tagge
   `intent_id_unsupported_for_backend`. Omitting `intent_id` leaves today's
   per-key behavior unchanged. Distinct from the signed intent pilot
   (`intent_ref` / `intent_bindings`). Migration `064_caller_intent_id`.
+- Audit: `wallet_access_denied` events are appended to the authenticated
+  caller's audit chain, or to the gateway stream when the caller has no
+  wallet. The wallet named in the request is stored only as
+  `requested_wallet_id`. `permit_required` stores `idempotency_key_hmac`
+  (HMAC-SHA256 with the API-key pepper, domain label
+  `amw-audit-idempotency-key-v1`; SHA-256 of that same message only when no
+  pepper is available) instead of the raw idempotency key. Existing rows are
+  not rewritten.
 - Gateway: arguments to a local tool are checked against its advertised
   `inputSchema` before any reservation or debit. Arguments that do not match
   now answer JSON-RPC `-32602` (REST `400`) with `invalid_arguments` and a

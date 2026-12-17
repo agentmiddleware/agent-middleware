@@ -79,6 +79,8 @@
           credits. Production keys are issued during the Preview pilot.
         </p>
 
+        <p>After a restart, reuse your saved API key and wallet ID while the key is valid.
+          A new demo key creates a separate wallet.</p>
         <p id="demo-key-fallback"><a href="#demo-key-terminal">Get a demo key with curl</a>. Save <code>api_key</code> and <code>wallet_id</code> from the response.</p>
         <div class="demo-key-panel" id="demo-key-panel" hidden>
           <button class="button button-primary" id="get-demo-key" type="button">Get a demo key</button>
@@ -93,13 +95,15 @@
               <div><dt>Wallet ID</dt><dd id="demo-wallet-id"></dd></div>
               <div><dt>Budget credits</dt><dd id="demo-budget-credits"></dd></div>
             </dl>
-            <p id="demo-key-note">Shown once. Store it now. Confined to the demo tenant (synthetic credits, no real money)</p>
+            <p id="demo-key-note">The API key appears only once. Save it securely with your wallet ID.</p>
           </div>
         </div>
 
         <section class="demo-key-next" aria-labelledby="demo-next-title">
           <h2 id="demo-next-title">Next: permit → invoke → portable receipt</h2>
-          <p><span id="demo-copy-help" hidden>Choose Copy commands to include your key and wallet ID. </span>If copying manually, replace both placeholders. Run the block in a shell with Python 3 and curl. It checks the first MCP response before replaying the same request, then compares both receipt IDs. If a request fails, check its outcome before running the block again. A new run starts a new action.</p>
+          <p><span id="demo-copy-help" hidden>Choose Copy commands to include your key and wallet ID. </span>If copying manually, replace both placeholders. Run the block in a shell with Python 3 and curl. The block checks the first MCP response, retries with the same request key and compares receipt IDs.</p>
+          <p>Each full run creates a new request key and can debit your demo wallet again.
+            If a call is interrupted, <a href="#check-call">check its outcome</a> before retrying.</p>
           <button class="button button-secondary" id="copy-demo-commands" type="button" hidden disabled>Copy commands</button>
           <p id="demo-commands-status" role="status" aria-live="polite"></p>
           <pre id="demo-command-block" tabindex="0" aria-label="Demo commands"><code id="demo-commands">(
@@ -164,7 +168,11 @@ test "$RECEIPT" = "$REPLAY" || { echo "Receipt IDs differ. Check the permit befo
 curl -fsS --max-time 30 "$API/v1/receipts/$RECEIPT/portable" -H "X-API-Key: $KEY" || exit 1
 curl -fsS --max-time 30 "$API/.well-known/trust-keys.json"
 )</code></pre>
-          <p>If the call was interrupted, use the printed permit ID and your demo key to check <code>GET /v1/receipts?permit_id=YOUR_PERMIT_ID</code>. A missing receipt does not establish that the call failed. Confirm the outcome with the tool before starting a new action.</p>
+          <p id="check-call" tabindex="-1">Check <code>GET /v1/receipts?permit_id=YOUR_PERMIT_ID</code>
+            with the original API key and the printed permit ID. A missing receipt leaves the outcome unknown.
+            Confirm the outcome with the tool before retrying.</p>
+          <p>To <a href="/docs/calls-and-request-keys/">retry the same call</a> after a restart,
+            reuse the printed request key, permit ID, wallet and original arguments.</p>
           <p>The final commands fetch the receipt and public keys. Follow the <a href="/proof/">offline verification guide</a> to check the signature.</p>
           <p>Get a key from the terminal</p>
           <pre id="demo-key-terminal" tabindex="0" aria-label="Get a demo key with curl"><code>curl -s -X POST https://api.agentmiddleware.dev/v1/demo/keys</code></pre>

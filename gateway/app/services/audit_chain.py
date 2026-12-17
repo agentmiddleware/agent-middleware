@@ -4,6 +4,7 @@ import asyncio
 import json
 import random
 import re
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, cast
@@ -11,6 +12,7 @@ from typing import Any, cast
 from sqlalchemy import and_, asc, desc, literal, or_, select, true, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.orm import aliased
 
@@ -778,6 +780,7 @@ async def _event_defect(
     *,
     expected_previous_hash: str | None,
     check_signature: bool,
+    session: AsyncSession | None = None,
 ) -> tuple[str | None, dict[str, Any] | None]:
     """``(reason, payload)``: the first defect's reason, or None if sound.
 
@@ -802,6 +805,7 @@ async def _event_defect(
             signed_payload,
             signature=event.signature,
             key_id=event.signature_key_id,
+            session=session,
         )
         if not ok:
             return "audit_signature_invalid", payload
@@ -841,6 +845,8 @@ def _after_cursor(cursor: tuple[int, datetime, str]) -> ColumnElement[bool]:
 
 async def verify_audit_event_link(
     event: ControlPlaneAuditEventModel,
+    *,
+    session: AsyncSession | None = None,
 ) -> AuditChainVerification:
     """Verify one event and its link to its immediate predecessor.
 
@@ -862,10 +868,12 @@ async def verify_audit_event_link(
             complete=False,
         )
     chain_filter = _chain_wallet_filter(event.wallet_id)
-    factory = get_session_factory()
-    async with factory() as session:
+    # The idempotency repair sweep already holds an owner lock. Reuse its
+    # session for the predecessor and signing key even on a one-slot pool.
+    context = nullcontext(session) if session is not None else get_session_factory()()
+    async with context as db:
         if event.seq > 0:
-            result = await session.execute(
+            result = await db.execute(
                 select(cast(Any, ControlPlaneAuditEventModel.chain_hash))
                 .where(
                     chain_filter,
@@ -886,7 +894,7 @@ async def verify_audit_event_link(
             # Rows signed before sequence numbers all store seq=0, so order
             # cannot name the predecessor. Find the row whose chain hash this
             # event claims as its previous hash; none means the link is broken.
-            result = await session.execute(
+            result = await db.execute(
                 select(cast(Any, ControlPlaneAuditEventModel.chain_hash))
                 .where(
                     chain_filter,
@@ -900,10 +908,13 @@ async def verify_audit_event_link(
         else:
             result = None
         predecessor = result.first() if result is not None else None
-    expected_previous = predecessor[0] if predecessor else None
-    reason, _ = await _event_defect(
-        event, expected_previous_hash=expected_previous, check_signature=True
-    )
+        expected_previous = predecessor[0] if predecessor else None
+        reason, _ = await _event_defect(
+            event,
+            expected_previous_hash=expected_previous,
+            check_signature=True,
+            session=db,
+        )
     return AuditChainVerification(
         reason is None,
         1,

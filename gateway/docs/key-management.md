@@ -255,12 +255,20 @@ How an operator can tell a replica is stale:
   gateway does not know, or bound to other key material reports `signing_key`
   as `down` with `signing_key_retired`, `signing_key_disabled`,
   `signing_key_status_invalid` or `signing_key_id_public_key_mismatch`, and
-  readiness answers 503. A load
-  balancer that gates on readiness stops sending traffic to that replica.
+  readiness answers 503. A load balancer that gates on readiness stops
+  sending traffic to that replica.
 - Its governed calls are refused with `signing_key_unavailable`, and so is
   `GET /v1/signing-keys/active` (HTTP 503); the server log carries the
   underlying reason. `GET /v1/signing-keys/{key_id}` and
   `/.well-known/trust-keys.json` keep serving the published keys.
+
+If the key lookup fails, the probes report `signing_key` as `down` with
+state `unreadable` and error `signing_key_row_unavailable`. Check table
+permissions and lock waits even if the basic database probe is green.
+A probe that exceeds its deadline reports a timeout. In either case
+`/health/ready` answers 503 and `/health/dependencies` reports `degraded`.
+The next successful read checks the key again. An empty result is valid
+before first use. Neither probe creates the row.
 
 What a governed call does when the key cannot sign: the governed MCP
 transports (`/mcp/messages`, `/mcp/tools/{tool}/invoke` and `/mcp`), the AWI

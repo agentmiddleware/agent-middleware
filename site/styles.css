@@ -574,7 +574,8 @@ main,
   overflow-wrap: anywhere;
 }
 
-.email-fallback a {
+.email-fallback a,
+.pilot-links a {
   overflow-wrap: anywhere;
 }
 
@@ -1551,6 +1552,10 @@ main,
   margin-top: 3rem;
 }
 
+.demo-key-next p code {
+  overflow-wrap: anywhere;
+}
+
 .demo-key-next pre {
   max-width: 100%;
   overflow-x: auto;
@@ -1616,6 +1621,24 @@ main,
   font-size: 0.95rem;
 }
 
+.footer-sponsor {
+  display: inline-flex;
+  margin-top: 1.25rem;
+  width: fit-content;
+  line-height: 0;
+}
+
+.footer-sponsor:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: 4px;
+}
+
+.footer-sponsor-badge {
+  display: block;
+  width: 151px;
+  height: 32px;
+}
+
 .footer-directory {
   display: grid;
   gap: 0.5rem;
@@ -1631,6 +1654,7 @@ main,
 .footer-directory a {
   color: var(--text);
   width: fit-content;
+  overflow-wrap: anywhere;
 }
 
 .footer-directory a:hover {

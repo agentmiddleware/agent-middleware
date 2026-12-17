@@ -173,7 +173,7 @@ asserted, so a later run either prints the same ones or fails.
 | native + gateway, agent hop | lost, success | 1 | 1 | 1 | 0 | as above |
 | native + gateway, downstream hop | uncertain, uncertain | 1 | 1 | 1 (retained) | 1 | as above; the rail also holds the stored response under the forwarded key |
 | native, agent restart, new key | lost, success | **2** | n/a | n/a | 0 | paid twice |
-| gateway, agent restart, new key | lost, success | **2** | 2 | 2 | 0 | paid twice, both correctly receipted |
+| gateway, agent restart, new key | lost, refused | **1** | 1 | 1 | 0 | `duplicate_request_new_key`; the second payout was refused |
 | native, key reused with a changed amount | success, refused | 1 | n/a | n/a | 0 | refused by the rail |
 | gateway, key reused with a changed amount | success, refused | 1 | 1 | 1 | 0 | `idempotency_key_reused`, refused before dispatch |
 | controls, no fault (all three) | success | 1 | 1 (gateway) | 1 (gateway) | 0 | ordinary successful workflow |
@@ -190,11 +190,11 @@ Read across the lost-response rows:
   recovered by retrying the same key; and, when the gateway itself is the one
   that lost the response, an ambiguity that is receipted, charged once, and
   never repeated.
-- **What no configuration handles:** an agent that restarts, loses its key
-  store, and mints a new key for the same invoice pays twice everywhere.
-  The gateway's two payouts are both correctly authorized, dispatched,
-  debited, and receipted. Identity is the caller's key; the boundary keys on
-  it and cannot recover an identity the caller lost. This is printed under
+- **Agent restart with a new key:** an agent that restarts, loses its key
+  store, and mints a new key for the same invoice pays twice natively. The
+  gateway refuses the second payout as a duplicate (`duplicate_request_new_key`):
+  one dispatch, one debit. This covers a duplicate the gateway can recognize; it
+  does not recover an identity the caller lost in general. This is printed under
   "Remaining limitations" on every run.
 - **Added latency** in this run was about 90 ms per call at the median
   (in-process, no sockets, throwaway SQLite). That bounds the gateway's own
@@ -228,7 +228,7 @@ With gateway, response lost between gateway and agent:
 With gateway, response lost between downstream and gateway:
   ...
 
-Agent restart, new key for the same invoice (no configuration recovers this):
+Agent restart, new key for the same invoice (gateway refuses the duplicate):
   ...
 
 Remaining limitations:

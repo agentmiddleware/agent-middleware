@@ -337,7 +337,8 @@ class Client:
         if key == "auto":
             raise ValueError("key must not be 'auto'; omit key to generate one")
         selected_key = self._client._validate_idempotency_key(
-            request_key(tool, args) if key is None else key
+            request_key(tool, args) if key is None else key,
+            reject_padding=True,
         )
         self.last_request_key = selected_key
 

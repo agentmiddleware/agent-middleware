@@ -188,15 +188,11 @@ def test_effective_duplicate_guard_escalates_only_when_honors_false() -> None:
     # auto is resolved after the soft-mode escalation check, so read_only
     # keeps auto+honors=False at log rather than escalating to enforce.
     assert (
-        effective_duplicate_guard_mode(
-            DuplicateGuardMode.AUTO, False, read_only=True
-        )
+        effective_duplicate_guard_mode(DuplicateGuardMode.AUTO, False, read_only=True)
         == DuplicateGuardMode.LOG
     )
     assert (
-        effective_duplicate_guard_mode(
-            DuplicateGuardMode.AUTO, False, read_only=False
-        )
+        effective_duplicate_guard_mode(DuplicateGuardMode.AUTO, False, read_only=False)
         == DuplicateGuardMode.ENFORCE
     )
 

@@ -249,13 +249,21 @@ evidence. Do not delete the record, mint another intent, refund on timeout
 or release its reservation. An unchanged retry can recover an existing
 signed receipt and replaces the pending reference with its receipt id.
 
-If the checkout owner disappears before a successful payment can be
-recorded, look up the same wallet and intent under
-`/internal/acp/charge-owner-lost` in `idempotency_records`. This internal
-record preserves the original permit, request hash and PaymentIntent even
-if audit signing fails. It contains no payment token. Use it only for
-manual reconciliation. The reservation stays held and a new dispatch is
-blocked.
+The reservation transaction also writes an independent marker under
+`/internal/acp/charge-owner-lost` in `idempotency_records`, keyed by wallet
+and intent. Its presence is normal while the payment is in flight. The
+marker and its matching owner count as one unresolved payment. Finalizing
+a signed receipt or confirming cancellation removes the marker in the same
+transaction that commits the terminal response.
+
+If the owner disappears, preserve the marker for manual reconciliation.
+A new checkout cannot start, and even a competing preparer that began
+earlier cannot dispatch. The marker retains the original request hash
+and permit id without storing the payment token. Inspect its
+`ledger_entry_id` for the Stripe PaymentIntent id. If the charge checkpoint
+fails, AMW attempts to record that id separately, even when audit signing
+fails. An empty value leaves the payment outcome unknown. Keep the
+reservation held and verify the payment with Stripe.
 
 Keep ACP disabled while replacing older workers. Drain them before
 enabling the new checkout path. Older versions can reissue stale payments

@@ -714,20 +714,17 @@ class ACPCommerceAdapter:
         except Exception as exc:
             # Settlement already happened. Never roll back or finalize a
             # replacement owner's intent when our checkpoint lost its row.
-            if isinstance(exc, IdempotencyInProgressError):
-                try:
-                    await idem.preserve_acp_settlement(
-                        wallet_id=agent_wallet_id,
-                        intent_id=request.intent_id,
-                        owner=begun,
-                        permit_id=permit.permit_id,
-                        payment_intent_id=charge["payment_intent_id"],
-                    )
-                except Exception:
-                    # Keep the independent audit path on a storage outage.
-                    logger.error(
-                        "Failed to preserve ACP charge for %s", begun.record_id
-                    )
+            try:
+                await idem.preserve_acp_settlement(
+                    wallet_id=agent_wallet_id,
+                    intent_id=request.intent_id,
+                    owner=begun,
+                    permit_id=permit.permit_id,
+                    payment_intent_id=charge["payment_intent_id"],
+                )
+            except Exception:
+                # Keep the independent audit path on a storage outage.
+                logger.error("Failed to preserve ACP charge for %s", begun.record_id)
             await _record_failure_evidence(
                 "acp_charge_owner_lost"
                 if isinstance(exc, IdempotencyInProgressError)

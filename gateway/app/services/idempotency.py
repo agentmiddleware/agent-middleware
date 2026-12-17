@@ -329,6 +329,24 @@ def _acp_handoff(wallet_id: str, intent_id: str) -> ColumnElement[bool]:
     )
 
 
+def _acp_guard(wallet_id: str, intent_id: str, owner_id: str) -> ColumnElement[bool]:
+    return and_(
+        *_idempotency_predicates(wallet_id, ACP_LOST_SETTLEMENT_ENDPOINT, intent_id),
+        col(IdempotencyRecordModel.record_id) == f"lost-{owner_id}",
+    )
+
+
+async def _retire_acp_guard(
+    session: AsyncSession, wallet_id: str, intent_id: str, owner_id: str
+) -> None:
+    # The terminal owner replaces this temporary dispatch guard atomically.
+    await session.execute(
+        delete(IdempotencyRecordModel)
+        .where(_acp_guard(wallet_id, intent_id, owner_id))
+        .execution_options(synchronize_session=False)
+    )
+
+
 async def _update_owner(
     session: AsyncSession,
     wallet_id: str,
@@ -349,6 +367,18 @@ async def _update_owner(
     )
     if cast(Any, result).rowcount != 1:
         return False
+    if endpoint == ACP_CHECKOUT_ENDPOINT:
+        if values.get("response_json") is not None:
+            await _retire_acp_guard(session, wallet_id, idempotency_key, record_id)
+        elif values.get("ledger_entry_id") is not None:
+            # Keep the provider reference even if the in-flight owner is lost
+            # between this checkpoint and the signed receipt.
+            await session.execute(
+                update(IdempotencyRecordModel)
+                .where(_acp_guard(wallet_id, idempotency_key, record_id))
+                .values(ledger_entry_id=values["ledger_entry_id"])
+                .execution_options(synchronize_session=False)
+            )
     await session.commit()
     return True
 
@@ -815,8 +845,9 @@ class IdempotencyService:
                 )
                 owners = {row.endpoint: row for row in rows}
                 existing = owners.get(endpoint)
-                if ACP_LOST_SETTLEMENT_ENDPOINT in owners and (
-                    existing is None or existing.response_json is None
+                guard = owners.get(ACP_LOST_SETTLEMENT_ENDPOINT)
+                if guard is not None and (
+                    existing is None or guard.record_id != f"lost-{existing.record_id}"
                 ):
                     raise ACPSettlementPendingError("idempotency_in_progress")
             else:
@@ -1362,17 +1393,18 @@ class IdempotencyService:
 
         async def _once() -> None:
             async with factory() as session:
-                session.add(
-                    IdempotencyRecordModel(
-                        record_id=f"lost-{owner.record_id}",
-                        wallet_id=wallet_id,
-                        endpoint=ACP_LOST_SETTLEMENT_ENDPOINT,
-                        idempotency_key=intent_id,
-                        request_hash=owner.request_hash,
-                        operation_kind=ACP_DISPATCHED,
-                        response_reference=permit_id,
-                        ledger_entry_id=payment_intent_id,
+                # A late acknowledgement must never recreate a retired
+                # guard or overwrite a different payment's evidence.
+                await session.execute(
+                    update(IdempotencyRecordModel)
+                    .where(
+                        _acp_guard(wallet_id, intent_id, owner.record_id),
+                        col(IdempotencyRecordModel.request_hash) == owner.request_hash,
+                        col(IdempotencyRecordModel.response_reference) == permit_id,
+                        col(IdempotencyRecordModel.ledger_entry_id).is_(None),
                     )
+                    .values(ledger_entry_id=payment_intent_id)
+                    .execution_options(synchronize_session=False)
                 )
                 await session.commit()
 
@@ -1406,10 +1438,30 @@ class IdempotencyService:
                 col(IdempotencyRecordModel.ledger_entry_id).is_(None),
             )
             .values(operation_kind=ACP_DISPATCHED, response_reference=permit_id)
+            .returning(col(IdempotencyRecordModel.request_hash))
             .execution_options(synchronize_session=False)
         )
-        if cast(Any, result).rowcount != 1:
+        request_hash = result.scalar_one_or_none()
+        if request_hash is None:
             raise IdempotencyInProgressError("idempotency_in_progress")
+        # The owner and its independent guard commit with the reservation.
+        # Uniqueness on (wallet, endpoint, intent) also covers concurrent
+        # attempts whose earlier lookup saw no guard. No Stripe call yet.
+        session.add(
+            IdempotencyRecordModel(
+                record_id=f"lost-{record_id}",
+                wallet_id=wallet_id,
+                endpoint=ACP_LOST_SETTLEMENT_ENDPOINT,
+                idempotency_key=intent_id,
+                request_hash=request_hash,
+                operation_kind=ACP_DISPATCHED,
+                response_reference=permit_id,
+            )
+        )
+        try:
+            await session.flush()
+        except IntegrityError as exc:
+            raise IdempotencyInProgressError("idempotency_in_progress") from exc
 
     async def complete_acp_cancellation(
         self,
@@ -1447,6 +1499,8 @@ class IdempotencyService:
         )
         if cast(Any, result).rowcount != 1:
             raise IdempotencyInProgressError("idempotency_in_progress")
+
+        await _retire_acp_guard(session, wallet_id, intent_id, record_id)
 
     async def cancelled_invoke_is_unspent(
         self,
@@ -1536,6 +1590,8 @@ class IdempotencyService:
         it means the row moved on and nothing is left to release. Returns true
         only when this call committed deletion of the eligible owner.
         """
+        if endpoint == ACP_LOST_SETTLEMENT_ENDPOINT:
+            return False
         if (
             endpoint in {ACTION_MCP_IDEMPOTENCY_ENDPOINT, ACP_CHECKOUT_ENDPOINT}
             and expected_record_id is None
@@ -1906,8 +1962,12 @@ class IdempotencyService:
                                         ).is_not(None),
                                         col(IdempotencyRecordModel.operation_kind)
                                         == "awi_http",
-                                        col(IdempotencyRecordModel.endpoint)
-                                        == ACP_CHECKOUT_ENDPOINT,
+                                        col(IdempotencyRecordModel.endpoint).in_(
+                                            [
+                                                ACP_CHECKOUT_ENDPOINT,
+                                                ACP_LOST_SETTLEMENT_ENDPOINT,
+                                            ]
+                                        ),
                                     ),
                                 ),
                                 cast(
@@ -1921,7 +1981,18 @@ class IdempotencyService:
                     .scalars()
                     .all()
                 )
+                paired_guards = {
+                    f"lost-{row.record_id}"
+                    for row in stuck
+                    if row.endpoint == ACP_CHECKOUT_ENDPOINT
+                }
                 for record in stuck:
+                    if (
+                        record.endpoint == ACP_LOST_SETTLEMENT_ENDPOINT
+                        and record.record_id in paired_guards
+                    ):
+                        # One unresolved payment, even with both rows intact.
+                        continue
                     # Only ACP can verify a checkout receipt and reconstruct
                     # the typed response against the caller's original request.
                     # Its ledger_entry_id holds a Stripe id, never a ledger FK.

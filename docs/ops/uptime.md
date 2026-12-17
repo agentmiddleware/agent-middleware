@@ -22,7 +22,12 @@ The uptime check performs the following validations:
    - JSON `status` field equals `"healthy"`
    - JSON `runtime_degradation.degraded` field is `false`
 
-3. **TLS Certificate**
+3. **Readiness** (`https://api.agentmiddleware.dev/health/ready`)
+   - HTTP 200 with one JSON object and status `ready`
+   - State store, database and signing key each report `up`
+   - MQTT reports `up`, `not_used` or `not_configured`
+
+4. **TLS Certificate**
    - Certificate is valid and not expired
    - Fails if expiry is within 7 days
    - Warns if expiry is within 21 days
@@ -41,7 +46,7 @@ Each HTTP request is configured with:
 This translates to an **error budget** of approximately **3 hours 36 minutes** per 30-day period.
 
 Classify each completed GitHub run as follows.
-- **Success:** All checks pass (both endpoints return healthy, non-degraded responses, and TLS is valid)
+- **Success:** All checks pass (the gateway is healthy, ready and free of reported runtime degradation, and TLS is valid)
 - **Failure:** Any check fails (curl error, non-200 HTTP status, invalid JSON, a body that is not exactly one JSON object, unhealthy status, degraded runtime, or TLS issues)
 
 ## Schedule coverage
@@ -84,13 +89,13 @@ When the run finishes, inspect the workflow run summary.
 
 - **Latency:** Reported for each endpoint in the step summary, for the attempt that decided the check
 - **HTTP Status:** Included in error messages if non-200
-- **Response Body:** A snippet is included in error messages for debugging
+- **Response Body:** Health and dependency checks include response detail. Readiness logs only the HTTP code and timing.
 - **TLS Days:** Number of days until certificate expiry
 
 ## Independent VM probe
 
 The optional [probe](../../scripts/ops/uptime_probe.py) uses Python 3.11 or newer
-and requires no packages or API key. It checks both paths on
+and requires no packages or API key. It checks all three paths on
 `api.agentmiddleware.dev` and the compatibility host `api.thisisatest.tech`.
 Each host has a separate result. Normal TLS validation applies. GitHub still
 checks advance certificate expiry. The probe rejects redirects, incomplete
@@ -129,7 +134,7 @@ python3 -m unittest discover -s scripts/ops -v
 python3 -I scripts/ops/uptime_probe.py
 ```
 
-Expect four successful endpoint results and a final `complete` event with
+Expect six successful endpoint results and a final `complete` event with
 status 0. With approval, install the system units on the monitoring VM.
 Check that `/usr/bin/python3` meets the version requirement. The service
 runs as a dynamic user. Inside the service namespace the state directory

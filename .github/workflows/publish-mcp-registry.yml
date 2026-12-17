@@ -33,6 +33,8 @@ jobs:
       MCP_PUBLISHER_SHA256: 30151c42b54148b753b35822aad96b3c408455adbd253a88a41acf94b00a8692
 
     steps:
+      # Inline before checkout: do not trust a non-default ref's tree to enforce
+      # this gate. Keep in lockstep with scripts/ci/publish-mcp-registry-gates.sh.
       - name: Require default branch
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
@@ -40,6 +42,10 @@ jobs:
         run: |
           set -euo pipefail
           expected="refs/heads/${DEFAULT_BRANCH}"
+          if [ -z "${DEFAULT_BRANCH}" ] || [ -z "${REF}" ]; then
+            echo "Refuse to publish: DEFAULT_BRANCH and REF are required."
+            exit 1
+          fi
           if [ "${REF}" != "${expected}" ]; then
             echo "Refuse to publish from '${REF}'. Run this workflow from '${DEFAULT_BRANCH}' only."
             exit 1

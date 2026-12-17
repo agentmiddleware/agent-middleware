@@ -86,10 +86,10 @@ def bucket_for(now: float, window_seconds: int) -> int:
 def is_no_effect_failure(response_json: Any) -> bool:
     """True when a stored governed result is a refunded pre-dispatch failure.
 
-    Only the pre-dispatch path stores ``upstream_result`` as the gateway's own
-    ``{"error": "failed_refunded", "error_code": ...}`` terminal payload with a
-    ``failed_refunded`` receipt: nothing reached the upstream, so a retry must
-    run again rather than replay the failure.
+    Both a pre-dispatch failure and a tool error after dispatch can be
+    refunded. A registered executor controls the latter's upstream_result.
+    Require the gateway's own reason and a matching receipt reason when
+    present. An ambiguous result must keep its existing slot.
     """
     if isinstance(response_json, str):
         try:
@@ -100,10 +100,21 @@ def is_no_effect_failure(response_json: Any) -> bool:
         return False
     upstream = response_json.get("upstream_result")
     receipt = response_json.get("receipt")
+    reason = response_json.get("error")
     return (
-        isinstance(upstream, dict)
+        reason
+        in (
+            "upstream_pre_dispatch_failed",
+            "upstream_unreachable",  # Legacy envelope.
+            "failed_refunded",  # Reconciled stale prepared attempt.
+            "insufficient_funds",
+            "wallet_expired",
+            "wallet_frozen",
+        )
+        and isinstance(upstream, dict)
         and upstream.get("error") == "failed_refunded"
         and "error_code" in upstream
         and isinstance(receipt, dict)
         and receipt.get("outcome") == "failed_refunded"
+        and receipt.get("reason_code") in (None, reason)
     )

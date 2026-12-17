@@ -378,6 +378,50 @@ async def test_intent_release_only_before_debit_or_claim(pilot, client, monkeypa
 
 
 @pytest.mark.asyncio(loop_scope="session")
+async def test_uncertain_intent_survives_new_caller_and_grant_expiry(
+    client, pilot, monkeypatch
+):
+    """The operation survives credential turnover without blocking a new intent."""
+    first = await pilot.issue(client)
+    pilot.upstream.mode = "delivery_uncertain"
+    original = (await _invoke(client, first))["error"]["data"]["receipt"]
+    assert original["outcome"] == "delivery_uncertain"
+    assert pilot.upstream.dispatch_count == 1
+
+    # A restarted caller presents a fresh signed authorization and request key
+    # under a different wallet and permit after the original grant expired.
+    expiry = _verify(first).expires_at
+    monkeypatch.setattr("app.services.intents.utc_now", lambda: expiry)
+    pilot.upstream.mode = "success"
+    fresh = await pilot.issue(client)
+    fresh["header"] = pilot.sign(fresh, exp=int(time.time()) + 600)
+    assert fresh["permit_id"] != first["permit_id"]
+    assert fresh["agent_wallet_id"] != first["agent_wallet_id"]
+    assert (await _preflight(client, fresh))["reason_code"] == "intent_already_used"
+    denied = (await _invoke(client, fresh))["error"]
+    assert denied["message"] == "intent_already_used"
+    assert pilot.upstream.dispatch_count == 1
+    async with get_session_factory()() as session:
+        assert not await session.scalar(
+            select(LedgerEntryModel).where(
+                LedgerEntryModel.wallet_id == fresh["agent_wallet_id"],
+                LedgerEntryModel.action == "debit",
+            )
+        )
+        permit = await session.get(PermitModel, fresh["permit_id"])
+        assert permit.spent_credits == 0
+
+    # The same arguments may legitimately belong to a distinct operation.
+    pilot.operation = uuid.uuid4().hex
+    independent = await pilot.issue(client)
+    independent["header"] = pilot.sign(independent, exp=int(time.time()) + 600)
+    assert (await _invoke(client, independent))["result"]["receipt"][
+        "outcome"
+    ] == "success"
+    assert pilot.upstream.dispatch_count == 2
+
+
+@pytest.mark.asyncio(loop_scope="session")
 @pytest.mark.parametrize("reason", ["intent_expired", "intent_policy_invalid"])
 async def test_post_debit_rejection_refunds_once_without_dispatch(
     pilot, client, monkeypatch, reason

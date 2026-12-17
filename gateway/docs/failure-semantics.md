@@ -399,6 +399,15 @@ JSON-RPC id is not part of it, because retries carry fresh ids.
 - **No-effect failures retry.** If the stored result is a refunded
   pre-dispatch failure, the retry moves to the next attempt slot and runs
   again (up to three attempts per window) instead of replaying the failure.
+  A tool that returned an error after dispatch may also have its charge
+  refunded. In that case the gateway replays the error and receipt within
+  the window, even if the tool's response describes a refund.
+
+For protection across changes of key or permit, use the
+[signed intent pilot](intent-pilot.md). A newly signed grant for the same
+principal, provider target and business operation cannot dispatch a second
+time after an uncertain send, even after the first grant expires. Assign a
+distinct operation ID to each deliberate repeat.
 
 Two deliberately identical un-keyed calls inside one window still collapse
 into one; clients that need repeats must send their own key. The gateway never mints a

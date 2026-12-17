@@ -1198,6 +1198,48 @@ async def test_unkeyed_retry_after_no_effect_failure_runs_again(
 
 
 @pytest.mark.anyio
+async def test_unkeyed_retry_after_dispatched_refund_keeps_original_slot(
+    client, standard_mcp_enabled, clean_database
+):
+    """A registered executor's returned error is not proof of non-dispatch."""
+    from tests.test_mcp_upstream_governed import (
+        FakeUpstreamExecutor,
+        _register_upstream,
+    )
+
+    tool = f"echo-after-dispatch-{uuid4().hex[:8]}"
+    agent = await provision_agent_wallet(client)
+    headers = {**agent["agent_headers"], **MCP_HEADERS}
+    executor = FakeUpstreamExecutor(
+        "returned_error",
+        result_payload={
+            "content": [],
+            "isError": True,
+            "error": "failed_refunded",
+            "error_code": "upstream_connection_failed",
+        },
+    )
+    _register_upstream(tool, executor)
+    try:
+        first = (await _call(client, headers, tool, 1)).json()["error"]
+        assert first["message"] == "upstream_returned_error"
+        receipt = first["data"]["receipt"]
+        assert receipt["outcome"] == "failed_refunded"
+        assert receipt["reason_code"] == "upstream_returned_error"
+        assert executor.dispatch_count == 1
+        ledger = await _ledger_debits(client, agent, tool)
+        assert ledger
+
+        executor.mode = "success"
+        retry = await _call(client, headers, tool, 2)
+        assert executor.dispatch_count == 1
+        assert retry.json()["error"]["data"]["receipt"] == receipt
+        assert await _ledger_debits(client, agent, tool) == ledger
+    finally:
+        get_service_registry().unregister_local(tool)
+
+
+@pytest.mark.anyio
 async def test_simultaneous_identical_unkeyed_calls_dispatch_once(
     client, standard_mcp_enabled, clean_database
 ):

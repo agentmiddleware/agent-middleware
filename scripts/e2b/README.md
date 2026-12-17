@@ -23,7 +23,10 @@ chmod +x scripts/e2b/run_failure_tests
 ```
 
 Dry run uses the same scenario selection and summary table as the E2B path.
-It does not create sandboxes and does not read `E2B_API_KEY`.
+It does not create sandboxes and does not read `E2B_API_KEY`. On POSIX each local
+scenario runs in a separate process group. A command timeout, SIGTERM or
+Ctrl-C stops the wrapper and its descendants in that group. On other
+platforms the runner terminates the direct child only.
 
 ## Reading the results
 

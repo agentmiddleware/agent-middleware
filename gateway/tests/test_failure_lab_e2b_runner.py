@@ -67,7 +67,7 @@ def dry_run(monkeypatch, capsys):
                 command, returncode, json.dumps(document), ""
             )
 
-        monkeypatch.setattr(subprocess, "run", replay)
+        monkeypatch.setitem(runner["main"].__globals__, "_local_command", replay)
         code = runner["main"](["--dry-run", "--test", test_id])
         output = capsys.readouterr().out
         row = next(line for line in output.splitlines() if line.startswith(test_id))

@@ -1,0 +1,77 @@
+"""Real process trees, with no uv, account or provider involved."""
+
+import os
+import runpy
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+RUNNER = Path(__file__).resolve().parents[2] / "scripts/e2b/run_failure_tests"
+pytestmark = pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
+
+
+def _tree_command(folder: Path) -> list[str]:
+    # The grandchild holds the pipe open and ignores graceful termination.
+    child = """
+from pathlib import Path
+import signal, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+Path('started').touch()
+time.sleep(1.8)
+Path('orphan').touch()
+"""
+    parent = f"""
+import subprocess, sys
+subprocess.run([sys.executable, "-c", {child!r}], check=True)
+"""
+    return [sys.executable, "-c", parent]
+
+
+def test_timeout_stops_process_tree(tmp_path):
+    runner = runpy.run_path(str(RUNNER))
+    with pytest.raises(subprocess.TimeoutExpired):
+        runner["_local_command"](_tree_command(tmp_path), cwd=tmp_path, timeout=1)
+    assert (tmp_path / "started").is_file()
+    time.sleep(1.9)
+    assert not (tmp_path / "orphan").exists()
+
+
+def test_shutdown_skips_queued_local_commands(tmp_path):
+    runner = runpy.run_path(str(RUNNER))
+    runner["_SHUTTING_DOWN"].set()
+    with pytest.raises(InterruptedError):
+        runner["_local_command"](_tree_command(tmp_path), cwd=tmp_path, timeout=10)
+    assert not (tmp_path / "started").exists()
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
+def test_cancel_dry_run_stops_descendants_without_waiting_for_timeout(tmp_path, sig):
+    # Exercise the CLI's own signal handler and real pool worker in isolation.
+    script = f"""
+import runpy
+from pathlib import Path
+runner = runpy.run_path({str(RUNNER)!r})
+module = runner["main"].__globals__
+module["failure_lab_command"] = lambda *a: {_tree_command(tmp_path)!r}
+module["resolve_layout"] = lambda *a: runner["LabLayout"](Path.cwd(), Path.cwd(), "monorepo", ())
+module["discover_scenarios"] = lambda *a: [runner["Scenario"]("T01", "local", "fast", Path.cwd())]
+raise SystemExit(runner["main"](["--dry-run", "--command-timeout", "60"]))
+"""
+    with subprocess.Popen([sys.executable, "-c", script], cwd=tmp_path) as proc:
+        try:
+            deadline = time.monotonic() + 8
+            while not (tmp_path / "started").exists():
+                assert proc.poll() is None
+                assert time.monotonic() < deadline
+                time.sleep(0.02)
+            proc.send_signal(sig)
+            assert proc.wait(timeout=5) == 128 + sig
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    time.sleep(1.9)
+    assert not (tmp_path / "orphan").exists()

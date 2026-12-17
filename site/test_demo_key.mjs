@@ -333,7 +333,11 @@ test("the walkthrough binds an explicit permit and reuses a single MCP request k
   assert.equal(body.method, "tools/call");
   assert.equal(body.params.name, "partner.echo");
   assert.equal(body.params.arguments.message, "hello from the AMW demo");
-  assert.match(commandTemplate, /receipt\.get\("request_hash"\) != hashlib\.sha256/);
+  assert.match(commandTemplate, /print\(hashlib\.sha256\(encoded\.encode\(\)\)\.hexdigest\(\)\)/);
+  assert.match(commandTemplate, /receipt\.get\("request_hash"\) != sys\.argv\[3\]/);
+  assert.match(commandTemplate, /-o "\$PROOF\/receipt.json"/);
+  assert.match(commandTemplate, /-o "\$PROOF\/trust-keys.json"/);
+  assert.match(commandTemplate, /from amw import key_set_from_document, verify_bundle[\s\S]+?PERMIT_REPLY=/);
   assert.doesNotMatch(commandTemplate, /^\s*#/m, "interactive zsh treats pasted comments as commands");
   assert.ok(commandTemplate.indexOf("Permit ID:") > 0);
   assert.ok(commandTemplate.indexOf("Permit ID:") < commandTemplate.indexOf("RECEIPT=$(call_echo)"));

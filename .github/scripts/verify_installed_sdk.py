@@ -49,7 +49,9 @@ def main() -> int:
     for name in ("amw", "b2a_sdk"):
         module = importlib.import_module(name)
         installed = dist.locate_file(f"{name}/__init__.py")
-        if module.__version__ != expected or not Path(module.__file__).samefile(installed):
+        if module.__version__ != expected or not Path(module.__file__).samefile(
+            installed
+        ):
             raise SystemExit(f"Unexpected SDK version or import path for {name}")
 
     checks = ReleaseChecks()

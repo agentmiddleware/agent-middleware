@@ -83,6 +83,15 @@ def _top_up_url(value: Any) -> str | None:
     return None
 
 
+def _idempotency_headers(key: str, extra: dict[str, str] | None = None) -> httpx.Headers:
+    """Encode only the key as UTF-8, preserving the HTTPX defaults for other headers."""
+    headers = httpx.Headers(extra)
+    # HTTPX encodes str headers as ASCII. The gateway reads the raw key bytes
+    # as UTF-8 and compares that text verbatim with the JSON-RPC context.
+    headers.update({b"Idempotency-Key": key.encode("utf-8")})
+    return headers
+
+
 def new_idempotency_key() -> str:
     """Mint a fresh caller-owned idempotency key.
 
@@ -272,6 +281,10 @@ class AgentMiddlewareClient:
         if len(key) > 128:
             raise ValueError("idempotency_key must be at most 128 characters")
         AgentMiddlewareClient._reject_header_controls(key, "idempotency_key")
+        try:
+            key.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError("idempotency_key must be valid UTF-8") from exc
         return key
 
     @staticmethod
@@ -417,7 +430,7 @@ class AgentMiddlewareClient:
             "POST",
             "/v1/permits",
             wallet_id=request.issuer_wallet_id,
-            headers={"Idempotency-Key": key},
+            headers=_idempotency_headers(key),
             json=request.to_payload(),
         )
         try:
@@ -440,7 +453,7 @@ class AgentMiddlewareClient:
             "POST",
             "/v1/action-permits",
             wallet_id=request.issuer_wallet_id,
-            headers={"Idempotency-Key": key},
+            headers=_idempotency_headers(key),
             json=request.to_payload(),
         )
         try:
@@ -575,10 +588,9 @@ class AgentMiddlewareClient:
             "POST",
             "/v1/tools/preflight",
             wallet_id=wallet_id,
-            headers={
-                "Idempotency-Key": key,
-                **({"X-AMW-Intent": intent} if intent is not None else {}),
-            },
+            headers=_idempotency_headers(
+                key, {"X-AMW-Intent": intent} if intent is not None else None
+            ),
             json={
                 "tool": name,
                 "arguments": arguments,
@@ -683,11 +695,13 @@ class AgentMiddlewareClient:
             "POST",
             "/mcp/messages",
             wallet_id=wallet_id,
-            headers={
-                "Idempotency-Key": key,
-                "X-AMW-Diagnostics": "1",
-                **({"X-AMW-Intent": intent} if intent is not None else {}),
-            },
+            headers=_idempotency_headers(
+                key,
+                {
+                    "X-AMW-Diagnostics": "1",
+                    **({"X-AMW-Intent": intent} if intent is not None else {}),
+                },
+            ),
             json=request_payload,
         )
         error = envelope.get("error")
@@ -906,7 +920,7 @@ class AgentMiddlewareClient:
             if idempotency_key is not None
             else new_idempotency_key()
         )
-        headers = {"Idempotency-Key": key}
+        headers = _idempotency_headers(key)
         if idempotency_key is None:
             warnings.warn(
                 "charge() without idempotency_key is not replay-safe across calls: "
@@ -1310,7 +1324,7 @@ class AgentMiddlewareClient:
         payload = await self._request_json(
             "POST",
             "/v1/billing/acp/checkout",
-            headers={"Idempotency-Key": key},
+            headers=_idempotency_headers(key),
             params={
                 "sponsor_wallet_id": sponsor_wallet_id,
                 "agent_wallet_id": agent_wallet_id,

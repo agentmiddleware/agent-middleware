@@ -167,7 +167,7 @@ async def _run_call_that_loses_its_key(
     return {"ctx": ctx, "permit": permit, "body": body, "resp": resp}
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio
 async def test_a_refund_whose_receipt_cannot_be_signed_is_still_recorded(
     client: AsyncClient, clean_database: None, key_lost_mid_call_tool
 ) -> None:
@@ -216,7 +216,7 @@ async def test_a_refund_whose_receipt_cannot_be_signed_is_still_recorded(
     assert replayed["receipt_id"] is None
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio
 async def test_a_replica_that_cannot_sign_leaves_the_item_unsigned(
     client: AsyncClient, clean_database: None, key_lost_mid_call_tool
 ) -> None:
@@ -233,7 +233,7 @@ async def test_a_replica_that_cannot_sign_leaves_the_item_unsigned(
     assert UNSIGNED_RECEIPT_KEY in json.loads(record.response_json or "{}")
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio
 async def test_a_replica_that_can_sign_completes_the_item_and_it_can_be_refunded(
     client: AsyncClient, clean_database: None, key_lost_mid_call_tool
 ) -> None:
@@ -299,7 +299,7 @@ async def get_receipt_service_verifies(receipt_id: str) -> bool:
         return await get_receipt_service().verify_model(receipt, session=session)
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio
 async def test_a_tampered_stored_payload_is_never_signed(
     client: AsyncClient, clean_database: None, key_lost_mid_call_tool
 ) -> None:
@@ -344,7 +344,7 @@ async def test_a_tampered_stored_payload_is_never_signed(
     assert after.status_code == record.status_code
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio
 async def test_a_receipt_signed_later_carries_the_fields_the_signed_path_writes(
     client: AsyncClient, clean_database: None, key_lost_mid_call_tool
 ) -> None:
@@ -454,7 +454,7 @@ async def test_a_receipt_signed_later_carries_the_fields_the_signed_path_writes(
     assert later.audit_event_id is None
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio
 async def test_the_periodic_cleanup_runs_the_unsigned_signer(
     clean_database: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -499,7 +499,7 @@ async def test_the_periodic_cleanup_runs_the_unsigned_signer(
         await asyncio.wait_for(called.wait(), timeout=10)
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio
 async def test_an_item_that_can_never_be_signed_does_not_block_newer_items(
     client: AsyncClient, clean_database: None, key_lost_mid_call_tool
 ) -> None:
@@ -633,7 +633,7 @@ async def _record_of_a_call_to_an_unregistered_tool(
     return record
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio
 async def test_a_denial_that_repeats_the_marker_name_is_not_an_unsigned_item(
     client: AsyncClient,
     clean_database: None,
@@ -731,7 +731,7 @@ async def test_a_denial_that_repeats_the_marker_name_is_not_an_unsigned_item(
     assert await service.sign_unsigned_pending(limit=1) == (0, 0)
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio
 async def test_a_pass_reads_items_recorded_at_the_same_instant_once_each(
     client: AsyncClient, clean_database: None, key_lost_mid_call_tool
 ) -> None:
@@ -802,7 +802,7 @@ async def test_a_pass_reads_items_recorded_at_the_same_instant_once_each(
     assert await service.sign_unsigned_pending(limit=2) == (0, 0)
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio
 @pytest.mark.parametrize("limit", [1, 50])
 @pytest.mark.parametrize("failure", ["receipt", "refund_lookup", "missing_payload"])
 async def test_an_unexpected_item_error_does_not_block_newer_items(
@@ -905,7 +905,7 @@ async def test_an_unexpected_item_error_does_not_block_newer_items(
         assert await _count(LedgerEntryModel) == ledger_entries_before
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "stage", ["_refund_landed_and_budget_released", "create_pending"]
 )

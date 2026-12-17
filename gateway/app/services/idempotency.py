@@ -1231,6 +1231,90 @@ class IdempotencyService:
             ),
         )
 
+    async def release_stale_permit_expired_denial(
+        self,
+        *,
+        record: IdempotencyRecordModel,
+        key_id: str | None,
+        presented_permit_id: str | None,
+    ) -> bool:
+        """Recheck a stored ``permit_expired`` denial against the live permit.
+
+        A ``permit_expired`` denial asserts a time-bound fact: when the
+        denial was stored, the permit was past ``expires_at``. Renewal --
+        extending that permit, or presenting its replacement -- can make
+        the fact false, and a same-key retry must then be re-evaluated
+        instead of replaying the stored denial (or, when the replacement
+        permit changed the request fingerprint, refusing
+        ``idempotency_key_reused``).
+
+        This is deliberately narrower than ``release_stored_denial`` and is
+        not gated by ``MCP_RELEASE_EFFECT_FREE_DENIALS``: it applies only
+        when the signed denial receipt's reason is exactly
+        ``permit_expired`` and the permit presented on the retry is
+        currently active and unexpired. The stored record itself captures
+        nothing about the permit's state at denial time; the staleness
+        signal is the signed receipt's reason plus the presented permit's
+        live state, which is all the record and the permit row carry.
+        Every ``is_releasable_denial`` invariant must also hold (signed
+        receipt verifies, no ledger entry, no dispatch, no spent
+        approval), so a charged or dispatched call can never be freed
+        here, and any other stored denial keeps the configured policy.
+        """
+        if (
+            record.endpoint != GOVERNED_MCP_IDEMPOTENCY_ENDPOINT
+            or record.status_code < 400
+            or not record.response_reference
+            or record.ledger_entry_id is not None
+            or not presented_permit_id
+        ):
+            return False
+
+        async def _once() -> bool:
+            async with get_session_factory()() as session, session.begin():
+                # A conditional write takes the SQLite writer lock too. A
+                # competing retry may already have replaced this exact owner.
+                locked = await session.execute(
+                    update(IdempotencyRecordModel)
+                    .where(
+                        *_idempotency_predicates(
+                            record.wallet_id, record.endpoint, record.idempotency_key
+                        ),
+                        col(IdempotencyRecordModel.record_id) == record.record_id,
+                        col(IdempotencyRecordModel.response_reference)
+                        == record.response_reference,
+                    )
+                    .values(status_code=IdempotencyRecordModel.status_code)
+                    .execution_options(synchronize_session=False)
+                )
+                if cast(Any, locked).rowcount != 1:
+                    return False
+                owner = await session.get(IdempotencyRecordModel, record.record_id)
+                if owner is None or not await is_releasable_denial(
+                    owner, key_id=key_id, session=session
+                ):
+                    return False
+                receipt = await session.get(ReceiptModel, owner.response_reference)
+                if receipt is None or receipt.reason_code != "permit_expired":
+                    return False
+                permit = await session.get(PermitModel, presented_permit_id)
+                if (
+                    permit is None
+                    or permit.subject_wallet_id != owner.wallet_id
+                    or permit.status != "active"
+                    or to_naive_utc(permit.expires_at) <= utc_now()
+                ):
+                    return False
+                _archive_denial(owner)
+                return True
+
+        return await run_with_write_conflict_retry(
+            _once,
+            on_exhausted=lambda exc: IdempotencyInProgressError(
+                "idempotency_in_progress"
+            ),
+        )
+
     async def complete(
         self,
         *,
@@ -1316,6 +1400,66 @@ class IdempotencyService:
         # Exhaustion must not invent a completed outcome or release the key:
         # the caller may have already committed effects before reaching here.
         await run_with_write_conflict_retry(_once, on_exhausted=lambda exc: exc)
+
+    async def cancelled_invoke_is_unspent(
+        self,
+        *,
+        wallet_id: str,
+        endpoint: str,
+        idempotency_key: str,
+        expected_record_id: str,
+        approval: tuple[str, str] | None = None,
+    ) -> bool:
+        """Resolve a cancelled local debit or interrupted approval before unwind.
+
+        The charging coroutine has exited. Its transaction may still be
+        committing: take the same owner lock as billing before inspecting the
+        checkpoint and operation ledger. The no-op write also acquires a
+        SQLite writer lock, where FOR UPDATE alone would not wait.
+        """
+        factory = get_session_factory()
+        async with factory() as session, session.begin():
+            locked = await session.execute(
+                update(IdempotencyRecordModel)
+                .where(
+                    *_idempotency_predicates(wallet_id, endpoint, idempotency_key),
+                    col(IdempotencyRecordModel.record_id) == expected_record_id,
+                    col(IdempotencyRecordModel.ledger_entry_id).is_(None),
+                    col(IdempotencyRecordModel.response_reference).is_(None),
+                    col(IdempotencyRecordModel.response_json).is_(None),
+                )
+                .values(status_code=IdempotencyRecordModel.status_code)
+                .returning(col(IdempotencyRecordModel.operation_kind))
+                .execution_options(synchronize_session=False)
+            )
+            kind = locked.scalar_one_or_none()
+            if kind is None or (approval is None and kind != "local"):
+                return False
+            if (
+                await session.scalar(
+                    select(col(LedgerEntryModel.entry_id))
+                    .where(col(LedgerEntryModel.operation_key) == expected_record_id)
+                    .limit(1)
+                )
+                is not None
+            ):
+                return False
+            if approval is None:
+                return True
+            # The approval commit can have landed even when its result never
+            # reached the caller. Serialize this read with the single-use CAS.
+            permit_id, tool = approval
+            status = await session.scalar(
+                select(col(HumanApprovalModel.status))
+                .where(
+                    col(HumanApprovalModel.wallet_id) == wallet_id,
+                    col(HumanApprovalModel.permit_id) == permit_id,
+                    col(HumanApprovalModel.tool) == tool,
+                    col(HumanApprovalModel.idempotency_key) == idempotency_key,
+                )
+                .with_for_update()
+            )
+            return status != "consumed"
 
     async def abandon(
         self,

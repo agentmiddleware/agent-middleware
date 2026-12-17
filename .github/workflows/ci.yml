@@ -368,7 +368,7 @@ jobs:
           python-version: "3.12"
           enable-cache: false
       - name: Test framework integrations
-        run: uv run --no-project --isolated --python 3.12 --with "pytest==${PYTEST_VERSION}" --with-editable './sdk/python[verify]' python -m pytest integrations/framework_integrations/tests -q -rs
+        run: uv run --no-project --isolated --python 3.12 --with "pytest==${PYTEST_VERSION}" --with 'langchain-core>=1,<2' --with-editable './sdk/python[verify]' python -m pytest integrations/framework_integrations/tests -q -rs
 
   postgres-concurrency:
     # Proves the PostgreSQL row-lock behavior the default SQLite run cannot:

@@ -265,6 +265,30 @@ fails, AMW attempts to record that id separately, even when audit signing
 fails. An empty value leaves the payment outcome unknown. Keep the
 reservation held and verify the payment with Stripe.
 
+**Read-only reconciliation for a missing owner.** A linked receipt prevents
+deletion of its owner through the receipt foreign key. If the receipt and
+owner are present, let the original request recover the signed result.
+If the owner is missing, use the marker as evidence of a possible payment.
+
+1. Read the permit named by the marker. Check its subject wallet, issuer,
+   subject key, merchant domain and authorized budget against the original
+   order. Obtain the line items from the merchant's order record. Keep the
+   Shared Payment Token out of this process.
+2. Compare the marker's `request_hash` with `sha256_hex` of the same
+   fields used by `ACPCommerceAdapter._idempotency_payload`. Use the original
+   `intent_id`, `sponsor_wallet_id`, `agent_wallet_id`, `key_id`,
+   `merchant_domain`, `client_total` and `line_items_digest`. Compute the
+   last field with `line_items_digest` on the original ordered lines. A new
+   key or a reordered cart does not establish a match.
+3. Use Stripe's read-only payment and request history. Search for the
+   PaymentIntent id or the original `acp-{intent_id}:{agent_wallet_id}`
+   request key. Compare the currency, amount, amount received and final
+   status with the order and any signed audit event. Record the outcome
+   in the operator case, including any evidence that could not be verified.
+4. Escalate a missing owner for financial reconciliation. The marker blocks
+   a repeat purchase with that intent even after review. It cannot authorize
+   a new charge, a refund, a replacement receipt or a budget release.
+
 Keep ACP disabled while replacing older workers. Drain them before
 enabling the new checkout path. Older versions can reissue stale payments
 and cannot recognize the dispatch claim. Unmarked legacy records without

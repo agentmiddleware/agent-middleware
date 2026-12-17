@@ -1850,6 +1850,29 @@ async def test_acp_stale_intent_crashed_after_receipt_recovers_from_receipt(
         1,
     )
 
+    # Once the receipt exists the owner cannot disappear on its own.
+    # A lost completion and a lost pre-receipt owner are distinct failures.
+    from sqlalchemy import delete
+    from sqlalchemy.exc import IntegrityError
+
+    from app.db.database import get_session_factory
+    from app.db.models import IdempotencyRecordModel
+
+    owner = await get_idempotency_service().get_record(
+        wallet_id=ctx["agent_wallet_id"],
+        endpoint=ACP_CHECKOUT_ENDPOINT,
+        idempotency_key=request.intent_id,
+    )
+    assert owner is not None and marker.record_id == f"lost-{owner.record_id}"
+    async with get_session_factory()() as session:
+        with pytest.raises(IntegrityError):
+            async with session.begin():
+                await session.execute(
+                    delete(IdempotencyRecordModel).where(
+                        IdempotencyRecordModel.record_id == owner.record_id
+                    )
+                )
+
     # Restore the real complete so recovery can finish the record.
     monkeypatch.setattr(IdempotencyService, "complete", original_complete)
 

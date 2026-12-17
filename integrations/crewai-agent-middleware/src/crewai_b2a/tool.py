@@ -1,6 +1,7 @@
 """CrewAI Tool for Agent Middleware API."""
 
 import asyncio
+import json
 import threading
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
@@ -76,7 +77,16 @@ def _tool_arguments(value: object) -> dict[str, Any]:
         return {}
     if not isinstance(value, dict):
         raise TypeError("arguments must be an object")
-    return value
+    # Freeze the JSON payload before an await or handoff to another loop.
+    # Reject conversions that change keys or values (for example integer keys).
+    try:
+        encoded = json.dumps(value, allow_nan=False, ensure_ascii=False).encode("utf-8")
+        snapshot = json.loads(encoded)
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise ValueError("arguments must be valid JSON") from exc
+    if snapshot != value:
+        raise ValueError("arguments must round-trip as JSON")
+    return snapshot
 
 
 def _receipt_id_from_payload(payload: object) -> str | None:
@@ -448,7 +458,7 @@ class CrewAIB2ATool(BaseTool):
                     kwargs.get("permit_idempotency_key"),
                     "permit_idempotency_key",
                 )
-                arguments = _tool_arguments(kwargs.get("arguments", {}))
+                arguments = kwargs["arguments"]
                 request = self._permit_request(tool_name, permit_key)
                 if permit_key in self._permit_cache and not replay_permit:
                     permit_id = self._permit_cache[permit_key]
@@ -503,6 +513,11 @@ class CrewAIB2ATool(BaseTool):
             and self.sync_client_factory is None
         ):
             return "Error: sync_client_factory is required for sync calls with a borrowed client"
+        if operation == "call_tool":
+            try:
+                arguments = _tool_arguments(arguments)
+            except (TypeError, ValueError) as exc:
+                return _error_text(exc)
         replay_permit = self._begin_permit_call(operation, permit_idempotency_key)
         coro = self._execute(
             operation,
@@ -538,6 +553,8 @@ class CrewAIB2ATool(BaseTool):
     ) -> str:
         """Asynchronous operation on the client's owning loop."""
         try:
+            if operation == "call_tool":
+                arguments = _tool_arguments(arguments)
             replay_permit = self._begin_permit_call(operation, permit_idempotency_key)
             try:
                 coro = self._execute(

@@ -683,3 +683,65 @@ async def test_copied_tool_does_not_spend_the_original_permit_on_another_wallet(
 def test_base_url_defaults_to_the_production_api():
     tool = CrewAIB2ATool(api_key="tenant-a-key", wallet_id="wallet-1")
     assert tool.base_url == "https://api.agentmiddleware.dev"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "invalid", [float("nan"), float("inf"), object(), "\ud800", {1: "x"}]
+)
+async def test_invalid_nested_arguments_do_not_mint_permit(invalid):
+    seen = []
+
+    async def handler(request):
+        seen.append(request.url.path)
+        return httpx.Response(201, json=_permit_payload())
+
+    tool, client = _tool(httpx.MockTransport(handler))
+    try:
+        result = await tool._arun(
+            operation="call_tool",
+            tool_name="partner.search",
+            idempotency_key="invoke",
+            permit_idempotency_key="permit",
+            arguments={"query": [{"value": invalid}]},
+        )
+        assert seen == []
+        assert result.startswith("Error: arguments")
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [True, False])
+async def test_permit_wait_cannot_change_tool_arguments(sync):
+    supplied = {"query": [{"value": "original"}]}
+    sent = []
+
+    async def handler(request):
+        if request.url.path == "/v1/permits":
+            supplied["query"][0]["value"] = "changed"
+            return httpx.Response(201, json=_permit_payload())
+        sent.append(json.loads(request.content)["params"]["arguments"])
+        return httpx.Response(200, json=_invoke_response())
+
+    transport = httpx.MockTransport(handler)
+    tool, client = _tool(transport)
+    call = {
+        "operation": "call_tool",
+        "tool_name": "partner.search",
+        "idempotency_key": "invoke",
+        "permit_idempotency_key": "permit",
+        "arguments": supplied,
+    }
+    try:
+        if sync:
+            tool.sync_client_factory = lambda: B2AClient(
+                api_key="test-key", transport=transport
+            )
+            tool._run(**call)
+        else:
+            await tool._arun(**call)
+        assert sent == [{"query": [{"value": "original"}]}]
+    finally:
+        tool.close()
+        await client.close()

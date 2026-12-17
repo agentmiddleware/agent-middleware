@@ -1,5 +1,6 @@
 """Internal tool implementations."""
 
+import json
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -64,6 +65,19 @@ def _caller_idempotency_key(value: object, field: str) -> str:
     if any(ord(char) < 32 or ord(char) == 127 for char in key):
         raise ValueError(f"{field} must not contain control characters")
     return key
+
+
+def _snapshot_arguments(value: dict[str, Any]) -> dict[str, Any]:
+    # Freeze the JSON payload before an await or handoff to another loop.
+    # Reject conversions that change keys or values (for example integer keys).
+    try:
+        encoded = json.dumps(value, allow_nan=False, ensure_ascii=False).encode("utf-8")
+        snapshot = json.loads(encoded)
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise ValueError("arguments must be valid JSON") from exc
+    if snapshot != value:
+        raise ValueError("arguments must round-trip as JSON")
+    return snapshot
 
 
 def _require_tool_name(tool_name: object) -> str:
@@ -133,6 +147,7 @@ def create_mcp_tool(
             arguments = {}
         elif not isinstance(arguments, dict):
             raise ValueError("arguments must be an object")
+        arguments = _snapshot_arguments(arguments)
 
         # Snapshot before awaiting creation, including a response lost after
         # acceptance. Concurrent coroutines also see this same request body.

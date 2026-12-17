@@ -570,3 +570,32 @@ async def test_nonfinite_budget_and_ttl_are_refused_at_tool_creation(field: str,
         assert gateway.permit_keys == []
     finally:
         await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", [float("nan"), float("inf"), object(), "\ud800", {1: "x"}])
+async def test_invalid_nested_arguments_do_not_mint_permit(invalid):
+    gateway = _Gateway()
+    async with _client(gateway) as client:
+        tool = get_mcp_tools(client, wallet_id="wallet-1")[0]
+        with pytest.raises(ValueError, match="arguments"):
+            await tool.ainvoke(_call(arguments={"query": [{"value": invalid}]}))
+        assert gateway.api_keys == []
+
+
+@pytest.mark.asyncio
+async def test_permit_wait_cannot_change_tool_arguments():
+    supplied = {"query": [{"value": "original"}]}
+    sent = []
+
+    async def handler(request):
+        if request.url.path == "/v1/permits":
+            supplied["query"][0]["value"] = "changed"
+            return httpx.Response(201, json=_permit_payload())
+        sent.append(json.loads(request.content)["params"]["arguments"])
+        return _invoke_response(request)
+
+    async with _client(handler) as client:
+        tool = get_mcp_tools(client, wallet_id="wallet-1")[0]
+        await tool.ainvoke(_call(arguments=supplied))
+    assert sent == [{"query": [{"value": "original"}]}]

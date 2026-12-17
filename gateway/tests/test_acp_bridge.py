@@ -478,12 +478,6 @@ async def test_acp_dispatch_survives_deleted_owner_before_settlement(
         original = await service.get_record(**coords)
         internal = coords | {"endpoint": ACP_LOST_SETTLEMENT_ENDPOINT}
         before = await service.get_record(**internal)
-        assert before.record_id == f"lost-{original.record_id}"
-        assert before.request_hash == original.request_hash
-        assert before.response_reference == original.response_reference
-        assert before.ledger_entry_id == (
-            "pi_acp_1" if failure == "post_checkpoint" else None
-        )
         assert await service.reconcile_stuck_records(idle_seconds=0) == (0, 1)
         async with get_session_factory()() as session:
             await session.delete(original)
@@ -498,6 +492,13 @@ async def test_acp_dispatch_survives_deleted_owner_before_settlement(
         resume.set()
         outcome = (await asyncio.gather(task, return_exceptions=True))[0]
     assert len(spt_stub) == 1
+    assert before is not None
+    assert before.record_id == f"lost-{original.record_id}"
+    assert before.request_hash == original.request_hash
+    assert before.response_reference == original.response_reference
+    assert before.ledger_entry_id == (
+        "pi_acp_1" if failure == "post_checkpoint" else None
+    )
     assert (
         isinstance(result, ACPBridgeError) and result.reason == "acp_intent_in_progress"
     )
@@ -531,7 +532,6 @@ async def test_acp_dispatch_survives_deleted_owner_before_settlement(
 async def test_acp_independent_charge_evidence_when_checkpoint_and_audit_fail(
     spt_stub, monkeypatch, crash_recovery_ctx
 ):
-
     kwargs = crash_recovery_ctx["kwargs"]
     adapter = crash_recovery_ctx["adapter"]
     request = ACPCheckoutRequest(**checkout_body("intent-unrecorded"))
@@ -1250,6 +1250,7 @@ async def test_acp_cancel_commit_failure_keeps_owner_and_budget_together(
     coords = dict(wallet_id=wallet_id, idempotency_key=request.intent_id)
     owner = await service.get_record(**coords, endpoint=ACP_CHECKOUT_ENDPOINT)
     marker = await service.get_record(**coords, endpoint=ACP_LOST_SETTLEMENT_ENDPOINT)
+    assert marker is not None
     assert marker.record_id == f"lost-{owner.record_id}"
     assert marker.response_reference == owner.response_reference
     assert await service.reconcile_stuck_records(idle_seconds=0) == (0, 1)
@@ -1841,6 +1842,7 @@ async def test_acp_stale_intent_crashed_after_receipt_recovers_from_receipt(
         idempotency_key=request.intent_id,
     )
     marker = await get_idempotency_service().get_record(**marker_coords)
+    assert marker is not None
     assert marker.ledger_entry_id == "pi_acp_1"
     assert marker.response_reference == permits[0].permit_id
     assert await get_idempotency_service().reconcile_stuck_records(idle_seconds=0) == (

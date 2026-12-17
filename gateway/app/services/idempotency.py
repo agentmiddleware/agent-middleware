@@ -339,7 +339,7 @@ def _acp_guard(wallet_id: str, intent_id: str, owner_id: str) -> ColumnElement[b
 async def _retire_acp_guard(
     session: AsyncSession, wallet_id: str, intent_id: str, owner_id: str
 ) -> None:
-    # The terminal owner replaces this temporary dispatch guard atomically.
+    # Retire the dispatch guard in the transaction that stores the terminal response.
     await session.execute(
         delete(IdempotencyRecordModel)
         .where(_acp_guard(wallet_id, intent_id, owner_id))

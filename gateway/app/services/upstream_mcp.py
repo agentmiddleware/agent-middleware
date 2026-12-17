@@ -37,6 +37,7 @@ from ..core.config import Settings, get_settings
 from ..core.trust_mode import is_production_like_environment
 from ..core.url_guard import address_is_blocked, is_ambiguous_ipv4_literal
 from ..schemas.billing import ServiceCategory
+from .intents import IntentError, parse_intent_policy
 from .mcp_dispatch_attempts import (
     MAX_UPSTREAM_CALL_TIMEOUT_SECONDS,
     MAX_UPSTREAM_CONNECT_TIMEOUT_SECONDS,
@@ -1280,7 +1281,7 @@ async def register_configured_upstream_mcp(
     else:
         discovered_tools = [await adapter.discover_tool()]
     bindings = []
-    public_ids: set[str] = set()
+    public_routes: dict[str, str] = {}
     for discovered in discovered_tools:
         public_tool_id = (
             configuration.public_tool_id
@@ -1290,13 +1291,13 @@ async def register_configured_upstream_mcp(
             else configuration.public_tool_id
         )
         if (
-            public_tool_id in public_ids
+            public_tool_id in public_routes
             or active_registry.get_local(public_tool_id) is not None
         ):
             raise UpstreamMcpConfigurationError(
                 "generated upstream public tool ID conflicts with an existing service"
             )
-        public_ids.add(public_tool_id)
+        public_routes[public_tool_id] = discovered.name
         tool_adapter = (
             UpstreamMcpAdapter(
                 replace(
@@ -1312,6 +1313,22 @@ async def register_configured_upstream_mcp(
         )
         tool_adapter._discovered_tool = discovered
         bindings.append((public_tool_id, discovered, tool_adapter))
+    # A typo or a stale multi-tool prefix would leave the actual route unsigned.
+    # Check every opt-in before publishing even the first executable tool.
+    for public_id, policy in active_settings.MCP_INTENT_POLICIES.items():
+        try:
+            parse_intent_policy(policy)
+        except IntentError:
+            raise UpstreamMcpConfigurationError(
+                "invalid MCP_INTENT_POLICIES entry"
+            ) from None
+        if (
+            public_routes.get(public_id) != policy["upstream_tool_name"]
+            or configuration.origin != policy["upstream_origin"]
+        ):
+            raise UpstreamMcpConfigurationError(
+                "MCP_INTENT_POLICIES must match discovered public IDs, origin and tool names"
+            )
     registered = [
         active_registry.register_upstream(
             service_id=public_tool_id,

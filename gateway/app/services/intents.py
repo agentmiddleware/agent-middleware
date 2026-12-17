@@ -117,6 +117,27 @@ def logical_intent_hash(
     return _hash(["amw-intent-v1", principal, provider_target, business_operation_id])
 
 
+def parse_intent_policy(
+    policy: dict[str, str],
+) -> tuple[Ed25519PublicKey, Ed25519PublicKey, str]:
+    """Use the same policy and key checks at upstream startup and invocation."""
+    try:
+        if (
+            set(policy) != _POLICY
+            or not all(v and v.strip() == v for v in policy.values())
+            or policy["public_key"] == policy["executor_public_key"]
+            or not re.fullmatch("[0-9a-f]{64}", policy["policy_hash"])
+        ):
+            raise ValueError
+        issuer = Ed25519PublicKey.from_public_bytes(_decode(policy["public_key"]))
+        executor = Ed25519PublicKey.from_public_bytes(
+            _decode(policy["executor_public_key"])
+        )
+        return issuer, executor, _hash(policy)
+    except ValueError:
+        raise IntentError("intent_policy_invalid") from None
+
+
 def verify_intent(
     *,
     header: str | None,
@@ -134,21 +155,7 @@ def verify_intent(
         return None
     if not header:
         raise IntentError("intent_required")
-    try:
-        if (
-            set(policy) != _POLICY
-            or not all(v and v.strip() == v for v in policy.values())
-            or policy["public_key"] == policy["executor_public_key"]
-            or not re.fullmatch("[0-9a-f]{64}", policy["policy_hash"])
-        ):
-            raise ValueError
-        issuer = Ed25519PublicKey.from_public_bytes(_decode(policy["public_key"]))
-        executor = Ed25519PublicKey.from_public_bytes(
-            _decode(policy["executor_public_key"])
-        )
-        policy_fingerprint = _hash(policy)
-    except ValueError:
-        raise IntentError("intent_policy_invalid") from None
+    issuer, executor, policy_fingerprint = parse_intent_policy(policy)
 
     try:
         if len(header) > 8192:

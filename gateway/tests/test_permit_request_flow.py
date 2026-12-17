@@ -337,16 +337,32 @@ async def test_permit_request_cannot_drop_the_approved_subject_key_at_mint(
 
 
 @pytest.mark.asyncio
-async def test_legacy_request_can_finish_under_its_original_key(
-    client, clean_database, monkeypatch, sentinel
+@pytest.mark.parametrize(
+    "state", ["pending", "unpaged", "missing-key", "minting", "minted", "adopt"]
+)
+async def test_legacy_request_can_recover_but_never_issue_new_authority(
+    client, clean_database, monkeypatch, sentinel, state
 ):
     """Simulate the persisted format of a request created before key binding."""
     _sentinel_env(monkeypatch, simulated=False)
     agent = await provision_agent_wallet(client)
     request_id = (await _request(client, agent)).json()["request_id"]
+    sentinel.status = "approved"
+    if state in {"minted", "adopt"}:
+        assert (await _request(client, agent)).json()["status"] == "approved"
     async with get_session_factory()() as session:
         row = await session.get(PermitRequestModel, request_id)
         row.request_id = f"preq-{uuid.uuid4().hex[:16]}"
+        legacy_id, reserved_id = row.request_id, row.reserved_permit_id
+        if state == "missing-key":
+            row.subject_key_id = None
+        if state == "unpaged":
+            row.sentinel_action_id = None
+            row.requested_at -= timedelta(minutes=20)
+        if state in {"minting", "adopt"}:
+            row.status = "minting"
+            row.permit_id = None
+            row.mint_started_at = row.requested_at - timedelta(minutes=20)
         row.request_hash = row.original_request_hash = (
             permit_requests_module.permit_request_hash(
                 issuer_wallet_id=row.issuer_wallet_id,
@@ -360,10 +376,26 @@ async def test_legacy_request_can_finish_under_its_original_key(
             )
         )
         await session.commit()
-    sentinel.status = "approved"
-    retry = await _request(client, agent)
-    assert retry.json()["permit"]["subject_key_id"] == agent["key_id"]
+    if state == "missing-key":
+        retry = await client.get(
+            f"/v1/permit-requests/{legacy_id}", headers=agent["agent_headers"]
+        )
+    else:
+        retry = await _request(client, agent)
     assert len(sentinel.created) == 1
+    if state in {"minted", "adopt"}:
+        assert retry.json()["permit_id"] == reserved_id
+        assert retry.json()["permit"]["subject_key_id"] == agent["key_id"]
+        return
+    assert retry.json()["status"] == "failed"
+    assert retry.json()["reason"] == "permit_request_reapproval_required"
+    assert sentinel.polls == 0
+    async with get_session_factory()() as session:
+        assert await session.get(PermitModel, reserved_id) is None
+    fresh = await _request(client, agent, idem="fresh-decision")
+    assert fresh.status_code == 202 and len(sentinel.created) == 2
+    approved = await _request(client, agent, idem="fresh-decision")
+    assert approved.json()["permit"]["subject_key_id"] == agent["key_id"]
 
 
 @pytest.mark.asyncio
@@ -794,8 +826,16 @@ async def test_sentinel_outage_on_poll_does_not_settle_the_request(
         {"action_id": "act_other", "status": "approved"},
         {"id": "act_other", "decision": "rejected"},
         {"status": "approved"},
+        {"action_id": None, "status": "approved", "decided_by": "a" * 129},
+        {"action_id": None, "status": "approved", "reason": []},
     ],
-    ids=["other-approval", "other-rejection", "missing-id"],
+    ids=[
+        "other-approval",
+        "other-rejection",
+        "missing-id",
+        "long-reviewer",
+        "bad-reason",
+    ],
 )
 async def test_permit_decision_must_identify_the_requested_action(
     client, clean_database, monkeypatch, sentinel, unbound
@@ -806,6 +846,8 @@ async def test_permit_decision_must_identify_the_requested_action(
     url = f"/v1/permit-requests/{request_id}"
 
     async def other_decision(action_id):
+        if "action_id" in unbound and unbound["action_id"] is None:
+            return {**unbound, "action_id": action_id}
         return unbound
 
     monkeypatch.setattr(sentinel, "get_approval", other_decision)

@@ -264,7 +264,21 @@ def sentinel_decision(payload: dict[str, Any], expected_action_id: str | None) -
         return APPROVAL_STATUS_PENDING
     if status and decision and status != decision:
         raise HumanApprovalUnavailableError()
-    return status or decision or ""
+    outcome = status or decision or ""
+    if outcome in {APPROVAL_STATUS_APPROVED, APPROVAL_STATUS_REJECTED}:
+        # Validate both fields before changing a row. PostgreSQL text cannot
+        # store NULs or unpaired surrogates, and decided_by is VARCHAR(128).
+        for field in ("decided_by", "reason"):
+            value = payload.get(field)
+            if value is None:
+                continue
+            if (
+                not isinstance(value, str)
+                or (field == "decided_by" and len(value) > 128)
+                or re.search(r"[\x00\ud800-\udfff]", value)
+            ):
+                raise HumanApprovalUnavailableError()
+    return outcome
 
 
 class SentinelClient:

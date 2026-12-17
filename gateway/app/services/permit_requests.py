@@ -168,16 +168,20 @@ def _bind_subject_key(terms_hash: str, subject_key_id: str | None) -> str:
     return sha256_hex({"terms_hash": terms_hash, "subject_key_id": subject_key_id})
 
 
+def _legacy_request(model: PermitRequestModel) -> bool:
+    """The original request format did not commit to a subject credential."""
+    return re.fullmatch(r"preq-[a-f0-9]{16}", model.request_id) is not None
+
+
 def _matches_request(
     model: PermitRequestModel, terms_hash: str, subject_key_id: str | None
 ) -> bool:
-    # Only the original request ID format used an unbound terms hash. Do
-    # not fall back to that encoding for a new row with a mismatched key.
+    # Legacy hashes are usable for historical replay only.
     if model.subject_key_id != subject_key_id:
         return False
     expected = (
         terms_hash
-        if re.fullmatch(r"preq-[a-f0-9]{16}", model.request_id)
+        if _legacy_request(model)
         else _bind_subject_key(terms_hash, subject_key_id)
     )
     return model.original_request_hash == model.request_hash == expected
@@ -341,7 +345,7 @@ class PermitRequestService:
 
     async def _resume_matching(self, stored: PermitRequestModel) -> PermitRequestModel:
         """Continue a row whose terms already match this ask."""
-        if self._is_unpaged(stored):
+        if self._is_unpaged(stored) and not _legacy_request(stored):
             if self._unpaged_is_fresh(stored):
                 # The paging worker may still fail and delete this claim.
                 raise HumanApprovalUnavailableError()
@@ -564,6 +568,13 @@ class PermitRequestService:
         if model.status == REQUEST_STATUS_MINTING:
             return await self._resume_mint(model)
 
+        if _legacy_request(model):
+            return await self._decide(
+                model,
+                REQUEST_STATUS_FAILED,
+                reason="permit_request_reapproval_required",
+            )
+
         if utc_now() >= model.expires_at:
             # Sentinel keeps a timed-out approval "pending" forever, so the
             # window is enforced here — before spending a poll on it.
@@ -731,6 +742,13 @@ class PermitRequestService:
         if existing is not None:
             # A previous attempt already minted it; adopt rather than reissue.
             return await self._settle_minted(model, model.reserved_permit_id)
+
+        if _legacy_request(model):
+            # A worker may have claimed an approval just before the upgrade.
+            # We cannot establish which credential the reviewer authorized.
+            return await self._settle_failed(
+                model, "permit_request_reapproval_required"
+            )
 
         scopes = json.loads(model.scopes_json)
         allowed_tools = json.loads(model.allowed_tools_json)

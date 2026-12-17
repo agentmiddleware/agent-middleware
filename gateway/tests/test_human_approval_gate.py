@@ -17,6 +17,7 @@ Covers the full contract:
 
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -989,6 +990,11 @@ async def test_non_json_sentinel_response_is_retryable_not_stranded(
         '{"action_id":"act_test","id":"act_other","status":"approved"}',
         '{"action_id":"act_test","status":"approved","decision":"rejected"}',
         '{"action_id":"act_test","status":"approved","decision":false}',
+        '{"action_id":"act_test","status":"approved","reason":{}}',
+        '{"action_id":"act_test","status":"rejected","decided_by":[]}',
+        json.dumps({"id": "act_test", "status": "approved", "decided_by": "a" * 129}),
+        r'{"id":"act_test","status":"approved","reason":"bad\u0000text"}',
+        r'{"id":"act_test","status":"approved","decided_by":"\ud800"}',
     ],
     ids=[
         "duplicate-action",
@@ -997,6 +1003,11 @@ async def test_non_json_sentinel_response_is_retryable_not_stranded(
         "conflicting-action",
         "conflicting-decision",
         "malformed-decision",
+        "non-string-reason",
+        "non-string-reviewer",
+        "oversized-reviewer",
+        "nul-in-reason",
+        "invalid-unicode-reviewer",
     ],
 )
 async def test_ambiguous_sentinel_response_never_spends_approval(

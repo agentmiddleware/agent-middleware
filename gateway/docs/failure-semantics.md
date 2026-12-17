@@ -403,12 +403,12 @@ JSON-RPC id is not part of it, because retries carry fresh ids.
   refunded. In that case the gateway replays the error and receipt within
   the window, even if the tool's response describes a refund.
 
-**When the caller loses the key**, the default
+**When the caller loses the key**, the
 [duplicate guard](POLICY_ENFORCEMENT.md#cross-key-duplicate-detection-remote-tools-only)
-logs a match and permits another dispatch. Within the configured window,
-`protect_pending` can block an identical unresolved call on the same permit.
-Two independent permits can still incur two gateway debits even if the
-provider performs only one operation.
+defaults to `auto`. Within the configured window it blocks matching writes
+on the same permit unless repeats are explicitly allowed. A deployment pinned
+to `log` permits the second dispatch. Two independent permits can still incur
+two gateway debits even if the provider performs only one operation.
 
 For protection across new keys, wallets and permits, configure the
 [signed intent pilot](intent-pilot.md) on every alias of the tool and every

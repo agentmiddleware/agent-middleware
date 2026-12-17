@@ -58,6 +58,7 @@ from app.services.permits import (
     permit_constraints_snapshot,
 )
 from app.services.receipts import ReceiptError, ReceiptService, get_receipt_service
+from app.services.refund_ownership import OperatorRefundOwned
 from app.services.service_registry import get_service_registry
 from app.services.jcs import CanonicalizationError
 from app.services.signing_keys import canonical_json, sha256_hex
@@ -291,6 +292,8 @@ class McpDispatchReconciliationService:
                     terminal_recovered += 1
                 elif outcome == "status_resolved":
                     status_resolved += 1
+            except OperatorRefundOwned:
+                continue
             except Exception as exc:
                 failed.append(attempt_id)
                 logger.warning(
@@ -311,6 +314,8 @@ class McpDispatchReconciliationService:
             try:
                 await self._finalize_terminal(context)
                 idempotency_recovered += 1
+            except OperatorRefundOwned:
+                continue
             except Exception as exc:
                 failed.append(attempt_id)
                 logger.warning(
@@ -332,6 +337,8 @@ class McpDispatchReconciliationService:
             try:
                 await self._finalize_terminal(context)
                 terminal_recovered += 1
+            except OperatorRefundOwned:
+                continue
             except Exception as exc:
                 failed.append(attempt_id)
                 logger.warning(
@@ -383,6 +390,8 @@ class McpDispatchReconciliationService:
                     caller=CallerIdentity.for_wallet(attempt.wallet_id),
                 ):
                     budget_released += 1
+            except OperatorRefundOwned:
+                continue
             except Exception as exc:
                 failed.append(attempt.attempt_id)
                 logger.warning(
@@ -446,7 +455,10 @@ class McpDispatchReconciliationService:
             return
         elif attempt.state not in DISPATCH_TERMINAL_STATES:
             raise DispatchAttemptError("dispatch_reconciliation_state_invalid")
-        await self._finalize_terminal(context)
+        try:
+            await self._finalize_terminal(context)
+        except OperatorRefundOwned:
+            return
 
     async def _reconcile_active(
         self,
@@ -772,6 +784,7 @@ class McpDispatchReconciliationService:
             if attempt.debit_refunded_at is None:
                 await self._money.refund_charge(
                     wallet_id=attempt.wallet_id,
+                    dispatch_record_id=attempt.idempotency_record_id,
                     charge_entry_id=debit.entry_id,
                     description=(
                         f"Reconcile refunded upstream MCP dispatch {attempt.attempt_id}"
@@ -809,6 +822,7 @@ class McpDispatchReconciliationService:
                 return
         await self._permits.release_dispatch_budget_once(
             attempt.attempt_id,
+            compensating=True,
             caller=CallerIdentity.for_wallet(attempt.wallet_id),
         )
 

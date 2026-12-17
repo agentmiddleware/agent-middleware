@@ -348,6 +348,7 @@ jobs:
               const latestMarkers = new Map();
 
               for (const r of eligibleReviews) {
+                let unedited;
                 const lines = r.body.replace(/\r\n/g, '\n').split('\n');
                 for (const line of lines) {
                   const match = line.match(markerRegex);
@@ -369,7 +370,6 @@ jobs:
                     continue;
                   }
 
-                  // Editing an older review body must not renew its approval.
                   if (action === 'PASS' && r.commit_id?.toLowerCase() !== headShaLower) {
                     core.info(`Ignoring PASS attached to a different or missing commit on review #${r.id}`);
                     continue;
@@ -379,6 +379,24 @@ jobs:
                   if (action === 'PASS' && isAuthorEngine) {
                     core.info(`Ignoring PASS from author engine '${reviewerEngine}'`);
                     continue;
+                  }
+
+                  // Even if GitHub rebinds the review to a new commit, an edit
+                  // must never renew PASS. REST omits edit history. Check it
+                  // before replacing any earlier verdict from this engine.
+                  if (action === 'PASS') {
+                    if (unedited === undefined && r.node_id) {
+                      const { node } = await github.graphql(`
+                        query($id: ID!) {
+                          node(id: $id) { ... on PullRequestReview { lastEditedAt } }
+                        }
+                      `, { id: r.node_id });
+                      unedited = node?.lastEditedAt === null;
+                    }
+                    if (!unedited) {
+                      core.info(`Ignoring PASS on edited or unverifiable review #${r.id}. Submit a fresh review.`);
+                      continue;
+                    }
                   }
 
                   const engineKey = reviewerEngine.toLowerCase();

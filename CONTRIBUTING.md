@@ -95,7 +95,7 @@ Please do not claim production guarantees, traction, or exactly-once behavior un
 
 ## Declaring the author engine (Engine Review Pass)
 
-The `PR Guards` / `Engine Review Pass` check requires a submitted pull request review from an OWNER, MEMBER, or COLLABORATOR. Put `REVIEW: PASS <engine> <40-char head SHA>` on a line by itself. Request a fresh review on the current commit after each push. Editing an older review does not renew its approval. The reviewer engine must be independent of every author.
+The `PR Guards` / `Engine Review Pass` check requires a submitted pull request review from an OWNER, MEMBER, or COLLABORATOR. Put `REVIEW: PASS <engine> <40-char head SHA>` on a line by itself. Request a fresh review on the current commit after each push. The gate counts PASS only on an unedited review tied to the current commit. If you edit the review body, submit a new review to confirm approval. The reviewer engine must be independent of every author.
 
 An engine branch prefix such as `claude/` always counts as an author. Declare each additional engine, including any engine that adds a follow-up commit. Branches such as `fix/` or `amw/` require explicit author declarations. The gate checks declarations even on `ci/` and `dependabot/` branches.
 

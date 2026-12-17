@@ -22,6 +22,7 @@ const changesRequestedBy = (login) => `Engine Review Pass blocked: Changes reque
 function review(engine = 'deepseek', overrides = {}) {
   return {
     id: 1,
+    node_id: `review-${overrides.id ?? 1}`,
     state: 'APPROVED',
     commit_id: HEAD,
     submitted_at: '2026-11-18T12:00:00Z',
@@ -43,6 +44,7 @@ async function evaluate({
   currentBody = body,
   labels = [],
   createCommitStatus,
+  reviewEdit = async () => ({ lastEditedAt: null }),
   allowWarnings = false,
   allowErrors = false,
   expectStatuses = 1,
@@ -60,6 +62,11 @@ async function evaluate({
     workflow: 'PR Guards',
   };
   const github = {
+    graphql: async (query, { id }) => {
+      calls.push(`edit:${id}`);
+      assert.match(query, /node\(id: \$id\).*on PullRequestReview.*lastEditedAt/s);
+      return { node: await reviewEdit(id) };
+    },
     rest: {
       repos: {
         createCommitStatus: createCommitStatus
@@ -629,6 +636,46 @@ test('a review attached to another commit cannot approve by editing its marker',
       branch: 'claude/topic', reviews: [review('codex', { commit_id })],
     }), NO_PASS);
   }
+});
+
+test('editing a review rebound to the current commit cannot renew its PASS', async () => {
+  const rebound = review('codex', { commit_id: HEAD });
+  const reviewEdit = async (id) => id === rebound.node_id
+    ? { lastEditedAt: '2026-11-18T13:00:00Z' }
+    : { lastEditedAt: null };
+  expectVerdict(await evaluate({ reviews: [rebound], reviewEdit }), NO_PASS);
+  const fresh = review('codex', { id: 2, submitted_at: '2026-11-18T13:01:00Z' });
+  expectVerdict(await evaluate({ reviews: [rebound, fresh], reviewEdit }));
+});
+
+test('an edited PASS cannot clear a blocking marker from the same engine', async () => {
+  for (const verdict of ['BLOCKED', 'FAIL']) {
+    const result = await evaluate({
+      reviews: [
+        review('codex', { body: `REVIEW: ${verdict} codex ${HEAD}` }),
+        review('codex', { id: 2, submitted_at: '2026-11-18T12:01:00Z' }),
+      ],
+      reviewEdit: async () => ({ lastEditedAt: '2026-11-18T13:00:00Z' }),
+    });
+    expectVerdict(result, blockedBy('codex'));
+    assert.deepEqual(result.calls, ['commits', 'reviews', 'edit:review-2']);
+  }
+});
+
+test('PASS needs a review node and explicit edit metadata', async () => {
+  expectVerdict(await evaluate({ reviews: [review('codex', { node_id: null })] }), NO_PASS);
+  for (const node of [null, {}]) {
+    expectVerdict(await evaluate({ reviews: [review()], reviewEdit: async () => node }), NO_PASS);
+  }
+});
+
+test('an error looking up review edits fails the check', async () => {
+  const result = await evaluate({
+    reviews: [review()],
+    reviewEdit: async () => { throw new Error('review metadata unavailable'); },
+    allowErrors: true,
+  });
+  expectVerdict(result, 'review metadata unavailable');
 });
 
 test('a PR-wide author list must include every contributor from partial trailers', async () => {

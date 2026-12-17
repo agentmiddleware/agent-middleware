@@ -65,10 +65,8 @@ ACP_CHECKOUT_TOOL = "acp.checkout"
 # not remain reservable long after the settlement window has passed.
 ACP_PERMIT_TTL = timedelta(minutes=15)
 _SETTLED_STRIPE_STATUSES = frozenset({"succeeded"})
-# PaymentIntent statuses Stripe allows to be canceled. Deliberately excludes
-# "processing": Stripe refuses to cancel an intent that is already being
-# captured, so attempting it would only add a guaranteed API error on top of
-# the failure being handled.
+# AMW only attempts cancellation before capture. Processing or capturable
+# payments require review, even when the provider might allow cancellation.
 _CANCELABLE_STRIPE_STATUSES = frozenset(
     {"requires_action", "requires_confirmation", "requires_payment_method"}
 )
@@ -307,14 +305,18 @@ class ACPCommerceAdapter:
         ):
             evidence["payment_intent_cancel"] = "not_cancelable"
             return evidence
-        if (
-            type(charge.get("amount_received")) is not int
-            or charge["amount_received"] != 0
-        ):
-            evidence["payment_intent_cancel"] = "cancel_unverified"
-            return evidence
+        received = charge.get("amount_received")
+        verified_zero = type(received) is int and received == 0
         if payment_status == "canceled":
-            evidence["payment_intent_cancel"] = "canceled"
+            evidence["payment_intent_cancel"] = (
+                "canceled" if verified_zero else "cancel_unverified"
+            )
+            return evidence
+        # A missing create field need not leave a cancelable intent open.
+        # Only the matching cancellation response can then establish zero.
+        # Never discard contrary evidence of a partial or malformed payment.
+        if received is not None and not verified_zero:
+            evidence["payment_intent_cancel"] = "cancel_unverified"
             return evidence
         try:
             canceled = await get_stripe_integration().cancel_payment_intent(
@@ -649,6 +651,20 @@ class ACPCommerceAdapter:
                     order_id,
                 )
 
+        async def _preserve_reference(payment_intent_id: str) -> None:
+            # The guard stores a provider reference for reconciliation, never
+            # proof of settlement. The audit path is independent of this write.
+            try:
+                await idem.preserve_acp_settlement(
+                    wallet_id=agent_wallet_id,
+                    intent_id=request.intent_id,
+                    owner=begun,
+                    permit_id=permit.permit_id,
+                    payment_intent_id=payment_intent_id,
+                )
+            except Exception:
+                logger.error("Failed to preserve ACP reference for %s", begun.record_id)
+
         # 6. Only the worker with the committed reservation can reach Stripe.
         charge_evidence: dict[str, Any] = {}
         try:
@@ -678,6 +694,7 @@ class ACPCommerceAdapter:
                 }
                 raise RuntimeError("acp_spt_settlement_mismatch")
             if charge.get("status") not in _SETTLED_STRIPE_STATUSES:
+                await _preserve_reference(charge["payment_intent_id"])
                 charge_evidence = await self._cancel_unsettled_charge(
                     charge,
                     order_id=order_id,
@@ -714,17 +731,7 @@ class ACPCommerceAdapter:
         except Exception as exc:
             # Settlement already happened. Never roll back or finalize a
             # replacement owner's intent when our checkpoint lost its row.
-            try:
-                await idem.preserve_acp_settlement(
-                    wallet_id=agent_wallet_id,
-                    intent_id=request.intent_id,
-                    owner=begun,
-                    permit_id=permit.permit_id,
-                    payment_intent_id=charge["payment_intent_id"],
-                )
-            except Exception:
-                # Keep the independent audit path on a storage outage.
-                logger.error("Failed to preserve ACP charge for %s", begun.record_id)
+            await _preserve_reference(charge["payment_intent_id"])
             await _record_failure_evidence(
                 "acp_charge_owner_lost"
                 if isinstance(exc, IdempotencyInProgressError)

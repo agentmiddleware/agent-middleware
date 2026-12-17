@@ -388,8 +388,8 @@ class StripeIntegration:
         confirms but does not settle (e.g. "requires_action"). The caller
         releases its budget only after confirming cancellation with no
         amount received. All other results require review.
-        Only cancelable statuses should reach this call (Stripe refuses to
-        cancel e.g. a "processing" intent); the caller treats failure as
+        Only statuses on the bridge's cancellation allowlist should reach
+        this call. The caller treats failure as
         best-effort evidence, never as a masking error. No wallet, ledger,
         or minting logic is touched here.
         """

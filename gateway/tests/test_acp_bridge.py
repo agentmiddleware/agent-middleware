@@ -1127,9 +1127,12 @@ async def test_acp_unauthorized_caller_rejected(client, spt_stub, clean_database
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("initial_status", ["canceled", "requires_action"])
+@pytest.mark.parametrize(
+    ("initial_status", "omit_received"),
+    [("canceled", False), ("requires_action", False), ("requires_action", True)],
+)
 async def test_acp_cancellation_is_terminal_even_with_a_new_token(
-    client, monkeypatch, clean_database, initial_status
+    client, monkeypatch, clean_database, initial_status, omit_received
 ):
     ctx = await provision_agent_wallet(client)
     calls = []
@@ -1153,6 +1156,8 @@ async def test_acp_cancellation_is_terminal_even_with_a_new_token(
             "amount_received": 0 if first else params["amount"],
             "currency": params["currency"],
         }
+        if first and omit_received:
+            del response["amount_received"]
         cache[idempotency_key] = (params, response)
         return response
 
@@ -1219,6 +1224,62 @@ async def test_acp_cancellation_is_terminal_even_with_a_new_token(
     )
     assert purchase.status_code == 201, purchase.text
     assert len(calls) == 2 and calls[0] != calls[1]
+
+
+@pytest.mark.anyio
+async def test_acp_missing_received_on_create_and_cancel_retains_reference(
+    monkeypatch, crash_recovery_ctx
+):
+    kwargs = crash_recovery_ctx["kwargs"]
+    request = ACPCheckoutRequest(**checkout_body("intent-missing-received"))
+    adapter = crash_recovery_ctx["adapter"]
+    wallet_id = kwargs["agent_wallet_id"]
+    creates = []
+    cancels = []
+
+    def create(**params):
+        creates.append(params["idempotency_key"])
+        return {
+            "id": "pi_acp_pending",
+            "status": "requires_action",
+            "amount": params["amount"],
+            "currency": params["currency"],
+        }
+
+    def cancel(payment_intent_id, **params):
+        cancels.append((payment_intent_id, params["idempotency_key"]))
+        return {"id": payment_intent_id, "status": "canceled"}
+
+    async def fail_audit(**fields):
+        raise RuntimeError("audit unavailable")
+
+    monkeypatch.setattr(
+        "app.services.stripe_integration.stripe.PaymentIntent.create", create
+    )
+    monkeypatch.setattr(
+        "app.services.stripe_integration.stripe.PaymentIntent.cancel", cancel
+    )
+    monkeypatch.setattr("app.services.acp_bridge.record_audit_event", fail_audit)
+    with pytest.raises(ACPBridgeError, match="acp_intent_in_progress"):
+        await adapter.execute_checkout(request, **kwargs)
+    await _backdate_intent_record(request.intent_id, wallet_id=wallet_id)
+    with pytest.raises(ACPBridgeError, match="acp_intent_in_progress"):
+        await adapter.execute_checkout(request, **kwargs)
+    key = f"acp-{request.intent_id}:{wallet_id}"
+    assert creates == [key]
+    assert cancels == [("pi_acp_pending", f"{key}:cancel")]
+    service = get_idempotency_service()
+    guard = await service.get_record(
+        wallet_id=wallet_id,
+        endpoint=ACP_LOST_SETTLEMENT_ENDPOINT,
+        idempotency_key=request.intent_id,
+    )
+    assert guard is not None and guard.ledger_entry_id == "pi_acp_pending"
+    assert SPT_TOKEN not in guard.model_dump_json()
+    assert await service.reconcile_stuck_records(idle_seconds=0) == (0, 1)
+    permits, count = await get_permit_service().list_permits(wallet_id=wallet_id)
+    assert count == 1 and permits[0].spent_credits == permits[0].max_credits > 0
+    assert (await get_receipt_service().list_receipts())[1] == 0
 
 
 @pytest.mark.anyio
@@ -1318,10 +1379,7 @@ async def test_acp_unsettled_stripe_status_is_a_failure(
     )
     assert receipts_total == 0
 
-    # requires_action is a cancelable status: the confirmed-but-not-settled
-    # PaymentIntent must not be left live at Stripe (it could settle later
-    # with no governance record), so the rollback attempts a best-effort
-    # cancel of exactly that intent.
+    # Request cancellation of exactly this intent before it can settle.
     expected_stripe_key = f"acp-intent-pending-1:{ctx['agent_wallet_id']}"
     assert cancels == [
         {

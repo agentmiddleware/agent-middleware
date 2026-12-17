@@ -1388,7 +1388,7 @@ class IdempotencyService:
         permit_id: str,
         payment_intent_id: str,
     ) -> None:
-        """Keep charged evidence independently of a missing or replaced owner."""
+        """Preserve the provider reference even if settlement is uncertain."""
         factory = get_session_factory()
 
         async def _once() -> None:

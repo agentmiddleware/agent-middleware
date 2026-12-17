@@ -229,7 +229,14 @@ report the exact amount received, requested amount and currency. A timeout, proc
 cancellation, failed receipt write or missing evidence cannot justify
 another Stripe create, even after the provider forgets its idempotency key.
 
-**Confirmed cancellation.** When Stripe confirms the same PaymentIntent
+**Confirmed cancellation.** For a matching amount and currency, AMW
+attempts to cancel a PaymentIntent in `requires_action`,
+`requires_confirmation` or `requires_payment_method` even when the initial
+response omits `amount_received`. A nonzero or malformed value requires
+review. AMW also attempts to save the provider id on the dispatch marker
+before cancellation. This reference alone cannot prove settlement.
+
+When Stripe confirms the same PaymentIntent
 was canceled with zero received, AMW releases the budget and commits a
 terminal `400 acp_spt_charge_failed` response together. The single-use call
 slot remains consumed. The same request replays that refusal even with a

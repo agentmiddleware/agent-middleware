@@ -284,15 +284,39 @@ async def resolve_and_settle(receipt_id: str, outcome: str) -> ReceiptResolution
     ``confirmed_success`` keeps the debit and only appends the resolution.
     ``confirmed_not_delivered`` appends first, then refunds the ledger debit
     and releases the permit reservation when a linked MCP dispatch attempt
-    holds one. Replays of the same outcome re-run settlement safely.
-    Conflicting outcomes raise ``resolution_outcome_conflict``.
+    holds one. Settlement support is checked before append so an unsupported
+    charged path cannot leave a durable resolution while keeping the debit.
+    Replays of the same outcome re-run settlement safely. Conflicting
+    outcomes raise ``resolution_outcome_conflict``.
     """
     if outcome not in RESOLUTION_OUTCOMES:
         raise ReceiptResolutionError("resolution_outcome_invalid")
+    if outcome == "confirmed_not_delivered":
+        await _assert_not_delivered_settlement_supported(receipt_id)
     resolution = await append_resolution(receipt_id, outcome)
     if outcome == "confirmed_not_delivered":
         await _settle_not_delivered(receipt_id)
     return resolution
+
+
+async def _assert_not_delivered_settlement_supported(receipt_id: str) -> None:
+    """Refuse confirmed_not_delivered before signing when settlement cannot run.
+
+    Charged receipts without an MCP dispatch attempt (for example AWI HTTP)
+    have no reservation-release path here. Appending first would leave a
+    durable confirmed_not_delivered row while the debit stayed charged.
+    """
+    factory = get_session_factory()
+    async with factory() as session:
+        receipt = await session.get(ReceiptModel, receipt_id)
+        if receipt is None:
+            raise ReceiptResolutionError("receipt_not_found")
+        if receipt.outcome != "delivery_uncertain":
+            raise ReceiptResolutionError("receipt_not_delivery_uncertain")
+        if receipt.dispatch_attempt_id is not None:
+            return
+        if receipt.ledger_entry_id is not None:
+            raise ReceiptResolutionError("resolution_settlement_unsupported")
 
 
 async def _settle_not_delivered(receipt_id: str) -> None:
@@ -315,6 +339,7 @@ async def _settle_not_delivered(receipt_id: str) -> None:
         elif receipt.ledger_entry_id is not None and attempt is None:
             # Charged without an MCP dispatch attempt (for example AWI HTTP).
             # Settlement of the reservation path is MCP-dispatch specific.
+            # Preflight in resolve_and_settle should have refused already.
             raise ReceiptResolutionError("resolution_settlement_unsupported")
         elif receipt.ledger_entry_id is not None:
             debit = await session.get(LedgerEntryModel, receipt.ledger_entry_id)

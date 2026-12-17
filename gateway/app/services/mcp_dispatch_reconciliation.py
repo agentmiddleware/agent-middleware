@@ -412,7 +412,8 @@ class McpDispatchReconciliationService:
 
         # Already-signed delivery_uncertain receipts. A registered status
         # lookup may prove delivery and append confirmed_success without
-        # moving money. Bare delivered=False never auto-settles.
+        # moving money. Bare delivered=False never auto-settles. Inconclusive
+        # probes bump updated_at so the oldest-first batch rotates.
         unresolved = await self._dispatch.list_unresolved_uncertain_contexts(
             idle_seconds=terminal_idle,
             limit=limit,
@@ -424,6 +425,11 @@ class McpDispatchReconciliationService:
             try:
                 if await self._reconcile_uncertain_resolution(context):
                     uncertain_resolved += 1
+                else:
+                    await self._dispatch.touch_uncertain_after_probe(
+                        attempt_id=attempt_id,
+                        expected_updated_at=context.attempt.updated_at,
+                    )
             except Exception as exc:
                 failed.append(attempt_id)
                 logger.warning(

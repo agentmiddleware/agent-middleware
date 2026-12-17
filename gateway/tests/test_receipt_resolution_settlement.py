@@ -5,6 +5,8 @@ from __future__ import annotations
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from app.db.database import get_session_factory
+from app.db.models import ReceiptModel
 from app.main import app
 from app.services.mcp_dispatch_attempts import get_mcp_dispatch_attempt_service
 from app.services.permits import get_permit_service
@@ -211,3 +213,26 @@ async def test_resolve_and_settle_rejects_non_uncertain(client, clean_database):
     with pytest.raises(ReceiptResolutionError, match="not_delivery_uncertain"):
         await resolve_and_settle(receipt.receipt_id, "confirmed_success")
     assert await get_resolution(receipt.receipt_id) is None
+
+
+@pytest.mark.anyio
+async def test_charged_without_dispatch_attempt_refuses_before_append(
+    client, clean_database
+):
+    """Charged non-MCP uncertain receipts must not get a durable not-delivered row."""
+    _, receipt = await _uncertain_with_debit(client, "settle-awi-unsupported")
+    assert receipt.ledger_entry_id is not None
+    factory = get_session_factory()
+    async with factory() as session:
+        async with session.begin():
+            row = await session.get(ReceiptModel, receipt.receipt_id)
+            assert row is not None
+            row.dispatch_attempt_id = None
+            session.add(row)
+
+    with pytest.raises(ReceiptResolutionError, match="settlement_unsupported"):
+        await resolve_and_settle(receipt.receipt_id, "confirmed_not_delivered")
+    assert await get_resolution(receipt.receipt_id) is None
+    refreshed = await get_receipt_service().get_receipt(receipt.receipt_id)
+    assert refreshed is not None
+    assert await _ledger_counts(refreshed.wallet_id) == (1, 0)

@@ -17,6 +17,7 @@ import dataclasses
 import functools
 import inspect
 import time
+from datetime import timedelta
 from decimal import Decimal
 
 import pytest
@@ -24,6 +25,7 @@ from httpx import AsyncClient
 from pydantic import SecretStr
 from sqlalchemy import func, select
 
+from app.core.time import utc_now
 from app.db.database import get_session_factory
 from app.db.models import McpDispatchAttemptModel, ReceiptModel
 from app.services import mcp_dispatch_reconciliation as reconciliation_module
@@ -621,10 +623,87 @@ async def test_already_uncertain_not_delivered_does_not_auto_settle(
     after = await get_receipt_service().get_receipt_by_idempotency_record_id(
         attempt.idempotency_record_id
     )
-    assert after == original
+    assert after is not None
+    assert after.receipt_id == original.receipt_id
+    assert after.outcome == "delivery_uncertain"
+    assert after.signature == original.signature
     assert await get_resolution(original.receipt_id) is None
     assert await _ledger_counts(seed.wallet_id) == (1, 0)
+    touched = await _attempt(seed.attempt_id)
+    assert touched.reconcile_probe_count >= 1
     await _assert_stays_uncertain(seed)
+
+
+@pytest.mark.anyio
+async def test_inconclusive_uncertain_probe_rotates_so_newer_can_resolve(
+    client: AsyncClient,
+    clean_database,
+) -> None:
+    """Oldest-first batch must rotate after an inconclusive probe."""
+    older = await _seed_claimed(client, "lookup-starve-older")
+    newer = await _seed_claimed(client, "lookup-starve-newer")
+    plain = McpDispatchReconciliationService(max_result_bytes=4096, status_lookups={})
+    await plain.reconcile(idle_seconds=300)
+    older_attempt = await _attempt(older.attempt_id)
+    newer_attempt = await _attempt(newer.attempt_id)
+    older_receipt = await get_receipt_service().get_receipt_by_idempotency_record_id(
+        older_attempt.idempotency_record_id
+    )
+    newer_receipt = await get_receipt_service().get_receipt_by_idempotency_record_id(
+        newer_attempt.idempotency_record_id
+    )
+    assert older_receipt is not None and newer_receipt is not None
+
+    await _make_stale(older.attempt_id)
+    await _make_stale(newer.attempt_id)
+    # Force older ahead of newer in the oldest-first queue.
+    factory = get_session_factory()
+    async with factory() as session:
+        async with session.begin():
+            old_row = await session.get(McpDispatchAttemptModel, older.attempt_id)
+            new_row = await session.get(McpDispatchAttemptModel, newer.attempt_id)
+            assert old_row is not None and new_row is not None
+            old_row.updated_at = utc_now() - timedelta(minutes=20)
+            new_row.updated_at = utc_now() - timedelta(minutes=10)
+            session.add(old_row)
+            session.add(new_row)
+
+    answers = {
+        older.attempt_id: UpstreamDispatchStatus(delivered=False),
+        newer.attempt_id: UpstreamDispatchStatus(
+            delivered=True, result_payload=UPSTREAM_RESULT
+        ),
+    }
+
+    class _ByAttemptLookup:
+        def __init__(self) -> None:
+            self.queries: list[UpstreamDispatchStatusQuery] = []
+
+        async def __call__(
+            self, query: UpstreamDispatchStatusQuery
+        ) -> UpstreamDispatchStatus:
+            self.queries.append(query)
+            return answers[query.attempt_id]
+
+    lookup = _ByAttemptLookup()
+    reconciler = _reconciler(lookup)
+
+    first = await reconciler.reconcile(idle_seconds=0, limit=1)
+    assert first.uncertain_resolved == 0
+    assert [q.attempt_id for q in lookup.queries] == [older.attempt_id]
+    assert await get_resolution(older_receipt.receipt_id) is None
+    assert (await _attempt(older.attempt_id)).reconcile_probe_count >= 1
+
+    second = await reconciler.reconcile(idle_seconds=0, limit=1)
+    assert second.uncertain_resolved == 1
+    assert [q.attempt_id for q in lookup.queries] == [
+        older.attempt_id,
+        newer.attempt_id,
+    ]
+    resolution = await get_resolution(newer_receipt.receipt_id)
+    assert resolution is not None
+    assert resolution.outcome == "confirmed_success"
+    assert await get_resolution(older_receipt.receipt_id) is None
 
 
 @pytest.mark.anyio

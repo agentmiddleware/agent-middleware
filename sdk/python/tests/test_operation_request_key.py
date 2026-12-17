@@ -32,8 +32,10 @@ def test_operation_key_is_versioned_and_unambiguous() -> None:
 @pytest.mark.parametrize("value", [None, True, 42, "", " ", " padded", "padded ", "a\nb", "a\x00b"])
 def test_reject_ambiguous_identity(field: str, value: object) -> None:
     fields = {"principal": "owner", "provider_target": "target", "business_operation_id": "op"}
+    # Recovered JSON may contain values that violate the SDK type contract.
+    recovered = json.loads(json.dumps({**fields, field: value}))
     with pytest.raises(ValueError, match=field):
-        request_key.for_operation(**{**fields, field: value})
+        request_key.for_operation(**recovered)
 
 
 @pytest.mark.parametrize("operation", ["-start", "a" * 129, "with spaces", "a/b", "ñ"])

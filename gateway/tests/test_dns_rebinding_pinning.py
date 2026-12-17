@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+import httpcore
 import httpx
 from fastapi import FastAPI
 
@@ -29,7 +30,7 @@ from app.core.auth import AuthContext, get_auth_context
 from app.core.config import get_settings
 from app.core.url_guard import check_outbound_url, pin_outbound_url
 from app.routers.awi_enhanced import router as awi_enhanced_router
-from app.services import awi_session
+from app.services import awi_session, behavioral_sandbox
 from app.services.awi_playwright_bridge import (
     AWIPlaywrightBridge,
     BridgeSession,
@@ -159,8 +160,7 @@ class TestPrivateTargetsAllowed:
             def log_message(self, *args):
                 pass
 
-        async def resolver(_host):
-            return ("::1", "127.0.0.1")
+        resolver = AsyncMock(return_value=("::1", "127.0.0.1"))
 
         monkeypatch.setattr(get_settings(), "ALLOW_PRIVATE_NETWORK_TARGETS", True)
         monkeypatch.setattr(url_guard, "_default_resolver", resolver)
@@ -180,6 +180,7 @@ class TestPrivateTargetsAllowed:
 
         assert result["success"] is True, result
         assert result["output"]["status_code"] == 204
+        resolver.assert_awaited_once_with("localhost")
 
     @pytest.mark.anyio
     async def test_pin_fallback_shares_one_connect_budget(self, engine, monkeypatch):
@@ -222,6 +223,71 @@ class TestPrivateTargetsAllowed:
         # Shared budget: total connect wait is about one timeout, not 3×.
         assert elapsed < 1.2
         assert sum(a or 0 for a in attempts) <= 0.6
+
+
+class TestPinnedConnectDeadline:
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("stall", ["tls", "read"])
+    async def test_tcp_and_tls_share_a_budget_but_reads_do_not(
+        self, monkeypatch, stall
+    ):
+        # Use the real HTTPX/httpcore handshake path with an in-memory backend.
+        # Advancing a fake clock makes the remaining budget exact on slow CI.
+        now = 0.0
+        attempts = []
+        monkeypatch.setattr(
+            behavioral_sandbox, "time", SimpleNamespace(monotonic=lambda: now)
+        )
+
+        class Stream(httpcore.AsyncNetworkStream):
+            async def start_tls(self, ssl_context, server_hostname, timeout):
+                nonlocal now
+                assert server_hostname == "example.com"
+                assert timeout == 1.0  # 5s minus 1s on the first pin and 3s on TCP.
+                if stall == "tls":
+                    now += timeout
+                    raise httpcore.ConnectTimeout("handshake timed out")
+                return self
+
+            async def write(self, buffer, timeout):
+                assert timeout == 5.0
+
+            async def read(self, max_bytes, timeout):
+                assert timeout == 5.0
+                raise httpcore.ReadTimeout("response timed out")
+
+            async def aclose(self):
+                pass
+
+        async def connect_tcp(self, host, port, *, timeout, **kwargs):
+            nonlocal now
+            attempts.append(host)
+            if len(attempts) == 1:
+                assert timeout == 5.0
+                now += 1.0
+                raise httpcore.ConnectError("first pin unavailable")
+            assert timeout == 4.0
+            now += 3.0
+            return Stream()
+
+        monkeypatch.setattr(httpcore.AnyIOBackend, "connect_tcp", connect_tcp)
+        transport = behavioral_sandbox._PinnedOutboundTransport(
+            server_name="example.com",
+            pinned_addresses=(_PUBLIC, "93.184.216.35", "93.184.216.36"),
+            deadline=5.0,
+        )
+        trace = AsyncMock()
+        async with httpx.AsyncClient(transport=transport, timeout=5.0) as client:
+            expected = httpx.ConnectTimeout if stall == "tls" else httpx.ReadTimeout
+            with pytest.raises(expected):
+                await client.get(
+                    "https://example.com/data", extensions={"trace": trace}
+                )
+        assert attempts == [_PUBLIC, "93.184.216.35"]
+        assert any(
+            call.args[0] == "connection.start_tls.started"
+            for call in trace.await_args_list
+        )
 
 
 class TestSandboxRebindingPinning:

@@ -112,6 +112,25 @@ class _PinnedOutboundTransport(httpx.AsyncBaseTransport):
         base_extensions = dict(request.extensions)
         base_extensions["sni_hostname"] = self._server_name
         original_timeout = request.extensions.get("timeout")
+        original_trace = request.extensions.get("trace")
+
+        async def trace(name: str, info: dict[str, Any]) -> None:
+            if original_trace is not None:
+                await original_trace(name, info)
+            # httpcore 1.0.9 passes the actual backend kwargs to these
+            # trace events. It otherwise reuses the TCP timeout for TLS.
+            # Recompute at each phase so the backend enforces the deadline
+            # and closes on timeout, without cancelling later reads/writes.
+            if name in {
+                "connection.connect_tcp.started",
+                "connection.start_tls.started",
+            }:
+                remaining = max(0.0, self._deadline - time.monotonic())
+                timeout = info.get("timeout")
+                if timeout is None or timeout > remaining:
+                    info["timeout"] = remaining
+
+        base_extensions["trace"] = trace
         last_error: Exception | None = None
         for pinned_address in self._pinned_addresses:
             remaining = self._deadline - time.monotonic()

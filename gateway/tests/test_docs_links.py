@@ -22,15 +22,7 @@ CHECKED_FILES = [
     GATEWAY / "WEDGE.md",
     GATEWAY / "DEMO_SCRIPT.md",
     GATEWAY / "DESIGN_PARTNER_GUIDE.md",
-    GATEWAY / "docs" / "README.md",
-    GATEWAY / "docs" / "golden-path.md",
-    GATEWAY / "docs" / "quickstart.md",
-    GATEWAY / "docs" / "PROOF_SURFACES.md",
-    GATEWAY / "docs" / "related-work.md",
-    GATEWAY / "docs" / "POLICY_ENFORCEMENT.md",
-    GATEWAY / "docs" / "security-review-kit.md",
-    GATEWAY / "docs" / "partner-first-tool-runbook.md",
-    GATEWAY / "docs" / "stranger-test.md",
+    *sorted((GATEWAY / "docs").rglob("*.md")),
 ]
 
 # Documents cited by the docs that are absent from this repository. Every
@@ -94,6 +86,14 @@ def test_missing_relative_link_starting_with_http_fails(tmp_path, monkeypatch):
     monkeypatch.setitem(globals(), "CHECKED_FILES", [source])
 
     with pytest.raises(AssertionError, match=r"missing file http-client\.md"):
+        test_relative_markdown_links_resolve()
+
+
+def test_heading_change_breaks_a_local_fragment(tmp_path, monkeypatch):
+    source = tmp_path / "guide.md"
+    source.write_text("# Demo instructions\n[Demo](#old-demo-heading)\n")
+    monkeypatch.setitem(globals(), "CHECKED_FILES", [source])
+    with pytest.raises(AssertionError, match="missing anchor #old-demo-heading"):
         test_relative_markdown_links_resolve()
 
 

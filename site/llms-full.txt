@@ -109,7 +109,9 @@ from the repository root. Then run `cd gateway`:
   wrong wallet, wrong key, expired, revoked, tampered signature), asserting each
   is denied with a concrete reason code and produces no ledger debit.
 
-Both use a throwaway local SQLite database and the real FastAPI routes. These
+The quickstart keeps its databases and signing seed under gateway/data/quickstart
+by default. Treat this directory as private. Each proof command resets its own
+disposable SQLite database. All paths exercise real FastAPI routes. These
 are reproducible local proofs, not a partner-owned consequential action,
 customer validation, production settlement, or compliance evidence.
 
@@ -156,11 +158,4 @@ https://www.agentmiddleware.dev/compare/
 Source repository: https://github.com/agentmiddleware/agent-middleware (public)
 Security contact: https://www.agentmiddleware.dev/.well-known/security.txt
 
-Request keys and errors:
-Consequential calls need a persistent caller-owned Request key. Unkeyed
-mutating POST /mcp calls use a derived key for min(retry window 300 s,
-auto Permit TTL 120 s) = 120 s by default, or are refused. After the window,
-an identical retry runs and bills again. Explicit-permit calls require a key.
-Route-specific conflicts and charged, refunded, or uncertain outcomes:
-https://www.agentmiddleware.dev/docs/errors/
-https://www.agentmiddleware.dev/docs/calls-and-request-keys/
+@@REQUEST_KEYS@@

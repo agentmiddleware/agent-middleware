@@ -48,7 +48,7 @@ from app.services.intents import (
     reserve_intent,
     transition_intent,
 )
-from app.services.outcome_metrics import unresolved_delivery
+from app.services.outcome_metrics import dispatch_state_counts, outcome_counts
 from app.services.permits import (
     PermitService,
     PermitValidation,
@@ -2511,15 +2511,7 @@ class McpDispatchAttemptService:
         terminal_cutoff = utc_now() - timedelta(seconds=terminal_idle)
         factory = get_session_factory()
         async with factory() as session:
-            state_rows = (
-                await session.execute(
-                    select(
-                        cast(Any, McpDispatchAttemptModel.state),
-                        func.count(),
-                        func.count().filter(unresolved_delivery(session)),
-                    ).group_by(cast(Any, McpDispatchAttemptModel.state))
-                )
-            ).all()
+            state_rows = (await outcome_counts(session, dispatch_state_counts)).all()
             stale_active = await session.scalar(
                 select(func.count())
                 .select_from(McpDispatchAttemptModel)

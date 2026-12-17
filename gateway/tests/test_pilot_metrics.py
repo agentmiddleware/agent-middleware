@@ -299,3 +299,55 @@ async def test_review_stays_uncertain_until_late_evidence(case, client, monkeypa
     assert late.json()["outcome"] == "confirmed_success"
     monkeypatch.setattr(get_settings(), "OUTCOMES_ENABLED", False)
     assert await count() == 0
+
+
+@pytest.mark.parametrize("case", ["delivery_uncertain"], indirect=True)
+@pytest.mark.parametrize(
+    "fault", ["broken", "incomplete", "disabled_key", "missing_signature", "older_pg"]
+)
+async def test_damaged_confirmation_cannot_hide_uncertainty(
+    case, client, monkeypatch, fault
+):
+    from app.db.database import get_session_factory
+    from app.db.models import SigningKeyModel
+    from app.db.outcome_models import ReceiptOutcomeModel
+
+    _install_stripe_observer(case, [])
+    response = await client.post(
+        case["post"], headers=case["headers"], json=_provider_evidence(case)
+    )
+    assert response.status_code == 200
+    signed = response.json()
+    service = mcp_dispatch_attempts.get_mcp_dispatch_attempt_service()
+    assert (await service.summarize()).unresolved_delivery_count == 0
+    async with get_session_factory()() as session, session.begin():
+        row = await session.get(ReceiptOutcomeModel, signed["outcome_id"])
+        if fault == "older_pg":
+            dialect = session.get_bind().dialect
+            if dialect.name != "postgresql":
+                pytest.skip("PostgreSQL before version 16 has no pg_input_is_valid")
+            monkeypatch.setattr(dialect, "server_version_info", (15,))
+        if fault == "disabled_key":
+            key = await session.get(SigningKeyModel, signed["kid"])
+            original_status = key.status
+            key.status = "disabled"
+        elif fault == "missing_signature":
+            row.signature = ""
+        else:
+            row.signing_input = (
+                '{"outcome":"confirmed_success"}' if fault == "incomplete" else "{"
+            )
+
+    try:
+        summary = await service.summarize()
+        assert summary.state_counts["delivery_uncertain"] == 1
+        assert summary.unresolved_delivery_count == 1
+        counts = (await _admin_status(client))["outcomes"]
+        assert counts["unresolved"] == 1
+        assert counts["confirmed_mismatches"] == 0
+    finally:
+        # Restore this key before the case fixture checks receipt replay.
+        if fault == "disabled_key":
+            async with get_session_factory()() as session, session.begin():
+                key = await session.get(SigningKeyModel, signed["kid"])
+                key.status = original_status

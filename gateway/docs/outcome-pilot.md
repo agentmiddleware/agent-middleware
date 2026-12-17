@@ -171,3 +171,11 @@ independent API check is pending. A mismatch still needs investigation.
 Monitor `outcomes.confirmed_mismatches` and `outcomes.review_required` in
 `GET /v1/pilot/status` alongside dispatch alerts. Operator review alone
 does not establish delivery.
+
+These counts check the latest revision's identity, evidence digest, trust
+label and key availability. Use the authenticated outcome endpoint for
+signature verification. An unreadable revision cannot clear an alert.
+On PostgreSQL versions before 16, one invalid JSON document can prevent
+the aggregate from identifying any confirmations. In that case the
+affected query reports all uncertain deliveries as unresolved or omits
+confirmations from pilot totals until the data is repaired.

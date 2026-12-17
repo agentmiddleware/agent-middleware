@@ -240,3 +240,29 @@ async def test_last_provider_error_at_cutoff_preserves_verified_success(
     assert (await _attempt(case)).reconcile_status == "confirmed_success"
     assert (await pilot_status())["outcomes"]["review_required"] == 0
     assert await outcomes.reconcile_outcomes() == 0
+
+
+async def test_recheck_waiting_for_binding_cannot_start_a_read_at_cutoff(
+    case, monkeypatch
+):
+    monkeypatch.setattr(get_settings(), "OUTCOME_RECHECK_SUCCESSES", True)
+    reads = _install_stripe_observer(case, [_refund(case)])
+    assert await outcomes.reconcile_outcomes() == 1
+    receipt = case["row"].receipt
+    first = await outcomes.get_outcome(receipt.receipt_id)
+    assert first.outcome == "confirmed_success"
+    initial_reads = len(reads)
+    deadline = receipt.created_at + outcomes.OBSERVATION_WINDOW
+    _advance(monkeypatch, deadline - timedelta(seconds=1))
+    original_binding = outcomes._binding
+
+    async def slow_binding(*args, **kwargs):
+        binding = await original_binding(*args, **kwargs)
+        _advance(monkeypatch, deadline)
+        return binding
+
+    monkeypatch.setattr(outcomes, "_binding", slow_binding)
+    assert await outcomes.reconcile_outcomes() == 1
+    assert len(reads) == initial_reads
+    assert await outcomes.get_outcome(receipt.receipt_id) == first
+    assert (await _attempt(case)).reconcile_status == "confirmed_success"

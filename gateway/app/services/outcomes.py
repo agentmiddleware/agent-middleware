@@ -623,7 +623,7 @@ async def _probe(receipt_id: str, attempt_id: str, created_at: datetime) -> bool
             return False
         probe_count, prior_status = claimed
     try:
-        await _observe(receipt_id, attempt_id, lease, now)
+        await _observe(receipt_id, attempt_id, lease)
     except Exception as exc:
         if isinstance(exc, OutcomeError) and exc.reason == "outcome_lease_lost":
             raise
@@ -657,7 +657,7 @@ async def _probe(receipt_id: str, attempt_id: str, created_at: datetime) -> bool
     return True
 
 
-async def _observe(receipt_id: str, attempt_id: str, lease: str, now: datetime) -> None:
+async def _observe(receipt_id: str, attempt_id: str, lease: str) -> None:
     async with get_session_factory()() as session:
         binding = await _binding(session, receipt_id)
     if (
@@ -669,7 +669,8 @@ async def _observe(receipt_id: str, attempt_id: str, lease: str, now: datetime) 
     # No database transaction spans network I/O. Revalidate every binding and
     # compare the lease again when committing the independently fetched result.
     result = None
-    if now < binding.deadline and (
+    # The claim and binding lookup may have consumed the remaining window.
+    if utc_now() < binding.deadline and (
         binding.attempt.reconcile_status != "rechecking"
         or get_settings().OUTCOME_RECHECK_SUCCESSES
     ):

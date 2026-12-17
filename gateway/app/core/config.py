@@ -64,15 +64,17 @@ def parse_duplicate_guard_overrides(raw: str) -> dict[str, DuplicateGuardMode]:
 
 def effective_duplicate_guard_mode(
     configured: DuplicateGuardMode | str,
+    honors_idempotency_key: bool | None = None,
     *,
-    read_only: bool,
-    overrides_raw: str,
-    tool_name: str,
+    read_only: bool = False,
+    overrides_raw: str = "",
+    tool_name: str = "",
 ) -> DuplicateGuardMode:
     """Mode that applies to one tool.
 
-    A per-tool override wins, including over a global ``off``. Otherwise a
-    configured ``off``, ``log``, ``protect_pending`` or ``enforce`` applies directly.
+    A per-tool override wins, including over a global ``off``. Otherwise
+    ``off`` and ``log`` escalate to ``enforce`` when the tool declares that it
+    does not honor keys. Other explicit modes apply directly.
     ``auto`` (the default) logs a tool the operator registry marks
     ``read_only`` and enforces every other tool. Callers must pass
     ``read_only=False`` for an unknown or unannotated tool.
@@ -85,6 +87,11 @@ def effective_duplicate_guard_mode(
         if isinstance(configured, DuplicateGuardMode)
         else DuplicateGuardMode(str(configured))
     )
+    if honors_idempotency_key is False and mode in (
+        DuplicateGuardMode.OFF,
+        DuplicateGuardMode.LOG,
+    ):
+        return DuplicateGuardMode.ENFORCE
     if mode is DuplicateGuardMode.AUTO:
         if read_only:
             return DuplicateGuardMode.LOG

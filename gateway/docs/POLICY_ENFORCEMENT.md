@@ -235,7 +235,9 @@ The operator registry determines whether a tool is read-only. An upstream
 `readOnlyHint` cannot change this decision. `MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES`
 maps public tool IDs to `log` or `enforce` in a JSON object. A matching
 override takes precedence over any global setting, including `off` and
-`protect_pending`. Invalid overrides fail at startup.
+`protect_pending`. Without an override, a tool that declares it does not honor
+idempotency keys escalates global `off` and `log` to `enforce`. Invalid overrides
+fail at startup.
 
 Both enforcement modes write an audit event and a denial receipt and return a zero-charge denial with reason
 `duplicate_request_new_key`. A later success cannot hide an older unresolved

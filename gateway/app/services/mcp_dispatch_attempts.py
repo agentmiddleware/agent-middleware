@@ -331,6 +331,22 @@ _DISPATCH_RECONCILIATION_IDLE_SECONDS = max(
 )
 
 
+def snapshot_tool_contract(public_tool_id: str) -> tuple[bool | None, str | None]:
+    """Return the operator-declared contract for ``public_tool_id`` at prepare.
+
+    Unknown tools and undeclared fields yield ``(None, None)``. Never invents
+    ``True`` for ``honors_idempotency_key``.
+    """
+    # Late import: service_registry imports action_permits which can import
+    # dispatch helpers during package init.
+    from app.services.service_registry import get_service_registry
+
+    contract = get_service_registry().get_tool_contract(public_tool_id)
+    if contract is None:
+        return None, None
+    return contract.honors_idempotency_key, contract.status_endpoint
+
+
 async def find_blocking_duplicate(
     session: AsyncSession,
     permit: PermitModel,
@@ -843,6 +859,7 @@ class McpDispatchAttemptService:
                     )
                     return existing
 
+                honors_key, status_endpoint = snapshot_tool_contract(public_tool_id)
                 attempt = McpDispatchAttemptModel(
                     attempt_id=f"dsp-{uuid.uuid4().hex[:16]}",
                     idempotency_record_id=idempotency_record_id,
@@ -856,6 +873,8 @@ class McpDispatchAttemptService:
                     request_hash=request_hash,
                     credits_authorized=credits_authorized,
                     state=DISPATCH_PREPARED,
+                    honors_idempotency_key=honors_key,
+                    status_endpoint=status_endpoint,
                 )
                 session.add(attempt)
                 try:
@@ -1136,9 +1155,11 @@ class McpDispatchAttemptService:
                     # same (permit_id, public_tool_id, request_hash) under the permit
                     # lock. Same-key replay already returned above. The effective
                     # mode selects unresolved attempts or all relevant attempts.
+                    honors_key, status_endpoint = snapshot_tool_contract(public_tool_id)
                     settings = get_settings()
                     duplicate_mode = effective_duplicate_guard_mode(
                         settings.MCP_UPSTREAM_DUPLICATE_GUARD,
+                        honors_key,
                         read_only=governed_tool_is_read_only(public_tool_id),
                         overrides_raw=settings.MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES,
                         tool_name=public_tool_id,
@@ -1254,6 +1275,8 @@ class McpDispatchAttemptService:
                         state=DISPATCH_PREPARED,
                         call_slot_reserved=call_slot_reserved,
                         intent_id=intent_id,
+                        honors_idempotency_key=honors_key,
+                        status_endpoint=status_endpoint,
                     )
                     try:
                         check_binding(

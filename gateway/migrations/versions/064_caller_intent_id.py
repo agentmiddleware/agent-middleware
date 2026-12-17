@@ -1,16 +1,15 @@
 """Caller-supplied intent_id for cross-key at-most-once binding.
 
 Revision ID: 064_caller_intent_id
-Revises: 062_intents
+Revises: 063_tool_capability_snapshot
 
 Adds nullable intent_id on mcp_dispatch_attempts with a partial unique index
 on (wallet_id, permit_id, intent_id) WHERE intent_id IS NOT NULL. Absent
 intent_id leaves today's behavior unchanged. This is distinct from the
 schema-062 signed intent pilot (intent_bindings / intent_ref).
 
-Revision id is 064 so it does not collide with 063_tool_capability_snapshot
-(PR #565). After that migration lands on main, retarget down_revision to
-063_tool_capability_snapshot before merge if alembic reports two heads.
+Parents at 063_tool_capability_snapshot so the numeric Alembic chain stays
+contiguous with the upstream tool capability snapshot migration.
 """
 
 from typing import Sequence, Union
@@ -19,7 +18,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "064_caller_intent_id"
-down_revision: Union[str, None] = "062_intents"
+down_revision: Union[str, None] = "063_tool_capability_snapshot"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

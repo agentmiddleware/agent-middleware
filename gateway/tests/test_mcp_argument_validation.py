@@ -770,8 +770,11 @@ def test_a_union_with_an_unrepresentable_member_is_unconstrained():
 
 
 def test_an_implicit_optional_parameter_accepts_null():
-    def handler(e: str = None, g: str | None = None, h=None, i: int = 3) -> dict:  # type: ignore[assignment]
+    def handler(e=None, g: str | None = None, h=None, i: int = 3) -> dict:
         return {}
+
+    # Simulate a third-party tool with a non-nullable annotation and a None default.
+    handler.__annotations__["e"] = str
 
     schema = extract_schema_from_callable(handler)[0]
 

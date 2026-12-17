@@ -51,6 +51,7 @@ from app.services.permits import get_permit_service
 from app.services.quotes import get_quote_service
 from app.services.receipts import ReceiptService, get_receipt_service
 from app.services.service_registry import get_service_registry
+from app.services.refund_ownership import OperatorRefundOwned
 from app.services.refund_reconciliation import get_refund_reconciliation_service
 from app.services.signing_keys import get_signing_key_service, sha256_hex
 from app.core.config import Settings
@@ -3622,7 +3623,7 @@ async def test_dispatch_reconciler_leaves_an_unsigned_pending_refund_to_its_owne
 
 @pytest.mark.anyio
 async def test_unsigned_item_is_never_signed_after_a_refund_landed_elsewhere(
-    client: AsyncClient, clean_database: None
+    client: AsyncClient, clean_database: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Defense in depth for a refund that already landed by another path.
 
@@ -3640,7 +3641,24 @@ async def test_unsigned_item_is_never_signed_after_a_refund_landed_elsewhere(
             case["attempt_id"]
         )
         assert attempt is not None
-        await reconciler._compensate_returned_error(attempt.attempt)
+
+        with pytest.raises(OperatorRefundOwned):
+            await reconciler._compensate_returned_error(attempt.attempt)
+        assert await _wallet_state(case["wallet_id"]) == (
+            case["balance_before"] - Decimal("2"),
+            case["refunds_before"],
+        )
+
+        # Reproduce a legacy worker that had already selected this attempt
+        # and did not yet recheck ownership at either mutation.
+        async def legacy_worker(*_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                "app.services.refund_ownership.require_dispatch_owner", legacy_worker
+            )
+            await reconciler._compensate_returned_error(attempt.attempt)
         assert await _wallet_state(case["wallet_id"]) == (
             case["balance_before"],
             case["refunds_before"] + 1,

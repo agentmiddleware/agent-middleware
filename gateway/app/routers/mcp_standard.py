@@ -773,9 +773,7 @@ def _caller_intent_id(params: mcp_types.CallToolRequestParams) -> str | None:
     if "io.agentmiddleware/intent_id" in meta:
         value = meta["io.agentmiddleware/intent_id"]
         if value is not None:
-            sources.append(
-                ('params._meta["io.agentmiddleware/intent_id"]', value)
-            )
+            sources.append(('params._meta["io.agentmiddleware/intent_id"]', value))
     legacy = (params.model_extra or {}).get("mcpContext")
     if isinstance(legacy, dict) and legacy.get("intent_id") is not None:
         sources.append(("params.mcpContext.intent_id", legacy["intent_id"]))

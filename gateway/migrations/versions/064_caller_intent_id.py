@@ -35,9 +35,7 @@ def upgrade() -> None:
 
     bind = op.get_bind()
     if bind.dialect.name == "postgresql":
-        op.execute(
-            sa.text(f"LOCK TABLE {_TABLE} IN SHARE ROW EXCLUSIVE MODE")
-        )
+        op.execute(sa.text(f"LOCK TABLE {_TABLE} IN SHARE ROW EXCLUSIVE MODE"))
 
     ambiguous_groups = bind.scalar(
         sa.text(

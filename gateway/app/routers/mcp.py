@@ -5963,7 +5963,7 @@ async def _invoke_tool_response(
             headers={"X-Request-ID": rid},
         ) from exc
 
-        mcp_payload = {
+    mcp_payload = {
         "name": service_id,
         "arguments": request.arguments,
         "mcpContext": {

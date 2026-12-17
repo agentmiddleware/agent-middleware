@@ -140,9 +140,7 @@ async def test_same_intent_new_key_same_args_replays_without_second_dispatch(
 
 
 @pytest.mark.anyio
-async def test_same_intent_different_args_rejected(
-    client, clean_database, monkeypatch
-):
+async def test_same_intent_different_args_rejected(client, clean_database, monkeypatch):
     """Same intent_id + different args is refused with intent_id_reused."""
     monkeypatch.setattr(get_settings(), "MCP_UPSTREAM_DUPLICATE_GUARD", "off")
 

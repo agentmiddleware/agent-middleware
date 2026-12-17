@@ -372,7 +372,6 @@ def resolve_caller_intent_id(
     return first_value
 
 
-
 @dataclass(frozen=True)
 class IdempotencyReplay:
     response_reference: str | None

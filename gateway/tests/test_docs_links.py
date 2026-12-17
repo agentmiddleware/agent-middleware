@@ -27,6 +27,7 @@ CHECKED_FILES = [
     GATEWAY / "docs" / "quickstart.md",
     GATEWAY / "docs" / "PROOF_SURFACES.md",
     GATEWAY / "docs" / "related-work.md",
+    GATEWAY / "docs" / "POLICY_ENFORCEMENT.md",
     GATEWAY / "docs" / "security-review-kit.md",
     GATEWAY / "docs" / "partner-first-tool-runbook.md",
     GATEWAY / "docs" / "stranger-test.md",
@@ -153,3 +154,15 @@ def test_root_readme_names_the_repo_split():
     text = (REPO_ROOT / "README.md").read_text()
     assert "agent-middleware-api" in text
     assert "QUICKSTART.md" in text
+
+
+@pytest.mark.parametrize("guide", ["POLICY_ENFORCEMENT.md", "denial-details.md"])
+def test_duplicate_denial_tables_cover_both_enforcement_modes(guide):
+    table = (GATEWAY / "docs" / guide).read_text(encoding="utf-8")
+    (row,) = (
+        line
+        for line in table.splitlines()
+        if line.startswith("| `duplicate_request_new_key`")
+    )
+    assert "`enforce`" in row
+    assert "`protect_pending`" in row

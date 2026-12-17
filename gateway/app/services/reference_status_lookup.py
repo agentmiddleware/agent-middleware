@@ -66,11 +66,14 @@ class FetchedStatus:
 
     ``content_encoding`` is the raw ``Content-Encoding`` value, lowercased and
     stripped. Anything other than identity means the body was not read.
+    A fetcher that caps the body must mark an oversized response even if
+    the retained prefix would be valid JSON under the lookup's own limit.
     """
 
     status_code: int
     body: bytes
     content_encoding: str = "identity"
+    over_limit: bool = False
 
 
 StatusFetcher = Callable[[str, Mapping[str, str], float], Awaitable[FetchedStatus]]
@@ -157,10 +160,8 @@ async def _read_limited(response: httpx.Response, limit: int) -> bytes:
     total = 0
     cap = limit + 1
     async for chunk in response.aiter_bytes():
-        if total >= cap:
-            break
         take = cap - total
-        if len(chunk) > take:
+        if len(chunk) >= take:
             chunks.append(chunk[:take])
             break
         chunks.append(chunk)
@@ -230,6 +231,7 @@ class HttpStatusFetcher:
                     status_code=response.status_code,
                     body=body,
                     content_encoding=normalized or "identity",
+                    over_limit=len(body) > self._max_response_bytes,
                 )
 
 
@@ -314,7 +316,7 @@ class ReferenceStatusLookup:
         if fetched.content_encoding.strip().lower() not in _IDENTITY_ENCODINGS:
             return None
         body = bytes(fetched.body)
-        if len(body) > self._max_response_bytes:
+        if fetched.over_limit is not False or len(body) > self._max_response_bytes:
             return None
         if fetched.status_code == 404:
             return UpstreamDispatchStatus(delivered=False)

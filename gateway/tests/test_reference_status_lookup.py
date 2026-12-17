@@ -1,7 +1,8 @@
-"""Reference read-only status lookup. Fixtures are inline. No network."""
+"""Reference read-only status lookup. Inline fixtures and a loopback server."""
 
 from __future__ import annotations
 
+import asyncio
 import gzip
 import importlib
 import json
@@ -424,6 +425,44 @@ async def test_http_fetcher_stops_at_byte_cap() -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("tail", [b"", b" ", b"\n{}"], ids=["exact", "extra", "cutoff"])
+async def test_http_lookup_honors_the_fetchers_smaller_byte_cap(tail: bytes) -> None:
+    """A complete-looking prefix is not proof when the fetcher hit its cap."""
+    body = _payload()
+    requests: list[bytes] = []
+
+    async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        try:
+            headers = await reader.readuntil(b"\r\n\r\n")
+            requests.append(headers.split(b"\r\n", 1)[0])
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                + f"Content-Length: {len(body) + len(tail)}\r\n".encode()
+                + b"Connection: close\r\n\r\n"
+                + body
+                + tail
+            )
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async with await asyncio.start_server(serve, "127.0.0.1", 0) as server:
+        origin = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        fetcher = HttpStatusFetcher(
+            allow_insecure_http=True, max_response_bytes=len(body)
+        )
+        lookup = register_reference_status_lookup(origin, fetcher=fetcher)
+        status = await lookup(_query(upstream_origin=origin))
+
+    assert requests == [b"GET /amw/dispatch-status/inv%2F1 HTTP/1.1"]
+    if tail:
+        assert status is None
+    else:
+        assert status == UpstreamDispatchStatus(delivered=True, result_payload=RESULT)
+
+
+@pytest.mark.anyio
 @pytest.mark.anyio
 async def test_http_fetcher_refuses_gzip_and_accepts_identity() -> None:
     compressed = gzip.compress(_payload())
@@ -547,6 +586,34 @@ async def test_reconciler_delivered_succeeds_and_keeps_charge(
     )
     assert receipt is not None
     assert receipt.outcome == "success"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("error", [False, True], ids=["success", "refund"])
+async def test_reconciler_refuses_truncated_http_status(
+    client, clean_database, error
+) -> None:
+    seed = await _seed_claimed(client, "ref-status-cutoff")
+    attempt = await _attempt(seed.attempt_id)
+    body = _payload(
+        invocation_id=attempt.idempotency_record_id,
+        idempotency_key=seed.idempotency_key,
+        result={**UPSTREAM_RESULT, "isError": error},
+    )
+    # The first excess byte is whitespace. Dropping the rest would turn an
+    # invalid two-object response into a valid success or a refund.
+    fetcher = HttpStatusFetcher(
+        transport=_transport([], httpx.Response(200, content=body + b"\n{}")),
+        max_response_bytes=len(body),
+    )
+    reconciler = McpDispatchReconciliationService(
+        max_result_bytes=4096,
+        status_lookups={ORIGIN: ReferenceStatusLookup(ORIGIN, fetcher)},
+    )
+    result = await reconciler.reconcile(idle_seconds=300)
+    assert result.status_resolved == 0 and result.dispatched_uncertain == 1
+    assert result.failed_attempt_ids == ()
+    await _assert_stays_uncertain(seed)
 
 
 @pytest.mark.anyio

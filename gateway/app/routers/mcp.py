@@ -24,7 +24,7 @@ import math
 import re
 import unicodedata
 import uuid
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from decimal import Decimal
@@ -3793,245 +3793,15 @@ async def _execute_registered_tool_inner(
         )
 
     assert func is not None
-    try:
-        if inspect.iscoroutinefunction(func):
-            result = await func(**arguments)
-        else:
-            result = func(**arguments)
-    except Exception as exc:
-        try:
-            await money.refund_charge(
-                wallet_id=wallet_id,
-                charge_entry_id=charge_result.entry_id,
-                description=f"Refund {description}",
-                caller=CallerIdentity.for_wallet(wallet_id),
-            )
-        except Exception as refund_exc:
-            # The diagnostic reason carries the refund store's and, below, the
-            # audit store's text to the server log. The other reason names the
-            # tool's error but not infrastructure text and is stored for replay
-            # on a governed call. Routes answer the bare ``refund_failed`` code
-            # and a signed receipt carries that code alone. The audit event
-            # stores only the fixed code because the wallet's key can read it
-            # and its signed error cannot be redacted. Without a governed call,
-            # the diagnostic reason reaches the route's catch-all, which logs
-            # it under a correlation id and answers ``internal_error``.
-            diagnostic_error = f"refund_failed:{refund_exc}; tool_error:{exc}"
-            error = f"refund_failed; tool_error:{exc}"
-            logger.error(
-                "Failed to refund MCP charge %s after tool error: %s; tool error: %s",
-                charge_result.entry_id,
-                _sanitize_log_message(refund_exc),
-                _sanitize_log_message(exc),
-            )
-            audit_event = None
-            try:
-                audit_event = await _audit_mcp_invocation(
-                    effects_committed=True,
-                    decision=decision,
-                    endpoint=endpoint,
-                    transport=transport,
-                    ok=False,
-                    error="refund_failed",
-                    extra_metadata={
-                        **policy_metadata,
-                        **_trust_metadata(
-                            permit_id=permit_id,
-                            idempotency_key=idempotency_key,
-                            request_payload=effective_request_payload,
-                            arguments=arguments,
-                            ledger_entry_id=charge_result.entry_id,
-                        ),
-                        "refund_reconciliation_status": "pending",
-                        **_approval_metadata(approval_check),
-                    },
-                )
-            except Exception as audit_exc:
-                diagnostic_error = f"{diagnostic_error}; audit_failed:{audit_exc}"
-                error = f"{error}; audit_failed"
-                logger.error(
-                    "Failed to audit MCP refund failure for charge %s: %s",
-                    charge_result.entry_id,
-                    audit_exc,
-                )
-            if governed_call and permit_model and idempotency_key:
-                receipt_payload, reconciliation = await _finalize_unrefunded_failure(
-                    permit_model=permit_model,
-                    wallet_id=wallet_id,
-                    key_id=auth.key_id,
-                    endpoint=idempotency_endpoint,
-                    idempotency_key=idempotency_key,
-                    tool_name=tool_name,
-                    request_payload=effective_request_payload,
-                    arguments=arguments,
-                    registered_cost=registered_cost,
-                    credits_charged=credits_charged,
-                    audit_event_id=(
-                        audit_event.event_id if audit_event is not None else None
-                    ),
-                    ledger_entry_id=charge_result.entry_id,
-                    reason=error,
-                    approval_id=(
-                        approval_check.approval_id if approval_check else None
-                    ),
-                )
-                try:
-                    await record_audit_event(
-                        event="mcp.refund_reconciliation.pending",
-                        wallet_id=wallet_id,
-                        tool=tool_name,
-                        endpoint=endpoint,
-                        auth_source=decision.auth_source,
-                        key_id=decision.key_id,
-                        policy_decision_id=decision.decision_id,
-                        request_id=decision.request_id,
-                        ok=False,
-                        error="refund_failed",
-                        metadata={
-                            "receipt_id": (
-                                receipt_payload["receipt_id"]
-                                if receipt_payload is not None
-                                else None
-                            ),
-                            # Only an unsigned receipt adds a key, so the
-                            # signed case keeps its existing audit shape.
-                            **(
-                                {"receipt_status": "unsigned"}
-                                if receipt_payload is None
-                                else {}
-                            ),
-                            "permit_id": permit_model.permit_id,
-                            "ledger_entry_id": charge_result.entry_id,
-                            "credits": str(credits_charged),
-                            "status": "pending",
-                            **_approval_metadata(approval_check),
-                        },
-                    )
-                except Exception as audit_exc:
-                    logger.error(
-                        "Failed to audit pending MCP refund reconciliation for %s: %s",
-                        charge_result.entry_id,
-                        audit_exc,
-                    )
-                raise GovernedToolError(
-                    error,
-                    receipt=receipt_payload,
-                    extra_data={"refund_reconciliation": reconciliation},
-                    status_code=500,
-                    jsonrpc_code=-32603,
-                ) from refund_exc
-            # Not a ToolExecutionError: that type means compensation is
-            # complete, and here the refund itself failed. The diagnostic
-            # reason reaches the route's catch-all, which logs it under a
-            # correlation id and answers the sanitized internal error.
-            raise RuntimeError(diagnostic_error) from refund_exc
-        if governed_call and permit_model:
-            try:
-                await get_permit_service().release_budget(
-                    permit_model.permit_id,
-                    registered_cost,
-                    caller=CallerIdentity.for_wallet(permit_model.subject_wallet_id),
-                )
-            except PermitWriteContendedError:
-                # Guarded for the same reason _release_local_permit_reservation
-                # guards its own half: compensation runs on a path whose real
-                # answer to the caller is the tool's failure, and a release
-                # that loses its own writes must not replace that answer with
-                # a less informative one.
-                #
-                # Letting it propagate would be worse here than at the receipt
-                # and audit sites, which re-type to TerminalRecordContendedError
-                # because their own write already failed. Nothing has failed
-                # here yet: the receipt is written further down, by
-                # _finalize_governed_denial, so propagating would *manufacture*
-                # the "effects committed, no receipt" state that type reports
-                # -- destroying the governance artifact for a call that ran in
-                # order to report a bookkeeping loss.
-                #
-                # The refund above already succeeded, so the wallet is whole
-                # and no money is indeterminate. What stays wrong is the
-                # permit's own spent_credits, left inflated by the reservation
-                # this release could not hand back.
-                #
-                # Narrower than the sibling's bare `except Exception` on
-                # purpose: only the contended write is a known, reconcilable
-                # loss. Anything else from this call is an unclassified fault
-                # and keeps its existing route to internal_error.
-                logger.exception(
-                    "mcp_release_budget_contended_after_effects",
-                    extra={
-                        "permit_id": permit_model.permit_id,
-                        "tool": tool_name,
-                        # The stranded reservation itself, so the drift this
-                        # absorb leaves behind is countable straight from the
-                        # logs instead of only inferable from the permit row.
-                        "credits": str(registered_cost),
-                    },
-                )
-                # Durable, per-permit counterpart to that line: the log records
-                # that it happened, the alert records that it is still true.
-                # Cannot raise (see record_absorbed_release_drift) -- the
-                # receipt this absorb exists to protect is still unwritten
-                # below, so an observability write that could fail the request
-                # would re-create exactly the loss being prevented.
-                await get_permit_service().record_absorbed_release_drift(
-                    permit_id=permit_model.permit_id,
-                    amount=registered_cost,
-                    site="release_budget",
-                )
-        audit_event = await _audit_mcp_invocation(
-            effects_committed=True,
-            decision=decision,
-            endpoint=endpoint,
-            transport=transport,
-            ok=False,
-            error=str(exc),
-            extra_metadata={
-                **policy_metadata,
-                **_trust_metadata(
-                    permit_id=permit_id,
-                    idempotency_key=idempotency_key,
-                    request_payload=effective_request_payload,
-                    arguments=arguments,
-                    ledger_entry_id=charge_result.entry_id,
-                ),
-                **_approval_metadata(approval_check),
-            },
-        )
-        if governed_call and permit_model:
-            receipt_payload = await _finalize_governed_denial(
-                idem=idem,
-                effects_committed=True,
-                approval_consumed=approval_check is not None,
-                permit_model=permit_model,
-                wallet_id=wallet_id,
-                key_id=auth.key_id,
-                endpoint=idempotency_endpoint,
-                idempotency_key=idempotency_key,
-                tool_name=tool_name,
-                request_payload=effective_request_payload,
-                arguments=arguments,
-                registered_cost=registered_cost,
-                audit_event_id=audit_event.event_id,
-                reason=str(exc),
-                reason_code="tool_execution_failed",
-                outcome="failed_refunded",
-                status_code=500,
-                ledger_entry_id=charge_result.entry_id,
-                approval_id=(approval_check.approval_id if approval_check else None),
-            )
-            # -32006, like every other confirmed, refunded tool failure
-            # (docs/failure-semantics.md). -32603 is the unclassified channel,
-            # and this failure is classified: the tool raised and the refund
-            # landed.
-            raise GovernedToolError(
-                str(exc),
-                receipt=receipt_payload,
-                status_code=500,
-                jsonrpc_code=TOOL_FAILURE_JSONRPC_CODE,
-                tool_originated=True,
-            ) from exc
-        raise ToolExecutionError(str(exc)) from exc
+    result = await _dispatch_local_after_charge(
+        call,
+        func=func,
+        money=money,
+        permit_model=permit_model,
+        charge_result=charge_result,
+        credits_charged=credits_charged,
+        description=description,
+    )
 
     response_payload = {
         "content": [{"type": "text", "text": json.dumps(result, default=str)}],
@@ -4480,6 +4250,261 @@ async def _reserve_governed_invocation(
             details=permit_validation.details,
         )
     return permit_model, dispatch_attempt
+
+
+async def _dispatch_local_after_charge(
+    call: _InvocationContext,
+    *,
+    func: Callable[..., Any],
+    money: AgentMoney,
+    permit_model: PermitModel | None,
+    charge_result: LedgerEntry,
+    credits_charged: Decimal,
+    description: str,
+) -> Any:
+    """Run a local tool once. Compensate and record any tool failure here."""
+    try:
+        if inspect.iscoroutinefunction(func):
+            result = await func(**call.arguments)
+        else:
+            result = func(**call.arguments)
+    except Exception as exc:
+        try:
+            await money.refund_charge(
+                wallet_id=call.wallet_id,
+                charge_entry_id=charge_result.entry_id,
+                description=f"Refund {description}",
+                caller=CallerIdentity.for_wallet(call.wallet_id),
+            )
+        except Exception as refund_exc:
+            # The diagnostic reason carries the refund store's and, below, the
+            # audit store's text to the server log. The other reason names the
+            # tool's error but not infrastructure text and is stored for replay
+            # on a governed call. Routes answer the bare ``refund_failed`` code
+            # and a signed receipt carries that code alone. The audit event
+            # stores only the fixed code because the wallet's key can read it
+            # and its signed error cannot be redacted. Without a governed call,
+            # the diagnostic reason reaches the route's catch-all, which logs
+            # it under a correlation id and answers ``internal_error``.
+            diagnostic_error = f"refund_failed:{refund_exc}; tool_error:{exc}"
+            error = f"refund_failed; tool_error:{exc}"
+            logger.error(
+                "Failed to refund MCP charge %s after tool error: %s; tool error: %s",
+                charge_result.entry_id,
+                _sanitize_log_message(refund_exc),
+                _sanitize_log_message(exc),
+            )
+            audit_event = None
+            try:
+                audit_event = await _audit_mcp_invocation(
+                    effects_committed=True,
+                    decision=call.decision,
+                    endpoint=call.endpoint,
+                    transport=call.transport,
+                    ok=False,
+                    error="refund_failed",
+                    extra_metadata={
+                        **call.policy_metadata,
+                        **_trust_metadata(
+                            permit_id=call.permit_id,
+                            idempotency_key=call.idempotency_key,
+                            request_payload=call.effective_request_payload,
+                            arguments=call.arguments,
+                            ledger_entry_id=charge_result.entry_id,
+                        ),
+                        "refund_reconciliation_status": "pending",
+                        **_approval_metadata(call.approval_check),
+                    },
+                )
+            except Exception as audit_exc:
+                diagnostic_error = f"{diagnostic_error}; audit_failed:{audit_exc}"
+                error = f"{error}; audit_failed"
+                logger.error(
+                    "Failed to audit MCP refund failure for charge %s: %s",
+                    charge_result.entry_id,
+                    audit_exc,
+                )
+            if call.governed_call and permit_model and call.idempotency_key:
+                receipt_payload, reconciliation = await _finalize_unrefunded_failure(
+                    permit_model=permit_model,
+                    wallet_id=call.wallet_id,
+                    key_id=call.key_id,
+                    endpoint=call.idempotency_endpoint,
+                    idempotency_key=call.idempotency_key,
+                    tool_name=call.tool_name,
+                    request_payload=call.effective_request_payload,
+                    arguments=call.arguments,
+                    registered_cost=call.registered_cost,
+                    credits_charged=credits_charged,
+                    audit_event_id=(
+                        audit_event.event_id if audit_event is not None else None
+                    ),
+                    ledger_entry_id=charge_result.entry_id,
+                    reason=error,
+                    approval_id=(
+                        call.approval_check.approval_id if call.approval_check else None
+                    ),
+                )
+                try:
+                    await record_audit_event(
+                        event="mcp.refund_reconciliation.pending",
+                        wallet_id=call.wallet_id,
+                        tool=call.tool_name,
+                        endpoint=call.endpoint,
+                        auth_source=call.decision.auth_source,
+                        key_id=call.decision.key_id,
+                        policy_decision_id=call.decision.decision_id,
+                        request_id=call.decision.request_id,
+                        ok=False,
+                        error="refund_failed",
+                        metadata={
+                            "receipt_id": (
+                                receipt_payload["receipt_id"]
+                                if receipt_payload is not None
+                                else None
+                            ),
+                            # Only an unsigned receipt adds a key, so the
+                            # signed case keeps its existing audit shape.
+                            **(
+                                {"receipt_status": "unsigned"}
+                                if receipt_payload is None
+                                else {}
+                            ),
+                            "permit_id": permit_model.permit_id,
+                            "ledger_entry_id": charge_result.entry_id,
+                            "credits": str(credits_charged),
+                            "status": "pending",
+                            **_approval_metadata(call.approval_check),
+                        },
+                    )
+                except Exception as audit_exc:
+                    logger.error(
+                        "Failed to audit pending MCP refund reconciliation for %s: %s",
+                        charge_result.entry_id,
+                        audit_exc,
+                    )
+                raise GovernedToolError(
+                    error,
+                    receipt=receipt_payload,
+                    extra_data={"refund_reconciliation": reconciliation},
+                    status_code=500,
+                    jsonrpc_code=-32603,
+                ) from refund_exc
+            # Not a ToolExecutionError: that type means compensation is
+            # complete, and here the refund itself failed. The diagnostic
+            # reason reaches the route's catch-all, which logs it under a
+            # correlation id and answers the sanitized internal error.
+            raise RuntimeError(diagnostic_error) from refund_exc
+        if call.governed_call and permit_model:
+            try:
+                await get_permit_service().release_budget(
+                    permit_model.permit_id,
+                    call.registered_cost,
+                    caller=CallerIdentity.for_wallet(permit_model.subject_wallet_id),
+                )
+            except PermitWriteContendedError:
+                # Guarded for the same reason _release_local_permit_reservation
+                # guards its own half: compensation runs on a path whose real
+                # answer to the caller is the tool's failure, and a release
+                # that loses its own writes must not replace that answer with
+                # a less informative one.
+                #
+                # Letting it propagate would be worse here than at the receipt
+                # and audit sites, which re-type to TerminalRecordContendedError
+                # because their own write already failed. Nothing has failed
+                # here yet: the receipt is written further down, by
+                # _finalize_governed_denial, so propagating would *manufacture*
+                # the "effects committed, no receipt" state that type reports
+                # -- destroying the governance artifact for a call that ran in
+                # order to report a bookkeeping loss.
+                #
+                # The refund above already succeeded, so the wallet is whole
+                # and no money is indeterminate. What stays wrong is the
+                # permit's own spent_credits, left inflated by the reservation
+                # this release could not hand back.
+                #
+                # Narrower than the sibling's bare `except Exception` on
+                # purpose: only the contended write is a known, reconcilable
+                # loss. Anything else from this call is an unclassified fault
+                # and keeps its existing route to internal_error.
+                logger.exception(
+                    "mcp_release_budget_contended_after_effects",
+                    extra={
+                        "permit_id": permit_model.permit_id,
+                        "tool": call.tool_name,
+                        # The stranded reservation itself, so the drift this
+                        # absorb leaves behind is countable straight from the
+                        # logs instead of only inferable from the permit row.
+                        "credits": str(call.registered_cost),
+                    },
+                )
+                # Durable, per-permit counterpart to that line: the log records
+                # that it happened, the alert records that it is still true.
+                # Cannot raise (see record_absorbed_release_drift) -- the
+                # receipt this absorb exists to protect is still unwritten
+                # below, so an observability write that could fail the request
+                # would re-create exactly the loss being prevented.
+                await get_permit_service().record_absorbed_release_drift(
+                    permit_id=permit_model.permit_id,
+                    amount=call.registered_cost,
+                    site="release_budget",
+                )
+        audit_event = await _audit_mcp_invocation(
+            effects_committed=True,
+            decision=call.decision,
+            endpoint=call.endpoint,
+            transport=call.transport,
+            ok=False,
+            error=str(exc),
+            extra_metadata={
+                **call.policy_metadata,
+                **_trust_metadata(
+                    permit_id=call.permit_id,
+                    idempotency_key=call.idempotency_key,
+                    request_payload=call.effective_request_payload,
+                    arguments=call.arguments,
+                    ledger_entry_id=charge_result.entry_id,
+                ),
+                **_approval_metadata(call.approval_check),
+            },
+        )
+        if call.governed_call and permit_model:
+            receipt_payload = await _finalize_governed_denial(
+                idem=call.idem,
+                effects_committed=True,
+                approval_consumed=call.approval_check is not None,
+                permit_model=permit_model,
+                wallet_id=call.wallet_id,
+                key_id=call.key_id,
+                endpoint=call.idempotency_endpoint,
+                idempotency_key=call.idempotency_key,
+                tool_name=call.tool_name,
+                request_payload=call.effective_request_payload,
+                arguments=call.arguments,
+                registered_cost=call.registered_cost,
+                audit_event_id=audit_event.event_id,
+                reason=str(exc),
+                reason_code="tool_execution_failed",
+                outcome="failed_refunded",
+                status_code=500,
+                ledger_entry_id=charge_result.entry_id,
+                approval_id=(
+                    call.approval_check.approval_id if call.approval_check else None
+                ),
+            )
+            # -32006, like every other confirmed, refunded tool failure
+            # (docs/failure-semantics.md). -32603 is the unclassified channel,
+            # and this failure is classified: the tool raised and the refund
+            # landed.
+            raise GovernedToolError(
+                str(exc),
+                receipt=receipt_payload,
+                status_code=500,
+                jsonrpc_code=TOOL_FAILURE_JSONRPC_CODE,
+                tool_originated=True,
+            ) from exc
+        raise ToolExecutionError(str(exc)) from exc
+    return result
 
 
 def _dispatch_audit_metadata(attempt: Any | None) -> dict[str, Any]:

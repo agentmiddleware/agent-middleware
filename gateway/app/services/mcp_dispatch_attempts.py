@@ -2433,10 +2433,13 @@ class McpDispatchAttemptService:
         resolution without moving money. Attempts that already have a
         resolution are excluded.
 
-        Rows are oldest ``updated_at`` first. An inconclusive probe must call
+        Rows are lowest ``reconcile_probe_count`` first, then oldest
+        ``updated_at``. An inconclusive probe must call
         ``touch_uncertain_after_probe`` so the row moves to the back of the
         queue; otherwise a bounded ``limit`` of stuck older rows would starve
-        newer receipts whose lookup could prove delivery.
+        newer receipts whose lookup could prove delivery. Probes bump only
+        ``reconcile_probe_count``, not ``updated_at``, so terminal recovery
+        that keys idle time off ``updated_at`` is not delayed.
         """
         if idle_seconds < 0 or not 1 <= limit <= 500:
             raise DispatchAttemptError("dispatch_reconciliation_query_invalid")
@@ -2489,7 +2492,11 @@ class McpDispatchAttemptService:
                         ),
                     )
                     .order_by(
-                        cast(ColumnElement[Any], McpDispatchAttemptModel.updated_at)
+                        cast(
+                            ColumnElement[Any],
+                            McpDispatchAttemptModel.reconcile_probe_count,
+                        ),
+                        cast(ColumnElement[Any], McpDispatchAttemptModel.updated_at),
                     )
                     .limit(limit)
                 )
@@ -2507,17 +2514,20 @@ class McpDispatchAttemptService:
         self,
         *,
         attempt_id: str,
-        expected_updated_at: datetime,
+        expected_reconcile_probe_count: int,
     ) -> bool:
-        """Advance ``updated_at`` after an inconclusive uncertain status probe.
+        """Bump ``reconcile_probe_count`` after an inconclusive uncertain probe.
 
-        Returns True when this call moved the row. A concurrent writer that
-        changed ``updated_at`` or left ``delivery_uncertain`` makes this a
-        no-op so the next sweep reloads durable state.
+        Leaves ``updated_at`` unchanged so terminal-recovery idle clocks that
+        key off ``updated_at`` keep running. Returns True when this call
+        moved the row. A concurrent writer that changed the probe count or
+        left ``delivery_uncertain`` makes this a no-op so the next sweep
+        reloads durable state.
         """
         if not attempt_id:
             raise DispatchAttemptError("dispatch_attempt_invalid")
-        now = utc_now()
+        if expected_reconcile_probe_count < 0:
+            raise DispatchAttemptError("dispatch_attempt_invalid")
         factory = get_session_factory()
         async with factory() as session:
             async with session.begin():
@@ -2525,11 +2535,11 @@ class McpDispatchAttemptService:
                 if (
                     attempt is None
                     or attempt.state != "delivery_uncertain"
-                    or attempt.updated_at != expected_updated_at
+                    or int(attempt.reconcile_probe_count)
+                    != expected_reconcile_probe_count
                 ):
                     return False
-                attempt.updated_at = now
-                attempt.reconcile_probe_count = int(attempt.reconcile_probe_count) + 1
+                attempt.reconcile_probe_count = expected_reconcile_probe_count + 1
                 session.add(attempt)
                 return True
 

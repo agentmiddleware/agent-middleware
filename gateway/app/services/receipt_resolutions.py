@@ -284,13 +284,33 @@ async def resolve_and_settle(receipt_id: str, outcome: str) -> ReceiptResolution
     ``confirmed_success`` keeps the debit and only appends the resolution.
     ``confirmed_not_delivered`` appends first, then refunds the ledger debit
     and releases the permit reservation when a linked MCP dispatch attempt
-    holds one. Settlement support is checked before append so an unsupported
-    charged path cannot leave a durable resolution while keeping the debit.
-    Replays of the same outcome re-run settlement safely. Conflicting
-    outcomes raise ``resolution_outcome_conflict``.
+    holds one. Existing resolutions are checked first so replays stay
+    idempotent and conflicting outcomes raise ``resolution_outcome_conflict``
+    even when settlement is unsupported. Settlement support is checked before
+    a new append so an unsupported charged path cannot leave a durable
+    resolution while keeping the debit. Replays of the same
+    ``confirmed_not_delivered`` outcome re-run settlement when supported.
     """
     if outcome not in RESOLUTION_OUTCOMES:
         raise ReceiptResolutionError("resolution_outcome_invalid")
+
+    existing = await get_resolution(receipt_id)
+    if existing is not None:
+        if existing.outcome != outcome:
+            raise ReceiptResolutionError("resolution_outcome_conflict")
+        if outcome == "confirmed_not_delivered":
+            try:
+                await _assert_not_delivered_settlement_supported(receipt_id)
+            except ReceiptResolutionError as exc:
+                if exc.reason == "resolution_settlement_unsupported":
+                    # Durable row already exists (for example a direct
+                    # append_resolution). Replay must return it, not flip to
+                    # settlement_unsupported.
+                    return existing
+                raise
+            await _settle_not_delivered(receipt_id)
+        return existing
+
     if outcome == "confirmed_not_delivered":
         await _assert_not_delivered_settlement_supported(receipt_id)
     resolution = await append_resolution(receipt_id, outcome)

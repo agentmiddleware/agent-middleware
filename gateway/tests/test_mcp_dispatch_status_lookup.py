@@ -27,7 +27,11 @@ from sqlalchemy import func, select
 
 from app.core.time import utc_now
 from app.db.database import get_session_factory
-from app.db.models import McpDispatchAttemptModel, ReceiptModel
+from app.db.models import (
+    IdempotencyRecordModel,
+    McpDispatchAttemptModel,
+    ReceiptModel,
+)
 from app.services import mcp_dispatch_reconciliation as reconciliation_module
 from app.services.agent_money import get_agent_money
 from app.services.idempotency import ACTION_MCP_IDEMPOTENCY_ENDPOINT
@@ -639,7 +643,7 @@ async def test_inconclusive_uncertain_probe_rotates_so_newer_can_resolve(
     client: AsyncClient,
     clean_database,
 ) -> None:
-    """Oldest-first batch must rotate after an inconclusive probe."""
+    """Lowest probe-count batch must rotate after an inconclusive probe."""
     older = await _seed_claimed(client, "lookup-starve-older")
     newer = await _seed_claimed(client, "lookup-starve-newer")
     plain = McpDispatchReconciliationService(max_result_bytes=4096, status_lookups={})
@@ -656,15 +660,19 @@ async def test_inconclusive_uncertain_probe_rotates_so_newer_can_resolve(
 
     await _make_stale(older.attempt_id)
     await _make_stale(newer.attempt_id)
-    # Force older ahead of newer in the oldest-first queue.
+    # Force older ahead of newer when probe counts are equal.
+    older_stale_at = utc_now() - timedelta(minutes=20)
+    newer_stale_at = utc_now() - timedelta(minutes=10)
     factory = get_session_factory()
     async with factory() as session:
         async with session.begin():
             old_row = await session.get(McpDispatchAttemptModel, older.attempt_id)
             new_row = await session.get(McpDispatchAttemptModel, newer.attempt_id)
             assert old_row is not None and new_row is not None
-            old_row.updated_at = utc_now() - timedelta(minutes=20)
-            new_row.updated_at = utc_now() - timedelta(minutes=10)
+            old_row.updated_at = older_stale_at
+            new_row.updated_at = newer_stale_at
+            old_row.reconcile_probe_count = 0
+            new_row.reconcile_probe_count = 0
             session.add(old_row)
             session.add(new_row)
 
@@ -692,7 +700,10 @@ async def test_inconclusive_uncertain_probe_rotates_so_newer_can_resolve(
     assert first.uncertain_resolved == 0
     assert [q.attempt_id for q in lookup.queries] == [older.attempt_id]
     assert await get_resolution(older_receipt.receipt_id) is None
-    assert (await _attempt(older.attempt_id)).reconcile_probe_count >= 1
+    older_after = await _attempt(older.attempt_id)
+    assert older_after.reconcile_probe_count >= 1
+    # Probe rotation must not reset the terminal-recovery idle clock.
+    assert older_after.updated_at == older_stale_at
 
     second = await reconciler.reconcile(idle_seconds=0, limit=1)
     assert second.uncertain_resolved == 1
@@ -704,6 +715,53 @@ async def test_inconclusive_uncertain_probe_rotates_so_newer_can_resolve(
     assert resolution is not None
     assert resolution.outcome == "confirmed_success"
     assert await get_resolution(older_receipt.receipt_id) is None
+
+
+@pytest.mark.anyio
+async def test_uncertain_probe_touch_keeps_terminal_recovery_idle_clock(
+    client: AsyncClient,
+    clean_database,
+) -> None:
+    """Inconclusive probes must not push delivery_uncertain past terminal idle."""
+    seed = await _seed_claimed(client, "lookup-touch-idle")
+    plain = McpDispatchReconciliationService(max_result_bytes=4096, status_lookups={})
+    await plain.reconcile(idle_seconds=300)
+    attempt = await _attempt(seed.attempt_id)
+    assert attempt.state == "delivery_uncertain"
+
+    factory = get_session_factory()
+    stale_at = utc_now() - timedelta(minutes=10)
+    async with factory() as session:
+        async with session.begin():
+            row = await session.get(McpDispatchAttemptModel, seed.attempt_id)
+            assert row is not None
+            row.updated_at = stale_at
+            row.reconcile_probe_count = 0
+            session.add(row)
+            idem = await session.get(
+                IdempotencyRecordModel,
+                attempt.idempotency_record_id,
+            )
+            assert idem is not None
+            idem.response_json = None
+            session.add(idem)
+
+    # Touch alone (no full reconcile) so idempotency recovery cannot refill
+    # response_json before we assert the idle clock.
+    moved = await get_mcp_dispatch_attempt_service().touch_uncertain_after_probe(
+        attempt_id=seed.attempt_id,
+        expected_reconcile_probe_count=0,
+    )
+    assert moved is True
+    touched = await _attempt(seed.attempt_id)
+    assert touched.reconcile_probe_count == 1
+    assert touched.updated_at == stale_at
+
+    incomplete = await get_mcp_dispatch_attempt_service().list_idempotency_incomplete_terminal_contexts(
+        idle_seconds=300,
+        limit=100,
+    )
+    assert any(ctx.attempt.attempt_id == seed.attempt_id for ctx in incomplete)
 
 
 @pytest.mark.anyio

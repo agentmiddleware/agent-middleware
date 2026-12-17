@@ -236,3 +236,76 @@ async def test_charged_without_dispatch_attempt_refuses_before_append(
     refreshed = await get_receipt_service().get_receipt(receipt.receipt_id)
     assert refreshed is not None
     assert await _ledger_counts(refreshed.wallet_id) == (1, 0)
+
+
+async def _charged_uncertain_without_dispatch(client, suffix: str):
+    """Signed delivery_uncertain receipt with a ledger debit and no MCP attempt."""
+    from decimal import Decimal
+
+    from app.services.agent_money import InsufficientFundsResponse, get_agent_money
+    from app.services.ownership import CallerIdentity
+    from app.services.pricing import ServiceCategory
+    from app.services.receipts import get_receipt_service as _get_receipts
+    from tests.test_trust_helpers import create_tool_permit
+
+    provisioned = await provision_agent_wallet(client)
+    tool_name = f"settle-awi-{suffix}"
+    permit = await create_tool_permit(
+        client,
+        wallet_id=provisioned["agent_wallet_id"],
+        key_id=provisioned["key_id"],
+        tool_name=tool_name,
+        idem_key=f"{suffix}-permit",
+    )
+    charge = await get_agent_money().charge(
+        provisioned["agent_wallet_id"],
+        ServiceCategory.AGENT_COMMS,
+        Decimal("1"),
+        caller=CallerIdentity(wallet_id=provisioned["agent_wallet_id"]),
+    )
+    assert not isinstance(charge, InsufficientFundsResponse), charge
+    receipt = await _get_receipts().create_receipt(
+        permit_id=permit["permit_id"],
+        wallet_id=provisioned["agent_wallet_id"],
+        key_id=provisioned["key_id"],
+        tool=tool_name,
+        request_payload={"attempt": suffix},
+        response_payload=None,
+        ledger_entry_id=charge.entry_id,
+        credits_authorized=Decimal("1"),
+        credits_charged=Decimal("1"),
+        outcome="delivery_uncertain",
+        audit_event_id=None,
+        dispatch_attempt_id=None,
+    )
+    assert receipt.ledger_entry_id is not None
+    assert receipt.dispatch_attempt_id is None
+    return receipt
+
+
+@pytest.mark.anyio
+async def test_unsupported_settle_honors_existing_resolution_replay_and_conflict(
+    client, clean_database
+):
+    """Preflight must not mask conflict or same-outcome replay on charged AWI rows."""
+    from app.services.receipt_resolutions import append_resolution
+
+    receipt = await _charged_uncertain_without_dispatch(client, "existing")
+    existing = await append_resolution(receipt.receipt_id, "confirmed_success")
+    replay = await resolve_and_settle(receipt.receipt_id, "confirmed_success")
+    assert replay.resolution_id == existing.resolution_id
+    assert replay.signature == existing.signature
+
+    with pytest.raises(ReceiptResolutionError, match="resolution_outcome_conflict"):
+        await resolve_and_settle(receipt.receipt_id, "confirmed_not_delivered")
+
+    nd_receipt = await _charged_uncertain_without_dispatch(client, "nd-replay")
+    not_delivered = await append_resolution(
+        nd_receipt.receipt_id, "confirmed_not_delivered"
+    )
+    # Direct append left confirmed_not_delivered without settlement; replay
+    # through resolve_and_settle must return the row, not settlement_unsupported.
+    replay_nd = await resolve_and_settle(
+        not_delivered.receipt_id, "confirmed_not_delivered"
+    )
+    assert replay_nd.resolution_id == not_delivered.resolution_id

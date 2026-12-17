@@ -7,14 +7,13 @@ references, wallet labels or signatures cross the reporting boundary.
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import JSON, cast, func, or_, select, type_coerce
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col
 
 from app.core.time import utc_now
 from app.db.database import get_session_factory
 from app.db.models import McpDispatchAttemptModel as Attempt, ReceiptModel as Receipt
-from app.db.outcome_models import ReceiptOutcomeModel as Revision
 from app.db.transparency_models import TransparencyCheckpoint, TransparencyHead
 from app.services.mcp_dispatch_attempts import (
     DUPLICATE_DENIAL_REASON_CODE,
@@ -23,6 +22,7 @@ from app.services.mcp_dispatch_attempts import (
     dispatch_reconciliation_idle_seconds,
     get_mcp_dispatch_attempt_service,
 )
+from app.services.outcome_metrics import latest_outcome
 from app.services.outcomes import OBSERVATION_WINDOW
 from app.services.transparency import BATCH_SECONDS
 
@@ -30,19 +30,7 @@ from app.services.transparency import BATCH_SECONDS
 async def _outcomes(session: AsyncSession, now: datetime) -> dict[str, int]:
     # A signed confirmation can remain queued for a stronger direct read-back.
     # Count it as open, but do not classify a known effect as unresolved.
-    raw = col(Revision.signing_input)
-    data = (
-        cast(raw, JSON)
-        if session.get_bind().dialect.name == "postgresql"
-        else type_coerce(raw, JSON)
-    )
-    latest = (
-        select(data["outcome"].as_string())
-        .where(col(Revision.receipt_id) == col(Receipt.receipt_id))
-        .order_by(col(Revision.sequence).desc())
-        .limit(1)
-        .scalar_subquery()
-    )
+    latest = latest_outcome(session)
     queued = or_(
         col(Attempt.reconcile_status).is_(None),
         col(Attempt.reconcile_status) == "observing",

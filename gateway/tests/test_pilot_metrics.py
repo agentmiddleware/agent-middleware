@@ -228,3 +228,74 @@ async def test_elapsed_batches_and_unattested_backlog(
         "latest_checkpoint_age_seconds": 1,
         "unattested_checkpoints": 2,
     }
+
+
+@pytest.mark.parametrize("case", ["delivery_uncertain"], indirect=True)
+async def test_confirmation_clears_alert_without_changing_history(
+    case, client, monkeypatch
+):
+    from unittest.mock import Mock
+
+    import app.main as main
+    from app.core.health import _check_upstream_mcp
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "MCP_UPSTREAM_ENABLED", True)
+    monkeypatch.setattr(
+        settings, "MCP_UPSTREAM_PUBLIC_TOOL_ID", case["row"].receipt.tool
+    )
+    log = Mock()
+    monkeypatch.setattr(main, "logger", log)
+
+    async def check_alert(expected):
+        metrics = (await _check_upstream_mcp())["dispatch_metrics"]
+        assert metrics["state_counts"] == {"delivery_uncertain": 1}
+        assert metrics["uncertainty_count"] == expected
+        log.reset_mock()
+        successes = {}
+        await main._cleanup_pass(successes)
+        assert successes["dispatch_metrics"]
+        assert [
+            call.kwargs["delivery_uncertain"]
+            for call in log.warning.call_args_list
+            if call.args == ("mcp_dispatch_operator_alert",)
+        ] == ([expected] if expected else [])
+
+    await check_alert(1)
+    _install_stripe_observer(
+        case, [{**_refund(case), "amount": case["args"]["amount"] + 1}]
+    )
+    untrusted = await client.post(
+        case["post"], headers=case["headers"], json=case["evidence"]
+    )
+    assert untrusted.json()["outcome"] == "delivery_uncertain"
+    await check_alert(1)
+    signed = await client.post(
+        case["post"], headers=case["headers"], json=_provider_evidence(case)
+    )
+    assert signed.json()["outcome"] == "confirmed_success"
+    assert (await _admin_status(client))["outcomes"]["open"] == 1
+    await check_alert(0)
+    assert await outcomes.reconcile_outcomes() == 1
+    assert (await _admin_status(client))["outcomes"]["confirmed_mismatches"] == 1
+    await check_alert(0)
+
+
+@pytest.mark.parametrize("case", ["delivery_uncertain"], indirect=True)
+async def test_review_stays_uncertain_until_late_evidence(case, client, monkeypatch):
+    async def count():
+        metrics = (
+            await mcp_dispatch_attempts.get_mcp_dispatch_attempt_service().summarize()
+        )
+        return metrics.unresolved_delivery_count
+
+    deadline = case["row"].receipt.created_at + outcomes.OBSERVATION_WINDOW
+    monkeypatch.setattr(outcomes, "utc_now", lambda: deadline)
+    assert await outcomes.reconcile_outcomes() == 1
+    assert await count() == 1
+    late = await client.post(
+        case["post"], headers=case["headers"], json=_provider_evidence(case)
+    )
+    assert late.json()["outcome"] == "confirmed_success"
+    monkeypatch.setattr(get_settings(), "OUTCOMES_ENABLED", False)
+    assert await count() == 0

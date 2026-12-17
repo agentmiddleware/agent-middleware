@@ -125,3 +125,15 @@ summaries. Use opaque evidence references and keep secrets, access tokens
 and personal content out of identifiers and references. Provider credentials
 stay with the observer. Disabling the pilot stops the worker and closes
 the outcome endpoints while preserving recorded evidence.
+
+## Read dispatch alerts
+
+The upstream health field `dispatch_metrics.state_counts.delivery_uncertain`
+counts original dispatches, including those later resolved. The separate
+`dispatch_metrics.uncertainty_count` and the cleanup warning
+`mcp_dispatch_operator_alert` count those dispatches still awaiting an
+answer. A trusted confirmation clears delivery uncertainty even while an
+independent API check is pending. A mismatch still needs investigation.
+Monitor `outcomes.confirmed_mismatches` and `outcomes.review_required` in
+`GET /v1/pilot/status` alongside dispatch alerts. Operator review alone
+does not establish delivery.

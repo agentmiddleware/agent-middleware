@@ -48,6 +48,7 @@ from app.services.intents import (
     reserve_intent,
     transition_intent,
 )
+from app.services.outcome_metrics import unresolved_delivery
 from app.services.permits import (
     PermitService,
     PermitValidation,
@@ -333,6 +334,7 @@ class DispatchAttemptMetrics:
     """Payload-free operator metrics for the remote dispatch state machine."""
 
     state_counts: dict[str, int]
+    unresolved_delivery_count: int
     stale_active: int
     unfinalized_terminal: int
     terminal_idempotency_incomplete: int
@@ -2514,6 +2516,7 @@ class McpDispatchAttemptService:
                     select(
                         cast(Any, McpDispatchAttemptModel.state),
                         func.count(),
+                        func.count().filter(unresolved_delivery(session)),
                     ).group_by(cast(Any, McpDispatchAttemptModel.state))
                 )
             ).all()
@@ -2598,7 +2601,10 @@ class McpDispatchAttemptService:
                 )
             )
         return DispatchAttemptMetrics(
-            state_counts={str(state): int(count) for state, count in state_rows},
+            state_counts={str(state): int(count) for state, count, _ in state_rows},
+            unresolved_delivery_count=sum(
+                unresolved for _, _, unresolved in state_rows
+            ),
             stale_active=int(stale_active or 0),
             unfinalized_terminal=int(unfinalized_terminal or 0),
             terminal_idempotency_incomplete=int(terminal_idempotency_incomplete or 0),

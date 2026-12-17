@@ -36,7 +36,9 @@ def _advance(monkeypatch, when):
 @pytest.mark.parametrize(
     "visibility", ["never_seen", "hidden", "late", "single", "both_now", "second_later"]
 )
-async def test_observe_through_settlement(case, client, monkeypatch, visibility):
+async def test_observe_through_settlement(
+    clean_database, case, client, monkeypatch, visibility
+):
     """The same timeout can conceal no effect, a delayed effect or a hidden one."""
     monkeypatch.setattr(get_settings(), "OUTCOME_RECHECK_SUCCESSES", True)
     monkeypatch.setattr(get_settings(), "TRANSPARENCY_ENABLED", True)
@@ -126,7 +128,7 @@ async def test_observe_through_settlement(case, client, monkeypatch, visibility)
 
 @pytest.mark.parametrize("stop", [False, True])
 async def test_unknown_or_disabled_recheck_keeps_original(
-    case, client, monkeypatch, stop
+    clean_database, case, client, monkeypatch, stop
 ):
     settings = get_settings()
     monkeypatch.setattr(settings, "OUTCOME_RECHECK_SUCCESSES", True)
@@ -152,7 +154,9 @@ async def test_unknown_or_disabled_recheck_keeps_original(
     )
 
 
-async def test_failed_recheck_backs_off_without_forgetting_success(case, monkeypatch):
+async def test_failed_recheck_backs_off_without_forgetting_success(
+    clean_database, case, monkeypatch
+):
     monkeypatch.setattr(get_settings(), "OUTCOME_RECHECK_SUCCESSES", True)
     records = [_refund(case)]
     _install_stripe_observer(case, records)
@@ -181,7 +185,7 @@ async def test_failed_recheck_backs_off_without_forgetting_success(case, monkeyp
 
 @pytest.mark.parametrize("clock", ["same_time", "deadline"])
 async def test_stale_or_out_of_window_contradiction_cannot_append(
-    case, monkeypatch, clock
+    clean_database, case, monkeypatch, clock
 ):
     monkeypatch.setattr(get_settings(), "OUTCOME_RECHECK_SUCCESSES", True)
     records = [_refund(case)]
@@ -216,7 +220,7 @@ async def test_stale_or_out_of_window_contradiction_cannot_append(
 
 
 async def test_last_provider_error_at_cutoff_preserves_verified_success(
-    case, monkeypatch
+    clean_database, case, monkeypatch
 ):
     monkeypatch.setattr(get_settings(), "OUTCOME_RECHECK_SUCCESSES", True)
     _install_stripe_observer(case, [_refund(case)])
@@ -243,7 +247,7 @@ async def test_last_provider_error_at_cutoff_preserves_verified_success(
 
 
 async def test_recheck_waiting_for_binding_cannot_start_a_read_at_cutoff(
-    case, monkeypatch
+    clean_database, case, monkeypatch
 ):
     monkeypatch.setattr(get_settings(), "OUTCOME_RECHECK_SUCCESSES", True)
     reads = _install_stripe_observer(case, [_refund(case)])

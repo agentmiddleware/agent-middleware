@@ -124,7 +124,7 @@ async def _debited_wallets(*wallets):
 @pytest.mark.parametrize("signed", [False, True], ids=["permit-only", "signed-intent"])
 @pytest.mark.parametrize("world", ["absent", "late", "hidden"])
 async def test_recovery_across_permits(
-    client, pilot, monkeypatch, signed, world, native
+    clean_database, client, pilot, monkeypatch, signed, world, native
 ):
     """The same empty read can hide no effect, a pending write or a completed write."""
     settings = get_settings()

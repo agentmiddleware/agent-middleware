@@ -4,6 +4,12 @@ This repository starts with a fresh history. Releases are listed here once tagge
 
 ## [Unreleased]
 
+- Gateway: both `/health/dependencies` response paths now omit upstream MCP
+  origin, tool details, and call and dispatch counters. The upstream entry
+  retains status, sanitized error, and latency when present. Dispatch backlog
+  is available to bootstrap administrators at `/v1/pilot/status` when a
+  governance pilot feature is enabled, and in periodic
+  `mcp_dispatch_operator_alert` cleanup warnings.
 - MCP: optional caller `intent_id` binds at most one dispatch for
   `(wallet, permit, intent_id)` across request keys on upstream MCP tools.
   Pass it as `mcpContext.intent_id` or
@@ -159,7 +165,6 @@ This repository starts with a fresh history. Releases are listed here once tagge
   `RUN_MIGRATIONS_ON_START=true` so the entrypoint migrates on boot.
 - Upstream MCP (Preview): optional multi-tool discovery and exact-name allowlist with
   stable public IDs, per-tool permit scope, and unchanged per-call credits.
-  Health reports `upstream_tool_mode: multi_tool_preview` while it is on.
 - Initial import of the gateway (Fair Source, FSL-1.1-ALv2), the Python SDK and
   framework integrations (Apache-2.0), and examples (Apache-2.0).
 - New: permit, receipt, and key-set format draft (`spec/`, v0.1) with test vectors.

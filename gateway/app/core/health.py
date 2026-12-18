@@ -360,22 +360,15 @@ async def _check_llm(simulation_modes: dict[str, bool]) -> dict[str, Any]:
     }
 
 
-async def _check_upstream_mcp() -> dict[str, Any]:
+async def _check_upstream_mcp(*, include_metrics: bool = True) -> dict[str, Any]:
     """Report the fail-closed startup registration without exposing secrets."""
     settings = get_settings()
     if not settings.MCP_UPSTREAM_ENABLED:
         return {"status": "not_configured", "enabled": False}
 
     from ..services.service_registry import get_service_registry
-    from ..services.mcp_dispatch_attempts import (
-        dispatch_reconciliation_idle_seconds,
-        get_mcp_dispatch_attempt_service,
-    )
-    from ..services.upstream_mcp import get_upstream_mcp_metrics_snapshot
 
     registry = get_service_registry()
-    # Additive field: multi tool discovery is a Preview feature, so health
-    # says so whenever it is on. Existing fields keep their meaning.
     tool_mode = (
         "multi_tool_preview"
         if settings.MCP_UPSTREAM_MULTI_TOOL_ENABLED
@@ -405,6 +398,15 @@ async def _check_upstream_mcp() -> dict[str, Any]:
             "upstream_tool_mode": tool_mode,
             "error": "configured upstream tool is not registered",
         }
+    if not include_metrics:
+        return {"status": "up"}
+
+    from ..services.mcp_dispatch_attempts import (
+        dispatch_reconciliation_idle_seconds,
+        get_mcp_dispatch_attempt_service,
+    )
+    from ..services.upstream_mcp import get_upstream_mcp_metrics_snapshot
+
     service = services[0]
     dispatch_metrics = await get_mcp_dispatch_attempt_service().summarize(
         idle_seconds=dispatch_reconciliation_idle_seconds(
@@ -601,7 +603,7 @@ async def gather_dependency_report(
         "mqtt": lambda: _check_mqtt(sim_modes),
         "stripe": _check_stripe,
         "llm": lambda: _check_llm(sim_modes),
-        "upstream_mcp": _check_upstream_mcp,
+        "upstream_mcp": lambda: _check_upstream_mcp(include_metrics=False),
         "signing_key": _check_signing_key,
         "sentinel": lambda: _check_sentinel(sim_modes),
     }
@@ -614,6 +616,13 @@ async def gather_dependency_report(
         # The full report is served unauthenticated wherever proof surfaces
         # are mounted, so the broker address is projected out here too.
         dependencies["mqtt"] = _public_mqtt_probe(dependencies["mqtt"])
+    if "upstream_mcp" in dependencies:
+        # This report is unauthenticated whenever proof surfaces are mounted.
+        # Keep the upstream verdict and probe telemetry available, while
+        # removing origins, tool details, and counters from every response path.
+        dependencies["upstream_mcp"] = _public_upstream_mcp_entry(
+            dependencies["upstream_mcp"]
+        )
 
     unhealthy = [
         name for name, r in dependencies.items() if r.get("status") not in _OK_STATUSES
@@ -660,6 +669,24 @@ PUBLIC_DEPENDENCY_KEYS: frozenset[str] = frozenset(
 )
 
 
+# Fields of the upstream MCP probe result that are safe on the
+# unauthenticated surface: the verdict, the sanitized error (a constant
+# string from the probe, never driver text), and the probe latency. The
+# probe also reports the upstream origin (an internal service address),
+# the upstream tool name, id, mode and count, and the call and dispatch
+# counters; those are omitted from dependency reports. This is the same
+# projection _public_mqtt_probe applies to the broker probe.
+_PUBLIC_UPSTREAM_MCP_ENTRY_KEYS = frozenset({"status", "error", "latency_ms"})
+
+
+def _public_upstream_mcp_entry(result: dict[str, Any]) -> dict[str, Any]:
+    return {
+        key: value
+        for key, value in result.items()
+        if key in _PUBLIC_UPSTREAM_MCP_ENTRY_KEYS
+    }
+
+
 def build_public_dependency_report(full_report: dict[str, Any]) -> dict[str, Any]:
     """Project the full dependency report onto the wedge's public surface.
 
@@ -675,13 +702,19 @@ def build_public_dependency_report(full_report: dict[str, Any]) -> dict[str, Any
     list are recomputed from the projected set so a hidden proof-surface
     dependency can never flip the public status.
 
+    Entries pass through whole except ``upstream_mcp``: a raw probe result can
+    contain the upstream origin, tool, and call and dispatch counters, so its
+    entry is projected onto status, error and latency (see
+    ``_public_upstream_mcp_entry``). The other public entries report no
+    internal addressing or traffic detail.
+
     Simulation posture remains available to operators in the startup log
     (``phase="runtime_posture"``). The full report remains available on
     deployments that mount proof surfaces, where those flags and probes
     describe live, reachable routes.
     """
     dependencies = {
-        name: result
+        name: (_public_upstream_mcp_entry(result) if name == "upstream_mcp" else result)
         for name, result in full_report["dependencies"].items()
         if name in PUBLIC_DEPENDENCY_KEYS
     }

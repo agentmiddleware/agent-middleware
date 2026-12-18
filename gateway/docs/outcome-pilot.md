@@ -162,15 +162,17 @@ check that they can still verify their historical records offline.
 
 ## Read dispatch alerts
 
-The upstream health field `dispatch_metrics.state_counts.delivery_uncertain`
-counts original dispatches, including those later resolved. The separate
-`dispatch_metrics.uncertainty_count` and the cleanup warning
-`mcp_dispatch_operator_alert` count those dispatches still awaiting an
-answer. A trusted confirmation clears delivery uncertainty even while an
-independent API check is pending. A mismatch still needs investigation.
-Monitor `outcomes.confirmed_mismatches` and `outcomes.review_required` in
-`GET /v1/pilot/status` alongside dispatch alerts. Operator review alone
-does not establish delivery.
+Review dispatch backlog and outcome mismatches in `GET /v1/pilot/status`.
+It requires bootstrap-admin authentication and is available when at least
+one governance pilot feature is enabled. It reports overdue dispatches, stale
+active work, outcome totals, confirmed mismatches, and review-required records.
+For supplemental dispatch monitoring, watch `mcp_dispatch_operator_alert` in
+periodic cleanup logs. That warning reports unresolved deliveries and backlog,
+not outcome mismatches. The public `/health/dependencies` response exposes
+only the upstream probe verdict, sanitized error, and latency. Process-local
+call counters remain server-side. A trusted confirmation clears delivery
+uncertainty even while an independent API check is pending. A mismatch still
+needs investigation. Operator review alone does not establish delivery.
 
 These counts check the latest revision's identity, evidence digest, trust
 label and key availability. Use the authenticated outcome endpoint for

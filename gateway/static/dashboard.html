@@ -391,8 +391,8 @@ curl --fail-with-body \
     <section aria-labelledby="limits-heading">
       <h2 id="limits-heading">How to read the runtime data</h2>
       <ul>
-        <li><code>upstream_mcp.call_metrics</code> are process-local and reset on restart.</li>
-        <li><code>upstream_mcp.dispatch_metrics</code> summarize durable dispatch records.</li>
+        <li>The public upstream MCP dependency entry is limited to status, latency, and sanitized errors.</li>
+        <li>Process-local call counters remain server-side. When a governance pilot feature is enabled, bootstrap administrators can read dispatch backlog from <code>/v1/pilot/status</code>; periodic <code>mcp_dispatch_operator_alert</code> cleanup warnings also report backlog.</li>
         <li>A healthy dependency report is operational posture, not evidence of customer usage.</li>
         <li>The public proof demonstrates one gateway-controlled action, not end-to-end exactly-once behavior for arbitrary upstream side effects.</li>
       </ul>

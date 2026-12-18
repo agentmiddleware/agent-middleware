@@ -3,7 +3,11 @@ from __future__ import annotations
 from typing import Any
 
 from app.core.auth import AuthContext
-from app.policy.decisions import PolicyDecision, evaluate_governed_action
+from app.policy.decisions import (
+    PolicyDecision,
+    audit_chain_wallet_for_event,
+    evaluate_governed_action,
+)
 from app.services.audit_log import record_audit_event
 
 
@@ -42,10 +46,16 @@ async def record_governed_action(
     }
     if metadata:
         audit_metadata.update(metadata)
+    # wallet_access_denied must not extend the chain of the wallet named in
+    # the request. The requested id stays in the payload.
+    chain_wallet_id = wallet_id
+    if error == "wallet_access_denied":
+        chain_wallet_id = audit_chain_wallet_for_event(decision, error=error)
+        audit_metadata["requested_wallet_id"] = wallet_id
 
     await record_audit_event(
         event=event,
-        wallet_id=wallet_id,
+        wallet_id=chain_wallet_id,
         tool=target,
         endpoint=endpoint,
         auth_source=decision.auth_source,

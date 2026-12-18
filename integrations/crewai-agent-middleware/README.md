@@ -147,8 +147,10 @@ tool = CrewAIB2ATool(
 )
 ```
 
-`JsonFilePermitStore` suits one agent process. Processes that share permit keys
-should implement `PermitStore` (`get` and `put`) on their own database.
+The JSON store serializes writers on a local filesystem with an adjacent
+`.lock` file. Keep that file in place while workers are running. A conflicting
+first write for the same key fails before dispatch. Reload the saved request
+on retry. Use a transactional database for workers on multiple hosts.
 
 ## Permit Configuration
 

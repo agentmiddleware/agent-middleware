@@ -40,6 +40,8 @@ from app.services.mcp_dispatch_reconciliation import (
     get_mcp_dispatch_reconciliation_service,
 )
 from app.services.receipts import ReceiptService
+from app.services.refund_ownership import OperatorRefundOwned
+from app.services.refund_reconciliation import get_refund_reconciliation_service
 from app.services.service_registry import get_service_registry
 from tests.test_mcp_upstream_governed import (
     FakeUpstreamExecutor,
@@ -99,6 +101,7 @@ class _Case:
                 wallet_id=self.wallet_id,
                 permit_id=self.permit_id,
                 idempotency_key=f"{self.tool_name}-call-{self.calls}",
+                message=f"operation-{self.calls}",
             ),
             headers=self.provisioned["agent_headers"],
         )
@@ -294,6 +297,10 @@ def _fail_refund_once(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(AgentMoney, "refund_charge", failing_once)
 
 
+async def _legacy_refund_worker(*_args: Any, **_kwargs: Any) -> None:
+    """Reproduce the old compensation path to test recovery of existing records."""
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize("order", ["sweep_then_retry", "retry_then_sweep"])
 async def test_lost_refund_ack_releases_reservation_once(
@@ -336,13 +343,14 @@ async def test_lost_refund_ack_releases_reservation_once(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("legacy_writer", [False, True])
 async def test_reconciler_release_before_live_pending_item_releases_once(
+    legacy_writer: bool,
     client: AsyncClient,
     clean_database: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Route 1: the reconciler refunds and releases, then the live path stores
-    the pending item, then the operator retries it."""
+    """A new writer must refuse a settled debt. A legacy item remains safe to retry."""
     tool_name = "release-once-reconciler-first"
     case = await _start(client, monkeypatch, tool_name)
     try:
@@ -361,7 +369,28 @@ async def test_reconciler_release_before_live_pending_item_releases_once(
             return await original_finalize(**kwargs)
 
         monkeypatch.setattr(mcp_router, "_finalize_unrefunded_failure", reconcile_first)
-        receipt_id, ledger_entry_id = _failed_receipt(await case.call("returned_error"))
+        service = get_refund_reconciliation_service()
+        if legacy_writer:
+            # A previous release could sign a pending receipt after settlement.
+            async def missing_settlement(
+                *args: Any, **kwargs: Any
+            ) -> tuple[bool, bool]:
+                return False, False
+
+            with monkeypatch.context() as patch:
+                patch.setattr(service, "_refund_and_release_state", missing_settlement)
+                receipt_id, ledger_entry_id = _failed_receipt(
+                    await case.call("returned_error")
+                )
+        else:
+            body = await case.call("returned_error")
+            assert body["error"]["message"] == "internal_error"
+            assert "refund_reconciliation" not in json.dumps(body)
+            assert (await service.list_items(status="pending"))[0] == []
+            entry = (await case.failed_attempt()).ledger_entry_id
+            assert entry is not None
+            ledger_entry_id = entry
+
         assert seen["spent_after_reconciler"] == CALL_COST
         assert await case.spent() == CALL_COST
         assert await case.balance() == case.start_balance - CALL_COST
@@ -369,9 +398,10 @@ async def test_reconciler_release_before_live_pending_item_releases_once(
         attempt = await case.failed_attempt()
         assert attempt.budget_released_at is not None
 
-        resolved = await case.operator_retry(receipt_id)
-        assert resolved["item"]["status"] == "resolved"
-        assert await case.spent() == CALL_COST
+        if legacy_writer:
+            resolved = await case.operator_retry(receipt_id)
+            assert resolved["item"]["status"] == "resolved"
+            assert await case.spent() == CALL_COST
         await case.sweep(attempt.attempt_id)
         assert await case.spent() == CALL_COST
 
@@ -401,10 +431,21 @@ async def test_reconcile_refunds_after_pending_item_releases_once(
         assert await case.refund_rows(ledger_entry_id) == 0
 
         listed = await case.failed_attempt()
-        with pytest.raises(DispatchAttemptError, match="outcome_conflict"):
+        with pytest.raises(OperatorRefundOwned):
             await get_mcp_dispatch_reconciliation_service()._compensate_returned_error(
                 listed
             )
+        assert await case.refund_rows(ledger_entry_id) == 0
+        assert await case.spent() == MAX_CREDITS
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                "app.services.refund_ownership.require_dispatch_owner",
+                _legacy_refund_worker,
+            )
+            with pytest.raises(DispatchAttemptError, match="outcome_conflict"):
+                await get_mcp_dispatch_reconciliation_service()._compensate_returned_error(
+                    listed
+                )
         attempt = await case.failed_attempt()
         assert attempt.debit_refunded_at is not None
         assert attempt.budget_released_at is None
@@ -462,9 +503,22 @@ async def test_reconcile_missing_late_receipt_releases_once(
             lookup_before_receipt,
         )
         listed = await case.failed_attempt()
-        await get_mcp_dispatch_reconciliation_service()._compensate_returned_error(
-            listed
-        )
+        with pytest.raises(OperatorRefundOwned):
+            await get_mcp_dispatch_reconciliation_service()._compensate_returned_error(
+                listed
+            )
+        assert await case.refund_rows(ledger_entry_id) == 0
+        assert await case.spent() == MAX_CREDITS
+        assert state["hidden"]
+        state["hidden"] = False
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                "app.services.refund_ownership.require_dispatch_owner",
+                _legacy_refund_worker,
+            )
+            await get_mcp_dispatch_reconciliation_service()._compensate_returned_error(
+                listed
+            )
         attempt = await case.failed_attempt()
         assert attempt.budget_released_at is not None
         assert await case.spent() == CALL_COST

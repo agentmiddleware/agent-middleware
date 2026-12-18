@@ -1,5 +1,6 @@
 """Early MCP refusals remain visible in the correct wallet's sealed stream."""
 
+import hashlib
 import json
 from uuid import uuid4
 
@@ -10,6 +11,8 @@ from app.core.config import get_settings
 from app.db.database import get_session_factory
 from app.db.models import ControlPlaneAuditEventModel
 from app.db.transparency_models import TransparencyLeaf
+from app.services import preperm_reject_audit
+from app.services.api_key_service import get_api_key_service
 from app.services.signing_keys import sha256_hex
 from tests.test_tool_diagnostics import pilot as pilot
 from tests.test_trust_helpers import provision_agent_wallet
@@ -57,8 +60,19 @@ async def test_sdk_protocol_refusal_with_http_success(pilot, monkeypatch):
     assert not executor.calls
 
 
-@pytest.mark.parametrize("path", ["/mcp/messages", "/mcp", "/mcp/tools/{}/invoke"])
-async def test_denials_preceding_governance(clean_database, pilot, path, monkeypatch):
+@pytest.mark.parametrize(
+    ("path", "preperm"),
+    [
+        ("/mcp/messages", "enabled"),
+        ("/mcp/messages", "disabled"),
+        ("/mcp/messages", "write_failed"),
+        ("/mcp", "enabled"),
+        ("/mcp/tools/{}/invoke", "enabled"),
+    ],
+)
+async def test_denials_preceding_governance(
+    clean_database, pilot, path, preperm, monkeypatch
+):
     client, agent, executor, body = pilot
     params = body["params"]
     headers = {
@@ -70,15 +84,62 @@ async def test_denials_preceding_governance(clean_database, pilot, path, monkeyp
     # Reject mismatched key sources before entering the governed pipeline.
     headers["Idempotency-Key"] = uuid4().hex
     monkeypatch.setattr(get_settings(), "TRANSPARENCY_ENABLED", True)
+    monkeypatch.setattr(get_settings(), "AUDIT_PREPERM_REJECTS", preperm != "disabled")
+    if preperm == "write_failed":
+
+        async def fail_write(**kwargs):
+            raise RuntimeError("injected pre-permit write failure")
+
+        monkeypatch.setattr(preperm_reject_audit, "record_audit_event", fail_write)
     refusal = await client.post(url, headers=headers, json=payload)
     assert refusal.status_code == 400 or "error" in refusal.json()
     [(leaf, event)] = await _denials()
     assert leaf.wallet_key == agent["agent_wallet_id"]
     assert leaf.digest == event.chain_hash and event.signature
-    assert event.event == "mcp.refusal"
-    assert leaf.action_hash is None
+    if path == "/mcp/messages" and preperm == "enabled":
+        assert event.event == "mcp.preperm_reject"
+        assert event.error == "idempotency_key_conflict"
+        assert leaf.action_hash == hashlib.sha256(refusal.request.content).hexdigest()
+    else:
+        assert event.event == "mcp.refusal"
+        assert leaf.action_hash is None
     assert headers["Idempotency-Key"] not in event.metadata_json
     assert agent["agent_headers"]["X-API-Key"] not in event.metadata_json
+    assert not executor.calls
+
+
+@pytest.mark.parametrize("preperm", [True, False])
+async def test_allowlist_denial_retains_governed_request_hash(
+    pilot, monkeypatch, preperm
+):
+    client, agent, executor, body = pilot
+    monkeypatch.setattr(get_settings(), "TRANSPARENCY_ENABLED", True)
+    monkeypatch.setattr(get_settings(), "AUDIT_PREPERM_REJECTS", preperm)
+    key = await get_api_key_service().create_key(
+        wallet_id=agent["agent_wallet_id"], allowed_tools=["other.tool.only"]
+    )
+    refusal = await client.post(
+        "/mcp/messages", headers={"X-API-Key": key["api_key"]}, json=body
+    )
+    assert refusal.json()["error"]["message"] == "key_tool_not_allowed"
+    [(leaf, event)] = await _denials()
+    assert event.event == ("mcp.preperm_reject" if preperm else "mcp.refusal")
+    assert leaf.digest == event.chain_hash and event.signature
+    assert leaf.wallet_key == event.wallet_id == agent["agent_wallet_id"]
+    params = body["params"]
+    expected = sha256_hex(
+        {
+            "tool_name": params["name"],
+            "arguments": params["arguments"],
+            "wallet_id": params["mcpContext"]["wallet_id"],
+            "permit_id": params["mcpContext"]["permit_id"],
+        }
+    )
+    assert leaf.action_hash == expected
+    metadata = json.loads(event.metadata_json)
+    assert metadata["request_hash"] == expected
+    if preperm:
+        assert metadata["request_hash_kind"] == "governed_request"
     assert not executor.calls
 
 

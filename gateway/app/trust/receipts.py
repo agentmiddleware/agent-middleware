@@ -17,6 +17,7 @@ from app.services.receipts import (
     ReceiptService,
     ReceiptWriteContendedError,
     get_receipt_service,
+    receipt_digest_for_model,
 )
 
 
@@ -171,4 +172,5 @@ __all__ = [
     "ReceiptService",
     "ReceiptWriteContendedError",
     "get_receipt_service",
+    "receipt_digest_for_model",
 ]

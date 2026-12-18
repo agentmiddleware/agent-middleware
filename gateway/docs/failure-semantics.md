@@ -447,6 +447,19 @@ over-nested body with `-32602`; a plain syntax error is the SDK's own
 `-32700`. No permit, record, debit, or dispatch exists for any of them
 (`test_mcp_legacy_envelope_validation`, `test_standard_mcp_endpoint`).
 
+With `AUDIT_PREPERM_REJECTS` enabled, requests refused on `/mcp/messages`
+before permit evaluation leave one durable `mcp.preperm_reject` audit record.
+These include malformed requests, conflicting idempotency keys and credentials
+that exclude the requested tool. Authentication failures also require
+`AUDIT_PREPERM_REJECT_UNAUTHENTICATED`. The credential allowlist runs before
+permit inspection, even when the caller supplies an action permit.
+
+A demo tool refusal with a verified sign-up permit instead carries a
+[zero-credit denial receipt](denial-details.md#admission-credentials-and-action-binding).
+When the transparency pilot is enabled, the fallback audit runs only if the
+primary audit did not record the refusal. Absence of an event does not prove
+that no request arrived.
+
 ## Refunds are written at most once
 
 `failed_refunded` means the correlated refund is already durable — the receipt

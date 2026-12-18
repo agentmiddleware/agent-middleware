@@ -49,6 +49,7 @@ SECURITY_CRITICAL_MODULES = frozenset(
         "app.trust.evidence",
         # audit
         "app.services.audit_chain",
+        "app.services.preperm_reject_audit",
         # govern
         "app.core.trust_mode",
     }

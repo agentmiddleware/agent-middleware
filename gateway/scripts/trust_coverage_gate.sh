@@ -13,6 +13,11 @@ TRUST_COVERAGE_TESTS=(
   tests/test_permit_not_found_idempotency_key.py
   tests/test_effect_free_denials.py
   tests/test_refusal_audit.py
+  tests/test_demo_auto_permit.py
+  tests/test_demo_tool_denial_receipt.py
+  tests/test_mcp_messages_auth_rejection.py
+  tests/test_preperm_one_record_per_refusal.py
+  tests/test_preperm_reject_audit.py
   tests/test_tool_diagnostics.py
   tests/test_operation_binding.py
   tests/test_outcomes.py
@@ -73,6 +78,7 @@ TRUST_COVERAGE_MODULES=(
   app.routers.tool_diagnostics
   app.services.tool_diagnostics
   app.middleware.refusal_audit
+  app.services.preperm_reject_audit
   app.services.operation_binding
   app.services.outcomes
   app.services.outcome_adapters

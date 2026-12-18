@@ -10,6 +10,20 @@ This repository starts with a fresh history. Releases are listed here once tagge
   is available to bootstrap administrators at `/v1/pilot/status` when a
   governance pilot feature is enabled, and in periodic
   `mcp_dispatch_operator_alert` cleanup warnings.
+- MCP: optional caller `intent_id` binds at most one dispatch for
+  `(wallet, permit, intent_id)` across request keys on upstream MCP tools.
+  Pass it as `mcpContext.intent_id` or
+  `params._meta["io.agentmiddleware/intent_id"]`. Same intent and same request
+  under a new key returns the prior receipt (or `idempotency_in_progress`
+  while flying), including after the first call exhausted permit budget or
+  call slots. Same intent with a different request is refused with
+  `intent_id_reused`. A same-key retry that changes or newly supplies
+  `intent_id` is refused (`intent_id_conflict` or `idempotency_key_reused`)
+  so a silent key replay cannot leave a second key free to dispatch that
+  intent. Local tools refuse a supplied `intent_id` with
+  `intent_id_unsupported_for_backend`. Omitting `intent_id` leaves today's
+  per-key behavior unchanged. Distinct from the signed intent pilot
+  (`intent_ref` / `intent_bindings`). Migration `064_caller_intent_id`.
 - Audit: `wallet_access_denied` events are appended to the authenticated
   caller's audit chain, or to the gateway stream when the caller has no
   wallet. The wallet named in the request is stored only as

@@ -121,14 +121,18 @@ async def test_gateway_matches_lean_model(vector, clean_database):
     stored_response: dict[int, dict] = {}
     record_id_by_key: dict[int, str] = {}
 
-    for key in vector["keys"]:
+    for key, expected_accept in zip(vector["keys"], vector["accepts"], strict=True):
         begun = await service.begin_with_record(
             wallet_id=wallet.wallet_id,
             endpoint=ENDPOINT,
             idempotency_key=_key_str(key),
             request_payload=_payload_for(key),
         )
-        if key not in record_id_by_key:
+        assert (begun.replay is None) == expected_accept, (
+            f"key {key}: model expects accept={expected_accept}, "
+            f"gateway replay={begun.replay}"
+        )
+        if expected_accept:
             assert begun.replay is None, (
                 f"key {key} should be a fresh claim, got replay {begun.replay}"
             )

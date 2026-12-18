@@ -66,6 +66,12 @@ def operation_projection(
         raise OperationBindingError()
     if contract is None:
         return None
+    if contract == STRIPE_CONTRACT:
+        # Only the upstream tool may stamp AMW's invocation ID. Provider
+        # read-back projects the same effect and must still accept that stamp.
+        metadata = arguments.get("metadata", {})
+        if not isinstance(metadata, dict) or "amw_invocation_id" in metadata:
+            raise OperationBindingError()
     try:
         projection = canonical_json(intended_effect(contract, arguments, operation))
         if len(projection.encode("utf-8")) > 16384:

@@ -90,7 +90,11 @@ def reason_code(message: str | None) -> str | None:
 
 
 def guard_snapshot(
-    permit: PermitModel | None, *, remote: bool, tool_name: str
+    permit: PermitModel | None,
+    *,
+    remote: bool,
+    tool_name: str,
+    honors_idempotency_key: bool | None = None,
 ) -> dict[str, Any]:
     settings = get_settings()
     configured = DuplicateGuardMode(settings.MCP_UPSTREAM_DUPLICATE_GUARD).value
@@ -99,6 +103,7 @@ def guard_snapshot(
     if enabled:
         effective = effective_duplicate_guard_mode(
             configured,
+            honors_idempotency_key,
             read_only=governed_tool_is_read_only(tool_name),
             overrides_raw=settings.MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES,
             tool_name=tool_name,
@@ -279,12 +284,22 @@ async def invocation_diagnostics(
                     ):
                         attempt = linked
                 _describe_execution(result, receipt, attempt)
-            service = get_service_registry().get_local(tool) if permit else None
+            registry = get_service_registry()
+            service = registry.get_local(tool) if permit else None
+            contract = registry.get_tool_contract(tool) if tool else None
+            # Linked attempt snapshot wins even when unknown (None). Live
+            # contract is only for diagnostics without a prepare-time row.
+            honors = None
+            if attempt is not None:
+                honors = attempt.honors_idempotency_key
+            elif contract is not None:
+                honors = contract.honors_idempotency_key
             result["duplicate_guard"] = guard_snapshot(
                 permit,
                 tool_name=tool,
                 remote=attempt is not None
                 or bool(service and service.get("execution_backend") == "upstream_mcp"),
+                honors_idempotency_key=honors,
             )
             if not permit:
                 result["duplicate_guard"].update(effective=None, window_seconds=None)

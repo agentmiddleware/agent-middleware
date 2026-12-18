@@ -251,11 +251,28 @@ These contract fields are strictly operator declarations. The gateway never
 derives them from upstream MCP annotations such as `idempotentHint`, which
 untrusted remote servers could manipulate.
 
-Both fields are inert at registration time. A declared `status_endpoint` without
-a registered upstream status lookup does not change dispatch or reconciliation.
-Likewise, `honors_idempotency_key=False` preserves existing dispatch, keying,
-and receipt ID behavior until downstream consumers (such as duplicate guards or
-reconciliation lookups) inspect the contract via `get_tool_contract`.
+At prepare time the gateway snapshots the declared contract onto each upstream
+dispatch attempt. When known, receipts carry additive signed fields
+`upstream_honors_idempotency_key` and `upstream_status_check_supported` (Preview;
+see Linear SEL-863). Unknown values are omitted; the gateway never invents
+`True` for an undeclared honors flag. A forwarded key still does not make a
+remote effect once-only unless `honors_idempotency_key` is declared `True`.
+
+Gateway use of the snapshot (Preview):
+
+- When `honors_idempotency_key` is `False`, cross-key duplicate detection for
+  that tool escalates soft global modes (`off` / `log`) to `enforce`, so a
+  second debit under a new key is refused even if `MCP_UPSTREAM_DUPLICATE_GUARD`
+  is `log`. Explicit `protect_pending` and `enforce` are unchanged.
+  Tools with unknown or `True` keep the global mode. Per-tool overrides take
+  precedence. The default `auto` mode is resolved after that check and still
+  uses the read-only classification: `auto` plus `honors_idempotency_key=False`
+  on a `read_only` tool stays `log`, while the same honors flag on a
+  non-read-only tool under `auto` becomes `enforce`.
+- When `status_endpoint` is declared and a status lookup is registered for the
+  attempt's upstream origin, the reconciler prefers that lookup path. The
+  declaration alone does not open a network call; without a registered lookup
+  it stays non-magical.
 
 ## Bring your own key
 

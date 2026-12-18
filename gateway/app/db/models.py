@@ -955,6 +955,10 @@ class ReceiptModel(SQLModel, table=True):
     prev_receipt_digest: Optional[str] = Field(default=None, max_length=64)
     # Permit schema v2: snapshot of constraints that were evaluated at invoke time
     constraints_evaluated_json: Optional[str] = Field(default=None)
+    # Upstream capability (063 / SEL-863): signed only when known so older
+    # receipts keep verifying. Never invent True when the contract was unknown.
+    upstream_honors_idempotency_key: Optional[bool] = Field(default=None)
+    upstream_status_check_supported: Optional[bool] = Field(default=None)
     created_at: datetime = Field(
         sa_type=NaiveUTCDateTime, default_factory=utc_now, index=True
     )
@@ -1305,6 +1309,10 @@ class McpDispatchAttemptModel(SQLModel, table=True):
     completed_at: Optional[datetime] = Field(
         sa_type=NaiveUTCDateTime, default=None, index=True
     )
+    # Operator-declared ToolContract snapshot at prepare (063). None means
+    # unknown; never invent True for honors_idempotency_key.
+    honors_idempotency_key: Optional[bool] = Field(default=None)
+    status_endpoint: Optional[str] = Field(default=None, max_length=512)
     # Provider-status reconciliation (047_dispatch_reconcile_lease, ported from
     # the agent-middleware-api chain). Nothing in this service writes them yet;
     # they are mapped so the model matches databases migrated by either chain.

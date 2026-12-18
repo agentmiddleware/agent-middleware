@@ -162,16 +162,17 @@ check that they can still verify their historical records offline.
 
 ## Read dispatch alerts
 
-Review dispatch backlog and outcome mismatches in the authenticated
-`GET /v1/pilot/status` operator endpoint or the `mcp_dispatch_operator_alert`
-startup and cleanup log. The public `/health/dependencies` response exposes
-only the upstream probe verdict, sanitized error, and latency. The operator endpoint is the
-verified source for overdue dispatches, stale active work, outcome totals,
-confirmed mismatches, and review-required records. Process-local call counters
-remain server-side and are not public operator data. A trusted confirmation
-clears delivery uncertainty even while an independent API check is pending.
-A mismatch still needs investigation.
-does not establish delivery.
+Review dispatch backlog and outcome mismatches in `GET /v1/pilot/status`.
+It requires bootstrap-admin authentication and is available when at least
+one governance pilot feature is enabled. It reports overdue dispatches, stale
+active work, outcome totals, confirmed mismatches, and review-required records.
+For supplemental dispatch monitoring, watch `mcp_dispatch_operator_alert` in
+periodic cleanup logs. That warning reports unresolved deliveries and backlog,
+not outcome mismatches. The public `/health/dependencies` response exposes
+only the upstream probe verdict, sanitized error, and latency. Process-local
+call counters remain server-side. A trusted confirmation clears delivery
+uncertainty even while an independent API check is pending. A mismatch still
+needs investigation. Operator review alone does not establish delivery.
 
 These counts check the latest revision's identity, evidence digest, trust
 label and key availability. Use the authenticated outcome endpoint for

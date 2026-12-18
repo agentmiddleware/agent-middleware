@@ -360,18 +360,13 @@ async def _check_llm(simulation_modes: dict[str, bool]) -> dict[str, Any]:
     }
 
 
-async def _check_upstream_mcp() -> dict[str, Any]:
+async def _check_upstream_mcp(*, include_metrics: bool = True) -> dict[str, Any]:
     """Report the fail-closed startup registration without exposing secrets."""
     settings = get_settings()
     if not settings.MCP_UPSTREAM_ENABLED:
         return {"status": "not_configured", "enabled": False}
 
     from ..services.service_registry import get_service_registry
-    from ..services.mcp_dispatch_attempts import (
-        dispatch_reconciliation_idle_seconds,
-        get_mcp_dispatch_attempt_service,
-    )
-    from ..services.upstream_mcp import get_upstream_mcp_metrics_snapshot
 
     registry = get_service_registry()
     # Additive field: multi tool discovery is a Preview feature, so health
@@ -405,6 +400,15 @@ async def _check_upstream_mcp() -> dict[str, Any]:
             "upstream_tool_mode": tool_mode,
             "error": "configured upstream tool is not registered",
         }
+    if not include_metrics:
+        return {"status": "up"}
+
+    from ..services.mcp_dispatch_attempts import (
+        dispatch_reconciliation_idle_seconds,
+        get_mcp_dispatch_attempt_service,
+    )
+    from ..services.upstream_mcp import get_upstream_mcp_metrics_snapshot
+
     service = services[0]
     dispatch_metrics = await get_mcp_dispatch_attempt_service().summarize(
         idle_seconds=dispatch_reconciliation_idle_seconds(
@@ -601,7 +605,7 @@ async def gather_dependency_report(
         "mqtt": lambda: _check_mqtt(sim_modes),
         "stripe": _check_stripe,
         "llm": lambda: _check_llm(sim_modes),
-        "upstream_mcp": _check_upstream_mcp,
+        "upstream_mcp": lambda: _check_upstream_mcp(include_metrics=False),
         "signing_key": _check_signing_key,
         "sentinel": lambda: _check_sentinel(sim_modes),
     }
@@ -672,8 +676,8 @@ PUBLIC_DEPENDENCY_KEYS: frozenset[str] = frozenset(
 # string from the probe, never driver text), and the probe latency. The
 # probe also reports the upstream origin (an internal service address),
 # the upstream tool name, id, mode and count, and the call and dispatch
-# counters; that is operator detail and stays in the full report. This is
-# the same projection _public_mqtt_probe applies to the broker probe.
+# counters; those are omitted from dependency reports. This is the same
+# projection _public_mqtt_probe applies to the broker probe.
 _PUBLIC_UPSTREAM_MCP_ENTRY_KEYS = frozenset({"status", "error", "latency_ms"})
 
 
@@ -700,11 +704,11 @@ def build_public_dependency_report(full_report: dict[str, Any]) -> dict[str, Any
     list are recomputed from the projected set so a hidden proof-surface
     dependency can never flip the public status.
 
-    Entries pass through whole except ``upstream_mcp``: that probe's result
-    names the upstream origin and tool and carries the call and dispatch
-    counters, so its entry is projected onto status, error and latency
-    (see ``_public_upstream_mcp_entry``). The other public entries report
-    no internal addressing or traffic detail.
+    Entries pass through whole except ``upstream_mcp``: a raw probe result can
+    contain the upstream origin, tool, and call and dispatch counters, so its
+    entry is projected onto status, error and latency (see
+    ``_public_upstream_mcp_entry``). The other public entries report no
+    internal addressing or traffic detail.
 
     Simulation posture remains available to operators in the startup log
     (``phase="runtime_posture"``). The full report remains available on

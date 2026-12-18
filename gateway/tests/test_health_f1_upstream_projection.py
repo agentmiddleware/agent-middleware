@@ -9,17 +9,17 @@ The MQTT probe in the same module has always been projected onto
 ``{status, reason, error, latency_ms}`` for exactly this reason; the
 upstream MCP entry now gets the same treatment.
 
-The full report is unchanged for operator surfaces. Only the public
-projection changes, and only the ``upstream_mcp`` entry: the other public
-entries (postgres, redis, signing key) carry no internal addressing or
-traffic detail, and the top-level public contract (version, commit SHA,
-posture) is pinned by ``test_health_public_projection.py`` and stays.
+Both dependency report paths project the ``upstream_mcp`` entry; the other
+public entries (postgres, redis, signing key) carry no internal addressing or
+traffic detail. The top-level public contract (version, commit SHA, posture)
+is pinned by ``test_health_public_projection.py`` and stays.
 """
 
 from __future__ import annotations
 
 import copy
 import json
+from unittest.mock import AsyncMock
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -27,6 +27,9 @@ from httpx import ASGITransport, AsyncClient
 from app.core.config import get_settings
 from app.core.health import build_public_dependency_report, gather_dependency_report
 from app.main import app
+from app.schemas.billing import ServiceCategory
+from app.services.mcp_dispatch_attempts import McpDispatchAttemptService
+from app.services.service_registry import get_service_registry
 
 # Synthetic values shaped like the ones the live production payload
 # published before this fix. Tests supply their own inputs; nothing here
@@ -186,6 +189,46 @@ async def test_gather_projects_upstream_mcp_with_proof_surfaces_enabled(
 
     entry = report["dependencies"]["upstream_mcp"]
     assert set(entry) <= {"status", "error", "latency_ms"}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("proof_surfaces", [False, True])
+@pytest.mark.parametrize("multi_tool", [False, True])
+async def test_http_upstream_health_skips_dispatch_summary(
+    client, monkeypatch, proof_surfaces, multi_tool
+):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "ENABLE_PROOF_SURFACES", proof_surfaces)
+    monkeypatch.setattr(settings, "MCP_UPSTREAM_ENABLED", True)
+    monkeypatch.setattr(settings, "MCP_UPSTREAM_MULTI_TOOL_ENABLED", multi_tool)
+    monkeypatch.setattr(settings, "MCP_UPSTREAM_PUBLIC_TOOL_ID", "partner.lookup")
+    summary = AsyncMock(side_effect=AssertionError("health must not query metrics"))
+    monkeypatch.setattr(McpDispatchAttemptService, "summarize", summary)
+
+    registry = get_service_registry()
+    registry.unregister_execution_backend("upstream_mcp")
+    registry.register_upstream(
+        service_id="partner.lookup.read" if multi_tool else "partner.lookup",
+        name="partner_lookup",
+        description="Partner tool",
+        category=ServiceCategory.PLATFORM_FEE,
+        executor=object(),
+        input_schema={"type": "object"},
+        output_schema=None,
+        credits_per_unit=1.0,
+        upstream_tool_name="partner_lookup",
+        upstream_origin="https://partner.example",
+    )
+    try:
+        response = await client.get("/health/dependencies")
+    finally:
+        registry.unregister_execution_backend("upstream_mcp")
+
+    assert response.status_code == 200
+    entry = response.json()["dependencies"]["upstream_mcp"]
+    assert entry["status"] == "up"
+    assert set(entry) <= {"status", "error", "latency_ms"}
+    summary.assert_not_awaited()
 
 
 @pytest.mark.anyio

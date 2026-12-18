@@ -19,6 +19,7 @@ from sqlalchemy import and_, exists, func, not_, or_, select, update as sa_updat
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
+from sqlmodel import col
 
 from app.core.config import (
     DuplicateGuardMode,
@@ -407,7 +408,10 @@ async def find_blocking_duplicate(
     """Read the same candidate set for advisory preflight and atomic admission.
 
     A prepared attempt can still run. An error returned before dispatch cannot
-    block an older effectful attempt in the same window.
+    block an older effectful attempt in the same window. When ``pending_only``
+    is set, a ``delivery_uncertain`` attempt that already has a final signed
+    resolution is not pending: protect_pending must allow a fresh intentional
+    call after confirmed_success (or confirmed_not_delivered).
     """
     from sqlmodel import col
 
@@ -438,6 +442,31 @@ async def find_blocking_duplicate(
         .order_by(col(attempt.created_at).desc())
         .limit(1)
     )
+    if pending_only:
+        # Keep unresolved delivery_uncertain protected; drop rows whose
+        # receipt already carries a final resolution.
+        stmt = (
+            stmt.outerjoin(
+                ReceiptModel,
+                cast(
+                    ColumnElement[bool],
+                    ReceiptModel.dispatch_attempt_id == attempt.attempt_id,
+                ),
+            )
+            .outerjoin(
+                ReceiptResolutionModel,
+                cast(
+                    ColumnElement[bool],
+                    ReceiptResolutionModel.receipt_id == ReceiptModel.receipt_id,
+                ),
+            )
+            .where(
+                or_(
+                    col(attempt.state) != "delivery_uncertain",
+                    cast(Any, ReceiptResolutionModel.resolution_id).is_(None),
+                )
+            )
+        )
     return (await session.execute(stmt)).scalar_one_or_none()
 
 
@@ -512,6 +541,7 @@ class DispatchAttemptMetrics:
     stale_active: int
     unfinalized_terminal: int
     terminal_idempotency_incomplete: int
+    incomplete_settlement_count: int = 0
 
     @property
     def reconciliation_backlog(self) -> int:
@@ -519,6 +549,7 @@ class DispatchAttemptMetrics:
             self.stale_active
             + self.unfinalized_terminal
             + self.terminal_idempotency_incomplete
+            + self.incomplete_settlement_count
         )
 
 
@@ -2706,6 +2737,7 @@ class McpDispatchAttemptService:
         *,
         idle_seconds: int = 300,
         limit: int = 100,
+        upstream_origins: frozenset[str] | None = None,
     ) -> list[DispatchAttemptContext]:
         """Return delivery_uncertain attempts with a receipt and no resolution.
 
@@ -2714,19 +2746,53 @@ class McpDispatchAttemptService:
         resolution without moving money. Attempts that already have a
         resolution are excluded.
 
-        Rows are lowest ``reconcile_probe_count`` first, then oldest
+        When ``upstream_origins`` is provided, only those origins are selected
+        and the filter runs before ``limit`` so rows without a registered
+        lookup cannot consume the batch. An empty frozenset returns no rows.
+
+        Rows are lowest ``resolution_probe_count`` first, then oldest
         ``updated_at``. An inconclusive probe must call
         ``touch_uncertain_after_probe`` so the row moves to the back of the
         queue; otherwise a bounded ``limit`` of stuck older rows would starve
         newer receipts whose lookup could prove delivery. Probes bump only
-        ``reconcile_probe_count``, not ``updated_at``, so terminal recovery
-        that keys idle time off ``updated_at`` is not delayed.
+        ``resolution_probe_count``, not ``updated_at`` or
+        ``reconcile_probe_count``, so terminal recovery and outcomes pilot
+        backoff stay independent of resolution-queue rotation.
         """
         if idle_seconds < 0 or not 1 <= limit <= 500:
             raise DispatchAttemptError("dispatch_reconciliation_query_invalid")
+        if upstream_origins is not None and not upstream_origins:
+            return []
         cutoff = utc_now() - timedelta(seconds=idle_seconds)
         factory = get_session_factory()
         async with factory() as session:
+            filters: list[ColumnElement[bool]] = [
+                cast(
+                    ColumnElement[bool],
+                    McpDispatchAttemptModel.state == "delivery_uncertain",
+                ),
+                cast(
+                    ColumnElement[bool],
+                    ReceiptModel.outcome == "delivery_uncertain",
+                ),
+                cast(
+                    ColumnElement[bool],
+                    McpDispatchAttemptModel.updated_at < cutoff,
+                ),
+                cast(
+                    ColumnElement[bool],
+                    cast(Any, ReceiptResolutionModel.resolution_id).is_(None),
+                ),
+            ]
+            if upstream_origins is not None:
+                filters.append(
+                    cast(
+                        ColumnElement[bool],
+                        cast(Any, McpDispatchAttemptModel.upstream_origin).in_(
+                            list(upstream_origins)
+                        ),
+                    )
+                )
             rows = (
                 await session.execute(
                     select(McpDispatchAttemptModel, IdempotencyRecordModel)
@@ -2754,28 +2820,11 @@ class McpDispatchAttemptService:
                             == ReceiptModel.receipt_id,
                         ),
                     )
-                    .where(
-                        cast(
-                            ColumnElement[bool],
-                            McpDispatchAttemptModel.state == "delivery_uncertain",
-                        ),
-                        cast(
-                            ColumnElement[bool],
-                            ReceiptModel.outcome == "delivery_uncertain",
-                        ),
-                        cast(
-                            ColumnElement[bool],
-                            McpDispatchAttemptModel.updated_at < cutoff,
-                        ),
-                        cast(
-                            ColumnElement[bool],
-                            cast(Any, ReceiptResolutionModel.resolution_id).is_(None),
-                        ),
-                    )
+                    .where(*filters)
                     .order_by(
                         cast(
                             ColumnElement[Any],
-                            McpDispatchAttemptModel.reconcile_probe_count,
+                            McpDispatchAttemptModel.resolution_probe_count,
                         ),
                         cast(ColumnElement[Any], McpDispatchAttemptModel.updated_at),
                     )
@@ -2795,34 +2844,182 @@ class McpDispatchAttemptService:
         self,
         *,
         attempt_id: str,
-        expected_reconcile_probe_count: int,
+        expected_resolution_probe_count: int,
     ) -> bool:
-        """Bump ``reconcile_probe_count`` after an inconclusive uncertain probe.
+        """Bump ``resolution_probe_count`` after an inconclusive uncertain probe.
 
-        Leaves ``updated_at`` unchanged so terminal-recovery idle clocks that
-        key off ``updated_at`` keep running. Returns True when this call
-        moved the row. A concurrent writer that changed the probe count or
-        left ``delivery_uncertain`` makes this a no-op so the next sweep
-        reloads durable state.
+        Leaves ``updated_at`` and ``reconcile_probe_count`` unchanged so
+        terminal-recovery idle clocks and outcomes pilot backoff stay on their
+        own schedules. Returns True when this call moved the row. Uses a
+        conditional UPDATE matching state and expected count so concurrent
+        sweepers cannot both accept the same count or overwrite newer progress.
         """
         if not attempt_id:
             raise DispatchAttemptError("dispatch_attempt_invalid")
-        if expected_reconcile_probe_count < 0:
+        if expected_resolution_probe_count < 0:
             raise DispatchAttemptError("dispatch_attempt_invalid")
         factory = get_session_factory()
         async with factory() as session:
             async with session.begin():
-                attempt = await session.get(McpDispatchAttemptModel, attempt_id)
+                result = await session.execute(
+                    sa_update(McpDispatchAttemptModel)
+                    .where(
+                        cast(
+                            ColumnElement[bool],
+                            McpDispatchAttemptModel.attempt_id == attempt_id,
+                        ),
+                        cast(
+                            ColumnElement[bool],
+                            McpDispatchAttemptModel.state == "delivery_uncertain",
+                        ),
+                        cast(
+                            ColumnElement[bool],
+                            McpDispatchAttemptModel.resolution_probe_count
+                            == expected_resolution_probe_count,
+                        ),
+                    )
+                    .values(
+                        resolution_probe_count=expected_resolution_probe_count + 1,
+                    )
+                    .execution_options(synchronize_session=False)
+                )
+                return cast(Any, result).rowcount == 1
+
+    async def list_incomplete_not_delivered_settlements(
+        self,
+        *,
+        idle_seconds: int = 300,
+        limit: int = 100,
+    ) -> list[tuple[McpDispatchAttemptModel, str]]:
+        """Return confirmed_not_delivered attempts missing refund or release.
+
+        A crash after ``append_resolution`` can leave a durable
+        ``confirmed_not_delivered`` row while the debit or reservation is still
+        held. Uncertain probes skip resolved receipts, and the unreleased-budget
+        sweep only selects ``returned_error``, so this backlog is invisible
+        without an explicit recovery query. Each row is ``(attempt, receipt_id)``.
+        """
+        if idle_seconds < 0 or not 1 <= limit <= 500:
+            raise DispatchAttemptError("dispatch_reconciliation_query_invalid")
+        cutoff = utc_now() - timedelta(seconds=idle_seconds)
+        factory = get_session_factory()
+        async with factory() as session:
+            rows = (
+                await session.execute(
+                    select(
+                        McpDispatchAttemptModel,
+                        col(ReceiptModel.receipt_id),
+                    )
+                    .join(
+                        ReceiptModel,
+                        cast(
+                            ColumnElement[bool],
+                            ReceiptModel.dispatch_attempt_id
+                            == McpDispatchAttemptModel.attempt_id,
+                        ),
+                    )
+                    .join(
+                        ReceiptResolutionModel,
+                        cast(
+                            ColumnElement[bool],
+                            ReceiptResolutionModel.receipt_id
+                            == ReceiptModel.receipt_id,
+                        ),
+                    )
+                    .where(
+                        cast(
+                            ColumnElement[bool],
+                            McpDispatchAttemptModel.state == "delivery_uncertain",
+                        ),
+                        cast(
+                            ColumnElement[bool],
+                            ReceiptModel.outcome == "delivery_uncertain",
+                        ),
+                        cast(
+                            ColumnElement[bool],
+                            ReceiptResolutionModel.outcome == "confirmed_not_delivered",
+                        ),
+                        cast(
+                            ColumnElement[bool],
+                            McpDispatchAttemptModel.updated_at < cutoff,
+                        ),
+                        or_(
+                            cast(
+                                ColumnElement[bool],
+                                cast(
+                                    Any, McpDispatchAttemptModel.debit_refunded_at
+                                ).is_(None),
+                            ),
+                            cast(
+                                ColumnElement[bool],
+                                cast(
+                                    Any, McpDispatchAttemptModel.budget_released_at
+                                ).is_(None),
+                            ),
+                        ),
+                    )
+                    .order_by(
+                        cast(ColumnElement[Any], McpDispatchAttemptModel.updated_at)
+                    )
+                    .limit(limit)
+                )
+            ).all()
+        return [(attempt, str(receipt_id)) for attempt, receipt_id in rows]
+
+    async def assert_dispatch_send_authorized(self, attempt_id: str) -> None:
+        """Refuse send when the attempt was settled as confirmed_not_delivered.
+
+        Called immediately before ``session.call_tool`` so a worker that claimed
+        dispatch, paused, and then resumed cannot deliver after an operator
+        refund. Checks the durable resolution and refund checkpoint under a
+        row lock. Raises ``DispatchClaimUnavailableError`` when send authority
+        has been revoked by settlement.
+        """
+        if not attempt_id:
+            raise DispatchAttemptError("dispatch_attempt_invalid")
+        factory = get_session_factory()
+        async with factory() as session:
+            async with session.begin():
+                attempt = await session.get(
+                    McpDispatchAttemptModel,
+                    attempt_id,
+                    with_for_update=True,
+                )
+                if attempt is None:
+                    raise DispatchAttemptError("dispatch_attempt_not_found")
+                if attempt.debit_refunded_at is not None:
+                    raise DispatchClaimUnavailableError(
+                        "dispatch_send_revoked_by_settlement"
+                    )
+                receipt = (
+                    await session.execute(
+                        select(ReceiptModel).where(
+                            cast(
+                                ColumnElement[bool],
+                                ReceiptModel.dispatch_attempt_id == attempt_id,
+                            )
+                        )
+                    )
+                ).scalar_one_or_none()
+                if receipt is None:
+                    return
+                resolution = (
+                    await session.execute(
+                        select(ReceiptResolutionModel).where(
+                            cast(
+                                ColumnElement[bool],
+                                ReceiptResolutionModel.receipt_id == receipt.receipt_id,
+                            )
+                        )
+                    )
+                ).scalar_one_or_none()
                 if (
-                    attempt is None
-                    or attempt.state != "delivery_uncertain"
-                    or int(attempt.reconcile_probe_count)
-                    != expected_reconcile_probe_count
+                    resolution is not None
+                    and resolution.outcome == "confirmed_not_delivered"
                 ):
-                    return False
-                attempt.reconcile_probe_count = expected_reconcile_probe_count + 1
-                session.add(attempt)
-                return True
+                    raise DispatchClaimUnavailableError(
+                        "dispatch_send_revoked_by_settlement"
+                    )
 
     async def list_unreleased_budget_attempts(
         self,
@@ -3006,6 +3203,53 @@ class McpDispatchAttemptService:
                     ),
                 )
             )
+            incomplete_settlement = await session.scalar(
+                select(func.count())
+                .select_from(McpDispatchAttemptModel)
+                .join(
+                    ReceiptModel,
+                    cast(
+                        ColumnElement[bool],
+                        ReceiptModel.dispatch_attempt_id
+                        == McpDispatchAttemptModel.attempt_id,
+                    ),
+                )
+                .join(
+                    ReceiptResolutionModel,
+                    cast(
+                        ColumnElement[bool],
+                        ReceiptResolutionModel.receipt_id == ReceiptModel.receipt_id,
+                    ),
+                )
+                .where(
+                    cast(
+                        ColumnElement[bool],
+                        McpDispatchAttemptModel.state == "delivery_uncertain",
+                    ),
+                    cast(
+                        ColumnElement[bool],
+                        ReceiptModel.outcome == "delivery_uncertain",
+                    ),
+                    cast(
+                        ColumnElement[bool],
+                        ReceiptResolutionModel.outcome == "confirmed_not_delivered",
+                    ),
+                    or_(
+                        cast(
+                            ColumnElement[bool],
+                            cast(Any, McpDispatchAttemptModel.debit_refunded_at).is_(
+                                None
+                            ),
+                        ),
+                        cast(
+                            ColumnElement[bool],
+                            cast(Any, McpDispatchAttemptModel.budget_released_at).is_(
+                                None
+                            ),
+                        ),
+                    ),
+                )
+            )
         return DispatchAttemptMetrics(
             state_counts={str(state): int(count) for state, count, _ in state_rows},
             unresolved_delivery_count=sum(
@@ -3014,6 +3258,7 @@ class McpDispatchAttemptService:
             stale_active=int(stale_active or 0),
             unfinalized_terminal=int(unfinalized_terminal or 0),
             terminal_idempotency_incomplete=int(terminal_idempotency_incomplete or 0),
+            incomplete_settlement_count=int(incomplete_settlement or 0),
         )
 
 

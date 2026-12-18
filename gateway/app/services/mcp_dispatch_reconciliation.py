@@ -213,6 +213,7 @@ class DispatchReconciliationResult:
     failed_attempt_ids: tuple[str, ...]
     status_resolved: int = 0
     uncertain_resolved: int = 0
+    settlements_recovered: int = 0
 
     @property
     def repaired(self) -> int:
@@ -224,6 +225,7 @@ class DispatchReconciliationResult:
             + self.budget_released
             + self.status_resolved
             + self.uncertain_resolved
+            + self.settlements_recovered
         )
 
 
@@ -285,6 +287,7 @@ class McpDispatchReconciliationService:
         budget_released = 0
         status_resolved = 0
         uncertain_resolved = 0
+        settlements_recovered = 0
         failed: list[str] = []
         processed: set[str] = set()
 
@@ -416,50 +419,101 @@ class McpDispatchReconciliationService:
 
         # Already-signed delivery_uncertain receipts. A registered status
         # lookup may prove delivery and append confirmed_success without
-        # moving money. Bare delivered=False never auto-settles. Inconclusive
-        # probes bump reconcile_probe_count (not updated_at) so the
-        # lowest-count-first batch rotates without delaying terminal recovery.
-        unresolved = await self._dispatch.list_unresolved_uncertain_contexts(
-            idle_seconds=terminal_idle,
-            limit=limit,
+        # moving money. Bare delivered=False never auto-settles. Filter to
+        # origins with a lookup before applying limit so ineligible rows do
+        # not consume the batch; skip this stage when none are registered.
+        # Inconclusive probes bump resolution_probe_count (not updated_at or
+        # reconcile_probe_count) so the lowest-count-first batch rotates
+        # without delaying terminal recovery or outcomes pilot backoff.
+        lookups = (
+            self._status_lookups
+            if self._status_lookups is not None
+            else _REGISTERED_STATUS_LOOKUPS
         )
-        for context in unresolved:
-            attempt_id = context.attempt.attempt_id
-            if attempt_id in processed:
-                continue
-            try:
-                if await self._reconcile_uncertain_resolution(context):
-                    uncertain_resolved += 1
-                else:
-                    await self._dispatch.touch_uncertain_after_probe(
-                        attempt_id=attempt_id,
-                        expected_reconcile_probe_count=int(
-                            context.attempt.reconcile_probe_count
-                        ),
-                    )
-            except Exception as exc:
-                failed.append(attempt_id)
-                logger.warning(
-                    "mcp_dispatch_uncertain_resolution_failed attempt_id=%s error=%s",
-                    attempt_id,
-                    type(exc).__name__,
-                )
-                # Rotate even when settle raises so a sticky error row cannot
-                # monopolize the lowest-probe-count front of the batch.
+        if lookups:
+            unresolved = await self._dispatch.list_unresolved_uncertain_contexts(
+                idle_seconds=terminal_idle,
+                limit=limit,
+                upstream_origins=frozenset(lookups),
+            )
+            for context in unresolved:
+                attempt_id = context.attempt.attempt_id
+                if attempt_id in processed:
+                    continue
                 try:
-                    await self._dispatch.touch_uncertain_after_probe(
-                        attempt_id=attempt_id,
-                        expected_reconcile_probe_count=int(
-                            context.attempt.reconcile_probe_count
-                        ),
-                    )
-                except Exception as touch_exc:
+                    if await self._reconcile_uncertain_resolution(context):
+                        uncertain_resolved += 1
+                    else:
+                        await self._dispatch.touch_uncertain_after_probe(
+                            attempt_id=attempt_id,
+                            expected_resolution_probe_count=int(
+                                context.attempt.resolution_probe_count
+                            ),
+                        )
+                except Exception as exc:
+                    failed.append(attempt_id)
                     logger.warning(
-                        "mcp_dispatch_uncertain_probe_touch_failed "
+                        "mcp_dispatch_uncertain_resolution_failed "
                         "attempt_id=%s error=%s",
                         attempt_id,
-                        type(touch_exc).__name__,
+                        type(exc).__name__,
                     )
+                    # Rotate even when settle raises so a sticky error row
+                    # cannot monopolize the lowest-probe-count front of the
+                    # batch.
+                    try:
+                        await self._dispatch.touch_uncertain_after_probe(
+                            attempt_id=attempt_id,
+                            expected_resolution_probe_count=int(
+                                context.attempt.resolution_probe_count
+                            ),
+                        )
+                    except Exception as touch_exc:
+                        logger.warning(
+                            "mcp_dispatch_uncertain_probe_touch_failed "
+                            "attempt_id=%s error=%s",
+                            attempt_id,
+                            type(touch_exc).__name__,
+                        )
+
+        # Signed confirmed_not_delivered whose refund or budget release did
+        # not finish. resolve_and_settle is idempotent via checkpoints, so
+        # re-running settlement completes the incomplete path without a
+        # double refund.
+        incomplete_settlements = (
+            await self._dispatch.list_incomplete_not_delivered_settlements(
+                idle_seconds=terminal_idle,
+                limit=limit,
+            )
+        )
+        for attempt, receipt_id in incomplete_settlements:
+            if attempt.attempt_id in processed:
+                continue
+            try:
+                await resolve_and_settle(receipt_id, "confirmed_not_delivered")
+                settlements_recovered += 1
+            except ReceiptResolutionError as exc:
+                if exc.reason == "resolution_outcome_conflict":
+                    logger.warning(
+                        "mcp_dispatch_incomplete_settlement_conflict "
+                        "attempt_id=%s receipt_id=%s",
+                        attempt.attempt_id,
+                        receipt_id,
+                    )
+                    continue
+                failed.append(attempt.attempt_id)
+                logger.warning(
+                    "mcp_dispatch_incomplete_settlement_failed attempt_id=%s error=%s",
+                    attempt.attempt_id,
+                    type(exc).__name__,
+                )
+            except Exception as exc:
+                failed.append(attempt.attempt_id)
+                logger.warning(
+                    "mcp_dispatch_incomplete_settlement_failed attempt_id=%s error=%s",
+                    attempt.attempt_id,
+                    type(exc).__name__,
+                )
 
         return DispatchReconciliationResult(
             prepared_finalized=prepared_finalized,
@@ -470,6 +524,7 @@ class McpDispatchReconciliationService:
             failed_attempt_ids=tuple(dict.fromkeys(failed)),
             status_resolved=status_resolved,
             uncertain_resolved=uncertain_resolved,
+            settlements_recovered=settlements_recovered,
         )
 
     async def reconcile_attempt(

@@ -1960,7 +1960,11 @@ class PermitService:
         ``failed_unrefunded`` receipt counts as consumed unless its refund
         is proven complete -- an exactly-matching refund ledger entry *and*
         an idempotency record carrying the resolved reconciliation state --
-        so a half-finished refund is never credited back twice.
+        so a half-finished refund is never credited back twice. A
+        ``delivery_uncertain`` receipt with a signed
+        ``confirmed_not_delivered`` resolution is excluded only when both
+        ``debit_refunded_at`` and ``budget_released_at`` are set, so an
+        incomplete settlement is never credited back twice.
 
         Read-only: it issues no writes and takes no locks, which is what
         lets ``reconcile_budgets`` reuse it to *report* drift on live
@@ -2103,6 +2107,69 @@ class PermitService:
                     and state.get("ledger_entry_id") == failed_receipt_by_id[receipt_id]
                 ):
                     resolved_receipt_ids.add(receipt_id)
+        uncertain_receipt_ids = [
+            receipt_id
+            for (
+                receipt_id,
+                outcome,
+                _credits,
+                _ledger_entry_id,
+                _wallet_id,
+            ) in receipt_rows
+            if outcome == "delivery_uncertain"
+        ]
+        settled_uncertain_receipt_ids: set[str] = set()
+        if uncertain_receipt_ids:
+            settled_rows = (
+                await session.execute(
+                    select(
+                        cast(Any, ReceiptModel.receipt_id),
+                    )
+                    .join(
+                        ReceiptResolutionModel,
+                        cast(
+                            ColumnElement[bool],
+                            ReceiptResolutionModel.receipt_id
+                            == ReceiptModel.receipt_id,
+                        ),
+                    )
+                    .join(
+                        McpDispatchAttemptModel,
+                        cast(
+                            ColumnElement[bool],
+                            McpDispatchAttemptModel.attempt_id
+                            == ReceiptModel.dispatch_attempt_id,
+                        ),
+                    )
+                    .where(
+                        cast(
+                            ColumnElement[bool],
+                            cast(Any, ReceiptModel.receipt_id).in_(
+                                uncertain_receipt_ids
+                            ),
+                        ),
+                        cast(
+                            ColumnElement[bool],
+                            ReceiptResolutionModel.outcome == "confirmed_not_delivered",
+                        ),
+                        cast(
+                            ColumnElement[bool],
+                            cast(Any, McpDispatchAttemptModel.debit_refunded_at).is_not(
+                                None
+                            ),
+                        ),
+                        cast(
+                            ColumnElement[bool],
+                            cast(
+                                Any, McpDispatchAttemptModel.budget_released_at
+                            ).is_not(None),
+                        ),
+                    )
+                )
+            ).all()
+            settled_uncertain_receipt_ids = {
+                receipt_id for (receipt_id,) in settled_rows
+            }
         consumed_decimal = sum(
             (
                 Decimal(str(credits))
@@ -2113,10 +2180,16 @@ class PermitService:
                     _ledger_entry_id,
                     _wallet_id,
                 ) in receipt_rows
-                if outcome in {"success", "delivery_uncertain", "response_rejected"}
-                or (
-                    outcome == "failed_unrefunded"
-                    and receipt_id not in resolved_receipt_ids
+                if (
+                    outcome in {"success", "response_rejected"}
+                    or (
+                        outcome == "delivery_uncertain"
+                        and receipt_id not in settled_uncertain_receipt_ids
+                    )
+                    or (
+                        outcome == "failed_unrefunded"
+                        and receipt_id not in resolved_receipt_ids
+                    )
                 )
             ),
             Decimal("0"),

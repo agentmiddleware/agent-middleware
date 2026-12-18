@@ -68,6 +68,10 @@ async def test_claim_is_durable_before_the_upstream_send() -> None:
             assert attempt_id == "attempt-1"
             events.append("claim")
 
+        async def assert_dispatch_send_authorized(self, attempt_id: str) -> None:
+            assert attempt_id == "attempt-1"
+            events.append("fence")
+
     class Executor:
         async def call_tool(
             self,
@@ -76,17 +80,21 @@ async def test_claim_is_durable_before_the_upstream_send() -> None:
             invocation_id: str,
             idempotency_key: str,
             before_dispatch: Callable[[], Awaitable[None]],
+            before_send=None,
+            **_kwargs,
         ) -> None:
             assert invocation_id == "record-1"
             assert idempotency_key == "idem-1"
             await before_dispatch()
+            if before_send is not None:
+                await before_send()
             events.append("send")
             raise _StopAfterSend
 
     with pytest.raises(_StopAfterSend):
         await _execute(executor=Executor(), dispatch_service=DispatchService())
 
-    assert events == ["claim", "send"]
+    assert events == ["claim", "fence", "send"]
 
 
 @pytest.mark.anyio
@@ -108,9 +116,13 @@ async def test_losing_claim_preserves_contract_without_compensation() -> None:
             invocation_id: str,
             idempotency_key: str,
             before_dispatch: Callable[[], Awaitable[None]],
+            before_send=None,
+            **_kwargs,
         ) -> None:
             del invocation_id, idempotency_key
             await before_dispatch()
+            if before_send is not None:
+                await before_send()
             self.sent = True
 
     executor = Executor()

@@ -1022,15 +1022,20 @@ class UpstreamMcpAdapter:
         invocation_id: str,
         idempotency_key: str,
         before_dispatch: BeforeDispatch,
+        before_send: BeforeDispatch | None = None,
         business_operation_id: str | None = None,
         intent_ref: str | None = None,
     ) -> UpstreamMcpResult:
         """Call the cached tool once, with an explicit durable dispatch boundary.
 
         ``before_dispatch`` runs after HTTP connection + MCP initialization and
-        immediately before ``ClientSession.call_tool``. No automatic retry is
-        performed. A transport failure after that callback is conservatively
-        classified as delivery-uncertain.
+        claims the one-shot send authority. ``before_send``, when provided,
+        runs immediately before ``ClientSession.call_tool`` so a paused worker
+        can still be fenced after an operator
+        ``confirmed_not_delivered`` settlement. No automatic retry is
+        performed. A transport failure after ``before_dispatch`` is
+        conservatively classified as delivery-uncertain, except when
+        ``before_send`` revokes the claim before the wire call starts.
         """
         if self._discovered_tool is None:
             raise UpstreamMcpPreDispatchError("upstream_tool_not_initialized")
@@ -1074,6 +1079,20 @@ class UpstreamMcpAdapter:
                         "upstream_dispatch_checkpoint_failed"
                     ) from None
                 dispatch_started = True
+                if before_send is not None:
+                    try:
+                        await before_send()
+                    except UpstreamMcpDispatchClaimUnavailableError as exc:
+                        # Settlement revoked send authority before the wire
+                        # call. Treat as pre-dispatch so the live path can
+                        # compensate without classifying as uncertain.
+                        dispatch_started = False
+                        dispatch_claim_unavailable = exc
+                        raise
+                    except Exception:
+                        raise UpstreamMcpPreDispatchError(
+                            "upstream_dispatch_send_fence_failed"
+                        ) from None
                 try:
                     async with asyncio.timeout(self.configuration.call_timeout_seconds):
                         result = await _await_guarded_response(
@@ -1212,6 +1231,7 @@ class UpstreamMcpAdapter:
         invocation_id: str,
         idempotency_key: str,
         before_dispatch: BeforeDispatch,
+        before_send: BeforeDispatch | None = None,
         business_operation_id: str | None = None,
         intent_ref: str | None = None,
     ) -> UpstreamMcpResult:
@@ -1224,12 +1244,9 @@ class UpstreamMcpAdapter:
                 invocation_id=invocation_id,
                 idempotency_key=idempotency_key,
                 before_dispatch=before_dispatch,
-                **({"intent_ref": intent_ref} if intent_ref else {}),
-                **(
-                    {"business_operation_id": business_operation_id}
-                    if business_operation_id
-                    else {}
-                ),
+                before_send=before_send,
+                business_operation_id=business_operation_id,
+                intent_ref=intent_ref,
             )
         except UpstreamMcpReturnedError:
             outcome = "returned_error"

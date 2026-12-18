@@ -4491,6 +4491,16 @@ async def _execute_upstream_after_charge(
         except DispatchClaimUnavailableError as exc:
             raise UpstreamMcpDispatchClaimUnavailableError() from exc
 
+    async def fence_send() -> None:
+        # Re-check immediately before call_tool so a worker that paused after
+        # claiming cannot deliver once confirmed_not_delivered settled.
+        try:
+            await dispatch_service.assert_dispatch_send_authorized(
+                dispatch_attempt.attempt_id
+            )
+        except DispatchClaimUnavailableError as exc:
+            raise UpstreamMcpDispatchClaimUnavailableError() from exc
+
     async def raise_response_rejected(
         error_code: str,
         *,
@@ -4551,6 +4561,7 @@ async def _execute_upstream_after_charge(
             invocation_id=idempotency_record_id,
             idempotency_key=native_idempotency_key or idempotency_key,
             before_dispatch=claim_dispatch,
+            before_send=fence_send,
         )
     except UpstreamMcpReturnedError as exc:
         try:

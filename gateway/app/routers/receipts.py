@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import uuid
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -118,6 +119,9 @@ async def create_receipt_resolution(
     receipt = await get_receipt_service().get_receipt(receipt_id)
     if not receipt:
         raise HTTPException(status_code=404, detail="receipt_not_found")
+    # Allocate the settled-audit id before settlement so a signing outage after
+    # commit still attributes the operation to this operator on replay.
+    settled_audit_event_id = f"audit-{uuid.uuid4().hex[:16]}"
     try:
         existing = await get_resolution(receipt_id)
         model = await resolve_and_settle(receipt_id, body.outcome)
@@ -146,7 +150,7 @@ async def create_receipt_resolution(
             )
         status = 404 if exc.reason == "receipt_not_found" else 409
         raise HTTPException(status_code=status, detail=exc.reason) from exc
-    except Exception:
+    except Exception as exc:
         try:
             await record_audit_event(
                 event="mcp.receipt_resolution.failed",
@@ -166,9 +170,14 @@ async def create_receipt_resolution(
             logger.exception(
                 "Failed to audit errored receipt resolution for %s", receipt_id
             )
-        raise
+        logger.exception("Receipt resolution settlement failed for %s", receipt_id)
+        raise HTTPException(
+            status_code=503,
+            detail="receipt_resolution_failed",
+        ) from exc
     await record_audit_event(
         event="mcp.receipt_resolution.settled",
+        event_id=settled_audit_event_id,
         wallet_id=receipt.wallet_id,
         endpoint=f"/v1/receipts/{receipt_id}/resolution",
         auth_source=auth.source,

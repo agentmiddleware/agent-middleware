@@ -634,7 +634,7 @@ async def test_already_uncertain_not_delivered_does_not_auto_settle(
     assert await get_resolution(original.receipt_id) is None
     assert await _ledger_counts(seed.wallet_id) == (1, 0)
     touched = await _attempt(seed.attempt_id)
-    assert touched.reconcile_probe_count >= 1
+    assert touched.resolution_probe_count >= 1
     await _assert_stays_uncertain(seed)
 
 
@@ -671,8 +671,8 @@ async def test_inconclusive_uncertain_probe_rotates_so_newer_can_resolve(
             assert old_row is not None and new_row is not None
             old_row.updated_at = older_stale_at
             new_row.updated_at = newer_stale_at
-            old_row.reconcile_probe_count = 0
-            new_row.reconcile_probe_count = 0
+            old_row.resolution_probe_count = 0
+            new_row.resolution_probe_count = 0
             session.add(old_row)
             session.add(new_row)
 
@@ -701,7 +701,7 @@ async def test_inconclusive_uncertain_probe_rotates_so_newer_can_resolve(
     assert [q.attempt_id for q in lookup.queries] == [older.attempt_id]
     assert await get_resolution(older_receipt.receipt_id) is None
     older_after = await _attempt(older.attempt_id)
-    assert older_after.reconcile_probe_count >= 1
+    assert older_after.resolution_probe_count >= 1
     # Probe rotation must not reset the terminal-recovery idle clock.
     assert older_after.updated_at == older_stale_at
 
@@ -750,8 +750,8 @@ async def test_uncertain_settle_error_rotates_probe_so_newer_can_resolve(
             assert old_row is not None and new_row is not None
             old_row.updated_at = older_stale_at
             new_row.updated_at = newer_stale_at
-            old_row.reconcile_probe_count = 0
-            new_row.reconcile_probe_count = 0
+            old_row.resolution_probe_count = 0
+            new_row.resolution_probe_count = 0
             session.add(old_row)
             session.add(new_row)
 
@@ -793,7 +793,7 @@ async def test_uncertain_settle_error_rotates_probe_so_newer_can_resolve(
     assert older.attempt_id in first.failed_attempt_ids
     assert [q.attempt_id for q in lookup.queries] == [older.attempt_id]
     older_after = await _attempt(older.attempt_id)
-    assert older_after.reconcile_probe_count >= 1
+    assert older_after.resolution_probe_count >= 1
     assert older_after.updated_at == older_stale_at
     assert await get_resolution(older_receipt.receipt_id) is None
 
@@ -828,7 +828,7 @@ async def test_uncertain_probe_touch_keeps_terminal_recovery_idle_clock(
             row = await session.get(McpDispatchAttemptModel, seed.attempt_id)
             assert row is not None
             row.updated_at = stale_at
-            row.reconcile_probe_count = 0
+            row.resolution_probe_count = 0
             session.add(row)
             idem = await session.get(
                 IdempotencyRecordModel,
@@ -842,11 +842,11 @@ async def test_uncertain_probe_touch_keeps_terminal_recovery_idle_clock(
     # response_json before we assert the idle clock.
     moved = await get_mcp_dispatch_attempt_service().touch_uncertain_after_probe(
         attempt_id=seed.attempt_id,
-        expected_reconcile_probe_count=0,
+        expected_resolution_probe_count=0,
     )
     assert moved is True
     touched = await _attempt(seed.attempt_id)
-    assert touched.reconcile_probe_count == 1
+    assert touched.resolution_probe_count == 1
     assert touched.updated_at == stale_at
 
     incomplete = await get_mcp_dispatch_attempt_service().list_idempotency_incomplete_terminal_contexts(

@@ -1332,6 +1332,12 @@ class McpDispatchAttemptModel(SQLModel, table=True):
     reconcile_probe_count: int = Field(
         default=0, sa_column_kwargs={"server_default": "0"}
     )
+    # Resolution-queue rotation for signed delivery_uncertain receipts
+    # (065_resolution_probe_count). Kept separate from reconcile_probe_count so
+    # uncertain cleanup passes do not lengthen outcomes pilot read-back delays.
+    resolution_probe_count: int = Field(
+        default=0, sa_column_kwargs={"server_default": "0"}
+    )
     reconciled_at: Optional[datetime] = Field(sa_type=NaiveUTCDateTime, default=None)
 
     model_config = {"arbitrary_types_allowed": True}

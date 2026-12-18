@@ -285,7 +285,7 @@ class RouterImportTests(TreeCase):
     def test_a_relative_import_that_uses_up_every_package_is_left_alone(self) -> None:
         # app.work has two packages above the file and the import has three dots,
         # so no package is left to resolve against and Python refuses the import.
-        # Read with `app` kept, the same line would name app.routers.
+        # A resolver that went on with no package left would read it as app.routers.
         self.write("gateway/app/work/edge.py", "from ...app.routers import leaf\n")
         self.assertEqual(self.found(), [])
 

@@ -98,20 +98,24 @@ async def _snapshot(params):
 
 
 @pytest.mark.parametrize(
-    ("configured", "read_only", "override", "effective"),
+    ("configured", "read_only", "override", "honors", "effective"),
     [
-        ("auto", False, None, "enforce"),
-        ("auto", True, None, "log"),
-        ("auto", False, "log", "log"),
-        ("auto", True, "enforce", "enforce"),
-        ("protect_pending", False, None, "protect_pending"),
-        ("protect_pending", False, "enforce", "enforce"),
-        ("protect_pending", False, "log", "log"),
-        ("off", False, "enforce", "enforce"),
+        ("auto", False, None, None, "enforce"),
+        ("auto", True, None, None, "log"),
+        ("auto", False, "log", None, "log"),
+        ("auto", True, "enforce", None, "enforce"),
+        ("protect_pending", False, None, None, "protect_pending"),
+        ("protect_pending", False, "enforce", None, "enforce"),
+        ("protect_pending", False, "log", None, "log"),
+        ("off", False, "enforce", None, "enforce"),
+        ("off", False, None, False, "enforce"),
+        ("log", False, None, False, "enforce"),
+        ("log", False, "log", False, "log"),
+        ("auto", True, None, False, "log"),
     ],
 )
 async def test_preflight_and_invocation_use_effective_guard(
-    pilot, monkeypatch, configured, read_only, override, effective
+    pilot, monkeypatch, configured, read_only, override, honors, effective
 ):
     client, agent, executor, body = pilot
     params = body["params"]
@@ -120,6 +124,7 @@ async def test_preflight_and_invocation_use_effective_guard(
     service = get_service_registry().get_local(name)
     assert service is not None
     monkeypatch.setitem(service, "read_only", read_only)
+    monkeypatch.setitem(service, "honors_idempotency_key", honors)
     monkeypatch.setattr(
         settings, "MCP_UPSTREAM_DUPLICATE_GUARD", DuplicateGuardMode(configured)
     )

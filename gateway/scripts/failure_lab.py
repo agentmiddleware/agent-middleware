@@ -1282,6 +1282,13 @@ class Lab:
         section(scenario)
 
     def _finish(self, measurement: Measurement) -> Measurement:
+        if not measurement.ok:
+            # The notes describe what a passing scenario shows. A failed one
+            # did not show it, so the report must not state it as measured.
+            measurement.notes = [
+                f"Expected, not measured (this scenario's checks failed): {note}"
+                for note in measurement.notes
+            ]
         self.events.emit("scenario_finished", measurement=measurement.to_dict())
         self.measurements.append(measurement)
         _print_measurement(measurement)
@@ -2034,12 +2041,20 @@ class Lab:
             ),
         }
 
-        limitations = [
+        restart_limitation = (
             "A new business-operation key after an agent restart is a new action in "
             "the native baseline, which paid twice. The gateway refused the "
             "duplicate and paid once. This covers a duplicate the gateway can "
             "recognize; it does not recover an identity the caller lost in "
-            "general.",
+            "general."
+            if verdicts["gateway_refuses_a_new_key_duplicate_after_restart"]
+            else "A new business-operation key after an agent restart caused "
+            f"{effects('native.agent_restart_new_key')} downstream effect(s) in the "
+            f"native baseline and {effects('gateway.agent_restart_new_key')} "
+            "through the gateway in this run; the expected result is 2 and 1."
+        )
+        limitations = [
+            restart_limitation,
             "When the downstream honors idempotency keys and the client persists "
             "them, the gateway does not reduce downstream effects for this fault "
             f"(native {effects('native.lost_response')} vs gateway "
@@ -2075,6 +2090,12 @@ class Lab:
         if verdicts["gateway_reduces_effects_vs_native_baseline"]:
             # The lab must not be able to "win" against a correct baseline.
             ok = False
+        if not ok:
+            limitations.insert(
+                0,
+                "This run failed its checks, so the statements below describe the "
+                "expected behaviour, not what this run measured.",
+            )
 
         return {
             "lab": "failure-lab",

@@ -630,6 +630,42 @@ def test_restart_arms_do_not_pass_the_key_check_without_a_second_key(
     assert retry["passed"] is False
 
 
+def test_a_failed_run_does_not_report_expected_outcomes_as_measured(
+    unfired_fault_run: subprocess.CompletedProcess[str],
+) -> None:
+    """Notes and limitations describe a passing run, so a failed run labels them.
+
+    Without a retry the restart arms never get the chance to pay twice or to
+    be refused, so the report must not say that they did.
+    """
+    summary = json.loads(unfired_fault_run.stdout)
+
+    notes = _scenario(summary, "gateway.agent_restart_new_key")["notes"]
+    assert notes
+    assert all(
+        note.startswith("Expected, not measured (this scenario's checks failed): ")
+        for note in notes
+    )
+    limitations = summary["limitations"]
+    assert limitations[0].startswith("This run failed its checks")
+    assert "paid twice" not in limitations[1]
+    assert (
+        "caused 1 downstream effect(s) in the native baseline and 1 through the "
+        "gateway in this run" in limitations[1]
+    )
+
+
+def test_a_passing_run_keeps_its_notes_and_limitations_unlabelled(
+    lab_run: dict[str, Any],
+) -> None:
+    for item in lab_run["scenarios"]:
+        assert not any(
+            note.startswith("Expected, not measured") for note in item["notes"]
+        )
+    assert not lab_run["limitations"][0].startswith("This run failed its checks")
+    assert "paid twice" in lab_run["limitations"][0]
+
+
 def test_gateway_is_compared_with_the_existing_arm_it_claims_to_beat(
     unfired_fault_run: subprocess.CompletedProcess[str],
 ) -> None:

@@ -1032,10 +1032,11 @@ class UpstreamMcpAdapter:
         claims the one-shot send authority. ``before_send``, when provided,
         runs immediately before ``ClientSession.call_tool`` so a paused worker
         can still be fenced after an operator
-        ``confirmed_not_delivered`` settlement. No automatic retry is
-        performed. A transport failure after ``before_dispatch`` is
-        conservatively classified as delivery-uncertain, except when
-        ``before_send`` revokes the claim before the wire call starts.
+        ``confirmed_not_delivered`` settlement (dual fence with stamp clear on
+        abort or generic fence failure). No automatic retry is performed. A
+        transport failure after ``before_dispatch`` is conservatively
+        classified as delivery-uncertain, except when ``before_send`` revokes
+        the claim or fails before the wire call starts.
         """
         if self._discovered_tool is None:
             raise UpstreamMcpPreDispatchError("upstream_tool_not_initialized")
@@ -1081,12 +1082,9 @@ class UpstreamMcpAdapter:
                 dispatch_started = True
                 if before_send is not None:
                     try:
-                        # First fence stamps send authority. A second call
-                        # immediately before the wire call catches a pause
-                        # after the first fence during which reconciliation
-                        # parked the attempt or settlement refunded; that
-                        # abort clears the stamp so settlement is not stuck.
-                        await before_send()
+                        # Router before_send dual-fences and clears the send
+                        # stamp on a generic abort so settlement is not stuck
+                        # when the wire call never starts.
                         await before_send()
                     except UpstreamMcpDispatchClaimUnavailableError as exc:
                         # Settlement revoked send authority before the wire
@@ -1096,6 +1094,9 @@ class UpstreamMcpAdapter:
                         dispatch_claim_unavailable = exc
                         raise
                     except Exception:
+                        # Fence failed before call_tool; never classify as
+                        # delivery_uncertain from a later cleanup failure.
+                        dispatch_started = False
                         raise UpstreamMcpPreDispatchError(
                             "upstream_dispatch_send_fence_failed"
                         ) from None

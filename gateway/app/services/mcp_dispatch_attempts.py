@@ -12,6 +12,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
+from contextlib import suppress
 from typing import Any, cast
 from urllib.parse import urlsplit
 
@@ -3096,6 +3097,33 @@ class McpDispatchAttemptService:
                     session.add(attempt)
         if abort_reason is not None:
             raise DispatchClaimUnavailableError(abort_reason)
+
+    async def authorize_wire_send(self, attempt_id: str) -> None:
+        """Dual send fence that clears a stranded stamp on generic failure.
+
+        The first ``assert_dispatch_send_authorized`` stamps
+        ``wire_send_started_at``. The second call, still before the wire send,
+        aborts and clears when reconciliation parked or settlement refunded in
+        between. A generic failure after the first stamp also clears so
+        ``confirmed_not_delivered`` is not refused for a send that never
+        started. ``DispatchClaimUnavailableError`` already clears under lock.
+        """
+        stamped = False
+        try:
+            await self.assert_dispatch_send_authorized(attempt_id)
+            stamped = True
+            await self.assert_dispatch_send_authorized(attempt_id)
+        except DispatchClaimUnavailableError:
+            raise
+        except Exception:
+            if stamped:
+                await self.clear_wire_send_stamp(attempt_id)
+            raise
+        except BaseException:
+            if stamped:
+                with suppress(Exception):
+                    await self.clear_wire_send_stamp(attempt_id)
+            raise
 
     async def touch_incomplete_settlement_after_failure(
         self,

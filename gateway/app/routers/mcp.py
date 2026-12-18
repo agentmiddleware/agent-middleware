@@ -4493,12 +4493,10 @@ async def _execute_upstream_after_charge(
             raise UpstreamMcpDispatchClaimUnavailableError() from exc
 
     async def fence_send() -> None:
-        # Re-check immediately before call_tool so a worker that paused after
-        # claiming cannot deliver once confirmed_not_delivered settled.
+        # Dual fence + clear stranded stamp before call_tool. See
+        # authorize_wire_send for the park/settlement and generic-failure cases.
         try:
-            await dispatch_service.assert_dispatch_send_authorized(
-                dispatch_attempt.attempt_id
-            )
+            await dispatch_service.authorize_wire_send(dispatch_attempt.attempt_id)
         except DispatchClaimUnavailableError as exc:
             raise UpstreamMcpDispatchClaimUnavailableError() from exc
 

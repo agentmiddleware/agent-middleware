@@ -299,9 +299,7 @@ async def test_uncertain_replay_after_park_clears_wire_send_stamp(
 
 
 @pytest.mark.anyio
-async def test_aged_wire_send_stamp_still_blocks_not_delivered(
-    client, clean_database
-):
+async def test_aged_wire_send_stamp_still_blocks_not_delivered(client, clean_database):
     """Engine: stamp age alone must not unlock confirmed_not_delivered."""
     seed, receipt = await _uncertain_with_debit(client, "copilot-aged-stamp")
     aged_at = utc_now() - timedelta(seconds=3700)
@@ -362,6 +360,34 @@ async def test_second_fence_after_park_clears_stamp_and_allows_settle(
 
     await resolve_and_settle(receipt_id, "confirmed_not_delivered")
     assert (await _attempt(seed.attempt_id)).debit_refunded_at is not None
+
+
+@pytest.mark.anyio
+async def test_authorize_wire_send_clears_stamp_on_second_fence_failure(
+    client, clean_database, monkeypatch
+):
+    """Bugbot: generic second-fence failure must not strand the send stamp."""
+    seed = await _seed_claimed(client, "copilot-second-fence-fail")
+    service = get_mcp_dispatch_attempt_service()
+    real_assert = service.assert_dispatch_send_authorized
+    calls = {"n": 0}
+
+    async def flaky_assert(attempt_id: str) -> None:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            await real_assert(attempt_id)
+            return
+        raise RuntimeError("fence_db_blip")
+
+    monkeypatch.setattr(service, "assert_dispatch_send_authorized", flaky_assert)
+
+    with pytest.raises(RuntimeError, match="fence_db_blip"):
+        await service.authorize_wire_send(seed.attempt_id)
+
+    after = await _attempt(seed.attempt_id)
+    assert after.state == "dispatch_claimed"
+    assert after.wire_send_started_at is None
+    assert calls["n"] == 2
 
 
 @pytest.mark.anyio

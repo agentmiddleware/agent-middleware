@@ -174,6 +174,12 @@ causes no effects:
 uv run --with-requirements requirements.txt python scripts/failure_lab.py --self-check-guards
 ```
 
+Without `uv`, run it from the virtual environment set up above:
+
+```bash
+.venv/bin/python3 scripts/failure_lab.py --self-check-guards
+```
+
 It builds nine transport chains and asserts the fuse admits only the four
 that terminate in the rail's own app, printing one line per case.
 

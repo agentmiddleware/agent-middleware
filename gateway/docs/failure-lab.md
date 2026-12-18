@@ -1,9 +1,37 @@
 # Failure lab: the action completed, but the response was lost
 
 ```bash
-make failure-lab          # transcript + report, artifacts in data/failure-lab/<run>/
-make failure-lab-check    # the same run, JSON summary only (what CI asserts)
+git clone https://github.com/agentmiddleware/agent-middleware
+cd agent-middleware/gateway
+make failure-lab
 ```
+
+`make failure-lab` prints the transcript and the report, and saves the run in
+a new directory under `data/failure-lab/`. A passing run prints a `Run:` line
+ending in `ok=true` and exits 0. `make failure-lab-check` is the same run with
+a JSON summary only, which is what CI asserts.
+
+Both targets run from `gateway/` and need Python 3.11+, `git`, `make`, and
+[`uv`](https://docs.astral.sh/uv/). `uv` resolves the Python dependencies on
+the first run, which needs network access; the lab itself makes no network
+calls. CI runs it on Python 3.11 through 3.14. If `uv` picks an interpreter
+the dependencies do not support yet, pin one:
+
+```bash
+UV_PYTHON=3.12 make failure-lab
+```
+
+Without `uv`, a virtual environment runs the same script:
+
+```bash
+python3 -m venv .venv
+.venv/bin/python3 -m pip install -r requirements.txt
+.venv/bin/python3 scripts/failure_lab.py
+```
+
+A run also writes a few hundred log lines to stderr, including
+`delivery_uncertain` and `idempotency_key_reused` errors. Those are the
+scenarios under test, not failures of the run.
 
 > A second, larger harness now lives alongside this one:
 > [`failure-lab-suite.md`](failure-lab-suite.md) documents the
@@ -143,7 +171,7 @@ The fuse has its own test button, which runs no scenarios, makes no calls and
 causes no effects:
 
 ```bash
-python scripts/failure_lab.py --self-check-guards
+uv run --with-requirements requirements.txt python scripts/failure_lab.py --self-check-guards
 ```
 
 It builds nine transport chains and asserts the fuse admits only the four

@@ -360,12 +360,20 @@ fl.DirectCaller.__init__ = _foreign_init
 """
 
 
-def _driver(tmp_path: Path, name: str, body: str, *, json_mode: bool) -> Path:
+def _driver(
+    tmp_path: Path,
+    name: str,
+    body: str,
+    *,
+    json_mode: bool,
+    patch: str = FOREIGN_DIRECT_CALLER,
+) -> Path:
     """Write a script that drives the lab in-process with a controlled argv.
 
     `scripts/failure_lab.py` parses argv and configures the environment at
     import time, so argv has to be in place before the import — which is why
     these tests drive it from a generated script rather than importing it here.
+    `patch` is applied to the imported module before `body` runs.
     """
     argv = ["failure_lab.py"]
     if json_mode:
@@ -379,7 +387,7 @@ def _driver(tmp_path: Path, name: str, body: str, *, json_mode: bool) -> Path:
         f"sys.path.insert(0, {str(ROOT / 'scripts')!r})\n"
         "import httpx\n"
         "import failure_lab as fl\n"
-        f"{FOREIGN_DIRECT_CALLER}\n"
+        f"{patch}\n"
         f"{body}\n"
     )
     return path
@@ -532,3 +540,165 @@ def test_conflict_arm_records_the_fuse_in_its_evidence(
     saved = json.loads(Path(lab_run["artifacts"]["summary"]).read_text())
     saved_notes = " ".join(_scenario(saved, "native.key_conflict")["notes"])
     assert saved_notes == notes
+
+
+# --------------------------------------------------------------------------- #
+# A fault that never fires                                                       #
+# --------------------------------------------------------------------------- #
+
+# Arming does nothing, so no response is ever lost and nothing is retried.
+# Every lost-response and restart arm then makes one attempt and causes one
+# effect, which is the run in which the lab's own expectations are wrong rather
+# than the gateway.
+UNFIRED_FAULT = """
+fl.FaultInjector.arm = lambda self, hop: None
+"""
+
+
+@pytest.fixture(scope="module")
+def unfired_fault_run(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> subprocess.CompletedProcess[str]:
+    tmp_path = tmp_path_factory.mktemp("unfired-fault")
+    driver = _driver(
+        tmp_path, "unfired", "fl.main()", json_mode=True, patch=UNFIRED_FAULT
+    )
+    return _run_driver(driver)
+
+
+def test_a_fault_that_never_fires_is_recorded_instead_of_crashing(
+    unfired_fault_run: subprocess.CompletedProcess[str],
+) -> None:
+    """A missing retry is a broken expectation, so it is a failed check.
+
+    The checks used to index the second attempt directly. With no retry that
+    raised `IndexError` in the first lost-response scenario, so the run stopped
+    with a traceback and wrote no report, which is the opposite of what the lab
+    documents: record the break, run the remaining scenarios, write everything.
+    """
+    result = unfired_fault_run
+
+    assert result.returncode == 1, (result.returncode, result.stderr[-4000:])
+    assert "Traceback" not in result.stderr
+    summary = json.loads(result.stdout)
+    assert summary["ok"] is False
+
+    existing = _scenario(summary, "existing.lost_response")
+    assert len(existing["attempts"]) == 1
+    retry = next(c for c in existing["checks"] if c["check"] == "retry succeeds")
+    assert retry == {
+        "check": "retry succeeds",
+        "observed": "no such attempt",
+        "expected": "success",
+        "passed": False,
+    }
+    assert (
+        "existing.lost_response: retry succeeds (observed 'no such attempt', "
+        "expected 'success')" in result.stderr
+    )
+
+    # The scenarios after the first broken one still ran and were written down.
+    assert _scenario(summary, "gateway.lost_response.downstream_hop")["checks"]
+    for name in ("report", "summary", "config", "events", "effects"):
+        assert Path(summary["artifacts"][name]).is_file(), name
+
+
+def test_restart_arms_do_not_pass_the_key_check_without_a_second_key(
+    unfired_fault_run: subprocess.CompletedProcess[str],
+) -> None:
+    """One attempt carries one key, so "keys differ" has nothing to compare."""
+    summary = json.loads(unfired_fault_run.stdout)
+
+    for name in ("native.agent_restart_new_key", "gateway.agent_restart_new_key"):
+        scenario = _scenario(summary, name)
+        assert len(scenario["attempts"]) == 1
+        differ = next(
+            c
+            for c in scenario["checks"]
+            if c["check"] == "keys differ across the restart"
+        )
+        assert differ["passed"] is False, name
+
+    gateway = _scenario(summary, "gateway.agent_restart_new_key")
+    retry = next(
+        c
+        for c in gateway["checks"]
+        if c["check"] == "retry refused as a duplicate under a new key"
+    )
+    assert retry["observed"] == "no such attempt"
+    assert retry["expected"] == "duplicate_request_new_key"
+    assert retry["passed"] is False
+
+
+def test_gateway_is_compared_with_the_existing_arm_it_claims_to_beat(
+    unfired_fault_run: subprocess.CompletedProcess[str],
+) -> None:
+    """`gateway_reduces_effects_vs_existing` has to read the existing arm.
+
+    It used to hold whenever both gateway arms showed one effect. Here the
+    existing arm shows one effect too, so the gateway reduced nothing.
+    """
+    summary = json.loads(unfired_fault_run.stdout)
+
+    assert _scenario(summary, "existing.lost_response")["downstream_effects"] == 1
+    for name in (
+        "gateway.lost_response.agent_hop",
+        "gateway.lost_response.downstream_hop",
+    ):
+        assert _scenario(summary, name)["downstream_effects"] == 1
+    assert summary["verdicts"]["gateway_reduces_effects_vs_existing"] is False
+    assert (
+        "verdict did not hold: gateway_reduces_effects_vs_existing"
+        in unfired_fault_run.stderr
+    )
+
+
+# Every `tools/call` from the gateway to the rail fails to connect, so the
+# gateway arms cause no effect at all while the existing integration, which
+# calls the rail directly, still pays twice.
+UNREACHABLE_DOWNSTREAM = """
+_handle = fl.LossyTransport.handle_async_request
+
+
+async def _refuse_gateway_tool_calls(self, request):
+    if self._hop == fl.HOP_GATEWAY_DOWNSTREAM and request.method == "POST":
+        await request.aread()
+        if fl._jsonrpc_method(request.content) == "tools/call":
+            raise httpx.ConnectError(
+                "the gateway cannot reach the downstream", request=request
+            )
+    return await _handle(self, request)
+
+
+fl.LossyTransport.handle_async_request = _refuse_gateway_tool_calls
+"""
+
+
+def test_a_gateway_that_pays_nobody_did_not_reduce_effects(tmp_path: Path) -> None:
+    """Fewer effects than the existing arm is not the claim: one payout is.
+
+    Zero effects is fewer than two, but it means the vendor was never paid. The
+    verdict holds only when each gateway arm paid exactly once and the existing
+    integration paid more than once.
+    """
+    driver = _driver(
+        tmp_path,
+        "unreachable",
+        "fl.main()",
+        json_mode=True,
+        patch=UNREACHABLE_DOWNSTREAM,
+    )
+
+    result = _run_driver(driver)
+
+    assert result.returncode == 1, (result.returncode, result.stderr[-4000:])
+    assert "Traceback" not in result.stderr
+    summary = json.loads(result.stdout)
+    assert _scenario(summary, "existing.lost_response")["downstream_effects"] == 2
+    for name in (
+        "gateway.lost_response.agent_hop",
+        "gateway.lost_response.downstream_hop",
+    ):
+        assert _scenario(summary, name)["downstream_effects"] == 0
+    assert summary["verdicts"]["gateway_reduces_effects_vs_existing"] is False
+    assert "verdict did not hold: gateway_reduces_effects_vs_existing" in result.stderr

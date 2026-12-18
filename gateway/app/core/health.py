@@ -614,6 +614,13 @@ async def gather_dependency_report(
         # The full report is served unauthenticated wherever proof surfaces
         # are mounted, so the broker address is projected out here too.
         dependencies["mqtt"] = _public_mqtt_probe(dependencies["mqtt"])
+    if "upstream_mcp" in dependencies:
+        # This report is unauthenticated whenever proof surfaces are mounted.
+        # Keep the upstream verdict and probe telemetry available, while
+        # removing origins, tool details, and counters from every response path.
+        dependencies["upstream_mcp"] = _public_upstream_mcp_entry(
+            dependencies["upstream_mcp"]
+        )
 
     unhealthy = [
         name for name, r in dependencies.items() if r.get("status") not in _OK_STATUSES

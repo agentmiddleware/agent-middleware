@@ -24,7 +24,8 @@ import json
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from app.core.health import build_public_dependency_report
+from app.core.config import get_settings
+from app.core.health import build_public_dependency_report, gather_dependency_report
 from app.main import app
 
 # Synthetic values shaped like the ones the live production payload
@@ -168,10 +169,23 @@ def test_public_upstream_mcp_down_entry_keeps_only_the_sanitized_error():
 
 
 @pytest.fixture
-async def client():
+async def client(clean_database):
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as c:
         yield c
+
+
+@pytest.mark.anyio
+async def test_gather_projects_upstream_mcp_with_proof_surfaces_enabled(
+    clean_database, monkeypatch
+):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "ENABLE_PROOF_SURFACES", True)
+
+    report = await gather_dependency_report()
+
+    entry = report["dependencies"]["upstream_mcp"]
+    assert set(entry) <= {"status", "error", "latency_ms"}
 
 
 @pytest.mark.anyio

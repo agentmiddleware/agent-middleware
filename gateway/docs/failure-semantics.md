@@ -519,8 +519,8 @@ item for manual review. See `tests/test_unsigned_pending_refund_followups.py`,
 5. **There is a blind window after a crash.** A claim is eligible only after
    the fixed 11,430-second idle window and is picked up by the next five-minute
    sweep, in bounded batches; nominal pickup can therefore take about 11,730
-   seconds plus backlog. Backlog is surfaced in
-   `/health/dependencies` and the operator dispatch summary rather than hidden.
+   seconds plus backlog. Backlog is surfaced in the authenticated
+   `/v1/pilot/status` operator endpoint and dispatch logs rather than hidden.
 6. **Crash proofs are boundary-instrumented.** Faults are injected at the
    durable commit points listed above — not at arbitrary instructions, not
    database failover, not multi-node HA (see PROOF_MATRIX).

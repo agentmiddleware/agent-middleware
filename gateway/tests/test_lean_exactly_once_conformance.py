@@ -103,7 +103,9 @@ async def test_gateway_matches_lean_model(vector, clean_database):
                 status_code=200,
             )
         else:
-            assert begun.replay is not None, f"key {key} should replay, got a fresh claim"
+            assert begun.replay is not None, (
+                f"key {key} should replay, got a fresh claim"
+            )
             assert begun.record_id == record_id_by_key[key]
             assert begun.replay.response_json == stored_response[key]
             assert begun.replay.status_code == 200

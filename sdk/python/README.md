@@ -82,7 +82,9 @@ an explicit permit, or a blank or non-string permit received by the bridge,
 stops the request locally. Supply a nonempty string. Some clients omit null
 metadata entirely, which the gateway sees as a missing permit.
 Reuse the same key, permit and arguments to retrieve a completed call's receipt
-without dispatching again. See the [quickstart](../../QUICKSTART.md) for issuance.
+without dispatching again. See the
+[quickstart](https://github.com/agentmiddleware/agent-middleware/blob/main/QUICKSTART.md)
+for issuance.
 
 Only the demo tenant and callers with automatic issuance enabled may omit
 the permit. Unkeyed calls can be refused or deduplicated for a limited window.

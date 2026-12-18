@@ -8271,6 +8271,18 @@
             ],
             "title": "Idempotency Key",
             "description": "Replay key for governed calls"
+          },
+          "intent_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Intent Id",
+            "description": "Optional caller binding for cross-key at-most-once. When set, a second dispatch for the same intent under a different request key is caught."
           }
         },
         "type": "object",

@@ -9,14 +9,18 @@ equal the number of distinct keys accepted
 (run_debits_eq_seen_card) and that a repeated key is a no-op
 (authorize_repeat).
 
-Each vector replays one key sequence against the real IdempotencyService
-and compares, per step and per sequence:
+Each vector replays one key sequence against the real IdempotencyService.
+The operation guarded by each key is a real product charge
+(AgentMoney.charge) against the vector's own wallet. On a fresh claim the
+test performs the charge once and completes the idempotency record with
+the response built from the LedgerEntry the product returned. On a repeat
+the service must return that stored response as a replay and no new
+charge may happen. Per sequence the test compares:
 
-- model fresh key (True) vs begin_with_record returning no replay, after
-  which the test performs the side effect once and completes the record;
-- model repeat key (False) vs begin_with_record returning the stored
-  replay for the same record, with no new side effect;
-- model final debits vs total side effects performed;
+- model fresh key (True) vs a fresh claim, model repeat key (False) vs a
+  replay of the same record with the original product response;
+- model final debits vs charges actually recorded in the product ledger
+  for the wallet;
 - model final seen count vs idempotency records stored for the scope.
 
 Mapping: model keys are natural numbers in a single ledger. Gateway keys
@@ -34,19 +38,22 @@ fresh claim.
 from __future__ import annotations
 
 import json
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
 from sqlalchemy import func, select
 
 from app.db.database import get_session_factory
-from app.db.models import IdempotencyRecordModel
+from app.db.models import IdempotencyRecordModel, LedgerEntryModel
+from app.schemas.billing import LedgerAction, LedgerEntry, ServiceCategory
 from app.services.agent_money import get_agent_money
 from app.services.idempotency import (
     IdempotencyConflictError,
     IdempotencyInProgressError,
     get_idempotency_service,
 )
+from app.services.ownership import CallerIdentity
 
 VECTORS = json.loads(
     (Path(__file__).parent / "fixtures" / "lean_exactly_once_vectors.json").read_text()
@@ -67,15 +74,50 @@ def _vector_id(vector: dict) -> str:
     return "keys-" + "-".join(str(k) for k in vector["keys"])
 
 
+async def _new_wallet(email: str):
+    return await get_agent_money().create_sponsor_wallet(
+        sponsor_name="Lean Conformance",
+        email=email,
+        initial_credits=Decimal("10000"),
+        require_kyc=False,
+    )
+
+
+async def _charge_and_complete(service, wallet, key: int) -> dict:
+    """Run the guarded product operation once and complete its record.
+
+    The stored response is built only from the LedgerEntry the product
+    returned for the charge, never from values written by hand.
+    """
+    entry = await get_agent_money().charge(
+        wallet_id=wallet.wallet_id,
+        service_category=ServiceCategory.ORACLE,
+        units=Decimal("1"),
+        description="Lean conformance charge",
+        caller=CallerIdentity(wallet_id=wallet.wallet_id),
+    )
+    assert isinstance(entry, LedgerEntry)
+    response = {
+        "ledger_entry_id": entry.entry_id,
+        "amount_exact": entry.amount_exact,
+        "balance_after_exact": entry.balance_after_exact,
+    }
+    await service.complete(
+        wallet_id=wallet.wallet_id,
+        endpoint=ENDPOINT,
+        idempotency_key=_key_str(key),
+        response_reference=entry.entry_id,
+        response_json=response,
+        status_code=200,
+    )
+    return response
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize("vector", VECTORS, ids=[_vector_id(v) for v in VECTORS])
 async def test_gateway_matches_lean_model(vector, clean_database):
     service = get_idempotency_service()
-    wallet = await get_agent_money().create_sponsor_wallet(
-        sponsor_name="Lean Conformance",
-        email="lean-conformance@example.com",
-    )
-    debits = 0
+    wallet = await _new_wallet("lean-conformance@example.com")
     stored_response: dict[int, dict] = {}
     record_id_by_key: dict[int, str] = {}
 
@@ -91,29 +133,31 @@ async def test_gateway_matches_lean_model(vector, clean_database):
                 f"key {key} should be a fresh claim, got replay {begun.replay}"
             )
             record_id_by_key[key] = begun.record_id
-            debits += 1
-            response = {"debited_key": key, "debit_index": debits}
-            stored_response[key] = response
-            await service.complete(
-                wallet_id=wallet.wallet_id,
-                endpoint=ENDPOINT,
-                idempotency_key=_key_str(key),
-                response_reference=None,
-                response_json=response,
-                status_code=200,
-            )
+            stored_response[key] = await _charge_and_complete(service, wallet, key)
         else:
             assert begun.replay is not None, (
                 f"key {key} should replay, got a fresh claim"
             )
             assert begun.record_id == record_id_by_key[key]
             assert begun.replay.response_json == stored_response[key]
+            assert (
+                begun.replay.response_reference
+                == stored_response[key]["ledger_entry_id"]
+            )
             assert begun.replay.status_code == 200
 
-    assert debits == vector["debits"]
-
     async with get_session_factory()() as session:
-        stored = (
+        charges = (
+            await session.execute(
+                select(func.count())
+                .select_from(LedgerEntryModel)
+                .where(
+                    LedgerEntryModel.wallet_id == wallet.wallet_id,
+                    LedgerEntryModel.action == LedgerAction.DEBIT.value,
+                )
+            )
+        ).scalar_one()
+        records = (
             await session.execute(
                 select(func.count())
                 .select_from(IdempotencyRecordModel)
@@ -123,30 +167,21 @@ async def test_gateway_matches_lean_model(vector, clean_database):
                 )
             )
         ).scalar_one()
-    assert stored == vector["seenCard"]
+    assert charges == vector["debits"]
+    assert records == vector["seenCard"]
 
 
 @pytest.mark.anyio
 async def test_lean_extension_changed_payload_conflicts(clean_database):
     service = get_idempotency_service()
-    wallet = await get_agent_money().create_sponsor_wallet(
-        sponsor_name="Lean Conformance Conflict",
-        email="lean-conformance-conflict@example.com",
-    )
+    wallet = await _new_wallet("lean-conformance-conflict@example.com")
     await service.begin_with_record(
         wallet_id=wallet.wallet_id,
         endpoint=ENDPOINT,
         idempotency_key=_key_str(1),
         request_payload=_payload_for(1),
     )
-    await service.complete(
-        wallet_id=wallet.wallet_id,
-        endpoint=ENDPOINT,
-        idempotency_key=_key_str(1),
-        response_reference=None,
-        response_json={"debited_key": 1, "debit_index": 1},
-        status_code=200,
-    )
+    await _charge_and_complete(service, wallet, 1)
     with pytest.raises(IdempotencyConflictError):
         await service.begin_with_record(
             wallet_id=wallet.wallet_id,
@@ -159,10 +194,7 @@ async def test_lean_extension_changed_payload_conflicts(clean_database):
 @pytest.mark.anyio
 async def test_lean_extension_repeat_before_completion_in_progress(clean_database):
     service = get_idempotency_service()
-    wallet = await get_agent_money().create_sponsor_wallet(
-        sponsor_name="Lean Conformance In Progress",
-        email="lean-conformance-in-progress@example.com",
-    )
+    wallet = await _new_wallet("lean-conformance-in-progress@example.com")
     await service.begin_with_record(
         wallet_id=wallet.wallet_id,
         endpoint=ENDPOINT,
@@ -181,28 +213,15 @@ async def test_lean_extension_repeat_before_completion_in_progress(clean_databas
 @pytest.mark.anyio
 async def test_lean_extension_same_key_other_wallet_is_fresh(clean_database):
     service = get_idempotency_service()
-    first_wallet = await get_agent_money().create_sponsor_wallet(
-        sponsor_name="Lean Conformance Scope A",
-        email="lean-conformance-scope-a@example.com",
-    )
-    other_wallet = await get_agent_money().create_sponsor_wallet(
-        sponsor_name="Lean Conformance Scope B",
-        email="lean-conformance-scope-b@example.com",
-    )
+    first_wallet = await _new_wallet("lean-conformance-scope-a@example.com")
+    other_wallet = await _new_wallet("lean-conformance-scope-b@example.com")
     await service.begin_with_record(
         wallet_id=first_wallet.wallet_id,
         endpoint=ENDPOINT,
         idempotency_key=_key_str(1),
         request_payload=_payload_for(1),
     )
-    await service.complete(
-        wallet_id=first_wallet.wallet_id,
-        endpoint=ENDPOINT,
-        idempotency_key=_key_str(1),
-        response_reference=None,
-        response_json={"debited_key": 1, "debit_index": 1},
-        status_code=200,
-    )
+    await _charge_and_complete(service, first_wallet, 1)
     begun = await service.begin_with_record(
         wallet_id=other_wallet.wallet_id,
         endpoint=ENDPOINT,

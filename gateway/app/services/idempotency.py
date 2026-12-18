@@ -282,6 +282,96 @@ def resolve_client_idempotency_key(
     return first_key
 
 
+class InvalidIntentIdError(ValueError):
+    """A caller explicitly supplied an intent_id the gateway cannot honor.
+
+    Distinct from an absent intent_id. Absence leaves today's behavior
+    unchanged. Presence with an unusable value is refused before debit or
+    dispatch so the caller knows the binding was not recorded.
+    """
+
+    def __init__(self, reason_code: str, message: str, *, source: str) -> None:
+        super().__init__(message)
+        self.reason_code = reason_code
+        self.source = source
+
+    def as_error_data(self) -> dict[str, Any]:
+        return {
+            "error": "invalid_intent_id",
+            "reason_code": self.reason_code,
+            "source": self.source,
+            "remediation": {
+                "type": "retry_with_valid_intent_id",
+                "detail": (
+                    "Send exactly one intent_id: a non-blank string of at "
+                    f"most {MAX_CLIENT_IDEMPOTENCY_KEY_LENGTH} characters with no "
+                    "control characters, or the same value in every source. "
+                    "Nothing was minted, charged, or dispatched."
+                ),
+            },
+        }
+
+
+def validate_caller_intent_id(value: object, *, source: str) -> str:
+    """Return ``value`` exactly as supplied or raise ``InvalidIntentIdError``.
+
+    Same hygiene as request keys: JSON string, at least one non-whitespace
+    character, at most ``MAX_CLIENT_IDEMPOTENCY_KEY_LENGTH`` characters, no C0
+    control characters or DEL. Never stripped, truncated, or normalized.
+    """
+    if not isinstance(value, str):
+        raise InvalidIntentIdError(
+            "intent_id_not_a_string",
+            f"invalid_intent_id: {source} must be a JSON string",
+            source=source,
+        )
+    if not value.strip():
+        raise InvalidIntentIdError(
+            "intent_id_blank",
+            f"invalid_intent_id: {source} must contain a non-whitespace character",
+            source=source,
+        )
+    if len(value) > MAX_CLIENT_IDEMPOTENCY_KEY_LENGTH:
+        raise InvalidIntentIdError(
+            "intent_id_too_long",
+            f"invalid_intent_id: {source} must be at most "
+            f"{MAX_CLIENT_IDEMPOTENCY_KEY_LENGTH} characters",
+            source=source,
+        )
+    if _CONTROL_CHARACTERS.search(value):
+        raise InvalidIntentIdError(
+            "intent_id_control_characters",
+            f"invalid_intent_id: {source} must not contain control characters",
+            source=source,
+        )
+    return value
+
+
+def resolve_caller_intent_id(
+    sources: Sequence[tuple[str, object]],
+) -> str | None:
+    """Reduce every explicitly supplied intent_id source to one value.
+
+    Returns ``None`` only when no source was supplied. Multiple sources must
+    agree exactly.
+    """
+    validated: list[tuple[str, str]] = []
+    for source, value in sources:
+        validated.append((source, validate_caller_intent_id(value, source=source)))
+    if not validated:
+        return None
+    first_source, first_value = validated[0]
+    for source, value in validated[1:]:
+        if value != first_value:
+            raise InvalidIntentIdError(
+                "intent_id_conflict",
+                f"invalid_intent_id: {first_source} and {source} disagree; "
+                "send one intent_id, or the same value in both",
+                source=f"{first_source}, {source}",
+            )
+    return first_value
+
+
 @dataclass(frozen=True)
 class IdempotencyReplay:
     response_reference: str | None
@@ -1129,6 +1219,90 @@ class IdempotencyService:
                 owner = await session.get(IdempotencyRecordModel, record.record_id)
                 if owner is None or not await is_releasable_denial(
                     owner, key_id=key_id, session=session
+                ):
+                    return False
+                _archive_denial(owner)
+                return True
+
+        return await run_with_write_conflict_retry(
+            _once,
+            on_exhausted=lambda exc: IdempotencyInProgressError(
+                "idempotency_in_progress"
+            ),
+        )
+
+    async def release_stale_permit_expired_denial(
+        self,
+        *,
+        record: IdempotencyRecordModel,
+        key_id: str | None,
+        presented_permit_id: str | None,
+    ) -> bool:
+        """Recheck a stored ``permit_expired`` denial against the live permit.
+
+        A ``permit_expired`` denial asserts a time-bound fact: when the
+        denial was stored, the permit was past ``expires_at``. Renewal --
+        extending that permit, or presenting its replacement -- can make
+        the fact false, and a same-key retry must then be re-evaluated
+        instead of replaying the stored denial (or, when the replacement
+        permit changed the request fingerprint, refusing
+        ``idempotency_key_reused``).
+
+        This is deliberately narrower than ``release_stored_denial`` and is
+        not gated by ``MCP_RELEASE_EFFECT_FREE_DENIALS``: it applies only
+        when the signed denial receipt's reason is exactly
+        ``permit_expired`` and the permit presented on the retry is
+        currently active and unexpired. The stored record itself captures
+        nothing about the permit's state at denial time; the staleness
+        signal is the signed receipt's reason plus the presented permit's
+        live state, which is all the record and the permit row carry.
+        Every ``is_releasable_denial`` invariant must also hold (signed
+        receipt verifies, no ledger entry, no dispatch, no spent
+        approval), so a charged or dispatched call can never be freed
+        here, and any other stored denial keeps the configured policy.
+        """
+        if (
+            record.endpoint != GOVERNED_MCP_IDEMPOTENCY_ENDPOINT
+            or record.status_code < 400
+            or not record.response_reference
+            or record.ledger_entry_id is not None
+            or not presented_permit_id
+        ):
+            return False
+
+        async def _once() -> bool:
+            async with get_session_factory()() as session, session.begin():
+                # A conditional write takes the SQLite writer lock too. A
+                # competing retry may already have replaced this exact owner.
+                locked = await session.execute(
+                    update(IdempotencyRecordModel)
+                    .where(
+                        *_idempotency_predicates(
+                            record.wallet_id, record.endpoint, record.idempotency_key
+                        ),
+                        col(IdempotencyRecordModel.record_id) == record.record_id,
+                        col(IdempotencyRecordModel.response_reference)
+                        == record.response_reference,
+                    )
+                    .values(status_code=IdempotencyRecordModel.status_code)
+                    .execution_options(synchronize_session=False)
+                )
+                if cast(Any, locked).rowcount != 1:
+                    return False
+                owner = await session.get(IdempotencyRecordModel, record.record_id)
+                if owner is None or not await is_releasable_denial(
+                    owner, key_id=key_id, session=session
+                ):
+                    return False
+                receipt = await session.get(ReceiptModel, owner.response_reference)
+                if receipt is None or receipt.reason_code != "permit_expired":
+                    return False
+                permit = await session.get(PermitModel, presented_permit_id)
+                if (
+                    permit is None
+                    or permit.subject_wallet_id != owner.wallet_id
+                    or permit.status != "active"
+                    or to_naive_utc(permit.expires_at) <= utc_now()
                 ):
                     return False
                 _archive_denial(owner)

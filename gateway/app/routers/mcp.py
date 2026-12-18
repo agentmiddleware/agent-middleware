@@ -100,6 +100,7 @@ from ..services.dogfood_tool import sync_dogfood_tool_registration
 from ..services.mcp_phase9_tools import sync_proof_surface_mcp_registration
 from ..services.tool_arguments import argument_violations
 from ..services.mcp_dispatch_attempts import (
+    INTENT_ID_REUSED_REASON_CODE,
     DispatchAttemptConflictError,
     DispatchClaimUnavailableError,
     DispatchIntentRejectedError,
@@ -107,7 +108,11 @@ from ..services.mcp_dispatch_attempts import (
     DispatchPrepareRolledBackError,
     DispatchResultRejectedError,
     DispatchResultTooLargeError,
+    IntentIdCrossKeyReplay,
     McpDispatchAttemptService,
+    assert_stored_intent_id_matches,
+    classify_intent_binding,
+    find_intent_binding,
     get_mcp_dispatch_attempt_service,
 )
 from ..services.mcp_dispatch_reconciliation import (
@@ -137,7 +142,9 @@ from ..trust import (
     IdempotencyBegin,
     IdempotencyConflictError,
     IdempotencyInProgressError,
+    IdempotencyReplay,
     InvalidIdempotencyKeyError,
+    InvalidIntentIdError,
     decode_idempotency_key_header,
     McpGovernedAdapter,
     PermitValidation,
@@ -703,6 +710,14 @@ class McpContext(BaseModel):
     idempotency_key: str | None = Field(
         None, description="Replay key for governed calls"
     )
+    intent_id: str | None = Field(
+        None,
+        description=(
+            "Optional caller binding for cross-key at-most-once. When set, a "
+            "second dispatch for the same intent under a different request key "
+            "is caught."
+        ),
+    )
 
 
 class ToolCallRequest(BaseModel):
@@ -887,6 +902,16 @@ async def handle_messages(
                 code=-32602,
                 data=e.as_error_data(),
             )
+        except InvalidIntentIdError as e:
+            return await _public_jsonrpc_error(
+                e,
+                auth,
+                params,
+                request=request,
+                rpc_id=request_id,
+                code=-32602,
+                data=e.as_error_data(),
+            )
         except GovernedRequestInvalid as e:
             return await _public_jsonrpc_error(
                 e, auth, params, request=request, rpc_id=request_id, code=-32602
@@ -1045,6 +1070,19 @@ async def handle_messages(
                 code=-32602,
                 data=e.as_error_data(),
             )
+        except InvalidIntentIdError as e:
+            # Raised mid-execution for backend-unsupported intent_id (local
+            # tools) as well as any other InvalidIntentIdError that escaped
+            # normalize. Keep reason_code on the wire like the admission path.
+            return await _public_jsonrpc_error(
+                e,
+                auth,
+                params,
+                request=request,
+                rpc_id=request_id,
+                code=-32602,
+                data=e.as_error_data(),
+            )
         except ValueError as e:
             code = _value_error_jsonrpc_code(str(e))
             if code is None:
@@ -1159,6 +1197,16 @@ async def _begin_governed_mcp_idempotency(
             # historical denial before applying the normal conflict rule.
             if get_settings().MCP_RELEASE_EFFECT_FREE_DENIALS:
                 await idem.release_stored_denial(record=canonical, key_id=key_id)
+            else:
+                # Even with the general release policy off, a stored
+                # permit_expired denial goes stale when the permit is
+                # renewed: recheck that one reason against the permit
+                # presented on this retry before replaying or conflicting.
+                await idem.release_stale_permit_expired_denial(
+                    record=canonical,
+                    key_id=key_id,
+                    presented_permit_id=logical_request_payload.get("permit_id"),
+                )
             return await idem.begin_with_record(
                 wallet_id=wallet_id,
                 endpoint=GOVERNED_MCP_IDEMPOTENCY_ENDPOINT,
@@ -1368,6 +1416,7 @@ _RECORD_KEEPING_ERRORS: tuple[type[BaseException], ...] = (
     _InvocationPermissionError,
     IdempotencyInProgressError,
     IdempotencyConflictError,
+    InvalidIntentIdError,
     HumanApprovalPendingSignal,
     ToolExecutionError,
     TerminalRecordContendedError,
@@ -1387,6 +1436,7 @@ async def _execute_registered_tool(
     permit_id: str | None = None,
     quote_id: str | None = None,
     idempotency_key: str | None = None,
+    intent_id: str | None = None,
     intent_header: str | None = None,
     request_payload: dict[str, Any] | None = None,
 ) -> dict:
@@ -1442,6 +1492,7 @@ async def _execute_registered_tool(
             permit_id=permit_id,
             quote_id=quote_id,
             idempotency_key=idempotency_key,
+            intent_id=intent_id,
             request_payload=request_payload,
             owned_record=owned_record,
             intent_header=intent_header,
@@ -1817,6 +1868,7 @@ async def _execute_registered_tool_inner(
     permit_id: str | None = None,
     quote_id: str | None = None,
     idempotency_key: str | None = None,
+    intent_id: str | None = None,
     intent_header: str | None = None,
     request_payload: dict[str, Any] | None = None,
     owned_record: dict[str, Any] | None = None,
@@ -1921,8 +1973,14 @@ async def _execute_registered_tool_inner(
     # Idempotency describes the logical invocation, not transport framing.
     # In particular, JSON-RPC correlation IDs and REST-vs-JSON-RPC routing
     # must not create a second gateway dispatch for the same caller key.
+    # Caller intent_id is part of that fingerprint: a same-key retry that
+    # changes or newly supplies intent_id must conflict, not silently replay
+    # a prior success that never bound the new intent (which would let a
+    # later key dispatch that intent a second time).
     if verified_intent:
         effective_request_payload["intent_ref"] = verified_intent.intent_hash
+    if intent_id is not None:
+        effective_request_payload["intent_id"] = intent_id
     idempotency_endpoint = (
         GOVERNED_MCP_IDEMPOTENCY_ENDPOINT if governed_call else endpoint
     )
@@ -2083,7 +2141,9 @@ async def _execute_registered_tool_inner(
         governed_call = True
         idempotency_endpoint = action_identity.endpoint
         idempotency_key = action_identity.idempotency_key
-        effective_request_payload = action_identity.request_payload
+        effective_request_payload = dict(action_identity.request_payload)
+        if intent_id is not None:
+            effective_request_payload["intent_id"] = intent_id
         effective_request_hash = sha256_hex(effective_request_payload)
         if audit_context:
             audit_context.request_hash = effective_request_hash
@@ -2181,6 +2241,14 @@ async def _execute_registered_tool_inner(
                 raise
             raise _InvocationValueError(str(exc)) from exc
         if replay and replay.response_json:
+            async with get_session_factory()() as intent_session:
+                prior_attempt = (
+                    await McpDispatchAttemptService._get_by_idempotency_record(
+                        intent_session,
+                        idem_begin.record_id,
+                    )
+                )
+            assert_stored_intent_id_matches(prior_attempt, intent_id=intent_id)
             if permit_id:
                 await _assert_governed_replay_access(
                     permit_id=permit_id,
@@ -2275,6 +2343,21 @@ async def _execute_registered_tool_inner(
             idempotency_key=idempotency_key,
         )
         raise _InvocationValueError(reason)
+    if intent_id is not None and execution_backend != "upstream_mcp":
+        # Binding lives on durable upstream dispatch attempts. Accepting the
+        # field on a local tool would silently skip at-most-once enforcement.
+        await _release_unresolved_tool_idempotency(
+            idem=idem,
+            idem_begin=idem_begin if idem_started else None,
+            wallet_id=wallet_id,
+            endpoint=idempotency_endpoint,
+            idempotency_key=idempotency_key,
+        )
+        raise InvalidIntentIdError(
+            "intent_id_unsupported_for_backend",
+            "invalid_intent_id: intent_id is only supported for upstream MCP tools",
+            source="intent_id",
+        )
 
     category = ServiceCategory(
         service.get("category", ServiceCategory.PLATFORM_FEE.value)
@@ -2433,6 +2516,14 @@ async def _execute_registered_tool_inner(
                 raise
             raise _InvocationValueError(str(exc))
         if replay and replay.response_json:
+            async with get_session_factory()() as intent_session:
+                prior_attempt = (
+                    await McpDispatchAttemptService._get_by_idempotency_record(
+                        intent_session,
+                        idem_begin.record_id,
+                    )
+                )
+            assert_stored_intent_id_matches(prior_attempt, intent_id=intent_id)
             # A waiter may observe completion after authority was revoked.
             # This denial must never finalize or overwrite the accepted owner.
             await _assert_action_current_access(
@@ -2455,6 +2546,142 @@ async def _execute_registered_tool_inner(
             await _assert_replay_iga_access(auth=auth, tool_name=tool_name)
             await _raise_replayed_error(replay)
             return replay.response_json
+
+    # Opt-in intent_id on upstream tools: resolve an existing binding before
+    # new-execution permit checks so a settled same-hash call still replays
+    # after the first attempt exhausted budget or call slots.
+    if (
+        governed_call
+        and intent_id is not None
+        and permit_id
+        and idem_begin is not None
+        and execution_backend == "upstream_mcp"
+    ):
+        async with get_session_factory()() as intent_session:
+            prior_intent = await find_intent_binding(
+                intent_session,
+                wallet_id=wallet_id,
+                permit_id=permit_id,
+                intent_id=intent_id,
+            )
+            if (
+                prior_intent is not None
+                and prior_intent.idempotency_record_id != idem_begin.record_id
+            ):
+                prior_permit = await intent_session.get(PermitModel, permit_id)
+                if prior_permit is not None:
+                    try:
+                        classified = await classify_intent_binding(
+                            intent_session,
+                            prior=prior_intent,
+                            request_hash=idem_begin.request_hash,
+                            permit=prior_permit,
+                        )
+                    except IntentIdCrossKeyReplay as replay_exc:
+                        adopted = IdempotencyReplay(
+                            response_reference=replay_exc.response_reference,
+                            response_json=replay_exc.response_json,
+                            status_code=replay_exc.status_code,
+                        )
+                        try:
+                            await _assert_governed_replay_access(
+                                permit_id=permit_id,
+                                wallet_id=wallet_id,
+                                tool_name=tool_name,
+                                key_id=auth.key_id,
+                                replay=adopted,
+                            )
+                            await _assert_replay_iga_access(
+                                auth=auth, tool_name=tool_name
+                            )
+                        except ToolPermissionDenied:
+                            abandoned = await idem.abandon(
+                                wallet_id=wallet_id,
+                                endpoint=idempotency_endpoint,
+                                idempotency_key=idempotency_key or "",
+                                expected_record_id=idem_begin.record_id,
+                            )
+                            if owned_record is not None:
+                                owned_record.pop("record_id", None)
+                            if not abandoned:
+                                pass
+                            raise
+                        await idem.complete(
+                            wallet_id=wallet_id,
+                            endpoint=idempotency_endpoint,
+                            idempotency_key=idempotency_key or "",
+                            response_reference=replay_exc.response_reference,
+                            response_json=replay_exc.response_json,
+                            status_code=replay_exc.status_code,
+                            expected_record_id=idem_begin.record_id,
+                        )
+                        if owned_record is not None:
+                            owned_record.pop("record_id", None)
+                        await _raise_replayed_error(adopted)
+                        return replay_exc.response_json
+                    except IdempotencyInProgressError:
+                        # Prior intent still flying. Do not leave this new key
+                        # claimed; abandon so a later retry can adopt once
+                        # the prior finishes.
+                        abandoned = await idem.abandon(
+                            wallet_id=wallet_id,
+                            endpoint=idempotency_endpoint,
+                            idempotency_key=idempotency_key or "",
+                            expected_record_id=idem_begin.record_id,
+                        )
+                        if owned_record is not None:
+                            owned_record.pop("record_id", None)
+                        if not abandoned:
+                            pass
+                        raise
+                    if classified is not None:
+                        denial_validation, _ = classified
+                        reason = (
+                            denial_validation.reason or INTENT_ID_REUSED_REASON_CODE
+                        )
+                        audit_event = await _audit_mcp_invocation(
+                            effects_committed=False,
+                            decision=decision,
+                            endpoint=endpoint,
+                            transport=transport,
+                            ok=False,
+                            error=reason,
+                            extra_metadata={
+                                "permit_id": permit_id,
+                                "idempotency_key": idempotency_key,
+                                "request_hash": effective_request_hash,
+                            },
+                        )
+                        # Local name: do not bind receipt_payload here. The
+                        # first assignment in this function would pin mypy to
+                        # dict[str, Any] and break later receipt_payload = None
+                        # branches that already exist below.
+                        intent_denial_receipt = await _finalize_governed_denial(
+                            unaccepted_action_owner_id=idem_begin.record_id,
+                            idem=idem,
+                            effects_committed=False,
+                            approval_consumed=False,
+                            permit_model=prior_permit,
+                            wallet_id=wallet_id,
+                            key_id=auth.key_id,
+                            endpoint=idempotency_endpoint,
+                            idempotency_key=idempotency_key,
+                            tool_name=tool_name,
+                            request_payload=effective_request_payload,
+                            arguments=arguments,
+                            registered_cost=registered_cost,
+                            audit_event_id=audit_event.event_id,
+                            reason=reason,
+                            reason_code=reason,
+                            outcome="denied",
+                            status_code=403,
+                            response_extra_data={"details": denial_validation.details},
+                        )
+                        raise ToolPermissionDenied(
+                            reason,
+                            receipt=intent_denial_receipt,
+                            details=denial_validation.details,
+                        )
 
     permit_model = None
     if governed_call:
@@ -3000,7 +3227,82 @@ async def _execute_registered_tool_inner(
                     request_hash=idem_begin.request_hash,
                     credits_authorized=registered_cost,
                     arguments=arguments,
+                    intent_id=intent_id,
                 )
+            except IntentIdCrossKeyReplay as replay_exc:
+                # Same intent under a new key already finished: return the
+                # prior receipt without a second debit or dispatch, and bind
+                # that outcome to this key so retries of the new key also
+                # replay. Receipt retrieval must not keep the IGA use spent
+                # for an invocation that did not dispatch.
+                await _release_iga_use(
+                    iga_granted_use,
+                    tool_name,
+                    reason="intent_id_cross_key_replay",
+                )
+                adopted = IdempotencyReplay(
+                    response_reference=replay_exc.response_reference,
+                    response_json=replay_exc.response_json,
+                    status_code=replay_exc.status_code,
+                )
+                try:
+                    await _assert_governed_replay_access(
+                        permit_id=permit_id,
+                        wallet_id=wallet_id,
+                        tool_name=tool_name,
+                        key_id=auth.key_id,
+                        replay=adopted,
+                    )
+                    await _assert_replay_iga_access(auth=auth, tool_name=tool_name)
+                except ToolPermissionDenied:
+                    abandoned = await idem.abandon(
+                        wallet_id=wallet_id,
+                        endpoint=idempotency_endpoint,
+                        idempotency_key=idempotency_key or "",
+                        expected_record_id=idem_begin.record_id,
+                    )
+                    if owned_record is not None:
+                        owned_record.pop("record_id", None)
+                    if not abandoned:
+                        pass
+                    raise
+                await idem.complete(
+                    wallet_id=wallet_id,
+                    endpoint=idempotency_endpoint,
+                    idempotency_key=idempotency_key or "",
+                    response_reference=replay_exc.response_reference,
+                    response_json=replay_exc.response_json,
+                    status_code=replay_exc.status_code,
+                    expected_record_id=idem_begin.record_id,
+                )
+                if owned_record is not None:
+                    owned_record.pop("record_id", None)
+                await _raise_replayed_error(adopted)
+                return replay_exc.response_json
+            except IdempotencyInProgressError:
+                # Cross-key intent still flying (or prepare contention that
+                # surfaces as in-progress). Do not mint a terminal
+                # upstream_prepare_failed against this new key. Hand the IGA
+                # use back and abandon the claim so a later retry can adopt
+                # the prior outcome once it finishes.
+                await _release_iga_use(
+                    iga_granted_use,
+                    tool_name,
+                    reason="idempotency_in_progress",
+                )
+                abandoned = await idem.abandon(
+                    wallet_id=wallet_id,
+                    endpoint=idempotency_endpoint,
+                    idempotency_key=idempotency_key or "",
+                    expected_record_id=idem_begin.record_id,
+                )
+                if owned_record is not None:
+                    owned_record.pop("record_id", None)
+                if not abandoned:
+                    # Another owner may have claimed the row; still answer
+                    # retryable in-progress rather than a prepare failure.
+                    pass
+                raise
             except DispatchPrepareCommitUncertainError:
                 # A durable attempt may already exist or have advanced. Only
                 # its owner/reconciler may classify it; this activation must
@@ -5575,7 +5877,9 @@ def _value_error_jsonrpc_code(message: str) -> int | None:
     """
     if message in {"Missing tool name", "Missing wallet_id in mcpContext"}:
         return -32602
-    if message.startswith(("Invalid params", "invalid_idempotency_key")):
+    if message.startswith(
+        ("Invalid params", "invalid_idempotency_key", "invalid_intent_id")
+    ):
         return -32602
     if message.startswith("Tool not found"):
         return -32001
@@ -5932,6 +6236,8 @@ _INVOKE_PUBLIC_REASONS: frozenset[str] = frozenset(
         "quote_already_consumed",
         "jev_risk_review_required",
         "duplicate_request_new_key",
+        "intent_id_reused",
+        "invalid_intent_id",
         "action_permit_required",
         "action_quote_unsupported",
         "action_tool_binding_required",
@@ -6121,6 +6427,7 @@ async def _invoke_tool_response(
             permit_id=None,
             quote_id=None,
             idempotency_key=None,
+            intent_id=None,
         )
 
     wallet_id = mcp_context.wallet_id or auth.wallet_id
@@ -6157,6 +6464,7 @@ async def _invoke_tool_response(
             "permit_id": mcp_context.permit_id,
             "quote_id": mcp_context.quote_id,
             "idempotency_key": mcp_context.idempotency_key,
+            "intent_id": mcp_context.intent_id,
         },
     }
     try:
@@ -6275,6 +6583,13 @@ async def _invoke_tool_response(
             isError=True,
         )
     except ToolArgumentsInvalid as exc:
+        rid = _mcp_request_id(http_request)
+        raise HTTPException(
+            status_code=400,
+            detail={"message": _invoke_log_error(exc, rid), **exc.as_error_data()},
+            headers={"X-Request-ID": rid},
+        ) from exc
+    except InvalidIntentIdError as exc:
         rid = _mcp_request_id(http_request)
         raise HTTPException(
             status_code=400,

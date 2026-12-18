@@ -43,6 +43,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from b2a_sdk.models import InvocationResult, PermitRequest, Receipt
+from filelock import FileLock
 
 from .client import B2AClient
 
@@ -266,19 +267,20 @@ class InMemoryOperationKeyStore:
 
 
 class JsonFileOperationKeyStore:
-    """One JSON file, rewritten atomically on every put.
-
-    Enough for a single agent process that may crash and resume. Multi-process
-    deployments should back the protocol with their own database.
-    """
+    """Serialize local writers and atomically replace the JSON snapshot."""
 
     def __init__(self, path: str | os.PathLike[str]) -> None:
         self._path = Path(path)
 
+    def _write_lock(self) -> FileLock:
+        # Lock a stable sibling. The data file itself changes inode on replace.
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        return FileLock(f"{self._path}.lock", timeout=10, fallback_to_soft=False)
+
     def _load(self) -> dict[str, dict[str, Any]]:
         if not self._path.exists():
             return {"operations": {}, "permits": {}}
-        data = json.loads(self._path.read_text(encoding="utf-8") or "{}")
+        data = json.loads(self._path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise TypeError(f"{self._path}: operation key store must be a JSON object")
         data.setdefault("operations", {})
@@ -286,7 +288,6 @@ class JsonFileOperationKeyStore:
         return data
 
     def _save(self, data: dict[str, dict[str, Any]]) -> None:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=self._path.parent, prefix=self._path.name, suffix=".tmp")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -306,18 +307,36 @@ class JsonFileOperationKeyStore:
         return OperationRecord.from_dict(raw) if raw else None
 
     def put_operation(self, record: OperationRecord) -> None:
-        data = self._load()
-        data["operations"][record.tool_call_id] = record.to_dict()
-        self._save(data)
+        self._put("operations", record.tool_call_id, record.to_dict())
 
     def get_permit(self, permit_idempotency_key: str) -> PermitRecord | None:
         raw = self._load()["permits"].get(permit_idempotency_key)
         return PermitRecord.from_dict(raw) if raw else None
 
     def put_permit(self, record: PermitRecord) -> None:
-        data = self._load()
-        data["permits"][record.permit_idempotency_key] = record.to_dict()
-        self._save(data)
+        self._put("permits", record.permit_idempotency_key, record.to_dict())
+
+    def _put(self, section: str, key: str, snapshot: dict[str, Any]) -> None:
+        with self._write_lock():
+            data = self._load()
+            if key in data[section]:
+                # Only provider-assigned IDs can advance after the first write.
+                # A stale writer cannot erase them or replace the original request.
+                previous = data[section][key]
+                if not isinstance(previous, dict):
+                    raise TypeError(f"{self._path}: stored record must be a JSON object")
+                for field, value in snapshot.items():
+                    saved = previous.get(field)
+                    if field in {"permit_id", "receipt_id"}:
+                        if saved is None:
+                            continue
+                        if value is None:
+                            snapshot[field] = saved
+                            continue
+                    if saved != value:
+                        raise ValueError("snapshot changed concurrently; retry from the store")
+            data[section][key] = snapshot
+            self._save(data)
 
 
 # ── Results ──────────────────────────────────────────────────────────────────

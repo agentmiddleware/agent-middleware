@@ -4,6 +4,14 @@ This repository starts with a fresh history. Releases are listed here once tagge
 
 ## [Unreleased]
 
+- Audit: `wallet_access_denied` events are appended to the authenticated
+  caller's audit chain, or to the gateway stream when the caller has no
+  wallet. The wallet named in the request is stored only as
+  `requested_wallet_id`. `permit_required` stores `idempotency_key_hmac`
+  (HMAC-SHA256 with the API-key pepper, domain label
+  `amw-audit-idempotency-key-v1`; SHA-256 of that same message only when no
+  pepper is available) instead of the raw idempotency key. Existing rows are
+  not rewritten.
 - Gateway: arguments to a local tool are checked against its advertised
   `inputSchema` before any reservation or debit. Arguments that do not match
   now answer JSON-RPC `-32602` (REST `400`) with `invalid_arguments` and a
@@ -93,11 +101,17 @@ This repository starts with a fresh history. Releases are listed here once tagge
   read its audit events. The upstream refund failure is logged too. Docs now
   state that `error.data.upstream_result` is sent by `POST /mcp` and
   `POST /mcp/messages` and omitted by the REST invoke route.
-- Tool registry (Preview): operators can declare `honors_idempotency_key` and
-  `status_endpoint` via `register_local` / `register_upstream`.
-  `honors_idempotency_key` is metadata only for now and does not change
-  dispatch, keying, or receipt ID behavior. A declared `status_endpoint`
-  with no registered lookup is inert.
+- Tool registry / receipts (Preview, SEL-863): operators can declare
+  `honors_idempotency_key` and `status_endpoint` via `register_local` /
+  `register_upstream`. The gateway snapshots the declaration onto each
+  upstream dispatch attempt at prepare time and, when known, signs additive
+  receipt fields `upstream_honors_idempotency_key` and
+  `upstream_status_check_supported` (omitted when unknown; never invents
+  True). When `honors_idempotency_key` is `False`, soft global duplicate-guard
+  modes (`off` / `log`) escalate to `enforce` for that tool only. When
+  `status_endpoint` is declared and a status lookup is registered for the
+  origin, reconciliation prefers that lookup; the declaration alone stays
+  non-magical. Migration 063 adds the columns.
 - Receipts: additive signed fields `permit_digest`, `approval_digest`,
   `counterparty`, `sequence` (per-permit, from 0 when a caller opts in; left
   unset otherwise), and `prev_receipt_digest` (omitted at sequence 0). Digests

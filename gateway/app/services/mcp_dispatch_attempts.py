@@ -48,6 +48,7 @@ from app.services.intents import (
     reserve_intent,
     transition_intent,
 )
+from app.services.outcome_metrics import dispatch_state_counts, outcome_counts
 from app.services.permits import (
     PermitService,
     PermitValidation,
@@ -221,6 +222,22 @@ _DISPATCH_RECONCILIATION_IDLE_SECONDS = max(
 )
 
 
+def snapshot_tool_contract(public_tool_id: str) -> tuple[bool | None, str | None]:
+    """Return the operator-declared contract for ``public_tool_id`` at prepare.
+
+    Unknown tools and undeclared fields yield ``(None, None)``. Never invents
+    ``True`` for ``honors_idempotency_key``.
+    """
+    # Late import: service_registry imports action_permits which can import
+    # dispatch helpers during package init.
+    from app.services.service_registry import get_service_registry
+
+    contract = get_service_registry().get_tool_contract(public_tool_id)
+    if contract is None:
+        return None, None
+    return contract.honors_idempotency_key, contract.status_endpoint
+
+
 async def find_blocking_duplicate(
     session: AsyncSession,
     permit: PermitModel,
@@ -333,6 +350,7 @@ class DispatchAttemptMetrics:
     """Payload-free operator metrics for the remote dispatch state machine."""
 
     state_counts: dict[str, int]
+    unresolved_delivery_count: int
     stale_active: int
     unfinalized_terminal: int
     terminal_idempotency_incomplete: int
@@ -733,6 +751,7 @@ class McpDispatchAttemptService:
                     )
                     return existing
 
+                honors_key, status_endpoint = snapshot_tool_contract(public_tool_id)
                 attempt = McpDispatchAttemptModel(
                     attempt_id=f"dsp-{uuid.uuid4().hex[:16]}",
                     idempotency_record_id=idempotency_record_id,
@@ -746,6 +765,8 @@ class McpDispatchAttemptService:
                     request_hash=request_hash,
                     credits_authorized=credits_authorized,
                     state=DISPATCH_PREPARED,
+                    honors_idempotency_key=honors_key,
+                    status_endpoint=status_endpoint,
                 )
                 session.add(attempt)
                 try:
@@ -995,9 +1016,11 @@ class McpDispatchAttemptService:
                     # same (permit_id, public_tool_id, request_hash) under the permit
                     # lock. Same-key replay already returned above. The effective
                     # mode selects unresolved attempts or all relevant attempts.
+                    honors_key, status_endpoint = snapshot_tool_contract(public_tool_id)
                     settings = get_settings()
                     duplicate_mode = effective_duplicate_guard_mode(
                         settings.MCP_UPSTREAM_DUPLICATE_GUARD,
+                        honors_key,
                         read_only=governed_tool_is_read_only(public_tool_id),
                         overrides_raw=settings.MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES,
                         tool_name=public_tool_id,
@@ -1112,6 +1135,8 @@ class McpDispatchAttemptService:
                         credits_authorized=credits_authorized,
                         state=DISPATCH_PREPARED,
                         call_slot_reserved=call_slot_reserved,
+                        honors_idempotency_key=honors_key,
+                        status_endpoint=status_endpoint,
                     )
                     try:
                         check_binding(
@@ -2509,14 +2534,7 @@ class McpDispatchAttemptService:
         terminal_cutoff = utc_now() - timedelta(seconds=terminal_idle)
         factory = get_session_factory()
         async with factory() as session:
-            state_rows = (
-                await session.execute(
-                    select(
-                        cast(Any, McpDispatchAttemptModel.state),
-                        func.count(),
-                    ).group_by(cast(Any, McpDispatchAttemptModel.state))
-                )
-            ).all()
+            state_rows = (await outcome_counts(session, dispatch_state_counts)).all()
             stale_active = await session.scalar(
                 select(func.count())
                 .select_from(McpDispatchAttemptModel)
@@ -2598,7 +2616,10 @@ class McpDispatchAttemptService:
                 )
             )
         return DispatchAttemptMetrics(
-            state_counts={str(state): int(count) for state, count in state_rows},
+            state_counts={str(state): int(count) for state, count, _ in state_rows},
+            unresolved_delivery_count=sum(
+                unresolved for _, _, unresolved in state_rows
+            ),
             stale_active=int(stale_active or 0),
             unfinalized_terminal=int(unfinalized_terminal or 0),
             terminal_idempotency_incomplete=int(terminal_idempotency_incomplete or 0),

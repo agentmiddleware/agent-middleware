@@ -3,6 +3,12 @@
 A repository relative target such as ``../../gateway/docs/README.md`` resolves on
 GitHub but not on pypi.org (issue 396). Links must be absolute URLs or in page
 anchors.
+
+The scan is a heuristic and not a Markdown parser. It can fail on text that pypi.org
+does not render as a link, for example code in backticks, an indented code block or a
+commented out link. It can also miss a link, for example one behind a code fence that
+opens on a list marker line. Rendering the README with readme_renderer, which pypi.org
+uses, and reading the links from the result would be exact.
 """
 
 import re
@@ -10,7 +16,12 @@ from pathlib import Path
 
 README = Path(__file__).resolve().parents[1] / "README.md"
 
-_INLINE_LINK = re.compile(r"!?\[[^\]]*\]\(\s*<?([^)\s>]+)")
+# Every inline link or image writes its destination straight after "](", so a linked
+# image such as [![alt](image)](target) yields both destinations. Each destination is
+# read in a lookahead, so one with a missing closing parenthesis cannot swallow the
+# next. The read stops after 300 characters, which is enough to judge a destination
+# and keeps the scan linear.
+_INLINE_LINK = re.compile(r"\]\((?=\s*<?([^)\s>]{1,300}))")
 # A reference definition may carry a title. The title may sit on the next line or span
 # several lines, but it cannot contain a blank line.
 _TITLE_LINE = r"(?:[^\n]|\n(?!\s*\n))"
@@ -21,6 +32,10 @@ _REFERENCE_LINK = re.compile(
 )
 # HTML allows spaces around the equals sign and any case in the attribute name.
 _HTML_TARGET = re.compile(r"""\b(?:href|src)\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
+# HTML also allows a value with no quotes. It is read only inside a tag, because an
+# address may carry a query such as ?src=readme. This is a second pattern and not a
+# branch of the first, so that it cannot step over a quoted value in the same tag.
+_HTML_BARE_TARGET = re.compile(r"""<[a-z][^<>]*?\s(?:href|src)\s*=\s*([^\s"'<>]+)""", re.IGNORECASE)
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _ALLOWED_PREFIXES = ("https://", "http://", "mailto:", "#")
 
@@ -49,7 +64,10 @@ def _prose_without_code_fences(text: str) -> str:
 def _targets_in(text: str) -> list[str]:
     prose = _prose_without_code_fences(text)
     return (
-        _INLINE_LINK.findall(prose) + _REFERENCE_LINK.findall(prose) + _HTML_TARGET.findall(prose)
+        _INLINE_LINK.findall(prose)
+        + _REFERENCE_LINK.findall(prose)
+        + _HTML_TARGET.findall(prose)
+        + _HTML_BARE_TARGET.findall(prose)
     )
 
 
@@ -113,3 +131,28 @@ def test_link_scan_flags_html_targets_with_spacing_and_any_case():
     assert _relative('<a HREF="docs/x.md">x</a>') == ["docs/x.md"]
     assert _relative("<img SRC = 'img/x.png'>") == ["img/x.png"]
     assert _relative('<a href="https://example.com/x">x</a>') == []
+
+
+def test_link_scan_flags_html_targets_without_quotes():
+    assert _relative("<a href=docs/guide.md>guide</a>") == ["docs/guide.md"]
+    assert _relative("<img src=img/x.png>") == ["img/x.png"]
+    assert _relative('<img alt="logo" src=img/x.png>') == ["img/x.png"]
+    assert _relative("<a href=https://example.com/x>x</a>") == []
+
+
+def test_link_scan_reads_a_value_without_quotes_only_inside_a_tag():
+    assert _relative("[docs](https://example.com/page?src=readme)") == []
+    assert _relative("![badge](https://example.com/b.svg?href=x&src=y)") == []
+    # A quoted value is still read when later text in the tag looks like a bare one.
+    tag = '<a href="docs/guide.md" title="set src=https://example.com/x">z</a>'
+    assert _relative(tag) == ["docs/guide.md"]
+
+
+def test_link_scan_flags_both_targets_of_a_linked_image():
+    assert _relative("[![build](https://example.com/b.svg)](docs/status.md)") == ["docs/status.md"]
+    assert _relative("[![logo](img/logo.png)](https://example.com)") == ["img/logo.png"]
+    assert _relative("[![build](https://example.com/b.svg)](https://example.com)") == []
+
+
+def test_link_scan_judges_each_inline_destination_on_its_own():
+    assert _relative("[Install](#install[Usage](docs/usage.md)") == ["docs/usage.md"]

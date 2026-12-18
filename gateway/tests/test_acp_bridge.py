@@ -3,7 +3,7 @@
 Covers the governed checkout loop end-to-end (permit v2 bounds, receipt,
 audit-chain binding), intent-id idempotency (no double charge), the
 client-total exact-equality gate, negative/malformed-input paths, tenant
-isolation, SPT mid-flow failure atomicity (budget released, no receipt), the
+isolation, durable SPT dispatch claims, cancellation and recovery, the
 never-persist-the-token invariant, and a median-latency acceptance bound.
 
 The module stem is in tests/conftest.py's DORMANT_SURFACE_TEST_MODULES, so the
@@ -12,6 +12,7 @@ billing expansion routes are mounted automatically for these tests.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import statistics
@@ -23,6 +24,7 @@ from typing import Any
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from app.core.config import get_settings
 from app.main import app
 from app.schemas.acp import ACPCheckoutRequest
 from app.services.acp_bridge import (
@@ -32,7 +34,12 @@ from app.services.acp_bridge import (
     translate_to_permit_bounds,
 )
 from app.services.audit_log import list_audit_events
-from app.services.idempotency import IdempotencyService, get_idempotency_service
+from app.services.idempotency import (
+    ACP_LOST_SETTLEMENT_ENDPOINT,
+    ACP_PREPARING,
+    IdempotencyService,
+    get_idempotency_service,
+)
 from app.services.permits import get_permit_service
 from app.services.receipts import get_receipt_service
 from app.services.signing_keys import sha256_hex
@@ -42,6 +49,14 @@ from tests.test_trust_helpers import provision_agent_wallet
 # A recognizable sentinel: every leak assertion scans persisted artifacts for
 # this exact string.
 SPT_TOKEN = "spt_test_secret_token_do_not_leak"
+
+
+@pytest.fixture(autouse=True)
+def _configured_stub_payments(monkeypatch):
+    # All payment calls in this module are stubbed. Exercise the same
+    # configuration gate as a worker initialized with a Stripe key.
+    monkeypatch.setattr(get_settings(), "STRIPE_SECRET_KEY", "offline-acp")
+    monkeypatch.setattr("app.services.stripe_integration.stripe.api_key", "offline-acp")
 
 
 @pytest.fixture
@@ -68,6 +83,7 @@ def spt_stub(monkeypatch):
         return {
             "payment_intent_id": f"pi_acp_{len(calls)}",
             "status": "succeeded",
+            "amount_received": amount_minor,
             "amount": amount_minor,
             "currency": currency,
         }
@@ -287,10 +303,11 @@ async def test_acp_checkout_reads_each_wallet_pair_and_receipt_permit_once(
     pre_charge_permit_reads = 0
     settled_permit_reads = 0
     post_charge_owner_reads = 0
+    guard_deletes = 0
 
     def observe(conn, cursor, statement, parameters, context, executemany):
         nonlocal wallet_reads, pre_charge_permit_reads
-        nonlocal settled_permit_reads, post_charge_owner_reads
+        nonlocal settled_permit_reads, post_charge_owner_reads, guard_deletes
         sql = " ".join(statement.lower().split())
         if " from wallets " in sql:
             wallet_reads += 1
@@ -299,7 +316,13 @@ async def test_acp_checkout_reads_each_wallet_pair_and_receipt_permit_once(
         if spt_stub and " from permits " in sql:
             settled_permit_reads += 1
         if spt_stub and " from idempotency_records " in sql:
-            post_charge_owner_reads += 1
+            if (
+                sql.startswith("delete from idempotency_records ")
+                and "select " not in sql
+            ):
+                guard_deletes += 1
+            else:
+                post_charge_owner_reads += 1
 
     sql_event.listen(engine, "before_cursor_execute", observe)
     try:
@@ -322,6 +345,7 @@ async def test_acp_checkout_reads_each_wallet_pair_and_receipt_permit_once(
     assert settled_permit_reads == 1
     # Charge and replay writes use the row id obtained before settlement.
     assert post_charge_owner_reads == 0
+    assert guard_deletes == 1
     receipt = await get_receipt_service().get_receipt(response.receipt_id)
     assert receipt is not None and receipt.permit_digest is not None
     assert receipt.permit_digest == await permit_digest_for_permit_id(
@@ -330,8 +354,280 @@ async def test_acp_checkout_reads_each_wallet_pair_and_receipt_permit_once(
 
 
 @pytest.mark.anyio
+async def test_acp_mint_rechecks_the_signer_in_the_funding_transaction(
+    spt_stub, crash_recovery_ctx
+):
+    from sqlalchemy import event as sql_event
+
+    from app.db.database import get_engine
+    from app.services.signing_keys import SigningKeyError, get_signing_key_service
+
+    adapter = crash_recovery_ctx["adapter"]
+    kwargs = crash_recovery_ctx["kwargs"]
+    signer = get_signing_key_service()
+    key = await signer.ensure_active_key()
+    engine = get_engine().sync_engine
+    transactions = []
+
+    def observe(conn, cursor, statement, parameters, context, executemany):
+        sql = " ".join(statement.lower().split())
+        if (
+            " from wallets " in sql
+            and "wallets.balance" in sql
+            or " from signing_keys " in sql
+            or sql.startswith("insert into permits ")
+        ):
+            transactions.append(conn.get_transaction())
+
+    sql_event.listen(engine, "before_cursor_execute", observe)
+    try:
+        result = await adapter.execute_checkout(
+            ACPCheckoutRequest(**checkout_body("intent-active-key")), **kwargs
+        )
+    finally:
+        sql_event.remove(engine, "before_cursor_execute", observe)
+    assert result.status == "settled"
+    assert transactions[0] is not None
+    assert transactions[0] is transactions[1] is transactions[2]
+
+    # A second checkout must resolve the current registry state again.
+    await signer.retire_key_metadata(key.key_id)
+    with pytest.raises(SigningKeyError, match="signing_key_retired"):
+        await adapter.execute_checkout(
+            ACPCheckoutRequest(**checkout_body("intent-retired-key")), **kwargs
+        )
+    assert len(spt_stub) == 1
+    assert (
+        await get_permit_service().list_permits(wallet_id=kwargs["agent_wallet_id"])
+    )[1] == 1
+
+
+@pytest.fixture
+async def racing_preparer(monkeypatch):
+    """Pause a real begin after its empty lookup, before its insert commits."""
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    commit = AsyncSession.commit
+    looked_up = asyncio.Event()
+    resume = asyncio.Event()
+    task = None
+
+    async def pause_first(session):
+        if not looked_up.is_set():
+            looked_up.set()
+            await resume.wait()
+        await commit(session)
+
+    async def start(**fields):
+        nonlocal task
+        with monkeypatch.context() as patch:
+            patch.setattr(AsyncSession, "commit", pause_first)
+            task = asyncio.create_task(
+                get_idempotency_service().begin_with_record(**fields)
+            )
+            await asyncio.wait_for(looked_up.wait(), timeout=5)
+
+        async def finish():
+            resume.set()
+            return await task
+
+        return finish
+
+    try:
+        yield start
+    finally:
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("failure", ["settled", "timeout", "post_checkpoint"])
+async def test_acp_dispatch_survives_deleted_owner_before_settlement(
+    spt_stub, monkeypatch, crash_recovery_ctx, failure
+):
+    """An out-of-band deletion cannot authorize a new provider call."""
+    from app.db.database import get_session_factory
+
+    kwargs = crash_recovery_ctx["kwargs"]
+    adapter = crash_recovery_ctx["adapter"]
+    request = ACPCheckoutRequest(**checkout_body("intent-missing-live"))
+    coords = dict(
+        wallet_id=kwargs["agent_wallet_id"],
+        endpoint=ACP_CHECKOUT_ENDPOINT,
+        idempotency_key=request.intent_id,
+    )
+    service = get_idempotency_service()
+    charge = StripeIntegration.charge_shared_payment_token
+    mark = service.mark_charged
+    reached = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def slow_charge(self, **fields):
+        result = await charge(self, **fields)
+        if failure != "post_checkpoint" and not reached.is_set():
+            reached.set()
+            await resume.wait()
+            if failure == "timeout":
+                raise TimeoutError("response lost")
+        return result
+
+    async def slow_mark(**fields):
+        await mark(**fields)
+        if failure == "post_checkpoint" and not reached.is_set():
+            reached.set()
+            await resume.wait()
+            raise RuntimeError("checkpoint acknowledgement lost")
+
+    monkeypatch.setattr(StripeIntegration, "charge_shared_payment_token", slow_charge)
+    monkeypatch.setattr(service, "mark_charged", slow_mark)
+    task = asyncio.create_task(adapter.execute_checkout(request, **kwargs))
+    try:
+        await asyncio.wait_for(reached.wait(), timeout=5)
+        original = await service.get_record(**coords)
+        internal = coords | {"endpoint": ACP_LOST_SETTLEMENT_ENDPOINT}
+        before = await service.get_record(**internal)
+        assert await service.reconcile_stuck_records(idle_seconds=0) == (0, 1)
+        async with get_session_factory()() as session:
+            await session.delete(original)
+            await session.commit()
+        # Retry while the first provider call or its acknowledgement is pending.
+        result = (
+            await asyncio.gather(
+                adapter.execute_checkout(request, **kwargs), return_exceptions=True
+            )
+        )[0]
+    finally:
+        resume.set()
+        outcome = (await asyncio.gather(task, return_exceptions=True))[0]
+    assert len(spt_stub) == 1
+    assert before is not None
+    assert before.record_id == f"lost-{original.record_id}"
+    assert before.request_hash == original.request_hash
+    assert before.response_reference == original.response_reference
+    assert before.ledger_entry_id == (
+        "pi_acp_1" if failure == "post_checkpoint" else None
+    )
+    assert (
+        isinstance(result, ACPBridgeError) and result.reason == "acp_intent_in_progress"
+    )
+    assert (
+        isinstance(outcome, ACPBridgeError)
+        and outcome.reason == "acp_intent_in_progress"
+    )
+    assert await service.get_record(**coords) is None
+    claim = await service.get_record(**internal)
+    assert claim.record_id == before.record_id
+    assert claim.request_hash == original.request_hash
+    assert claim.response_reference == original.response_reference
+    assert claim.ledger_entry_id == (None if failure == "timeout" else "pi_acp_1")
+    assert not await service.abandon(**internal, expected_record_id=claim.record_id)
+    assert await service.reconcile_stuck_records(idle_seconds=0) == (0, 1)
+    for body in (
+        checkout_body(request.intent_id),
+        checkout_body(request.intent_id, merchant_domain="other.example.com"),
+    ):
+        with pytest.raises(ACPBridgeError, match="acp_intent_in_progress"):
+            await adapter.execute_checkout(ACPCheckoutRequest(**body), **kwargs)
+    assert len(spt_stub) == 1
+    assert (await get_receipt_service().list_receipts())[1] == 0
+    permits, count = await get_permit_service().list_permits(
+        wallet_id=kwargs["agent_wallet_id"]
+    )
+    assert count == 1 and permits[0].spent_credits == permits[0].max_credits > 0
+
+
+@pytest.mark.anyio
+async def test_acp_independent_charge_evidence_when_checkpoint_and_audit_fail(
+    spt_stub, monkeypatch, crash_recovery_ctx
+):
+    kwargs = crash_recovery_ctx["kwargs"]
+    adapter = crash_recovery_ctx["adapter"]
+    request = ACPCheckoutRequest(**checkout_body("intent-unrecorded"))
+    service = get_idempotency_service()
+    coords = dict(
+        wallet_id=kwargs["agent_wallet_id"],
+        endpoint=ACP_CHECKOUT_ENDPOINT,
+        idempotency_key=request.intent_id,
+    )
+
+    async def fail(**kwargs):
+        raise RuntimeError("induced storage error")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service, "mark_charged", fail)
+        patch.setattr("app.services.acp_bridge.record_audit_event", fail)
+        with pytest.raises(ACPBridgeError, match="acp_intent_in_progress"):
+            await adapter.execute_checkout(request, **kwargs)
+    original = await service.get_record(**coords)
+    assert original.ledger_entry_id is None
+    evidence = await service.get_record(
+        **(coords | {"endpoint": ACP_LOST_SETTLEMENT_ENDPOINT})
+    )
+    assert evidence is not None and evidence.ledger_entry_id == "pi_acp_1"
+    assert evidence.response_reference == original.response_reference
+    assert SPT_TOKEN not in evidence.model_dump_json()
+    assert await service.reconcile_stuck_records(idle_seconds=0) == (0, 1)
+    await _backdate_intent_record(
+        request.intent_id, wallet_id=kwargs["agent_wallet_id"]
+    )
+    with pytest.raises(ACPBridgeError, match="acp_intent_in_progress"):
+        await adapter.execute_checkout(request, **kwargs)
+    assert len(spt_stub) == 1
+    assert (await get_receipt_service().list_receipts())[1] == 0
+    permits, count = await get_permit_service().list_permits(
+        wallet_id=kwargs["agent_wallet_id"]
+    )
+    assert count == 1 and permits[0].spent_credits == permits[0].max_credits > 0
+
+
+@pytest.mark.anyio
+async def test_acp_dispatch_rollback_leaves_preparer_retryable(
+    spt_stub, monkeypatch, crash_recovery_ctx
+):
+    from app.services.idempotency import IdempotencyInProgressError
+
+    kwargs = crash_recovery_ctx["kwargs"]
+    wallet_id = kwargs["agent_wallet_id"]
+    adapter = crash_recovery_ctx["adapter"]
+    request = ACPCheckoutRequest(**checkout_body("intent-claim-abort"))
+    service = get_idempotency_service()
+    claim = service.claim_acp_dispatch
+    coords = dict(wallet_id=wallet_id, idempotency_key=request.intent_id)
+
+    async def abort_after_claim(session, **fields):
+        await claim(session, **fields)
+        await session.flush()
+        raise IdempotencyInProgressError("induced rollback after dispatch claim")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service, "claim_acp_dispatch", abort_after_claim)
+        with pytest.raises(ACPBridgeError, match="acp_intent_in_progress"):
+            await adapter.execute_checkout(request, **kwargs)
+    assert not spt_stub
+    owner = await service.get_record(**coords, endpoint=ACP_CHECKOUT_ENDPOINT)
+    assert owner.operation_kind == ACP_PREPARING and owner.response_reference is None
+    assert (
+        await service.get_record(**coords, endpoint=ACP_LOST_SETTLEMENT_ENDPOINT)
+        is None
+    )
+    permits, count = await get_permit_service().list_permits(wallet_id=wallet_id)
+    assert count == 1 and permits[0].spent_credits == 0
+
+    await _backdate_intent_record(request.intent_id, wallet_id=wallet_id)
+    settled = await adapter.execute_checkout(request, **kwargs)
+    assert await adapter.execute_checkout(request, **kwargs) == settled
+    assert len(spt_stub) == 1
+    assert (
+        await service.get_record(**coords, endpoint=ACP_LOST_SETTLEMENT_ENDPOINT)
+        is None
+    )
+    assert await service.reconcile_stuck_records(idle_seconds=0) == (0, 0)
+
+
+@pytest.mark.anyio
 async def test_acp_late_checkpoint_cannot_modify_a_replacement_owner(
-    client, spt_stub, clean_database, monkeypatch
+    client, spt_stub, clean_database, monkeypatch, racing_preparer
 ):
     ctx = await provision_agent_wallet(client)
     adapter = get_acp_commerce_adapter()
@@ -345,10 +641,24 @@ async def test_acp_late_checkpoint_cannot_modify_a_replacement_owner(
     charge = StripeIntegration.charge_shared_payment_token
     owners = []
 
+    finish = await racing_preparer(
+        **coords, request_payload={}, operation_kind=ACP_PREPARING
+    )
+
     async def replace_during_charge(self, **kwargs):
         original = await service.get_record(**coords)
-        assert await service.abandon(**coords, expected_record_id=original.record_id)
-        replacement = await service.begin_with_record(**coords, request_payload={})
+        assert not await service.abandon(
+            **coords, expected_record_id=original.record_id
+        )
+        assert not await service.abandon(**coords)
+        # Normal cleanup can no longer remove a dispatched owner. Inject an
+        # out-of-band deletion to exercise the late checkpoint safeguard.
+        from app.db.database import get_session_factory
+
+        async with get_session_factory()() as session:
+            await session.delete(original)
+            await session.commit()
+        replacement = await finish()
         owners.extend([original.record_id, replacement.record_id])
         return await charge(self, **kwargs)
 
@@ -398,6 +708,101 @@ async def test_acp_late_checkpoint_cannot_modify_a_replacement_owner(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("replaced", [False, True])
+async def test_acp_lost_charge_checkpoint_survives_unsigned_audit(
+    spt_stub, monkeypatch, crash_recovery_ctx, replaced, racing_preparer
+):
+    from datetime import timedelta
+    from app.db.database import get_session_factory
+    from app.services import permits as permit_module
+    from app.services.idempotency import IdempotencyInProgressError
+
+    adapter = crash_recovery_ctx["adapter"]
+    kwargs = crash_recovery_ctx["kwargs"]
+    request = ACPCheckoutRequest(**checkout_body("intent-missing-owner"))
+    service = get_idempotency_service()
+    coords = dict(
+        wallet_id=kwargs["agent_wallet_id"],
+        endpoint=ACP_CHECKOUT_ENDPOINT,
+        idempotency_key=request.intent_id,
+    )
+    charge = StripeIntegration.charge_shared_payment_token
+    owners = []
+
+    if replaced:
+        finish = await racing_preparer(
+            **coords,
+            request_payload=adapter._idempotency_payload(request, **kwargs),
+            operation_kind=ACP_PREPARING,
+        )
+
+    async def remove_owner(self, **fields):
+        original = await service.get_record(**coords)
+        owners.append(original)
+        async with get_session_factory()() as session:
+            await session.delete(original)
+            await session.commit()
+        if replaced:
+            await finish()
+        return await charge(self, **fields)
+
+    async def unsigned(**fields):
+        raise RuntimeError("induced audit signing failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(StripeIntegration, "charge_shared_payment_token", remove_owner)
+        patch.setattr("app.services.acp_bridge.record_audit_event", unsigned)
+        with pytest.raises(ACPBridgeError, match="acp_intent_in_progress"):
+            await adapter.execute_checkout(request, **kwargs)
+    assert len(spt_stub) == 1
+    assert await list_audit_events(request_id=f"acp-{request.intent_id}") == []
+
+    if replaced:
+        await _backdate_intent_record(request.intent_id, wallet_id=coords["wallet_id"])
+    replacement = await service.get_record(**coords)
+    with pytest.raises(ACPBridgeError, match="acp_intent_in_progress"):
+        await adapter.execute_checkout(request, **kwargs)
+    assert len(spt_stub) == 1
+    assert await service.get_record(**coords) == replacement
+    assert (await get_receipt_service().list_receipts())[1] == 0
+
+    pending = await service.get_record(
+        **(coords | {"endpoint": ACP_LOST_SETTLEMENT_ENDPOINT})
+    )
+    original = owners[0]
+    assert pending.record_id == f"lost-{original.record_id}"
+    assert pending.request_hash == original.request_hash
+    assert pending.response_reference == original.response_reference
+    assert pending.ledger_entry_id == "pi_acp_1"
+    assert pending.response_json is None and SPT_TOKEN not in pending.model_dump_json()
+    assert await service.reconcile_stuck_records(idle_seconds=0) == (
+        0,
+        1 + int(replaced),
+    )
+    if replaced:
+        # The replacement began before the handoff. Neither an outstanding
+        # dispatch claim nor a stale cleanup can move that owner afterward.
+        assert not await service.abandon(
+            **coords, expected_record_id=replacement.record_id
+        )
+        async with get_session_factory()() as session:
+            with pytest.raises(IdempotencyInProgressError):
+                await service.claim_acp_dispatch(
+                    session,
+                    wallet_id=coords["wallet_id"],
+                    intent_id=request.intent_id,
+                    record_id=replacement.record_id,
+                    permit_id=original.response_reference,
+                )
+        assert await service.get_record(**coords) == replacement
+    after_expiry = permit_module.utc_now() + timedelta(days=2)
+    monkeypatch.setattr(permit_module, "utc_now", lambda: after_expiry)
+    assert await get_permit_service().reconcile_budgets() == 0
+    held = await get_permit_service().get_permit(original.response_reference)
+    assert held.spent_credits == held.max_credits > 0
+
+
+@pytest.mark.anyio
 async def test_acp_rechecks_funding_after_tenant_check(
     client, spt_stub, clean_database, monkeypatch
 ):
@@ -427,6 +832,101 @@ async def test_acp_rechecks_funding_after_tenant_check(
             key_id=ctx["key_id"],
         )
     assert spt_stub == []
+
+
+@pytest.mark.anyio
+async def test_acp_rechecks_funding_after_signer_bootstrap(
+    spt_stub, crash_recovery_ctx, monkeypatch
+):
+    from app.db.database import get_session_factory
+    from app.db.models import WalletModel
+    from app.services.signing_keys import get_signing_key_service
+
+    kwargs = crash_recovery_ctx["kwargs"]
+    wallet_id = kwargs["agent_wallet_id"]
+    signer = get_signing_key_service()
+    lookup = signer.configured_key_for_signing
+    ensure = signer.ensure_active_key
+    bootstrapped = False
+
+    async def first_lookup(*, session, hold_for_mint):
+        assert hold_for_mint
+        monkeypatch.setattr(signer, "configured_key_for_signing", lookup)
+        return None  # Simulate a cold registry on the checkout connection.
+
+    async def spend_during_bootstrap():
+        nonlocal bootstrapped
+        key = await ensure()
+        if not bootstrapped:
+            async with get_session_factory()() as session:
+                subject = await session.get(WalletModel, wallet_id)
+                assert subject.balance > 0
+                subject.balance = Decimal("0")
+                await session.commit()
+            bootstrapped = True
+        return key
+
+    monkeypatch.setattr(signer, "configured_key_for_signing", first_lookup)
+    monkeypatch.setattr(signer, "ensure_active_key", spend_during_bootstrap)
+    with pytest.raises(ACPBridgeError, match="permit_budget_exceeds_wallet_balance"):
+        await crash_recovery_ctx["adapter"].execute_checkout(
+            ACPCheckoutRequest(**checkout_body("intent-bootstrap-spend")), **kwargs
+        )
+    assert bootstrapped
+    assert spt_stub == []
+    assert (await get_permit_service().list_permits(wallet_id=wallet_id))[1] == 0
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("configured", "active"),
+    [
+        ("", ""),
+        (" ", " "),
+        ("offline-acp", None),
+        ("", "offline-acp"),
+        ("offline-acp", "old-offline-acp"),
+        (" offline-acp", " offline-acp"),
+    ],
+)
+async def test_acp_missing_payment_configuration_is_retryable_before_mint(
+    client, spt_stub, clean_database, monkeypatch, configured, active
+):
+    ctx = await provision_agent_wallet(client)
+    wallet_id = ctx["agent_wallet_id"]
+    body = checkout_body("intent-configuration")
+
+    async def post():
+        return await client.post(
+            checkout_url(ctx), json=body, headers=ctx["agent_headers"]
+        )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(get_settings(), "STRIPE_SECRET_KEY", configured)
+        patch.setattr("app.services.stripe_integration.stripe.api_key", active)
+        refused = await post()
+    assert refused.status_code == 503
+    assert refused.json()["detail"]["error"] == "payments_not_configured"
+    assert not spt_stub
+    assert (await get_permit_service().list_permits(wallet_id=wallet_id))[1] == 0
+    for endpoint in (ACP_CHECKOUT_ENDPOINT, ACP_LOST_SETTLEMENT_ENDPOINT):
+        assert (
+            await get_idempotency_service().get_record(
+                wallet_id=wallet_id,
+                endpoint=endpoint,
+                idempotency_key=body["intent_id"],
+            )
+            is None
+        )
+
+    settled = await post()
+    assert settled.status_code == 201
+    # Reading the stored result needs no provider credentials.
+    monkeypatch.setattr(get_settings(), "STRIPE_SECRET_KEY", "")
+    monkeypatch.setattr("app.services.stripe_integration.stripe.api_key", None)
+    replay = await post()
+    assert replay.status_code == 201 and replay.json() == settled.json()
+    assert len(spt_stub) == 1
 
 
 @pytest.mark.anyio
@@ -689,55 +1189,333 @@ async def test_acp_unauthorized_caller_rejected(client, spt_stub, clean_database
 
 
 @pytest.mark.anyio
-async def test_acp_spt_failure_releases_budget_and_persists_no_receipt(
-    client, monkeypatch, clean_database
+@pytest.mark.parametrize(
+    ("initial_status", "omit_received"),
+    [("canceled", False), ("requires_action", False), ("requires_action", True)],
+)
+async def test_acp_cancellation_is_terminal_even_with_a_new_token(
+    client, monkeypatch, clean_database, initial_status, omit_received
 ):
     ctx = await provision_agent_wallet(client)
+    calls = []
+    cancels = []
+    cache = {}
 
-    calls: list[str] = []
-
-    async def _flaky_charge(
-        self, *, spt_token, amount_minor, currency, idempotency_key
-    ):
+    def create(*, idempotency_key, **params):
         calls.append(idempotency_key)
-        if len(calls) == 1:
-            raise RuntimeError("stripe unreachable")
+        # Stripe replays the original create response even if a later
+        # cancellation changed the intent. Changing the token is a conflict.
+        if idempotency_key in cache:
+            original, response = cache[idempotency_key]
+            if original != params:
+                raise RuntimeError("idempotency_error")
+            return response
+        first = not cache
+        response = {
+            "id": f"pi_acp_{len(cache) + 1}",
+            "status": initial_status if first else "succeeded",
+            "amount": params["amount"],
+            "amount_received": 0 if first else params["amount"],
+            "currency": params["currency"],
+        }
+        if first and omit_received:
+            del response["amount_received"]
+        cache[idempotency_key] = (params, response)
+        return response
+
+    def cancel(payment_intent_id, **params):
+        cancels.append(payment_intent_id)
         return {
-            "payment_intent_id": "pi_acp_retry",
-            "status": "succeeded",
-            "amount": amount_minor,
-            "currency": currency,
+            "id": payment_intent_id,
+            "status": "canceled",
+            "amount_received": 0,
+            "amount": 50,
+            "currency": "usd",
         }
 
-    monkeypatch.setattr(StripeIntegration, "charge_shared_payment_token", _flaky_charge)
+    monkeypatch.setattr(
+        "app.services.stripe_integration.stripe.PaymentIntent.create", create
+    )
+    monkeypatch.setattr(
+        "app.services.stripe_integration.stripe.PaymentIntent.cancel", cancel
+    )
+    body = checkout_body("intent-canceled")
 
-    body = checkout_body("intent-fail-1")
-    resp = await client.post(checkout_url(ctx), json=body, headers=ctx["agent_headers"])
-    assert resp.status_code == 400
-    assert resp.json()["detail"]["error"] == "acp_spt_charge_failed"
+    async def post(data):
+        return await client.post(
+            checkout_url(ctx), json=data, headers=ctx["agent_headers"]
+        )
 
-    # Atomicity: the reservation was released on the minted permit and no
-    # receipt was persisted.
-    permits, permits_total = await get_permit_service().list_permits(
+    failed = await post(body)
+    assert failed.status_code == 400
+    assert failed.json()["detail"]["error"] == "acp_spt_charge_failed"
+    assert "new intent_id" in failed.json()["detail"]["message"]
+    assert (
+        await get_idempotency_service().get_record(
+            wallet_id=ctx["agent_wallet_id"],
+            endpoint=ACP_LOST_SETTLEMENT_ENDPOINT,
+            idempotency_key=body["intent_id"],
+        )
+        is None
+    )
+    await _backdate_intent_record(
+        body["intent_id"], wallet_id=ctx["agent_wallet_id"], canceled=True
+    )
+    for token in (SPT_TOKEN, "spt_reissued"):
+        retry = await post({**body, "spt_token": token})
+        assert retry.status_code == 400 and retry.json() == failed.json()
+    # Stripe eventually forgets its cache. Our local terminal result survives.
+    saved = cache.copy()
+    cache.clear()
+    assert (await post(body)).json() == failed.json()
+    cache.update(saved)
+    conflict = await post({**body, "merchant_domain": "other.example.com"})
+    assert conflict.status_code == 409
+    assert conflict.json()["detail"]["error"] == "acp_intent_conflict"
+    assert len(calls) == 1
+    assert cancels == (["pi_acp_1"] if initial_status == "requires_action" else [])
+    permits, count = await get_permit_service().list_permits(
         wallet_id=ctx["agent_wallet_id"]
     )
-    assert permits_total == 1
-    assert permits[0].spent_credits == Decimal("0")
-    _, receipts_total = await get_receipt_service().list_receipts(
+    assert count == 1 and permits[0].spent_credits == Decimal("0")
+    receipts, total = await get_receipt_service().list_receipts(
         wallet_id=ctx["agent_wallet_id"]
     )
-    assert receipts_total == 0
+    assert total == 1
+    valid, _, receipt = await get_receipt_service().verify_receipt(
+        receipts[0].receipt_id
+    )
+    assert valid and receipt is not None
+    owner = await get_idempotency_service().get_record(
+        wallet_id=ctx["agent_wallet_id"],
+        endpoint=ACP_CHECKOUT_ENDPOINT,
+        idempotency_key=body["intent_id"],
+    )
+    assert receipt.idempotency_record_id == owner.record_id
+    assert receipt.permit_id == permits[0].permit_id == owner.response_reference
+    assert receipt.key_id == ctx["key_id"] and receipt.tool == "acp.checkout"
+    assert receipt.outcome == "denied" and receipt.reason_code == "acp_payment_canceled"
+    assert receipt.credits_authorized == permits[0].max_credits
+    assert receipt.credits_charged == 0 and receipt.ledger_entry_id is None
+    assert receipt.request_hash == owner.request_hash
+    response = json.loads(owner.response_json)
+    assert response == {
+        "status": "canceled",
+        "payment_intent_id": "pi_acp_1",
+        "amount_received": 0,
+        "amount": body["client_total"],
+        "currency": body["line_items"][0]["currency"],
+    }
+    assert receipt.response_hash == sha256_hex(response)
+    assert SPT_TOKEN not in receipt.model_dump_json()
+    failures = await list_audit_events(
+        event="acp_checkout_charge_failed", request_id=f"acp-{body['intent_id']}"
+    )
+    assert len(failures) == 1 and failures[0].signature
+    assert receipt.audit_event_id == failures[0].event_id
+    assert await get_idempotency_service().reconcile_stuck_records(
+        idle_seconds=300
+    ) == (0, 0)
 
-    # The failed attempt freed the intent id: a retry settles normally.
-    retry = await client.post(
-        checkout_url(ctx), json=body, headers=ctx["agent_headers"]
+    # A separately authorized purchase uses a different business intent.
+    purchase = await post(
+        {**body, "intent_id": "intent-new", "spt_token": "spt_reissued"}
     )
-    assert retry.status_code == 201, retry.text
-    assert len(calls) == 2
-    _, receipts_total = await get_receipt_service().list_receipts(
-        wallet_id=ctx["agent_wallet_id"]
+    assert purchase.status_code == 201, purchase.text
+    assert len(calls) == 2 and calls[0] != calls[1]
+
+
+@pytest.mark.anyio
+async def test_acp_missing_received_on_create_and_cancel_retains_reference(
+    monkeypatch, crash_recovery_ctx
+):
+    kwargs = crash_recovery_ctx["kwargs"]
+    request = ACPCheckoutRequest(**checkout_body("intent-missing-received"))
+    adapter = crash_recovery_ctx["adapter"]
+    wallet_id = kwargs["agent_wallet_id"]
+    creates = []
+    cancels = []
+
+    def create(**params):
+        creates.append(params["idempotency_key"])
+        return {
+            "id": "pi_acp_pending",
+            "status": "requires_action",
+            "amount": params["amount"],
+            "currency": params["currency"],
+        }
+
+    def cancel(payment_intent_id, **params):
+        cancels.append((payment_intent_id, params["idempotency_key"]))
+        return {
+            "id": payment_intent_id,
+            "status": "canceled",
+            "amount": 50,
+            "currency": "usd",
+        }
+
+    async def fail_audit(**fields):
+        raise RuntimeError("audit unavailable")
+
+    monkeypatch.setattr(
+        "app.services.stripe_integration.stripe.PaymentIntent.create", create
     )
-    assert receipts_total == 1
+    monkeypatch.setattr(
+        "app.services.stripe_integration.stripe.PaymentIntent.cancel", cancel
+    )
+    monkeypatch.setattr("app.services.acp_bridge.record_audit_event", fail_audit)
+    with pytest.raises(ACPBridgeError, match="acp_intent_in_progress"):
+        await adapter.execute_checkout(request, **kwargs)
+    await _backdate_intent_record(request.intent_id, wallet_id=wallet_id)
+    with pytest.raises(ACPBridgeError, match="acp_intent_in_progress"):
+        await adapter.execute_checkout(request, **kwargs)
+    key = f"acp-{request.intent_id}:{wallet_id}"
+    assert creates == [key]
+    assert cancels == [("pi_acp_pending", f"{key}:cancel")]
+    service = get_idempotency_service()
+    guard = await service.get_record(
+        wallet_id=wallet_id,
+        endpoint=ACP_LOST_SETTLEMENT_ENDPOINT,
+        idempotency_key=request.intent_id,
+    )
+    assert guard is not None and guard.ledger_entry_id == "pi_acp_pending"
+    assert SPT_TOKEN not in guard.model_dump_json()
+    assert await service.reconcile_stuck_records(idle_seconds=0) == (0, 1)
+    permits, count = await get_permit_service().list_permits(wallet_id=wallet_id)
+    assert count == 1 and permits[0].spent_credits == permits[0].max_credits > 0
+    assert (await get_receipt_service().list_receipts())[1] == 0
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("fault", ["audit", "receipt", "invalid_signature"])
+async def test_acp_cancellation_requires_signed_evidence_before_budget_release(
+    spt_stub, monkeypatch, crash_recovery_ctx, fault
+):
+    from app.services.signing_keys import SigningKeyError, get_signing_key_service
+
+    kwargs = crash_recovery_ctx["kwargs"]
+    wallet_id = kwargs["agent_wallet_id"]
+    request = ACPCheckoutRequest(**checkout_body("intent-cancel-signing"))
+    adapter = crash_recovery_ctx["adapter"]
+    signer = get_signing_key_service()
+    sign = signer.sign_payload_with_key_id
+    charge = StripeIntegration.charge_shared_payment_token
+    faults = []
+
+    async def canceled(self, **fields):
+        response = await charge(self, **fields)
+        return {**response, "status": "canceled", "amount_received": 0}
+
+    def fault_signing(payload, key_id):
+        is_failure = payload.get("event") == "acp_checkout_charge_failed"
+        is_receipt = payload.get("reason_code") == "acp_payment_canceled"
+        if (fault == "audit" and is_failure) or (fault != "audit" and is_receipt):
+            faults.append(fault)
+            if fault == "invalid_signature":
+                return sign({**payload, "outcome": "success"}, key_id)
+            raise SigningKeyError("induced signing failure")
+        return sign(payload, key_id)
+
+    monkeypatch.setattr(StripeIntegration, "charge_shared_payment_token", canceled)
+    with monkeypatch.context() as patch:
+        patch.setattr(signer, "sign_payload_with_key_id", fault_signing)
+        with pytest.raises(ACPBridgeError, match="acp_intent_in_progress"):
+            await adapter.execute_checkout(request, **kwargs)
+    assert faults == [fault]
+    await _backdate_intent_record(request.intent_id, wallet_id=wallet_id)
+    with pytest.raises(ACPBridgeError, match="acp_intent_in_progress"):
+        await adapter.execute_checkout(request, **kwargs)
+    service = get_idempotency_service()
+    coords = dict(wallet_id=wallet_id, idempotency_key=request.intent_id)
+    owner = await service.get_record(**coords, endpoint=ACP_CHECKOUT_ENDPOINT)
+    marker = await service.get_record(**coords, endpoint=ACP_LOST_SETTLEMENT_ENDPOINT)
+    assert owner.response_json is None
+    assert marker.record_id == f"lost-{owner.record_id}"
+    assert marker.ledger_entry_id == "pi_acp_1"
+    assert marker.response_reference == owner.response_reference
+    permits, count = await get_permit_service().list_permits(wallet_id=wallet_id)
+    assert count == 1 and permits[0].spent_credits == permits[0].max_credits > 0
+    assert (await get_receipt_service().list_receipts())[1] == 0
+    assert await service.reconcile_stuck_records(idle_seconds=0) == (0, 1)
+    assert len(spt_stub) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("fault", ["missing", "altered"])
+async def test_acp_canceled_replay_rechecks_original_signed_evidence(
+    spt_stub, monkeypatch, crash_recovery_ctx, fault
+):
+    from app.db.database import get_session_factory
+    from app.db.models import ReceiptModel
+
+    kwargs = crash_recovery_ctx["kwargs"]
+    request = ACPCheckoutRequest(**checkout_body("intent-cancel-corruption"))
+    adapter = crash_recovery_ctx["adapter"]
+    charge = StripeIntegration.charge_shared_payment_token
+
+    async def canceled(self, **fields):
+        response = await charge(self, **fields)
+        return {**response, "status": "canceled", "amount_received": 0}
+
+    monkeypatch.setattr(StripeIntegration, "charge_shared_payment_token", canceled)
+    with pytest.raises(ACPBridgeError) as confirmed:
+        await adapter.execute_checkout(request, **kwargs)
+    assert confirmed.value.reason == "acp_spt_charge_failed"
+    receipts, count = await get_receipt_service().list_receipts()
+    assert count == 1
+    async with get_session_factory()() as session:
+        evidence = await session.get(ReceiptModel, receipts[0].receipt_id)
+        if fault == "missing":
+            await session.delete(evidence)
+        else:
+            evidence.signature = evidence.signature[::-1]
+        await session.commit()
+    with pytest.raises(ACPBridgeError, match="acp_intent_in_progress"):
+        await adapter.execute_checkout(request, **kwargs)
+    assert len(spt_stub) == 1
+
+
+@pytest.mark.anyio
+async def test_acp_cancel_commit_failure_keeps_owner_and_budget_together(
+    spt_stub, monkeypatch, crash_recovery_ctx
+):
+    kwargs = crash_recovery_ctx["kwargs"]
+    request = ACPCheckoutRequest.model_validate(checkout_body("intent-cancel-db"))
+    adapter = crash_recovery_ctx["adapter"]
+    service = get_idempotency_service()
+    charge = StripeIntegration.charge_shared_payment_token
+
+    async def canceled(self, **fields):
+        response = await charge(self, **fields)
+        return {**response, "status": "canceled", "amount_received": 0}
+
+    cancel = service.complete_acp_cancellation
+
+    async def fail_checkpoint(session, **fields):
+        await cancel(session, **fields)
+        await session.flush()
+        raise RuntimeError("induced failure after permit and marker updates")
+
+    monkeypatch.setattr(StripeIntegration, "charge_shared_payment_token", canceled)
+    monkeypatch.setattr(service, "complete_acp_cancellation", fail_checkpoint)
+    with pytest.raises(ACPBridgeError, match="acp_intent_in_progress"):
+        await adapter.execute_checkout(request, **kwargs)
+    wallet_id = kwargs["agent_wallet_id"]
+    coords = dict(wallet_id=wallet_id, idempotency_key=request.intent_id)
+    owner = await service.get_record(**coords, endpoint=ACP_CHECKOUT_ENDPOINT)
+    marker = await service.get_record(**coords, endpoint=ACP_LOST_SETTLEMENT_ENDPOINT)
+    assert marker is not None
+    assert marker.record_id == f"lost-{owner.record_id}"
+    assert marker.response_reference == owner.response_reference
+    assert (await get_receipt_service().list_receipts())[1] == 0
+    assert await service.reconcile_stuck_records(idle_seconds=0) == (0, 1)
+    await _backdate_intent_record(request.intent_id, wallet_id=wallet_id)
+    with pytest.raises(ACPBridgeError, match="acp_intent_in_progress"):
+        await adapter.execute_checkout(request, **kwargs)
+    assert len(spt_stub) == 1
+    permits, count = await get_permit_service().list_permits(wallet_id=wallet_id)
+    assert count == 1 and permits[0].spent_credits == permits[0].max_credits > 0
+    assert await service.reconcile_stuck_records(idle_seconds=300) == (0, 1)
 
 
 @pytest.mark.anyio
@@ -752,6 +1530,7 @@ async def test_acp_unsettled_stripe_status_is_a_failure(
         return {
             "payment_intent_id": "pi_acp_pending",
             "status": "requires_action",
+            "amount_received": 0,
             "amount": amount_minor,
             "currency": currency,
         }
@@ -765,7 +1544,13 @@ async def test_acp_unsettled_stripe_status_is_a_failure(
                 "idempotency_key": idempotency_key,
             }
         )
-        return {"payment_intent_id": payment_intent_id, "status": "canceled"}
+        return {
+            "payment_intent_id": payment_intent_id,
+            "status": "canceled",
+            "amount_received": 0,
+            "amount": 50,
+            "currency": "usd",
+        }
 
     monkeypatch.setattr(
         StripeIntegration, "charge_shared_payment_token", _pending_charge
@@ -785,15 +1570,14 @@ async def test_acp_unsettled_stripe_status_is_a_failure(
     )
     assert permits_total == 1
     assert permits[0].spent_credits == Decimal("0")
-    _, receipts_total = await get_receipt_service().list_receipts(
+    receipts, receipts_total = await get_receipt_service().list_receipts(
         wallet_id=ctx["agent_wallet_id"]
     )
-    assert receipts_total == 0
+    assert receipts_total == 1
+    assert receipts[0].reason_code == "acp_payment_canceled"
+    assert receipts[0].credits_charged == 0 and receipts[0].ledger_entry_id is None
 
-    # requires_action is a cancelable status: the confirmed-but-not-settled
-    # PaymentIntent must not be left live at Stripe (it could settle later
-    # with no governance record), so the rollback attempts a best-effort
-    # cancel of exactly that intent.
+    # Request cancellation of exactly this intent before it can settle.
     expected_stripe_key = f"acp-intent-pending-1:{ctx['agent_wallet_id']}"
     assert cancels == [
         {
@@ -814,16 +1598,14 @@ async def test_acp_unsettled_stripe_status_is_a_failure(
     assert failures[0].metadata["stripe_payment_intent_id"] == "pi_acp_pending"
     assert failures[0].metadata["stripe_payment_status"] == "requires_action"
     assert failures[0].metadata["payment_intent_cancel"] == "canceled"
+    assert receipts[0].audit_event_id == failures[0].event_id
 
 
 @pytest.mark.anyio
 async def test_acp_processing_stripe_status_fails_without_cancel_attempt(
     client, monkeypatch, clean_database
 ):
-    """A "processing" PaymentIntent is not cancelable per Stripe: the failed
-    checkout must NOT attempt the cancel (which would only add a guaranteed
-    API error) and the rollback evidence must record not_cancelable so the
-    still-live intent stays discoverable."""
+    """Processing can still settle. Keep the original owner and budget."""
     ctx = await provision_agent_wallet(client)
 
     async def _processing_charge(
@@ -840,7 +1622,11 @@ async def test_acp_processing_stripe_status_fails_without_cancel_attempt(
 
     async def _fake_cancel(self, payment_intent_id, idempotency_key=None):
         cancels.append(payment_intent_id)
-        return {"payment_intent_id": payment_intent_id, "status": "canceled"}
+        return {
+            "payment_intent_id": payment_intent_id,
+            "status": "canceled",
+            "amount_received": 0,
+        }
 
     monkeypatch.setattr(
         StripeIntegration, "charge_shared_payment_token", _processing_charge
@@ -852,16 +1638,16 @@ async def test_acp_processing_stripe_status_fails_without_cancel_attempt(
         json=checkout_body("intent-processing-1"),
         headers=ctx["agent_headers"],
     )
-    assert resp.status_code == 400
-    assert resp.json()["detail"]["error"] == "acp_spt_charge_failed"
+    assert resp.status_code == 409
+    assert resp.json()["detail"]["error"] == "acp_intent_in_progress"
     assert cancels == []  # never attempted
 
-    # Budget released, no receipt — same atomicity as every charge failure.
+    # An unfinished payment must retain the reservation.
     permits, permits_total = await get_permit_service().list_permits(
         wallet_id=ctx["agent_wallet_id"]
     )
     assert permits_total == 1
-    assert permits[0].spent_credits == Decimal("0")
+    assert permits[0].spent_credits == permits[0].max_credits > 0
     _, receipts_total = await get_receipt_service().list_receipts(
         wallet_id=ctx["agent_wallet_id"]
     )
@@ -880,14 +1666,17 @@ async def test_acp_ambiguous_charge_failure_leaves_audit_evidence(
     client, monkeypatch, clean_database
 ):
     """A transport-style failure (timeout/connection reset) after the charge
-    was dispatched may hide money Stripe actually captured. The rollback must
-    still append an ok=False audit event carrying the Stripe idempotency key,
+    was dispatched may hide money Stripe actually captured. Preserve the
+    reservation and append an audit event carrying the Stripe idempotency key,
     so an orphaned charge is always discoverable from the audit chain."""
     ctx = await provision_agent_wallet(client)
+
+    calls = []
 
     async def _transport_failure(
         self, *, spt_token, amount_minor, currency, idempotency_key
     ):
+        calls.append(idempotency_key)
         raise RuntimeError("connection reset")
 
     monkeypatch.setattr(
@@ -899,21 +1688,32 @@ async def test_acp_ambiguous_charge_failure_leaves_audit_evidence(
         json=checkout_body("intent-ambiguous-1"),
         headers=ctx["agent_headers"],
     )
-    assert resp.status_code == 400
-    assert resp.json()["detail"]["error"] == "acp_spt_charge_failed"
+    assert resp.status_code == 409
+    assert resp.json()["detail"]["error"] == "acp_intent_in_progress"
+    await _backdate_intent_record(
+        "intent-ambiguous-1", wallet_id=ctx["agent_wallet_id"]
+    )
+    retry = await client.post(
+        checkout_url(ctx),
+        json=checkout_body("intent-ambiguous-1"),
+        headers=ctx["agent_headers"],
+    )
+    assert retry.status_code == 409
+    assert retry.json()["detail"]["error"] == "acp_intent_in_progress"
+    assert len(calls) == 1
 
-    # The reservation was released and no receipt exists...
+    # No receipt exists and the reservation remains held.
     permits, permits_total = await get_permit_service().list_permits(
         wallet_id=ctx["agent_wallet_id"]
     )
     assert permits_total == 1
-    assert permits[0].spent_credits == Decimal("0")
+    assert permits[0].spent_credits == permits[0].max_credits > 0
     _, receipts_total = await get_receipt_service().list_receipts(
         wallet_id=ctx["agent_wallet_id"]
     )
     assert receipts_total == 0
 
-    # ...but the failure is durable evidence, indexed under the SAME request
+    # The failure is durable evidence, indexed under the SAME request
     # key a settlement would use and carrying everything needed to find a
     # possibly-orphaned Stripe charge — never the token.
     events = await list_audit_events(request_id="acp-intent-ambiguous-1")
@@ -937,6 +1737,99 @@ async def test_acp_ambiguous_charge_failure_leaves_audit_evidence(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("source", "audit_down"),
+    [
+        ("missing_received", True),
+        ("secret_response", False),
+        ("malformed_status", False),
+        ("stripe_object", True),
+        ("stripe_object", False),
+        ("stripe_string", False),
+        ("secret", False),
+        ("no_attachment", False),
+    ],
+)
+async def test_acp_unconfirmed_reference_is_only_reconciliation_evidence(
+    monkeypatch, crash_recovery_ctx, caplog, source, audit_down
+):
+    import stripe
+
+    kwargs = crash_recovery_ctx["kwargs"]
+    wallet = kwargs["agent_wallet_id"]
+    adapter = crash_recovery_ctx["adapter"]
+    request = ACPCheckoutRequest(**checkout_body("intent-provider-evidence"))
+    calls = []
+    reference = "pi_acp_unconfirmed"
+    secret = f"{reference}_secret_{SPT_TOKEN}"
+
+    def create(**params):
+        calls.append(params["idempotency_key"])
+        intent = {
+            "id": reference,
+            "object": "payment_intent",
+            "status": "succeeded",
+            "amount": params["amount"],
+            "currency": params["currency"],
+            "client_secret": secret,
+        }
+        if source == "missing_received":
+            return intent
+        if source == "secret_response":
+            return {**intent, "id": secret, "amount_received": params["amount"]}
+        if source == "malformed_status":
+            return {**intent, "status": {"private": SPT_TOKEN}}
+        attachment = {
+            "stripe_object": intent,
+            "stripe_string": reference,
+            "secret": secret,
+        }.get(source)
+        raise stripe.APIError(
+            SPT_TOKEN, json_body={"error": {"payment_intent": attachment}}
+        )
+
+    async def fail_audit(**fields):
+        raise RuntimeError("audit unavailable")
+
+    def unexpected_cancel(*args, **fields):
+        pytest.fail("a reference cannot authorize cancellation")
+
+    monkeypatch.setattr(stripe.PaymentIntent, "create", create)
+    monkeypatch.setattr(stripe.PaymentIntent, "cancel", unexpected_cancel)
+    if audit_down:
+        monkeypatch.setattr("app.services.acp_bridge.record_audit_event", fail_audit)
+    with pytest.raises(ACPBridgeError, match="acp_intent_in_progress"):
+        await adapter.execute_checkout(request, **kwargs)
+    await _backdate_intent_record(request.intent_id, wallet_id=wallet)
+    with pytest.raises(ACPBridgeError, match="acp_intent_in_progress"):
+        await adapter.execute_checkout(request, **kwargs)
+    assert len(calls) == 1
+    expected = (
+        None if source in ("no_attachment", "secret", "secret_response") else reference
+    )
+    service = get_idempotency_service()
+    coords = dict(wallet_id=wallet, idempotency_key=request.intent_id)
+    guard = await service.get_record(**coords, endpoint=ACP_LOST_SETTLEMENT_ENDPOINT)
+    owner = await service.get_record(**coords, endpoint=ACP_CHECKOUT_ENDPOINT)
+    assert guard.ledger_entry_id == expected
+    assert owner.ledger_entry_id is None and owner.response_json is None
+    assert (
+        SPT_TOKEN not in guard.model_dump_json() + owner.model_dump_json() + caplog.text
+    )
+    events = await list_audit_events(request_id=f"acp-{request.intent_id}")
+    if audit_down:
+        assert not events
+    else:
+        assert len(events) == 1 and events[0].event == "acp_checkout_charge_failed"
+        assert events[0].metadata.get("stripe_payment_intent_id") == expected
+        assert events[0].metadata["stripe_idempotency_key"] == calls[0]
+        assert SPT_TOKEN not in json.dumps(events[0].metadata)
+    permits, count = await get_permit_service().list_permits(wallet_id=wallet)
+    assert count == 1 and permits[0].spent_credits == permits[0].max_credits > 0
+    assert (await get_receipt_service().list_receipts())[1] == 0
+
+
+@pytest.mark.anyio
 async def test_charge_shared_payment_token_runs_stripe_io_off_the_event_loop(
     monkeypatch,
 ):
@@ -951,6 +1844,7 @@ async def test_charge_shared_payment_token_runs_stripe_io_off_the_event_loop(
             "id": "pi_offload_1",
             "status": "succeeded",
             "amount": kwargs["amount"],
+            "amount_received": kwargs["amount"],
             "currency": kwargs["currency"],
         }
 
@@ -970,6 +1864,7 @@ async def test_charge_shared_payment_token_runs_stripe_io_off_the_event_loop(
         "payment_intent_id": "pi_offload_1",
         "status": "succeeded",
         "amount": 50,
+        "amount_received": 50,
         "currency": "usd",
     }
     # Idempotency-key passthrough semantics are unchanged by the offload.
@@ -991,7 +1886,13 @@ async def test_cancel_payment_intent_runs_stripe_io_off_the_event_loop(
         seen["thread"] = threading.current_thread()
         seen["payment_intent_id"] = payment_intent_id
         seen["kwargs"] = kwargs
-        return {"id": payment_intent_id, "status": "canceled"}
+        return {
+            "id": payment_intent_id,
+            "status": "canceled",
+            "amount_received": 0,
+            "amount": 50,
+            "currency": "usd",
+        }
 
     monkeypatch.setattr(
         "app.services.stripe_integration.stripe.PaymentIntent.cancel",
@@ -1006,6 +1907,9 @@ async def test_cancel_payment_intent_runs_stripe_io_off_the_event_loop(
     assert result == {
         "payment_intent_id": "pi_cancel_offload_1",
         "status": "canceled",
+        "amount_received": 0,
+        "amount": 50,
+        "currency": "usd",
     }
     assert seen["payment_intent_id"] == "pi_cancel_offload_1"
     assert seen["kwargs"] == {"idempotency_key": "acp-intent-x:agt-1:cancel"}
@@ -1060,14 +1964,10 @@ async def test_acp_permit_error_at_reserve_frees_the_intent_id(
 
 
 @pytest.mark.anyio
-async def test_acp_rollback_release_failure_neither_masks_nor_skips_abandon(
+async def test_acp_receipt_failure_never_releases_a_settled_payment(
     client, spt_stub, monkeypatch, clean_database
 ):
-    """Each rollback step is guarded on its own: a release_budget failure
-    during the settlement-record-failure rollback must not replace the
-    ORIGINAL error the caller sees, and must not stop the abandon — the
-    immediate retry re-runs (Stripe-side idempotency makes the second charge
-    a replay of the first) instead of being 409-wedged."""
+    """A failed receipt write cannot undo a successful Stripe charge."""
     from app.services.receipts import ReceiptService
 
     ctx = await provision_agent_wallet(client)
@@ -1093,22 +1993,12 @@ async def test_acp_rollback_release_failure_neither_masks_nor_skips_abandon(
         patch.setattr(get_permit_service(), "release_budget", _broken_release)
         with pytest.raises(ACPBridgeError) as failed:
             await adapter.execute_checkout(request, **kwargs)
-    # The ORIGINAL settlement-record failure surfaces, not the rollback's.
-    assert failed.value.reason == "acp_settlement_record_failed"
-    assert len(release_calls) == 1  # the release WAS attempted...
-    assert len(spt_stub) == 1
-
-    # Stale recovery allows the retry to proceed (no immediate retry due to
-    # ledger_entry_id protection from the security fix).
+    assert failed.value.reason == "acp_intent_in_progress"
+    assert release_calls == []
     await _backdate_intent_record("intent-rollbk-1", wallet_id=ctx["agent_wallet_id"])
-
-    # Recovery re-runs with the SAME deterministic Stripe idempotency key (one
-    # customer charge), demonstrating that mark_charged() protected the record
-    # from being abandoned by the failed release.
-    settled = await adapter.execute_checkout(request, **kwargs)
-    assert settled.status == "settled"
-    assert len(spt_stub) == 2
-    assert spt_stub[0]["idempotency_key"] == spt_stub[1]["idempotency_key"]
+    with pytest.raises(ACPBridgeError, match="acp_intent_in_progress"):
+        await adapter.execute_checkout(request, **kwargs)
+    assert len(spt_stub) == 1
 
 
 @pytest.mark.anyio
@@ -1209,7 +2099,9 @@ async def test_acp_spt_token_never_persisted(client, spt_stub, clean_database):
     assert record.request_hash == sha256_hex(sanitized_payload)
 
 
-async def _backdate_intent_record(intent_id: str, *, wallet_id: str) -> None:
+async def _backdate_intent_record(
+    intent_id: str, *, wallet_id: str, canceled: bool = False
+) -> None:
     """Age one wallet's intent record past the staleness threshold.
 
     Constrained by the full idempotency identity (wallet, endpoint, key) so
@@ -1235,8 +2127,14 @@ async def _backdate_intent_record(intent_id: str, *, wallet_id: str) -> None:
                 )
             )
         ).scalar_one()
-        assert record.response_json is None  # crashed before completion
-        record.created_at = utc_now() - timedelta(seconds=_INTENT_STALE_SECONDS + 1)
+        if canceled:
+            assert record.status_code == 400
+            assert json.loads(record.response_json)["status"] == "canceled"
+        else:
+            assert record.response_json is None  # crashed before completion
+        record.created_at = utc_now() - timedelta(
+            days=2, seconds=_INTENT_STALE_SECONDS + 1
+        )
         session.add(record)
         await session.commit()
 
@@ -1296,6 +2194,43 @@ async def test_acp_stale_intent_crashed_after_receipt_recovers_from_receipt(
     assert permits_total == 1
     assert permits[0].spent_credits == Decimal("500")
 
+    marker_coords = dict(
+        wallet_id=ctx["agent_wallet_id"],
+        endpoint=ACP_LOST_SETTLEMENT_ENDPOINT,
+        idempotency_key=request.intent_id,
+    )
+    marker = await get_idempotency_service().get_record(**marker_coords)
+    assert marker is not None
+    assert marker.ledger_entry_id == "pi_acp_1"
+    assert marker.response_reference == permits[0].permit_id
+    assert await get_idempotency_service().reconcile_stuck_records(idle_seconds=0) == (
+        0,
+        1,
+    )
+
+    # Once the receipt exists the owner cannot disappear on its own.
+    # A lost completion and a lost pre-receipt owner are distinct failures.
+    from sqlalchemy import delete
+    from sqlalchemy.exc import IntegrityError
+
+    from app.db.database import get_session_factory
+    from app.db.models import IdempotencyRecordModel
+
+    owner = await get_idempotency_service().get_record(
+        wallet_id=ctx["agent_wallet_id"],
+        endpoint=ACP_CHECKOUT_ENDPOINT,
+        idempotency_key=request.intent_id,
+    )
+    assert owner is not None and marker.record_id == f"lost-{owner.record_id}"
+    async with get_session_factory()() as session:
+        with pytest.raises(IntegrityError):
+            async with session.begin():
+                await session.execute(
+                    delete(IdempotencyRecordModel).where(
+                        IdempotencyRecordModel.record_id == owner.record_id
+                    )
+                )
+
     # Restore the real complete so recovery can finish the record.
     monkeypatch.setattr(IdempotencyService, "complete", original_complete)
 
@@ -1306,6 +2241,11 @@ async def test_acp_stale_intent_crashed_after_receipt_recovers_from_receipt(
     assert len(spt_stub) == 1
 
     await _backdate_intent_record("intent-crash-1", wallet_id=ctx["agent_wallet_id"])
+
+    # The generic ledger reaper must not overwrite ACP's typed replay data.
+    assert await get_idempotency_service().reconcile_stuck_records(
+        idle_seconds=300
+    ) == (0, 1)
 
     # Recovery completes the record from the durable receipt: NO re-charge,
     # NO re-execution — the original settlement's identifiers come back.
@@ -1319,6 +2259,12 @@ async def test_acp_stale_intent_crashed_after_receipt_recovers_from_receipt(
     assert len(receipts_after) == len(receipts_before)
     assert settled.receipt_id in {r.receipt_id for r in receipts_after}
 
+    assert await get_idempotency_service().get_record(**marker_coords) is None
+    assert await get_idempotency_service().reconcile_stuck_records(idle_seconds=0) == (
+        0,
+        0,
+    )
+
     # The recovered intent now replays like any settled one.
     replay = await adapter.execute_checkout(request, **kwargs)
     assert replay == settled
@@ -1326,73 +2272,260 @@ async def test_acp_stale_intent_crashed_after_receipt_recovers_from_receipt(
 
 
 @pytest.mark.anyio
-async def test_acp_stale_intent_crashed_before_receipt_reruns_without_double_charge(
-    spt_stub, monkeypatch, crash_recovery_ctx
+@pytest.mark.parametrize("checkpoint", ["before_mark", "failed_mark", "before_audit"])
+async def test_acp_crash_after_charge_holds_stale_intent_for_review(
+    spt_stub, monkeypatch, crash_recovery_ctx, checkpoint
 ):
-    """Crash shape 2: hard death after the charge but before the receipt. A
-    BaseException models a killed process: the adapter's rollback guard
-    (except Exception) never runs, so the reservation and record stay put.
-    Once stale, the receiptless record is abandoned and the checkout re-runs;
-    Stripe-side idempotency (key deterministic per (wallet, intent) via
-    stripe_idempotency_key) guarantees the re-executed charge is the original
-    one, not a second (settlement-rails checklist item 7)."""
-    import app.services.acp_bridge as acp_module
+    """The provider may forget the key. Even concurrent retries cannot re-send."""
+    from app.services import acp_bridge
 
-    ctx = crash_recovery_ctx["ctx"]
+    wallet_id = crash_recovery_ctx["ctx"]["agent_wallet_id"]
     adapter = crash_recovery_ctx["adapter"]
     kwargs = crash_recovery_ctx["kwargs"]
     request = ACPCheckoutRequest.model_validate(checkout_body("intent-crash-2"))
+    service = get_idempotency_service()
 
-    original_audit = acp_module.record_audit_event
+    async def die(**fields):
+        if checkpoint == "failed_mark":
+            raise RuntimeError("database unavailable")
+        raise KeyboardInterrupt("worker stopped after successful Stripe call")
 
-    async def _hard_death(**audit_kwargs):
-        raise KeyboardInterrupt("induced hard death before the receipt")
-
-    monkeypatch.setattr(acp_module, "record_audit_event", _hard_death)
-    with pytest.raises(KeyboardInterrupt):
-        await adapter.execute_checkout(request, **kwargs)
-    assert len(spt_stub) == 1  # the charge went through once
-
-    # Restore the real audit writer so the recovery re-run can settle.
-    monkeypatch.setattr(acp_module, "record_audit_event", original_audit)
-
-    await _backdate_intent_record("intent-crash-2", wallet_id=ctx["agent_wallet_id"])
-
-    # Recovery abandons the receiptless record and re-runs the checkout; the
-    # re-executed charge carries the SAME Stripe idempotency key, so Stripe
-    # returns the original PaymentIntent — one customer charge, not two.
-    settled = await adapter.execute_checkout(request, **kwargs)
-    assert settled.order_id == "acp-intent-crash-2"
-    assert settled.status == "settled"
-    assert len(spt_stub) == 2
-    assert spt_stub[0]["idempotency_key"] == spt_stub[1]["idempotency_key"]
-
-    # Exactly ONE settlement artifact set exists for the recovered intent...
-    receipts, receipts_total = await get_receipt_service().list_receipts(
-        wallet_id=ctx["agent_wallet_id"]
+    with monkeypatch.context() as patch:
+        if checkpoint == "before_audit":
+            patch.setattr(acp_bridge, "record_audit_event", die)
+        else:
+            patch.setattr(service, "mark_charged", die)
+        with pytest.raises(
+            ACPBridgeError if checkpoint == "failed_mark" else KeyboardInterrupt
+        ):
+            await adapter.execute_checkout(request, **kwargs)
+    if checkpoint == "failed_mark":
+        events = await list_audit_events(request_id="acp-intent-crash-2")
+        assert [event.event for event in events] == ["acp_charge_checkpoint_failed"]
+        assert events[0].metadata["stripe_payment_intent_id"] == "pi_acp_1"
+    assert len(spt_stub) == 1
+    coords = {
+        "wallet_id": wallet_id,
+        "endpoint": ACP_CHECKOUT_ENDPOINT,
+        "idempotency_key": request.intent_id,
+    }
+    first = await service.get_record(**coords)
+    assert first.response_json is None
+    assert bool(first.ledger_entry_id) == (checkpoint == "before_audit")
+    await _backdate_intent_record(request.intent_id, wallet_id=wallet_id)
+    assert await service.reconcile_stuck_records(idle_seconds=300) == (0, 1)
+    results = await asyncio.gather(
+        *(adapter.execute_checkout(request, **kwargs) for _ in range(4)),
+        return_exceptions=True,
     )
-    assert receipts_total == 1
-    assert receipts[0].receipt_id == settled.receipt_id
-    assert receipts[0].permit_id == settled.permit_id
-
-    # ...while the crashed attempt's permit is orphaned (left to expire for
-    # the budget sweep), never reused: the re-run minted a fresh one.
-    permits, permits_total = await get_permit_service().list_permits(
-        wallet_id=ctx["agent_wallet_id"]
+    for result in results:
+        assert isinstance(result, ACPBridgeError)
+        assert result.reason == "acp_intent_in_progress"
+    changed = ACPCheckoutRequest.model_validate(
+        checkout_body(request.intent_id, merchant_domain="other.example.com")
     )
-    assert permits_total == 2
-    assert settled.permit_id in {p.permit_id for p in permits}
-    orphaned = [p for p in permits if p.permit_id != settled.permit_id]
-    assert len(orphaned) == 1
+    with pytest.raises(ACPBridgeError, match="acp_intent_conflict"):
+        await adapter.execute_checkout(changed, **kwargs)
+    retained = await service.get_record(**coords)
+    assert retained.record_id == first.record_id and retained.response_json is None
+    assert len(spt_stub) == 1
+    _, receipts = await get_receipt_service().list_receipts(wallet_id=wallet_id)
+    assert receipts == 0
+    permits, count = await get_permit_service().list_permits(wallet_id=wallet_id)
+    assert count == 1 and permits[0].permit_id == first.response_reference
+    assert permits[0].spent_credits == permits[0].max_credits > 0
 
-    # The chain marks this two-permits-one-receipt shape as crash recovery,
-    # indexed under the same request key as the settlement itself.
-    events = await list_audit_events(request_id="acp-intent-crash-2")
-    recovered = [e for e in events if e.event == "acp_intent_recovered"]
+    # Permit expiry must not cause the generic budget sweep to compensate an
+    # uncertain payment. Keep the signed permit intact and advance the clock.
+    from datetime import timedelta
+    from app.services import permits as permit_module
+
+    after_expiry = permit_module.utc_now() + timedelta(days=2)
+    monkeypatch.setattr(permit_module, "utc_now", lambda: after_expiry)
+    assert await get_permit_service().reconcile_budgets() == 0
+    held = await get_permit_service().get_permit(first.response_reference)
+    assert held.spent_credits == held.max_credits > 0
+
+
+@pytest.mark.anyio
+async def test_acp_stale_preparer_loses_dispatch_authority_after_takeover(
+    spt_stub, monkeypatch, crash_recovery_ctx
+):
+    """A paused worker cannot reserve or charge after a safe replacement."""
+    kwargs = crash_recovery_ctx["kwargs"]
+    adapter = crash_recovery_ctx["adapter"]
+    request = ACPCheckoutRequest.model_validate(checkout_body("intent-preparing"))
+    wallet_id = kwargs["agent_wallet_id"]
+    permits = get_permit_service()
+    authorize = permits.authorize_and_reserve
+    reached = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def pause_first(**fields):
+        if not reached.is_set():
+            reached.set()
+            await resume.wait()
+        return await authorize(**fields)
+
+    monkeypatch.setattr(permits, "authorize_and_reserve", pause_first)
+    task = asyncio.create_task(adapter.execute_checkout(request, **kwargs))
+    try:
+        await asyncio.wait_for(reached.wait(), timeout=5)
+        await _backdate_intent_record(request.intent_id, wallet_id=wallet_id)
+        winner = await adapter.execute_checkout(request, **kwargs)
+    finally:
+        resume.set()
+    with pytest.raises(ACPBridgeError, match="acp_intent_in_progress"):
+        await task
+    assert await adapter.execute_checkout(request, **kwargs) == winner
+    assert len(spt_stub) == 1
+    minted, count = await permits.list_permits(wallet_id=wallet_id)
+    assert count == 2
+    assert [p.permit_id for p in minted if p.spent_credits] == [winner.permit_id]
+    events = await list_audit_events(request_id=winner.order_id)
+    recovered = [event for event in events if event.event == "acp_intent_recovered"]
     assert len(recovered) == 1
-    assert recovered[0].ok is True
-    assert recovered[0].metadata["intent_id"] == "intent-crash-2"
+    assert recovered[0].metadata["operation_kind"] == "acp_preparing"
     assert recovered[0].metadata["abandoned_record_id"]
+
+
+@pytest.mark.anyio
+async def test_acp_live_stripe_call_survives_stale_retry(
+    spt_stub, monkeypatch, crash_recovery_ctx
+):
+    kwargs = crash_recovery_ctx["kwargs"]
+    adapter = crash_recovery_ctx["adapter"]
+    request = ACPCheckoutRequest.model_validate(checkout_body("intent-active"))
+    charge = StripeIntegration.charge_shared_payment_token
+    reached = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def pending(self, **fields):
+        result = await charge(self, **fields)
+        if not reached.is_set():
+            reached.set()
+            await resume.wait()
+        return result
+
+    monkeypatch.setattr(StripeIntegration, "charge_shared_payment_token", pending)
+    task = asyncio.create_task(adapter.execute_checkout(request, **kwargs))
+    try:
+        await asyncio.wait_for(reached.wait(), timeout=5)
+        await _backdate_intent_record(
+            request.intent_id, wallet_id=kwargs["agent_wallet_id"]
+        )
+        with pytest.raises(ACPBridgeError, match="acp_intent_in_progress"):
+            await adapter.execute_checkout(request, **kwargs)
+    finally:
+        resume.set()
+    settled = await task
+    assert await adapter.execute_checkout(request, **kwargs) == settled
+    assert len(spt_stub) == 1
+
+
+@pytest.mark.anyio
+async def test_acp_legacy_unmarked_owner_never_reexecutes(spt_stub, crash_recovery_ctx):
+    kwargs = crash_recovery_ctx["kwargs"]
+    adapter = crash_recovery_ctx["adapter"]
+    request = ACPCheckoutRequest.model_validate(checkout_body("intent-legacy"))
+    wallet_id = kwargs["agent_wallet_id"]
+    service = get_idempotency_service()
+    coords = {
+        "wallet_id": wallet_id,
+        "endpoint": ACP_CHECKOUT_ENDPOINT,
+        "idempotency_key": request.intent_id,
+    }
+    owner = await service.begin_with_record(
+        **coords, request_payload=adapter._idempotency_payload(request, **kwargs)
+    )
+    await _backdate_intent_record(request.intent_id, wallet_id=wallet_id)
+    with pytest.raises(ACPBridgeError, match="acp_intent_in_progress"):
+        await adapter.execute_checkout(request, **kwargs)
+    assert not await service.abandon(**coords, expected_record_id=owner.record_id)
+    assert (await service.get_record(**coords)).record_id == owner.record_id
+    assert not spt_stub
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "result",
+    [
+        "wrong_id",
+        "pending",
+        "error",
+        "amount",
+        "currency",
+        "partial",
+        "unknown",
+        "cancel_partial",
+        "cancel_unknown",
+        "cancel_amount",
+        "cancel_currency",
+        "cancel_missing_amount",
+        "cancel_missing_currency",
+        "pending_partial",
+        "canceled_unknown",
+    ],
+)
+async def test_acp_unverified_provider_result_blocks_retry(
+    spt_stub, monkeypatch, crash_recovery_ctx, result
+):
+    kwargs = crash_recovery_ctx["kwargs"]
+    adapter = crash_recovery_ctx["adapter"]
+    request = ACPCheckoutRequest.model_validate(checkout_body("intent-unverified"))
+    charge = StripeIntegration.charge_shared_payment_token
+
+    async def unverified_charge(self, **fields):
+        response = await charge(self, **fields)
+        if result == "amount":
+            response["amount"] += 1
+        elif result == "currency":
+            response["currency"] = "eur"
+        elif result == "partial":
+            response["amount_received"] -= 1
+        elif result == "unknown":
+            del response["amount_received"]
+        elif result == "canceled_unknown":
+            response["status"] = "canceled"
+            del response["amount_received"]
+        else:
+            response["status"] = "requires_action"
+            response["amount_received"] = 1 if result == "pending_partial" else 0
+        return response
+
+    async def cancel(self, payment_intent_id, **fields):
+        if result == "error":
+            raise TimeoutError()
+        return {
+            "status": "processing" if result == "pending" else "canceled",
+            "amount": {"cancel_amount": 51, "cancel_missing_amount": None}.get(
+                result, 50
+            ),
+            "currency": {"cancel_currency": "eur", "cancel_missing_currency": None}.get(
+                result, "usd"
+            ),
+            "amount_received": {"cancel_partial": 1, "cancel_unknown": None}.get(
+                result, 0
+            ),
+            "payment_intent_id": "other" if result == "wrong_id" else payment_intent_id,
+        }
+
+    monkeypatch.setattr(
+        StripeIntegration, "charge_shared_payment_token", unverified_charge
+    )
+    monkeypatch.setattr(StripeIntegration, "cancel_payment_intent", cancel)
+    with pytest.raises(ACPBridgeError, match="acp_intent_in_progress"):
+        await adapter.execute_checkout(request, **kwargs)
+    await _backdate_intent_record(
+        request.intent_id, wallet_id=kwargs["agent_wallet_id"]
+    )
+    with pytest.raises(ACPBridgeError, match="acp_intent_in_progress"):
+        await adapter.execute_checkout(request, **kwargs)
+    assert len(spt_stub) == 1
+    permits, count = await get_permit_service().list_permits(
+        wallet_id=kwargs["agent_wallet_id"]
+    )
+    assert count == 1 and permits[0].spent_credits == permits[0].max_credits > 0
 
 
 @pytest.mark.anyio
@@ -1516,12 +2649,12 @@ async def test_acp_rechecks_signing_key_after_audit(
     adapter = crash_recovery_ctx["adapter"]
     kwargs = crash_recovery_ctx["kwargs"]
     request = ACPCheckoutRequest.model_validate(checkout_body("intent-rotated-signer"))
-    with pytest.raises(ACPBridgeError, match="acp_settlement_record_failed"):
+    with pytest.raises(ACPBridgeError, match="acp_intent_in_progress"):
         await adapter.execute_checkout(request, **kwargs)
     assert len(spt_stub) == 1
     wallet_id = kwargs["agent_wallet_id"]
     permits, count = await get_permit_service().list_permits(wallet_id=wallet_id)
-    assert count == 1 and permits[0].spent_credits == 0
+    assert count == 1 and permits[0].spent_credits == permits[0].max_credits > 0
     _, count = await get_receipt_service().list_receipts(wallet_id=wallet_id)
     assert count == 0
     begun = await get_idempotency_service().get_record(
@@ -1534,7 +2667,7 @@ async def test_acp_rechecks_signing_key_after_audit(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("fault", ["recheck", "lookup", "before_commit"])
-async def test_acp_receipt_failure_releases_only_unsettled_reservation(
+async def test_acp_receipt_failure_preserves_settled_reservation(
     spt_stub, monkeypatch, crash_recovery_ctx, fault
 ):
     service = get_receipt_service()
@@ -1569,12 +2702,7 @@ async def test_acp_receipt_failure_releases_only_unsettled_reservation(
 
     with monkeypatch.context() as patch:
         patch.setattr(service, "create_receipt", inject_fault)
-        expected = (
-            "acp_settlement_record_failed"
-            if fault == "before_commit"
-            else "acp_intent_in_progress"
-        )
-        with pytest.raises(ACPBridgeError, match=expected):
+        with pytest.raises(ACPBridgeError, match="acp_intent_in_progress"):
             await adapter.execute_checkout(request, **kwargs)
 
     assert len(spt_stub) == 1
@@ -1590,7 +2718,7 @@ async def test_acp_receipt_failure_releases_only_unsettled_reservation(
     receipt = await service.get_receipt_by_idempotency_record_id(record.record_id)
     if fault == "before_commit":
         assert receipt is None
-        assert permit.spent_credits == 0
+        assert permit.spent_credits == permit.max_credits > 0
         return
 
     assert receipt is not None and receipt.permit_id == permit.permit_id

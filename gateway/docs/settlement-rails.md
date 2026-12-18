@@ -215,12 +215,129 @@ total) and settles it through the **existing Stripe rail** via a Shared
 Payment Token charge — no second rail is introduced. The charged amount is
 derived server-side from the line items; the client-asserted total must equal
 it exactly or the checkout is refused; the currency passes a fail-closed
-allowlist at the schema boundary. Redelivery cannot double-charge: the intent
-id is a durable idempotency record on our side, and the Stripe PaymentIntent
-idempotency key is deterministic per (agent wallet, intent id) — scoped by
-wallet so two tenants reusing one client-chosen intent id never share a
-Stripe key. The order id is bound into the tamper-evident audit chain, and
-the signed receipt again carries `ledger_entry_id = None`.
+allowlist at the schema boundary. The intent id is scoped to the agent wallet.
+The order id is bound into the tamper-evident audit chain and the signed
+receipt carries `ledger_entry_id = None`.
+
+**Payment configuration.** A worker with a missing, whitespace-padded
+or mismatched Stripe key in the application or SDK
+returns `503 payments_not_configured` before issuing a new permit.
+Restore the configuration and retry the original intent. An existing
+checkout result remains available without provider credentials.
+
+**ACP recovery.** A reservation and its permission to send the payment
+commit together. If a worker stops before that transaction commits, a
+same-request retry after 300 seconds can replace the preparing owner. The
+old worker must win a conditional update to send, so a replaced worker
+cannot charge. After dispatch, the intent stays bound permanently. A valid
+signed receipt can restore the original response. A settled payment must
+report the exact amount received, requested amount and currency. A timeout,
+processing status, failed cancellation, failed receipt write or missing evidence cannot justify
+another Stripe create, even after the provider forgets its idempotency key.
+
+**Confirmed cancellation.** For a matching amount and currency, AMW
+attempts to cancel a PaymentIntent in `requires_action`,
+`requires_confirmation` or `requires_payment_method` even when the initial
+response omits `amount_received` or reports null. A nonzero or malformed
+value requires review. AMW also attempts to save the provider id on the
+dispatch marker before cancellation. This reference alone cannot prove settlement.
+
+When Stripe confirms the same PaymentIntent was canceled with the
+original amount and currency and zero received, AMW signs a failure audit
+event. One transaction writes a signed `denied` receipt with reason
+`acp_payment_canceled`, releases the budget, retires the marker and stores
+the terminal `400 acp_spt_charge_failed` response. The receipt records zero
+credits charged and binds the PaymentIntent id, amount, currency and zero
+received through the response hash. The single-use call slot stays consumed.
+
+If either signature or the transaction fails, the owner, dispatch marker
+and reservation stay in place for review. Replays verify the signed
+cancellation receipt before returning the refusal, even with a replacement
+token. Missing or invalid proof returns `409 acp_intent_in_progress`
+without sending another payment. Use a new `intent_id` only for a newly
+authorized purchase after confirmed cancellation.
+
+**Operator review.** On `409 acp_intent_in_progress`, preserve the original
+wallet and intent id. After 300 seconds, unresolved records count toward
+`idempotency_records_needing_review`. For every unresolved checkout, inspect
+the wallet's ACP owner record, its independent marker and the order's audit
+events. Even when the owner exists, the marker may hold the only copy of
+the PaymentIntent id. While a dispatched record lacks
+a response, `response_reference` holds the permit id. The record's
+`ledger_entry_id`, when present, holds the Stripe PaymentIntent id.
+Compare Stripe's read-only evidence with the recorded wallet-scoped
+idempotency key, amount and currency. Escalate any missing or conflicting
+evidence. Do not delete the record, mint another intent, refund on timeout
+or release its reservation. An unchanged retry can recover an existing
+signed receipt and replaces the pending reference with its receipt id.
+
+The reservation transaction also writes an independent marker under
+`/internal/acp/charge-owner-lost` in `idempotency_records`, keyed by wallet
+and intent. Its presence is normal while the payment is in flight. The
+marker and its matching owner count as one unresolved payment. Finalizing
+a signed receipt or confirming cancellation removes the marker in the same
+transaction that commits the terminal response.
+
+Read the marker's `ledger_entry_id` for the Stripe PaymentIntent id and
+compare it with the owner and audit evidence. If the charge checkpoint
+fails, AMW attempts to record that id separately, even when audit signing
+fails. An empty value does not establish a payment outcome. Keep the
+reservation held and verify the payment with Stripe. The marker also
+retains the original request hash and permit id without storing the token.
+If the owner disappears, preserve the marker for manual reconciliation.
+A new checkout cannot start, and even a competing preparer that began
+earlier cannot dispatch.
+
+**Read-only reconciliation for a missing owner.** A linked receipt prevents
+deletion of its owner through the receipt foreign key. If the receipt and
+owner are present, let the original request recover the signed result.
+If the owner is missing, use the marker as evidence of a possible payment.
+
+1. Read the permit named by the marker. Check its subject wallet, issuer,
+   subject key, merchant domain and authorized budget against the original
+   order. Obtain the line items from the merchant's order record. Keep the
+   Shared Payment Token out of this process.
+2. Compare the marker's `request_hash` with `sha256_hex` of the same
+   fields used by `ACPCommerceAdapter._idempotency_payload`. Use the original
+   `intent_id`, `sponsor_wallet_id`, `agent_wallet_id`, `key_id`,
+   `merchant_domain`, `client_total` and `line_items_digest`. Compute the
+   last field with `line_items_digest` on the original ordered lines. A new
+   key or a reordered cart does not establish a match.
+3. Use Stripe's read-only payment and request history. Search for the
+   PaymentIntent id or the original `acp-{intent_id}:{agent_wallet_id}`
+   request key. Compare the currency, amount, amount received and final
+   status with the order and any signed audit event. Record the outcome
+   in the operator case, including any evidence that could not be verified.
+4. Escalate a missing owner for financial reconciliation. The marker blocks
+   a repeat purchase with that intent even after review. It cannot authorize
+   a new charge, a refund, a replacement receipt or a budget release.
+
+**Rollout and rollback.** Disable ACP and drain all old checkout and
+background cleanup workers before enabling the new checkout path. An
+older budget reconciler can erase a pending reservation even while the
+checkout route is disabled. Unmarked legacy records without a signed
+receipt require manual review.
+
+After the new workers accept payments, keep the new dispatch and budget
+reconciliation logic together. If a rollback is needed, stop checkout
+traffic and drain in-flight requests. Keep old processes off the shared
+database, including jobs that run permit or idempotency cleanup. Check
+for unresolved payments with this read-only query:
+
+```sql
+SELECT endpoint, count(*) AS pending
+FROM idempotency_records
+WHERE endpoint = '/internal/acp/charge-owner-lost'
+   OR (endpoint = '/v1/billing/acp/checkout' AND response_json IS NULL)
+GROUP BY endpoint;
+```
+
+The counts can include two records for one payment. Investigate every
+row before resuming service. Do not delete markers or restore an older
+database snapshot to clear them. Use a forward fix or a rollback build
+that retains dispatch guards, signed replay checks and the guarded
+budget reconciler. A zero count alone cannot make older checkout code
+safe to re-enable.
 
 Against the checklist above, read the two surfaces this way:
 

@@ -43,10 +43,11 @@ from app.core.time import utc_now
 from app.db.database import get_session_factory
 from app.schemas.acp import ACPCheckoutRequest, ACPCheckoutResponse, ACPLineItem
 from app.schemas.trust import PermitCreateRequest, ReceiptResponse
-from app.services.audit_log import record_audit_event
+from app.services.audit_log import AuditEvent, record_audit_event
 from app.services.idempotency import (
     ACP_CHECKOUT_ENDPOINT,
-    IdempotencyBegin,
+    ACP_PREPARING,
+    ACPSettlementPendingError,
     IdempotencyConflictError,
     IdempotencyInProgressError,
     get_idempotency_service,
@@ -55,7 +56,7 @@ from app.services.ownership import CallerIdentity
 from app.services.permits import PermitError, get_permit_service
 from app.services.receipts import ReceiptWriteContendedError, get_receipt_service
 from app.services.signing_keys import sha256_hex
-from app.services.stripe_integration import get_stripe_integration
+from app.services.stripe_integration import StripeIntegration, get_stripe_integration
 
 logger = logging.getLogger(__name__)
 
@@ -64,31 +65,31 @@ ACP_CHECKOUT_TOOL = "acp.checkout"
 # not remain reservable long after the settlement window has passed.
 ACP_PERMIT_TTL = timedelta(minutes=15)
 _SETTLED_STRIPE_STATUSES = frozenset({"succeeded"})
-# PaymentIntent statuses Stripe allows to be canceled. Deliberately excludes
-# "processing": Stripe refuses to cancel an intent that is already being
-# captured, so attempting it would only add a guaranteed API error on top of
-# the failure being handled.
+# AMW only attempts cancellation before capture. Processing or capturable
+# payments require review, even when the provider might allow cancellation.
 _CANCELABLE_STRIPE_STATUSES = frozenset(
     {"requires_action", "requires_confirmation", "requires_payment_method"}
 )
+_KNOWN_STRIPE_STATUSES = (
+    _SETTLED_STRIPE_STATUSES
+    | _CANCELABLE_STRIPE_STATUSES
+    | {"canceled", "processing", "requires_capture"}
+)
 
-# An in-progress intent record idle past this threshold is treated as a
-# crashed attempt and recovered (see execute_checkout); mirrors the 300s
-# staleness standard used by the governed-MCP reconciliation sweep.
-# Safety invariant, not a heuristic: the only long-blocking step in a live
-# checkout is the outbound Stripe call, and the Stripe HTTP client's explicit
-# timeout (stripe_integration.STRIPE_HTTP_TIMEOUT_SECONDS, 80s) sits far
-# below this threshold — so a record older than this cannot belong to a live
-# attempt. Backstop if that ever regresses: abandon() refuses completed or
-# charged records, and the receipts table's idempotency_record_id FK stops a
-# record a receipt references from being deleted.
+# Age permits a receipt lookup or takeover of a proven pre-dispatch owner.
+# It can never prove that a Stripe request failed or stopped running.
 _INTENT_STALE_SECONDS = 300
 
 
 class ACPBridgeError(RuntimeError):
     def __init__(self, reason: str) -> None:
         self.reason = reason
-        super().__init__(reason)
+        super().__init__(
+            "Stripe confirmed cancellation without payment. "
+            "Use a new intent_id only for a newly authorized purchase."
+            if reason == "acp_spt_charge_failed"
+            else reason
+        )
 
 
 def derive_total_minor(line_items: list[ACPLineItem]) -> int:
@@ -116,12 +117,8 @@ def line_items_digest(line_items: list[ACPLineItem]) -> str:
 def stripe_idempotency_key(order_id: str, agent_wallet_id: str) -> str:
     """Wallet-scoped Stripe PaymentIntent idempotency key for one checkout.
 
-    Deterministic for (agent_wallet_id, intent_id) — that determinism IS the
-    double-charge defense: every re-run of the same wallet's intent (a crash
-    retry, the stale-intent recovery re-run in ``execute_checkout``) presents
-    the same key, so Stripe replays the original PaymentIntent instead of
-    creating a second charge. Never derive anything time- or attempt-varying
-    into this key.
+    The stable key is defense in depth. Stripe can expire its cached result,
+    so the durable local claim controls whether a create may be sent.
 
     Scoped by the agent wallet because our intent idempotency records are per
     wallet: a bare order id would be one GLOBAL Stripe key, so a second wallet
@@ -281,9 +278,7 @@ class ACPCommerceAdapter:
     async def _abandon_intent(
         *, agent_wallet_id: str, intent_id: str, record_id: str
     ) -> None:
-        # Failed checkouts must not pin the intent id forever: abandon only
-        # deletes an uncompleted, uncharged record, so a settled checkout's
-        # replay is never destroyed by this call.
+        # Only an owner that never crossed the dispatch boundary is releasable.
         await get_idempotency_service().abandon(
             wallet_id=agent_wallet_id,
             endpoint=ACP_CHECKOUT_ENDPOINT,
@@ -300,14 +295,8 @@ class ACPCommerceAdapter:
     ) -> dict[str, Any]:
         """Best-effort cancel of a confirmed-but-not-settled PaymentIntent.
 
-        A charge that came back non-settled is refused and rolled back on
-        our side, but the PaymentIntent itself stays live at Stripe and can
-        still settle later with no governance record. Cancel it when Stripe
-        allows (see _CANCELABLE_STRIPE_STATUSES) and report the outcome —
-        "canceled", "cancel_failed", or "not_cancelable" — as evidence
-        metadata for the rollback audit event. Never raises: a failing
-        cancel must not mask the original non-settled error, and the
-        cancel-failed evidence is what makes the orphaned intent findable.
+        Only a matching canceled PaymentIntent proves the reservation can
+        be released. Keep all other results for review with the intent held.
         """
         payment_intent_id = charge.get("payment_intent_id")
         payment_status = charge.get("status")
@@ -315,19 +304,45 @@ class ACPCommerceAdapter:
             "stripe_payment_intent_id": payment_intent_id,
             "stripe_payment_status": payment_status,
         }
-        if not payment_intent_id or payment_status not in _CANCELABLE_STRIPE_STATUSES:
+        if not payment_intent_id or (
+            payment_status != "canceled"
+            and payment_status not in _CANCELABLE_STRIPE_STATUSES
+        ):
             evidence["payment_intent_cancel"] = "not_cancelable"
             return evidence
+        received = charge.get("amount_received")
+        verified_zero = type(received) is int and received == 0
+        if payment_status == "canceled":
+            evidence["payment_intent_cancel"] = (
+                "canceled" if verified_zero else "cancel_unverified"
+            )
+            return evidence
+        # A missing create field need not leave a cancelable intent open.
+        # Only the matching cancellation response can then establish zero.
+        # Never discard contrary evidence of a partial or malformed payment.
+        if received is not None and not verified_zero:
+            evidence["payment_intent_cancel"] = "cancel_unverified"
+            return evidence
         try:
-            await get_stripe_integration().cancel_payment_intent(
+            canceled = await get_stripe_integration().cancel_payment_intent(
                 payment_intent_id,
                 # Deterministic per (wallet, intent), like the charge key, so
                 # a crash-retried cancel replays instead of erroring.
                 idempotency_key=f"{stripe_idem_key}:cancel",
             )
-            evidence["payment_intent_cancel"] = "canceled"
+            evidence["payment_intent_cancel"] = (
+                "canceled"
+                if canceled.get("payment_intent_id") == payment_intent_id
+                and canceled.get("status") == "canceled"
+                and type(canceled.get("amount")) is int
+                and canceled["amount"] == charge["amount"]
+                and canceled.get("currency") == charge["currency"]
+                and type(canceled.get("amount_received")) is int
+                and canceled["amount_received"] == 0
+                else "cancel_unverified"
+            )
         except Exception:
-            logger.exception(
+            logger.error(
                 "Failed to cancel unsettled PaymentIntent %s for order %s",
                 payment_intent_id,
                 order_id,
@@ -343,7 +358,7 @@ class ACPCommerceAdapter:
         agent_wallet_id: str,
         key_id: str | None,
     ) -> ACPCheckoutResponse:
-        """Derive → permit → reserve → charge → audit → receipt, atomically.
+        """Reserve one checkout, dispatch once and record its settlement.
 
         The subject (agent) wallet must hold balance >= the derived credit
         budget: ``create_permit`` refuses otherwise
@@ -351,9 +366,9 @@ class ACPCommerceAdapter:
         funded wallet. The wallet itself is never debited here — the permit
         reservation is the economic bound.
 
-        Release the reservation on a definite failure before receipt commit.
-        Hold it across ambiguous commits so the same intent can recover the
-        signed receipt without repeating the charge.
+        Commit the dispatch claim with the reservation. Only a confirmed
+        cancellation releases it after dispatch. Hold ambiguous attempts for
+        review and recover verified receipts without another provider write.
         """
         # 1. Server-side total; the client-asserted number is checked for
         # exact equality and never trusted (checklist items 3 and 4).
@@ -391,38 +406,23 @@ class ACPCommerceAdapter:
                 endpoint=ACP_CHECKOUT_ENDPOINT,
                 idempotency_key=request.intent_id,
                 request_payload=idem_payload,
+                operation_kind=ACP_PREPARING,
             )
         except IdempotencyConflictError as exc:
             raise ACPBridgeError("acp_intent_conflict") from exc
+        except ACPSettlementPendingError as exc:
+            raise ACPBridgeError("acp_intent_in_progress") from exc
         except IdempotencyInProgressError as exc:
-            # A record left in progress can be a live concurrent checkout — or
-            # the wreckage of a process that died between the Stripe charge
-            # and `idem.complete`. The charge is guarded by mark_charged() which
-            # sets ledger_entry_id immediately upon settlement, preventing
-            # abandon() from deleting the record on audit/receipt failure.
-            # So a record in progress with response_json=None and ledger_entry_id set
-            # is always a crash (since mark_charged() runs before audit/receipt).
-            # Without this branch a crashed intent is wedged forever: charged at
-            # Stripe, no order, every retry rejected. A record idle past the repo's
-            # standard 300s staleness threshold is treated as crashed and
-            # recovered by crash shape:
-            #  - died AFTER the receipt (the durable settlement record): the
-            #    checkout DID settle — reconstruct the response from the
-            #    receipt (order_id and derived_total are deterministic) and
-            #    complete the record with it, exactly what
-            #    reconcile_stuck_records does for receipted MCP records.
-            #  - died BEFORE the receipt: abandon the record (abandon refuses
-            #    completed/charged ones) and re-run. Re-execution cannot
-            #    double-charge — the Stripe idempotency key is deterministic
-            #    for (wallet, intent) via stripe_idempotency_key, so Stripe
-            #    returns the original PaymentIntent (checklist item 7). The
-            #    crashed attempt's single-use permit is left to expire; the
-            #    budget reconciliation sweep already handles expired permits.
+            # A stale attempt may still be running. A signed receipt can
+            # recover its exact result. Without one, only an owner that can
+            # atomically prove it never acquired dispatch authority may retry.
             record = await idem.get_record(
                 wallet_id=agent_wallet_id,
                 endpoint=ACP_CHECKOUT_ENDPOINT,
                 idempotency_key=request.intent_id,
             )
+            if record is not None and record.request_hash != sha256_hex(idem_payload):
+                raise ACPBridgeError("acp_intent_conflict") from exc
             stale = (
                 record is not None
                 and record.response_json is None
@@ -452,6 +452,10 @@ class ACPCommerceAdapter:
                     or verified is None
                     or verified.receipt_id != receipt.receipt_id
                     or verified.idempotency_record_id != record.record_id
+                    or (
+                        record.response_reference is not None
+                        and verified.permit_id != record.response_reference
+                    )
                     or verified.wallet_id != agent_wallet_id
                     or verified.key_id != key_id
                     or verified.tool != ACP_CHECKOUT_TOOL
@@ -479,11 +483,18 @@ class ACPCommerceAdapter:
                     status_code=200,
                 )
                 return recovered
-            # Mark the recovery on the audit chain BEFORE abandoning: after
-            # the re-run this order legitimately shows two permits and one
-            # receipt, and this event lets an operator read that shape as
-            # crash recovery rather than a defect. Best-effort — recovering
-            # a wedged intent must not fail on evidence bookkeeping.
+            # Never create from a charged, dispatched or unclassified legacy
+            # owner. A stale-read race against a live worker is resolved in
+            # the DELETE, which competes with the dispatch UPDATE.
+            if record.operation_kind != ACP_PREPARING or not await idem.abandon(
+                wallet_id=agent_wallet_id,
+                endpoint=ACP_CHECKOUT_ENDPOINT,
+                idempotency_key=request.intent_id,
+                expected_record_id=record.record_id,
+            ):
+                raise ACPBridgeError("acp_intent_in_progress") from exc
+            # Preserve the history of a safe takeover. Another worker may win
+            # the next begin, so only attest to the release that committed.
             try:
                 await record_audit_event(
                     event="acp_intent_recovered",
@@ -497,48 +508,59 @@ class ACPCommerceAdapter:
                         "order_id": order_id,
                         "intent_id": request.intent_id,
                         "abandoned_record_id": record.record_id,
+                        "operation_kind": record.operation_kind,
                     },
                 )
             except Exception:
-                logger.exception(
-                    "Failed to record acp_intent_recovered evidence for order %s",
-                    order_id,
-                )
-            await self._abandon_intent(
-                agent_wallet_id=agent_wallet_id,
-                intent_id=request.intent_id,
-                record_id=record.record_id,
-            )
+                logger.exception("Failed to record ACP takeover for order %s", order_id)
             try:
                 begun = await idem.begin_with_record(
                     wallet_id=agent_wallet_id,
                     endpoint=ACP_CHECKOUT_ENDPOINT,
                     idempotency_key=request.intent_id,
                     request_payload=idem_payload,
+                    operation_kind=ACP_PREPARING,
                 )
             except IdempotencyConflictError as retry_exc:
                 raise ACPBridgeError("acp_intent_conflict") from retry_exc
             except IdempotencyInProgressError as retry_exc:
-                # If abandon() couldn't delete the record (because ledger_entry_id
-                # is set), the record is still in progress. For stale recovery, we
-                # can re-use it since we know it's a crash (created_at is stale).
-                # We just need to treat it like a fresh begin for the re-run.
-                if record.ledger_entry_id:
-                    begun = IdempotencyBegin(
-                        record_id=record.record_id,
-                        request_hash=record.request_hash,
-                        replay=None,
-                    )
-                else:
-                    raise ACPBridgeError("acp_intent_in_progress") from retry_exc
+                raise ACPBridgeError("acp_intent_in_progress") from retry_exc
         if begun.replay is not None:
             payload = begun.replay.response_json
             if not isinstance(payload, dict):
                 raise ACPBridgeError("acp_intent_conflict")
+            if begun.replay.status_code == 400 and payload.get("status") == "canceled":
+                # Legacy or damaged cancellation rows cannot authorize a new
+                # purchase. Never advise changing intent without signed proof.
+                try:
+                    async with get_session_factory()() as session:
+                        proven = await idem.verify_acp_cancellation(
+                            session,
+                            wallet_id=agent_wallet_id,
+                            record_id=begun.record_id,
+                            permit_id=begun.replay.response_reference,
+                            request_hash=begun.request_hash,
+                            response=payload,
+                        )
+                except Exception as lookup_error:
+                    raise ACPBridgeError("acp_intent_in_progress") from lookup_error
+                if not proven:
+                    raise ACPBridgeError("acp_intent_in_progress")
+                raise ACPBridgeError("acp_spt_charge_failed")
             try:
                 return ACPCheckoutResponse.model_validate(payload)
             except ValueError as exc:
                 raise ACPBridgeError("acp_intent_conflict") from exc
+
+        # A stored replay needs no credentials. A new checkout must have
+        # a configured provider before it mints or reserves a permit.
+        if not get_stripe_integration().checkout_configured():
+            await self._abandon_intent(
+                agent_wallet_id=agent_wallet_id,
+                intent_id=request.intent_id,
+                record_id=begun.record_id,
+            )
+            raise ACPBridgeError("payments_not_configured")
 
         # 3. Translate to PermitV2 bounds and mint the single-use permit.
         try:
@@ -559,23 +581,32 @@ class ACPCommerceAdapter:
             )
             raise ACPBridgeError(exc.reason) from exc
 
-        # 4. Atomic authorize + budget reservation under the permit. A
-        # PermitError here (e.g. permit_write_contended) must free the intent
-        # id exactly like a create_permit failure: nothing was reserved, so
-        # leaving the begun record in progress would wedge the intent until
-        # the stale-recovery window instead of letting the caller retry.
+        # 4. The reservation and the transition out of pre-dispatch commit
+        # together. If another preparer took over, roll back the reservation.
+        async def claim_dispatch(session: AsyncSession) -> None:
+            await idem.claim_acp_dispatch(
+                session,
+                wallet_id=agent_wallet_id,
+                intent_id=request.intent_id,
+                record_id=begun.record_id,
+                permit_id=permit.permit_id,
+            )
+
         try:
             validation = await get_permit_service().authorize_and_reserve(
                 permit_id=permit.permit_id,
                 wallet_id=agent_wallet_id,
                 tool_name=ACP_CHECKOUT_TOOL,
                 estimated_credits=credits,
+                on_reserved=claim_dispatch,
                 key_id=key_id,
                 arguments={
                     "merchant_domain": request.merchant_domain,
                     "intent_id": request.intent_id,
                 },
             )
+        except IdempotencyInProgressError as exc:
+            raise ACPBridgeError("acp_intent_in_progress") from exc
         except PermitError as exc:
             await self._abandon_intent(
                 agent_wallet_id=agent_wallet_id,
@@ -591,55 +622,70 @@ class ACPCommerceAdapter:
             )
             raise ACPBridgeError(validation.reason or "acp_authorization_denied")
 
-        # 5. Compensate definite failures before receipt commit. Never
-        # compensate an ambiguous or committed receipt. Each
-        # compensation step is guarded on its own: this runs inside an except
-        # block, so an unguarded failure here would REPLACE the original
-        # error being handled — and a failing release must never stop the
-        # abandon from freeing the intent id (the reservation dies with the
-        # short-TTL permit; a wedged intent record has no such expiry).
-        async def _rollback() -> None:
-            try:
-                await get_permit_service().release_budget(
-                    permit.permit_id,
-                    credits,
-                    caller=CallerIdentity.for_wallet(agent_wallet_id),
+        # 5. Only verified cancellation proves no payment remains possible.
+        async def _release_canceled(
+            payment_intent_id: str, evidence: AuditEvent
+        ) -> None:
+            response = {
+                "status": "canceled",
+                "payment_intent_id": payment_intent_id,
+                "amount_received": 0,
+                "amount": total_minor,
+                "currency": currency,
+            }
+
+            async def finish(session: AsyncSession) -> None:
+                # Zero received means no debit or refund. Sign the refusal in
+                # the release transaction so a rollback cannot leave a receipt.
+                await get_receipt_service().create_receipt(
+                    session=session,
+                    prepared_signing_key_id=evidence.signature_key_id,
+                    permit_id=permit.permit_id,
+                    wallet_id=agent_wallet_id,
+                    key_id=key_id,
+                    tool=ACP_CHECKOUT_TOOL,
+                    request_payload=idem_payload,
+                    response_payload=response,
+                    ledger_entry_id=None,
+                    credits_authorized=credits,
+                    credits_charged=Decimal("0"),
+                    outcome="denied",
+                    reason_code="acp_payment_canceled",
+                    audit_event_id=evidence.event_id,
+                    idempotency_record_id=begun.record_id,
                 )
-            except Exception:
-                logger.exception(
-                    "ACP rollback failed to release %s credits on permit %s "
-                    "for order %s",
-                    credits,
-                    permit.permit_id,
-                    order_id,
-                )
-            try:
-                await self._abandon_intent(
-                    agent_wallet_id=agent_wallet_id,
+                await idem.complete_acp_cancellation(
+                    session,
+                    wallet_id=agent_wallet_id,
                     intent_id=request.intent_id,
                     record_id=begun.record_id,
+                    permit_id=permit.permit_id,
+                    request_hash=begun.request_hash,
+                    response=response,
                 )
-            except Exception:
-                logger.exception(
-                    "ACP rollback failed to abandon the intent record for order %s",
-                    order_id,
-                )
+
+            # The single-use permit was dispatched, so its call slot stays
+            # consumed. Release only the budget and never delete the owner.
+            await get_permit_service().release_budget(
+                permit.permit_id,
+                credits,
+                caller=CallerIdentity.for_wallet(agent_wallet_id),
+                on_released=finish,
+            )
 
         async def _record_failure_evidence(
             event: str,
             failure: BaseException,
             extra_metadata: dict[str, Any] | None = None,
-        ) -> None:
+        ) -> AuditEvent | None:
             # A failure after the charge attempt may be hiding real money
             # movement: a transport failure (timeout/connection reset) can
             # land AFTER Stripe captured, and a definitively non-settled
-            # status can still resolve later on Stripe's side. Best-effort
-            # append an ok=False audit event carrying the Stripe idempotency
-            # key so any orphaned charge is always discoverable from the
-            # audit chain. Guarded so this write can never mask the original
-            # error — and it never includes the token.
+            # status can still resolve later on Stripe's side. A confirmed
+            # cancellation needs this signed link before the release. Other
+            # failures keep the owner even when audit signing fails.
             try:
-                await record_audit_event(
+                return await record_audit_event(
                     event=event,
                     wallet_id=agent_wallet_id,
                     tool=ACP_CHECKOUT_TOOL,
@@ -654,22 +700,36 @@ class ACPCommerceAdapter:
                         "derived_total_minor": total_minor,
                         "currency": currency,
                         "stripe_idempotency_key": stripe_idem_key,
+                        "idempotency_record_id": begun.record_id,
+                        "permit_id": permit.permit_id,
                         "failure": type(failure).__name__,
                         **(extra_metadata or {}),
                     },
                 )
             except Exception:
-                logger.exception(
+                # A chained provider exception may contain payment secrets.
+                logger.error(
                     "Failed to record %s audit evidence for order %s",
                     event,
                     order_id,
                 )
+                return None
 
-        # 6. Outbound settlement via the Shared Payment Token. The
-        # wallet-scoped intent key rides to Stripe as the PaymentIntent
-        # idempotency key, so even a crash-retry that reaches Stripe twice
-        # cannot charge twice — and two wallets reusing one client-chosen
-        # intent id never share a Stripe key (see stripe_idempotency_key).
+        async def _preserve_reference(payment_intent_id: str) -> None:
+            # The guard stores a provider reference for reconciliation, never
+            # proof of settlement. The audit path is independent of this write.
+            try:
+                await idem.preserve_acp_settlement(
+                    wallet_id=agent_wallet_id,
+                    intent_id=request.intent_id,
+                    owner=begun,
+                    permit_id=permit.permit_id,
+                    payment_intent_id=payment_intent_id,
+                )
+            except Exception:
+                logger.error("Failed to preserve ACP reference for %s", begun.record_id)
+
+        # 6. Only the worker with the committed reservation can reach Stripe.
         charge_evidence: dict[str, Any] = {}
         try:
             charge = await get_stripe_integration().charge_shared_payment_token(
@@ -678,15 +738,35 @@ class ACPCommerceAdapter:
                 currency=currency,
                 idempotency_key=stripe_idem_key,
             )
-            if charge.get("status") not in _SETTLED_STRIPE_STATUSES:
-                # The confirmed PaymentIntent is still live at Stripe: left
-                # alone it could settle later (e.g. requires_action resolved
-                # out-of-band) with no governance record on our side. Cancel
-                # it best-effort before rolling back — only for statuses
-                # Stripe can cancel ("processing" cannot be), and never
-                # letting a cancel failure mask the original non-settled
-                # error. The outcome lands in the rollback evidence either
-                # way, so an operator can find any intent left live.
+            reference = StripeIntegration.payment_intent_reference(
+                charge.get("payment_intent_id")
+            )
+            status = charge.get("status")
+            if not isinstance(status, str) or status not in _KNOWN_STRIPE_STATUSES:
+                status = None
+            if (
+                reference is None
+                or status is None
+                or type(charge.get("amount")) is not int
+                or charge["amount"] != total_minor
+                or charge.get("currency") != currency
+                or (
+                    status in _SETTLED_STRIPE_STATUSES
+                    and (
+                        type(charge.get("amount_received")) is not int
+                        or charge["amount_received"] != total_minor
+                    )
+                )
+            ):
+                if reference is not None:
+                    await _preserve_reference(reference)
+                charge_evidence = {
+                    "stripe_payment_intent_id": reference,
+                    "stripe_payment_status": status,
+                }
+                raise RuntimeError("acp_spt_settlement_mismatch")
+            if status not in _SETTLED_STRIPE_STATUSES:
+                await _preserve_reference(reference)
                 charge_evidence = await self._cancel_unsettled_charge(
                     charge,
                     order_id=order_id,
@@ -694,33 +774,56 @@ class ACPCommerceAdapter:
                 )
                 raise RuntimeError("acp_spt_not_settled")
         except Exception as exc:
-            await _record_failure_evidence(
+            # A failed confirmation can carry an intent even without a
+            # charge response. Its id never authorizes a release or retry.
+            attached = StripeIntegration.payment_intent_reference(exc)
+            if attached is not None:
+                await _preserve_reference(attached)
+                charge_evidence["stripe_payment_intent_id"] = attached
+            failure_event = await _record_failure_evidence(
                 "acp_checkout_charge_failed", exc, charge_evidence
             )
-            await _rollback()
-            raise ACPBridgeError("acp_spt_charge_failed") from exc
+            if charge_evidence.get("payment_intent_cancel") == "canceled":
+                if (
+                    not failure_event
+                    or not failure_event.signature
+                    or not failure_event.signature_key_id
+                ):
+                    raise ACPBridgeError("acp_intent_in_progress") from exc
+                try:
+                    await _release_canceled(
+                        charge_evidence["stripe_payment_intent_id"], failure_event
+                    )
+                except Exception as release_error:
+                    # An uncertain database commit may already have persisted
+                    # cancellation. Replay reads the owner without re-sending.
+                    await _record_failure_evidence(
+                        "acp_cancel_checkpoint_failed", release_error, charge_evidence
+                    )
+                    raise ACPBridgeError("acp_intent_in_progress") from release_error
+                raise ACPBridgeError("acp_spt_charge_failed") from exc
+            raise ACPBridgeError("acp_intent_in_progress") from exc
 
         # 6b. Mark the charge landed IMMEDIATELY after successful settlement.
-        # Sets ledger_entry_id on the idempotency record, preventing abandon()
-        # from deleting it if audit/receipt creation fails below. This prevents
-        # cart rebinding even if post-charge bookkeeping fails.
+        # The dispatch claim already prevents re-entry if this write fails.
         try:
             await idem.mark_charged(
                 wallet_id=agent_wallet_id,
                 endpoint=ACP_CHECKOUT_ENDPOINT,
                 idempotency_key=request.intent_id,
                 expected_record_id=begun.record_id,
-                ledger_entry_id=charge.get("payment_intent_id") or "unknown",
+                ledger_entry_id=charge["payment_intent_id"],
             )
-        except IdempotencyInProgressError as exc:
+        except Exception as exc:
             # Settlement already happened. Never roll back or finalize a
             # replacement owner's intent when our checkpoint lost its row.
+            await _preserve_reference(charge["payment_intent_id"])
             await _record_failure_evidence(
-                "acp_charge_owner_lost",
+                "acp_charge_owner_lost"
+                if isinstance(exc, IdempotencyInProgressError)
+                else "acp_charge_checkpoint_failed",
                 exc,
                 {
-                    "idempotency_record_id": begun.record_id,
-                    "permit_id": permit.permit_id,
                     "stripe_payment_intent_id": charge.get("payment_intent_id"),
                     "stripe_payment_status": charge.get("status"),
                 },
@@ -788,14 +891,11 @@ class ACPCommerceAdapter:
             # stale-intent recovery path can later verify and complete it.
             await _record_failure_evidence("acp_receipt_commit_uncertain", exc)
             raise ACPBridgeError("acp_intent_in_progress") from exc
-        except ACPBridgeError as exc:
-            await _record_failure_evidence("acp_settlement_record_failed", exc)
-            await _rollback()
-            raise
         except Exception as exc:
+            # The payment landed. A terminal refusal here would invite a
+            # second purchase under another intent.
             await _record_failure_evidence("acp_settlement_record_failed", exc)
-            await _rollback()
-            raise ACPBridgeError("acp_settlement_record_failed") from exc
+            raise ACPBridgeError("acp_intent_in_progress") from exc
 
         response = ACPCheckoutResponse(
             order_id=order_id,
@@ -807,10 +907,8 @@ class ACPCommerceAdapter:
             status="settled",
         )
         # 9. Complete the intent's idempotency record so a replayed intent_id
-        # returns this exact result without charging again. Deliberately
-        # outside the rollback guard: once the charge, audit event, and
-        # receipt exist the checkout IS settled, and releasing the budget
-        # over a bookkeeping failure here would fabricate un-settled state.
+        # returns this exact result without charging again. A failed
+        # completion can be recovered directly from the signed receipt.
         await idem.complete(
             wallet_id=agent_wallet_id,
             endpoint=ACP_CHECKOUT_ENDPOINT,

@@ -12,6 +12,7 @@ Architecture:
 
 import json
 import logging
+import re
 from decimal import Decimal, InvalidOperation
 from typing import Any, Optional, cast
 from uuid import uuid4
@@ -50,12 +51,8 @@ settings = get_settings()
 
 stripe.api_key = settings.STRIPE_SECRET_KEY
 
-# Explicit HTTP timeout on the shared Stripe client (the SDK's RequestsClient
-# default, stated here so it is a contract rather than an accident). The ACP
-# bridge's stale-intent recovery depends on it: the only long-blocking step in
-# a live checkout is this client's call, so its timeout must stay well under
-# acp_bridge._INTENT_STALE_SECONDS (300s) for "idle past the threshold" to
-# imply "not a live attempt".
+# Bound worker occupancy. A transport timeout cannot establish whether
+# Stripe accepted the write. ACP retains the dispatch claim across timeouts.
 STRIPE_HTTP_TIMEOUT_SECONDS = 80
 stripe.default_http_client = stripe.new_default_http_client(
     timeout=STRIPE_HTTP_TIMEOUT_SECONDS
@@ -97,12 +94,33 @@ class StripeIntegration:
         self._session_factory = get_session_factory
 
     @staticmethod
+    def checkout_configured() -> bool:
+        """Check both the current setting and the SDK used by this worker."""
+        key = get_settings().STRIPE_SECRET_KEY
+        return bool(key) and key == key.strip() and stripe.api_key == key
+
+    @staticmethod
     def _stripe_value(container: Any, key: str, default: Any = None) -> Any:
         """Read dict and stripe.StripeObject fields without trusting attributes."""
         try:
             return container[key]
         except (KeyError, TypeError, AttributeError):
             return default
+
+    @staticmethod
+    def payment_intent_reference(value: object) -> str | None:
+        """Accept only a PaymentIntent id that fits the reconciliation marker."""
+        if isinstance(value, stripe.StripeError):
+            value = StripeIntegration._stripe_value(value.error, "payment_intent")
+            if not isinstance(value, str):
+                value = StripeIntegration._stripe_value(value, "id")
+        if (
+            isinstance(value, str)
+            and re.fullmatch(r"pi_[A-Za-z0-9][A-Za-z0-9_]{0,60}", value)
+            and "_secret_" not in value
+        ):
+            return value
+        return None
 
     @staticmethod
     def _is_duplicate_payment_intent_error(exc: IntegrityError) -> bool:
@@ -338,9 +356,8 @@ class StripeIntegration:
         touches wallets, the ledger, or ``_mint_credits`` — settlement
         evidence is recorded by the caller (permit reservation, signed
         receipt, audit chain), and no credits are ever minted from this path.
-        ``idempotency_key`` is passed through to Stripe so a retried checkout
-        with the same key cannot charge twice. The token itself is never
-        logged.
+        The caller owns the durable dispatch claim. The Stripe key provides
+        an additional guard during provider retention. Never log the token.
         """
         normalized_currency = currency.lower()
         if normalized_currency != SUPPORTED_TOP_UP_CURRENCY:
@@ -367,7 +384,7 @@ class StripeIntegration:
         # thread so it never blocks the event loop mid-checkout.
         intent = await to_thread.run_sync(_create_payment_intent)
 
-        intent_id = self._stripe_value(intent, "id")
+        intent_id = self.payment_intent_reference(self._stripe_value(intent, "id"))
         logger.info(
             "Confirmed shared-payment-token PaymentIntent %s for %s minor units",
             intent_id,
@@ -377,6 +394,7 @@ class StripeIntegration:
         return {
             "payment_intent_id": intent_id,
             "status": self._stripe_value(intent, "status"),
+            "amount_received": self._stripe_value(intent, "amount_received"),
             "amount": self._stripe_value(intent, "amount"),
             "currency": self._stripe_value(intent, "currency"),
         }
@@ -389,11 +407,11 @@ class StripeIntegration:
         """Cancel a not-yet-settled PaymentIntent.
 
         Used by the ACP commerce bridge when a Shared Payment Token charge
-        confirms but does not settle (e.g. "requires_action"): the refused
-        checkout is rolled back on our side, so the still-live PaymentIntent
-        must not be left able to settle later with no governance record.
-        Only cancelable statuses should reach this call (Stripe refuses to
-        cancel e.g. a "processing" intent); the caller treats failure as
+        confirms but does not settle (e.g. "requires_action"). The caller
+        releases its budget only after confirming cancellation with no
+        amount received. All other results require review.
+        Only statuses on the bridge's cancellation allowlist should reach
+        this call. The caller treats failure as
         best-effort evidence, never as a masking error. No wallet, ledger,
         or minting logic is touched here.
         """
@@ -420,6 +438,9 @@ class StripeIntegration:
         return {
             "payment_intent_id": self._stripe_value(intent, "id"),
             "status": self._stripe_value(intent, "status"),
+            "amount": self._stripe_value(intent, "amount"),
+            "currency": self._stripe_value(intent, "currency"),
+            "amount_received": self._stripe_value(intent, "amount_received"),
         }
 
     async def handle_webhook(

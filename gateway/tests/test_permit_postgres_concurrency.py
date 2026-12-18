@@ -400,6 +400,69 @@ def _authorization_kwargs(seed: SeededPermit) -> dict[str, object]:
 
 
 @pytest.mark.asyncio(loop_scope="session")
+async def test_checkout_mint_holds_provisioned_signer_until_commit(
+    seeded_permit: SeededPermit, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A concurrent retirement cannot pass the signer read before funding."""
+    from sqlalchemy.exc import DBAPIError
+
+    from app.schemas.trust import PermitCreateRequest
+    from app.services.signing_keys import get_signing_key_service
+
+    signer = get_signing_key_service()
+    key = await signer.ensure_active_key()
+    lookup = signer.configured_key_for_signing
+    factory = get_session_factory()
+    permit_id = f"mint-{uuid.uuid4().hex}"
+    request = PermitCreateRequest(
+        issuer_wallet_id=seeded_permit.wallet_id,
+        subject_wallet_id=seeded_permit.wallet_id,
+        allowed_tools=[seeded_permit.tool_name],
+        max_credits=seeded_permit.amount,
+        expires_at=utc_now() + timedelta(minutes=5),
+    )
+    retire = text(
+        "UPDATE signing_keys SET status='retired', retired_at=now() WHERE key_id=:kid"
+    )
+    checked = False
+
+    async def try_retiring_after_read(**kwargs):
+        nonlocal checked
+        current = await lookup(**kwargs)
+        assert current is not None and current.key_id == key.key_id
+        async with factory() as other:
+            # Other checkouts may share the signer, but rotation must wait.
+            await other.get(
+                SigningKeyModel,
+                key.key_id,
+                with_for_update={"read": True, "nowait": True},
+            )
+            await other.execute(text("SET LOCAL lock_timeout = '250ms'"))
+            with pytest.raises(DBAPIError) as blocked:
+                await other.execute(retire, {"kid": key.key_id})
+            assert blocked.value.orig.sqlstate == "55P03"
+            checked = True
+        return current
+
+    monkeypatch.setattr(signer, "configured_key_for_signing", try_retiring_after_read)
+    try:
+        minted = await PermitService().create_permit(
+            request, permit_id=permit_id, refresh_after_commit=False
+        )
+        assert checked and minted.key_id == key.key_id
+        async with factory() as other:
+            # The same retirement succeeds after commit. Roll it back on close.
+            await other.execute(text("SET LOCAL lock_timeout = '1s'"))
+            assert (await other.execute(retire, {"kid": key.key_id})).rowcount == 1
+            assert await other.get(PermitModel, permit_id) is not None
+    finally:
+        async with factory() as cleanup, cleanup.begin():
+            await cleanup.execute(
+                delete(PermitModel).where(PermitModel.permit_id == permit_id)
+            )
+
+
+@pytest.mark.asyncio(loop_scope="session")
 async def test_concurrent_operation_key_charge_is_one_debit_in_postgres(
     seeded_permit: SeededPermit,
 ) -> None:

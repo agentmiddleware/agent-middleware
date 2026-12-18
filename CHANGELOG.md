@@ -11,10 +11,12 @@ This repository starts with a fresh history. Releases are listed here once tagge
   settlement is a separate signed resolution-v0.1 record. A registered status
   lookup may later append `confirmed_success` when delivery is proven; a bare
   not-delivered answer never auto-refunds. Same-outcome replays are
-  idempotent; conflicting outcomes return 409. Before `call_tool`, a claimed
-  attempt stamps `wire_send_started_at` under a row lock so
-  `confirmed_not_delivered` cannot refund while send is in flight
-  (`resolution_dispatch_in_flight`). Terminal completion clears the stamp.
+  idempotent; conflicting outcomes return 409. Before `call_tool`, send is
+  refused once the attempt has left a claimed state (including after
+  reconciliation parks `delivery_uncertain`), and a still-claimed attempt
+  stamps `wire_send_started_at` under a row lock so `confirmed_not_delivered`
+  cannot refund while send is in flight (`resolution_dispatch_in_flight`).
+  Terminal completion clears the stamp.
   Incomplete settlement recovery bumps `updated_at` on failure so a sticky
   row rotates instead of starving the batch. Migration
   `066_wire_send_started_at`.

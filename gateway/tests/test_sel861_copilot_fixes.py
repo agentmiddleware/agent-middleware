@@ -106,10 +106,41 @@ async def test_send_fence_blocks_after_confirmed_not_delivered(client, clean_dat
     """
     seed, receipt = await _uncertain_with_debit(client, "copilot-fence")
     await resolve_and_settle(receipt.receipt_id, "confirmed_not_delivered")
-    with pytest.raises(DispatchClaimUnavailableError, match="revoked_by_settlement"):
+    with pytest.raises(DispatchClaimUnavailableError) as raised:
         await get_mcp_dispatch_attempt_service().assert_dispatch_send_authorized(
             seed.attempt_id
         )
+    assert raised.value.args[0] in {
+        "dispatch_send_revoked_by_settlement",
+        "dispatch_attempt_advanced",
+    }
+
+
+@pytest.mark.anyio
+async def test_send_fence_refuses_after_parked_uncertain(client, clean_database):
+    """Finding 2 (Engine): resume after park must refuse send before settle.
+
+    A worker paused after claim can resume once reconciliation has already
+    signed delivery_uncertain. The fence must refuse that send so a later
+    confirmed_not_delivered refund cannot race a resumed call_tool.
+    """
+    seed, receipt = await _uncertain_with_debit(client, "copilot-parked-fence")
+    attempt = await _attempt(seed.attempt_id)
+    assert attempt.state == "delivery_uncertain"
+    assert attempt.wire_send_started_at is None
+    assert await get_resolution(receipt.receipt_id) is None
+
+    with pytest.raises(
+        DispatchClaimUnavailableError, match="dispatch_attempt_advanced"
+    ):
+        await get_mcp_dispatch_attempt_service().assert_dispatch_send_authorized(
+            seed.attempt_id
+        )
+    parked = await _attempt(seed.attempt_id)
+    assert parked.wire_send_started_at is None
+
+    await resolve_and_settle(receipt.receipt_id, "confirmed_not_delivered")
+    assert await _ledger_counts(seed.wallet_id) == (1, 1)
 
 
 @pytest.mark.anyio
@@ -164,6 +195,10 @@ async def test_assert_send_authorized_stamps_claimed_attempt(client, clean_datab
     after = await _attempt(seed.attempt_id)
     assert after.wire_send_started_at is None
     assert after.state == "delivery_uncertain"
+    with pytest.raises(
+        DispatchClaimUnavailableError, match="dispatch_attempt_advanced"
+    ):
+        await service.assert_dispatch_send_authorized(seed.attempt_id)
 
 
 @pytest.mark.anyio

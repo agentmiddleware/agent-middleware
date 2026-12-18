@@ -2969,15 +2969,17 @@ class McpDispatchAttemptService:
         return [(attempt, str(receipt_id)) for attempt, receipt_id in rows]
 
     async def assert_dispatch_send_authorized(self, attempt_id: str) -> None:
-        """Refuse send when the attempt was settled as confirmed_not_delivered.
+        """Refuse send when the attempt left the claim window or was settled.
 
         Called immediately before ``session.call_tool`` so a worker that claimed
-        dispatch, paused, and then resumed cannot deliver after an operator
+        dispatch, paused, and then resumed cannot deliver after reconciliation
+        parked the attempt as ``delivery_uncertain`` or after an operator
         refund. Checks the durable resolution and refund checkpoint under a
-        row lock, then stamps ``wire_send_started_at`` in the same transaction
-        so settlement cannot refund in the gap before the wire call. Raises
-        ``DispatchClaimUnavailableError`` when send authority has been revoked
-        by settlement. Terminal ``complete`` clears the stamp.
+        row lock, refuses when the attempt is no longer in a sent state, then
+        stamps ``wire_send_started_at`` in the same transaction so settlement
+        cannot refund in the gap before the wire call. Raises
+        ``DispatchClaimUnavailableError`` when send authority is gone. Terminal
+        ``complete`` clears the stamp.
         """
         if not attempt_id:
             raise DispatchAttemptError("dispatch_attempt_invalid")
@@ -3024,11 +3026,11 @@ class McpDispatchAttemptService:
                         raise DispatchClaimUnavailableError(
                             "dispatch_send_revoked_by_settlement"
                         )
-                # Only stamp while send is still open. Terminal attempts are
-                # checked above for settlement revoke; they do not re-enter
-                # call_tool and must not block later refunds with a stale stamp.
+                # Finding 2: a worker paused after claim can resume after
+                # reconciliation parks the attempt as delivery_uncertain.
+                # Send is only open while still claimed (or legacy dispatched).
                 if attempt.state not in DISPATCH_SENT_STATES:
-                    return
+                    raise DispatchClaimUnavailableError("dispatch_attempt_advanced")
                 # Stamp before releasing the lock so confirmed_not_delivered
                 # settlement sees an in-flight send and refuses the refund.
                 now = utc_now()

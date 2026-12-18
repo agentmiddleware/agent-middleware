@@ -82,7 +82,8 @@ Keep these out of the wedge until a design partner requires them:
   redispatches automatically, and requires operator or upstream reconciliation.
   Bootstrap admins settle via `POST /v1/receipts/{receipt_id}/resolution`
   (`confirmed_success` keeps the debit; `confirmed_not_delivered` refunds it
-  and releases reserved permit budget). Before `call_tool`, a claimed attempt
+  and releases reserved permit budget). Before `call_tool`, send is refused
+  once the attempt has left a claimed state, and a still-claimed attempt
   stamps `wire_send_started_at` so `confirmed_not_delivered` cannot refund
   while send is in flight; terminal completion clears the stamp. A registered
   status lookup may later append `confirmed_success` when delivery is proven;

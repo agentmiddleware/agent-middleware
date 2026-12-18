@@ -804,8 +804,14 @@ def _shutdown_watcher() -> None:
     if read_fd is None:
         return
     try:
-        if not os.read(read_fd, 256):
-            return
+        while True:
+            try:
+                data = os.read(read_fd, 256)
+            except InterruptedError:
+                continue
+            if not data:
+                return
+            break
     finally:
         os.close(read_fd)
     _SHUTTING_DOWN.set()

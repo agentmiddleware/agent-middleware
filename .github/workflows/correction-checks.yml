@@ -1,28 +1,50 @@
-# Correction checks: rules that take the place of corrections reviewers kept
-# giving by hand. See docs/correction-loop/README.md.
-#
-# Advisory. This workflow is not part of "CI result" and is not a required
-# check. New occurrences show up as warnings on the pull request and in the
-# job summary; the job itself fails only when the checks' own tests or the
-# tooling fail.
-# Making any rule required is a separate, explicit decision by the maintainer.
+# Warn-only correction-to-check loop (Lauren Tan style).
+# Not part of the required "CI result" aggregate. Owner flips individual rules
+# to required via docs/corrections/required-rules.txt (see candidates.md).
 name: Correction checks
 
 on:
+  workflow_call:
   pull_request:
-    # edited re-runs the run-evidence rule when the pull request body changes.
     types: [opened, synchronize, reopened, edited]
+  push:
+    branches: [main]
+  workflow_dispatch:
 
-permissions: {}
+permissions:
+  contents: read
+  pull-requests: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  group: correction-checks-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   correction-checks:
+    name: correction checks (warn-only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Unit tests for correction checks
+        run: python3 -m unittest discover -s .github/scripts/corrections/tests -v
+      - name: Run correction checks (warn-only)
+        env:
+          AMW_PR_BODY: ${{ github.event.pull_request.body || '' }}
+          AMW_PR_BRANCH: ${{ github.head_ref || github.ref_name }}
+          AMW_PR_TITLE: ${{ github.event.pull_request.title || '' }}
+          # Keep warn-only until the owner lists rules in required-rules.txt and
+          # sets AMW_CORRECTION_CHECKS_REQUIRED=1 for those rules.
+          AMW_CORRECTION_CHECKS_REQUIRED: "0"
+        run: python3 .github/scripts/corrections/run_checks.py
+  correction-loop:
     name: Correction checks (advisory)
-    if: github.event.pull_request.user.login != 'dependabot[bot]'
+    if: github.event_name == 'pull_request' && github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

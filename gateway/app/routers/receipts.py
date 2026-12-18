@@ -98,8 +98,9 @@ async def get_receipt_resolution(
         404: {"description": "Receipt not found"},
         409: {
             "description": (
-                "Conflicting outcome, receipt not delivery_uncertain, or "
-                "settlement unsupported for this receipt"
+                "Conflicting outcome, receipt not delivery_uncertain, "
+                "settlement unsupported for this receipt, or dispatch send "
+                "still in flight"
             )
         },
     },

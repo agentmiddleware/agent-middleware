@@ -2507,6 +2507,8 @@ class McpDispatchAttemptService:
                 attempt.result_size_bytes = result_size_bytes
                 attempt.response_hash = response_hash
                 attempt.error_code = error_code
+                # Send fence stamp is only meaningful while still claimed.
+                attempt.wire_send_started_at = None
                 attempt.updated_at = now
                 attempt.completed_at = now
                 session.add(attempt)
@@ -2972,8 +2974,10 @@ class McpDispatchAttemptService:
         Called immediately before ``session.call_tool`` so a worker that claimed
         dispatch, paused, and then resumed cannot deliver after an operator
         refund. Checks the durable resolution and refund checkpoint under a
-        row lock. Raises ``DispatchClaimUnavailableError`` when send authority
-        has been revoked by settlement.
+        row lock, then stamps ``wire_send_started_at`` in the same transaction
+        so settlement cannot refund in the gap before the wire call. Raises
+        ``DispatchClaimUnavailableError`` when send authority has been revoked
+        by settlement. Terminal ``complete`` clears the stamp.
         """
         if not attempt_id:
             raise DispatchAttemptError("dispatch_attempt_invalid")
@@ -3001,25 +3005,71 @@ class McpDispatchAttemptService:
                         )
                     )
                 ).scalar_one_or_none()
-                if receipt is None:
-                    return
-                resolution = (
-                    await session.execute(
-                        select(ReceiptResolutionModel).where(
-                            cast(
-                                ColumnElement[bool],
-                                ReceiptResolutionModel.receipt_id == receipt.receipt_id,
+                if receipt is not None:
+                    resolution = (
+                        await session.execute(
+                            select(ReceiptResolutionModel).where(
+                                cast(
+                                    ColumnElement[bool],
+                                    ReceiptResolutionModel.receipt_id
+                                    == receipt.receipt_id,
+                                )
                             )
                         )
+                    ).scalar_one_or_none()
+                    if (
+                        resolution is not None
+                        and resolution.outcome == "confirmed_not_delivered"
+                    ):
+                        raise DispatchClaimUnavailableError(
+                            "dispatch_send_revoked_by_settlement"
+                        )
+                # Only stamp while send is still open. Terminal attempts are
+                # checked above for settlement revoke; they do not re-enter
+                # call_tool and must not block later refunds with a stale stamp.
+                if attempt.state not in DISPATCH_SENT_STATES:
+                    return
+                # Stamp before releasing the lock so confirmed_not_delivered
+                # settlement sees an in-flight send and refuses the refund.
+                now = utc_now()
+                attempt.wire_send_started_at = now
+                attempt.updated_at = now
+                session.add(attempt)
+
+    async def touch_incomplete_settlement_after_failure(
+        self,
+        *,
+        attempt_id: str,
+        expected_updated_at: datetime,
+    ) -> bool:
+        """Bump ``updated_at`` so a sticky incomplete settlement rotates.
+
+        Incomplete ``confirmed_not_delivered`` recovery orders by
+        ``updated_at``. When ``resolve_and_settle`` fails before writing, the
+        row would otherwise stay at the front of every batch. Returns True
+        when the expected ``updated_at`` still matched.
+        """
+        if not attempt_id:
+            raise DispatchAttemptError("dispatch_attempt_invalid")
+        factory = get_session_factory()
+        async with factory() as session:
+            async with session.begin():
+                result = await session.execute(
+                    sa_update(McpDispatchAttemptModel)
+                    .where(
+                        cast(
+                            ColumnElement[bool],
+                            McpDispatchAttemptModel.attempt_id == attempt_id,
+                        ),
+                        cast(
+                            ColumnElement[bool],
+                            McpDispatchAttemptModel.updated_at == expected_updated_at,
+                        ),
                     )
-                ).scalar_one_or_none()
-                if (
-                    resolution is not None
-                    and resolution.outcome == "confirmed_not_delivered"
-                ):
-                    raise DispatchClaimUnavailableError(
-                        "dispatch_send_revoked_by_settlement"
-                    )
+                    .values(updated_at=utc_now())
+                    .execution_options(synchronize_session=False)
+                )
+                return cast(Any, result).rowcount == 1
 
     async def list_unreleased_budget_attempts(
         self,

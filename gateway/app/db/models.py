@@ -1338,6 +1338,12 @@ class McpDispatchAttemptModel(SQLModel, table=True):
     resolution_probe_count: int = Field(
         default=0, sa_column_kwargs={"server_default": "0"}
     )
+    # Pre-call_tool fence stamp (066_wire_send_started_at). Set under row lock
+    # when send is authorized so confirmed_not_delivered cannot refund in the
+    # gap before the wire call. Cleared on terminal completion.
+    wire_send_started_at: Optional[datetime] = Field(
+        sa_type=NaiveUTCDateTime, default=None
+    )
     reconciled_at: Optional[datetime] = Field(sa_type=NaiveUTCDateTime, default=None)
 
     model_config = {"arbitrary_types_allowed": True}

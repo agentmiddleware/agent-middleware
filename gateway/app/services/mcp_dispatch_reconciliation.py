@@ -507,6 +507,18 @@ class McpDispatchReconciliationService:
                     attempt.attempt_id,
                     type(exc).__name__,
                 )
+                try:
+                    await self._dispatch.touch_incomplete_settlement_after_failure(
+                        attempt_id=attempt.attempt_id,
+                        expected_updated_at=attempt.updated_at,
+                    )
+                except Exception as touch_exc:
+                    logger.warning(
+                        "mcp_dispatch_incomplete_settlement_touch_failed "
+                        "attempt_id=%s error=%s",
+                        attempt.attempt_id,
+                        type(touch_exc).__name__,
+                    )
             except Exception as exc:
                 failed.append(attempt.attempt_id)
                 logger.warning(
@@ -514,6 +526,18 @@ class McpDispatchReconciliationService:
                     attempt.attempt_id,
                     type(exc).__name__,
                 )
+                try:
+                    await self._dispatch.touch_incomplete_settlement_after_failure(
+                        attempt_id=attempt.attempt_id,
+                        expected_updated_at=attempt.updated_at,
+                    )
+                except Exception as touch_exc:
+                    logger.warning(
+                        "mcp_dispatch_incomplete_settlement_touch_failed "
+                        "attempt_id=%s error=%s",
+                        attempt.attempt_id,
+                        type(touch_exc).__name__,
+                    )
 
         return DispatchReconciliationResult(
             prepared_finalized=prepared_finalized,

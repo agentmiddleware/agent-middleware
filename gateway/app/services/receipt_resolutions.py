@@ -325,6 +325,9 @@ async def _assert_not_delivered_settlement_supported(receipt_id: str) -> None:
     Charged receipts without an MCP dispatch attempt (for example AWI HTTP)
     have no reservation-release path here. Appending first would leave a
     durable confirmed_not_delivered row while the debit stayed charged.
+    Also refuse while ``wire_send_started_at`` is set: the pre-call fence
+    stamped send authority and the worker has not yet reached a terminal
+    state, so a refund could race a delivery still on the wire.
     """
     factory = get_session_factory()
     async with factory() as session:
@@ -334,6 +337,14 @@ async def _assert_not_delivered_settlement_supported(receipt_id: str) -> None:
         if receipt.outcome != "delivery_uncertain":
             raise ReceiptResolutionError("receipt_not_delivery_uncertain")
         if receipt.dispatch_attempt_id is not None:
+            attempt = await session.get(
+                McpDispatchAttemptModel, receipt.dispatch_attempt_id
+            )
+            # Refuse while the pre-call_tool fence stamp is set, including when
+            # the attempt is still claimed. Terminal complete clears the stamp
+            # before settlement is expected to run.
+            if attempt is not None and attempt.wire_send_started_at is not None:
+                raise ReceiptResolutionError("resolution_dispatch_in_flight")
             return
         if receipt.ledger_entry_id is not None:
             raise ReceiptResolutionError("resolution_settlement_unsupported")

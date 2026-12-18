@@ -82,9 +82,11 @@ Keep these out of the wedge until a design partner requires them:
   redispatches automatically, and requires operator or upstream reconciliation.
   Bootstrap admins settle via `POST /v1/receipts/{receipt_id}/resolution`
   (`confirmed_success` keeps the debit; `confirmed_not_delivered` refunds it
-  and releases reserved permit budget). A registered status lookup may later
-  append `confirmed_success` when delivery is proven; a bare not-delivered
-  answer never auto-refunds.
+  and releases reserved permit budget). Before `call_tool`, a claimed attempt
+  stamps `wire_send_started_at` so `confirmed_not_delivered` cannot refund
+  while send is in flight; terminal completion clears the stamp. A registered
+  status lookup may later append `confirmed_success` when delivery is proven;
+  a bare not-delivered answer never auto-refunds.
 - The gateway's at-most-once dispatch and debit per key does not make a
   remote side effect happen only once unless the upstream honors the forwarded
   idempotency key. Operators may declare `honors_idempotency_key` on a tool;

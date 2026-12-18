@@ -30,6 +30,7 @@ from app.services.mcp_dispatch_reconciliation import (
 )
 from app.services.permits import get_permit_service
 from app.services.receipt_resolutions import (
+    ReceiptResolutionError,
     append_resolution,
     get_resolution,
     resolve_and_settle,
@@ -104,14 +105,98 @@ async def test_send_fence_blocks_after_confirmed_not_delivered(client, clean_dat
     before a resumed worker can call_tool.
     """
     seed, receipt = await _uncertain_with_debit(client, "copilot-fence")
-    await get_mcp_dispatch_attempt_service().assert_dispatch_send_authorized(
-        seed.attempt_id
-    )
     await resolve_and_settle(receipt.receipt_id, "confirmed_not_delivered")
     with pytest.raises(DispatchClaimUnavailableError, match="revoked_by_settlement"):
         await get_mcp_dispatch_attempt_service().assert_dispatch_send_authorized(
             seed.attempt_id
         )
+
+
+@pytest.mark.anyio
+async def test_wire_send_stamp_blocks_not_delivered_settlement(client, clean_database):
+    """Bugbot: durable fence refuses confirmed_not_delivered while send is open."""
+    seed, receipt = await _uncertain_with_debit(client, "copilot-wire-fence")
+    stamped_at = utc_now() - timedelta(seconds=5)
+    factory = get_session_factory()
+    async with factory() as session:
+        async with session.begin():
+            row = await session.get(McpDispatchAttemptModel, seed.attempt_id)
+            assert row is not None
+            row.wire_send_started_at = stamped_at
+            session.add(row)
+
+    with pytest.raises(ReceiptResolutionError, match="dispatch_in_flight"):
+        await resolve_and_settle(receipt.receipt_id, "confirmed_not_delivered")
+    assert await get_resolution(receipt.receipt_id) is None
+    assert await _ledger_counts(seed.wallet_id) == (1, 0)
+
+    async with factory() as session:
+        async with session.begin():
+            row = await session.get(McpDispatchAttemptModel, seed.attempt_id)
+            assert row is not None
+            row.wire_send_started_at = None
+            session.add(row)
+
+    await resolve_and_settle(receipt.receipt_id, "confirmed_not_delivered")
+    assert await _ledger_counts(seed.wallet_id) == (1, 1)
+
+
+@pytest.mark.anyio
+async def test_assert_send_authorized_stamps_claimed_attempt(client, clean_database):
+    """Bugbot: pre-call_tool fence stamps wire_send_started_at under the lock."""
+    seed = await _seed_claimed(client, "copilot-stamp-claimed")
+    service = get_mcp_dispatch_attempt_service()
+    before = await _attempt(seed.attempt_id)
+    assert before.wire_send_started_at is None
+    assert before.state == "dispatch_claimed"
+
+    await service.assert_dispatch_send_authorized(seed.attempt_id)
+    stamped = await _attempt(seed.attempt_id)
+    assert stamped.wire_send_started_at is not None
+
+    await service.complete(
+        attempt_id=seed.attempt_id,
+        state="delivery_uncertain",
+        result_payload={"error": "delivery_uncertain"},
+        error_code="delivery_uncertain",
+        max_result_bytes=4096,
+    )
+    after = await _attempt(seed.attempt_id)
+    assert after.wire_send_started_at is None
+    assert after.state == "delivery_uncertain"
+
+
+@pytest.mark.anyio
+async def test_incomplete_settlement_failure_rotates_updated_at(
+    client, clean_database, monkeypatch
+):
+    """Bugbot: sticky incomplete settlement failure must bump updated_at."""
+    seed, receipt = await _uncertain_with_debit(client, "copilot-rotate")
+    await append_resolution(receipt.receipt_id, "confirmed_not_delivered")
+
+    factory = get_session_factory()
+    stale_at = utc_now() - timedelta(minutes=30)
+    async with factory() as session:
+        async with session.begin():
+            row = await session.get(McpDispatchAttemptModel, seed.attempt_id)
+            assert row is not None
+            row.updated_at = stale_at
+            session.add(row)
+
+    async def _boom(_receipt_id: str, _outcome: str):
+        raise RuntimeError("settlement_sticky_boom")
+
+    monkeypatch.setattr(
+        "app.services.mcp_dispatch_reconciliation.resolve_and_settle",
+        _boom,
+    )
+    result = await McpDispatchReconciliationService(
+        max_result_bytes=4096, status_lookups={}
+    ).reconcile(idle_seconds=0)
+    assert seed.attempt_id in result.failed_attempt_ids
+    rotated = await _attempt(seed.attempt_id)
+    assert rotated.updated_at > stale_at
+    assert rotated.debit_refunded_at is None
 
 
 @pytest.mark.anyio

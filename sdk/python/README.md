@@ -52,17 +52,42 @@ python -m pip install -e './sdk/python[mcp]'
 `tools/call` flow. Each tool advertises the gateway's own `inputSchema`, so call
 it with the tool's arguments directly, for example `{"text": "hi"}` for
 `partner.notes.write`. The bridge forwards them unchanged and the gateway
-validates them. Authenticate with a wallet-scoped `B2A_API_KEY`; the gateway
-mints a bounded permit for the call. The tool does not accept `permit_id`.
-Supply `io.agentmiddleware/idempotency_key` in the request `_meta` using a
-stable logical call ID, such as the LLM `tool_call.id`. The bridge forwards it
-verbatim as `Idempotency-Key` and refuses keys that are not printable ASCII or
-have leading or trailing whitespace.
-A retry with the same idempotency key must return the original receipt instead
-of dispatching again. The gateway also reuses the original permit for that
-key. Calls without a caller key get a new permit and cannot be safely retried
-as the same logical call. Action-bound tools that require trusted issuance
-return `action_permit_required` on this flow.
+validates them. Set `B2A_API_URL` to a trusted gateway (HTTPS outside local
+development). The bridge sends your wallet-scoped `B2A_API_KEY` to that
+gateway for both catalog discovery and invocation. It never follows redirects.
+The `list` and `generate` commands also use this key for the configured gateway.
+When you override `--api-url` to inspect a different gateway these two commands
+remain anonymous. Set both environment variables to select another wallet
+and gateway together.
+
+Ordinary callers need an issued permit by default. Pass the permit ID and
+a stable request key through the MCP client's request metadata. For example,
+with an initialized Python MCP session, an issued permit and a saved request key:
+
+```python
+result = await session.call_tool(
+    "partner.notes.write",
+    {"text": "hi"},
+    meta={
+        "io.agentmiddleware/permit_id": permit_id,
+        "io.agentmiddleware/idempotency_key": request_key,
+    },
+)
+```
+
+The bridge forwards the permit in `params._meta` and the key verbatim in
+`Idempotency-Key`. Both stay separate from the tool arguments. Use printable
+ASCII of at most 128 characters without surrounding whitespace. A missing key on
+an explicit permit, or a blank or non-string permit received by the bridge,
+stops the request locally. Supply a nonempty string. Some clients omit null
+metadata entirely, which the gateway sees as a missing permit.
+Reuse the same key, permit and arguments to retrieve a completed call's receipt
+without dispatching again. See the [quickstart](../../QUICKSTART.md) for issuance.
+
+Only the demo tenant and callers with automatic issuance enabled may omit
+the permit. Unkeyed calls can be refused or deduplicated for a limited window.
+After that window a repeat can incur a new charge. Always keep the request key
+for consequential calls.
 
 ### Historical release
 
@@ -98,8 +123,10 @@ With the client and gateway from this checkout, use `preflight_tool()`
 before a call on an explicit permit. The async `AgentMiddlewareClient`
 and blocking `SyncAgentMiddlewareClient` accept the same arguments.
 Pass the same tool name, arguments, `wallet_id`, `permit_id`, and
-`idempotency_key` as `invoke_tool()`. Both methods reject keys with leading
-or trailing whitespace before sending a request. The same rule applies to
+`idempotency_key` as `invoke_tool()`. Both methods encode the key as UTF-8
+in the HTTP header and preserve the original text without Unicode normalization.
+The limit is 128 characters. Both methods reject keys with leading or trailing
+whitespace before sending a request. The same rule applies to
 `Client.call()`, `call_mcp_tool()` and `mcp.invoke_service()`. If you relied
 on automatic trimming, pass the exact key your first call sent.
 If the operator requires a signed intent, pass the same grant in `intent=`

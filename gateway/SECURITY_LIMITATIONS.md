@@ -88,7 +88,10 @@ Keep these out of the wedge until a design partner requires them:
   (Preview; SEL-863). Unknown (`None`) is never treated as True. A declared
   `status_endpoint` is snapshotted and, when a status lookup is also
   registered for the origin, preferred during reconciliation; the declaration
-  alone does not invent a network call.
+  alone does not invent a network call. An optional caller `intent_id` can bind
+  one intent across request keys on the same wallet and permit for upstream MCP
+  tools; local tools refuse a supplied `intent_id`. Omitting it leaves per-key
+  behavior unchanged. Neither replaces upstream exactly-once semantics.
 - The configured upstream path atomically enforces the permit's `max_credits`
   ceiling and `max_calls_per_tool` counters (supported since 8c95229, PR #476).
   It rejects permits carrying `aggregate_value_cap` before reservation or

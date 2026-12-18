@@ -373,13 +373,6 @@ _DISPATCH_CLEANUP_MARGIN_SECONDS = 30
 # newly deployed worker cannot reap a still-live claim created by an older one.
 MAX_UPSTREAM_CONNECT_TIMEOUT_SECONDS = 600
 MAX_UPSTREAM_CALL_TIMEOUT_SECONDS = 3600
-# After the send fence stamps wire_send_started_at, confirmed_not_delivered
-# refuses while the stamp is younger than this. Past the max call timeout a
-# live worker cannot still be inside session.call_tool, so a crashed worker
-# that never cleared the stamp cannot block settlement forever.
-WIRE_SEND_STAMP_MAX_AGE_SECONDS = (
-    MAX_UPSTREAM_CALL_TIMEOUT_SECONDS + _DISPATCH_CLEANUP_MARGIN_SECONDS
-)
 _DISPATCH_RECONCILIATION_IDLE_SECONDS = max(
     _MIN_DISPATCH_IDLE_SECONDS,
     MAX_UPSTREAM_CONNECT_TIMEOUT_SECONDS
@@ -3037,6 +3030,7 @@ class McpDispatchAttemptService:
         if not attempt_id:
             raise DispatchAttemptError("dispatch_attempt_invalid")
         factory = get_session_factory()
+        abort_reason: str | None = None
         async with factory() as session:
             async with session.begin():
                 attempt = await session.get(
@@ -3046,50 +3040,62 @@ class McpDispatchAttemptService:
                 )
                 if attempt is None:
                     raise DispatchAttemptError("dispatch_attempt_not_found")
+                now = utc_now()
                 if attempt.debit_refunded_at is not None:
-                    raise DispatchClaimUnavailableError(
-                        "dispatch_send_revoked_by_settlement"
-                    )
-                receipt = (
-                    await session.execute(
-                        select(ReceiptModel).where(
-                            cast(
-                                ColumnElement[bool],
-                                ReceiptModel.dispatch_attempt_id == attempt_id,
-                            )
-                        )
-                    )
-                ).scalar_one_or_none()
-                if receipt is not None:
-                    resolution = (
+                    abort_reason = "dispatch_send_revoked_by_settlement"
+                else:
+                    receipt = (
                         await session.execute(
-                            select(ReceiptResolutionModel).where(
+                            select(ReceiptModel).where(
                                 cast(
                                     ColumnElement[bool],
-                                    ReceiptResolutionModel.receipt_id
-                                    == receipt.receipt_id,
+                                    ReceiptModel.dispatch_attempt_id == attempt_id,
                                 )
                             )
                         )
                     ).scalar_one_or_none()
+                    if receipt is not None:
+                        resolution = (
+                            await session.execute(
+                                select(ReceiptResolutionModel).where(
+                                    cast(
+                                        ColumnElement[bool],
+                                        ReceiptResolutionModel.receipt_id
+                                        == receipt.receipt_id,
+                                    )
+                                )
+                            )
+                        ).scalar_one_or_none()
+                        if (
+                            resolution is not None
+                            and resolution.outcome == "confirmed_not_delivered"
+                        ):
+                            abort_reason = "dispatch_send_revoked_by_settlement"
+                    # Finding 2: a worker paused after claim can resume after
+                    # reconciliation parks the attempt as delivery_uncertain.
+                    # Send is only open while still claimed (or legacy
+                    # dispatched). A second fence call after park clears the
+                    # stamp and aborts.
                     if (
-                        resolution is not None
-                        and resolution.outcome == "confirmed_not_delivered"
+                        abort_reason is None
+                        and attempt.state not in DISPATCH_SENT_STATES
                     ):
-                        raise DispatchClaimUnavailableError(
-                            "dispatch_send_revoked_by_settlement"
-                        )
-                # Finding 2: a worker paused after claim can resume after
-                # reconciliation parks the attempt as delivery_uncertain.
-                # Send is only open while still claimed (or legacy dispatched).
-                if attempt.state not in DISPATCH_SENT_STATES:
-                    raise DispatchClaimUnavailableError("dispatch_attempt_advanced")
-                # Stamp before releasing the lock so confirmed_not_delivered
-                # settlement sees an in-flight send and refuses the refund.
-                now = utc_now()
-                attempt.wire_send_started_at = now
-                attempt.updated_at = now
-                session.add(attempt)
+                        abort_reason = "dispatch_attempt_advanced"
+                if abort_reason is not None:
+                    # Commit the stamp clear before raising so settlement is
+                    # not blocked after this worker gives up without sending.
+                    if attempt.wire_send_started_at is not None:
+                        attempt.wire_send_started_at = None
+                        attempt.updated_at = now
+                        session.add(attempt)
+                else:
+                    # Stamp before releasing the lock so confirmed_not_delivered
+                    # settlement sees an in-flight send and refuses the refund.
+                    attempt.wire_send_started_at = now
+                    attempt.updated_at = now
+                    session.add(attempt)
+        if abort_reason is not None:
+            raise DispatchClaimUnavailableError(abort_reason)
 
     async def touch_incomplete_settlement_after_failure(
         self,

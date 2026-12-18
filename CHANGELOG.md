@@ -16,11 +16,12 @@ This repository starts with a fresh history. Releases are listed here once tagge
   reconciliation parks `delivery_uncertain`), and a still-claimed attempt
   stamps `wire_send_started_at` under a row lock so `confirmed_not_delivered`
   cannot refund while send is in flight (`resolution_dispatch_in_flight`).
-  Worker terminal completion and exact terminal replay clear the stamp;
-  reconciler parking to `delivery_uncertain` keeps a fresh stamp so a refund
-  cannot race a resumed `call_tool`. Stamps older than the max upstream call
-  timeout are treated as abandoned. A complete conflict continues money
-  handling only when the durable terminal matches the observed outcome.
+  Worker terminal completion, exact terminal replay, and an aborting send
+  fence clear the stamp; reconciler parking to `delivery_uncertain` keeps it
+  so a refund cannot race a resumed `call_tool`. A second fence call
+  immediately before `call_tool` refuses after park and clears the stamp.
+  Stamp age alone never unlocks settlement. A complete conflict continues
+  money handling only when the durable terminal matches the observed outcome.
   Incomplete settlement recovery bumps `updated_at` on failure so a sticky
   row rotates instead of starving the batch. Migration
   `066_wire_send_started_at`.

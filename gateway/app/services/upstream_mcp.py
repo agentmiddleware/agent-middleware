@@ -1081,6 +1081,12 @@ class UpstreamMcpAdapter:
                 dispatch_started = True
                 if before_send is not None:
                     try:
+                        # First fence stamps send authority. A second call
+                        # immediately before the wire call catches a pause
+                        # after the first fence during which reconciliation
+                        # parked the attempt or settlement refunded; that
+                        # abort clears the stamp so settlement is not stuck.
+                        await before_send()
                         await before_send()
                     except UpstreamMcpDispatchClaimUnavailableError as exc:
                         # Settlement revoked send authority before the wire

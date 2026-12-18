@@ -23,6 +23,7 @@ from urllib.parse import urlencode
 import httpx
 
 DEFAULT_API_URL = os.getenv("B2A_API_URL", "http://localhost:8000")
+_PERMIT_META_KEY = "io.agentmiddleware/permit_id"
 _ASCII_PRINTABLE_MIN = 32
 _ASCII_PRINTABLE_MAX = 126
 _UNCERTAIN_OUTCOME_HINT = (
@@ -50,6 +51,8 @@ def _printable_ascii_idempotency_key(idempotency_key: str) -> str:
         raise ValueError("idempotency_key must not be blank")
     if idempotency_key != idempotency_key.strip():
         raise ValueError("idempotency_key must not have leading or trailing whitespace")
+    if len(idempotency_key) > 128:
+        raise ValueError("idempotency_key must be at most 128 characters")
     if any(
         ord(char) < _ASCII_PRINTABLE_MIN or ord(char) > _ASCII_PRINTABLE_MAX
         for char in idempotency_key
@@ -134,6 +137,8 @@ def generate_manifest(
     output_path: str | None = None,
     api_url: str = DEFAULT_API_URL,
     category: str | None = None,
+    *,
+    api_key: str | None = None,
 ) -> dict[str, Any]:
     """
     Fetch the MCP tools.json manifest from the API.
@@ -142,15 +147,17 @@ def generate_manifest(
         output_path: Optional path to save the manifest
         api_url: B2A API URL
         category: Optional category filter
+        api_key: Wallet credential for the configured gateway, if required
 
     Returns:
         The tools.json manifest
     """
-    url = f"{api_url}/mcp/tools.json"
+    url = f"{api_url.rstrip('/')}/mcp/tools.json"
     if category:
         url = f"{url}?{urlencode({'category': category})}"
 
-    response = httpx.get(url, timeout=30.0, follow_redirects=False)
+    headers = {"X-API-Key": api_key} if api_key else {}
+    response = httpx.get(url, headers=headers, timeout=30.0, follow_redirects=False)
     response.raise_for_status()
     manifest = response.json()
 
@@ -226,9 +233,11 @@ def generate_standalone_server(
 def list_tools(
     api_url: str = DEFAULT_API_URL,
     category: str | None = None,
+    *,
+    api_key: str | None = None,
 ) -> None:
     """List all available MCP tools."""
-    manifest = generate_manifest(api_url=api_url, category=category)
+    manifest = generate_manifest(api_url=api_url, category=category, api_key=api_key)
     tools = manifest.get("tools", [])
 
     print()
@@ -272,11 +281,11 @@ async def invoke_service(
         ValueError: if a supplied key is blank, padded, overlong, or contains control
             characters (nothing is sent).
     """
+    from .client import AgentMiddlewareClient, _idempotency_headers
+
     if idempotency_key is None:
         key = uuid.uuid4().hex
     else:
-        from .client import AgentMiddlewareClient
-
         key = AgentMiddlewareClient._validate_idempotency_key(
             idempotency_key,
             reject_padding=True,
@@ -284,11 +293,9 @@ async def invoke_service(
     async with httpx.AsyncClient() as client:
         response = await client.post(
             f"{api_url}/mcp/tools/{service_id}/invoke",
-            headers={
-                "X-API-Key": api_key,
-                "Content-Type": "application/json",
-                "Idempotency-Key": key,
-            },
+            headers=_idempotency_headers(
+                key, {"X-API-Key": api_key, "Content-Type": "application/json"}
+            ),
             json={
                 "name": service_id,
                 "arguments": input_data,
@@ -339,7 +346,8 @@ async def serve_async(
         def model_dump_one_level(self) -> dict[str, Any]:
             return {"arguments": dict(self.model_extra or {})}
 
-    manifest = generate_manifest(api_url=api_url)
+    api_url = api_url.rstrip("/")
+    manifest = generate_manifest(api_url=api_url, api_key=os.getenv("B2A_API_KEY"))
     tools = manifest.get("tools", [])
 
     mcp = FastMCP("B2A Marketplace", port=port)
@@ -349,7 +357,13 @@ async def serve_async(
         input_data: dict,
         api_key: str,
         idempotency_key: str | None,
+        permit_id: str | None,
     ) -> Any:
+        params: dict[str, Any] = {"name": service_id, "arguments": input_data}
+        if permit_id is not None:
+            if idempotency_key is None:
+                raise ValueError("idempotency_key_required")
+            params["_meta"] = {_PERMIT_META_KEY: permit_id}
         headers = {
             "X-API-Key": api_key,
             "Content-Type": "application/json",
@@ -366,7 +380,7 @@ async def serve_async(
                         "jsonrpc": "2.0",
                         "id": 1,
                         "method": "tools/call",
-                        "params": {"name": service_id, "arguments": input_data},
+                        "params": params,
                     },
                     timeout=30.0,
                     follow_redirects=False,
@@ -441,12 +455,15 @@ async def serve_async(
         def create_handler(svc_id: str, schema: dict[str, Any]):
             async def handler(ctx: Context, arguments: dict[str, Any]) -> Any:
                 meta = ctx.request_context.meta
-                metadata = (
-                    meta.model_dump(mode="json", by_alias=True, exclude_none=True)
-                    if meta is not None
-                    else {}
-                )
+                # Read only AMW fields. An explicit null must never become
+                # an absent permit on a gateway that permits automatic issuance.
+                metadata = (meta.model_extra or {}) if meta is not None else {}
                 idempotency_key = metadata.get("io.agentmiddleware/idempotency_key")
+                permit_id = metadata.get(_PERMIT_META_KEY)
+                if _PERMIT_META_KEY in metadata and (
+                    not isinstance(permit_id, str) or not permit_id.strip()
+                ):
+                    raise ValueError("invalid_permit_reference")
                 legacy = _legacy_kwargs_content(schema, arguments)
                 if legacy is not None:
                     arguments = legacy
@@ -455,6 +472,7 @@ async def serve_async(
                     input_data=arguments,
                     api_key=os.getenv("B2A_API_KEY", ""),
                     idempotency_key=idempotency_key,
+                    permit_id=permit_id,
                 )
 
             return handler
@@ -541,11 +559,19 @@ def main() -> None:
 
     args = parser.parse_args()
 
+    # The read-only CLI commands used to be anonymous. Never attach an
+    # ambient wallet key to a different endpoint selected for inspection.
+    catalog_key = None
+    if args.command in {"list", "generate"} and args.api_url.rstrip("/") == DEFAULT_API_URL.rstrip(
+        "/"
+    ):
+        catalog_key = os.getenv("B2A_API_KEY")
     if args.command == "generate":
         manifest = generate_manifest(
             output_path=args.output,
             api_url=args.api_url,
             category=args.category,
+            api_key=catalog_key,
         )
         print(f"Generated manifest with {len(manifest.get('tools', []))} tools")
 
@@ -560,7 +586,7 @@ def main() -> None:
             parser.error(str(exc))
 
     elif args.command == "list":
-        list_tools(api_url=args.api_url, category=args.category)
+        list_tools(api_url=args.api_url, category=args.category, api_key=catalog_key)
 
     elif args.command == "serve":
         serve(

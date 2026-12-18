@@ -189,3 +189,12 @@ This repository starts with a fresh history. Releases are listed here once tagge
   empty string, and `amw-replay` writes `receipts.jsonl`, `summary.json`, and
   `keys.json` atomically (temp file in the output dir, then rename), leaving no
   partial outputs or temp files when a write fails.
+
+### Gateway (Preview)
+
+**ACP checkout: less work around payment, and safer payment writes under contention** ([#546](https://github.com/agentmiddleware/agent-middleware/pull/546))
+
+* Checkout no longer refreshes the permit at issue time. It reads the permit ID, then loads the permit once for authorization, and reuses the result of the guarded reservation update as the validated permit. ([#546](https://github.com/agentmiddleware/agent-middleware/pull/546))
+* The charge checkpoint, completion and cleanup are now bound to the request that acquired the payment intent, and ownership is checked inside the write itself. A delayed request can no longer change a record that a replacement request now owns. ([#546](https://github.com/agentmiddleware/agent-middleware/pull/546))
+* If a charge settles after its request lost ownership, the gateway makes a best effort audit entry so the charge can be reconciled. ([#546](https://github.com/agentmiddleware/agent-middleware/pull/546))
+* Unchanged: the tenant check, the fresh funding check, locked permit validation, budget predicates, and separate commits all still run. No change to normative spec behavior. ([#546](https://github.com/agentmiddleware/agent-middleware/pull/546))

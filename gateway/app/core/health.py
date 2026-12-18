@@ -660,6 +660,24 @@ PUBLIC_DEPENDENCY_KEYS: frozenset[str] = frozenset(
 )
 
 
+# Fields of the upstream MCP probe result that are safe on the
+# unauthenticated surface: the verdict, the sanitized error (a constant
+# string from the probe, never driver text), and the probe latency. The
+# probe also reports the upstream origin (an internal service address),
+# the upstream tool name, id, mode and count, and the call and dispatch
+# counters; that is operator detail and stays in the full report. This is
+# the same projection _public_mqtt_probe applies to the broker probe.
+_PUBLIC_UPSTREAM_MCP_ENTRY_KEYS = frozenset({"status", "error", "latency_ms"})
+
+
+def _public_upstream_mcp_entry(result: dict[str, Any]) -> dict[str, Any]:
+    return {
+        key: value
+        for key, value in result.items()
+        if key in _PUBLIC_UPSTREAM_MCP_ENTRY_KEYS
+    }
+
+
 def build_public_dependency_report(full_report: dict[str, Any]) -> dict[str, Any]:
     """Project the full dependency report onto the wedge's public surface.
 
@@ -675,13 +693,19 @@ def build_public_dependency_report(full_report: dict[str, Any]) -> dict[str, Any
     list are recomputed from the projected set so a hidden proof-surface
     dependency can never flip the public status.
 
+    Entries pass through whole except ``upstream_mcp``: that probe's result
+    names the upstream origin and tool and carries the call and dispatch
+    counters, so its entry is projected onto status, error and latency
+    (see ``_public_upstream_mcp_entry``). The other public entries report
+    no internal addressing or traffic detail.
+
     Simulation posture remains available to operators in the startup log
     (``phase="runtime_posture"``). The full report remains available on
     deployments that mount proof surfaces, where those flags and probes
     describe live, reachable routes.
     """
     dependencies = {
-        name: result
+        name: (_public_upstream_mcp_entry(result) if name == "upstream_mcp" else result)
         for name, result in full_report["dependencies"].items()
         if name in PUBLIC_DEPENDENCY_KEYS
     }

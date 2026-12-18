@@ -24,7 +24,10 @@ from app.db.models import (
     ResolutionChainHeadModel,
 )
 from app.services.agent_money import get_agent_money
-from app.services.mcp_dispatch_attempts import get_mcp_dispatch_attempt_service
+from app.services.mcp_dispatch_attempts import (
+    WIRE_SEND_STAMP_MAX_AGE_SECONDS,
+    get_mcp_dispatch_attempt_service,
+)
 from app.services.ownership import CallerIdentity
 from app.services.permits import get_permit_service
 from app.services.receipts import get_receipt_service
@@ -325,9 +328,10 @@ async def _assert_not_delivered_settlement_supported(receipt_id: str) -> None:
     Charged receipts without an MCP dispatch attempt (for example AWI HTTP)
     have no reservation-release path here. Appending first would leave a
     durable confirmed_not_delivered row while the debit stayed charged.
-    Also refuse while ``wire_send_started_at`` is set: the pre-call fence
-    stamped send authority and the worker has not yet reached a terminal
-    state, so a refund could race a delivery still on the wire.
+    Also refuse while a fresh ``wire_send_started_at`` is set: the pre-call
+    fence stamped send authority and the worker has not yet reached a
+    terminal state, so a refund could race a delivery still on the wire.
+    Stamps older than ``WIRE_SEND_STAMP_MAX_AGE_SECONDS`` are ignored.
     """
     factory = get_session_factory()
     async with factory() as session:
@@ -340,11 +344,15 @@ async def _assert_not_delivered_settlement_supported(receipt_id: str) -> None:
             attempt = await session.get(
                 McpDispatchAttemptModel, receipt.dispatch_attempt_id
             )
-            # Refuse while the pre-call_tool fence stamp is set. Worker
+            # Refuse while a fresh pre-call_tool fence stamp is set. Worker
             # finalizers clear it; reconciler parking to delivery_uncertain
-            # keeps it so a refund cannot race a resumed call_tool.
+            # keeps a fresh stamp so a refund cannot race a resumed call_tool.
+            # Stamps older than WIRE_SEND_STAMP_MAX_AGE_SECONDS are treated as
+            # abandoned (crashed worker) so settlement is not blocked forever.
             if attempt is not None and attempt.wire_send_started_at is not None:
-                raise ReceiptResolutionError("resolution_dispatch_in_flight")
+                age = (utc_now() - attempt.wire_send_started_at).total_seconds()
+                if age < WIRE_SEND_STAMP_MAX_AGE_SECONDS:
+                    raise ReceiptResolutionError("resolution_dispatch_in_flight")
             return
         if receipt.ledger_entry_id is not None:
             raise ReceiptResolutionError("resolution_settlement_unsupported")

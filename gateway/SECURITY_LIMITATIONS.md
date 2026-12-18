@@ -85,7 +85,11 @@ Keep these out of the wedge until a design partner requires them:
   and releases reserved permit budget). Before `call_tool`, send is refused
   once the attempt has left a claimed state, and a still-claimed attempt
   stamps `wire_send_started_at` so `confirmed_not_delivered` cannot refund
-  while send is in flight; terminal completion clears the stamp. A registered
+  while send is in flight; terminal completion and exact terminal replay clear
+  the stamp. Reconciler parking to `delivery_uncertain` keeps a fresh stamp so
+  a paused worker that already passed the fence cannot be refunded mid-send;
+  stamps older than the max upstream call timeout are treated as abandoned.
+  A registered
   status lookup may later append `confirmed_success` when delivery is proven;
   a bare not-delivered answer never auto-refunds.
 - The gateway's at-most-once dispatch and debit per key does not make a

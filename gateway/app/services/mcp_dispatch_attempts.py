@@ -373,6 +373,13 @@ _DISPATCH_CLEANUP_MARGIN_SECONDS = 30
 # newly deployed worker cannot reap a still-live claim created by an older one.
 MAX_UPSTREAM_CONNECT_TIMEOUT_SECONDS = 600
 MAX_UPSTREAM_CALL_TIMEOUT_SECONDS = 3600
+# After the send fence stamps wire_send_started_at, confirmed_not_delivered
+# refuses while the stamp is younger than this. Past the max call timeout a
+# live worker cannot still be inside session.call_tool, so a crashed worker
+# that never cleared the stamp cannot block settlement forever.
+WIRE_SEND_STAMP_MAX_AGE_SECONDS = (
+    MAX_UPSTREAM_CALL_TIMEOUT_SECONDS + _DISPATCH_CLEANUP_MARGIN_SECONDS
+)
 _DISPATCH_RECONCILIATION_IDLE_SECONDS = max(
     _MIN_DISPATCH_IDLE_SECONDS,
     MAX_UPSTREAM_CONNECT_TIMEOUT_SECONDS
@@ -2469,6 +2476,17 @@ class McpDispatchAttemptService:
                         or attempt.error_code != error_code
                     ):
                         raise DispatchAttemptConflictError("dispatch_terminal_conflict")
+                    # Exact replay (reconciler parked first; worker finishes with
+                    # the same uncertain payload) must still clear an open send
+                    # fence when the caller asks, or confirmed_not_delivered stays
+                    # blocked with no conflict path to run.
+                    if (
+                        clear_wire_send_stamp
+                        and attempt.wire_send_started_at is not None
+                    ):
+                        attempt.wire_send_started_at = None
+                        attempt.updated_at = utc_now()
+                        session.add(attempt)
                     return attempt
 
                 if attempt.state == DISPATCH_CLAIMED:

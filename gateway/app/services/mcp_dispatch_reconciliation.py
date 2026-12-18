@@ -654,12 +654,16 @@ class McpDispatchReconciliationService:
                     await self._finalize_terminal(terminal)
                     return "status_resolved"
             try:
+                # Keep wire_send_started_at so confirmed_not_delivered cannot
+                # refund while a worker that already passed the send fence may
+                # still call_tool. Worker finalizers clear the stamp.
                 await self._dispatch.complete(
                     attempt_id=attempt.attempt_id,
                     state="delivery_uncertain",
                     result_payload={"error": "delivery_uncertain"},
                     error_code="delivery_uncertain",
                     max_result_bytes=self._max_result_bytes,
+                    clear_wire_send_stamp=False,
                 )
             except DispatchAttemptConflictError:
                 raced = await self._required_context(attempt.attempt_id)

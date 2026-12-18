@@ -16,6 +16,7 @@ from app.db.models import (
     ControlPlaneAuditEventModel,
     McpDispatchAttemptModel,
     PermitModel,
+    ReceiptModel,
 )
 from app.main import app
 from app.services.audit_chain import is_pending_unsigned_audit_event
@@ -199,6 +200,52 @@ async def test_assert_send_authorized_stamps_claimed_attempt(client, clean_datab
         DispatchClaimUnavailableError, match="dispatch_attempt_advanced"
     ):
         await service.assert_dispatch_send_authorized(seed.attempt_id)
+
+
+@pytest.mark.anyio
+async def test_reconciler_park_preserves_wire_send_stamp(client, clean_database):
+    """Bugbot: reconciler uncertain park must not clear an open send fence."""
+    seed = await _seed_claimed(client, "copilot-park-preserve")
+    service = get_mcp_dispatch_attempt_service()
+    await service.assert_dispatch_send_authorized(seed.attempt_id)
+    stamped = await _attempt(seed.attempt_id)
+    assert stamped.wire_send_started_at is not None
+    stamp = stamped.wire_send_started_at
+
+    factory = get_session_factory()
+    async with factory() as session:
+        async with session.begin():
+            row = await session.get(McpDispatchAttemptModel, seed.attempt_id)
+            assert row is not None
+            # Make the claim idle so reconciler will park it.
+            row.updated_at = utc_now() - timedelta(minutes=10)
+            session.add(row)
+
+    result = await McpDispatchReconciliationService(
+        max_result_bytes=4096, status_lookups={}
+    ).reconcile(idle_seconds=0)
+    assert result.dispatched_uncertain >= 1
+    parked = await _attempt(seed.attempt_id)
+    assert parked.state == "delivery_uncertain"
+    assert parked.wire_send_started_at == stamp
+
+    async with factory() as session:
+        receipt = (
+            await session.execute(
+                select(ReceiptModel).where(
+                    ReceiptModel.dispatch_attempt_id == seed.attempt_id
+                )
+            )
+        ).scalar_one()
+        receipt_id = receipt.receipt_id
+
+    with pytest.raises(ReceiptResolutionError, match="dispatch_in_flight"):
+        await resolve_and_settle(receipt_id, "confirmed_not_delivered")
+
+    assert await service.clear_wire_send_stamp(seed.attempt_id) is True
+    await resolve_and_settle(receipt_id, "confirmed_not_delivered")
+    settled = await _attempt(seed.attempt_id)
+    assert settled.debit_refunded_at is not None
 
 
 @pytest.mark.anyio

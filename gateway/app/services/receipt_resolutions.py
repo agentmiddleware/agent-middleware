@@ -340,9 +340,9 @@ async def _assert_not_delivered_settlement_supported(receipt_id: str) -> None:
             attempt = await session.get(
                 McpDispatchAttemptModel, receipt.dispatch_attempt_id
             )
-            # Refuse while the pre-call_tool fence stamp is set, including when
-            # the attempt is still claimed. Terminal complete clears the stamp
-            # before settlement is expected to run.
+            # Refuse while the pre-call_tool fence stamp is set. Worker
+            # finalizers clear it; reconciler parking to delivery_uncertain
+            # keeps it so a refund cannot race a resumed call_tool.
             if attempt is not None and attempt.wire_send_started_at is not None:
                 raise ReceiptResolutionError("resolution_dispatch_in_flight")
             return

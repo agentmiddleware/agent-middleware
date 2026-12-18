@@ -100,6 +100,7 @@ from ..services.dogfood_tool import sync_dogfood_tool_registration
 from ..services.mcp_phase9_tools import sync_proof_surface_mcp_registration
 from ..services.tool_arguments import argument_violations
 from ..services.mcp_dispatch_attempts import (
+    DISPATCH_TERMINAL_STATES,
     INTENT_ID_REUSED_REASON_CODE,
     DispatchAttemptConflictError,
     DispatchClaimUnavailableError,
@@ -4572,6 +4573,12 @@ async def _execute_upstream_after_charge(
                 error_code="upstream_returned_error",
                 max_result_bytes=settings.MCP_UPSTREAM_MAX_RESPONSE_BYTES,
             )
+        except DispatchAttemptConflictError:
+            await dispatch_service.clear_wire_send_stamp(dispatch_attempt.attempt_id)
+            context = await dispatch_service.get_context(dispatch_attempt.attempt_id)
+            if context is None or context.attempt.state not in DISPATCH_TERMINAL_STATES:
+                raise
+            terminal = context.attempt
         except DispatchResultRejectedError as persistence_error:
             await raise_response_rejected(
                 persistence_rejection_code(persistence_error),
@@ -4657,13 +4664,23 @@ async def _execute_upstream_after_charge(
         raise AssertionError("unreachable")
     except UpstreamMcpDeliveryUncertainError as exc:
         terminal_payload = {"error": "delivery_uncertain"}
-        terminal = await dispatch_service.complete(
-            attempt_id=dispatch_attempt.attempt_id,
-            state="delivery_uncertain",
-            result_payload=terminal_payload,
-            error_code=exc.http_error_code or "delivery_uncertain",
-            max_result_bytes=settings.MCP_UPSTREAM_MAX_RESPONSE_BYTES,
-        )
+        try:
+            terminal = await dispatch_service.complete(
+                attempt_id=dispatch_attempt.attempt_id,
+                state="delivery_uncertain",
+                result_payload=terminal_payload,
+                error_code=exc.http_error_code or "delivery_uncertain",
+                max_result_bytes=settings.MCP_UPSTREAM_MAX_RESPONSE_BYTES,
+            )
+        except DispatchAttemptConflictError:
+            # Reconciler may have parked first while preserving the send
+            # stamp. Clear it now that the wire attempt has finished so
+            # confirmed_not_delivered settlement is not blocked forever.
+            await dispatch_service.clear_wire_send_stamp(dispatch_attempt.attempt_id)
+            context = await dispatch_service.get_context(dispatch_attempt.attempt_id)
+            if context is None or context.attempt.state not in DISPATCH_TERMINAL_STATES:
+                raise
+            terminal = context.attempt
         logger.warning(
             "mcp_upstream_delivery_uncertain",
             extra={
@@ -4710,6 +4727,12 @@ async def _execute_upstream_after_charge(
             error_code=None,
             max_result_bytes=settings.MCP_UPSTREAM_MAX_RESPONSE_BYTES,
         )
+    except DispatchAttemptConflictError:
+        await dispatch_service.clear_wire_send_stamp(dispatch_attempt.attempt_id)
+        context = await dispatch_service.get_context(dispatch_attempt.attempt_id)
+        if context is None or context.attempt.state not in DISPATCH_TERMINAL_STATES:
+            raise
+        terminal = context.attempt
     except DispatchResultRejectedError as persistence_error:
         await raise_response_rejected(
             persistence_rejection_code(persistence_error),

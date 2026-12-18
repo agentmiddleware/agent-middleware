@@ -2424,6 +2424,7 @@ class McpDispatchAttemptService:
         result_payload: dict[str, Any] | None,
         error_code: str | None,
         max_result_bytes: int,
+        clear_wire_send_stamp: bool = True,
     ) -> McpDispatchAttemptModel:
         result_json, result_size_bytes, response_hash = _validated_terminal_result(
             state=state,
@@ -2507,12 +2508,46 @@ class McpDispatchAttemptService:
                 attempt.result_size_bytes = result_size_bytes
                 attempt.response_hash = response_hash
                 attempt.error_code = error_code
-                # Send fence stamp is only meaningful while still claimed.
-                attempt.wire_send_started_at = None
+                # Worker finalizers clear the send fence. Reconciler parking to
+                # delivery_uncertain keeps it so confirmed_not_delivered cannot
+                # refund while a resumed call_tool may still run.
+                if clear_wire_send_stamp:
+                    attempt.wire_send_started_at = None
                 attempt.updated_at = now
                 attempt.completed_at = now
                 session.add(attempt)
                 return attempt
+
+    async def clear_wire_send_stamp(self, attempt_id: str) -> bool:
+        """Clear ``wire_send_started_at`` after the wire attempt has finished.
+
+        Used when terminal ``complete`` raced (reconciler already parked) so
+        settlement is not blocked by a stamp the worker can no longer clear
+        through ``complete``.
+        """
+        if not attempt_id:
+            raise DispatchAttemptError("dispatch_attempt_invalid")
+        factory = get_session_factory()
+        async with factory() as session:
+            async with session.begin():
+                result = await session.execute(
+                    sa_update(McpDispatchAttemptModel)
+                    .where(
+                        cast(
+                            ColumnElement[bool],
+                            McpDispatchAttemptModel.attempt_id == attempt_id,
+                        ),
+                        cast(
+                            ColumnElement[bool],
+                            cast(
+                                Any, McpDispatchAttemptModel.wire_send_started_at
+                            ).isnot(None),
+                        ),
+                    )
+                    .values(wire_send_started_at=None)
+                    .execution_options(synchronize_session=False)
+                )
+                return cast(Any, result).rowcount == 1
 
     async def get_context(self, attempt_id: str) -> DispatchAttemptContext | None:
         factory = get_session_factory()

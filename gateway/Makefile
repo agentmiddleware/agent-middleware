@@ -38,6 +38,13 @@ test-all:
 	uv run --with-requirements requirements.txt pytest tests/ -q
 
 # Provider transports are test doubles. Never reads provider credentials.
+.PHONY: failure-lab-recovery
+failure-lab-recovery:
+	uv run --no-project --isolated --python 3.12 --with-requirements requirements.txt --with-editable '../sdk/python[verify,mcp]' \
+	  python -m pytest -q -o asyncio_default_fixture_loop_scope=session -o asyncio_default_test_loop_scope=session \
+	  tests/test_business_operation_recovery.py tests/test_returned_error_recovery.py \
+	  tests/test_outcome_rechecks.py tests/test_innovation_pilot.py tests/test_pilot_metrics.py
+
 test-innovation-pilot:
 	uv run --no-project --isolated --python 3.12 --with-requirements requirements.txt --with-editable '../sdk/python[verify,mcp]' \
 	  python -m pytest -q tests/test_permit_not_found_idempotency_key.py tests/test_effect_free_denials.py \
@@ -45,7 +52,8 @@ test-innovation-pilot:
 	  tests/test_jev_risk_guard.py::test_unscoped_legacy_pass_cannot_bypass_review \
 	  tests/test_operation_binding.py tests/test_outcomes.py tests/test_outcome_adapters.py \
 	  tests/test_tool_diagnostics.py tests/test_refusal_audit.py tests/test_transparency.py \
-	  tests/test_intent_binding.py tests/test_pilot_metrics.py tests/test_innovation_pilot.py
+	  tests/test_intent_binding.py tests/test_pilot_metrics.py tests/test_innovation_pilot.py \
+	  tests/test_business_operation_recovery.py tests/test_returned_error_recovery.py tests/test_outcome_rechecks.py
 
 test-proof:
 	uv run --with-requirements requirements.txt pytest tests/ -q -m proof

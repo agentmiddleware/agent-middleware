@@ -64,6 +64,11 @@ local execution. A replay can therefore report one again. Match the
 `acknowledgement` by attempt ID or local receipt ID before counting.
 A null count means unknown. A claim alone cannot establish provider delivery.
 
+When `diagnostics.remediation.type` is `reconcile_before_retry`, stop
+automatic retries and check the original operation with the tool. This
+advice also applies on replay. It remains available if the optional
+snapshot read fails. An absent remediation field never authorizes a retry.
+
 Use `GET /v1/audit/invocations/{receipt_id}` with the original key for
 receipt, ledger and dispatch checks. A different credential, even in the
 same wallet, receives the same 404 as a missing receipt. This view excludes
@@ -216,7 +221,7 @@ marked API-only occur before a signed denial receipt can be created.
 | `intent_id_conflict` | API-only: header and body supply different `intent_id` values, or a same-key retry supplies an `intent_id` that differs from the stored binding (including absent versus present). | Send the same `intent_id` in both places, reuse the original binding on the same key, use a new key for a new intent, or omit the field. |
 | `intent_id_unsupported_for_backend` | API-only: the caller supplied an `intent_id` for a local tool. Caller intent binding is upstream-only. | Omit `intent_id` for local tools, or call an upstream MCP tool. |
 | `invalid_arguments` | API-only: the arguments to a local tool do not match its advertised `inputSchema`. Refused before any reservation or debit. `violations` lists each failing path and JSON Schema keyword, never a value. | Send arguments that match the `inputSchema` from `tools/list`. The same request key can be reused. |
-| `idempotency_key_reused` | API-only: the idempotency key was already used for a different request; no signed receipt is created. | Use a new idempotency key. |
+| `idempotency_key_reused` | API-only: the idempotency key was already used for a different request; no signed receipt is created. | Stop the changed request. Recover the original key and unchanged request to inspect its result. Reconcile any possible effects before using a fresh key for a distinct authorized operation. |
 | `action_permit_required` | The tool has an action binding and needs an explicit action permit. | Mint an action permit for the tool and pass its ID. |
 | `action_tool_binding_required` | The permit is an action permit but the tool has no action binding. | Use a tool with an action binding or a standard permit. |
 | `action_binding_mismatch` | The tool's current upstream binding differs from the one the action permit was minted for. | Mint a new action permit against the current binding. |
@@ -303,16 +308,32 @@ or Sentinel recovers.
 
 ### Dispatch, tool execution, and refund
 
+**A credit refund only settles AMW accounting.** A tool can complete its
+action and then report an error. Preserve the original request key and
+receipt. If the action might have started, stop automatic retries and
+reconcile with authoritative tool records. If it completed, use the existing
+result. If the state is unclear, keep the case open for operator review.
+
+Before authorizing a replacement, rule out delayed execution and confirm
+from fresh provider evidence that the original had no effect. A missing
+record alone cannot establish either condition. A fresh key starts a new
+request. The default `auto` mode blocks identical writes and unknown tool
+calls on the same permit within the repeat window, subject to overrides.
+A replacement permit falls outside this check. Neither explicit `log` mode
+nor `protect_pending` blocks a new key solely because a tool returned an
+error. See the
+[duplicate guard limits](POLICY_ENFORCEMENT.md#cross-key-duplicate-detection-remote-tools).
+
 | Reason code | Meaning | Remediation |
 |-------------|---------|-------------|
 | `upstream_prepare_failed` | Atomic authorization/dispatch preparation failed before an upstream call could start. | Repair the gateway or database preparation failure, then retry with a new idempotency key. |
 | `upstream_pre_dispatch_failed` | Charging or checkpointing failed before confirmed upstream dispatch; any discovered debit was refunded. | Fix the gateway or upstream configuration, then retry with a new idempotency key. |
-| `upstream_returned_error` | The upstream MCP server returned a tool error and the debit was refunded. | Inspect the adjacent upstream result (`error.data.upstream_result` on the JSON-RPC routes; the REST invoke route does not return it), fix the request or server, then retry with a new key. |
+| `upstream_returned_error` | The upstream MCP server returned a tool error and the debit was refunded. | Reconcile the operation with the provider. Use the adjacent tool error for diagnosis only. |
 | `response_rejected` | The upstream response was invalid or too large to retain; the dispatch occurred and the charge is retained. | Inspect dispatch/audit context and fix the response contract or size limit; do not retry automatically. |
 | `delivery_uncertain` | Dispatch may have occurred, but the terminal result is unknown; the charge is retained. | Reconcile with the upstream invocation ID before considering any retry. |
-| `tool_execution_failed` | A local registered tool raised and the debit was refunded. Arguments that do not match the tool's `inputSchema` are refused earlier as `invalid_arguments`. | Fix the tool or arguments, then retry with a new idempotency key. |
-| `refund_failed` | The tool/dispatch failed and its debit could not be refunded; an operator work item is pending. | Do not retry the action; complete and verify refund reconciliation first. |
-| `failed_refunded` | Reconciliation finalized a stale prepared or otherwise confirmed failure and compensated any debit. | Inspect adjacent dispatch error/audit context for the underlying cause; use a new key only for an intentional retry. |
+| `tool_execution_failed` | A local registered tool raised and the debit was refunded. Arguments that do not match the tool's `inputSchema` are refused earlier as `invalid_arguments`. | Reconcile any effects of the local tool before authorizing a replacement. |
+| `refund_failed` | The tool/dispatch failed and its debit could not be refunded; an operator work item is pending. | Resolve the AMW credit refund separately. Reconcile the tool action before any replacement. |
+| `failed_refunded` | Reconciliation finalized a stale prepared or otherwise confirmed failure and compensated any debit. | Check the signed reason and dispatch history. Reconcile any possible effect before authorizing a replacement. |
 
 For a governed `refund_failed`, the API error is the bare code `refund_failed`
 on `POST /mcp`, `POST /mcp/messages` and the REST invoke route, on the first

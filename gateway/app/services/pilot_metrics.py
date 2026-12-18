@@ -1,22 +1,29 @@
 """Read-only deployment totals for the bootstrap administrator.
 
-The database projects counts and times only. No tool arguments, provider
+The status endpoint projects counts and times only. No tool arguments, provider
 references, wallet labels or signatures cross the reporting boundary.
 """
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
 from typing import Any
 
-from sqlalchemy import Select, func, or_, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import JSON, Select, case, cast, func, or_, select, text, type_coerce
+from sqlalchemy.engine import URL, make_url
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import col
 
-from app.core.time import utc_now
+from app.core.db_urls import as_sqlalchemy_url
+from app.core.time import to_naive_utc, utc_now
 from app.db.database import get_session_factory
 from app.db.models import McpDispatchAttemptModel as Attempt, ReceiptModel as Receipt
+from app.db.outcome_models import ReceiptOutcomeModel as Revision
 from app.db.transparency_models import TransparencyCheckpoint, TransparencyHead
 from app.services.mcp_dispatch_attempts import (
     DUPLICATE_DENIAL_REASON_CODE,
@@ -25,17 +32,27 @@ from app.services.mcp_dispatch_attempts import (
     dispatch_reconciliation_idle_seconds,
     get_mcp_dispatch_attempt_service,
 )
+from app.services.outcome_adapters import CALENDAR_ASSERTIONS, STRIPE_ASSERTIONS
 from app.services.outcome_metrics import outcome_counts
 from app.services.outcomes import OBSERVATION_WINDOW
 from app.services.transparency import BATCH_SECONDS
 
 
+def _revision_json(session: AsyncSession):
+    raw = col(Revision.signing_input)
+    return (
+        cast(raw, JSON)
+        if session.get_bind().dialect.name == "postgresql"
+        else type_coerce(raw, JSON)
+    )
+
+
 async def _outcomes(session: AsyncSession, now: datetime) -> dict[str, int]:
-    # A signed confirmation can remain queued for a stronger direct read-back.
+    # A confirmed effect may be queued for a direct read or a later recheck.
     # Count it as open, but do not classify a known effect as unresolved.
     queued = or_(
         col(Attempt.reconcile_status).is_(None),
-        col(Attempt.reconcile_status) == "observing",
+        col(Attempt.reconcile_status).in_(("observing", "rechecking")),
     )
     review = col(Attempt.reconcile_status) == "operator_review"
 
@@ -149,3 +166,127 @@ async def pilot_status() -> dict[str, Any]:
             },
             "transparency": await _transparency(session, now),
         }
+
+
+async def recovery_metrics(session: AsyncSession) -> dict[str, int | None]:
+    """Measure recorded confirmations per dispatched, outcome-bound receipt.
+
+    Count each receipt once even when a later revision contradicts an earlier
+    confirmation. Keep the earliest confirmation time and any direct evidence
+    of a duplicate. No receipt ID or evidence reference leaves the database.
+    """
+    data = _revision_json(session)
+    trust_kind = data["observation_trust"].as_string()
+    decision = data["outcome"].as_string()
+    position = func.row_number().over(
+        partition_by=col(Receipt.receipt_id), order_by=col(Revision.sequence)
+    )
+    query = (
+        select(
+            position,
+            col(Receipt.created_at),
+            data["created_at"].as_string(),
+            trust_kind,
+            decision,
+            # Only direct adapters supply assertion IDs to this report.
+            case(
+                (
+                    (trust_kind == "provider_readback")
+                    & (decision == "confirmed_effect_mismatch"),
+                    data["assertion_results"],
+                )
+            ),
+        )
+        .select_from(Receipt)
+        .join(Attempt, col(Receipt.dispatch_attempt_id) == col(Attempt.attempt_id))
+        .outerjoin(Revision, col(Receipt.receipt_id) == col(Revision.receipt_id))
+        .where(
+            col(Attempt.outcome_contract).is_not(None),
+            col(Attempt.dispatched_at).is_not(None),
+        )
+        .order_by(col(Receipt.receipt_id), col(Revision.sequence))
+        .execution_options(yield_per=500)
+    )
+    receipts = confirmed = mismatches = duplicates = 0
+    elapsed = 0.0
+    resolved = mismatch = duplicate = False
+    uniqueness = {STRIPE_ASSERTIONS[-1], CALENDAR_ASSERTIONS[-1]}
+    async for (
+        index,
+        issued,
+        recorded,
+        trust,
+        outcome,
+        assertions,
+    ) in await session.stream(query):
+        if index == 1:
+            receipts += 1
+            resolved = mismatch = duplicate = False
+        if trust not in ("provider_signed", "provider_readback") or outcome not in (
+            "confirmed_success",
+            "confirmed_effect_mismatch",
+        ):
+            continue
+        if not resolved:
+            duration = to_naive_utc(datetime.fromisoformat(recorded)) - issued
+            if duration.total_seconds() < 0:
+                raise ValueError("invalid_receipt_chronology")
+            elapsed += duration.total_seconds()
+            confirmed += 1
+            resolved = True
+        if outcome == "confirmed_effect_mismatch":
+            if not mismatch:
+                mismatches += 1
+                mismatch = True
+            if (
+                not duplicate
+                and trust == "provider_readback"
+                and any(
+                    a["assertion_id"] in uniqueness and a["result"] == "contradicted"
+                    for a in assertions
+                )
+            ):
+                duplicates += 1
+                duplicate = True
+    return {
+        "receipts": receipts,
+        "confirmed": confirmed,
+        "unresolved": receipts - confirmed,
+        "mean_first_confirmation_ms": round(elapsed * 1000 / confirmed)
+        if confirmed
+        else None,
+        "ever_mismatched": mismatches,
+        "duplicate_readbacks": duplicates,
+    }
+
+
+async def _read_only_report() -> dict[str, int | None]:
+    """Use a separate read-only connection. Never bootstrap a database."""
+    url = make_url(as_sqlalchemy_url(os.environ["DATABASE_URL"]))
+    if url.get_backend_name() == "sqlite" and url.database:
+        path = Path(url.database).resolve(strict=True)
+        url = URL.create(
+            "sqlite+aiosqlite",
+            database=path.as_uri(),
+            query={"mode": "ro", "uri": "true"},
+        )
+    elif url.drivername != "postgresql+asyncpg":
+        raise ValueError("unsupported_reporting_database")
+    engine = create_async_engine(url, hide_parameters=True)
+    try:
+        async with AsyncSession(engine) as session, session.begin():
+            if url.drivername == "postgresql+asyncpg":
+                await session.execute(text("SET TRANSACTION READ ONLY"))
+            return await recovery_metrics(session)
+    finally:
+        await engine.dispose()
+
+
+if __name__ == "__main__":
+    try:
+        print(json.dumps(asyncio.run(_read_only_report()), sort_keys=True))
+    except Exception:
+        # Driver errors can include connection details or row values.
+        raise SystemExit(
+            "Recovery metrics unavailable. Check database configuration and schema."
+        ) from None

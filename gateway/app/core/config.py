@@ -367,6 +367,8 @@ class Settings(BaseSettings):
     # of the gateway's own trust-keys document.
     MCP_INTENT_POLICIES: dict[str, dict[str, str]] = Field(default_factory=dict)
     OUTCOMES_ENABLED: bool = False
+    # Keep direct successes under read-only observation until the original deadline.
+    OUTCOME_RECHECK_SUCCESSES: bool = False
     OUTCOME_TOOLS: dict[str, str] = Field(default_factory=dict)
     OUTCOME_TRUSTED_SIGNERS: list[dict[str, str]] = Field(default_factory=list)
     OUTCOME_STRIPE_TEST_WALLET_ID: str = ""

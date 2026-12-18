@@ -369,8 +369,6 @@ async def _check_upstream_mcp(*, include_metrics: bool = True) -> dict[str, Any]
     from ..services.service_registry import get_service_registry
 
     registry = get_service_registry()
-    # Additive field: multi tool discovery is a Preview feature, so health
-    # says so whenever it is on. Existing fields keep their meaning.
     tool_mode = (
         "multi_tool_preview"
         if settings.MCP_UPSTREAM_MULTI_TOOL_ENABLED

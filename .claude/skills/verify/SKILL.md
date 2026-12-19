@@ -99,9 +99,10 @@ python3 site/build_site.py --output <scratch>/dist
 
 Confirm `<scratch>/dist/index.html` exists. The builder refuses missing launch contacts.
 
-2. Drive the published proof verifier that the site documents:
+2. Drive the published proof verifier that the site documents (needs
+   `cryptography`; use an isolated env so a clean interpreter works):
 
-`python3 site/proof/verify_receipt.py --bundle site/proof/receipt.json --keys site/proof/trust-keys.json --expect-issuer https://api.thisisatest.tech`
+`uv run --no-project --isolated --python 3.12 --with 'cryptography>=50.0.0' python site/proof/verify_receipt.py --bundle site/proof/receipt.json --keys site/proof/trust-keys.json --expect-issuer https://api.thisisatest.tech`
 
 Expect exit 0 and a `VERIFIED` line.
 
@@ -109,19 +110,21 @@ Optional local preview (not required as evidence): `python3 -m http.server 8765 
 
 ## Examples (changes under `examples/`)
 
-`examples/one_tool_call.py` boots an in-process gateway, issues a permit, calls `partner.notes.write`, and verifies the receipt offline:
+`examples/one_tool_call.py` boots an in-process gateway, issues a permit, calls `partner.notes.write`, and verifies the receipt offline. Run in a subshell so later root-relative probes (for example integrations) still find the checkout root:
 
 ```bash
-cd gateway
-PYTHONPATH=../sdk/python/src uv run --no-project --isolated --python 3.12 \
-  --with-requirements requirements.txt \
-  --with-editable '../sdk/python[verify]' \
-  python ../examples/one_tool_call.py
+(
+  cd gateway
+  PYTHONPATH=../sdk/python/src uv run --no-project --isolated --python 3.12 \
+    --with-requirements requirements.txt \
+    --with-editable '../sdk/python[verify]' \
+    python ../examples/one_tool_call.py
+)
 ```
 
 Expect lines naming a `Receipt ID` (`rcpt-` plus hex), `Tool: partner.notes.write`, `Outcome: success`, `Credits charged: 2.00000000`, and `Verification: valid`.
 
-For `examples/mcp-client/`, start the Gateway quickstart first, provision a key and permit as in that section, export `AGENT_API_KEY`, `AMW_MCP_URL`, `AMW_TOOL`, and `AMW_PERMIT_ID`, then run the client script from `gateway/` as documented in `examples/README.md`.
+For `examples/mcp-client/`, start the Gateway quickstart first, provision a key and permit as in that section, export `AGENT_API_KEY`, `AMW_MCP_URL`, `AMW_TOOL`, and `AMW_PERMIT_ID`, then run the client script from `gateway/` as documented in `examples/README.md` (prefer a subshell or `cd` back to the repository root afterward).
 
 ## Integrations (changes under `integrations/`)
 

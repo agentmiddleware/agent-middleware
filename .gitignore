@@ -51,3 +51,5 @@ docker-compose.prod.yml
 railway.json
 railway.toml
 .railway/
+.vercel
+.env*

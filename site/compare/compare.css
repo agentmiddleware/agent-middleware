@@ -269,7 +269,8 @@ html[data-a11y-contrast="high"] body.site-light #main.compare-page {
   --ledger-body: var(--home-text);
   --ledger-muted: var(--home-muted);
   --ledger-rule: var(--home-muted);
-  --ledger-faint: var(--home-muted);
+  /* Soft surface, not muted text: even rows paint with --ledger-faint. */
+  --ledger-faint: var(--home-soft);
   --ledger-red: var(--home-error);
   --ledger-green: var(--home-text);
   --ledger-on-ink: var(--home-primary-text);

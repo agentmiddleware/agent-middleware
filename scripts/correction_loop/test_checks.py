@@ -1029,23 +1029,30 @@ class PullRequestEvidenceTests(unittest.TestCase):
         self.assertTrue(checks.is_docs_chore_path("docs/guide.md"))
         self.assertTrue(checks.is_docs_chore_path("LICENSE"))
         self.assertTrue(checks.is_docs_chore_path("LICENSE-APACHE"))
+        self.assertTrue(checks.is_docs_chore_path("LICENSE-MIT.txt"))
         self.assertTrue(checks.is_docs_chore_path("LICENSE.md"))
         self.assertTrue(checks.is_docs_chore_path("AGENTS.md"))
         self.assertFalse(checks.is_docs_chore_path("scripts/correction_loop/checks.py"))
         self.assertFalse(checks.docs_chore_only([]))
 
     def test_license_prefix_does_not_exempt_source_files(self) -> None:
-        for path in ("license.py", "licenses.json", "licensed.ts", "app/license.py"):
-            self.assertFalse(checks.is_docs_chore_path(path), path)
-            self.assertFalse(
-                checks.docs_chore_only([path]),
-                path,
-            )
-        body = "## Summary\n\nNo evidence.\n"
-        self.assertEqual(
-            self.details(body, ["license.py"]),
-            ["no Validation section"],
-        )
+        for path in (
+            "license.py",
+            "license.jsx",
+            "LICENSE.sh",
+            "LICENSE-APACHE.sh",
+            "LICENSE.exe",
+            "licenses.json",
+            "licensed.ts",
+            "app/license.py",
+        ):
+            with self.subTest(path=path):
+                self.assertFalse(checks.is_docs_chore_path(path))
+                self.assertFalse(checks.docs_chore_only([path]))
+                self.assertEqual(
+                    self.details("## Summary\n\nNo evidence.\n", [path]),
+                    ["no Validation section"],
+                )
 
     def test_a_claim_in_prose_is_not_evidence(self) -> None:
         body = "## Validation\n\n- Tests: 22 passed\n- Other checks: ruff clean\n"

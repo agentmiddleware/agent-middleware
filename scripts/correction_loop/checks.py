@@ -260,26 +260,14 @@ DOC_CHORE_NAMES = frozenset(
         "contributing.md",
         "license",
         "license.md",
+        "license.txt",
+        "license-apache",
+        "license-apache.txt",
+        "license-mit",
+        "license-mit.txt",
         "notice",
         "security.md",
     }
-)
-# LICENSE, LICENSE.md, LICENSE-APACHE, and similar. Not license.py or licenses.json.
-LICENSE_CHORE_NAME = re.compile(r"(?i)^LICENSE(?:[-.][A-Za-z0-9._-]+)?$")
-LICENSE_CODE_SUFFIXES = (
-    ".py",
-    ".pyi",
-    ".js",
-    ".mjs",
-    ".cjs",
-    ".ts",
-    ".tsx",
-    ".json",
-    ".toml",
-    ".yaml",
-    ".yml",
-    ".go",
-    ".rs",
 )
 
 
@@ -788,13 +776,6 @@ def evidence_blocks(section: str) -> list[tuple[str, str, str]]:
     return [marker.groups(default="") for marker in found if marker]
 
 
-def is_license_chore_name(name: str) -> bool:
-    """True for LICENSE and LICENSE-* / LICENSE.* chore files, not source named like them."""
-    if not LICENSE_CHORE_NAME.fullmatch(name):
-        return False
-    return not name.lower().endswith(LICENSE_CODE_SUFFIXES)
-
-
 def is_docs_chore_path(path: str) -> bool:
     """Say whether a changed path is documentation or ordinary chore only.
 
@@ -807,8 +788,6 @@ def is_docs_chore_path(path: str) -> bool:
         return False
     name = normalized.rsplit("/", 1)[-1]
     if name.lower() in DOC_CHORE_NAMES:
-        return True
-    if is_license_chore_name(name):
         return True
     return normalized.lower().endswith(DOC_CHORE_SUFFIXES)
 

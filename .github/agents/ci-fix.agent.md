@@ -38,7 +38,13 @@ python3 scripts/correction_loop/checks.py --base origin/main
 python3 scripts/correction_loop/evidence.py -- <the failing command, repaired>
 ```
 
-Use Python 3.12 and `uv` as in `AGENTS.md`. Sign off commits with `git commit -s`. Declare `Author-Engine: cursor` when the branch name does not already encode the engine.
+Use Python 3.12 and `uv` as in `AGENTS.md`. Sign off commits with `git commit -s`.
+
+Author engine (see `CONTRIBUTING.md` and `.github/workflows/engine-review-pass.yml`):
+
+- Preserve any existing `Author-Engine` commit trailer, standalone PR body line, or `author-engine:<engine>` label. Do not add a conflicting engine.
+- If the branch first path segment already names an engine (or `ci` / `dependabot` / `copilot`), leave attribution alone; do not invent a trailer.
+- Only when the branch has no such prefix and the PR has no author-engine declaration yet, add `Author-Engine: <engine>` for the engine that is actually performing this repair, using an allowed reviewer engine from CONTRIBUTING.md. Never hardcode `cursor` just because this agent profile lives in the repo.
 
 ## Done when
 

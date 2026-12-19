@@ -6197,6 +6197,8 @@ async def _handle_tools_call(
     )
     governed_request.intent_header = intent_header
     governed_request.wallet_id = governed_request.wallet_id or auth.wallet_id
+    if auth.tenant == "demo" and governed_request.permit_id is None:
+        await get_signing_key_service().assert_ready_to_sign()
     auto_permit_id = await _maybe_mint_demo_permit(governed_request)
     result = await _mcp_adapter.invoke(governed_request)
     response = await _mcp_adapter.normalize_response(result)
@@ -6478,6 +6480,8 @@ async def _invoke_tool_response(
             idempotency_key=client_idempotency_key,
             request_payload=request.model_dump(mode="json"),
         )
+        if auth.tenant == "demo" and governed_request.permit_id is None:
+            await get_signing_key_service().assert_ready_to_sign()
         governed_request.intent_header = _intent_header(http_request)
         auto_permit_id = await _maybe_mint_demo_permit(governed_request)
         result = await _mcp_adapter.invoke(governed_request)

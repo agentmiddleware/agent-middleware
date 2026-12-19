@@ -167,8 +167,18 @@ def main_commits(root: Path, branch: str) -> list[dict]:
     return commits
 
 
+def retrospective_evidence_problems(
+    body: str, shas: list[str], changed: list[str], evidence: str
+) -> int:
+    findings = checks.scan_pr_evidence(body, shas, changed)
+    if evidence == "fenced-output":
+        findings = [f for f in findings if f.detail != "Validation has no evidence block"]
+    return len(findings)
+
+
 def merged_entry(root: Path, commit: dict, prs: dict[int, dict]) -> dict:
     pr = prs.get(commit["pr"] or -1)
+    body = pr.get("body") or "" if pr else ""
     entry = {
         "kind": "merged",
         "pr": commit["pr"],
@@ -178,11 +188,9 @@ def merged_entry(root: Path, commit: dict, prs: dict[int, dict]) -> dict:
         "agent": corrections.agent_of(pr) if pr else "unknown",
         "rules": measure(root, commit["parent"], commit["sha"]),
         "unsigned_commits": 0 if commit["signed_off"] else 1,
-        "evidence": corrections.evidence_kind(pr.get("body") or "")
-        if pr
-        else "unknown",
+        "evidence": corrections.evidence_kind(body) if pr else "unknown",
     }
-    if pr and entry["evidence"] == "evidence-block":
+    if pr:
         # Squash merges replace the PR commits. Older caches only contain the
         # original head, so use all available PR ids, never the squash SHA.
         shas = [
@@ -191,7 +199,12 @@ def merged_entry(root: Path, commit: dict, prs: dict[int, dict]) -> dict:
             for node in pr.get(source, {}).get("nodes", [])
             if node["commit"].get("oid")
         ]
-        entry["evidence_problems"] = len(checks.scan_pr_evidence(pr["body"], shas))
+        changed = checks.paths_changed_in_range(
+            root, commit["parent"], commit["sha"]
+        )
+        entry["evidence_problems"] = retrospective_evidence_problems(
+            body, shas, changed, entry["evidence"]
+        )
     return entry
 
 
@@ -217,12 +230,15 @@ def open_entry(root: Path, pr: dict, branch: str) -> dict | None:
         "unsigned_commits": len(unsigned),
         "evidence": corrections.evidence_kind(body),
     }
-    if entry["evidence"] == "evidence-block":
-        # A real block can be checked the way AMW005 checks it: against the commits of
-        # the pull request, its merges of main included.
+    if pr:
+        # Check every evidence kind the same way, including no evidence and prose.
+        # Changed paths decide docs-only and explicit-skip exemptions.
         in_range = checks.commits_in_range(root, base, head, merges=True)
         shas = [commit.sha for commit in in_range]
-        entry["evidence_problems"] = len(checks.scan_pr_evidence(body, shas))
+        changed = checks.paths_changed_in_range(root, base, head)
+        entry["evidence_problems"] = retrospective_evidence_problems(
+            body, shas, changed, entry["evidence"]
+        )
     return entry
 
 

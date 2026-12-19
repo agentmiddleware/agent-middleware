@@ -74,6 +74,22 @@ A gap in `sequence` values under one permit shows a missing middle receipt.
 with the same SHA-256-over-`signing_input` tooling used for golden
 `signing_input_sha256` fields.
 
+### Upstream tool capability (Preview, additive)
+
+Preview additive members from the prepare-time tool contract snapshot (RFC
+[SEL-863](https://linear.app/sellers01/issue/SEL-863/rfc-upstream-tool-capability-record-on-receipts-and-gateway-use)).
+Signed only when known so older receipts keep verifying. The gateway never
+invents `True` when the operator left the contract unknown.
+
+| Member | Meaning |
+|---|---|
+| `upstream_honors_idempotency_key` | Declared bool: whether the upstream tool honors forwarded idempotency keys. Omitted when unknown |
+| `upstream_status_check_supported` | `true` when a non-empty `status_endpoint` was declared for the tool. Omitted when unknown. Does not by itself prove a status lookup ran |
+
+Presence of these fields does not claim remote at-most-once delivery. A
+forwarded key makes remote effects once-only only when the tool actually
+honors keys (`upstream_honors_idempotency_key` is `true`).
+
 ## Outcomes
 
 | `outcome` | Meaning |

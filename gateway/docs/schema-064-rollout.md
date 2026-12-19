@@ -1,32 +1,31 @@
-# Schema 064: forwarded idempotency key provenance
+# Schema 064 for caller intent_id binding
 
-Migration `064_receipt_forwarded_key_hash` revises `063_resolution_evidence`.
-It adds nullable `receipts.forwarded_idempotency_key_hash` (String(64)) and
-nullable `mcp_dispatch_attempts.forwarded_idempotency_key` (String(69)).
-Existing rows stay NULL. Signatures do not cover the receipt field when it is
-absent, so receipts issued before 064 keep verifying. There is no backfill.
-
-The attempt column stores the exact `fwd1-` or `act1-` digest the claim will
-place in `_meta["io.agentmiddleware/idempotency_key"]`. It is written in the
-same update as the dispatch claim, before the upstream send. The raw caller
-key is never stored there.
-
-New receipts for calls that actually placed a key in that meta field store the
-lowercase hex SHA-256 of that exact forwarded string. The raw caller key and
-the forwarded key itself are never stored on the receipt. Recovery of a NULL
-attempt (a send from before this column existed) omits the hash.
+`064_caller_intent_id` follows `063_tool_capability_snapshot`. It adds a
+nullable `intent_id` column on `mcp_dispatch_attempts` and a partial unique
+index on `(wallet_id, permit_id, intent_id)` where `intent_id` is not null.
+Callers may supply `intent_id` to bind one intent across request keys on the
+same wallet and permit. Omitting it leaves at most one dispatch per request
+key unchanged. Local tools refuse a supplied `intent_id`. This is distinct
+from the schema-062 signed intent pilot (`intent_bindings` / `intent_ref`).
 
 ## Compatibility release
 
-Production boot requires the database revision to match the packaged head, so
-a 063-packaged image cannot restart after 064 is applied. Qualify a
-064-capable image against a disposable PostgreSQL upgrade from 063 first.
-These release checks have not been run against staging or production.
+A 063 image cannot restart against 064. Qualify the candidate on disposable
+PostgreSQL first. Follow the [coordinated upgrade](schema-059-rollout.md)
+through `063_tool_capability_snapshot`, then apply `064_caller_intent_id`.
+Verify that `alembic current` and the image's single `alembic heads` result
+both identify `064_caller_intent_id`. Existing attempt rows remain NULL for
+`intent_id`. Review [request keys](concepts/request-keys.md) before relying
+on cross-key intent binding.
 
 ## Rollback boundary
 
-Downgrade drops both columns only when every receipt hash and every attempt
-forwarded key is still NULL. If any receipt signed the new member, or any
-attempt stored the digest it forwarded, downgrade refuses so that evidence is
-not destroyed. Clear or retain those rows before rolling back the schema, then
-re-apply 064 to restore the columns.
+Quiesce writers that issue new attempts with a non-null `intent_id`.
+Downgrade to 063 refuses while any row stores a non-null `intent_id`. Clear
+those bindings only when operators accept losing that history, then downgrade.
+Prefer rolling forward with a 064-compatible image when callers already depend
+on intent binding. Never invent an `intent_id` during recovery.
+
+The upgrade duplicate-group check runs after `add_column` under a table lock.
+New rows cannot set a non-null `intent_id` until the lock drops, so the check
+is belt-and-suspenders for a partial re-run rather than a live data scan.

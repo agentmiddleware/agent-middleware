@@ -47,12 +47,10 @@ The local server uses these settings.
 
 - **Strict trust mode is on.** The explicit permit calls below require a
   signed permit and a caller-supplied idempotency key.
-- **Exactly one governed tool is exposed**: `partner.notes.write`, which
-  appends a note to a local JSONL file for **2 credits per call**. A real
-  side effect you can watch land on disk — small on purpose.
-- **The server binds loopback only**, because self-serve key minting is
-  enabled. This posture is for a machine you control; production-like
-  deployments refuse to boot with these flags set.
+- **One governed tool is exposed.** `partner.notes.write` appends a note to
+  a local JSONL file for **2 credits per call**.
+- **The server binds loopback only** because self-serve key minting is
+  enabled. Production-like deployments refuse to boot with these flags set.
 - **Standard MCP is enabled by default.** Set `ENABLE_STANDARD_MCP_ENDPOINT=false`
   to disable `POST /mcp`. The quickstart also enables the local tool and
   automatic permits. Both features are off by default for ordinary callers.
@@ -402,34 +400,37 @@ verifier again if you want the proof.
 
 ## 10. Bring an off-the-shelf MCP client (optional)
 
-Everything above used raw JSON-RPC so you could see each moving part. The
-same server also speaks standard MCP (Streamable HTTP, official SDK) at
-`POST $API_URL/mcp` — point MCP Inspector or any standards-compliant client
-at it with your `X-API-Key` header. To use an existing permit, set
-`io.agentmiddleware/permit_id` in `params._meta` and supply an idempotency
-key. Without that key the gateway returns `idempotency_key_required`.
+The same server also supports standard MCP over Streamable HTTP. Point
+MCP Inspector or another client at `$API_URL/mcp` and authenticate with
+your `X-API-Key` header. Standard MCP clients can present a
+permit in `params._meta["io.agentmiddleware/permit_id"]`. For a fresh
+permit and a runnable Python client, see the
+[local retry walkthrough](../../QUICKSTART.md). The permit from step 4
+has too little budget left after the overspend exercise.
 
-If you omit the permit, this quickstart can issue a short-lived permit for
-the notes tool because it sets `MCP_AUTO_MINT_SELF_ISSUED_PERMIT=true`.
-Outside the quickstart, automatic permits require explicit opt-in globally,
-by tenant or by API key ID. The demo tenant is already opted in. An eligible
-tool call without a permit or opt-in returns `self_issued_permit_auto_mint_disabled`.
+Every explicit permit requires an `Idempotency-Key` header or
+`params._meta["io.agentmiddleware/idempotency_key"]`. Without a key the
+gateway returns `idempotency_key_required`. Use a nonblank string of at
+most 128 characters without control characters or surrounding whitespace.
+Save the key before the first call. Reuse it across retries and restarts,
+and choose a fresh one for each intentional repeat.
 
-Pass an `Idempotency-Key` header or set `io.agentmiddleware/idempotency_key`
-in `params._meta`. Save the key before the first call and reuse it across
-retries and restarts. Use a new key for each intentional repeat. Keys must
-be nonblank strings of at most 128 characters without control characters.
-The gateway refuses unusable keys before minting a permit or charging.
+The local quickstart enables `MCP_AUTO_MINT_SELF_ISSUED_PERMIT=true`
+for clients that cannot send permit metadata. Other deployments require
+opt-in globally, by tenant or by API key ID. The demo tenant is opted in.
+If you receive `self_issued_permit_auto_mint_disabled`, obtain a permit
+from `POST /v1/permits` and send its ID and a request key.
 
 Only the automatic permit path can derive a retry key. If you omit the
 key on this path, identical writes from the same caller can share one
 receipt during a [short retry window](failure-semantics.md#what-counts-as-a-key).
-The same write can run and charge again after that window. Supply an
-idempotency key for read-only tools, calls requiring human approval, or
-when the retry window is disabled.
-
-`tests/test_minimal_path_e2e.py` exercises an automatic permit and a
-keyed retry with the official Python SDK client.
+After that window the gateway can mint a new permit. The upstream
+duplicate guard only compares requests on the same permit, so the same
+write can run and charge again. Save and reuse your own key if you might
+retry later. Supply a key for read-only tools, calls requiring human
+approval, or when the retry window is disabled.
+`tests/test_minimal_path_e2e.py` exercises the opted-in path and a keyed
+retry with the official Python SDK client.
 
 ## 11. Call the demo tenant with curl (optional)
 

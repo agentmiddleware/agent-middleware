@@ -32,6 +32,7 @@ from app.db.models import (
 )
 from app.schemas.billing import AlertType
 from app.schemas.trust import ActionPermitFields, PermitCreateRequest, PermitResponse
+from app.services import refund_ownership
 from app.services.ownership import (
     CallerIdentity,
     require_permit_issuer,
@@ -57,7 +58,7 @@ def register_permit_upstream_status_lookup(
     """Register a read-only async action-permit lookup in the MCP registry.
 
     The origin must exactly match the stored dispatch origin. Lookups receive
-    the forwarded key persisted on the attempt at claim time. A pre-058 attempt
+    the forwarded key persisted on the attempt at claim time. A pre-066 attempt
     leaves that column NULL: action calls then match on invocation_id only, and
     non-action calls still pass the raw idempotency key they forwarded.
     Delegated registration validates async callables and replaces prior
@@ -1722,7 +1723,7 @@ class PermitService:
         await self._run_with_write_retry(_once)
 
     async def release_dispatch_budget_once(
-        self, attempt_id: str, *, caller: CallerIdentity
+        self, attempt_id: str, *, caller: CallerIdentity, compensating: bool = False
     ) -> bool:
         """Release one remote attempt's reservation exactly once.
 
@@ -1762,6 +1763,13 @@ class PermitService:
                         raise PermitError("dispatch_budget_release_state_invalid")
                     if attempt.budget_released_at is not None:
                         return False
+                    # A stale sweep may already hold this attempt. Recheck
+                    # the record in the same transaction as the budget claim.
+                    await refund_ownership.require_dispatch_owner(
+                        session,
+                        attempt.idempotency_record_id,
+                        budget_only=not compensating,
+                    )
                     now = utc_now()
                     # Claim the release atomically before touching the permit.
                     # The read above is guarded by a row lock, but SQLAlchemy

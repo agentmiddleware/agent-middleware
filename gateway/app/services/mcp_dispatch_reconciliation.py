@@ -59,6 +59,7 @@ from app.services.permits import (
     permit_constraints_snapshot,
 )
 from app.services.receipts import ReceiptError, ReceiptService, get_receipt_service
+from app.services.refund_ownership import OperatorRefundOwned
 from app.services.service_registry import get_service_registry
 from app.services.jcs import CanonicalizationError
 from app.services.signing_keys import canonical_json, sha256_hex
@@ -92,7 +93,7 @@ class UpstreamDispatchStatusQuery:
     on the gateway's idempotency record. ``forwarded_idempotency_key`` is the
     value actually sent as ``io.agentmiddleware/idempotency_key`` when the
     attempt persisted it at claim time (``fwd1-`` or ``act1-``). A NULL column
-    is a pre-058 attempt: non-action recovery passes the raw idempotency key
+    is a pre-066 attempt: non-action recovery passes the raw idempotency key
     that older code forwarded, and action recovery passes None so the lookup
     matches on ``invocation_id``.
     """
@@ -105,6 +106,10 @@ class UpstreamDispatchStatusQuery:
     upstream_tool_name: str
     request_hash: str
     dispatched_at: datetime | None
+    # Prepare-time ToolContract.status_endpoint when declared (SEL-863).
+    # Declaration alone never triggers a network call; a registered lookup
+    # for the origin is still required.
+    status_endpoint: str | None = None
 
 
 @dataclass(frozen=True)
@@ -294,6 +299,8 @@ class McpDispatchReconciliationService:
                     terminal_recovered += 1
                 elif outcome == "status_resolved":
                     status_resolved += 1
+            except OperatorRefundOwned:
+                continue
             except Exception as exc:
                 failed.append(attempt_id)
                 logger.warning(
@@ -314,6 +321,8 @@ class McpDispatchReconciliationService:
             try:
                 await self._finalize_terminal(context)
                 idempotency_recovered += 1
+            except OperatorRefundOwned:
+                continue
             except Exception as exc:
                 failed.append(attempt_id)
                 logger.warning(
@@ -335,6 +344,8 @@ class McpDispatchReconciliationService:
             try:
                 await self._finalize_terminal(context)
                 terminal_recovered += 1
+            except OperatorRefundOwned:
+                continue
             except Exception as exc:
                 failed.append(attempt_id)
                 logger.warning(
@@ -386,6 +397,8 @@ class McpDispatchReconciliationService:
                     caller=CallerIdentity.for_wallet(attempt.wallet_id),
                 ):
                     budget_released += 1
+            except OperatorRefundOwned:
+                continue
             except Exception as exc:
                 failed.append(attempt.attempt_id)
                 logger.warning(
@@ -449,7 +462,10 @@ class McpDispatchReconciliationService:
             return
         elif attempt.state not in DISPATCH_TERMINAL_STATES:
             raise DispatchAttemptError("dispatch_reconciliation_state_invalid")
-        await self._finalize_terminal(context)
+        try:
+            await self._finalize_terminal(context)
+        except OperatorRefundOwned:
+            return
 
     async def _reconcile_active(
         self,
@@ -545,7 +561,20 @@ class McpDispatchReconciliationService:
         )
         lookup = lookups.get(attempt.upstream_origin)
         if lookup is None or attempt.state != DISPATCH_CLAIMED:
+            # A declared status_endpoint without a registered lookup stays
+            # non-magical: no invented HTTP call (SEL-863).
             return None
+        # When the prepare snapshot declared a status_endpoint, prefer this
+        # registered lookup path before falling back to delivery_uncertain.
+        if attempt.status_endpoint:
+            # Log declaration only; never echo the URL (may carry a token).
+            logger.info(
+                "mcp_dispatch_status_lookup_preferred attempt_id=%s "
+                "status_endpoint_declared=true",
+                attempt.attempt_id,
+            )
+        # Prefer the exact key claimed for this attempt (`fwd1-` / `act1-`).
+        # Pre-066 NULL rows keep the prior contract via `_status_forwarded_key`.
         forwarded_key = self._status_forwarded_key(context)
         query = UpstreamDispatchStatusQuery(
             attempt_id=attempt.attempt_id,
@@ -556,6 +585,7 @@ class McpDispatchReconciliationService:
             upstream_tool_name=attempt.upstream_tool_name,
             request_hash=attempt.request_hash,
             dispatched_at=attempt.dispatched_at,
+            status_endpoint=attempt.status_endpoint,
         )
 
         async def _call_lookup() -> object:
@@ -771,6 +801,7 @@ class McpDispatchReconciliationService:
             if attempt.debit_refunded_at is None:
                 await self._money.refund_charge(
                     wallet_id=attempt.wallet_id,
+                    dispatch_record_id=attempt.idempotency_record_id,
                     charge_entry_id=debit.entry_id,
                     description=(
                         f"Reconcile refunded upstream MCP dispatch {attempt.attempt_id}"
@@ -808,6 +839,7 @@ class McpDispatchReconciliationService:
                 return
         await self._permits.release_dispatch_budget_once(
             attempt.attempt_id,
+            compensating=True,
             caller=CallerIdentity.for_wallet(attempt.wallet_id),
         )
 
@@ -1055,7 +1087,7 @@ class McpDispatchReconciliationService:
         """Key the status lookup should match, never a freshly derived one.
 
         The persisted claim value is what this attempt sent. A NULL column
-        keeps the pre-058 contract: non-action forwards the raw caller key,
+        keeps the pre-066 contract: non-action forwards the raw caller key,
         action forwards nothing and matches on invocation id. The raw key is
         not hashed into a receipt.
         """
@@ -1073,7 +1105,7 @@ class McpDispatchReconciliationService:
         """Hash of the key placed in upstream _meta, when this claim stored it.
 
         Pre-dispatch failures never forward a key, so prepared attempts omit
-        the member. A NULL column is a pre-058 send: the receipt omits the
+        the member. A NULL column is a pre-066 send: the receipt omits the
         hash rather than signing a raw caller key or a key rebuilt from the
         current action binding.
         """

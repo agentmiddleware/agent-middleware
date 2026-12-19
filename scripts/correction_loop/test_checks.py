@@ -884,6 +884,29 @@ class CommitSignOffTests(TreeCase):
         self.assertEqual(code, 1)
         self.assertIn("Validation has no evidence block", output)
 
+    def test_a_rename_from_code_onto_docs_still_requires_evidence(self) -> None:
+        self.write("app.py", "print(1)\n")
+        self.commit("base with code")
+        base = self.git("rev-parse", "HEAD").strip()
+        self.git("mv", "app.py", "README.md")
+        self.commit("move code into readme\n\nSigned-off-by: Test <test@example.com>")
+        changed = checks.paths_changed_in_range(self.root, base)
+        self.assertEqual(sorted(changed), ["README.md", "app.py"])
+        self.assertFalse(checks.docs_chore_only(changed))
+        body = self.root.parent / f"{self.root.name}-rename-body.md"
+        self.addCleanup(body.unlink)
+        body.write_text("## Validation\n\n- Tests: passed\n")
+        code, output = self.run_main(
+            "--rule",
+            "AMW005",
+            "--base",
+            base,
+            "--pr-body-file",
+            str(body),
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("Validation has no evidence block", output)
+
     def test_a_trailer_without_an_address_does_not_count(self) -> None:
         self.commit("base")
         base = self.git("rev-parse", "HEAD").strip()
@@ -1005,9 +1028,24 @@ class PullRequestEvidenceTests(unittest.TestCase):
         self.assertFalse(checks.docs_chore_only(["spec/README.md"]))
         self.assertTrue(checks.is_docs_chore_path("docs/guide.md"))
         self.assertTrue(checks.is_docs_chore_path("LICENSE"))
+        self.assertTrue(checks.is_docs_chore_path("LICENSE-APACHE"))
+        self.assertTrue(checks.is_docs_chore_path("LICENSE.md"))
         self.assertTrue(checks.is_docs_chore_path("AGENTS.md"))
         self.assertFalse(checks.is_docs_chore_path("scripts/correction_loop/checks.py"))
         self.assertFalse(checks.docs_chore_only([]))
+
+    def test_license_prefix_does_not_exempt_source_files(self) -> None:
+        for path in ("license.py", "licenses.json", "licensed.ts", "app/license.py"):
+            self.assertFalse(checks.is_docs_chore_path(path), path)
+            self.assertFalse(
+                checks.docs_chore_only([path]),
+                path,
+            )
+        body = "## Summary\n\nNo evidence.\n"
+        self.assertEqual(
+            self.details(body, ["license.py"]),
+            ["no Validation section"],
+        )
 
     def test_a_claim_in_prose_is_not_evidence(self) -> None:
         body = "## Validation\n\n- Tests: 22 passed\n- Other checks: ruff clean\n"

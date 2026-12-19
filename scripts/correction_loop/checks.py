@@ -264,6 +264,23 @@ DOC_CHORE_NAMES = frozenset(
         "security.md",
     }
 )
+# LICENSE, LICENSE.md, LICENSE-APACHE, and similar. Not license.py or licenses.json.
+LICENSE_CHORE_NAME = re.compile(r"(?i)^LICENSE(?:[-.][A-Za-z0-9._-]+)?$")
+LICENSE_CODE_SUFFIXES = (
+    ".py",
+    ".pyi",
+    ".js",
+    ".mjs",
+    ".cjs",
+    ".ts",
+    ".tsx",
+    ".json",
+    ".toml",
+    ".yaml",
+    ".yml",
+    ".go",
+    ".rs",
+)
 
 
 def tracked_files(root: Path) -> list[str]:
@@ -771,6 +788,13 @@ def evidence_blocks(section: str) -> list[tuple[str, str, str]]:
     return [marker.groups(default="") for marker in found if marker]
 
 
+def is_license_chore_name(name: str) -> bool:
+    """True for LICENSE and LICENSE-* / LICENSE.* chore files, not source named like them."""
+    if not LICENSE_CHORE_NAME.fullmatch(name):
+        return False
+    return not name.lower().endswith(LICENSE_CODE_SUFFIXES)
+
+
 def is_docs_chore_path(path: str) -> bool:
     """Say whether a changed path is documentation or ordinary chore only.
 
@@ -784,7 +808,7 @@ def is_docs_chore_path(path: str) -> bool:
     name = normalized.rsplit("/", 1)[-1]
     if name.lower() in DOC_CHORE_NAMES:
         return True
-    if name.upper().startswith("LICENSE"):
+    if is_license_chore_name(name):
         return True
     return normalized.lower().endswith(DOC_CHORE_SUFFIXES)
 
@@ -824,9 +848,24 @@ def empty_evidence_skip(section: str) -> bool:
 
 
 def paths_changed_in_range(root: Path, base: str, head: str = "HEAD") -> list[str]:
-    """Return paths changed on head since it diverged from base (three-dot diff)."""
-    out = git(root, "diff", "--name-only", "-z", f"{base}...{head}")
-    return [path for path in out.split("\0") if path]
+    """Return every path touched on head since it diverged from base (three-dot diff).
+
+    Renames and copies contribute both the old and new path, so moving code or a
+    `spec/` file onto a documentation name cannot look like a docs-only change.
+    """
+    out = git(root, "diff", "--name-status", "-M", "-z", f"{base}...{head}")
+    fields = [field for field in out.split("\0") if field]
+    paths: list[str] = []
+    index = 0
+    while index < len(fields):
+        status = fields[index]
+        if status.startswith(("R", "C")):
+            paths.extend((fields[index + 1], fields[index + 2]))
+            index += 3
+        else:
+            paths.append(fields[index + 1])
+            index += 2
+    return paths
 
 
 def scan_pr_evidence(

@@ -33,6 +33,7 @@ from app.schemas.trust import ReceiptResponse
 from app.services.agent_money import AgentMoney, get_agent_money
 from app.services.audit_log import AuditEvent, record_audit_event
 from app.services.jev_guard_metadata import jev_audit_id, load_jev_guard_metadata
+from app.services.forwarded_idempotency_key import forwarded_idempotency_key_hash
 from app.services.idempotency import (
     ACTION_MCP_IDEMPOTENCY_ENDPOINT,
     DENIAL_HISTORY_ENDPOINT,
@@ -90,9 +91,11 @@ class UpstreamDispatchStatusQuery:
     ``invocation_id`` is the value the gateway forwarded upstream as
     ``io.agentmiddleware/invocation_id``. ``idempotency_key`` is the key stored
     on the gateway's idempotency record. ``forwarded_idempotency_key`` is the
-    value actually sent as ``io.agentmiddleware/idempotency_key``. It is None
-    for action-permit calls: those forward a derived native key that the
-    attempt row does not record, so match on ``invocation_id`` instead.
+    value actually sent as ``io.agentmiddleware/idempotency_key`` when the
+    attempt persisted it at claim time (``fwd1-`` or ``act1-``). A NULL column
+    is a pre-066 attempt: non-action recovery passes the raw idempotency key
+    that older code forwarded, and action recovery passes None so the lookup
+    matches on ``invocation_id``.
     """
 
     attempt_id: str
@@ -570,13 +573,9 @@ class McpDispatchReconciliationService:
                 "status_endpoint_declared=true",
                 attempt.attempt_id,
             )
-        # Non-action calls forward the stored key unchanged. Action calls
-        # forward a derived native key that is not persisted on the attempt.
-        forwarded_key = (
-            None
-            if context.endpoint == ACTION_MCP_IDEMPOTENCY_ENDPOINT
-            else context.idempotency_key
-        )
+        # Prefer the exact key claimed for this attempt (`fwd1-` / `act1-`).
+        # Pre-066 NULL rows keep the prior contract via `_status_forwarded_key`.
+        forwarded_key = self._status_forwarded_key(context)
         query = UpstreamDispatchStatusQuery(
             attempt_id=attempt.attempt_id,
             invocation_id=attempt.idempotency_record_id,
@@ -750,6 +749,8 @@ class McpDispatchReconciliationService:
             outcome=outcome,
             audit_event_id=audit.event_id,
             constraints_evaluated=constraints_evaluated,
+            endpoint=context.endpoint,
+            idempotency_key=context.idempotency_key,
         )
         response, status_code = self._replay_response(
             attempt=attempt,
@@ -1081,6 +1082,48 @@ class McpDispatchReconciliationService:
             )
         return None
 
+    @staticmethod
+    def _status_forwarded_key(context: DispatchAttemptContext) -> str | None:
+        """Key the status lookup should match, never a freshly derived one.
+
+        The persisted claim value is what this attempt sent. A NULL column
+        keeps the pre-066 contract: non-action forwards the raw caller key,
+        action forwards nothing and matches on invocation id. The raw key is
+        not hashed into a receipt.
+        """
+        stored = context.attempt.forwarded_idempotency_key
+        if stored is not None:
+            return stored
+        if context.endpoint == ACTION_MCP_IDEMPOTENCY_ENDPOINT:
+            return None
+        return context.idempotency_key
+
+    @staticmethod
+    def _forwarded_key_hash_for_attempt(
+        attempt: McpDispatchAttemptModel,
+    ) -> str | None:
+        """Hash of the key placed in upstream _meta, when placement is proven.
+
+        ``claim_dispatch`` stores the forwarded key (and ``dispatched_at``)
+        before ``session.call_tool``. A worker can die in that window, so
+        claim evidence alone must not sign the receipt member. Keep the
+        stored key for status lookup; omit the hash for manufactured
+        ``delivery_uncertain`` recoveries. Other terminal states imply the
+        send path progressed past claim with a classified outcome. A NULL
+        column is a pre-066 send: omit rather than signing a raw caller key
+        or a key rebuilt from the current action binding. Live paths that
+        reach ``call_tool`` pass the hash explicitly and do not rely on this
+        helper.
+        """
+        if attempt.dispatched_at is None:
+            return None
+        stored = attempt.forwarded_idempotency_key
+        if stored is None:
+            return None
+        if attempt.state == "delivery_uncertain":
+            return None
+        return forwarded_idempotency_key_hash(stored)
+
     async def _get_or_create_receipt(
         self,
         *,
@@ -1089,6 +1132,8 @@ class McpDispatchReconciliationService:
         outcome: str,
         audit_event_id: str,
         constraints_evaluated: dict[str, Any] | None = None,
+        endpoint: str | None = None,
+        idempotency_key: str | None = None,
     ) -> ReceiptResponse:
         async def adopt_existing(existing: ReceiptResponse) -> ReceiptResponse:
             valid, _, _ = await self._receipts.verify_receipt(existing.receipt_id)
@@ -1123,6 +1168,7 @@ class McpDispatchReconciliationService:
         reason_code = (
             None if attempt.state == "succeeded" else self._public_error(attempt)
         )
+        forwarded_hash = self._forwarded_key_hash_for_attempt(attempt)
         try:
             return await self._receipts.create_receipt(
                 idempotency_record_id=attempt.idempotency_record_id,
@@ -1143,6 +1189,7 @@ class McpDispatchReconciliationService:
                 reason_code=reason_code,
                 approval_id=attempt.approval_id,
                 constraints_evaluated=constraints_evaluated,
+                forwarded_idempotency_key_hash=forwarded_hash,
             )
         except ReceiptError:
             # Another process may have finalized the same attempt after our

@@ -87,11 +87,13 @@ Also drive the TypeScript verifier (TypeScript SDK section) when the shared vect
 
 Static marketing and proof surface. Build and drive the published standalone verifier; do not treat the Node or Playwright suites as evidence. Run these commands from the repository root (the TypeScript section uses a subshell, so it does not leave you under `sdk/typescript`).
 
-1. Build into a scratch directory:
+1. Build into a scratch directory. Supply accountable launch contacts from the
+   caller's environment (do not invent them; `site/README.md` requires a real
+   accountable name and a monitored email):
 
 ```bash
-PUBLIC_DISPLAY_NAME="AMW build validation" \
-PUBLIC_CONTACT_EMAIL="build-validation@agentmiddleware.dev" \
+PUBLIC_DISPLAY_NAME="${PUBLIC_DISPLAY_NAME:?set accountable public person or entity}" \
+PUBLIC_CONTACT_EMAIL="${PUBLIC_CONTACT_EMAIL:?set monitored email}" \
 python3 site/build_site.py --output <scratch>/dist
 ```
 
@@ -125,18 +127,70 @@ For `examples/mcp-client/`, start the Gateway quickstart first, provision a key 
 
 Each wrapper is source-only. Install it editable next to the SDK, then drive a public entry that does not need an LLM vendor key. For changes that alter the governed call path, also start the Gateway quickstart and invoke through the wrapper's client against that server.
 
-Common install shape (replace the integration path):
+Common editable install prefix (replace `<name>` and append the probe):
 
-`uv run --no-project --isolated --python 3.12 --with-editable './sdk/python' --with-editable './integrations/<name>' python - <<'PY'`
+`uv run --no-project --isolated --python 3.12 --with-editable './sdk/python' --with-editable './integrations/<name>'`
 
-Per package:
+Per package (each command is complete and runnable from the repository root):
 
-- `openai-agent-middleware`: drive `normalize_tool_call` from `openai_b2a` with a Chat Completions-shaped tool call (`id`, `type`, `function.name`, `function.arguments` as a JSON string). Expect the returned `name` and parsed `arguments`.
-- `langchain-agent-middleware`: `import langchain_b2a` and print a public export such as `B2AClient` or `get_mcp_tools` (confirm the module loads).
-- `crewai-agent-middleware`: `import crewai_b2a` and confirm it loads (`__version__` is `0.1.0`).
-- `autogen-agent-middleware`: `import autogen_b2a` and confirm it loads.
-- `goose-agent-middleware`: `uv run --no-project --isolated --python 3.12 --with-editable './sdk/python' --with-editable './integrations/goose-agent-middleware' goose-amw-hook --help` (expects `--policy` and `--state-dir`). `goose-amw-proxy` is the StreamableHttp MCP entry.
-- `framework_integrations`: `PYTHONPATH=integrations` then `from framework_integrations.client import B2AClient` and confirm the import.
+- `openai-agent-middleware`:
+
+```bash
+uv run --no-project --isolated --python 3.12 \
+  --with-editable './sdk/python' \
+  --with-editable './integrations/openai-agent-middleware' \
+  python -c 'from openai_b2a import normalize_tool_call; r = normalize_tool_call({"id": "call_1", "type": "function", "function": {"name": "partner.notes.write", "arguments": "{\"text\": \"hi\"}"}}); print(r.name, r.arguments)'
+```
+
+  Expect `partner.notes.write` and the parsed `arguments` dict.
+
+- `langchain-agent-middleware`:
+
+```bash
+uv run --no-project --isolated --python 3.12 \
+  --with-editable './sdk/python' \
+  --with-editable './integrations/langchain-agent-middleware' \
+  python -c 'import langchain_b2a; print(langchain_b2a.B2AClient.__name__, langchain_b2a.get_mcp_tools.__name__)'
+```
+
+- `crewai-agent-middleware`:
+
+```bash
+uv run --no-project --isolated --python 3.12 \
+  --with-editable './sdk/python' \
+  --with-editable './integrations/crewai-agent-middleware' \
+  python -c 'import crewai_b2a; print(crewai_b2a.__version__)'
+```
+
+  Expect `0.1.0`.
+
+- `autogen-agent-middleware`:
+
+```bash
+uv run --no-project --isolated --python 3.12 \
+  --with-editable './sdk/python' \
+  --with-editable './integrations/autogen-agent-middleware' \
+  python -c 'import autogen_b2a; print(autogen_b2a.__version__)'
+```
+
+- `goose-agent-middleware`:
+
+```bash
+uv run --no-project --isolated --python 3.12 \
+  --with-editable './sdk/python' \
+  --with-editable './integrations/goose-agent-middleware' \
+  goose-amw-hook --help
+```
+
+  Expect usage mentioning `--policy` and `--state-dir`. `goose-amw-proxy` is the StreamableHttp MCP entry.
+
+- `framework_integrations`:
+
+```bash
+PYTHONPATH=integrations uv run --no-project --isolated --python 3.12 \
+  --with-editable './sdk/python' \
+  python -c 'from framework_integrations.client import B2AClient; print(B2AClient.__name__)'
+```
 
 ## No runtime surface
 

@@ -119,6 +119,36 @@ def test_load_config_requires_all_three_env_vars():
     )
 
 
+def test_load_config_rejects_plaintext_http_for_remote_hosts(caplog):
+    # The emit client sends the Langfuse secret as Basic auth: a remote
+    # plaintext http host would put the secret and the trace metadata
+    # on the wire in cleartext, so the config is rejected outright
+    # (tracing disabled) rather than honored.
+    env = {"LANGFUSE_PUBLIC_KEY": "pk", "LANGFUSE_SECRET_KEY": "sk"}
+    with caplog.at_level(logging.WARNING, logger="app.core.langfuse_tracing"):
+        assert (
+            load_config({**env, "LANGFUSE_HOST": "http://langfuse.example.test"})
+            is None
+        )
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "plaintext http" in warnings[0].getMessage()
+    # Missing or non-HTTP schemes are not Langfuse endpoints either.
+    assert load_config({**env, "LANGFUSE_HOST": "langfuse.example.test"}) is None
+    assert load_config({**env, "LANGFUSE_HOST": "ftp://langfuse.example.test"}) is None
+    assert load_config({**env, "LANGFUSE_HOST": "https://"}) is None
+
+
+def test_load_config_allows_http_only_for_loopback_hosts():
+    # Local development against a local Langfuse keeps working: http is
+    # accepted for loopback hosts only, where nothing leaves the machine.
+    env = {"LANGFUSE_PUBLIC_KEY": "pk", "LANGFUSE_SECRET_KEY": "sk"}
+    for host in ("http://localhost:3030", "http://127.0.0.1:3030", "http://[::1]:3030"):
+        config = load_config({**env, "LANGFUSE_HOST": host})
+        assert config is not None
+        assert config.traces_url == f"{host}/api/public/otel/v1/traces"
+
+
 def test_payload_shape_and_metadata():
     payload = build_invoke_payload(**_payload_kwargs())
 
@@ -395,7 +425,61 @@ async def test_emit_enforces_total_deadline(monkeypatch):
     assert time.monotonic() - started < 4
 
 
-async def test_emit_reuses_shared_client_and_shutdown_closes_it(monkeypatch):
+async def test_emit_deadline_covers_payload_construction(monkeypatch, caplog):
+    monkeypatch.setattr(langfuse_tracing, "_TIMEOUT_SECONDS", 0.2)
+    real_build = langfuse_tracing.build_invoke_payload
+
+    def slow_build(**kwargs):
+        time.sleep(0.5)
+        return real_build(**kwargs)
+
+    monkeypatch.setattr(langfuse_tracing, "build_invoke_payload", slow_build)
+    posted: list = []
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc_info):
+            return False
+
+        async def post(self, url, **kwargs):
+            # A real (if short) suspension: the blown deadline is
+            # delivered here, before the POST records. A bare sleep(0)
+            # would resume ahead of the overdue deadline callback and
+            # mask the overrun.
+            await asyncio.sleep(0.05)
+            posted.append(url)
+            return httpx.Response(200, json={}, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+    with caplog.at_level(logging.WARNING, logger="app.core.langfuse_tracing"):
+        await emit_invoke_trace(
+            _CONFIG,
+            tool_name="finance.abc123",
+            permit_id=None,
+            receipt_id=None,
+            outcome="succeeded",
+            latency_ms=10,
+            idempotency_key=None,
+            started_at=_STARTED,
+            ended_at=_ENDED,
+            transport=httpx.MockTransport(lambda request: httpx.Response(200)),
+        )
+    # The 0.5s build consumed the whole 0.2s total emission deadline, so
+    # the POST never went out and the overrun surfaced as a swallowed
+    # emit failure. On the pre-fix code the build ran before the
+    # deadline started, so the POST went out under a fresh deadline.
+    assert posted == []
+    assert any(
+        "langfuse trace emit failed" in record.getMessage() for record in caplog.records
+    )
+
+
+async def test_emit_reuses_shared_client_and_shutdown_closes_it(monkeypatch, caplog):
     instances: list = []
 
     class FakeClient:
@@ -410,7 +494,11 @@ async def test_emit_reuses_shared_client_and_shutdown_closes_it(monkeypatch):
             return False
 
         async def post(self, url, **kwargs):
-            return httpx.Response(200, json={})
+            # The response must carry its request: without one,
+            # raise_for_status() raises even for HTTP 200, and the emit
+            # would silently exercise its error path instead of the
+            # success path this test means to pin.
+            return httpx.Response(200, json={}, request=httpx.Request("POST", url))
 
         async def aclose(self):
             self.is_closed = True
@@ -431,9 +519,18 @@ async def test_emit_reuses_shared_client_and_shutdown_closes_it(monkeypatch):
     }
     # No transport injected: the production path must reuse one
     # lifecycle-managed client instead of rebuilding TLS state per trace.
-    await emit_invoke_trace(_CONFIG, **emit_kwargs)
-    await emit_invoke_trace(_CONFIG, **emit_kwargs)
+    with caplog.at_level(logging.WARNING, logger="app.core.langfuse_tracing"):
+        await emit_invoke_trace(_CONFIG, **emit_kwargs)
+        await emit_invoke_trace(_CONFIG, **emit_kwargs)
     assert len(instances) == 1
+    # Both emits took the success path: no emit failure was swallowed
+    # on the way (the FakeClient response carries its request, so
+    # raise_for_status passes for the 200).
+    assert not [
+        record
+        for record in caplog.records
+        if "langfuse trace emit failed" in record.getMessage()
+    ]
 
     await langfuse_tracing.shutdown()
     assert instances[0].is_closed
@@ -538,6 +635,107 @@ async def test_shutdown_cancels_straggler_emits(monkeypatch):
     assert time.monotonic() - started < 10
     assert cancelled == [True]
     assert langfuse_tracing._pending_tasks == set()
+
+
+async def test_shutdown_abandons_emits_that_suppress_cancellation(monkeypatch):
+    _configure_langfuse_env(monkeypatch)
+    never = asyncio.Event()
+    unwind = asyncio.Event()
+
+    async def stubborn_emit(config, **kwargs):
+        try:
+            await never.wait()
+        except asyncio.CancelledError:
+            # Suppresses its cancellation and keeps running. A drain
+            # built on wait_for waits for the cancellation to complete,
+            # so it would wait on this task forever; shutdown must
+            # abandon the task instead of waiting it out.
+            await unwind.wait()
+
+    monkeypatch.setattr(langfuse_tracing, "emit_invoke_trace", stubborn_emit)
+    schedule_invoke_trace(
+        tool_name="finance.abc123",
+        permit_id="permit-1",
+        receipt_id="rcpt-1",
+        outcome="succeeded",
+        latency_ms=10,
+        idempotency_key="client-key-1",
+        started_at=_STARTED,
+        ended_at=_ENDED,
+    )
+    await asyncio.sleep(0)
+    started = time.monotonic()
+    try:
+        # wait_for is only a guard so a regression fails in seconds
+        # instead of hanging the suite: the drain bound (one emit
+        # deadline + 1s) plus the settle bound (1s) is ~4s.
+        await asyncio.wait_for(langfuse_tracing.shutdown(), timeout=8)
+    finally:
+        unwind.set()
+        await asyncio.gather(
+            *list(langfuse_tracing._pending_tasks), return_exceptions=True
+        )
+    assert time.monotonic() - started < 8
+    assert langfuse_tracing._pending_tasks == set()
+
+
+async def test_shutdown_stays_bounded_when_the_caller_is_cancelled(monkeypatch):
+    _configure_langfuse_env(monkeypatch)
+    never = asyncio.Event()
+    emit_cancelled: list = []
+
+    async def hung_emit(config, **kwargs):
+        try:
+            await never.wait()
+        except asyncio.CancelledError:
+            emit_cancelled.append(True)
+            raise
+
+    monkeypatch.setattr(langfuse_tracing, "emit_invoke_trace", hung_emit)
+    schedule_invoke_trace(
+        tool_name="finance.abc123",
+        permit_id="permit-1",
+        receipt_id="rcpt-1",
+        outcome="succeeded",
+        latency_ms=10,
+        idempotency_key="client-key-1",
+        started_at=_STARTED,
+        ended_at=_ENDED,
+    )
+    await asyncio.sleep(0)
+    task = asyncio.create_task(langfuse_tracing.shutdown())
+    await asyncio.sleep(0.05)
+    started = time.monotonic()
+    task.cancel()
+    # The caller's cancellation propagates back out of shutdown (it is
+    # not swallowed), and shutdown does not first wait out the hung
+    # emit or the full drain bound: the pending emit is cancelled and
+    # teardown proceeds.
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=8)
+    assert time.monotonic() - started < 8
+    assert emit_cancelled == [True]
+
+
+async def test_shutdown_bounds_a_hanging_client_close(monkeypatch):
+    never = asyncio.Event()
+
+    class HangingCloseClient:
+        is_closed = False
+
+        async def aclose(self):
+            await never.wait()
+
+    monkeypatch.setattr(
+        langfuse_tracing, "_client", HangingCloseClient(), raising=False
+    )
+    monkeypatch.setattr(langfuse_tracing, "_client_config", _CONFIG, raising=False)
+    started = time.monotonic()
+    # wait_for is only a guard: the close carries its own 1s deadline,
+    # so shutdown returns in ~1s even though aclose never completes.
+    await asyncio.wait_for(langfuse_tracing.shutdown(), timeout=8)
+    assert time.monotonic() - started < 8
+    assert langfuse_tracing._client is None
 
 
 @pytest.fixture
@@ -748,8 +946,13 @@ async def test_adapter_cancelled_invoke_schedules_cancelled_trace(
 
     entered = asyncio.Event()
     never = asyncio.Event()
+    scope_ids: list = []
 
     async def hung_tool(message="ok"):
+        # Capture the trace id the adapter's scope published for this
+        # invoke, from inside the running tool: the cancelled trace
+        # must be emitted under exactly this id.
+        scope_ids.append(current_invoke_trace_id())
         entered.set()
         await never.wait()
         return {"message": message}
@@ -782,8 +985,12 @@ async def test_adapter_cancelled_invoke_schedules_cancelled_trace(
         assert trace["error_type"] == "CancelledError"
         assert trace["idempotency_key"] == "langfuse-cancel-1"
         assert isinstance(trace["latency_ms"], int)
-        # The emitted id is the scope-minted one, in canonical OTLP form.
-        assert trace["trace_id"] is not None
+        # The emitted id is the scope-minted one: the id the scope
+        # published in context while this invoke was running, captured
+        # inside the tool above — not merely a well-formed id (an
+        # unrelated, freshly generated id would pass a shape check).
+        assert scope_ids[0] is not None
+        assert trace["trace_id"] == scope_ids[0]
         assert uuid.UUID(trace["trace_id"]).hex == trace["trace_id"]
     finally:
         registry.unregister_local("langfuse-cancel-hung")
@@ -929,5 +1136,42 @@ def test_scope_logs_a_warning_when_setup_fails(monkeypatch, caplog):
     assert warnings[0].getMessage() == (
         "langfuse trace scope setup failed; invoke will proceed untraced"
     )
+    assert warnings[0].exc_info is not None
+    assert warnings[0].exc_info[0] is RuntimeError
+
+
+# --- receipt field extraction ------------------------------------------------
+#
+# _receipt_fields runs on the invoke path — on the success return and in
+# the governance-exception handler — whether or not tracing is
+# configured. Its contract is never-raises: a receipt whose serialization
+# fails must degrade to no receipt fields, never replace the invoke's
+# own outcome (a governance exception, or a completed result) with a
+# tracing-side error.
+
+
+def test_receipt_fields_normalizes_models_dicts_and_none():
+    class Receipt:
+        def model_dump(self, mode="json"):
+            assert mode == "json"
+            return {"receipt_id": "rcpt-9", "outcome": "succeeded"}
+
+    assert _receipt_fields(Receipt()) == {
+        "receipt_id": "rcpt-9",
+        "outcome": "succeeded",
+    }
+    assert _receipt_fields({"receipt_id": "rcpt-1"}) == {"receipt_id": "rcpt-1"}
+    assert _receipt_fields(None) == {}
+
+
+def test_receipt_fields_survives_a_failing_model_dump(caplog):
+    class ExplodingReceipt:
+        def model_dump(self, mode="json"):
+            raise RuntimeError("serialization boom")
+
+    with caplog.at_level(logging.WARNING, logger="app.trust.adapters"):
+        assert _receipt_fields(ExplodingReceipt()) == {}
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
     assert warnings[0].exc_info is not None
     assert warnings[0].exc_info[0] is RuntimeError

@@ -16,6 +16,7 @@ added later by implementing the same interface.
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -25,7 +26,12 @@ from typing import Any
 from app.core import langfuse_tracing
 from app.core.auth import AuthContext
 from app.services.agent_money import AgentMoney
-from app.services.idempotency import validate_client_idempotency_key
+from app.services.idempotency import (
+    validate_caller_intent_id,
+    validate_client_idempotency_key,
+)
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -42,6 +48,9 @@ class GovernedRequest:
     # Signed price commitment to charge against, if the caller holds one.
     quote_id: str | None = None
     idempotency_key: str | None = None
+    # Opt-in caller binding for cross-key at-most-once. Absent leaves today's
+    # behavior unchanged. Distinct from intent_header (signed intent pilot).
+    intent_id: str | None = None
     transport: str = "adapter"
     endpoint: str = "/mcp/messages"
     request_id: str | None = None
@@ -96,7 +105,13 @@ class ToolArgumentsInvalid(GovernedRequestInvalid):
         }
 
 
-_CONTEXT_STRING_FIELDS = ("wallet_id", "permit_id", "quote_id", "request_path")
+_CONTEXT_STRING_FIELDS = (
+    "wallet_id",
+    "permit_id",
+    "quote_id",
+    "request_path",
+    "intent_id",
+)
 
 
 def validate_tools_call_params(raw: Any) -> dict[str, Any]:
@@ -155,6 +170,10 @@ def validate_tools_call_params(raw: Any) -> dict[str, Any]:
         # Raises InvalidIdempotencyKeyError, which carries its own
         # machine-actionable detail; callers surface it as invalid params.
         validate_client_idempotency_key(key, source="mcpContext.idempotency_key")
+    intent_id = mcp_context.get("intent_id")
+    if intent_id is not None:
+        # Raises InvalidIntentIdError with machine-actionable detail.
+        validate_caller_intent_id(intent_id, source="mcpContext.intent_id")
 
     return {
         **params,
@@ -185,6 +204,13 @@ def _receipt_fields(receipt: Any) -> dict[str, Any]:
     returned results, and ``ReceiptResponse`` models on the typed denial
     exceptions it raises. Both name the same fields; anything else yields
     an empty mapping so tracing degrades to the request's own fields.
+
+    Never raises. This runs on the invoke path — on the success return
+    and inside the governance-exception handler — whether or not tracing
+    is configured, so a receipt whose serialization fails degrades to
+    no receipt fields (logged) instead of replacing the invoke's own
+    outcome: the original governance exception, or an already-completed
+    result, must reach the caller unchanged.
     """
     if isinstance(receipt, dict):
         return receipt
@@ -192,7 +218,15 @@ def _receipt_fields(receipt: Any) -> dict[str, Any]:
         return {}
     dump = getattr(receipt, "model_dump", None)
     if callable(dump):
-        dumped = dump(mode="json")
+        try:
+            dumped = dump(mode="json")
+        except Exception:  # noqa: BLE001 -- tracing boundary: receipt extraction is best-effort observation; a serialization failure degrades to no receipt fields and must never replace the invoke outcome
+            logger.warning(
+                "receipt serialization failed; tracing degrades to the "
+                "request's own fields",
+                exc_info=True,
+            )
+            return {}
         return dumped if isinstance(dumped, dict) else {}
     return {
         name: getattr(receipt, name, None)
@@ -250,6 +284,7 @@ class McpGovernedAdapter(GovernedInvocationAdapter):
             permit_id=mcp_context.get("permit_id"),
             quote_id=mcp_context.get("quote_id"),
             idempotency_key=idempotency_key,
+            intent_id=mcp_context.get("intent_id"),
             transport=context.get("transport", "adapter"),
             endpoint=context.get("endpoint", "/mcp/messages"),
             request_id=context.get("request_id"),
@@ -295,6 +330,7 @@ class McpGovernedAdapter(GovernedInvocationAdapter):
                     permit_id=request.permit_id,
                     quote_id=request.quote_id,
                     idempotency_key=request.idempotency_key,
+                    intent_id=request.intent_id,
                     request_payload=request.request_payload,
                     intent_header=request.intent_header,
                 )

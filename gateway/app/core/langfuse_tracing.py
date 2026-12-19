@@ -49,6 +49,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -137,17 +138,53 @@ class LangfuseConfig:
         return f"{self.host.rstrip('/')}/api/public/otel/v1/traces"
 
 
+# Hosts reachable only from this machine, where an http Langfuse
+# endpoint sends nothing over a network: local development only.
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def _host_is_allowed(host: str) -> bool:
+    """Whether traces (and the secret) may be sent to ``host``.
+
+    The emit client authenticates with the Langfuse secret as HTTP
+    Basic auth, so a remote plaintext http endpoint would expose the
+    secret and the trace metadata in cleartext. https is required for
+    any real host; http is accepted only for loopback hosts, where the
+    traffic never leaves the machine (a local development Langfuse).
+    """
+    parsed = urlparse(host)
+    if parsed.hostname is None:
+        return False
+    if parsed.scheme == "https":
+        return True
+    return parsed.scheme == "http" and parsed.hostname in _LOOPBACK_HOSTS
+
+
 def load_config(env: Mapping[str, str] | None = None) -> LangfuseConfig | None:
     """Return the Langfuse config, or None when tracing is not configured.
 
     All three variables must be set and non-blank; a partial configuration
     disables tracing rather than guessing a host or sending to a default.
+    The host must also pass :func:`_host_is_allowed` — a remote plaintext
+    http host disables tracing (loudly) instead of putting the secret on
+    the wire in cleartext.
     """
     source: Mapping[str, str] = os.environ if env is None else env
     public_key = (source.get("LANGFUSE_PUBLIC_KEY") or "").strip()
     secret_key = (source.get("LANGFUSE_SECRET_KEY") or "").strip()
     host = (source.get("LANGFUSE_HOST") or "").strip()
     if not (public_key and secret_key and host):
+        return None
+    if not _host_is_allowed(host):
+        parsed = urlparse(host)
+        logger.warning(
+            "LANGFUSE_HOST rejected (scheme %r, host %r): tracing requires "
+            "https, or http to a loopback host for local development; "
+            "plaintext http to a remote host would expose the Langfuse "
+            "secret in cleartext",
+            parsed.scheme,
+            parsed.hostname,
+        )
         return None
     return LangfuseConfig(public_key=public_key, secret_key=secret_key, host=host)
 
@@ -304,19 +341,19 @@ async def emit_invoke_trace(
     per-call client so tests stay isolated.
     """
     try:
-        payload = build_invoke_payload(
-            trace_id=trace_id or uuid.uuid4().hex,
-            tool_name=tool_name,
-            permit_id=permit_id,
-            receipt_id=receipt_id,
-            outcome=outcome,
-            latency_ms=latency_ms,
-            idempotency_key=idempotency_key,
-            started_at=started_at,
-            ended_at=ended_at,
-            error_type=error_type,
-        )
         async with asyncio.timeout(_TIMEOUT_SECONDS):
+            payload = build_invoke_payload(
+                trace_id=trace_id or uuid.uuid4().hex,
+                tool_name=tool_name,
+                permit_id=permit_id,
+                receipt_id=receipt_id,
+                outcome=outcome,
+                latency_ms=latency_ms,
+                idempotency_key=idempotency_key,
+                started_at=started_at,
+                ended_at=ended_at,
+                error_type=error_type,
+            )
             if transport is not None:
                 async with httpx.AsyncClient(
                     timeout=_TIMEOUT_SECONDS,
@@ -413,46 +450,80 @@ async def drain_pending() -> None:
         await asyncio.gather(*list(_pending_tasks), return_exceptions=True)
 
 
+async def _wait_for_pending(timeout: float) -> bool:
+    """Wait up to ``timeout`` for in-flight emits; True if all finished.
+
+    Built on :func:`asyncio.wait`, which returns when its timeout
+    expires whether or not the tasks it watched have finished —
+    unlike ``wait_for`` around a gather, it never waits for a
+    cancellation to complete, so a task that suppresses its
+    cancellation cannot hold the waiter hostage.
+    """
+    if not _pending_tasks:
+        return True
+    _, pending = await asyncio.wait(set(_pending_tasks), timeout=timeout)
+    return not pending
+
+
 async def shutdown() -> None:
     """Drain in-flight emits and close the shared client (app shutdown).
 
     Wired into the app lifespan next to ``product_analytics.shutdown()``.
-    The drain is bounded — one emit deadline plus a second — so a hung
-    Langfuse cannot hold shutdown hostage: emits still pending after the
-    bound are cancelled, and the shared client is closed either way,
-    after the drain settles so closing never yanks a connection from an
-    emit still inside its deadline. The bounds cohere: the pending cap
-    limits how many tasks this can ever wait on, and the per-emit total
-    deadline (shorter than the drain bound) means in-flight emits
-    normally finish inside the window rather than being cancelled.
-    Never raises — a tracing failure must not reach app teardown.
+    Every stage carries a hard bound that holds even against a task
+    that suppresses its cancellation, and even when shutdown's own
+    caller is being cancelled: the drain waits one emit deadline plus
+    a second (via :func:`_wait_for_pending`, which never waits out a
+    cancellation), emits still pending are cancelled and given one
+    second to settle before being abandoned with the process, and the
+    client close runs under its own one-second deadline. A tracing
+    failure never reaches app teardown; a cancellation of the caller,
+    however, is re-raised once teardown has proceeded — swallowing it
+    would corrupt the caller's own cancellation accounting.
     """
     global _client, _client_config
+    client, _client = _client, None
+    _client_config = None
+    caller_cancelled = False
     try:
-        await asyncio.wait_for(drain_pending(), timeout=_TIMEOUT_SECONDS + 1)
-    except Exception:  # noqa: BLE001 -- tracing boundary: shutdown must proceed even if the drain times out or errors
+        drained = await _wait_for_pending(_TIMEOUT_SECONDS + 1)
+    except asyncio.CancelledError:
+        caller_cancelled = True
+        drained = not _pending_tasks
+    except Exception:  # noqa: BLE001 -- tracing boundary: shutdown must proceed even if the drain errors
         logger.warning(
             "langfuse trace drain did not complete at shutdown", exc_info=True
         )
+        drained = not _pending_tasks
+    if not drained:
+        logger.warning(
+            "langfuse trace drain exceeded its shutdown bound; abandoning "
+            "%d in-flight emit(s)",
+            len(_pending_tasks),
+        )
         for task in list(_pending_tasks):
             task.cancel()
-        if _pending_tasks:
-            try:
-                await asyncio.wait_for(
-                    asyncio.gather(*list(_pending_tasks), return_exceptions=True),
-                    timeout=1.0,
-                )
-            except Exception:  # noqa: BLE001 -- tracing boundary: stragglers are abandoned with the process
-                pass
-    client, _client = _client, None
-    _client_config = None
+        try:
+            # A bounded settle, not a wait: tasks that suppress their
+            # cancellation are abandoned when this expires.
+            await _wait_for_pending(1.0)
+        except asyncio.CancelledError:
+            caller_cancelled = True
+        except Exception:  # noqa: BLE001 -- tracing boundary: stragglers are abandoned with the process
+            pass
     if client is not None and not client.is_closed:
         try:
-            await client.aclose()
+            async with asyncio.timeout(1.0):
+                await client.aclose()
+        except TimeoutError:
+            logger.warning("langfuse shared client close exceeded its shutdown bound")
+        except asyncio.CancelledError:
+            caller_cancelled = True
         except Exception:  # noqa: BLE001 -- tracing boundary: a failed close must not fail shutdown
             logger.warning(
                 "langfuse shared client close failed at shutdown", exc_info=True
             )
+    if caller_cancelled:
+        raise asyncio.CancelledError
 
 
 __all__ = [

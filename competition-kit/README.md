@@ -61,7 +61,7 @@ Clone this repository to run the gateway and examples from source.
 | --- | --- |
 | [README.md](README.md) | This page |
 | [DEMO-SCRIPT.md](DEMO-SCRIPT.md) | Step by step demo against endpoints that exist in this repo |
-| [DUPLICATE-COST.md](DUPLICATE-COST.md) | The duplicate cost narrative, what exists today, and the planned Stripe test mode demo (T-03, not built) |
+| [DUPLICATE-COST.md](DUPLICATE-COST.md) | Existing Stripe test-mode refund example and its duplicate-cost narrative |
 | [CLAIMS.md](CLAIMS.md) | What we claim and what we explicitly do not claim |
 
 ## Further reading in this repo

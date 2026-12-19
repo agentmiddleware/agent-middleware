@@ -102,8 +102,10 @@ These defaults are optimized for AI coding agents (and humans) working on apps t
 - Use Vercel Blob for uploads/media; Use Edge Config for small, globally-read config
 - If a deployment URL returns a Vercel Deployment Protection 401/403, retry the same URL with `vercel curl <url>`; don't disable protection or manage bypass secrets manually
 - Add OpenTelemetry via `@vercel/otel` on Node; don't expect OTEL support on the Edge runtime
-- Enable Web Analytics + Speed Insights early
-- Use AI Gateway for model routing, set AI_GATEWAY_API_KEY, using a model string (e.g. 'anthropic/claude-sonnet-4.6'), Gateway is already default in AI SDK
-  needed. Always curl https://ai-gateway.vercel.sh/v1/models first; never trust model IDs from memory
+- Keep Vercel Web Analytics off and use PostHog only
+- Use AI Gateway for model routing. Set AI_GATEWAY_API_KEY and use a model string
+  such as `anthropic/claude-sonnet-4.6`. AI Gateway is already the SDK default
+  for routing. Always curl https://ai-gateway.vercel.sh/v1/models first; never
+  trust model IDs from memory
 - For durable agent loops or untrusted code: use Workflow (pause/resume/state) + Sandbox; use Vercel MCP for secure infra access
 <!-- VERCEL BEST PRACTICES END -->

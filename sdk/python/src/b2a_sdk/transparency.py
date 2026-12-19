@@ -68,11 +68,14 @@ def witness_message(signing_input: str, signature: str) -> bytes:
 def _attime_unsupported(stderr: bytes) -> bool:
     """True when the openssl build rejects -attime itself, not the response.
 
-    A build without the option (LibreSSL) prints an unknown-option error and
-    usage text. A genuine verification failure reports verification errors
-    instead, so the two are distinguishable on stderr.
+    A build without the option (LibreSSL) prints an unknown-option error that
+    names ``-attime``, often with usage text. A genuine verification failure
+    reports verification errors instead. Generic usage dumps that never mention
+    ``-attime`` are not treated as an unsupported-flag signal.
     """
     text = stderr.lower()
+    if b"-attime" not in text:
+        return False
     return b"unknown option" in text or b"usage:" in text
 
 
@@ -123,6 +126,73 @@ def _asn1_time(tag: int, raw: bytes) -> datetime:
     return datetime(year, month, day, hour, minute, second, tzinfo=timezone.utc)
 
 
+def _x509_certificate_window_at(
+    der: bytes, cert_start: int, cert_length: int
+) -> tuple[datetime, datetime] | None:
+    """Validity window of one Certificate SEQUENCE content, or None if unparseable."""
+    try:
+        tbs_tag, tbs_start, tbs_length = _tlv_children(der, cert_start, cert_length)[0]
+        if tbs_tag != 0x30:
+            return None
+        fields = _tlv_children(der, tbs_start, tbs_length)
+        index = 1 if fields[0][0] == 0xA0 else 0  # skip explicit version
+        validity_tag, validity_start, validity_length = fields[index + 3]
+        if validity_tag != 0x30:
+            return None
+        times = _tlv_children(der, validity_start, validity_length)
+        if len(times) != 2:
+            return None
+        return (
+            _asn1_time(times[0][0], der[times[0][1] : times[0][1] + times[0][2]]),
+            _asn1_time(times[1][0], der[times[1][1] : times[1][1] + times[1][2]]),
+        )
+    except (IndexError, ValueError, OverflowError):
+        return None
+
+
+def _x509_certificate_window(der: bytes) -> tuple[datetime, datetime] | None:
+    """Validity window of one X.509 certificate DER, or None if unparseable."""
+    try:
+        tag, start, length = _read_tlv(der, 0)
+        if tag != 0x30:
+            return None
+        return _x509_certificate_window_at(der, start, length)
+    except (IndexError, ValueError, OverflowError):
+        return None
+
+
+_PEM_CERT = re.compile(
+    rb"-----BEGIN CERTIFICATE-----\s*([A-Za-z0-9+/=\s]+?)\s*-----END CERTIFICATE-----"
+)
+
+
+def _ca_file_windows(ca_file: str) -> list[tuple[datetime, datetime]] | None:
+    """Validity windows of certificates in the pinned timestamp CA file.
+
+    Accepts PEM (one or more CERTIFICATE blocks) or a single DER certificate.
+    Returns None when no parseable certificate is present, so callers fail closed.
+    """
+    try:
+        raw = Path(ca_file).read_bytes()
+    except OSError:
+        return None
+    windows: list[tuple[datetime, datetime]] = []
+    if b"-----BEGIN CERTIFICATE-----" in raw:
+        for match in _PEM_CERT.finditer(raw):
+            try:
+                der = base64.b64decode(re.sub(rb"\s+", b"", match.group(1)), validate=True)
+            except (binascii.Error, ValueError):
+                continue
+            window = _x509_certificate_window(der)
+            if window is not None:
+                windows.append(window)
+    else:
+        window = _x509_certificate_window(raw)
+        if window is not None:
+            windows.append(window)
+    return windows or None
+
+
 def _certificate_windows(der: bytes) -> list[tuple[datetime, datetime]] | None:
     """Validity windows of the certificates embedded in a timestamp response.
 
@@ -153,23 +223,10 @@ def _certificate_windows(der: bytes) -> list[tuple[datetime, datetime]] | None:
         for cert_tag, cert_start, cert_length in _tlv_children(der, cert_set[1], cert_set[2]):
             if cert_tag != 0x30:
                 continue
-            tbs_tag, tbs_start, tbs_length = _tlv_children(der, cert_start, cert_length)[0]
-            if tbs_tag != 0x30:
+            window = _x509_certificate_window_at(der, cert_start, cert_length)
+            if window is None:
                 return None
-            fields = _tlv_children(der, tbs_start, tbs_length)
-            index = 1 if fields[0][0] == 0xA0 else 0  # skip explicit version
-            validity_tag, validity_start, validity_length = fields[index + 3]
-            if validity_tag != 0x30:
-                return None
-            times = _tlv_children(der, validity_start, validity_length)
-            if len(times) != 2:
-                return None
-            windows.append(
-                (
-                    _asn1_time(times[0][0], der[times[0][1] : times[0][1] + times[0][2]]),
-                    _asn1_time(times[1][0], der[times[1][1] : times[1][1] + times[1][2]]),
-                )
-            )
+            windows.append(window)
         return windows or None
     except (IndexError, ValueError, OverflowError):
         return None
@@ -231,13 +288,17 @@ def _timestamp(response: str, imprint: str, ca_file: str, period_end: int) -> No
                     raise ValueError("RFC 3161 verification failed")
                 # LibreSSL (stock macOS openssl) has no -attime. Fall back to
                 # checking the validity windows of the certificates embedded
-                # in the response against the authenticated issuance time.
-                # Signature and chain verification above still come from
-                # openssl; this only replaces the at-time validity check.
+                # in the response and of the pinned ca_file against the
+                # authenticated issuance time. Signature and chain verification
+                # above still come from openssl; this only replaces the
+                # at-time validity check that -attime would have performed.
                 windows = _certificate_windows(der)
                 if windows is None:
                     raise IncompleteProofError("OpenSSL timestamp verifier unavailable")
-                if any(not start <= issued <= end for start, end in windows):
+                ca_windows = _ca_file_windows(ca_file)
+                if ca_windows is None:
+                    raise IncompleteProofError("OpenSSL timestamp verifier unavailable")
+                if any(not start <= issued <= end for start, end in (*windows, *ca_windows)):
                     raise ValueError("RFC 3161 verification failed")
     except OSError as exc:
         raise IncompleteProofError("cannot stage timestamp for OpenSSL") from exc

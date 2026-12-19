@@ -31,6 +31,7 @@ from app.services.mcp_dispatch_reconciliation import (
     UpstreamDispatchStatus,
 )
 from app.services.permits import get_permit_service
+from app.services import receipt_resolutions as receipt_resolutions_mod
 from app.services.receipt_resolutions import (
     ReceiptResolutionError,
     append_resolution,
@@ -359,6 +360,21 @@ async def test_dead_worker_parked_stamp_abandons_then_refunds(client, clean_data
 
     with pytest.raises(ReceiptResolutionError, match="dispatch_in_flight"):
         await resolve_and_settle(receipt_id, "confirmed_not_delivered")
+
+    # Bugbot: failed append after abandon preflight must leave the stamp set.
+    async def boom_append(rid: str, outcome: str):
+        raise SigningKeyError("signing_unavailable")
+
+    with patch.object(receipt_resolutions_mod, "append_resolution", boom_append):
+        with pytest.raises(SigningKeyError, match="signing_unavailable"):
+            await resolve_and_settle(
+                receipt_id,
+                "confirmed_not_delivered",
+                abandon_in_flight_send=True,
+            )
+    assert (await _attempt(seed.attempt_id)).wire_send_started_at is not None
+    assert await get_resolution(receipt_id) is None
+    assert await _ledger_counts(seed.wallet_id) == (1, 0)
 
     await resolve_and_settle(
         receipt_id,

@@ -99,7 +99,9 @@ Keep these out of the wedge until a design partner requires them:
   after the fence and never resumes leaves the stamp set until a bootstrap
   admin settles `confirmed_not_delivered` with
   `abandon_in_flight_send=true` after the attempt is parked as
-  `delivery_uncertain` (audited). Abandon while still claimed is refused.
+  `delivery_uncertain` (audited). The stamp clears only after the signed
+  resolution commits, so a failed append cannot unlock refunds. Abandon
+  while still claimed is refused.
   A registered
   status lookup may later append `confirmed_success` when delivery is proven;
   a bare not-delivered answer never auto-refunds.

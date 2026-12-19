@@ -297,10 +297,12 @@ async def resolve_and_settle(
     ``confirmed_not_delivered`` outcome re-run settlement when supported.
 
     ``abandon_in_flight_send`` lets a bootstrap operator clear a stranded
-    ``wire_send_started_at`` on a parked ``delivery_uncertain`` attempt before
-    refunding. Stamp age alone never unlocks; a still-claimed attempt is
-    refused. Existing ``confirmed_not_delivered`` rows may clear a stranded
-    stamp so incomplete settlement recovery can finish.
+    ``wire_send_started_at`` on a parked ``delivery_uncertain`` attempt after
+    the signed resolution commits and before refunding. Preflight only checks
+    that abandon is allowed; it does not clear the stamp, so a failed append
+    cannot unlock settlement. Stamp age alone never unlocks; a still-claimed
+    attempt is refused. Existing ``confirmed_not_delivered`` rows may clear a
+    stranded stamp so incomplete settlement recovery can finish.
     """
     if outcome not in RESOLUTION_OUTCOMES:
         raise ReceiptResolutionError("resolution_outcome_invalid")
@@ -324,6 +326,7 @@ async def resolve_and_settle(
                     # settlement_unsupported.
                     return existing
                 raise
+            await _clear_parked_wire_send_stamp_for_receipt(receipt_id)
             await _settle_not_delivered(receipt_id)
         return existing
 
@@ -334,6 +337,10 @@ async def resolve_and_settle(
         )
     resolution = await append_resolution(receipt_id, outcome)
     if outcome == "confirmed_not_delivered":
+        # Clear only after the signed resolution exists so a failed append
+        # cannot drop the fence and let a later settle refund mid-send.
+        if abandon_in_flight_send:
+            await _clear_parked_wire_send_stamp_for_receipt(receipt_id)
         await _settle_not_delivered(receipt_id)
     return resolution
 
@@ -352,39 +359,55 @@ async def _assert_not_delivered_settlement_supported(
     stamped send authority and the worker has not yet reached a terminal
     state, so a refund could race a delivery still on the wire. Age alone
     does not clear the stamp; a paused worker past the fence can still send.
-    When ``abandon_in_flight_send`` is set and the attempt is already parked
-    as ``delivery_uncertain``, clear the stamp under lock so a dead worker
-    cannot block refund forever.
+    When ``abandon_in_flight_send`` is set, require the attempt to already be
+    parked as ``delivery_uncertain`` but leave the stamp set until after the
+    signed resolution commits.
     """
+    factory = get_session_factory()
+    async with factory() as session:
+        receipt = await session.get(ReceiptModel, receipt_id)
+        if receipt is None:
+            raise ReceiptResolutionError("receipt_not_found")
+        if receipt.outcome != "delivery_uncertain":
+            raise ReceiptResolutionError("receipt_not_delivery_uncertain")
+        if receipt.dispatch_attempt_id is not None:
+            attempt = await session.get(
+                McpDispatchAttemptModel, receipt.dispatch_attempt_id
+            )
+            # Refuse while the pre-call_tool fence stamp is set unless the
+            # operator abandons a parked send. Do not clear here: clearing
+            # before append_resolution would unlock refunds if signing fails.
+            if attempt is not None and attempt.wire_send_started_at is not None:
+                if not abandon_in_flight_send:
+                    raise ReceiptResolutionError("resolution_dispatch_in_flight")
+                if attempt.state != "delivery_uncertain":
+                    raise ReceiptResolutionError(
+                        "resolution_abandon_send_not_parked"
+                    )
+            return
+        if receipt.ledger_entry_id is not None:
+            raise ReceiptResolutionError("resolution_settlement_unsupported")
+
+
+async def _clear_parked_wire_send_stamp_for_receipt(receipt_id: str) -> None:
+    """Clear ``wire_send_started_at`` only on a parked delivery_uncertain attempt."""
     factory = get_session_factory()
     async with factory() as session:
         async with session.begin():
             receipt = await session.get(ReceiptModel, receipt_id)
-            if receipt is None:
-                raise ReceiptResolutionError("receipt_not_found")
-            if receipt.outcome != "delivery_uncertain":
-                raise ReceiptResolutionError("receipt_not_delivery_uncertain")
-            if receipt.dispatch_attempt_id is not None:
-                attempt = await session.get(
-                    McpDispatchAttemptModel, receipt.dispatch_attempt_id
-                )
-                # Refuse while the pre-call_tool fence stamp is set unless the
-                # operator abandons a parked send. Worker finalizers, exact
-                # replay, aborting fence checks, and conflict helpers clear
-                # it; reconciler parking keeps it so a refund cannot race a
-                # resumed call_tool without an explicit abandon.
-                if attempt is not None and attempt.wire_send_started_at is not None:
-                    if not abandon_in_flight_send:
-                        raise ReceiptResolutionError("resolution_dispatch_in_flight")
-                    if attempt.state != "delivery_uncertain":
-                        raise ReceiptResolutionError(
-                            "resolution_abandon_send_not_parked"
-                        )
-                    attempt.wire_send_started_at = None
-                    session.add(attempt)
+            if receipt is None or receipt.dispatch_attempt_id is None:
                 return
-            if receipt.ledger_entry_id is not None:
-                raise ReceiptResolutionError("resolution_settlement_unsupported")
+            attempt = await session.get(
+                McpDispatchAttemptModel, receipt.dispatch_attempt_id
+            )
+            if (
+                attempt is None
+                or attempt.state != "delivery_uncertain"
+                or attempt.wire_send_started_at is None
+            ):
+                return
+            attempt.wire_send_started_at = None
+            session.add(attempt)
 
 
 async def _settle_not_delivered(receipt_id: str) -> None:

@@ -27,8 +27,9 @@ This repository starts with a fresh history. Releases are listed here once tagge
   without a false `idempotency_in_progress` conflict. Stamp age alone never
   unlocks settlement. A dead worker that leaves the stamp set after park is
   cleared only when a bootstrap admin posts `confirmed_not_delivered` with
-  `abandon_in_flight_send=true` (audited); abandon while still claimed is
-  refused. A complete conflict continues
+  `abandon_in_flight_send=true` (audited), and only after the signed
+  resolution commits so a failed append cannot unlock refunds; abandon
+  while still claimed is refused. A complete conflict continues
   money handling only when the durable terminal matches the observed outcome.
   Incomplete settlement recovery bumps `updated_at` on failure so a sticky
   row rotates instead of starving the batch. Migration

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
 from unittest.mock import patch
 
@@ -382,6 +383,34 @@ async def test_authorize_wire_send_clears_stamp_on_second_fence_failure(
     monkeypatch.setattr(service, "assert_dispatch_send_authorized", flaky_assert)
 
     with pytest.raises(RuntimeError, match="fence_db_blip"):
+        await service.authorize_wire_send(seed.attempt_id)
+
+    after = await _attempt(seed.attempt_id)
+    assert after.state == "dispatch_claimed"
+    assert after.wire_send_started_at is None
+    assert calls["n"] == 2
+
+
+@pytest.mark.anyio
+async def test_authorize_wire_send_clears_stamp_when_second_fence_cancelled(
+    client, clean_database, monkeypatch
+):
+    """Bugbot: cancellation after the first stamp must still clear under shield."""
+    seed = await _seed_claimed(client, "copilot-second-fence-cancel")
+    service = get_mcp_dispatch_attempt_service()
+    real_assert = service.assert_dispatch_send_authorized
+    calls = {"n": 0}
+
+    async def cancelling_assert(attempt_id: str) -> None:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            await real_assert(attempt_id)
+            return
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(service, "assert_dispatch_send_authorized", cancelling_assert)
+
+    with pytest.raises(asyncio.CancelledError):
         await service.authorize_wire_send(seed.attempt_id)
 
     after = await _attempt(seed.attempt_id)

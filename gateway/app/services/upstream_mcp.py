@@ -1035,8 +1035,10 @@ class UpstreamMcpAdapter:
         ``confirmed_not_delivered`` settlement (dual fence with stamp clear on
         abort or generic fence failure). No automatic retry is performed. A
         transport failure after ``before_dispatch`` is conservatively
-        classified as delivery-uncertain, except when ``before_send`` revokes
-        the claim or fails before the wire call starts.
+        classified as delivery-uncertain. When ``before_send`` revokes the
+        claim, the adapter treats that as pre-dispatch so the live path can
+        compensate. A generic ``before_send`` failure after claim raises
+        delivery-uncertain (the send stamp is cleared by the fence helper).
         """
         if self._discovered_tool is None:
             raise UpstreamMcpPreDispatchError("upstream_tool_not_initialized")
@@ -1094,10 +1096,12 @@ class UpstreamMcpAdapter:
                         dispatch_claim_unavailable = exc
                         raise
                     except Exception:
-                        # Fence failed before call_tool; never classify as
-                        # delivery_uncertain from a later cleanup failure.
-                        dispatch_started = False
-                        raise UpstreamMcpPreDispatchError(
+                        # Already claimed; pre-dispatch compensation only
+                        # accepts prepared attempts. Stamp clear happens in
+                        # authorize_wire_send. Park as uncertain so the
+                        # claimed row can settle later without a false
+                        # idempotency_in_progress conflict.
+                        raise UpstreamMcpDeliveryUncertainError(
                             "upstream_dispatch_send_fence_failed"
                         ) from None
                 try:

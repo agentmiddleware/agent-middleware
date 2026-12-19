@@ -90,10 +90,14 @@ Keep these out of the wedge until a design partner requires them:
   `delivery_uncertain` keeps the stamp so a paused worker that already
   passed the fence cannot be refunded mid-send; a second fence call
   immediately before `call_tool` refuses and clears that stamp. A generic
-  failure of that second fence also clears the stamp so settlement is not
-  stuck when the wire call never started. Stamp age alone never unlocks
-  settlement. A process that dies after the fence and never resumes leaves
-  the stamp set until an operator clears the path.
+  failure or cancellation of that second fence also clears the stamp
+  (cancellation clears under a shielded await) so settlement is not stuck
+  when the wire call never started. After claim, a generic fence failure is
+  parked as `delivery_uncertain` rather than pre-dispatch compensation, so
+  the claimed attempt can settle without a false `idempotency_in_progress`
+  conflict. Stamp age alone never unlocks settlement. A process that dies
+  after the fence and never resumes leaves the stamp set until an operator
+  clears the path.
   A registered
   status lookup may later append `confirmed_success` when delivery is proven;
   a bare not-delivered answer never auto-refunds.

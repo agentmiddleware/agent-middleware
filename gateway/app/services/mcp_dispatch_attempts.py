@@ -12,10 +12,10 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
-from contextlib import suppress
 from typing import Any, cast
 from urllib.parse import urlsplit
 
+from anyio import CancelScope
 from sqlalchemy import and_, exists, func, not_, or_, select, update as sa_update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -3104,9 +3104,10 @@ class McpDispatchAttemptService:
         The first ``assert_dispatch_send_authorized`` stamps
         ``wire_send_started_at``. The second call, still before the wire send,
         aborts and clears when reconciliation parked or settlement refunded in
-        between. A generic failure after the first stamp also clears so
-        ``confirmed_not_delivered`` is not refused for a send that never
-        started. ``DispatchClaimUnavailableError`` already clears under lock.
+        between. A generic failure or cancellation after the first stamp also
+        clears so ``confirmed_not_delivered`` is not refused for a send that
+        never started; cancellation clears under a shielded await.
+        ``DispatchClaimUnavailableError`` already clears under lock.
         """
         stamped = False
         try:
@@ -3120,9 +3121,14 @@ class McpDispatchAttemptService:
                 await self.clear_wire_send_stamp(attempt_id)
             raise
         except BaseException:
+            # Cancellation must still clear the stamp: an await under an
+            # active cancel scope is cancelled again unless shielded.
             if stamped:
-                with suppress(Exception):
-                    await self.clear_wire_send_stamp(attempt_id)
+                with CancelScope(shield=True):
+                    try:
+                        await self.clear_wire_send_stamp(attempt_id)
+                    except Exception:
+                        pass
             raise
 
     async def touch_incomplete_settlement_after_failure(

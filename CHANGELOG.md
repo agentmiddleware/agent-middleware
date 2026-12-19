@@ -20,8 +20,11 @@ This repository starts with a fresh history. Releases are listed here once tagge
   fence clear the stamp; reconciler parking to `delivery_uncertain` keeps it
   so a refund cannot race a resumed `call_tool`. A second fence call
   immediately before `call_tool` refuses after park and clears the stamp.
-  A generic failure of that second fence also clears the stamp so settlement
-  is not stuck when the wire call never started. Stamp age alone never
+  A generic failure or cancellation of that second fence also clears the
+  stamp (cancellation clears under a shielded await) so settlement is not
+  stuck when the wire call never started. After claim, a generic fence
+  failure parks as `delivery_uncertain` so the claimed attempt can settle
+  without a false `idempotency_in_progress` conflict. Stamp age alone never
   unlocks settlement. A complete conflict continues
   money handling only when the durable terminal matches the observed outcome.
   Incomplete settlement recovery bumps `updated_at` on failure so a sticky

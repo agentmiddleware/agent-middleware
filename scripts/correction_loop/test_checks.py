@@ -845,6 +845,45 @@ class CommitSignOffTests(TreeCase):
             code, output = check(head, since)
             self.assertEqual((code, output.strip()), (0, "Correction checks passed."))
 
+    def test_docs_chore_only_pull_request_passes_amw005_without_evidence(self) -> None:
+        self.commit("base")
+        self.write("docs/guide.md", "hello\n")
+        self.commit("docs only\n\nSigned-off-by: Test <test@example.com>")
+        body = self.root.parent / f"{self.root.name}-docs-body.md"
+        self.addCleanup(body.unlink)
+        body.write_text("## Summary\n\nDocs only.\n")
+        code, output = self.run_main(
+            "--rule",
+            "AMW005",
+            "--base",
+            "main~1",
+            "--pr-body-file",
+            str(body),
+        )
+        self.assertEqual((code, output.strip()), (0, "Correction checks passed."))
+        self.assertEqual(
+            checks.paths_changed_in_range(self.root, "main~1"),
+            ["docs/guide.md"],
+        )
+
+    def test_code_pull_request_without_evidence_still_fails_amw005(self) -> None:
+        self.commit("base")
+        self.write("app.py", "print(1)\n")
+        self.commit("add code\n\nSigned-off-by: Test <test@example.com>")
+        body = self.root.parent / f"{self.root.name}-code-body.md"
+        self.addCleanup(body.unlink)
+        body.write_text("## Validation\n\n- Tests: passed\n")
+        code, output = self.run_main(
+            "--rule",
+            "AMW005",
+            "--base",
+            "main~1",
+            "--pr-body-file",
+            str(body),
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("Validation has no evidence block", output)
+
     def test_a_trailer_without_an_address_does_not_count(self) -> None:
         self.commit("base")
         base = self.git("rev-parse", "HEAD").strip()
@@ -886,8 +925,10 @@ class PullRequestEvidenceTests(unittest.TestCase):
     HEAD = "1234567890abcdef1234567890abcdef12345678"
     OTHER = "ffffffffffffffffffffffffffffffffffffffff"
 
-    def details(self, body: str) -> list[str]:
-        return [f.detail for f in checks.scan_pr_evidence(body, [self.HEAD])]
+    def details(self, body: str, changed_paths: list[str] | None = None) -> list[str]:
+        return [
+            f.detail for f in checks.scan_pr_evidence(body, [self.HEAD], changed_paths)
+        ]
 
     def block(self, sha: str, exit_code: int = 0, tree: str = "clean") -> str:
         return f"<!-- amw-evidence commit={sha} exit={exit_code} tree={tree} -->"
@@ -896,6 +937,77 @@ class PullRequestEvidenceTests(unittest.TestCase):
         self.assertEqual(
             self.details("## Summary\n\nDid a thing.\n"), ["no Validation section"]
         )
+
+    def test_docs_chore_only_needs_no_evidence(self) -> None:
+        body = "## Summary\n\nWording only.\n"
+        self.assertEqual(
+            self.details(body),
+            ["no Validation section"],
+        )
+        self.assertEqual(
+            self.details(body, ["docs/guide.md", "README.md", ".gitignore"]),
+            [],
+        )
+        self.assertEqual(
+            self.details("## Validation\n\nPending.\n", ["CONTRIBUTING.md"]),
+            [],
+        )
+
+    def test_a_code_change_without_evidence_still_fails(self) -> None:
+        body = "## Validation\n\n- Tests: 22 passed\n"
+        self.assertEqual(
+            self.details(body, ["scripts/correction_loop/checks.py"]),
+            ["Validation has no evidence block"],
+        )
+        mixed = self.details(body, ["docs/guide.md", "gateway/app/main.py"])
+        self.assertEqual(mixed, ["Validation has no evidence block"])
+
+    def test_documented_skip_with_a_reason_passes(self) -> None:
+        body = "## Validation\n\nAMW005-SKIP: docs wording only; no runnable change\n"
+        self.assertEqual(self.details(body), [])
+        self.assertEqual(
+            self.details(body, ["scripts/correction_loop/checks.py"]),
+            [],
+        )
+
+    def test_empty_or_bogus_skip_reasons_are_rejected(self) -> None:
+        for skip in (
+            "AMW005-SKIP:",
+            "AMW005-SKIP: ",
+            "AMW005-SKIP:\t",
+            "AMW005-SKIP:   \n",
+        ):
+            body = f"## Validation\n\n{skip}\n"
+            self.assertEqual(
+                self.details(body),
+                ["AMW005-SKIP has no reason"],
+                repr(skip),
+            )
+            self.assertEqual(
+                self.details(body, ["scripts/correction_loop/checks.py"]),
+                ["AMW005-SKIP has no reason"],
+                repr(skip),
+            )
+
+    def test_a_fenced_or_commented_skip_is_not_a_skip(self) -> None:
+        for body in (
+            "## Validation\n\n```text\nAMW005-SKIP: example only\n```\n",
+            "## Validation\n<!--\nAMW005-SKIP: hidden\n-->\n",
+        ):
+            self.assertEqual(
+                self.details(body),
+                ["Validation has no evidence block"],
+                body,
+            )
+
+    def test_spec_paths_are_not_docs_chore(self) -> None:
+        self.assertFalse(checks.is_docs_chore_path("spec/permit-v0.1.md"))
+        self.assertFalse(checks.docs_chore_only(["spec/README.md"]))
+        self.assertTrue(checks.is_docs_chore_path("docs/guide.md"))
+        self.assertTrue(checks.is_docs_chore_path("LICENSE"))
+        self.assertTrue(checks.is_docs_chore_path("AGENTS.md"))
+        self.assertFalse(checks.is_docs_chore_path("scripts/correction_loop/checks.py"))
+        self.assertFalse(checks.docs_chore_only([]))
 
     def test_a_claim_in_prose_is_not_evidence(self) -> None:
         body = "## Validation\n\n- Tests: 22 passed\n- Other checks: ruff clean\n"

@@ -354,6 +354,12 @@ html[data-a11y-contrast="high"] body.site-light #main.compare-page a.button-prim
   color: var(--home-primary-text);
 }
 
+html[data-a11y-contrast="high"] body.site-light #main.compare-page a.button-primary:hover {
+  background: var(--home-blue-hover);
+  border-color: var(--home-blue-hover);
+  color: var(--home-primary-text);
+}
+
 /* ---------- Retry figure ---------- */
 
 #main.compare-page .retry-figure {

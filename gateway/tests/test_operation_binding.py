@@ -150,6 +150,46 @@ async def test_sdk_binds_operation_and_mirrors_single_use_cap(pilot, client):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("marker", [None, "another-invocation"])
+async def test_stripe_invocation_marker_is_reserved_for_the_upstream_tool(
+    pilot, monkeypatch, marker
+):
+    sdk, request, executor = pilot
+    (tool,) = request.allowed_tools
+    permit = await sdk.create_permit(request, idempotency_key=uuid4().hex)
+    args = {
+        "payment_intent": "pi_" + uuid4().hex,
+        "amount": 100,
+        "currency": "usd",
+        "metadata": {"business_operation_id": request.business_operation_id},
+    }
+    supplied = {
+        **args,
+        "metadata": {**args["metadata"], "amw_invocation_id": marker},
+    }
+    call = dict(
+        wallet_id=request.subject_wallet_id,
+        permit_id=permit.permit_id,
+        idempotency_key=uuid4().hex,
+    )
+    monkeypatch.setattr(get_settings(), "MCP_RELEASE_EFFECT_FREE_DENIALS", True)
+    preview = await sdk.preflight_tool(tool, supplied, **call)
+    assert preview["decision"] == "deny"
+    assert preview["reason_code"] == "operation_binding_invalid"
+    with pytest.raises(APIError, match="operation_binding_invalid"):
+        await sdk.invoke_tool(tool, supplied, **call)
+    assert not executor.calls
+
+    # A corrected request can still use the single-use permit and request key.
+    await sdk.invoke_tool(tool, args, **call)
+    assert executor.dispatch_count == 1
+    assert executor.calls[0]["arguments"] == args
+    saved = await _load_persisted_invocation(**call)
+    assert saved.permit.spent_credits == Decimal(2)
+    assert not saved.refunds
+
+
+@pytest.mark.anyio
 async def test_bad_effect_and_disabled_pilot_fail_closed_before_dispatch(
     pilot, monkeypatch
 ):

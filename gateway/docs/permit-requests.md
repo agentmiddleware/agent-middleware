@@ -33,15 +33,28 @@ governed invokes exactly like any other.
 
 ## What the human is deciding
 
-Scopes, tools, budget, permit expiry, and the `requires_human_approval` flag
-are frozen on the `permit_requests` row at request time and hashed into
-`request_hash`. The mint reads that row — never the polling request — so an
-approved request cannot be re-aimed at a wider scope or a bigger budget after
-the decision. A retry of the same `Idempotency-Key` with different terms is a
-`409 permit_request_terms_conflict`, not a second page to the human.
+The gateway hashes both wallets, scopes, tools, budget, permit expiry,
+justification and the `requires_human_approval` flag. It also binds the
+subject credential ID, including an explicit null for wallet-wide authority.
+Sentinel and the approver card show the credential being authorized. The
+gateway checks these stored terms again before issuing a permit. Reusing an
+`Idempotency-Key` with a different credential or different terms returns
+`409 permit_request_terms_conflict` without paging the reviewer again.
 
 Scopes default to `tool:<name>:invoke` for each requested tool, plus
 `billing:charge`, mirroring `POST /v1/permits`.
+
+## Upgrading from requests without credential binding
+
+Drain old workers before accepting new requests. Treat request IDs as opaque.
+Existing permits remain valid under their original terms. Recovery can still
+adopt an already-issued permit by its reserved ID after a worker crash.
+
+For older pending requests and interrupted mints with no issued permit, the
+gateway cannot verify which credential the reviewer saw. The request ends
+with status `failed` and reason `permit_request_reapproval_required`. Submit
+the terms with a fresh `Idempotency-Key` for a new decision. A retry of the old
+request cannot issue a permit or page a second reviewer.
 
 ## The approver card
 

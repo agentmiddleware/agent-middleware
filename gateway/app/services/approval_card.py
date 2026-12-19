@@ -75,6 +75,7 @@ class ApprovalCardView:
     permit_id: str | None = None
     reason: str | None = None
     extra_notes: list[str] = field(default_factory=list)
+    subject_key_id: str | None = None
 
 
 def safe_approval_url(url: str | None) -> str | None:
@@ -153,6 +154,7 @@ def card_fragment_html(view: ApprovalCardView) -> str:
 
     rows = [
         _row("Agent wallet", escape(view.subject_wallet_id)),
+        _row("Subject key ID", escape(view.subject_key_id or "Any key on this wallet")),
         _row("Issuer wallet", escape(view.issuer_wallet_id)),
         _row(
             "Budget",
@@ -261,6 +263,7 @@ def render_text_summary(view: ApprovalCardView) -> str:
         view.justification,
         "",
         f"Agent wallet:    {view.subject_wallet_id}",
+        f"Subject key ID:  {view.subject_key_id or 'Any key on this wallet'}",
         f"Issuer wallet:   {view.issuer_wallet_id}",
         f"Budget:          {view.max_credits} credits",
         f"Tools:           {', '.join(view.allowed_tools) or '(none)'}",

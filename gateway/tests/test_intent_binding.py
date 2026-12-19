@@ -15,7 +15,7 @@ import uuid
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from httpx import ASGITransport, AsyncClient
 import pytest
-from sqlalchemy import event, select
+from sqlalchemy import event, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.ext.asyncio import AsyncSessionTransaction
 
@@ -26,6 +26,7 @@ from app.db.intent_models import IntentBindingModel
 from app.db.models import LedgerEntryModel, McpDispatchAttemptModel, PermitModel
 from app.main import app
 from app.schemas.billing import ServiceCategory
+from app.services import mcp_dispatch_attempts
 from app.services.action_permits import ActionToolBinding, upstream_action_binding_hash
 from app.services.agent_money import get_agent_money
 from app.services.idempotency import get_idempotency_service
@@ -44,6 +45,7 @@ from app.services.mcp_dispatch_attempts import (
 )
 from app.services.ownership import CallerIdentity
 from app.services.service_registry import get_service_registry
+from tests.support.db_gate import collection_mark, require_live_postgres
 from tests.test_mcp_idempotency_key_validation import MCP_HEADERS
 from tests.test_mcp_upstream_governed import (
     FakeUpstreamExecutor,
@@ -373,6 +375,53 @@ async def test_intent_release_only_before_debit_or_claim(pilot, client, monkeypa
     assert completed.state == "delivery_uncertain" and await intent_in_use(_verify(a))
     refused, _ = await _prepare(a)
     assert refused.reason == "intent_already_used"
+
+
+@pytest.mark.asyncio(loop_scope="session")
+@pytest.mark.usefixtures("action_permit_route")
+@pytest.mark.parametrize("action", [False, True], ids=["tool", "action"])
+async def test_uncertain_intent_survives_new_caller_and_grant_expiry(
+    client, pilot, monkeypatch, action
+):
+    """The operation survives credential turnover without blocking a new intent."""
+    issue = pilot.issue_action if action else pilot.issue
+    first = await issue(client)
+    pilot.upstream.mode = "delivery_uncertain"
+    original = (await _invoke(client, first))["error"]["data"]["receipt"]
+    assert original["outcome"] == "delivery_uncertain"
+    assert pilot.upstream.dispatch_count == 1
+
+    # A restarted caller presents a fresh signed authorization and request key
+    # under a different wallet and permit after the original grant expired.
+    expiry = _verify(first).expires_at
+    monkeypatch.setattr("app.services.intents.utc_now", lambda: expiry)
+    pilot.upstream.mode = "success"
+    fresh = await issue(client)
+    fresh["header"] = pilot.sign(fresh, exp=int(time.time()) + 600)
+    assert fresh["permit_id"] != first["permit_id"]
+    assert fresh["agent_wallet_id"] != first["agent_wallet_id"]
+    assert (await _preflight(client, fresh))["reason_code"] == "intent_already_used"
+    denied = (await _invoke(client, fresh))["error"]
+    assert denied["message"] == "intent_already_used"
+    assert pilot.upstream.dispatch_count == 1
+    async with get_session_factory()() as session:
+        assert not await session.scalar(
+            select(LedgerEntryModel).where(
+                LedgerEntryModel.wallet_id == fresh["agent_wallet_id"],
+                LedgerEntryModel.action == "debit",
+            )
+        )
+        permit = await session.get(PermitModel, fresh["permit_id"])
+        assert permit.spent_credits == 0
+
+    # The same arguments may legitimately belong to a distinct operation.
+    pilot.operation = uuid.uuid4().hex
+    independent = await issue(client)
+    independent["header"] = pilot.sign(independent, exp=int(time.time()) + 600)
+    assert (await _invoke(client, independent))["result"]["receipt"][
+        "outcome"
+    ] == "success"
+    assert pilot.upstream.dispatch_count == 2
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -744,8 +793,49 @@ async def test_standard_and_rest_apply_same_origin_gate_and_replay(client, pilot
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_intent_race_across_authorizations(client, pilot):
+    await _assert_single_operation_winner(client, pilot)
+
+
+_POSTGRES_REASON = (
+    "requires a disposable PostgreSQL database for concurrent reservations"
+)
+
+
+@pytest.mark.asyncio(loop_scope="session")
+@collection_mark(flag="RUN_POSTGRES_CONCURRENCY_TESTS", reason=_POSTGRES_REASON)
+async def test_postgres_competing_intents_serialize_independent_grants(
+    pilot, monkeypatch
+):
+    """Force both callers past preflight and into distinct open transactions."""
+    require_live_postgres(
+        flag="RUN_POSTGRES_CONCURRENCY_TESTS", reason=_POSTGRES_REASON
+    )
+    ready = asyncio.Barrier(2)
+    backends = set()
+    reserve = mcp_dispatch_attempts.reserve_intent
+
+    async def reserve_together(session, attempt_id, intent):
+        backends.add(await session.scalar(text("select pg_backend_pid()")))
+        # Both attempts have already reserved their separate permit budgets.
+        # Only the database uniqueness constraint can select the winner here.
+        await asyncio.wait_for(ready.wait(), timeout=10)
+        await reserve(session, attempt_id, intent)
+
+    monkeypatch.setattr(mcp_dispatch_attempts, "reserve_intent", reserve_together)
+    # Keep asyncpg on the session loop. The ordinary client fixture clears
+    # unrelated rows on a function loop. Here both wallets and intent are fresh.
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        await _assert_single_operation_winner(client, pilot)
+    assert len(backends) == 2
+
+
+async def _assert_single_operation_winner(client, pilot):
     a, b = await pilot.issue(client), await pilot.issue(client)
-    responses = await asyncio.gather(_invoke(client, a), _invoke(client, b))
+    async with asyncio.TaskGroup() as group:
+        calls = [group.create_task(_invoke(client, agent)) for agent in (a, b)]
+    responses = [call.result() for call in calls]
     successes = [r["result"] for r in responses if "result" in r]
     assert len(successes) == 1, responses
     denial = next(r["error"] for r in responses if "error" in r)
@@ -760,6 +850,12 @@ async def test_intent_race_across_authorizations(client, pilot):
         loser = b if dispatch.wallet_id == a["agent_wallet_id"] else a
         permit = await session.get(PermitModel, loser["permit_id"])
         assert permit.spent_credits == 0 and not permit.tool_call_counts_json
+        losing_attempt = await session.scalar(
+            select(McpDispatchAttemptModel).where(
+                McpDispatchAttemptModel.permit_id == loser["permit_id"]
+            )
+        )
+        assert losing_attempt is None
         debits = (
             (
                 await session.execute(

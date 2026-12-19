@@ -26,6 +26,13 @@ string fields.
 | `kid`, `executor_kid` | Grant and origin signing key identifiers |
 | `public_key`, `executor_public_key` | Distinct raw 32-byte Ed25519 public keys in unpadded base64url |
 
+With the configured upstream enabled, startup checks each policy against the
+discovered public tool ID, origin and upstream tool name. Invalid entries
+prevent registration of all tools until corrected. In multi-tool mode, use
+the full public ID formed from `MCP_UPSTREAM_PUBLIC_TOOL_ID`, a dot and the
+lowercase SHA-256 hex digest of the UTF-8 upstream tool name. The prefix
+alone does not select a tool. Tools without a policy remain outside the pilot.
+
 Provision the two public keys through a trusted administrative channel.
 Private keys stay with the issuing and executing parties. Configure every
 alias for protected tools. The gateway trusts the operator's mapping from

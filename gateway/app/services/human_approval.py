@@ -34,6 +34,7 @@ Fail-closed posture:
 from __future__ import annotations
 
 import logging
+import re
 import uuid
 from dataclasses import dataclass
 from datetime import timedelta
@@ -211,6 +212,14 @@ def human_approval_available() -> tuple[bool, str | None]:
     return True, None
 
 
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    # A last-value-wins decoder can silently turn a rejection into approval.
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate_sentinel_field")
+    return fields
+
+
 def _decode_json(resp: httpx.Response) -> dict[str, Any]:
     """Parse a Sentinel 2xx body, treating a non-JSON payload as an outage.
 
@@ -221,12 +230,55 @@ def _decode_json(resp: httpx.Response) -> dict[str, Any]:
     forever. Map it to the retryable unavailable path instead.
     """
     try:
-        body = resp.json()
-    except ValueError as exc:
+        body = resp.json(object_pairs_hook=_unique_fields)
+    except (ValueError, RecursionError) as exc:
         raise HumanApprovalUnavailableError() from exc
     if not isinstance(body, dict):
         raise HumanApprovalUnavailableError()
     return body
+
+
+def sentinel_action_id(payload: dict[str, Any]) -> str:
+    """Accept either supported id spelling, never two different actions."""
+    value = payload.get("action_id", payload.get("id"))
+    if (
+        not isinstance(value, str)
+        or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value)
+        or payload.get("id", value) != value
+    ):
+        raise HumanApprovalUnavailableError()
+    return value
+
+
+def sentinel_decision(payload: dict[str, Any], expected_action_id: str | None) -> str:
+    """A successful HTTP response alone cannot authorize a pending action."""
+    if sentinel_action_id(payload) != expected_action_id:
+        raise HumanApprovalUnavailableError()
+    status = payload.get("status")
+    decision = payload.get("decision")
+    if any(
+        value is not None and not isinstance(value, str) for value in (status, decision)
+    ):
+        raise HumanApprovalUnavailableError()
+    if status == APPROVAL_STATUS_PENDING and decision and not decision.strip():
+        return APPROVAL_STATUS_PENDING
+    if status and decision and status != decision:
+        raise HumanApprovalUnavailableError()
+    outcome = status or decision or ""
+    if outcome in {APPROVAL_STATUS_APPROVED, APPROVAL_STATUS_REJECTED}:
+        # Validate both fields before changing a row. PostgreSQL text cannot
+        # store NULs or unpaired surrogates, and decided_by is VARCHAR(128).
+        for field in ("decided_by", "reason"):
+            value = payload.get(field)
+            if value is None:
+                continue
+            if (
+                not isinstance(value, str)
+                or (field == "decided_by" and len(value) > 128)
+                or re.search(r"[\x00\ud800-\udfff]", value)
+            ):
+                raise HumanApprovalUnavailableError()
+    return outcome
 
 
 class SentinelClient:
@@ -386,7 +438,7 @@ class HumanApprovalService:
 
     @staticmethod
     def _apply_decision(model: HumanApprovalModel, payload: dict[str, Any]) -> None:
-        status = payload.get("status") or payload.get("decision") or ""
+        status = sentinel_decision(payload, model.sentinel_action_id)
         if status in {APPROVAL_STATUS_APPROVED, APPROVAL_STATUS_REJECTED}:
             model.status = status
             model.decided_by = payload.get("decided_by")
@@ -461,9 +513,16 @@ class HumanApprovalService:
                 # Preserve decided_at (the human decision time) — only the
                 # status transitions to consumed.
                 .values(status=APPROVAL_STATUS_CONSUMED)
+                .returning(cast(ColumnElement[Any], HumanApprovalModel.expires_at))
             )
+            deadline = result.scalar_one_or_none()
+            # The UPDATE can wait on the row lock beyond the pre-wait clock
+            # check. Validate the locked row's deadline before spending it.
+            if deadline is None or utc_now() >= deadline:
+                await session.rollback()
+                return False
             await session.commit()
-            return cast(Any, result).rowcount == 1
+            return True
 
     async def preview_approval(
         self,
@@ -579,9 +638,10 @@ class HumanApprovalService:
                         model.sentinel_action_id, wait_seconds
                     )
                     self._apply_decision(model, waited)
-                except httpx.HTTPError as exc:
-                    # The approval exists; a failed wait is not fatal.
-                    logger.warning("sentinel_wait_failed: %s", exc)
+                except (httpx.HTTPError, HumanApprovalUnavailableError):
+                    # Preserve the pending action even if the optional wait
+                    # fails or returns another action's decision.
+                    logger.warning("sentinel_wait_failed")
 
         model = await self._persist_new(model)
         # The winner of a concurrent race may carry different binding/simulated
@@ -711,11 +771,11 @@ class HumanApprovalService:
         except httpx.HTTPError as exc:
             raise HumanApprovalUnavailableError() from exc
 
-        action_id = payload.get("action_id") or payload.get("id")
-        if not action_id:
+        try:
+            model.sentinel_action_id = sentinel_action_id(payload)
+        except HumanApprovalUnavailableError:
             logger.error("sentinel_create_malformed_response: keys=%s", sorted(payload))
-            raise HumanApprovalUnavailableError()
-        model.sentinel_action_id = str(action_id)
+            raise
         return payload
 
     async def _refresh(

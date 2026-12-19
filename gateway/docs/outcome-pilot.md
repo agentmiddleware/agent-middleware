@@ -25,10 +25,13 @@ charge. The pilot is off by default.
 The Stripe test observer needs `OUTCOME_STRIPE_TEST_WALLET_ID` and
 `OUTCOME_STRIPE_TEST_KEY`. Use a test-mode key with read access to payment
 intents and refunds on the intended account. The upstream tool must persist
-both `metadata.business_operation_id` and `metadata.amw_invocation_id`. The
-second value is AMW's invocation ID, available in the original receipt as
-`idempotency_record_id`. The observer checks the payment's test mode before
-reading refunds and looks for the exact correlated effect.
+both `metadata.business_operation_id` and `metadata.amw_invocation_id`.
+Copy the invocation ID from AMW's dispatch metadata
+`io.agentmiddleware/invocation_id`. The Stripe test contract rejects caller
+arguments containing `metadata.amw_invocation_id`, including a null value.
+The original receipt records the ID as `idempotency_record_id`. The observer
+checks the payment's test mode before reading refunds and looks for the exact
+correlated effect.
 
 Calendar read-back is restricted to an injected test transport pending
 partner agreement. The draft preserves the marker at

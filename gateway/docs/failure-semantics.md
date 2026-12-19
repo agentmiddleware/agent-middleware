@@ -201,34 +201,34 @@ Proven by `tests/test_audit_chain_contention_surface.py` and
 `tests/test_receipt_write_contention_surface.py`, which also pin that an
 ordinary bug in the same window still returns `-32603`.
 
-## Why `delivery_uncertain` cannot be "fixed"
+## Recovering a missing provider response
 
-The durable dispatch claim is written immediately before the network
-send (`before_dispatch` in `app/services/upstream_mcp.py`). Every failure
-**before** that claim is provably non-delivered, so it is safe to refund
-and sign `failed_refunded`. Every failure **after** it is inherently
-ambiguous: the upstream may or may not have executed, and no amount of gateway
-logic can find out. The design response is to *preserve the ambiguity
-honestly* rather than guess:
+The gateway commits a dispatch claim immediately before sending the request
+(`before_dispatch` in `app/services/upstream_mcp.py`). If recovery closes a
+prepared attempt before anyone claims it, the gateway can safely refund
+any debit and sign a `failed_refunded` receipt.
 
-- the debit is retained and the receipt says so;
-- the server **never redispatches** — the HTTP transport is built with
-  `retries=0`, the adapter invokes the tool at most once, the claim transition
-  permits only one activation, terminal states are absorbing, and the
-  reconciler imports no executor at all;
-- resolution belongs to the caller and the upstream provider, using the
-  forwarded idempotency metadata (below) and the signed evidence.
+For a stale `dispatch_claimed` attempt, an operator can register a read-only
+status lookup for the upstream origin. The gateway registers none by default.
+A matching, completed result that passes validation can recover the original
+success or tool error. A confirmed tool error follows the normal refund path.
+The reference lookup rejects duplicate JSON fields and non-finite numbers.
+If the result contains `isError`, it must be a boolean.
 
-Retaining the charge is a deliberate incentive choice: an ambiguous call that
-auto-refunded would pay callers to induce timeouts against providers whose
-side effects completed.
+A missing result, timeout or `not_found` response cannot exclude a delayed
+send. Without conclusive evidence, recovery records `delivery_uncertain`,
+retains the debit and never sends the tool call again. Reconcile the original
+invocation with the provider using the forwarded identifiers and the signed
+receipt. A subsequent observation may supply evidence without changing the
+original receipt.
 
 ## Crash windows
 
 A worker process can die at any point in the sequence. The reconciler
 (`app/services/mcp_dispatch_reconciliation.py`) finalizes what the crash left
 behind — "without ever redispatching", per its own docstring. Faults are
-injected at each durable boundary in the tests named below.
+injected at each durable boundary in the tests named below. Rows B and B′
+assume there is no conclusive result from a registered provider lookup.
 
 | Window — process dies… | Detected by | Resolution | Money |
 |---|---|---|---|
@@ -399,6 +399,23 @@ JSON-RPC id is not part of it, because retries carry fresh ids.
 - **No-effect failures retry.** If the stored result is a refunded
   pre-dispatch failure, the retry moves to the next attempt slot and runs
   again (up to three attempts per window) instead of replaying the failure.
+  A tool that returned an error after dispatch may also have its charge
+  refunded. In that case the gateway replays the error and receipt within
+  the window, even if the tool's response describes a refund.
+
+**When the caller loses the key**, the
+[duplicate guard](POLICY_ENFORCEMENT.md#cross-key-duplicate-detection-remote-tools-only)
+defaults to `auto`. Within the configured window it blocks matching writes
+on the same permit unless repeats are explicitly allowed. A deployment pinned
+to `log` permits the second dispatch. Two independent permits can still incur
+two gateway debits even if the provider performs only one operation.
+
+For protection across new keys, wallets and permits, configure the
+[signed intent pilot](intent-pilot.md) on every alias of the tool and every
+worker sharing the database. Keep the principal, provider target and business
+operation ID stable across retries. After an uncertain send a newly signed
+grant for that operation cannot dispatch again, even after the first grant
+expires. Assign a distinct operation ID to each deliberate repeat.
 
 Two deliberately identical un-keyed calls inside one window still collapse
 into one; clients that need repeats must send their own key. The gateway never mints a
@@ -500,9 +517,9 @@ item for manual review. See `tests/test_unsigned_pending_refund_followups.py`,
 
 ## What this deliberately does not claim
 
-1. **Post-dispatch ambiguity is never resolved automatically.** No retry, no
-   probabilistic refund. The charge stands, the receipt says
-   `delivery_uncertain`, and reconciliation with the upstream is the caller's
+1. **A timeout alone cannot justify a refund.** If the provider result is
+   still unknown, the charge stands and the receipt says
+   `delivery_uncertain`. Reconciliation with the upstream is the caller's
    and operator's job.
 2. **Remote exactly-once and downstream-effect proof are not claimed.** The gateway forwards
    `io.agentmiddleware/invocation_id` and `io.agentmiddleware/idempotency_key`

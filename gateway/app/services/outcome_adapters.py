@@ -130,14 +130,14 @@ def intended_effect(
         payment = _text(args.get("payment_intent"))
         amount = args.get("amount")
         currency = _text(args.get("currency"))
+        metadata = _object(args.get("metadata", {}))
         if (
             not re.fullmatch(r"pi_[A-Za-z0-9_]+", payment)
             or type(amount) is not int
             or not 1 <= amount < 10**8
             or not re.fullmatch(r"[a-z]{3}", currency)
-            or _object(args.get("metadata", {})).get(
-                "business_operation_id", business_operation_id
-            )
+            or "amw_invocation_id" in metadata
+            or metadata.get("business_operation_id", business_operation_id)
             != business_operation_id
         ):
             raise ValueError(_INVALID)
@@ -309,7 +309,7 @@ class StripeTestRefundAdapter:
             if not isinstance(records, list) or type(page.get("has_more")) is not bool:
                 return None
             for raw in records:
-                refund = _object(raw)
+                refund = _object(raw).copy()
                 ref = _text(refund.get("id"))
                 if (
                     ref in seen
@@ -319,7 +319,9 @@ class StripeTestRefundAdapter:
                 ):
                     return None
                 seen.add(ref)
-                metadata = _object(refund.get("metadata") or {})
+                # Only provider readback may supply the invocation marker.
+                # Check it separately from the projected business effect.
+                metadata = _object(refund.pop("metadata", None) or {})
                 if metadata.get("business_operation_id") != op:
                     continue
                 if refund.get("status") != "succeeded":

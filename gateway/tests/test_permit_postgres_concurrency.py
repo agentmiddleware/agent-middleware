@@ -2651,6 +2651,75 @@ async def test_permit_request_lock_wait_crossing_deadline_rolls_back_all_mint_cl
             await session.commit()
 
 
+@pytest.mark.asyncio(loop_scope="session")
+async def test_invoke_approval_lock_wait_cannot_consume_after_deadline(monkeypatch):
+    """A decision can be approved while its single-use spend waits on a lock."""
+    import app.services.human_approval as approvals
+    from app.db.models import HumanApprovalModel
+    from tests.test_human_approval_gate import (
+        TOOL,
+        FakeSentinel,
+        _approval_permit,
+        _sentinel_env,
+    )
+
+    _require_opted_in_postgres()
+    _sentinel_env(monkeypatch, simulated=False)
+    service = approvals.HumanApprovalService()
+    provider = FakeSentinel("approved")
+    monkeypatch.setattr(service, "_sentinel", lambda: provider)
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        agent = await provision_agent_wallet(client)
+        permit = await _approval_permit(client, agent, idem_key=uuid.uuid4().hex)
+    identity = dict(
+        wallet_id=agent["agent_wallet_id"],
+        permit_id=permit["permit_id"],
+        tool_name=TOOL,
+        idempotency_key=uuid.uuid4().hex,
+    )
+
+    async def invoke_gate():
+        return await service.ensure_approval(
+            **identity, arguments={"message": "hello"}, estimated_credits=Decimal("2")
+        )
+
+    assert (await invoke_gate()).status == "pending"
+    model = await service._load(**identity)
+    assert model is not None
+    assert (await service._refresh(model)).status == "approved"
+    clock = [utc_now()]
+    monkeypatch.setattr(approvals, "utc_now", lambda: clock[0])
+    factory = get_session_factory()
+    async with asyncio.TaskGroup() as group:
+        async with factory() as blocker, blocker.begin():
+            await blocker.get(
+                HumanApprovalModel, model.approval_id, with_for_update=True
+            )
+            task = group.create_task(invoke_gate())
+            # Advance time only once the UPDATE is blocked by this transaction.
+            for _ in range(200):
+                async with factory() as observer:
+                    waiting = await observer.scalar(
+                        text(
+                            "SELECT count(*) FROM pg_stat_activity "
+                            "WHERE datname = current_database() AND wait_event_type = 'Lock' "
+                            "AND query LIKE 'UPDATE human_approvals SET%'"
+                        )
+                    )
+                if waiting == 1:
+                    break
+                await asyncio.sleep(0.01)
+            assert waiting == 1
+            clock[0] = model.expires_at
+    assert task.result().status == "expired"
+    async with factory() as session:
+        stored = await session.get(HumanApprovalModel, model.approval_id)
+        assert stored.status != "consumed"
+        assert stored.decided_at == model.decided_at
+
+
 async def _guarded_reservation_rowcount(
     permit_id: str, amount: Decimal, *, count_orphan_receipts: bool
 ) -> int:

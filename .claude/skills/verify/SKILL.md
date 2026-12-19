@@ -48,13 +48,13 @@ Expect `96/96 vectors passed` (or the current total printed at the end). This dr
 
 ## TypeScript SDK (changes under `sdk/typescript`)
 
-Offline receipt verifier package `@agent-middleware/verify`. From `sdk/typescript`:
+Offline receipt verifier package `@agent-middleware/verify`. Run from a subshell so later root-relative commands (for example `python3 site/build_site.py`) still find the checkout root:
 
-1. `npm install` then `npm run build` (emits `dist/verify.js` and types).
+1. `(cd sdk/typescript && npm install && npm run build)` (emits `dist/verify.js` and types).
 2. Drive the built module against a known vector (do not treat `npm test` as evidence):
 
 ```bash
-node --input-type=module <<'JS'
+(cd sdk/typescript && node --input-type=module <<'JS'
 import { readFileSync } from "node:fs";
 import { keySetFromDocument, verifyBundle } from "./dist/verify.js";
 const root = new URL("../../spec/test-vectors/", import.meta.url);
@@ -70,6 +70,7 @@ if (!result.ok || result.status !== "verified") {
 }
 console.log(JSON.stringify({ name: sample.name, status: result.status, ok: result.ok }));
 JS
+)
 ```
 
 Expect `status":"verified"` and `"ok":true`. Needs Node 22.18+.
@@ -84,7 +85,7 @@ Also drive the TypeScript verifier (TypeScript SDK section) when the shared vect
 
 ## Site (changes under `site/`)
 
-Static marketing and proof surface. Build and drive the published standalone verifier; do not treat the Node or Playwright suites as evidence.
+Static marketing and proof surface. Build and drive the published standalone verifier; do not treat the Node or Playwright suites as evidence. Run these commands from the repository root (the TypeScript section uses a subshell, so it does not leave you under `sdk/typescript`).
 
 1. Build into a scratch directory:
 
@@ -134,9 +135,9 @@ Per package:
 - `langchain-agent-middleware`: `import langchain_b2a` and print a public export such as `B2AClient` or `get_mcp_tools` (confirm the module loads).
 - `crewai-agent-middleware`: `import crewai_b2a` and confirm it loads (`__version__` is `0.1.0`).
 - `autogen-agent-middleware`: `import autogen_b2a` and confirm it loads.
-- `goose-agent-middleware`: `goose-amw-hook --help` (expects `--policy` and `--state-dir`). `goose-amw-proxy` is the StreamableHttp MCP entry.
+- `goose-agent-middleware`: `uv run --no-project --isolated --python 3.12 --with-editable './sdk/python' --with-editable './integrations/goose-agent-middleware' goose-amw-hook --help` (expects `--policy` and `--state-dir`). `goose-amw-proxy` is the StreamableHttp MCP entry.
 - `framework_integrations`: `PYTHONPATH=integrations` then `from framework_integrations.client import B2AClient` and confirm the import.
 
 ## No runtime surface
 
-Tests only, docs only, and CI-only changes: report SKIP with the reason. For AMW005, still attach an `evidence.py` block for a command you did run (for example the correction-loop checks), or say SKIP under Validation and link why; prose alone is not evidence.
+Tests only, docs only, and CI-only changes: report SKIP with the reason. For AMW005, still attach an `evidence.py` block for a command you did run (for example the correction-loop checks); `scan_pr_evidence()` has no SKIP exemption, so a linked SKIP alone does not satisfy it. Prose alone is not evidence.

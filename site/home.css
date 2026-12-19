@@ -232,8 +232,16 @@ html[data-a11y-contrast="high"] body.home-light #main .hero-v2-action-primary {
   text-align: right;
 }
 
-.ledger-table a {
+/* Outrank `body.site-light #main a` so the footer proof link stays
+   identifiable as a link (blue + underline), not plain table text. */
+body.site-light #main .ledger-table a {
   color: var(--home-blue);
+  text-decoration: underline;
+  text-underline-offset: 0.16em;
+}
+
+body.site-light #main .ledger-table a:hover {
+  color: var(--home-blue-hover);
 }
 
 .ledger-footnote {

@@ -452,6 +452,9 @@ class RefundReconciliationService:
                 "response_payload": effective_payload,
                 "response_hash_override": response_hash_override,
                 "counterparty": counterparty,
+                # Preserve for delayed signing. Older markers omit it; get()
+                # below keeps those compatible.
+                "forwarded_idempotency_key_hash": forwarded_idempotency_key_hash,
             }
             reconciliation = await self._record_unsigned_pending(
                 validated_checkpoint=validated_checkpoint,
@@ -768,6 +771,9 @@ class RefundReconciliationService:
                         response_payload=inputs["response_payload"],
                         response_hash_override=inputs["response_hash_override"],
                         counterparty=inputs["counterparty"],
+                        forwarded_idempotency_key_hash=inputs.get(
+                            "forwarded_idempotency_key_hash"
+                        ),
                         _from_unsigned=True,
                     )
                 except SigningKeyError:

@@ -19,7 +19,6 @@ from httpx import ASGITransport, AsyncClient
 
 from app.db.database import get_session_factory
 from app.db.models import (
-    IdempotencyRecordModel,
     McpDispatchAttemptModel,
     ReceiptModel,
 )
@@ -855,37 +854,89 @@ async def test_legacy_null_provenance_keeps_base_lookup_and_omits_hash(
 
 
 @pytest.mark.anyio
-async def test_recovery_signs_persisted_key_after_binding_removed(
+async def test_claim_only_crash_recovery_omits_forwarded_key_hash(
     client: AsyncClient,
     clean_database: None,
 ) -> None:
+    """Claim stores the key before call_tool; recovery must not sign it alone.
+
+    A worker that dies between ``claim_dispatch`` and ``session.call_tool``
+    leaves ``dispatched_at`` and ``forwarded_idempotency_key`` set. Stale
+    recovery manufactures ``delivery_uncertain``. The receipt contract signs
+    the hash only when a call places the key in ``_meta``, so this path omits
+    the member while keeping the persisted key for status lookup.
+    """
     from app.services.service_registry import get_service_registry
     from tests.test_mcp_dispatch_status_lookup import _seed_claimed
 
-    seed = await _seed_claimed(client, "fwd-binding-gone")
-    sent = "act1-" + ("ab" * 32)
+    seed = await _seed_claimed(client, "fwd-claim-only-crash")
+    sent = "fwd1-" + ("ab" * 32)
     factory = get_session_factory()
     async with factory() as session:
         attempt = await session.get(McpDispatchAttemptModel, seed.attempt_id)
         assert attempt is not None
+        assert attempt.dispatched_at is not None
         attempt.forwarded_idempotency_key = sent
         record_id = attempt.idempotency_record_id
-        record = await session.get(IdempotencyRecordModel, record_id)
-        assert record is not None
-        record.endpoint = ACTION_MCP_IDEMPOTENCY_ENDPOINT
         session.add(attempt)
-        session.add(record)
         await session.commit()
+    # Drop the executor so status lookup cannot prove placement.
     get_service_registry()._executor_registry.pop(seed.tool_name, None)
     result = await McpDispatchReconciliationService(
         max_result_bytes=4096,
         status_lookups={},
     ).reconcile(idle_seconds=300)
     assert result.dispatched_uncertain == 1
+    recovered = await get_mcp_dispatch_attempt_service().get_context(seed.attempt_id)
+    assert recovered is not None
+    assert recovered.attempt.forwarded_idempotency_key == sent
     receipt = await get_receipt_service().get_receipt_by_idempotency_record_id(
         record_id
     )
     assert receipt is not None
+    assert receipt.outcome == "delivery_uncertain"
+    assert receipt.forwarded_idempotency_key_hash is None
+    signing = await get_receipt_service().signing_input(receipt.receipt_id)
+    assert signing is not None
+    assert "forwarded_idempotency_key_hash" not in signing
+    assert forwarded_idempotency_key_hash(sent) not in signing
+
+
+@pytest.mark.anyio
+async def test_status_proven_recovery_signs_persisted_forwarded_key_hash(
+    client: AsyncClient,
+    clean_database: None,
+) -> None:
+    """When status lookup proves delivery, recovery may sign the stored key."""
+    from app.services.mcp_dispatch_reconciliation import UpstreamDispatchStatus
+    from tests.test_mcp_dispatch_status_lookup import (
+        RecordingLookup,
+        UPSTREAM_RESULT,
+        _reconciler,
+        _seed_claimed,
+    )
+
+    seed = await _seed_claimed(client, "fwd-status-proven-hash")
+    sent = "fwd1-" + ("cd" * 32)
+    factory = get_session_factory()
+    async with factory() as session:
+        attempt = await session.get(McpDispatchAttemptModel, seed.attempt_id)
+        assert attempt is not None
+        attempt.forwarded_idempotency_key = sent
+        record_id = attempt.idempotency_record_id
+        session.add(attempt)
+        await session.commit()
+    lookup = RecordingLookup(
+        UpstreamDispatchStatus(delivered=True, result_payload=UPSTREAM_RESULT)
+    )
+    result = await _reconciler(lookup).reconcile(idle_seconds=300)
+    assert result.status_resolved == 1
+    assert lookup.queries[-1].forwarded_idempotency_key == sent
+    receipt = await get_receipt_service().get_receipt_by_idempotency_record_id(
+        record_id
+    )
+    assert receipt is not None
+    assert receipt.outcome == "success"
     assert receipt.forwarded_idempotency_key_hash == forwarded_idempotency_key_hash(
         sent
     )

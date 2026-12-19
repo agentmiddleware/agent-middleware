@@ -81,7 +81,7 @@ def downgrade() -> None:
         raise RuntimeError(
             "066 downgrade refused: "
             + "; ".join(reasons)
-            + " values that 064 cannot store"
+            + " values that 065 cannot store"
         )
     if RECEIPT_COLUMN in _columns("receipts"):
         with op.batch_alter_table("receipts") as batch_op:

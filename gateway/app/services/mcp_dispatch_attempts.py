@@ -2010,9 +2010,13 @@ class McpDispatchAttemptService:
         live call may recover only the row carrying its own generated hash.
 
         ``forwarded_idempotency_key`` is the exact ``fwd1-`` or ``act1-``
-        digest this claim will place in upstream ``_meta``. It is written in
-        this same update, before the send. Omit it only for callers that are
-        not about to forward a key; a raw caller key is rejected.
+        digest this claim intends to place in upstream ``_meta``. It is
+        written in this same update, before the send, so status lookup can
+        reuse it after a crash. Storing it here is claim provenance, not
+        proof the worker reached ``session.call_tool``; crash recovery must
+        not sign ``forwarded_idempotency_key_hash`` from this field alone.
+        Omit it only for callers that are not about to forward a key; a raw
+        caller key is rejected.
         """
         if forwarded_idempotency_key is not None:
             try:

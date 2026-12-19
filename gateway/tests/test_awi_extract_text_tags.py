@@ -102,7 +102,7 @@ def test_self_closing_script_space_slash_with_style_markup() -> None:
 
 
 def test_self_closing_style_with_script_markup_keeps_following_text() -> None:
-    html = 'before<style/>p::after{content:"<script>"}</style><p>after</p>'
+    html = 'before<style/>const x="<script>";</style><p>after</p>'
     assert _text(html) == "before after"
 
 

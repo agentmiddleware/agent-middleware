@@ -232,15 +232,51 @@ class HistoryTests(HistoryCase):
             (entry["agent"], entry["unsigned_commits"], entry["evidence"]),
             ("codex", 1, "prose"),
         )
-        self.assertNotIn("evidence_problems", entry)
+        self.assertEqual(entry["evidence_problems"], 0)
+        self.assertFalse(retro.reported(entry, "AMW005"))
         gone = dict(pr, commits={"nodes": [{"commit": {"oid": "f" * 40}}]})
         self.assertIsNone(retro.open_entry(self.root, gone, "main"))
+
+    def test_open_docs_only_and_explicit_skip_do_not_report_amw005(self) -> None:
+        self.git("checkout", "-q", "-b", "codex/docs", self.third)
+        self.write("docs/only.md", "documentation only\n")
+        docs_head = self.commit("Docs only")
+        docs_pr = {
+            "number": 20,
+            "title": "Docs only",
+            "state": "OPEN",
+            "headRefName": "codex/docs",
+            "createdAt": "2026-12-01T00:00:00Z",
+            "body": "## Summary\n\nWording only.\n",
+            "labels": {"nodes": []},
+            "commits": {"nodes": [{"commit": {"oid": docs_head}}]},
+        }
+        docs_entry = retro.open_entry(self.root, docs_pr, "main")
+        assert docs_entry is not None
+        self.assertEqual(docs_entry["evidence_problems"], 0)
+        self.assertFalse(retro.reported(docs_entry, "AMW005"))
+
+        self.write("gateway/app/skipped.py", "print(1)\n")
+        skip_head = self.commit("Code with explicit skip")
+        skip_pr = dict(
+            docs_pr,
+            number=21,
+            title="Code with explicit skip",
+            headRefName="codex/docs",
+            body="## Validation\n\nAMW005-SKIP: tooling unavailable\n",
+            commits={"nodes": [{"commit": {"oid": skip_head}}]},
+        )
+        skip_entry = retro.open_entry(self.root, skip_pr, "main")
+        assert skip_entry is not None
+        self.assertEqual(skip_entry["evidence_problems"], 0)
+        self.assertFalse(retro.reported(skip_entry, "AMW005"))
 
     def test_an_evidence_block_on_an_open_pull_request_is_checked_for_real(
         self,
     ) -> None:
         self.git("checkout", "-q", "-b", "codex/more", self.second)
         self.write("docs/d.md", "new text\n")
+        self.write("gateway/app/e.py", "print(1)\n")
         head = self.commit("Add a page")
 
         def entry_for(marker: str) -> dict:

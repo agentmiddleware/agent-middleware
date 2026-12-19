@@ -261,6 +261,12 @@ def _pending_or_retryable_outcome(exc: BaseException) -> str | None:
     # type name or published reason so they still map without a new
     # cross-boundary import (AMW006).
     if type(exc).__name__ == "HumanApprovalPendingSignal":
+        # The signal carries either a pending decision or a Sentinel outage
+        # as its message (``str(exc)``). Preserve both so Langfuse does not
+        # label an outage as a waiting approval.
+        reason = str(exc).strip()
+        if reason in ("human_approval_pending", "human_approval_unavailable"):
+            return reason
         return "human_approval_pending"
     if getattr(type(exc), "reason", None) == "ledger_write_contended":
         return "ledger_write_contended"

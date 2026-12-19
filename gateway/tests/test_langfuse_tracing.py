@@ -1318,6 +1318,14 @@ def test_pending_or_retryable_outcome_maps_non_error_statuses():
         )
         == "human_approval_pending"
     )
+    # Sentinel outage uses the same exception type with a distinct reason;
+    # Langfuse must keep that reason, not collapse it to pending.
+    assert (
+        _pending_or_retryable_outcome(
+            HumanApprovalPendingSignal("human_approval_unavailable")
+        )
+        == "human_approval_unavailable"
+    )
     assert (
         _pending_or_retryable_outcome(
             IdempotencyInProgressError("idempotency_in_progress")

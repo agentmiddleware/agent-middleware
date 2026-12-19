@@ -25,7 +25,10 @@ This repository starts with a fresh history. Releases are listed here once tagge
   stuck when the wire call never started. After claim, a generic fence
   failure parks as `delivery_uncertain` so the claimed attempt can settle
   without a false `idempotency_in_progress` conflict. Stamp age alone never
-  unlocks settlement. A complete conflict continues
+  unlocks settlement. A dead worker that leaves the stamp set after park is
+  cleared only when a bootstrap admin posts `confirmed_not_delivered` with
+  `abandon_in_flight_send=true` (audited); abandon while still claimed is
+  refused. A complete conflict continues
   money handling only when the durable terminal matches the observed outcome.
   Incomplete settlement recovery bumps `updated_at` on failure so a sticky
   row rotates instead of starving the batch. Migration

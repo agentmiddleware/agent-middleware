@@ -99,8 +99,8 @@ async def get_receipt_resolution(
         409: {
             "description": (
                 "Conflicting outcome, receipt not delivery_uncertain, "
-                "settlement unsupported for this receipt, or dispatch send "
-                "still in flight"
+                "settlement unsupported for this receipt, dispatch send "
+                "still in flight, or abandon requested before park"
             )
         },
     },
@@ -114,7 +114,10 @@ async def create_receipt_resolution(
 
     Bootstrap admin only. Appends a signed resolution-v0.1 record. On
     confirmed_not_delivered, refunds the linked debit and releases the
-    reserved permit budget. Same-outcome replays are idempotent.
+    reserved permit budget. Same-outcome replays are idempotent. Set
+    ``abandon_in_flight_send`` with ``confirmed_not_delivered`` to clear a
+    stranded send stamp after the attempt is parked as delivery_uncertain
+    (dead worker); stamp age alone never unlocks.
     """
     auth.require_bootstrap_admin()
     receipt = await get_receipt_service().get_receipt(receipt_id)
@@ -125,7 +128,11 @@ async def create_receipt_resolution(
     settled_audit_event_id = f"audit-{uuid.uuid4().hex[:16]}"
     try:
         existing = await get_resolution(receipt_id)
-        model = await resolve_and_settle(receipt_id, body.outcome)
+        model = await resolve_and_settle(
+            receipt_id,
+            body.outcome,
+            abandon_in_flight_send=body.abandon_in_flight_send,
+        )
         replayed = (
             existing is not None and existing.resolution_id == model.resolution_id
         )
@@ -143,6 +150,7 @@ async def create_receipt_resolution(
                     "receipt_id": receipt_id,
                     "outcome": body.outcome,
                     "permit_id": receipt.permit_id,
+                    "abandon_in_flight_send": body.abandon_in_flight_send,
                 },
             )
         except Exception:
@@ -165,6 +173,7 @@ async def create_receipt_resolution(
                     "receipt_id": receipt_id,
                     "outcome": body.outcome,
                     "permit_id": receipt.permit_id,
+                    "abandon_in_flight_send": body.abandon_in_flight_send,
                 },
             )
         except Exception:
@@ -191,6 +200,7 @@ async def create_receipt_resolution(
             "permit_id": receipt.permit_id,
             "ledger_entry_id": receipt.ledger_entry_id,
             "replayed": replayed,
+            "abandon_in_flight_send": body.abandon_in_flight_send,
         },
     )
     return resolution_to_response(model)

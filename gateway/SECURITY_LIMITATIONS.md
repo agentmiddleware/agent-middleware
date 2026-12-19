@@ -96,8 +96,10 @@ Keep these out of the wedge until a design partner requires them:
   parked as `delivery_uncertain` rather than pre-dispatch compensation, so
   the claimed attempt can settle without a false `idempotency_in_progress`
   conflict. Stamp age alone never unlocks settlement. A process that dies
-  after the fence and never resumes leaves the stamp set until an operator
-  clears the path.
+  after the fence and never resumes leaves the stamp set until a bootstrap
+  admin settles `confirmed_not_delivered` with
+  `abandon_in_flight_send=true` after the attempt is parked as
+  `delivery_uncertain` (audited). Abandon while still claimed is refused.
   A registered
   status lookup may later append `confirmed_success` when delivery is proven;
   a bare not-delivered answer never auto-refunds.

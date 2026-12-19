@@ -243,10 +243,16 @@ async def test_reconciler_park_preserves_wire_send_stamp(client, clean_database)
     with pytest.raises(ReceiptResolutionError, match="dispatch_in_flight"):
         await resolve_and_settle(receipt_id, "confirmed_not_delivered")
 
-    assert await service.clear_wire_send_stamp(seed.attempt_id) is True
-    await resolve_and_settle(receipt_id, "confirmed_not_delivered")
+    # Engine: dead worker after park; operator abandon clears stamp then refunds.
+    await resolve_and_settle(
+        receipt_id,
+        "confirmed_not_delivered",
+        abandon_in_flight_send=True,
+    )
     settled = await _attempt(seed.attempt_id)
+    assert settled.wire_send_started_at is None
     assert settled.debit_refunded_at is not None
+    assert await _ledger_counts(seed.wallet_id) == (1, 1)
 
 
 @pytest.mark.anyio
@@ -314,6 +320,101 @@ async def test_aged_wire_send_stamp_still_blocks_not_delivered(client, clean_dat
 
     with pytest.raises(ReceiptResolutionError, match="dispatch_in_flight"):
         await resolve_and_settle(receipt.receipt_id, "confirmed_not_delivered")
+    assert await _ledger_counts(seed.wallet_id) == (1, 0)
+
+
+@pytest.mark.anyio
+async def test_dead_worker_parked_stamp_abandons_then_refunds(client, clean_database):
+    """Engine: claimed -> fence -> park -> abandon settle must refund."""
+    seed = await _seed_claimed(client, "copilot-dead-worker-abandon")
+    service = get_mcp_dispatch_attempt_service()
+    await service.authorize_wire_send(seed.attempt_id)
+    assert (await _attempt(seed.attempt_id)).wire_send_started_at is not None
+
+    factory = get_session_factory()
+    async with factory() as session:
+        async with session.begin():
+            row = await session.get(McpDispatchAttemptModel, seed.attempt_id)
+            assert row is not None
+            row.updated_at = utc_now() - timedelta(minutes=10)
+            session.add(row)
+
+    result = await McpDispatchReconciliationService(
+        max_result_bytes=4096, status_lookups={}
+    ).reconcile(idle_seconds=0)
+    assert result.dispatched_uncertain >= 1
+    parked = await _attempt(seed.attempt_id)
+    assert parked.state == "delivery_uncertain"
+    assert parked.wire_send_started_at is not None
+
+    async with factory() as session:
+        receipt = (
+            await session.execute(
+                select(ReceiptModel).where(
+                    ReceiptModel.dispatch_attempt_id == seed.attempt_id
+                )
+            )
+        ).scalar_one()
+        receipt_id = receipt.receipt_id
+
+    with pytest.raises(ReceiptResolutionError, match="dispatch_in_flight"):
+        await resolve_and_settle(receipt_id, "confirmed_not_delivered")
+
+    await resolve_and_settle(
+        receipt_id,
+        "confirmed_not_delivered",
+        abandon_in_flight_send=True,
+    )
+    settled = await _attempt(seed.attempt_id)
+    assert settled.wire_send_started_at is None
+    assert settled.debit_refunded_at is not None
+    assert await _ledger_counts(seed.wallet_id) == (1, 1)
+
+
+@pytest.mark.anyio
+async def test_abandon_in_flight_send_refuses_while_still_claimed(
+    client, clean_database
+):
+    """Engine: abandon must not clear a stamp on a still-claimed attempt."""
+    seed = await _seed_claimed(client, "copilot-abandon-not-parked")
+    service = get_mcp_dispatch_attempt_service()
+    await service.authorize_wire_send(seed.attempt_id)
+
+    factory = get_session_factory()
+    async with factory() as session:
+        async with session.begin():
+            row = await session.get(McpDispatchAttemptModel, seed.attempt_id)
+            assert row is not None
+            row.updated_at = utc_now() - timedelta(minutes=10)
+            session.add(row)
+    await McpDispatchReconciliationService(
+        max_result_bytes=4096, status_lookups={}
+    ).reconcile(idle_seconds=0)
+    async with factory() as session:
+        receipt = (
+            await session.execute(
+                select(ReceiptModel).where(
+                    ReceiptModel.dispatch_attempt_id == seed.attempt_id
+                )
+            )
+        ).scalar_one()
+        receipt_id = receipt.receipt_id
+    # Simulate a still-claimed row with a stamp after a receipt exists.
+    async with factory() as session:
+        async with session.begin():
+            row = await session.get(McpDispatchAttemptModel, seed.attempt_id)
+            assert row is not None
+            row.state = "dispatch_claimed"
+            row.wire_send_started_at = utc_now()
+            session.add(row)
+
+    with pytest.raises(ReceiptResolutionError, match="abandon_send_not_parked"):
+        await resolve_and_settle(
+            receipt_id,
+            "confirmed_not_delivered",
+            abandon_in_flight_send=True,
+        )
+    assert (await _attempt(seed.attempt_id)).wire_send_started_at is not None
     assert await _ledger_counts(seed.wallet_id) == (1, 0)
 
 

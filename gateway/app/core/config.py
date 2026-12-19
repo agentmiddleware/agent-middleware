@@ -397,6 +397,12 @@ class Settings(BaseSettings):
     # key = tracking off. Declared here so .env entries load.
     POSTHOG_API_KEY: SecretStr = SecretStr("")
     POSTHOG_HOST: str = ""
+    # Optional Langfuse OTLP tracing for governed invokes
+    # (app.core.langfuse_tracing). Blank keys = tracing off. Declared here
+    # so .env entries load the same way as PostHog.
+    LANGFUSE_PUBLIC_KEY: SecretStr = SecretStr("")
+    LANGFUSE_SECRET_KEY: SecretStr = SecretStr("")
+    LANGFUSE_HOST: str = ""
     # Server pepper for HMAC-SHA256 API-key digests. Required in
     # production-like environments (startup refuses to boot without it).
     # See docs/api-key-hashing.md. Never log it.

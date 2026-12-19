@@ -24,6 +24,7 @@ import logging
 import time
 import uuid
 from datetime import datetime, timezone
+from decimal import Decimal
 
 import httpx
 import pytest
@@ -41,12 +42,19 @@ from app.core.langfuse_tracing import (
     schedule_invoke_trace,
 )
 from app.main import app
-from app.routers.mcp import ToolPermissionDenied
+from app.routers.mcp import HumanApprovalPendingSignal, ToolPermissionDenied
 from app.schemas.billing import ServiceCategory
 from app.services.agent_money import get_agent_money
-from app.services.receipts import get_receipt_service
+from app.services.audit_log import record_audit_event
+from app.services.idempotency import IdempotencyInProgressError
+from app.services.billing_engine import LedgerWriteContendedError
+from app.services.receipts import ReceiptWriteContendedError, get_receipt_service
 from app.services.service_registry import get_service_registry
-from app.trust.adapters import McpGovernedAdapter, _receipt_fields
+from app.trust.adapters import (
+    McpGovernedAdapter,
+    _pending_or_retryable_outcome,
+    _receipt_fields,
+)
 from tests.test_trust_helpers import create_tool_permit, provision_agent_wallet
 
 _CONFIG = LangfuseConfig(
@@ -63,12 +71,13 @@ _TRACE_ID = "12345678123456789abcdef012345678"
 _OTLP_TRACE_ID = "12345678123456789abcdef012345678"
 
 
-def _payload_kwargs(**overrides):
+def _payload_kwargs(*, receipt_id: str, **overrides):
+    """Build invoke-payload kwargs. ``receipt_id`` must be product-issued."""
     kwargs = {
         "trace_id": _TRACE_ID,
         "tool_name": "finance.abc123",
         "permit_id": "permit-1",
-        "receipt_id": "rcpt-1",
+        "receipt_id": receipt_id,
         "outcome": "succeeded",
         "latency_ms": 1250,
         "idempotency_key": "client-key-1",
@@ -149,8 +158,9 @@ def test_load_config_allows_http_only_for_loopback_hosts():
         assert config.traces_url == f"{host}/api/public/otel/v1/traces"
 
 
-def test_payload_shape_and_metadata():
-    payload = build_invoke_payload(**_payload_kwargs())
+@pytest.mark.anyio
+async def test_payload_shape_and_metadata(product_receipt_id):
+    payload = build_invoke_payload(**_payload_kwargs(receipt_id=product_receipt_id))
 
     resource = payload["resourceSpans"][0]["resource"]
     assert _attributes({"attributes": resource["attributes"]}) == {
@@ -171,7 +181,7 @@ def test_payload_shape_and_metadata():
     assert root_attributes["langfuse.observation.type"] == "SPAN"
     assert root_attributes["langfuse.trace.public"] == "false"
     assert root_attributes["langfuse.trace.metadata.permit_id"] == "permit-1"
-    assert root_attributes["langfuse.trace.metadata.receipt_id"] == "rcpt-1"
+    assert root_attributes["langfuse.trace.metadata.receipt_id"] == product_receipt_id
     assert root_attributes["langfuse.trace.metadata.outcome"] == "succeeded"
     assert root_attributes["langfuse.trace.metadata.latency_ms"] == "1250"
     assert (
@@ -196,8 +206,17 @@ def test_payload_shape_and_metadata():
 
 
 def test_payload_omits_absent_linkage():
+    # Absent linkage uses None explicitly: no product receipt is claimed.
     payload = build_invoke_payload(
-        **_payload_kwargs(permit_id=None, receipt_id=None, idempotency_key=None)
+        trace_id=_TRACE_ID,
+        tool_name="finance.abc123",
+        permit_id=None,
+        receipt_id=None,
+        outcome="succeeded",
+        latency_ms=1250,
+        idempotency_key=None,
+        started_at=_STARTED,
+        ended_at=_ENDED,
     )
     root_attributes = _attributes(_spans(payload)[0])
     metadata_attributes = {
@@ -211,7 +230,8 @@ def test_payload_omits_absent_linkage():
     }
 
 
-async def test_emit_posts_well_formed_otlp(monkeypatch):
+@pytest.mark.anyio
+async def test_emit_posts_well_formed_otlp(product_receipt_id):
     captured: dict = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -228,7 +248,7 @@ async def test_emit_posts_well_formed_otlp(monkeypatch):
         _CONFIG,
         tool_name="finance.abc123",
         permit_id="permit-1",
-        receipt_id="rcpt-1",
+        receipt_id=product_receipt_id,
         outcome="succeeded",
         latency_ms=1250,
         idempotency_key="client-key-1",
@@ -249,7 +269,10 @@ async def test_emit_posts_well_formed_otlp(monkeypatch):
         "finance.abc123",
         "governed_dispatch",
     ]
-    assert _attributes(spans[0])["langfuse.trace.metadata.receipt_id"] == "rcpt-1"
+    assert (
+        _attributes(spans[0])["langfuse.trace.metadata.receipt_id"]
+        == product_receipt_id
+    )
 
 
 async def test_emit_swallows_transport_failure():
@@ -257,11 +280,12 @@ async def test_emit_swallows_transport_failure():
         raise httpx.ConnectError("unreachable", request=request)
 
     # Must return normally: a dead Langfuse cannot fail a governed invoke.
+    # No receipt id asserted here — pass None rather than invent one.
     await emit_invoke_trace(
         _CONFIG,
         tool_name="finance.abc123",
         permit_id="permit-1",
-        receipt_id="rcpt-1",
+        receipt_id=None,
         outcome="succeeded",
         latency_ms=10,
         idempotency_key="client-key-1",
@@ -303,7 +327,7 @@ async def test_schedule_is_noop_when_unconfigured(monkeypatch):
     schedule_invoke_trace(
         tool_name="finance.abc123",
         permit_id="permit-1",
-        receipt_id="rcpt-1",
+        receipt_id=None,
         outcome="succeeded",
         latency_ms=10,
         idempotency_key="client-key-1",
@@ -314,7 +338,10 @@ async def test_schedule_is_noop_when_unconfigured(monkeypatch):
     assert recorded == []
 
 
-async def test_schedule_emits_in_background_when_configured(monkeypatch):
+@pytest.mark.anyio
+async def test_schedule_emits_in_background_when_configured(
+    monkeypatch, product_receipt_id
+):
     recorded: list = []
 
     async def fake_emit(config, **kwargs):
@@ -328,7 +355,7 @@ async def test_schedule_emits_in_background_when_configured(monkeypatch):
     schedule_invoke_trace(
         tool_name="finance.abc123",
         permit_id="permit-1",
-        receipt_id="rcpt-1",
+        receipt_id=product_receipt_id,
         outcome="delivery_uncertain",
         latency_ms=10,
         idempotency_key="client-key-1",
@@ -341,7 +368,7 @@ async def test_schedule_emits_in_background_when_configured(monkeypatch):
     config, kwargs = recorded[0]
     assert config.public_key == "pk-test"
     assert kwargs["outcome"] == "delivery_uncertain"
-    assert kwargs["receipt_id"] == "rcpt-1"
+    assert kwargs["receipt_id"] == product_receipt_id
 
 
 # --- emit failure boundary, total deadline, and lifecycle --------------------
@@ -367,7 +394,7 @@ async def test_emit_swallows_payload_construction_failure(monkeypatch, caplog):
             _CONFIG,
             tool_name="finance.abc123",
             permit_id="permit-1",
-            receipt_id="rcpt-1",
+            receipt_id=None,
             outcome="succeeded",
             latency_ms=10,
             idempotency_key="client-key-1",
@@ -553,11 +580,11 @@ async def test_schedule_drops_traces_when_emits_saturate(monkeypatch, caplog):
     monkeypatch.setattr(langfuse_tracing, "emit_invoke_trace", blocking_emit)
     try:
         with caplog.at_level(logging.WARNING, logger="app.core.langfuse_tracing"):
-            for index in range(3):
+            for _index in range(3):
                 schedule_invoke_trace(
                     tool_name="finance.abc123",
                     permit_id="permit-1",
-                    receipt_id=f"rcpt-{index}",
+                    receipt_id=None,
                     outcome="succeeded",
                     latency_ms=10,
                     idempotency_key="client-key-1",
@@ -592,7 +619,7 @@ async def test_shutdown_drains_pending_emits(monkeypatch):
     schedule_invoke_trace(
         tool_name="finance.abc123",
         permit_id="permit-1",
-        receipt_id="rcpt-1",
+        receipt_id=None,
         outcome="succeeded",
         latency_ms=10,
         idempotency_key="client-key-1",
@@ -620,7 +647,7 @@ async def test_shutdown_cancels_straggler_emits(monkeypatch):
     schedule_invoke_trace(
         tool_name="finance.abc123",
         permit_id="permit-1",
-        receipt_id="rcpt-1",
+        receipt_id=None,
         outcome="succeeded",
         latency_ms=10,
         idempotency_key="client-key-1",
@@ -656,7 +683,7 @@ async def test_shutdown_abandons_emits_that_suppress_cancellation(monkeypatch):
     schedule_invoke_trace(
         tool_name="finance.abc123",
         permit_id="permit-1",
-        receipt_id="rcpt-1",
+        receipt_id=None,
         outcome="succeeded",
         latency_ms=10,
         idempotency_key="client-key-1",
@@ -695,7 +722,7 @@ async def test_shutdown_stays_bounded_when_the_caller_is_cancelled(monkeypatch):
     schedule_invoke_trace(
         tool_name="finance.abc123",
         permit_id="permit-1",
-        receipt_id="rcpt-1",
+        receipt_id=None,
         outcome="succeeded",
         latency_ms=10,
         idempotency_key="client-key-1",
@@ -743,6 +770,59 @@ async def client():
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as c:
         yield c
+
+
+@pytest.fixture
+async def product_receipt_id(client, clean_database):
+    """Issue a real receipt through the product; never invent the id."""
+    provisioned = await provision_agent_wallet(client)
+    wallet_id = provisioned["agent_wallet_id"]
+    key_id = provisioned["key_id"]
+    tool_name = f"langfuse-payload-{uuid.uuid4().hex[:12]}"
+    registry = get_service_registry()
+    registry.register_local(
+        service_id=tool_name,
+        name=tool_name,
+        description="Governed tool for Langfuse payload receipt fixtures",
+        category=ServiceCategory.AGENT_COMMS,
+        func=lambda message="ok": {"message": message},
+        credits_per_unit=2.0,
+        unit_name="call",
+    )
+    try:
+        permit = await create_tool_permit(
+            client,
+            wallet_id=wallet_id,
+            key_id=key_id,
+            tool_name=tool_name,
+        )
+        audit_event = await record_audit_event(
+            event="mcp.invoke",
+            wallet_id=wallet_id,
+            key_id=key_id,
+            tool=tool_name,
+            endpoint="/mcp/messages",
+            auth_source="db",
+            ok=True,
+        )
+        receipt = await get_receipt_service().create_receipt(
+            permit_id=permit["permit_id"],
+            wallet_id=wallet_id,
+            key_id=key_id,
+            tool=tool_name,
+            request_payload={"message": "hello"},
+            response_payload={"message": "world"},
+            ledger_entry_id=None,
+            credits_authorized=Decimal("2"),
+            credits_charged=Decimal("0"),
+            outcome="success",
+            audit_event_id=audit_event.event_id,
+        )
+        assert isinstance(receipt.receipt_id, str) and receipt.receipt_id
+        assert receipt.receipt_id.startswith("rcpt-")
+        return receipt.receipt_id
+    finally:
+        registry.unregister_local(tool_name)
 
 
 @pytest.mark.anyio
@@ -1150,17 +1230,20 @@ def test_scope_logs_a_warning_when_setup_fails(monkeypatch, caplog):
 # tracing-side error.
 
 
-def test_receipt_fields_normalizes_models_dicts_and_none():
+@pytest.mark.anyio
+async def test_receipt_fields_normalizes_models_dicts_and_none(product_receipt_id):
     class Receipt:
         def model_dump(self, mode="json"):
             assert mode == "json"
-            return {"receipt_id": "rcpt-9", "outcome": "succeeded"}
+            return {"receipt_id": product_receipt_id, "outcome": "succeeded"}
 
     assert _receipt_fields(Receipt()) == {
-        "receipt_id": "rcpt-9",
+        "receipt_id": product_receipt_id,
         "outcome": "succeeded",
     }
-    assert _receipt_fields({"receipt_id": "rcpt-1"}) == {"receipt_id": "rcpt-1"}
+    assert _receipt_fields({"receipt_id": product_receipt_id}) == {
+        "receipt_id": product_receipt_id
+    }
     assert _receipt_fields(None) == {}
 
 
@@ -1175,3 +1258,252 @@ def test_receipt_fields_survives_a_failing_model_dump(caplog):
     assert len(warnings) == 1
     assert warnings[0].exc_info is not None
     assert warnings[0].exc_info[0] is RuntimeError
+
+
+# --- review-patch regressions (PR #593) --------------------------------------
+#
+# Each test pins one Codex/Bugbot finding: settings/.env config loading,
+# pending/retryable outcome mapping, trust_env=False on emit clients,
+# and drain-before-clear on shutdown.
+
+
+def test_load_config_reads_settings_when_process_env_unset(monkeypatch):
+    # Pre-fix: load_config() only read os.environ, so keys present only
+    # via Settings (.env) left tracing silently disabled.
+    from app.core.config import Settings, get_settings
+
+    monkeypatch.delenv("LANGFUSE_PUBLIC_KEY", raising=False)
+    monkeypatch.delenv("LANGFUSE_SECRET_KEY", raising=False)
+    monkeypatch.delenv("LANGFUSE_HOST", raising=False)
+    s = Settings(
+        _env_file=None,
+        LANGFUSE_PUBLIC_KEY="pk-from-settings",
+        LANGFUSE_SECRET_KEY="sk-from-settings",
+        LANGFUSE_HOST="https://langfuse.example.test",
+    )
+    monkeypatch.setattr(get_settings(), "LANGFUSE_PUBLIC_KEY", s.LANGFUSE_PUBLIC_KEY)
+    monkeypatch.setattr(get_settings(), "LANGFUSE_SECRET_KEY", s.LANGFUSE_SECRET_KEY)
+    monkeypatch.setattr(get_settings(), "LANGFUSE_HOST", s.LANGFUSE_HOST)
+    config = load_config()
+    assert config is not None
+    assert config.public_key == "pk-from-settings"
+    assert config.secret_key == "sk-from-settings"
+    assert config.host == "https://langfuse.example.test"
+
+
+def test_settings_accepts_langfuse_entries_in_env_file(tmp_path, monkeypatch):
+    from app.core.config import Settings
+
+    env = tmp_path / ".env"
+    env.write_text(
+        "LANGFUSE_PUBLIC_KEY=pk-dotenv\n"
+        "LANGFUSE_SECRET_KEY=sk-dotenv\n"
+        "LANGFUSE_HOST=https://langfuse.example.test\n"
+    )
+    monkeypatch.delenv("LANGFUSE_PUBLIC_KEY", raising=False)
+    monkeypatch.delenv("LANGFUSE_SECRET_KEY", raising=False)
+    monkeypatch.delenv("LANGFUSE_HOST", raising=False)
+    s = Settings(_env_file=str(env))
+    assert s.LANGFUSE_PUBLIC_KEY.get_secret_value() == "pk-dotenv"
+    assert s.LANGFUSE_SECRET_KEY.get_secret_value() == "sk-dotenv"
+    assert s.LANGFUSE_HOST == "https://langfuse.example.test"
+
+
+def test_pending_or_retryable_outcome_maps_non_error_statuses():
+    # Pre-fix: adapter defaulted every exception without a receipt
+    # outcome to "error", including human-approval waits and contention.
+    assert (
+        _pending_or_retryable_outcome(
+            HumanApprovalPendingSignal("human_approval_pending")
+        )
+        == "human_approval_pending"
+    )
+    assert (
+        _pending_or_retryable_outcome(
+            IdempotencyInProgressError("idempotency_in_progress")
+        )
+        == "idempotency_in_progress"
+    )
+    assert (
+        _pending_or_retryable_outcome(
+            ReceiptWriteContendedError("receipt_write_contended")
+        )
+        == "receipt_write_contended"
+    )
+    assert (
+        _pending_or_retryable_outcome(
+            LedgerWriteContendedError("ledger_write_contended")
+        )
+        == "ledger_write_contended"
+    )
+    assert _pending_or_retryable_outcome(RuntimeError("boom")) is None
+
+
+@pytest.mark.anyio
+async def test_adapter_retryable_pause_traces_non_error_outcome(
+    client, clean_database, monkeypatch
+):
+    # Drive the adapter exception path with the pipeline's typed pause
+    # signal (not a tool-body raise that routers might wrap).
+    recorded = _record_schedule(monkeypatch)
+    _configure_langfuse_env(monkeypatch)
+
+    async def raise_pending(*args, **kwargs):
+        raise HumanApprovalPendingSignal("human_approval_pending")
+
+    monkeypatch.setattr("app.routers.mcp._execute_registered_tool", raise_pending)
+
+    provisioned = await provision_agent_wallet(client)
+    auth = await get_auth_context(provisioned["agent_headers"]["X-API-Key"])
+    money = get_agent_money()
+    adapter = McpGovernedAdapter()
+    request = await adapter.normalize_request(
+        {
+            "params": {
+                "name": "langfuse-pending-approval",
+                "arguments": {"message": "hi"},
+                "mcpContext": {
+                    "wallet_id": provisioned["agent_wallet_id"],
+                    "idempotency_key": "langfuse-pending-1",
+                },
+            }
+        },
+        auth=auth,
+        money=money,
+    )
+    with pytest.raises(HumanApprovalPendingSignal):
+        await adapter.invoke(request)
+    assert len(recorded) == 1
+    trace = recorded[0]
+    assert trace["outcome"] == "human_approval_pending"
+    assert trace["error_type"] == "HumanApprovalPendingSignal"
+    assert trace["outcome"] != "error"
+
+
+def test_emit_clients_disable_trust_env(monkeypatch):
+    # Pre-fix: AsyncClient kept trust_env=True, so HTTP_PROXY/ALL_PROXY
+    # could forward Basic-auth secrets (including loopback http) off-host.
+    seen: list[dict] = []
+
+    class RecordingClient:
+        def __init__(self, **kwargs):
+            seen.append(kwargs)
+            self.is_closed = False
+            self.trust_env = kwargs.get("trust_env", True)
+
+        async def aclose(self):
+            self.is_closed = True
+
+    monkeypatch.setattr(httpx, "AsyncClient", RecordingClient)
+    monkeypatch.setattr(langfuse_tracing, "_client", None, raising=False)
+    monkeypatch.setattr(langfuse_tracing, "_client_config", None, raising=False)
+
+    client = langfuse_tracing._get_client(_CONFIG)
+    assert client.trust_env is False
+    assert seen[0]["trust_env"] is False
+
+
+async def test_emit_transport_client_disables_trust_env(monkeypatch):
+    seen: list[dict] = []
+
+    class RecordingClient:
+        def __init__(self, **kwargs):
+            seen.append(kwargs)
+            self.is_closed = False
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc_info):
+            return False
+
+        async def post(self, url, **kwargs):
+            return httpx.Response(200, json={}, request=httpx.Request("POST", url))
+
+        async def aclose(self):
+            self.is_closed = True
+
+    monkeypatch.setattr(httpx, "AsyncClient", RecordingClient)
+    await emit_invoke_trace(
+        _CONFIG,
+        tool_name="finance.abc123",
+        permit_id=None,
+        receipt_id=None,
+        outcome="succeeded",
+        latency_ms=1,
+        idempotency_key=None,
+        started_at=_STARTED,
+        ended_at=_ENDED,
+        transport=httpx.MockTransport(lambda request: httpx.Response(200)),
+    )
+    assert seen
+    assert all(entry.get("trust_env") is False for entry in seen)
+
+
+async def test_shutdown_drains_before_clearing_shared_client(monkeypatch):
+    # Pre-fix: shutdown cleared _client before draining, so an emit that
+    # had not yet reached _get_client could stash a replacement client that
+    # shutdown never closed.
+    _configure_langfuse_env(monkeypatch)
+    built: list = []
+    reached_get_client = asyncio.Event()
+    release_emit = asyncio.Event()
+
+    class TrackingClient:
+        def __init__(self, **kwargs):
+            built.append(self)
+            self.is_closed = False
+            self.trust_env = kwargs.get("trust_env", True)
+
+        async def post(self, url, **kwargs):
+            reached_get_client.set()
+            await release_emit.wait()
+            return httpx.Response(200, json={}, request=httpx.Request("POST", url))
+
+        async def aclose(self):
+            self.is_closed = True
+
+    real_build = langfuse_tracing._build_emit_client
+
+    def tracking_build(config, *, transport=None):
+        if transport is not None:
+            return real_build(config, transport=transport)
+        return TrackingClient(trust_env=False)
+
+    monkeypatch.setattr(langfuse_tracing, "_build_emit_client", tracking_build)
+    monkeypatch.setattr(langfuse_tracing, "_client", None, raising=False)
+    monkeypatch.setattr(langfuse_tracing, "_client_config", None, raising=False)
+
+    schedule_invoke_trace(
+        tool_name="finance.abc123",
+        permit_id="permit-1",
+        receipt_id=None,
+        outcome="succeeded",
+        latency_ms=10,
+        idempotency_key="client-key-1",
+        started_at=_STARTED,
+        ended_at=_ENDED,
+    )
+    await asyncio.wait_for(reached_get_client.wait(), timeout=5)
+    assert len(built) == 1
+    shared = built[0]
+    # Release the emit so drain can finish, then shut down.
+    release_emit.set()
+    await langfuse_tracing.shutdown()
+    assert shared.is_closed
+    assert langfuse_tracing._client is None
+    # No replacement client was stashed after shutdown cleared the shared one.
+    assert len(built) == 1
+
+
+async def test_shutdown_blocks_new_shared_client_during_drain(monkeypatch):
+    _configure_langfuse_env(monkeypatch)
+    monkeypatch.setattr(langfuse_tracing, "_client", None, raising=False)
+    monkeypatch.setattr(langfuse_tracing, "_client_config", None, raising=False)
+    monkeypatch.setattr(langfuse_tracing, "_shutting_down", True, raising=False)
+    try:
+        with pytest.raises(RuntimeError, match="unavailable during shutdown"):
+            langfuse_tracing._get_client(_CONFIG)
+        assert langfuse_tracing._client is None
+    finally:
+        monkeypatch.setattr(langfuse_tracing, "_shutting_down", False, raising=False)

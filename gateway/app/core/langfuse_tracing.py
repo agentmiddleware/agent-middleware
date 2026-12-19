@@ -17,7 +17,7 @@ trace can be found by searching Langfuse for the receipt id. The
 adapter opens an :func:`invoke_trace_scope` around the pipeline call,
 which mints the trace id up front and publishes it through a context
 variable (:func:`current_invoke_trace_id`) for any in-process consumer.
-Storing the id on the receipt row itself — the reverse link — is
+Storing the id on the receipt row itself (the reverse link) is
 deliberately not part of this port: the gateway receipts table has no
 such column, and adding one is a schema migration that must land on
 its own. Until then the trace id is available in-process at receipt
@@ -29,7 +29,7 @@ Hard contract: FAIL-OPEN and NON-BLOCKING. Tracing is enabled only when
 are all set. Emission runs in a background task under a short total
 deadline over a shared, lifecycle-managed HTTP client, in-flight emits
 are capped so a down Langfuse drops traces instead of piling up tasks,
-and every failure is swallowed at warning level — an unconfigured,
+and every failure is swallowed at warning level: an unconfigured,
 unreachable, slow, or erroring Langfuse must leave governed invokes
 behaving exactly as they do without it. At app shutdown,
 :func:`shutdown` drains in-flight emits (bounded) and closes the
@@ -72,6 +72,9 @@ _pending_tasks: set[asyncio.Task[None]] = set()
 # config it was built for because the credentials are baked into it.
 _client: httpx.AsyncClient | None = None
 _client_config: LangfuseConfig | None = None
+# Set for the duration of shutdown() so a late emit cannot stash a
+# fresh shared client that shutdown would never close.
+_shutting_down: bool = False
 
 # Trace id of the governed invoke currently running in this context, set
 # by invoke_trace_scope at the adapter seam. In-process consumers (for
@@ -94,8 +97,8 @@ def invoke_trace_scope() -> Iterator[str | None]:
     """Mint the trace id for one governed invoke and publish it in context.
 
     Yields the trace id when tracing is configured, ``None`` otherwise.
-    The id is generated before the invoke runs — rather than inside the
-    background emit — so records the invoke produces can be linked to
+    The id is generated before the invoke runs, rather than inside the
+    background emit, so records the invoke produces can be linked to
     it in-process while it runs. Never raises: a tracing failure must
     not reach the invoke, so a scope that cannot be established
     degrades to ``None``.
@@ -165,14 +168,35 @@ def load_config(env: Mapping[str, str] | None = None) -> LangfuseConfig | None:
 
     All three variables must be set and non-blank; a partial configuration
     disables tracing rather than guessing a host or sending to a default.
-    The host must also pass :func:`_host_is_allowed` — a remote plaintext
+    The host must also pass :func:`_host_is_allowed`: a remote plaintext
     http host disables tracing (loudly) instead of putting the secret on
     the wire in cleartext.
+
+    When ``env`` is omitted, values come from the process environment
+    first, then from Gateway :class:`~app.core.config.Settings` (which
+    loads ``.env``). An explicit ``env`` mapping is used alone so tests
+    stay isolated from ambient settings.
     """
-    source: Mapping[str, str] = os.environ if env is None else env
-    public_key = (source.get("LANGFUSE_PUBLIC_KEY") or "").strip()
-    secret_key = (source.get("LANGFUSE_SECRET_KEY") or "").strip()
-    host = (source.get("LANGFUSE_HOST") or "").strip()
+    if env is not None:
+        public_key = (env.get("LANGFUSE_PUBLIC_KEY") or "").strip()
+        secret_key = (env.get("LANGFUSE_SECRET_KEY") or "").strip()
+        host = (env.get("LANGFUSE_HOST") or "").strip()
+    else:
+        from app.core.config import get_settings
+
+        settings = get_settings()
+        public_key = (
+            os.environ.get("LANGFUSE_PUBLIC_KEY", "").strip()
+            or settings.LANGFUSE_PUBLIC_KEY.get_secret_value().strip()
+        )
+        secret_key = (
+            os.environ.get("LANGFUSE_SECRET_KEY", "").strip()
+            or settings.LANGFUSE_SECRET_KEY.get_secret_value().strip()
+        )
+        host = (
+            os.environ.get("LANGFUSE_HOST", "").strip()
+            or settings.LANGFUSE_HOST.strip()
+        )
     if not (public_key and secret_key and host):
         return None
     if not _host_is_allowed(host):
@@ -220,7 +244,7 @@ def build_invoke_payload(
 
     The root span carries the trace (named for the tool), and the child
     span covers the governed dispatch itself (permit check through
-    receipt). Only the fields named here are sent — no arguments, no
+    receipt). Only the fields named here are sent: no arguments, no
     response payloads, no raw idempotency key.
     """
     metadata: dict[str, Any] = {
@@ -288,6 +312,28 @@ def build_invoke_payload(
     }
 
 
+def _build_emit_client(
+    config: LangfuseConfig,
+    *,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> httpx.AsyncClient:
+    """Build an emit client that never honors ambient proxy env vars.
+
+    ``trust_env=False`` keeps ``HTTP_PROXY`` / ``HTTPS_PROXY`` /
+    ``ALL_PROXY`` from redirecting a request that carries the Langfuse
+    secret as HTTP Basic auth, including loopback ``http://`` hosts,
+    where a proxy would send the plaintext secret off-machine.
+    """
+    kwargs: dict[str, Any] = {
+        "timeout": _TIMEOUT_SECONDS,
+        "auth": (config.public_key, config.secret_key),
+        "trust_env": False,
+    }
+    if transport is not None:
+        kwargs["transport"] = transport
+    return httpx.AsyncClient(**kwargs)
+
+
 def _get_client(config: LangfuseConfig) -> httpx.AsyncClient:
     """Return the shared emit client, building it on first use.
 
@@ -296,15 +342,17 @@ def _get_client(config: LangfuseConfig) -> httpx.AsyncClient:
     context and connection pool per trace. The client is rebuilt when
     the config changes (the credentials are baked into it) or after
     :func:`shutdown` closed it; a replaced client is abandoned
-    unclosed, as in product_analytics — config changes are boot-time
+    unclosed, as in product_analytics: config changes are boot-time
     events in practice, and the old pool idles out.
+
+    During :func:`shutdown`, a missing or closed client is refused
+    rather than stashing a replacement that shutdown would never close.
     """
     global _client, _client_config
     if _client is None or _client.is_closed or _client_config != config:
-        _client = httpx.AsyncClient(
-            timeout=_TIMEOUT_SECONDS,
-            auth=(config.public_key, config.secret_key),
-        )
+        if _shutting_down:
+            raise RuntimeError("langfuse client unavailable during shutdown")
+        _client = _build_emit_client(config)
         _client_config = config
     return _client
 
@@ -326,13 +374,13 @@ async def emit_invoke_trace(
 ) -> None:
     """POST one invoke trace to Langfuse. Never raises.
 
-    Any failure — payload construction, connection, timeout, HTTP
-    error — is logged at warning and swallowed: the governed invoke
+    Any failure (payload construction, connection, timeout, HTTP
+    error) is logged at warning and swallowed: the governed invoke
     that produced this trace has already completed on its own terms.
     ``trace_id`` is the id minted by the caller's invoke scope; when
     omitted, a fresh id is generated for this emit only.
 
-    The whole emission — payload build plus POST — runs under a total
+    The whole emission (payload build plus POST) runs under a total
     deadline of ``_TIMEOUT_SECONDS``: the httpx timeout alone caps each
     network operation separately, so a slow-drip response could
     otherwise hold an emit task open far longer. When no transport is
@@ -355,11 +403,7 @@ async def emit_invoke_trace(
                 error_type=error_type,
             )
             if transport is not None:
-                async with httpx.AsyncClient(
-                    timeout=_TIMEOUT_SECONDS,
-                    transport=transport,
-                    auth=(config.public_key, config.secret_key),
-                ) as client:
+                async with _build_emit_client(config, transport=transport) as client:
                     response = await client.post(
                         config.traces_url,
                         json=payload,
@@ -454,7 +498,7 @@ async def _wait_for_pending(timeout: float) -> bool:
     """Wait up to ``timeout`` for in-flight emits; True if all finished.
 
     Built on :func:`asyncio.wait`, which returns when its timeout
-    expires whether or not the tasks it watched have finished —
+    expires whether or not the tasks it watched have finished;
     unlike ``wait_for`` around a gather, it never waits for a
     cancellation to complete, so a task that suppresses its
     cancellation cannot hold the waiter hostage.
@@ -477,51 +521,65 @@ async def shutdown() -> None:
     second to settle before being abandoned with the process, and the
     client close runs under its own one-second deadline. A tracing
     failure never reaches app teardown; a cancellation of the caller,
-    however, is re-raised once teardown has proceeded — swallowing it
+    however, is re-raised once teardown has proceeded: swallowing it
     would corrupt the caller's own cancellation accounting.
+
+    Pending emits are drained (or cancelled) before the shared client
+    is cleared, so an export that has not yet called :func:`_get_client`
+    still uses the client shutdown will close rather than stashing a
+    replacement that would leak.
     """
-    global _client, _client_config
-    client, _client = _client, None
-    _client_config = None
+    global _client, _client_config, _shutting_down
+    _shutting_down = True
     caller_cancelled = False
     try:
-        drained = await _wait_for_pending(_TIMEOUT_SECONDS + 1)
-    except asyncio.CancelledError:
-        caller_cancelled = True
-        drained = not _pending_tasks
-    except Exception:  # noqa: BLE001 -- tracing boundary: shutdown must proceed even if the drain errors
-        logger.warning(
-            "langfuse trace drain did not complete at shutdown", exc_info=True
-        )
-        drained = not _pending_tasks
-    if not drained:
-        logger.warning(
-            "langfuse trace drain exceeded its shutdown bound; abandoning "
-            "%d in-flight emit(s)",
-            len(_pending_tasks),
-        )
-        for task in list(_pending_tasks):
-            task.cancel()
         try:
-            # A bounded settle, not a wait: tasks that suppress their
-            # cancellation are abandoned when this expires.
-            await _wait_for_pending(1.0)
+            drained = await _wait_for_pending(_TIMEOUT_SECONDS + 1)
         except asyncio.CancelledError:
             caller_cancelled = True
-        except Exception:  # noqa: BLE001 -- tracing boundary: stragglers are abandoned with the process
-            pass
-    if client is not None and not client.is_closed:
-        try:
-            async with asyncio.timeout(1.0):
-                await client.aclose()
-        except TimeoutError:
-            logger.warning("langfuse shared client close exceeded its shutdown bound")
-        except asyncio.CancelledError:
-            caller_cancelled = True
-        except Exception:  # noqa: BLE001 -- tracing boundary: a failed close must not fail shutdown
+            drained = not _pending_tasks
+        except Exception:  # noqa: BLE001 -- tracing boundary: shutdown must proceed even if the drain errors
             logger.warning(
-                "langfuse shared client close failed at shutdown", exc_info=True
+                "langfuse trace drain did not complete at shutdown", exc_info=True
             )
+            drained = not _pending_tasks
+        if not drained:
+            logger.warning(
+                "langfuse trace drain exceeded its shutdown bound; abandoning "
+                "%d in-flight emit(s)",
+                len(_pending_tasks),
+            )
+            for task in list(_pending_tasks):
+                task.cancel()
+            try:
+                # A bounded settle, not a wait: tasks that suppress their
+                # cancellation are abandoned when this expires.
+                await _wait_for_pending(1.0)
+            except asyncio.CancelledError:
+                caller_cancelled = True
+            except Exception:  # noqa: BLE001 -- tracing boundary: stragglers are abandoned with the process
+                pass
+        # Clear only after the drain: a pending emit that has not yet
+        # reached _get_client must still see the shared client, and must
+        # not create a replacement that this shutdown would never close.
+        client, _client = _client, None
+        _client_config = None
+        if client is not None and not client.is_closed:
+            try:
+                async with asyncio.timeout(1.0):
+                    await client.aclose()
+            except TimeoutError:
+                logger.warning(
+                    "langfuse shared client close exceeded its shutdown bound"
+                )
+            except asyncio.CancelledError:
+                caller_cancelled = True
+            except Exception:  # noqa: BLE001 -- tracing boundary: a failed close must not fail shutdown
+                logger.warning(
+                    "langfuse shared client close failed at shutdown", exc_info=True
+                )
+    finally:
+        _shutting_down = False
     if caller_cancelled:
         raise asyncio.CancelledError
 

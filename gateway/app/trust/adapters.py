@@ -8,7 +8,7 @@ evaluation, idempotency, metering, signed receipt, audit), and normalizes the
 
 MCP is the first and currently only adapter. It delegates to the existing
 governed path in ``app.routers.mcp`` (``_execute_registered_tool``) so there is
-exactly one source of truth for governance — the adapter adds a stable seam,
+exactly one source of truth for governance: the adapter adds a stable seam,
 not a second implementation. Other protocols (AWI, browser, WebMCP) can be
 added later by implementing the same interface.
 """
@@ -26,10 +26,14 @@ from typing import Any
 from app.core import langfuse_tracing
 from app.core.auth import AuthContext
 from app.services.agent_money import AgentMoney
+from app.services.audit_chain import AuditChainContendedError
 from app.services.idempotency import (
+    IdempotencyInProgressError,
     validate_caller_intent_id,
     validate_client_idempotency_key,
 )
+from app.services.permits import PermitWriteContendedError
+from app.services.receipts import ReceiptWriteContendedError
 
 logger = logging.getLogger(__name__)
 
@@ -205,8 +209,8 @@ def _receipt_fields(receipt: Any) -> dict[str, Any]:
     exceptions it raises. Both name the same fields; anything else yields
     an empty mapping so tracing degrades to the request's own fields.
 
-    Never raises. This runs on the invoke path — on the success return
-    and inside the governance-exception handler — whether or not tracing
+    Never raises. This runs on the invoke path (on the success return
+    and inside the governance-exception handler) whether or not tracing
     is configured, so a receipt whose serialization fails degrades to
     no receipt fields (logged) instead of replacing the invoke's own
     outcome: the original governance exception, or an already-completed
@@ -232,6 +236,35 @@ def _receipt_fields(receipt: Any) -> dict[str, Any]:
         name: getattr(receipt, name, None)
         for name in ("tool", "permit_id", "receipt_id", "outcome")
     }
+
+
+def _pending_or_retryable_outcome(exc: BaseException) -> str | None:
+    """Non-error trace outcome for a retryable/pending pipeline pause.
+
+    Human-approval waits, in-progress idempotency, and write contention
+    escape ``invoke`` without a receipt outcome. They are not terminal
+    failures: the caller is expected to retry. Map them to the same
+    reason codes the MCP routers already publish, instead of defaulting
+    the Langfuse outcome to ``error``.
+    """
+    mapping: tuple[tuple[type[BaseException], str], ...] = (
+        (IdempotencyInProgressError, "idempotency_in_progress"),
+        (AuditChainContendedError, "audit_chain_head_contention"),
+        (ReceiptWriteContendedError, "receipt_write_contended"),
+        (PermitWriteContendedError, "permit_write_contended"),
+    )
+    for exc_type, outcome in mapping:
+        if isinstance(exc, exc_type):
+            return outcome
+    # HumanApprovalPendingSignal and LedgerWriteContendedError live outside
+    # the trust spine import allow-list (router / billing_engine). Match by
+    # type name or published reason so they still map without a new
+    # cross-boundary import (AMW006).
+    if type(exc).__name__ == "HumanApprovalPendingSignal":
+        return "human_approval_pending"
+    if getattr(type(exc), "reason", None) == "ledger_write_contended":
+        return "ledger_write_contended"
+    return None
 
 
 class GovernedInvocationAdapter(ABC):
@@ -363,7 +396,11 @@ class McpGovernedAdapter(GovernedInvocationAdapter):
                     tool_name=exc_receipt.get("tool") or request.tool_name,
                     permit_id=exc_receipt.get("permit_id") or request.permit_id,
                     receipt_id=exc_receipt.get("receipt_id"),
-                    outcome=exc_receipt.get("outcome") or "error",
+                    outcome=(
+                        exc_receipt.get("outcome")
+                        or _pending_or_retryable_outcome(exc)
+                        or "error"
+                    ),
                     latency_ms=int((time.perf_counter() - started_perf) * 1000),
                     idempotency_key=request.idempotency_key,
                     started_at=started_at,

@@ -1,0 +1,51 @@
+# Copilot coding agent environment setup.
+# Job name must be `copilot-setup-steps` or Copilot will ignore this file.
+# Uses standard GitHub-hosted runners only (no larger or self-hosted runners).
+name: Copilot Setup Steps
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/copilot-setup-steps.yml
+  pull_request:
+    paths:
+      - .github/workflows/copilot-setup-steps.yml
+
+permissions: {}
+
+concurrency:
+  group: copilot-setup-steps-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  copilot-setup-steps:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+          enable-cache: false
+
+      - name: Install gateway and SDK test dependencies
+        run: |
+          # Match AGENTS.md / CI quality Python: gateway requirements plus the
+          # in-repo SDK with verify (and mcp for SDK tests that need it).
+          uv run --no-project --isolated --python 3.12 \
+            --with-requirements gateway/requirements.txt \
+            --with-editable './sdk/python[verify,mcp]' \
+            python -m pytest --version
+
+      - name: Smoke correction-loop and vector checker
+        run: |
+          python3 scripts/correction_loop/checks.py --help >/dev/null
+          uv run --no-project --isolated --python 3.12 \
+            --with-editable './sdk/python[verify]' \
+            python verifier/check_vectors.py

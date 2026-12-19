@@ -68,7 +68,7 @@ async def test_claim_is_durable_before_the_upstream_send() -> None:
             assert attempt_id == "attempt-1"
             events.append("claim")
 
-        async def assert_dispatch_send_authorized(self, attempt_id: str) -> None:
+        async def authorize_wire_send(self, attempt_id: str) -> None:
             assert attempt_id == "attempt-1"
             events.append("fence")
 

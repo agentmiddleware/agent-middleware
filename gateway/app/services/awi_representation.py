@@ -10,11 +10,71 @@ full DOM/screenshots. This reduces bandwidth and processing time.
 
 import hashlib
 import json
+import re
 import uuid
 from datetime import datetime, timezone
+from html.parser import HTMLParser
 from typing import Any
 
 from ..schemas.awi import AWIRepresentationType
+
+
+class _ScriptStyleStrippingTextExtractor(HTMLParser):
+    """Collect readable text while dropping script/style element content.
+
+    Replaces the previous regex strip in ``_extract_text``, which missed end
+    tags such as ``</script >``, ``</script\\t...>``, and mixed-case forms
+    (CodeQL py/bad-tag-filter / SEL-830).
+    """
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._parts: list[str] = []
+        self._skip_depth = 0
+        self._skip_tag: str | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self._skip_depth:
+            # Script/style are CDATA in HTML; nested starts while skipping are
+            # ignored so a later matching end tag still closes the region.
+            return
+        if tag in ("script", "style"):
+            self._skip_tag = tag
+            self._skip_depth = 1
+            return
+        self._parts.append(" ")
+
+    def handle_endtag(self, tag: str) -> None:
+        if self._skip_depth:
+            if tag == self._skip_tag:
+                self._skip_depth = 0
+                self._skip_tag = None
+            return
+        self._parts.append(" ")
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        # A trailing slash does not self-close script/style in HTML; treat like
+        # a start tag so following content is suppressed until the real end tag
+        # (matches main's ``<script[^>]*>.*?</script>`` span for this shape).
+        # HTMLParser does not enter CDATA/raw-text mode for start-end tags, so
+        # set it here; otherwise markup like ``"<style>"`` inside a ``<script/>``
+        # body is parsed as real tags and the matching end tag never closes skip.
+        if self._skip_depth:
+            return
+        if tag in ("script", "style"):
+            self._skip_tag = tag
+            self._skip_depth = 1
+            self.set_cdata_mode(tag)
+            return
+        self._parts.append(" ")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth:
+            return
+        self._parts.append(data)
+
+    def text(self) -> str:
+        return re.sub(r"\s+", " ", "".join(self._parts)).strip()
 
 
 class ProgressiveRepresentationEngine:
@@ -244,14 +304,11 @@ class ProgressiveRepresentationEngine:
         }
 
     def _extract_text(self, html: str) -> str:
-        """Extract readable text from HTML."""
-        import re
-
-        text = re.sub(r"<script[^>]*>.*?</script>", "", html, flags=re.DOTALL)
-        text = re.sub(r"<style[^>]*>.*?</style>", "", text, flags=re.DOTALL)
-        text = re.sub(r"<[^>]+>", " ", text)
-        text = re.sub(r"\s+", " ", text)
-        return text.strip()
+        """Extract readable text from HTML, dropping script/style content."""
+        extractor = _ScriptStyleStrippingTextExtractor()
+        extractor.feed(html)
+        extractor.close()
+        return extractor.text()
 
     def _estimate_size(self, content: Any) -> int:
         """Estimate the byte size of content."""

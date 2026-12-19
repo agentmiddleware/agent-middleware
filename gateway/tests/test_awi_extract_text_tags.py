@@ -1,0 +1,111 @@
+"""SEL-830: script/style stripping must not miss odd end tags.
+
+CodeQL py/bad-tag-filter (alert #1): naive ``</script>`` / ``</style>``
+regexes miss ``</script >``, whitespace-bearing end tags, and mixed case,
+so script/style content can leak into extracted text. Self-closing
+``<script/>`` / ``<style/>`` must also enter skip mode (AMW review).
+"""
+
+from __future__ import annotations
+
+from app.services.awi_representation import ProgressiveRepresentationEngine
+
+
+def _text(html: str) -> str:
+    return ProgressiveRepresentationEngine()._extract_text(html)
+
+
+def test_strips_script_with_space_before_end_tag_gt() -> None:
+    html = "<p>visible</p><script>alert('xss')</script ><p>after</p>"
+    assert _text(html) == "visible after"
+
+
+def test_strips_script_with_tab_and_attrs_in_end_tag() -> None:
+    html = "<div>keep</div><script>LEAK_SCRIPT</script\t foo><span>ok</span>"
+    assert _text(html) == "keep ok"
+
+
+def test_strips_uppercase_and_mixed_case_script() -> None:
+    html = "<p>hi</p><SCRIPT>LEAK_UPPER</SCRIPT><p>mid</p><Script>LEAK_MIXED</sCrIpT>"
+    assert _text(html) == "hi mid"
+
+
+def test_strips_style_with_space_before_end_tag_gt() -> None:
+    html = "<p>body</p><style>.x{color:red}</style ><p>tail</p>"
+    assert _text(html) == "body tail"
+
+
+def test_strips_style_with_tab_and_mixed_case() -> None:
+    html = "<em>e</em><STYLE>LEAK_STYLE</style\t bar><b>bold</b>"
+    assert _text(html) == "e bold"
+
+
+def test_normal_html_regression_preserves_readable_text() -> None:
+    html = (
+        "<html><head><title>T</title>"
+        "<script>var x=1;</script>"
+        "<style>body{margin:0}</style>"
+        "</head><body><h1>Hello</h1><p>World</p></body></html>"
+    )
+    assert _text(html) == "T Hello World"
+
+
+def test_self_closing_script_suppresses_until_end_tag() -> None:
+    # Reviewer repro: trailing slash is not a true close; content until the
+    # matching </script> must not appear (same as main's regex span).
+    html = "before<script/>LEAK<script>x</script>after"
+    assert _text(html) == "beforeafter"
+
+
+def test_self_closing_style_suppresses_until_end_tag() -> None:
+    html = "before<style/>LEAK<style>y</style>after"
+    assert _text(html) == "beforeafter"
+
+
+def test_self_closing_uppercase_script_and_style() -> None:
+    assert _text("before<SCRIPT/>LEAK_G<script>x</script>after") == "beforeafter"
+    assert _text("before<STYLE/>LEAK_H<style>y</style>after") == "beforeafter"
+
+
+def test_nested_start_tags_inside_script_do_not_deepen_skip() -> None:
+    # Script/style are CDATA; nested starts must not deepen skip depth so the
+    # first matching end tag closes the region.
+    html = "<script><script>x</script>after"
+    assert _text(html) == "after"
+
+
+def test_nested_start_tags_inside_style_do_not_deepen_skip() -> None:
+    html = "<style><style>css</style>after"
+    assert _text(html) == "after"
+
+
+def test_self_closing_script_secret_until_end_tag() -> None:
+    html = "<script/>secret</script>after"
+    assert _text(html) == "after"
+
+
+def test_self_closing_style_css_until_end_tag() -> None:
+    html = "<style/>css</style>after"
+    assert _text(html) == "after"
+
+
+def test_self_closing_script_with_style_markup_keeps_following_text() -> None:
+    # Regression vs main: without CDATA mode on start-end tags, a ``<style>``
+    # token inside a ``<script/>`` body swallows ``</script>`` and drops ``after``.
+    html = 'before<script/>const x="<style>";</script><p>after</p>'
+    assert _text(html) == "before after"
+
+
+def test_self_closing_script_space_slash_with_style_markup() -> None:
+    html = 'before<script />const x="<style>";</script><p>after</p>'
+    assert _text(html) == "before after"
+
+
+def test_self_closing_style_with_script_markup_keeps_following_text() -> None:
+    html = 'before<style/>const x="<script>";</style><p>after</p>'
+    assert _text(html) == "before after"
+
+
+def test_self_closing_style_with_broken_markup_keeps_following_text() -> None:
+    html = "before<style/>a<b</style><p>after</p>"
+    assert _text(html) == "before after"

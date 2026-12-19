@@ -53,3 +53,4 @@ railway.toml
 .railway/
 .vercel
 .env*
+!/gateway/.env.example

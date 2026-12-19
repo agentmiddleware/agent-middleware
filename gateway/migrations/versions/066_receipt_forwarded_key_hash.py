@@ -1,12 +1,12 @@
 """Add forwarded-key provenance for receipts and dispatch attempts.
 
-Revision ID: 064_receipt_forwarded_key_hash
-Revises: 063_resolution_evidence
+Revision ID: 066_receipt_forwarded_key_hash
+Revises: 065_resolution_evidence
 
 Adds nullable ``receipts.forwarded_idempotency_key_hash`` and
 ``mcp_dispatch_attempts.forwarded_idempotency_key``. Existing rows stay NULL.
 Receipt signatures do not cover the hash when it is absent, so receipts issued
-before 064 keep verifying. The attempt column stores the exact ``fwd1-`` or
+before 066 keep verifying. The attempt column stores the exact ``fwd1-`` or
 ``act1-`` digest claimed for the upstream send, never the raw caller key.
 Columns are added only when missing. No backfill.
 """
@@ -14,8 +14,8 @@ Columns are added only when missing. No backfill.
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "064_receipt_forwarded_key_hash"
-down_revision: str = "063_resolution_evidence"
+revision: str = "066_receipt_forwarded_key_hash"
+down_revision: str = "065_resolution_evidence"
 branch_labels = None
 depends_on = None
 
@@ -79,9 +79,9 @@ def downgrade() -> None:
             )
     if reasons:
         raise RuntimeError(
-            "064 downgrade refused: "
+            "066 downgrade refused: "
             + "; ".join(reasons)
-            + " values that 057 cannot store"
+            + " values that 064 cannot store"
         )
     if RECEIPT_COLUMN in _columns("receipts"):
         with op.batch_alter_table("receipts") as batch_op:

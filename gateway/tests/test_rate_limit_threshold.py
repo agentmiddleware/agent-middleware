@@ -228,16 +228,22 @@ async def test_accepted_credentials_hand_their_reservation_back() -> None:
     now = time.time()
 
     for _ in range(limited.preauth_limit + 5):
-        exhausted, _reset = await limited._reserve(bucket, now, limited.preauth_limit)
+        exhausted, _reset, in_memory = await limited._reserve_counted(
+            bucket, now, limited.preauth_limit
+        )
         assert exhausted is False
-        await limited._release(bucket, now)
+        await limited._release(bucket, now, force_memory=in_memory)
 
     assert limited._requests.get(bucket) in (None, [])
 
     for _ in range(limited.preauth_limit):
-        exhausted, _reset = await limited._reserve(bucket, now, limited.preauth_limit)
+        exhausted, _reset, _ = await limited._reserve_counted(
+            bucket, now, limited.preauth_limit
+        )
         assert exhausted is False
-    exhausted, reset_in = await limited._reserve(bucket, now, limited.preauth_limit)
+    exhausted, reset_in, _ = await limited._reserve_counted(
+        bucket, now, limited.preauth_limit
+    )
     assert exhausted is True
     assert reset_in >= 1
 
@@ -1240,6 +1246,14 @@ def _worker(monkeypatch, shared: _SharedRedis) -> RateLimitMiddleware:
 async def test_the_ceiling_is_deployment_wide_across_workers_with_shared_counters(
     monkeypatch,
 ) -> None:
+    from types import SimpleNamespace
+
+    from app.core import rate_limiter
+
+    # Redis counters use fixed windows. Keep the burst in one window even
+    # if the test crosses a real minute boundary. Only the limiter sees this clock.
+    now = 59.5
+    monkeypatch.setattr(rate_limiter, "time", SimpleNamespace(time=lambda: now))
     shared = _SharedRedis()
     worker_a = _worker(monkeypatch, shared)
     worker_b = _worker(monkeypatch, shared)
@@ -1256,6 +1270,16 @@ async def test_the_ceiling_is_deployment_wide_across_workers_with_shared_counter
         worker_a, "/v1/wallets", key="one-more-unknown-key", client="198.51.100.77"
     )
     assert response.status_code == 429
+    assert response.headers["X-RateLimit-Limit"] == str(_DEPLOYMENT_CEILING)
+    assert response.headers["Retry-After"] == "1"
+
+    # At the boundary, the other worker should reach authentication again.
+    now = 60.0
+    response = await _send(
+        worker_b, "/v1/wallets", key="one-more-unknown-key", client="198.51.100.77"
+    )
+    assert response.status_code == 403
+    assert response.json()["detail"]["error"] == "invalid_api_key"
 
 
 @pytest.mark.anyio
@@ -1313,9 +1337,12 @@ async def test_a_reservation_taken_from_memory_is_not_handed_back_to_redis(
 
     limiter._get_redis = _get_redis
 
-    async def accepted(_request: Request):
+    client_buckets = []
+
+    async def accepted(request: Request):
         nonlocal redis_up
         CREDENTIAL_ACCEPTANCE.get().accepted = True
+        client_buckets.append(limiter._preauth_bucket(request))
         redis_up = True  # Redis is back by the time the response is built
         return PlainTextResponse("ok")
 
@@ -1324,6 +1351,9 @@ async def test_a_reservation_taken_from_memory_is_not_handed_back_to_redis(
     response = await _send(limiter, "/v1/ok", key="accepted-key", client="192.0.2.70")
 
     assert response.status_code == 200
+    (client_bucket,) = client_buckets
+    assert not [key for key in shared.decr_calls if client_bucket in key]
+    assert _held(limiter, client_bucket) == 0
     global_name = ":preauth:rejected-credentials:global"
     assert not [key for key in shared.decr_calls if global_name in key]
     assert not [key for key in shared.counts if global_name in key]

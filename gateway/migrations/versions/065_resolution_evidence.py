@@ -1,14 +1,14 @@
 """Evidence bound to append-only receipt resolutions.
 
-Revision ID: 063_resolution_evidence
-Revises: 062_intents
+Revision ID: 065_resolution_evidence
+Revises: 064_caller_intent_id
 """
 
 from alembic import op
 import sqlalchemy as sa
 
-revision = "063_resolution_evidence"
-down_revision = "062_intents"
+revision = "065_resolution_evidence"
+down_revision = "064_caller_intent_id"
 branch_labels = None
 depends_on = None
 

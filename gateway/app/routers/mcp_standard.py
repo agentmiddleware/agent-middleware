@@ -124,6 +124,7 @@ from app.routers.mcp import (
     _internal_error,
     _json_nesting_depth_exceeds,
     _loads_strict_json,
+    _public_jsonrpc_message,
     _terminal_record_contended_data,
     _value_error_jsonrpc_code,
     _verified_enterprise_principal,
@@ -135,7 +136,9 @@ from app.services.idempotency import (
     IdempotencyFence,
     IdempotencyInProgressError,
     InvalidIdempotencyKeyError,
+    InvalidIntentIdError,
     get_idempotency_service,
+    resolve_caller_intent_id,
     resolve_client_idempotency_key,
 )
 from app.services.mcp_generator import MCP_SERVER_VERSION, McpGenerator
@@ -764,6 +767,25 @@ def _delivery_uncertain_tool_result(
     return payload
 
 
+def _caller_intent_id(params: mcp_types.CallToolRequestParams) -> str | None:
+    """Resolve optional caller intent_id from _meta and legacy mcpContext."""
+    sources: list[tuple[str, object]] = []
+    meta = getattr(params.meta, "model_extra", None) or {}
+    if "io.agentmiddleware/intent_id" in meta:
+        value = meta["io.agentmiddleware/intent_id"]
+        if value is not None:
+            sources.append(('params._meta["io.agentmiddleware/intent_id"]', value))
+    legacy = (params.model_extra or {}).get("mcpContext")
+    if isinstance(legacy, dict) and legacy.get("intent_id") is not None:
+        sources.append(("params.mcpContext.intent_id", legacy["intent_id"]))
+    elif legacy is not None and not isinstance(legacy, dict):
+        raise _mcp_error(-32602, "Invalid params: mcpContext must be an object")
+    try:
+        return resolve_caller_intent_id(sources)
+    except InvalidIntentIdError as exc:
+        raise _mcp_error(-32602, str(exc), exc.as_error_data()) from exc
+
+
 async def _governed_tools_call(
     *,
     auth: AuthContext,
@@ -773,6 +795,7 @@ async def _governed_tools_call(
     request_id: str | None,
     permit_id: str | None = None,
     intent_header: str | None = None,
+    intent_id: str | None = None,
 ) -> dict[str, Any]:
     """Use the supplied permit or mint one when allowed, then invoke the tool."""
     if not tool_name:
@@ -898,6 +921,7 @@ async def _governed_tools_call(
             "wallet_id": auth.wallet_id,
             "permit_id": permit_id,
             "idempotency_key": idempotency_key,
+            **({"intent_id": intent_id} if intent_id is not None else {}),
         },
     }
     request_payload = {
@@ -1005,16 +1029,23 @@ async def _governed_tools_call(
         data = dict(e.extra_data)
         if e.receipt:
             data["receipt"] = e.receipt
-        # The tool's own exception text stays in the server log: a tool
-        # failure answers the canned reason code, as on /mcp/messages.
-        message = "tool_execution_failed" if e.tool_originated else str(e)
+        # Same message as /mcp/messages for the same error: a stable reason
+        # code passes through bare, and a tool's own exception text never
+        # travels. That includes the text after ``refund_failed;``, which the
+        # stored reason carries for the audit trail.
+        message = _public_jsonrpc_message(e, code=e.jsonrpc_code)
         raise _mcp_error(e.jsonrpc_code, message, data or None) from e
     except ToolExecutionError as e:
         logger.error("mcp_tool_execution_failed surface=/mcp request_id=%s", request_id)
         raise _mcp_error(TOOL_FAILURE_JSONRPC_CODE, "tool_execution_failed") from e
     except PermissionError as e:
-        raise _mcp_error(-32003, str(e)) from e
+        raise _mcp_error(-32003, _public_jsonrpc_message(e, code=-32003)) from e
     except InvalidIdempotencyKeyError as e:
+        raise _mcp_error(-32602, str(e), e.as_error_data()) from e
+    except InvalidIntentIdError as e:
+        # Mid-execution refusals (for example local tools that reject
+        # intent_id) must keep reason_code/source/remediation on the wire,
+        # matching /mcp/messages and REST invoke.
         raise _mcp_error(-32602, str(e), e.as_error_data()) from e
     except ToolArgumentsInvalid as e:
         raise _mcp_error(-32602, str(e), e.as_error_data()) from e
@@ -1025,7 +1056,7 @@ async def _governed_tools_call(
         if code is None:
             error = _internal_error(e, surface="/mcp", request_id=request_id)
             raise _mcp_error(error["code"], error["message"], error["data"]) from e
-        raise _mcp_error(code, str(e)) from e
+        raise _mcp_error(code, _public_jsonrpc_message(e, code=code)) from e
     except McpError:
         raise
     except Exception as e:
@@ -1088,6 +1119,7 @@ def _build_standard_mcp_server() -> Server:
                 arguments=req.params.arguments or {},
                 client_idempotency_key=client_key,
                 intent_header=_intent_header(http_request),
+                intent_id=_caller_intent_id(req.params),
                 permit_id=permit_id,
                 request_id=request_id,
             )

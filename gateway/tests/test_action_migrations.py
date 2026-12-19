@@ -40,6 +40,12 @@ RECEIPT_PROVENANCE_FIELDS = (
     "prev_receipt_digest",
     "forwarded_idempotency_key_hash",
 )
+# Additive Preview fields from 063_tool_capability_snapshot (SEL-863).
+# Legacy rows stay NULL; null does not claim upstream once-only behavior.
+RECEIPT_CAPABILITY_FIELDS = (
+    "upstream_honors_idempotency_key",
+    "upstream_status_check_supported",
+)
 ACTION_REVISION = "042_permit_action_binding"
 SCRUB_REVISION = "041_scrub_content_owner_keys"
 CONTENT_TABLES = ("content_pipelines", "content_campaigns")
@@ -242,7 +248,7 @@ def test_postgres_legacy_roundtrip_and_fail_closed_downgrade():
     ]
     for table, old in before.items():
         new_fields = FIELDS + (
-            RECEIPT_PROVENANCE_FIELDS
+            RECEIPT_PROVENANCE_FIELDS + RECEIPT_CAPABILITY_FIELDS
             if table == "receipts"
             else PERMIT_OPERATION_FIELDS
         )
@@ -264,7 +270,7 @@ def test_postgres_legacy_roundtrip_and_fail_closed_downgrade():
     assert result.returncode == 0, result.stderr
     for table, old in before.items():
         new_fields = FIELDS + (
-            RECEIPT_PROVENANCE_FIELDS
+            RECEIPT_PROVENANCE_FIELDS + RECEIPT_CAPABILITY_FIELDS
             if table == "receipts"
             else PERMIT_OPERATION_FIELDS
         )

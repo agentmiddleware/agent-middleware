@@ -167,6 +167,15 @@ def main_commits(root: Path, branch: str) -> list[dict]:
     return commits
 
 
+def retrospective_evidence_problems(
+    body: str, shas: list[str], changed: list[str], evidence: str
+) -> int:
+    findings = checks.scan_pr_evidence(body, shas, changed)
+    if evidence == "fenced-output":
+        findings = [f for f in findings if f.detail != "Validation has no evidence block"]
+    return len(findings)
+
+
 def merged_entry(root: Path, commit: dict, prs: dict[int, dict]) -> dict:
     pr = prs.get(commit["pr"] or -1)
     body = pr.get("body") or "" if pr else ""
@@ -193,8 +202,8 @@ def merged_entry(root: Path, commit: dict, prs: dict[int, dict]) -> dict:
         changed = checks.paths_changed_in_range(
             root, commit["parent"], commit["sha"]
         )
-        entry["evidence_problems"] = len(
-            checks.scan_pr_evidence(body, shas, changed)
+        entry["evidence_problems"] = retrospective_evidence_problems(
+            body, shas, changed, entry["evidence"]
         )
     return entry
 
@@ -227,8 +236,8 @@ def open_entry(root: Path, pr: dict, branch: str) -> dict | None:
         in_range = checks.commits_in_range(root, base, head, merges=True)
         shas = [commit.sha for commit in in_range]
         changed = checks.paths_changed_in_range(root, base, head)
-        entry["evidence_problems"] = len(
-            checks.scan_pr_evidence(body, shas, changed)
+        entry["evidence_problems"] = retrospective_evidence_problems(
+            body, shas, changed, entry["evidence"]
         )
     return entry
 

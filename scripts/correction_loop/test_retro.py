@@ -180,6 +180,40 @@ class HistoryTests(HistoryCase):
             self.assertEqual(entry["evidence_problems"], problems)
             self.assertEqual(retro.reported(entry, "AMW005"), bool(problems))
 
+    def test_legacy_fenced_output_and_skips_on_open_and_merged_prs(self) -> None:
+        self.git("checkout", "-q", "-b", "codex/code", self.first)
+        self.write("gateway/app/new.py", "print(1)\n")
+        head = self.commit("Code change")
+        merged_commit = retro.main_commits(self.root, "main")[1]
+        pr = {
+            "number": 12,
+            "title": "Code change",
+            "state": "OPEN",
+            "headRefName": "codex/code",
+            "createdAt": "2026-12-01T00:00:00Z",
+            "labels": {"nodes": []},
+            "commits": {"nodes": [{"commit": {"oid": head}}]},
+        }
+        cases = (
+            ("## Validation\n```\noutput\n```\n", False),
+            ("## Validation\nAMW005-SKIP: reason\n", False),
+            ("## Validation\nAMW005-SKIP: \n```\noutput\n```\n", True),
+            ("## Validation\nno output\n", True),
+            (
+                f"## Validation\n<!-- amw-evidence commit={head} exit=1 tree=clean -->\n"
+                "```\noutput\n```\n",
+                True,
+            ),
+        )
+        for body, expected in cases:
+            with self.subTest(body=body):
+                pr["body"] = body
+                opened = retro.open_entry(self.root, pr, "main")
+                assert opened is not None
+                merged = retro.merged_entry(self.root, merged_commit, {12: pr})
+                self.assertEqual(retro.reported(opened, "AMW005"), expected)
+                self.assertEqual(retro.reported(merged, "AMW005"), expected)
+
     def test_bad_head_in_a_batch_does_not_hide_other_heads(self) -> None:
         with TemporaryDirectory() as temp:
             clone = Path(temp)

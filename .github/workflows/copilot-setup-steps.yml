@@ -38,14 +38,13 @@ jobs:
         run: |
           # Match AGENTS.md / CI quality Python: gateway requirements plus the
           # in-repo SDK with verify (and mcp for SDK tests that need it).
-          uv run --no-project --isolated --python 3.12 \
-            --with-requirements gateway/requirements.txt \
-            --with-editable './sdk/python[verify,mcp]' \
-            python -m pytest --version
+          uv venv --python 3.12 "$RUNNER_TEMP/amw-venv"
+          uv pip install --python "$RUNNER_TEMP/amw-venv/bin/python" \
+            -r gateway/requirements.txt -e './sdk/python[verify,mcp]'
+          echo "$RUNNER_TEMP/amw-venv/bin" >> "$GITHUB_PATH"
 
       - name: Smoke correction-loop and vector checker
         run: |
-          python3 scripts/correction_loop/checks.py --help >/dev/null
-          uv run --no-project --isolated --python 3.12 \
-            --with-editable './sdk/python[verify]' \
-            python verifier/check_vectors.py
+          python -m pytest --version
+          python scripts/correction_loop/checks.py --help >/dev/null
+          python verifier/check_vectors.py

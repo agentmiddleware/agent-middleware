@@ -56,11 +56,15 @@ class _ScriptStyleStrippingTextExtractor(HTMLParser):
         # A trailing slash does not self-close script/style in HTML; treat like
         # a start tag so following content is suppressed until the real end tag
         # (matches main's ``<script[^>]*>.*?</script>`` span for this shape).
+        # HTMLParser does not enter CDATA/raw-text mode for start-end tags, so
+        # set it here; otherwise markup like ``"<style>"`` inside a ``<script/>``
+        # body is parsed as real tags and the matching end tag never closes skip.
         if self._skip_depth:
             return
         if tag in ("script", "style"):
             self._skip_tag = tag
             self._skip_depth = 1
+            self.set_cdata_mode(tag)
             return
         self._parts.append(" ")
 

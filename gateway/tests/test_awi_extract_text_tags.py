@@ -87,3 +87,25 @@ def test_self_closing_script_secret_until_end_tag() -> None:
 def test_self_closing_style_css_until_end_tag() -> None:
     html = "<style/>css</style>after"
     assert _text(html) == "after"
+
+
+def test_self_closing_script_with_style_markup_keeps_following_text() -> None:
+    # Regression vs main: without CDATA mode on start-end tags, a ``<style>``
+    # token inside a ``<script/>`` body swallows ``</script>`` and drops ``after``.
+    html = 'before<script/>const x="<style>";</script><p>after</p>'
+    assert _text(html) == "before after"
+
+
+def test_self_closing_script_space_slash_with_style_markup() -> None:
+    html = 'before<script />const x="<style>";</script><p>after</p>'
+    assert _text(html) == "before after"
+
+
+def test_self_closing_style_with_script_markup_keeps_following_text() -> None:
+    html = 'before<style/>p::after{content:"<script>"}</style><p>after</p>'
+    assert _text(html) == "before after"
+
+
+def test_self_closing_style_with_broken_markup_keeps_following_text() -> None:
+    html = "before<style/>a<b</style><p>after</p>"
+    assert _text(html) == "before after"

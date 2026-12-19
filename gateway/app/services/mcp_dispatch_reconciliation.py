@@ -1102,17 +1102,25 @@ class McpDispatchReconciliationService:
     def _forwarded_key_hash_for_attempt(
         attempt: McpDispatchAttemptModel,
     ) -> str | None:
-        """Hash of the key placed in upstream _meta, when this claim stored it.
+        """Hash of the key placed in upstream _meta, when placement is proven.
 
-        Pre-dispatch failures never forward a key, so prepared attempts omit
-        the member. A NULL column is a pre-066 send: the receipt omits the
-        hash rather than signing a raw caller key or a key rebuilt from the
-        current action binding.
+        ``claim_dispatch`` stores the forwarded key (and ``dispatched_at``)
+        before ``session.call_tool``. A worker can die in that window, so
+        claim evidence alone must not sign the receipt member. Keep the
+        stored key for status lookup; omit the hash for manufactured
+        ``delivery_uncertain`` recoveries. Other terminal states imply the
+        send path progressed past claim with a classified outcome. A NULL
+        column is a pre-066 send: omit rather than signing a raw caller key
+        or a key rebuilt from the current action binding. Live paths that
+        reach ``call_tool`` pass the hash explicitly and do not rely on this
+        helper.
         """
         if attempt.dispatched_at is None:
             return None
         stored = attempt.forwarded_idempotency_key
         if stored is None:
+            return None
+        if attempt.state == "delivery_uncertain":
             return None
         return forwarded_idempotency_key_hash(stored)
 

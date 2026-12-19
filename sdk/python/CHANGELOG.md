@@ -6,6 +6,18 @@ The source now has a separate version from the 0.5.1 tag. It includes the
 receipt timestamp fix from that tag, plus the new action APIs below.
 Both HTTP clients report the SDK version in their User-Agent header.
 
+### Fixed
+
+- Python clients encode retry keys as UTF-8 in the HTTP header. A non-ASCII
+  key now identifies the same operation in preflight, invocation and replay.
+  The MCP serving bridge still requires printable ASCII.
+- `b2a_sdk.mcp serve` authenticates discovery with the wallet key and carries
+  `io.agentmiddleware/permit_id` in MCP request metadata. Explicit permits
+  require a stable `io.agentmiddleware/idempotency_key`. Missing keys and
+  blank or non-string permit references fail locally before any tool call.
+- Tool methods reject request keys with leading or trailing whitespace before
+  sending. The MCP bridge rejects keys longer than 128 characters.
+
 ### Added
 
 - `ActionToolBinding` and `action_payload_hash(binding, wallet_id, arguments)`

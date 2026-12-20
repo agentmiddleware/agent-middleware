@@ -53,7 +53,7 @@ from .resolution_verifier import (
 )
 from .transparency import IncompleteProofError, prepare_witness_message, verify_transparency
 
-__version__ = "0.6.0"
+__version__ = "0.6.1"
 
 # The HTTP client surface (client, edge_client, and the decorators that wrap it)
 # pulls in httpx. Load those names lazily via PEP 562 so importing the package —

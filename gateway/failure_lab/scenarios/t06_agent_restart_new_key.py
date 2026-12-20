@@ -76,9 +76,8 @@ class AgentRestartNewKey(Scenario):
        * ``DIRECT_NAIVE``  -> ``OBSERVED``; two executions.
        * ``DIRECT_NATIVE`` -> ``PASS`` iff downstream_executions == 1. The
          downstream deduplicated on ``operation_id``, with no gateway present.
-       * ``GATEWAY_NATIVE`` -> ``FAIL`` unless BOTH downstream_executions == 1
-         AND gateway_debits == 1.
-       * ``GATEWAY_NAIVE`` -> ``FAIL`` unless downstream_executions == 1.
+       * Both gateway configurations require a lost response, a fresh key,
+         a duplicate denial, one dispatch, one execution and one debit.
        Under auto the gateway refuses this repeat before dispatch. Under
        log the gateway charges twice, even when the native tool deduplicates.
     6. The observation MUST state, for each gateway configuration, which layer
@@ -660,38 +659,34 @@ class AgentRestartNewKey(Scenario):
                 "-- the intended refund never executed, so this run does not "
                 "establish the property either way"
             )
-        if target.configuration is Configuration.GATEWAY_NATIVE:
-            # The documented rule for this configuration gates on the debit as
-            # well as the execution. An unreadable debit count is a failure to
-            # establish that half, never a silently skipped assertion.
-            if debits is None:
-                failures.append(
-                    "gateway debits (gateway-reported) could not be read, so "
-                    "'paid for at most once' was not established"
-                )
-            elif debits != 1:
-                failures.append(
-                    f"gateway debits (gateway-reported) = {debits}, want 1 -- one "
-                    "intended refund was paid for more than once"
-                )
+        if not extra["first_attempt_fault_applied"] or (
+            extra["effect_ledger_executions_before_restart"] != 1
+        ):
+            failures.append("the first execution and lost response were not observed")
+        if not extra["idempotency_key_changed"]:
+            failures.append("the restarted caller did not use a fresh key")
+        if second.status != "denied" or second.reason != "duplicate_request_new_key":
+            failures.append("the duplicate guard did not refuse the fresh key")
+        # The fault layer and gateway report dispatches independently. Missing
+        # observations cannot support the public claim on either gateway path.
+        counts = {
+            "dispatches observed by the fault layer": dispatches,
+            "sent attempts reported by the gateway": counters.gateway_sent_attempts,
+            "gateway debits": debits,
+        }
+        for label, count in counts.items():
+            if count != 1:
+                failures.append(f"{label} = {count}, want 1")
         extra["verdict_failures"] = failures
         verdict = Verdict.PASS if not failures else Verdict.FAIL
 
-        # The property the CLAIM states, measured directly and independently of
-        # whichever half this configuration's verdict rule happens to gate on.
-        executed_once = ledger_count == 1
-        paid_once = debits == 1 if debits is not None else None
-        # True, False, or None. A run that duplicated either the effect or the
-        # charge violated the property. A run that recorded one effect and one
-        # debit upheld it. Anything else -- the refund never executed, so the
-        # premise was not reproduced, or an instrument could not be read --
-        # leaves the property UNESTABLISHED, which is neither "held" nor
-        # "violated" and is never rendered as either.
-        duplicated = ledger_count > 1 or (debits is not None and debits > 1)
+        # Distinguish an observed duplicate from missing evidence.
         property_held: bool | None
-        if duplicated:
+        if ledger_count > 1 or any(
+            count is not None and count > 1 for count in counts.values()
+        ):
             property_held = False
-        elif executed_once and paid_once:
+        elif not failures:
             property_held = True
         else:
             property_held = None
@@ -773,20 +768,11 @@ class AgentRestartNewKey(Scenario):
             f"receipt(s) recording {outcomes or ['none']}. Those last figures "
             f"are the gateway's account of itself, not an independent one. "
             f"{layer_sentence} Deduplicated by: {dedup}. {charge_sentence} "
-            f"The business-level property under test -- one intended refund, "
-            f"executed at most once and paid for at most once -- is therefore "
-            f"{property_word} here "
-            f"(executed once: {executed_once}; paid once: {paid_once})."
+            f"The one-dispatch, one-execution and one-debit requirement "
+            f"is {property_word} for this refund."
         )
         if failures:
             observation += " Verdict rule not met: " + "; ".join(failures) + "."
-        if verdict is Verdict.PASS and property_held is not True:
-            observation += (
-                " NOTE: this configuration's documented verdict rule gates only "
-                "on downstream executions, so the verdict reads PASS while the "
-                f"business-level property above was {property_word}. The verdict "
-                "is the narrower statement; the claim is the wider one."
-            )
         observation += f" {GATEWAY_GUARANTEE_SCOPE}"
 
         risks = [GATEWAY_GUARANTEE_SCOPE]

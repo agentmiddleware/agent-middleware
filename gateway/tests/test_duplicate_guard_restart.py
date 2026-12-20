@@ -88,6 +88,7 @@ async def test_fresh_key_after_lost_response(tmp_path, clean_database, mode):
             )
             assert repeated["outcome"] == "success"
             assert entry.counters.gateway_debits == 2
+            assert entry.counters.gateway_dispatches == 2
             assert entry.counters.gateway_sent_attempts == 2
             assert entry.extra["fault_layer_requests_after_restart"] == 1
             assert entry.counters.downstream_executions == (1 if native else 2)
@@ -105,6 +106,7 @@ async def test_fresh_key_after_lost_response(tmp_path, clean_database, mode):
             assert repeated["ledger_entry_id"] is None
             assert repeated["dispatch_attempt_id"] is None
             assert entry.counters.gateway_debits == 1
+            assert entry.counters.gateway_dispatches == 1
             assert entry.counters.gateway_sent_attempts == 1
             assert entry.extra["fault_layer_requests_after_restart"] == 0
             assert entry.counters.downstream_executions == 1

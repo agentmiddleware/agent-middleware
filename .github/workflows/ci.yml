@@ -741,6 +741,37 @@ jobs:
           python -m playwright install --with-deps chromium
           python -m pytest site/test_verify_receipt.py site/test_preview_sandbox.py site/browser_smoke.py -q -rs
 
+  spec-vectors:
+    # The vector directory has no project manifest. Its inputs include
+    # gateway fixtures as well as SDK and spec code, so run outside the matrix.
+    name: Spec vector contracts and reproducibility
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+          enable-cache: false
+      - name: Test the published vectors and generator
+        run: |
+          uv venv --python 3.12
+          uv pip install -e "./sdk/python[verify]" "pytest==${PYTEST_VERSION}"
+          .venv/bin/python -m pytest -q spec/test-vectors
+      - name: Check regenerated JSON against the published bytes
+        run: |
+          .venv/bin/python spec/test-vectors/generate.py
+          changes=$(git status --porcelain --untracked-files=all -- 'spec/test-vectors/*.json')
+          if [ -n "$changes" ]; then
+            echo "::error::Regenerate the vectors with python spec/test-vectors/generate.py and review the changes."
+            printf '%s\n' "$changes"
+            exit 1
+          fi
+
   engine-review-pass-tests:
     # Guards the Engine Review Pass inline script. Always run: cheap, and the
     # review gate must not drift even on docs-only PRs.
@@ -804,7 +835,7 @@ jobs:
   ci-result:
     # Single stable check name for branch protection, regardless of how the matrices expand.
     name: CI result
-    needs: [lint, detect, python, judge-e2e, framework-integrations, site, typescript, postgres-concurrency, postgres-proofs, gateway-image-smoke, engine-review-pass-tests]
+    needs: [lint, detect, python, judge-e2e, framework-integrations, site, typescript, postgres-concurrency, postgres-proofs, gateway-image-smoke, engine-review-pass-tests, spec-vectors]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 2

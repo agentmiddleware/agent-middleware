@@ -82,7 +82,9 @@ an explicit permit, or a blank or non-string permit received by the bridge,
 stops the request locally. Supply a nonempty string. Some clients omit null
 metadata entirely, which the gateway sees as a missing permit.
 Reuse the same key, permit and arguments to retrieve a completed call's receipt
-without dispatching again. See the [quickstart](../../QUICKSTART.md) for issuance.
+without dispatching again. See the
+[quickstart](https://github.com/agentmiddleware/agent-middleware/blob/main/QUICKSTART.md)
+for issuance.
 
 Only the demo tenant and callers with automatic issuance enabled may omit
 the permit. Unkeyed calls can be refused or deduplicated for a limited window.
@@ -123,8 +125,10 @@ With the client and gateway from this checkout, use `preflight_tool()`
 before a call on an explicit permit. The async `AgentMiddlewareClient`
 and blocking `SyncAgentMiddlewareClient` accept the same arguments.
 Pass the same tool name, arguments, `wallet_id`, `permit_id`, and
-`idempotency_key` as `invoke_tool()`. Both methods reject keys with leading
-or trailing whitespace before sending a request. The same rule applies to
+`idempotency_key` as `invoke_tool()`. Both methods encode the key as UTF-8
+in the HTTP header and preserve the original text without Unicode normalization.
+The limit is 128 characters. Both methods reject keys with leading or trailing
+whitespace before sending a request. The same rule applies to
 `Client.call()`, `call_mcp_tool()` and `mcp.invoke_service()`. If you relied
 on automatic trimming, pass the exact key your first call sent.
 If the operator requires a signed intent, pass the same grant in `intent=`
@@ -144,7 +148,7 @@ credential for the receipt's verification and ledger checks. Repeated
 acknowledgements of the same dispatch ID identify one claimed send.
 Only provider evidence can confirm the external effect.
 
-For an [outcome-enabled permit](../../gateway/docs/outcome-pilot.md), supply
+For an [outcome-enabled permit](https://github.com/agentmiddleware/agent-middleware/blob/main/gateway/docs/outcome-pilot.md), supply
 `business_operation_id` and `outcome_contract` when creating a single-tool
 permit. Use `get_outcome(receipt_id)` or select an earlier revision with
 `sequence=`. Use `submit_evidence(receipt_id, evidence)` to submit a
@@ -152,7 +156,7 @@ contract-bound observation. Both methods return dictionaries.
 `amw.verify_outcome(outcome, portable_receipt, trusted_keys)` verifies the
 gateway signatures and receipt linkage offline. Inspect
 `result.claims["observation_trust"]` after checking `result.ok`.
-The [wallet log guide](../../gateway/docs/TRANSPARENCY.md) covers independent
+The [wallet log guide](https://github.com/agentmiddleware/agent-middleware/blob/main/gateway/docs/TRANSPARENCY.md) covers independent
 witness verification with `b2a-verify-receipt --log`.
 
 ## Short tool call
@@ -212,8 +216,8 @@ budget authority when the arguments may vary within that authority.
 AMW is a Preview, and the gateway is Fair Source, FSL-1.1-ALv2.
 Live action-permit issuance remains frozen; the normal application does not
 mount `/v1/action-permits`. Start with the
-[typed-action guide](../../gateway/docs/concepts/typed-actions.md) and
-[runnable fixture](../../examples/typed-action/README.md), which creates its
+[typed-action guide](https://github.com/agentmiddleware/agent-middleware/blob/main/gateway/docs/concepts/typed-actions.md) and
+[runnable fixture](https://github.com/agentmiddleware/agent-middleware/blob/main/examples/typed-action/README.md), which creates its
 records locally and demonstrates a retry returning the original receipt ID.
 The remote effect is deduplicated only if the tool honors the forwarded key.
 The gateway does not yet verify signed agent origin before permit evaluation.

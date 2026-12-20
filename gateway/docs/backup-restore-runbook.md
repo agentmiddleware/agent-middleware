@@ -27,7 +27,7 @@ In scope:
   (`gateway/app/core/trust_mode.py` `validate_trust_mode_config`;
   `gateway/TROUBLESHOOTING.md` DATABASE_URL sections).
 - The upgrade, downgrade, and verification pattern in
-  `gateway/docs/schema-040-rollout.md` through `gateway/docs/schema-062-rollout.md`.
+  `gateway/docs/schema-040-rollout.md` through `gateway/docs/schema-064-rollout.md`.
 
 Out of scope unless an operator separately backs them up. This repository
 defines no dump or restore procedure for them:
@@ -106,10 +106,11 @@ when the dialect is not PostgreSQL). SQLite-only repair: migration
 `051_sqlite_boolean_defaults` (`gateway/docs/schema-051-rollout.md`; PostgreSQL
 schema and data are unchanged).
 
-Packaged Alembic revisions in `gateway/migrations/versions/` run from
-`001_initial` (`down_revision = None`) through `062_intents`
-(`down_revision = "061_transparency"`). Two files share the numeric
-prefix 025 (`025_refresh_token_key_binding.py` then
+The Alembic chain in `gateway/migrations/versions/` starts at `001_initial`.
+After `062_intents`, [063](schema-063-rollout.md) adds tool capability
+snapshots and [064](schema-064-rollout.md) adds caller intent bindings.
+Use `alembic heads` in the selected image to identify its packaged revision.
+Two files share the numeric prefix 025 (`025_refresh_token_key_binding.py` then
 `025_remove_plaintext_owner_keys.py`). `gateway/scripts/check_alembic_chain.py`
 documents that duplicate prefix as a legacy naming anomaly.
 
@@ -290,9 +291,8 @@ Confirm a single packaged head before migration work:
   `alembic heads`.
 - `gateway/docs/partner-first-tool-runbook.md` Rolling deployment safety:
   confirm with `alembic heads` rather than trusting the head named in that
-  paragraph. That paragraph still names `033_drop_optimizer_telemetry`; the
-  versions directory currently packages through `062_intents`.
-  Trust `alembic heads` and the versions directory.
+  paragraph. Compare the single head from the candidate image with its
+  migration files and the corresponding rollout note.
 
 ### `alembic current`
 
@@ -474,7 +474,7 @@ section 7.
    for the chosen Railway method. Leave traffic running if capacity,
    evidence or access is uncertain.
 5. Stop or freeze affected writers as required by the revision. For
-   [059 through 062](schema-059-rollout.md), drain all old writers, including
+   [059 through 064](schema-059-rollout.md), drain all old writers, including
    background workers, then record the cutoff. Take and verify the backup or
    verify point-in-time recovery through that cutoff **before** migration.
    If this fails and no migration started, resume the original image only
@@ -519,6 +519,14 @@ upgrade and individual rollback guards are documented in
 [059](schema-059-rollout.md), [060](schema-060-rollout.md),
 [061](schema-061-rollout.md) and [062](schema-062-rollout.md). Never restart
 a 057 or 058 image against 062. Prefer a qualified build at the current head.
+
+For `063_tool_capability_snapshot`, preserve signed capability fields.
+[Rollback to 062](schema-063-rollout.md#rollback-boundary) refuses while
+any receipt stores those fields. For `064_caller_intent_id`, preserve caller
+intent bindings. [Rollback to 063](schema-064-rollout.md#rollback-boundary)
+refuses while any attempt stores a non-null `intent_id`. Recover with a
+compatible image and verify that the restored revision matches its packaged
+head before resuming traffic. Never clear evidence to make a downgrade pass.
 
 ## Restore and rollback
 
@@ -661,8 +669,8 @@ The repository does not show:
 - Where dump files are stored, encrypted, or tested.
 - Whether production currently sets `RUN_MIGRATIONS_ON_START=true`.
 - The live production Alembic revision. `gateway/docs/schema-050-rollout.md`
-  says staging and production are at `050_demo_key_first_used`; later
-  revisions 051 through 062 exist in `gateway/migrations/versions/`.
+  records a historical deployment. Obtain the current stamp from the
+  selected database and compare it with the serving image.
 - The hosted-service deploy runbook, `.railway/railway.ts`, and
   `prepare_railway_release.py` (named, not shipped).
 - A dump/restore wrapper.

@@ -2,16 +2,23 @@
 # Failure and alert hook: PostToolUseFailure, StopFailure, Notification.
 # Logs the failure signature to the untrusted friction buffer and, when a
 # desktop notifier exists, raises a notification. Never blocks.
+#
+# Payload is read from a temp file (not the environment) so large inputs
+# still produce a friction row instead of being dropped by ARG_MAX.
 set -uo pipefail
 dir=".muse-state/friction"
 mkdir -p "$dir"
-payload="$(cat 2>/dev/null || true)"
-PAYLOAD="$payload" python3 - >> "$dir/$(date +%F).jsonl" <<'PY'
+payload_file="$(mktemp)"
+trap 'rm -f "$payload_file"' EXIT
+cat > "$payload_file" 2>/dev/null || true
+python3 - "$payload_file" >> "$dir/$(date +%F).jsonl" <<'PY'
 import json
 import os
 import re
 import subprocess
+import sys
 from datetime import datetime, timezone
+from pathlib import Path
 
 SECRET_PATTERNS = [
     re.compile(
@@ -60,26 +67,33 @@ def git_out(*args: str) -> str:
         return "unknown"
 
 
-def resolve_event() -> str:
-    env_event = os.environ.get("MUSE_HOOK_EVENT")
-    if env_event:
-        return env_event
-    raw = os.environ.get("PAYLOAD") or ""
+def load_payload() -> tuple[str, dict]:
+    raw = Path(sys.argv[1]).read_text(encoding="utf-8")
     try:
         data = json.loads(raw) if raw.strip() else {}
     except json.JSONDecodeError:
         data = {}
-    if isinstance(data, dict):
-        name = data.get("hook_event_name") or data.get("event_name") or data.get("event")
-        if isinstance(name, str) and name:
-            return name
+    if not isinstance(data, dict):
+        data = {}
+    return raw, data
+
+
+def resolve_event(data: dict) -> str:
+    env_event = os.environ.get("MUSE_HOOK_EVENT")
+    if env_event:
+        return env_event
+    name = data.get("hook_event_name") or data.get("event_name") or data.get("event")
+    if isinstance(name, str) and name:
+        return name
     return "unknown"
 
 
-detail = redact((os.environ.get("PAYLOAD") or "").strip())[:500]
+raw, data = load_payload()
+# Truncate before redact so large payloads cannot trigger regex backtracking.
+detail = redact(raw.strip()[:4000])[:500]
 row = {
     "date": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    "event": resolve_event(),
+    "event": resolve_event(data),
     "branch": git_out("symbolic-ref", "--short", "-q", "HEAD"),
     "commit_sha": git_out("rev-parse", "-q", "--verify", "HEAD"),
     "detail": detail,

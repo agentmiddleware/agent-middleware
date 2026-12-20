@@ -11,13 +11,19 @@
 # - Write/edit/delete/shell-mutation tools targeting protected paths exit 2.
 # Protected paths (case-insensitive): AGENTS.md, .agents/, .muse/, .git/,
 # .husky/, settings.json.
+#
+# Payload is read from a temp file (not the environment) so large tool inputs
+# cannot bypass the guard via ARG_MAX / MAX_ARG_STRLEN failures.
 set -euo pipefail
-payload="$(cat)"
-PAYLOAD="$payload" python3 - <<'PY'
+payload_file="$(mktemp)"
+trap 'rm -f "$payload_file"' EXIT
+cat > "$payload_file"
+python3 - "$payload_file" <<'PY'
+import fnmatch
 import json
-import os
 import re
 import sys
+from pathlib import Path
 
 READ_ONLY_TOOLS = {
     "read",
@@ -61,9 +67,9 @@ SHELL_TOOLS = {
     "exec_command",
 }
 
-# Delimiters around protected names include shell metacharacters.
-_BOUND = r"""(?:^|[\s\"'=/;|&<>()])"""
-_END = r"""(?:$|[\s\"';|&<>()])"""
+# Delimiters around protected names include shell metacharacters and backticks.
+_BOUND = r"""(?:^|[\s\"'`=/;|&<>()])"""
+_END = r"""(?:$|[\s\"'`;|&<>()])"""
 
 PROTECTED_PATH_RE = re.compile(
     rf"{_BOUND}agents\.md{_END}"
@@ -72,6 +78,11 @@ PROTECTED_PATH_RE = re.compile(
     r"|(?:^|/)\.git/(?:$|.)"
     r"|(?:^|/)\.husky/(?:$|.)"
     rf"|{_BOUND}settings\.json{_END}",
+    re.IGNORECASE,
+)
+
+BARE_DIR_RE = re.compile(
+    rf"{_BOUND}\.(?:agents|muse|git|husky){_END}",
     re.IGNORECASE,
 )
 
@@ -118,6 +129,15 @@ PATH_KEYS = {
     "patch",
 }
 
+PROTECTED_NAMES = (
+    "agents.md",
+    "settings.json",
+    ".agents",
+    ".muse",
+    ".git",
+    ".husky",
+)
+
 
 def walk_strings(value, out):
     if isinstance(value, str):
@@ -156,9 +176,46 @@ def is_protected(text: str) -> bool:
         for marker in (".agents/", ".muse/", ".git/", ".husky/")
     ):
         return True
-    # Bare directory names without trailing slash (e.g. rm -rf .agents).
-    if re.search(r"(?:^|[\s\"'=/;|&<>()])\.(?:agents|muse|git|husky)(?:$|[\s\"';|&<>()])", folded):
+    if BARE_DIR_RE.search(folded):
         return True
+    return False
+
+
+def _brace_parts(token: str) -> list[str]:
+    if "{" not in token or "}" not in token:
+        return [token]
+    start = token.find("{")
+    end = token.rfind("}")
+    if end <= start:
+        return [token]
+    prefix = token[:start]
+    suffix = token[end + 1 :]
+    inner = token[start + 1 : end]
+    return [f"{prefix}{part}{suffix}" for part in inner.split(",")]
+
+
+def token_targets_protected(token: str) -> bool:
+    cleaned = token.strip().strip("'\"`").replace("\\", "/").casefold()
+    if not cleaned:
+        return False
+    for part in _brace_parts(cleaned):
+        part = part.strip().strip("'\"`")
+        if is_protected(part):
+            return True
+        base = part.rsplit("/", 1)[-1]
+        if any(c in base for c in "*?[]"):
+            for name in PROTECTED_NAMES:
+                if fnmatch.fnmatch(name, base) or fnmatch.fnmatch(name, part):
+                    return True
+        elif base in PROTECTED_NAMES or part in PROTECTED_NAMES:
+            return True
+    return False
+
+
+def shell_glob_targets_protected(command: str) -> bool:
+    for token in re.split(r"[\s;|&<>()]+", command):
+        if token_targets_protected(token):
+            return True
     return False
 
 
@@ -180,14 +237,16 @@ def shell_is_read_only(command: str) -> bool:
     return all(SHELL_READ_SEGMENT_RE.match(part) for part in parts)
 
 
-raw = os.environ.get("PAYLOAD") or ""
+raw = Path(sys.argv[1]).read_text(encoding="utf-8")
 try:
     data = json.loads(raw) if raw.strip() else {}
 except json.JSONDecodeError:
-    data = {}
+    print("blocked: invalid hook payload JSON", file=sys.stderr)
+    sys.exit(2)
 
 if not isinstance(data, dict):
-    data = {}
+    print("blocked: invalid hook payload JSON", file=sys.stderr)
+    sys.exit(2)
 
 event = (
     data.get("hook_event_name")
@@ -211,7 +270,15 @@ candidates = path_candidates(tool_input) if isinstance(tool_input, dict) else []
 if not candidates:
     candidates = [raw]
 
+command = ""
+if isinstance(tool_input, dict) and isinstance(tool_input.get("command"), str):
+    command = tool_input["command"]
+
 targets_protected = any(is_protected(item) for item in candidates)
+if tool_key in SHELL_TOOLS or (not tool_key and command):
+    targets_protected = targets_protected or shell_glob_targets_protected(
+        command or " ".join(candidates)
+    )
 
 if tool_key in READ_ONLY_TOOLS:
     pass
@@ -219,14 +286,15 @@ elif tool_key in WRITE_TOOLS and targets_protected:
     print("blocked: disallowed path in tool call", file=sys.stderr)
     sys.exit(2)
 elif tool_key in SHELL_TOOLS and targets_protected:
-    command = ""
-    if isinstance(tool_input, dict) and isinstance(tool_input.get("command"), str):
-        command = tool_input["command"]
-    else:
+    if not command:
         command = " ".join(candidates)
     if not shell_is_read_only(command):
         print("blocked: disallowed path in tool call", file=sys.stderr)
         sys.exit(2)
+elif tool_key and tool_key not in READ_ONLY_TOOLS and targets_protected:
+    # Unknown tools that name a protected path are treated as write-capable.
+    print("blocked: disallowed path in tool call", file=sys.stderr)
+    sys.exit(2)
 elif (
     not tool_key
     and targets_protected

@@ -304,6 +304,97 @@ class PreToolGuardTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 2, msg=result.stderr)
 
+    def test_shell_backtick_mutation_blocked(self) -> None:
+        commands = (
+            "echo `rm AGENTS.md`",
+            "echo `rm -rf .agents`",
+        )
+        for command in commands:
+            with self.subTest(command=command):
+                result = _guard(
+                    {
+                        "hook_event_name": "PreToolUse",
+                        "tool_name": "Bash",
+                        "tool_input": {"command": command},
+                    }
+                )
+                self.assertEqual(result.returncode, 2, msg=result.stderr)
+
+    def test_shell_glob_and_brace_mutations_blocked(self) -> None:
+        commands = (
+            "rm AGENTS.m?",
+            "rm AGENTS.*",
+            "rm AGENTS.m[d]",
+            "rm {AGENTS.md,x}",
+            "rm -rf .agent?",
+            "rm .mus?",
+            "rm -rf .gi?",
+            "echo x > AGENTS.m?",
+            "rm .muse/*",
+        )
+        for command in commands:
+            with self.subTest(command=command):
+                result = _guard(
+                    {
+                        "hook_event_name": "PreToolUse",
+                        "tool_name": "Bash",
+                        "tool_input": {"command": command},
+                    }
+                )
+                self.assertEqual(result.returncode, 2, msg=result.stderr)
+
+    def test_shell_safe_globs_allowed(self) -> None:
+        commands = (
+            "rm foo.txt",
+            "rm build/*.tmp",
+            "rm notes?.bak",
+        )
+        for command in commands:
+            with self.subTest(command=command):
+                result = _guard(
+                    {
+                        "hook_event_name": "PreToolUse",
+                        "tool_name": "Bash",
+                        "tool_input": {"command": command},
+                    }
+                )
+                self.assertEqual(result.returncode, 0, msg=result.stderr)
+
+    def test_large_write_payload_still_blocks(self) -> None:
+        # Larger than typical ARG_MAX / MAX_ARG_STRLEN (~128KiB) so an
+        # environment-based transfer would fail open with exit 126.
+        content = "x" * (150 * 1024)
+        result = _guard(
+            {
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Write",
+                "tool_input": {"file_path": "AGENTS.md", "content": content},
+            }
+        )
+        self.assertEqual(result.returncode, 2, msg=result.stderr)
+        self.assertNotEqual(result.returncode, 126)
+
+    def test_unknown_tool_with_protected_path_blocked(self) -> None:
+        result = _guard(
+            {
+                "hook_event_name": "PreToolUse",
+                "tool_name": "CustomWriteTool",
+                "tool_input": {"file_path": "AGENTS.md", "content": "x"},
+            }
+        )
+        self.assertEqual(result.returncode, 2, msg=result.stderr)
+
+    def test_invalid_json_payload_exits_2(self) -> None:
+        result = subprocess.run(
+            ["bash", str(HOOKS / "pre-tool-guard.sh")],
+            input="{not-json",
+            text=True,
+            capture_output=True,
+            cwd=str(REPO_ROOT),
+            check=False,
+        )
+        self.assertEqual(result.returncode, 2, msg=result.stderr)
+
 
 class LifecycleJournalJsonTests(unittest.TestCase):
     def test_special_characters_in_env_emit_valid_jsonl(self) -> None:
@@ -357,6 +448,67 @@ class LifecycleJournalJsonTests(unittest.TestCase):
             )
             self.assertEqual(parsed["event"], "SessionStart")
 
+    def test_session_and_thread_id_from_stdin_when_env_unset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            env = {**os.environ}
+            env.pop("MUSE_HOOK_EVENT", None)
+            env.pop("MUSE_SESSION_ID", None)
+            env.pop("MUSE_THREAD_ID", None)
+            result = subprocess.run(
+                ["bash", str(HOOKS / "lifecycle-journal.sh")],
+                input=json.dumps(
+                    {
+                        "hook_event_name": "SessionStart",
+                        "session_id": "sess-from-stdin",
+                        "thread_id": "thread-from-stdin",
+                    }
+                ),
+                text=True,
+                capture_output=True,
+                cwd=str(cwd),
+                env=env,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, msg=result.stderr)
+            files = list((cwd / ".muse-state" / "friction").glob("*.jsonl"))
+            self.assertTrue(files)
+            parsed = json.loads(
+                files[0].read_text(encoding="utf-8").strip().splitlines()[-1]
+            )
+            self.assertEqual(parsed["session_id"], "sess-from-stdin")
+            self.assertEqual(parsed["thread_id"], "thread-from-stdin")
+
+    def test_large_payload_does_not_fail_open(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            # ~150 KiB exceeds MAX_ARG_STRLEN; env-var transfer would exit 126.
+            huge = "y" * (150 * 1024)
+            payload = json.dumps(
+                {
+                    "hook_event_name": "SessionStart",
+                    "session_id": "large-sess",
+                    "detail": huge,
+                }
+            )
+            result = subprocess.run(
+                ["bash", str(HOOKS / "lifecycle-journal.sh")],
+                input=payload,
+                text=True,
+                capture_output=True,
+                cwd=str(cwd),
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, msg=result.stderr)
+            self.assertNotEqual(result.returncode, 126)
+            files = list((cwd / ".muse-state" / "friction").glob("*.jsonl"))
+            self.assertTrue(files)
+            parsed = json.loads(
+                files[0].read_text(encoding="utf-8").strip().splitlines()[-1]
+            )
+            self.assertEqual(parsed["event"], "SessionStart")
+            self.assertEqual(parsed["session_id"], "large-sess")
+
 
 class NotifyAndFailTests(unittest.TestCase):
     def test_special_characters_in_env_emit_valid_jsonl(self) -> None:
@@ -382,6 +534,28 @@ class NotifyAndFailTests(unittest.TestCase):
             parsed = json.loads(line)
             self.assertEqual(parsed["event"], 'fail"ure')
             self.assertIn("quotes", parsed["detail"])
+
+    def test_large_payload_does_not_fail_open(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            huge = "z" * (150 * 1024)
+            result = subprocess.run(
+                ["bash", str(HOOKS / "notify-and-fail.sh")],
+                input=json.dumps({"hook_event_name": "StopFailure", "detail": huge}),
+                text=True,
+                capture_output=True,
+                cwd=str(cwd),
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, msg=result.stderr)
+            self.assertNotEqual(result.returncode, 126)
+            files = list((cwd / ".muse-state" / "friction").glob("*.jsonl"))
+            self.assertTrue(files)
+            parsed = json.loads(
+                files[0].read_text(encoding="utf-8").strip().splitlines()[-1]
+            )
+            self.assertEqual(parsed["event"], "StopFailure")
+            self.assertTrue(parsed["detail"])
 
     def test_secret_shapes_are_redacted_in_friction_jsonl(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

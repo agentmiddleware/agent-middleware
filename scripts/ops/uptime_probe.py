@@ -139,6 +139,26 @@ def check(open_url, url):
         state = data.get("runtime_degradation")
         if not isinstance(state, dict) or state.get("degraded") is not False:
             return "degraded_or_missing"
+        dependencies = data.get("dependencies")
+        upstream = (
+            dependencies.get("upstream_mcp") if isinstance(dependencies, dict) else None
+        )
+        if not isinstance(upstream, dict):
+            return "primary_upstream_unavailable"
+        echo = upstream.get("demo_echo")
+        if "demo_echo" in upstream and (
+            not isinstance(echo, dict) or echo.get("status") != "registered"
+        ):
+            return "demo_echo_unavailable"
+        count = upstream.get("upstream_tool_count")
+        if (
+            upstream.get("status") != "up"
+            or upstream.get("enabled") is not True
+            or type(count) not in (int, float)
+            or not 1 <= count <= 2**53 - 1
+            or count != int(count)
+        ):
+            return "primary_upstream_unavailable"
     return "ok"
 
 

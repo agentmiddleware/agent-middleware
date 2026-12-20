@@ -101,6 +101,13 @@ Each host has a separate result. Normal TLS validation applies. GitHub still
 checks advance certificate expiry. The probe rejects redirects, incomplete
 responses, bodies over 64 KiB, duplicate JSON keys and nonstandard constants.
 After the first round it waits 20 seconds and retries failed URLs once.
+For these hosted APIs, a healthy dependency summary alone is insufficient.
+The primary upstream must report `enabled: true`, status `up` and a positive
+whole tool count. A failed check returns `primary_upstream_unavailable`.
+When the API reports `demo_echo`, its status must be `registered` or the
+probe reports `demo_echo_unavailable`. Older releases omit the field.
+Passing this check does not prove that a demo call will succeed.
+
 The socket timeout is 10 seconds. The service caps the entire run at 180 seconds.
 
 ### Optional site checks

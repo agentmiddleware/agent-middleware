@@ -15,7 +15,14 @@ from urllib.error import HTTPError, URLError
 import uptime_probe as probe
 
 HEALTH = b'{"status":"healthy"}'
-DEPENDENCIES = b'{"status":"healthy","runtime_degradation":{"degraded":false}}'
+PRIMARY = {"status": "up", "enabled": True, "upstream_tool_count": 2}
+DEPENDENCIES = json.dumps(
+    {
+        "status": "healthy",
+        "runtime_degradation": {"degraded": False},
+        "dependencies": {"upstream_mcp": PRIMARY},
+    }
+).encode()
 
 
 READY = json.dumps(
@@ -64,6 +71,65 @@ class ProbeTest(unittest.TestCase):
                     ),
                     "ok",
                 )
+
+    def test_hosted_upstream_required(self):
+        def check(dependencies):
+            data = json.loads(DEPENDENCIES)
+            data["dependencies"] = dependencies
+            body = json.dumps(data).encode()
+            return probe.check(
+                Mock(return_value=response(body)), "/health/dependencies"
+            )
+
+        for invalid in (None, [], {}, {"upstream_mcp": None}, {"upstream_mcp": []}):
+            with self.subTest(dependencies=invalid):
+                self.assertEqual(check(invalid), "primary_upstream_unavailable")
+        for field, values in (
+            ("enabled", (False, 1, "true")),
+            ("status", ("down", "not_configured")),
+            ("upstream_tool_count", (True, "2", 0, -1, 0.5, 2**53)),
+        ):
+            for value in (*values, None):
+                with self.subTest(field=field, value=value):
+                    primary = PRIMARY.copy()
+                    if value is None:
+                        del primary[field]
+                    else:
+                        primary[field] = value
+                    self.assertEqual(
+                        check({"upstream_mcp": primary}), "primary_upstream_unavailable"
+                    )
+
+        self.assertEqual(check({"upstream_mcp": PRIMARY}), "ok")
+        for echo in (None, [], {}, {"status": "missing"}, {"status": "registered"}):
+            with self.subTest(echo=echo):
+                primary = {**PRIMARY, "demo_echo": echo}
+                expected = (
+                    "ok"
+                    if echo == {"status": "registered"}
+                    else "demo_echo_unavailable"
+                )
+                self.assertEqual(check({"upstream_mcp": primary}), expected)
+
+    @patch.object(probe.time, "sleep")
+    def test_disabled_upstream_retries_only_affected_host(self, sleep):
+        url = f"https://{probe.HOSTS[1]}/health/dependencies"
+
+        def fetch(target, timeout):
+            if target == url:
+                return response(DEPENDENCIES.replace(b"true", b"false"))
+            if target.endswith("/ready"):
+                return response(READY)
+            return response(
+                DEPENDENCIES if target.endswith("/dependencies") else HEALTH
+            )
+
+        with redirect_stdout(io.StringIO()) as log:
+            self.assertEqual(probe.probe(fetch), 1)
+        sleep.assert_called_once_with(20)
+        events = [json.loads(line) for line in log.getvalue().splitlines()]
+        self.assertEqual([e["url"] for e in events if e["attempt"] == 2], [url])
+        self.assertEqual(events[-1]["result"], "primary_upstream_unavailable")
 
     def test_readiness_contract(self):
         def check(body):

@@ -34,7 +34,13 @@ PATHS = {
     "sdk": (*SDK, "verifier"),
     "integrations": (*SDK, "integrations/framework_integrations"),
     "typescript": ("sdk/typescript", *SDK[1:]),
-    "site": ("site",),
+    "site": (
+        "site",
+        "spec/test-vectors/keys.json",
+        "spec/test-vectors/receipts.json",
+        "verifier/fixtures/archive/keys.json",
+        "verifier/fixtures/archive/receipts.json",
+    ),
     "lint": (*GATEWAY[:-1], "scripts/e2b"),
     "lab": ("gateway", "sdk/python"),
 }
@@ -96,6 +102,12 @@ def git(root: Path, *args: str) -> bytes:
 
 def pack(root: Path, sha: str, paths: tuple[str, ...], *, key: str = "") -> bytes:
     """Preserve relative paths. No index, working tree, git history, links or private files."""
+    if paths == PATHS["site"]:
+        # Older revisions predate the archive. Git rejects missing pathspecs.
+        site, *fixtures = paths
+        files = git(root, "ls-tree", "-r", "-z", "--name-only", sha, "--", *fixtures)
+        present = set(files.split(b"\0"))
+        paths = (site, *(path for path in fixtures if path.encode() in present))
     source = git(root, "archive", "--format=tar", sha, "--", *paths)
     if key and key.encode() in source:
         raise InputError("Unexpected key in source")

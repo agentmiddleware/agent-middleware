@@ -7,6 +7,7 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 if __package__:
     from . import jobs
@@ -15,6 +16,37 @@ else:
 
 
 class JobInputs(unittest.TestCase):
+    def test_site_packages_public_verifier_inputs_at_the_selected_revision(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, HOME=tmp):
+            root = Path(tmp)
+            jobs.git(root, "init", "-q")
+            jobs.git(root, "config", "--local", "user.name", "Test")
+            jobs.git(root, "config", "--local", "user.email", "test@example.invalid")
+
+            def commit(*paths):
+                for path in paths:
+                    (root / path).parent.mkdir(parents=True, exist_ok=True)
+                    (root / path).write_text("{}")
+                jobs.git(root, "add", ".")
+                jobs.git(root, "commit", "-qm", "fixture")
+                return jobs.git(root, "rev-parse", "HEAD").decode().strip()
+
+            def contents(sha):
+                payload = jobs.pack(root, sha, jobs.PATHS["site"])
+                with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as archive:
+                    return set(archive.getnames())
+
+            site = "site/test_verify_receipt.py"
+            vectors = {"spec/test-vectors/keys.json", "spec/test-vectors/receipts.json"}
+            archive = {
+                "verifier/fixtures/archive/keys.json",
+                "verifier/fixtures/archive/receipts.json",
+            }
+            legacy = commit(site, *vectors, "spec/test-vectors/unrelated.json")
+            current = commit(*archive, "verifier/fixtures/archive/unrelated.json")
+            self.assertEqual(contents(legacy), {site, *vectors})
+            self.assertEqual(contents(current), {site, *vectors, *archive})
+
     def test_only_selected_files_from_the_requested_commit_leave_the_host(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

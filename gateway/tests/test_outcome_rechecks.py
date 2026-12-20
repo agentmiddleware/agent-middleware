@@ -360,6 +360,70 @@ async def test_failed_contradiction_write_cannot_hide_behind_prior_success(
     assert await outcomes.reconcile_outcomes() == 0
 
 
+@pytest.mark.parametrize("interruption", ["shutdown", "double_write_failure"])
+@pytest.mark.parametrize("near_cutoff", [False, True])
+async def test_interrupted_recheck_requires_review_after_lease_expiry(
+    clean_database, case, monkeypatch, interruption, near_cutoff
+):
+    monkeypatch.setattr(get_settings(), "OUTCOME_RECHECK_SUCCESSES", True)
+    refunds = [_refund(case)]
+    reads = _install_stripe_observer(case, refunds)
+    assert await outcomes.reconcile_outcomes() == 1
+    receipt = case["row"].receipt
+    first = await outcomes.get_outcome(receipt.receipt_id)
+    assert first.outcome == "confirmed_success"
+    refunds.append({**refunds[0], "id": "re_" + uuid4().hex})
+    deadline = receipt.created_at + outcomes.OBSERVATION_WINDOW
+    due = (await _attempt(case)).reconcile_next_probe_at
+    _advance(monkeypatch, deadline - timedelta(seconds=1) if near_cutoff else due)
+    writes = []
+    ready = asyncio.Event()
+
+    async def interrupt_schedule(*args, status, **kwargs):
+        # The mismatch is in the transaction, but neither it nor the schedule
+        # is durable yet. Simulate a shutdown or loss of both database writes.
+        writes.append(status)
+        if interruption == "shutdown":
+            ready.set()
+            await asyncio.Event().wait()
+        raise RuntimeError("database unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(outcomes, "_schedule", interrupt_schedule)
+        if interruption == "shutdown":
+            async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+                sweep = tasks.create_task(outcomes.reconcile_outcomes())
+                await ready.wait()
+                sweep.cancel()
+            assert sweep.cancelled()
+            assert writes == ["confirmed_effect_mismatch"]
+        else:
+            assert await outcomes.reconcile_outcomes() == 0
+            assert writes == ["confirmed_effect_mismatch", "operator_review"]
+
+    abandoned = await _attempt(case)
+    assert abandoned.reconcile_lease_owner is not None
+    assert abandoned.reconcile_status == "rechecking"
+    assert await outcomes.reconcile_outcomes() == 0
+    count = len(reads)
+    # The duplicate may no longer be visible to another worker.
+    refunds.pop()
+    _advance(monkeypatch, abandoned.reconcile_lease_expires_at)
+    sweeps = await asyncio.gather(
+        outcomes.reconcile_outcomes(), outcomes.reconcile_outcomes()
+    )
+    assert sorted(sweeps) == [0, 1]
+    attempt = await _attempt(case)
+    assert attempt.reconcile_status == "operator_review"
+    assert attempt.reconcile_lease_owner is None
+    assert attempt.reconcile_lease_expires_at is None
+    assert attempt.reconcile_next_probe_at is None
+    assert (await pilot_status())["outcomes"]["review_required"] == 1
+    assert await outcomes.get_outcome(receipt.receipt_id) == first
+    assert await outcomes.reconcile_outcomes() == 0
+    assert len(reads) == count
+
+
 async def test_cutoff_fallback_cannot_close_a_successor_lease(
     clean_database, case, monkeypatch
 ):

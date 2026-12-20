@@ -649,12 +649,22 @@ async def _failed_recheck_status(
 async def _probe(receipt_id: str, attempt_id: str, created_at: datetime) -> bool:
     now = utc_now()
     lease = uuid.uuid4().hex
+    # A released recheck always clears its owner. An expired, still-owned
+    # recheck may have seen a contradiction that never committed. Inspect the
+    # old owner in the claim itself so two successors cannot lose that signal.
+    interrupted = (col(Attempt.reconcile_status) == "rechecking") & col(
+        Attempt.reconcile_lease_owner
+    ).is_not(None)
     async with get_session_factory()() as session, session.begin():
         claimed = (
             await session.execute(
                 update(Attempt)
                 .where(col(Attempt.attempt_id) == attempt_id, *_due(now))
                 .values(
+                    reconcile_status=case(
+                        (interrupted, "operator_review"),
+                        else_=col(Attempt.reconcile_status),
+                    ),
                     reconcile_lease_owner=lease,
                     reconcile_lease_expires_at=now + timedelta(minutes=1),
                 )
@@ -665,7 +675,18 @@ async def _probe(receipt_id: str, attempt_id: str, created_at: datetime) -> bool
         ).one_or_none()
         if claimed is None:
             return False
-        probe_count, prior_status = claimed
+        probe_count, claimed_status = claimed
+        if claimed_status == "operator_review":
+            await _schedule(
+                session,
+                attempt_id,
+                lease=lease,
+                probe_count=probe_count,
+                status=claimed_status,
+                now=now,
+                deadline=created_at + OBSERVATION_WINDOW,
+            )
+            return True
     fields = None
     try:
         fields = await _observe(receipt_id, attempt_id, lease)
@@ -684,7 +705,7 @@ async def _probe(receipt_id: str, attempt_id: str, created_at: datetime) -> bool
         }
         now = utc_now()
         deadline = created_at + OBSERVATION_WINDOW
-        rechecking = prior_status == "rechecking"
+        rechecking = claimed_status == "rechecking"
         async with get_session_factory()() as session, session.begin():
             if invalid:
                 status = "operator_review"

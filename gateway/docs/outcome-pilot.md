@@ -136,7 +136,16 @@ closing the schedule. It sends missing or invalid evidence to operator
 review. A contradiction observed before the deadline that cannot be
 recorded also requires review, even if the earlier success is still signed.
 
-Turning the switch off closes scheduled follow-ups on their next sweep
+If a worker stops before it can release a recheck lease, the next sweep
+after lease expiry sends the attempt to operator review. This also covers
+a database outage that prevents both the observation and its fallback
+from being saved. The next worker cannot tell whether its predecessor
+saw a contradiction, even if a new read would show a single refund.
+It preserves the last signed observation and stops polling. This can
+require review even when the interruption happened before the read.
+Initial probes without a confirmed effect can still resume after expiry.
+
+Turning the switch off closes cleanly scheduled follow-ups on their next sweep
 without another provider read. Drain follow-ups this way before reverting
 to workers that do not recognize `rechecking`. A cutoff limits the cost
 of polling. It cannot establish historical uniqueness or catch effects

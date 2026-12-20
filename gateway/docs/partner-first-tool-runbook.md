@@ -162,7 +162,10 @@ the reported primary ID, positive tool count and echo registration on
 the stamped production-like gateway. The demo client calls `POST /mcp`,
 so the same preflight requires `endpoints.mcp` to equal `/mcp` in
 `/.well-known/agent.json`. Check `ENABLE_STANDARD_MCP_ENDPOINT` if the
-route is missing. This manifest check does not invoke a tool.
+route is missing. The preflight also requires `GET /v1/demo/keys` to
+advertise `POST /v1/demo/keys`. If that check fails, verify the demo
+tenant flag and proxy routing. These checks do not issue a key or invoke
+a tool. Rehearse issuance and replay separately in staging.
 
 For a single tool, use its public
 ID and count `1`. A single primary with public ID `partner.echo` cannot pass.

@@ -290,6 +290,96 @@ def resolve_client_idempotency_key(
     return first_key
 
 
+class InvalidIntentIdError(ValueError):
+    """A caller explicitly supplied an intent_id the gateway cannot honor.
+
+    Distinct from an absent intent_id. Absence leaves today's behavior
+    unchanged. Presence with an unusable value is refused before debit or
+    dispatch so the caller knows the binding was not recorded.
+    """
+
+    def __init__(self, reason_code: str, message: str, *, source: str) -> None:
+        super().__init__(message)
+        self.reason_code = reason_code
+        self.source = source
+
+    def as_error_data(self) -> dict[str, Any]:
+        return {
+            "error": "invalid_intent_id",
+            "reason_code": self.reason_code,
+            "source": self.source,
+            "remediation": {
+                "type": "retry_with_valid_intent_id",
+                "detail": (
+                    "Send exactly one intent_id: a non-blank string of at "
+                    f"most {MAX_CLIENT_IDEMPOTENCY_KEY_LENGTH} characters with no "
+                    "control characters, or the same value in every source. "
+                    "Nothing was minted, charged, or dispatched."
+                ),
+            },
+        }
+
+
+def validate_caller_intent_id(value: object, *, source: str) -> str:
+    """Return ``value`` exactly as supplied or raise ``InvalidIntentIdError``.
+
+    Same hygiene as request keys: JSON string, at least one non-whitespace
+    character, at most ``MAX_CLIENT_IDEMPOTENCY_KEY_LENGTH`` characters, no C0
+    control characters or DEL. Never stripped, truncated, or normalized.
+    """
+    if not isinstance(value, str):
+        raise InvalidIntentIdError(
+            "intent_id_not_a_string",
+            f"invalid_intent_id: {source} must be a JSON string",
+            source=source,
+        )
+    if not value.strip():
+        raise InvalidIntentIdError(
+            "intent_id_blank",
+            f"invalid_intent_id: {source} must contain a non-whitespace character",
+            source=source,
+        )
+    if len(value) > MAX_CLIENT_IDEMPOTENCY_KEY_LENGTH:
+        raise InvalidIntentIdError(
+            "intent_id_too_long",
+            f"invalid_intent_id: {source} must be at most "
+            f"{MAX_CLIENT_IDEMPOTENCY_KEY_LENGTH} characters",
+            source=source,
+        )
+    if _CONTROL_CHARACTERS.search(value):
+        raise InvalidIntentIdError(
+            "intent_id_control_characters",
+            f"invalid_intent_id: {source} must not contain control characters",
+            source=source,
+        )
+    return value
+
+
+def resolve_caller_intent_id(
+    sources: Sequence[tuple[str, object]],
+) -> str | None:
+    """Reduce every explicitly supplied intent_id source to one value.
+
+    Returns ``None`` only when no source was supplied. Multiple sources must
+    agree exactly.
+    """
+    validated: list[tuple[str, str]] = []
+    for source, value in sources:
+        validated.append((source, validate_caller_intent_id(value, source=source)))
+    if not validated:
+        return None
+    first_source, first_value = validated[0]
+    for source, value in validated[1:]:
+        if value != first_value:
+            raise InvalidIntentIdError(
+                "intent_id_conflict",
+                f"invalid_intent_id: {first_source} and {source} disagree; "
+                "send one intent_id, or the same value in both",
+                source=f"{first_source}, {source}",
+            )
+    return first_value
+
+
 @dataclass(frozen=True)
 class IdempotencyReplay:
     response_reference: str | None

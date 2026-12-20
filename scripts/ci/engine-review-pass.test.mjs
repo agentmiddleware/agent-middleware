@@ -179,6 +179,18 @@ test('a single-author follow-up can supply missing trailers in the current PR bo
   }
 });
 
+test('a later trailer alone cannot repair a missing trailer on the first commit', async () => {
+  const commits = [commitWithTrailer(null), commitWithTrailer('codex')];
+  for (const branch of ['fix/topic', 'codex/topic']) {
+    const opts = { branch, commits, reviews: [review('grok')] };
+    const incomplete = await evaluate(opts);
+    assert.match(incomplete.failures[0], /Declare all contributing engines/);
+    assert.ok(!incomplete.calls.includes('reviews'));
+    expectVerdict(await evaluate({ ...opts, currentBody: 'Author-Engine: codex' }));
+    expectVerdict(await evaluate({ ...opts, labels: [{ name: 'author-engine:codex' }] }));
+  }
+});
+
 test('unknown/fix without an Author-Engine declaration fails before reading reviews', async () => {
   const result = await evaluate({ branch: 'unknown/fix', reviews: [review()] });
   expectVerdict(result, MISSING_AUTHOR_DECLARATION);
@@ -872,6 +884,13 @@ test('amw/ rejects a PASS from an untrusted association', async () => {
     commits: [commitWithTrailer('claude')],
     reviews: [review('grok', { author_association: 'NONE' })],
   }), NO_PASS);
+});
+
+test('the review job retains read access for commit and review metadata', () => {
+  const permissions = job.match(/^    permissions:\s*\n((?:      [^\n]+\n)+)/m);
+  assert.ok(permissions, 'the job must declare its GitHub token permissions');
+  assert.match(permissions[1], /^      pull-requests: read$/m);
+  assert.match(permissions[1], /^      contents: read$/m);
 });
 
 test('pull_request edited, labeled, and unlabeled re-run the gate', () => {

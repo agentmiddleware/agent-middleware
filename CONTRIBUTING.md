@@ -101,9 +101,9 @@ Use a branch with a prefix and a slash. A name such as `topic` fails the existin
 
 - Prefer an `Author-Engine: <engine>` trailer on each non-merge commit. Use one line per engine.
 - For a pull request with multiple non-merge commits and any missing trailers, list all contributing engines on standalone lines in the PR body or with separate `author-engine:<engine>` labels. This lets you complete the record without rewriting history. Automated `ci/` and `dependabot/` branches may omit declarations.
-- The prefix is implicit in each list. Complete lists must agree. A PR-wide declaration must include every engine in the trailers. On a branch without a recognized prefix, all nonempty sources must name the same authors. Add any missing trailers in a follow-up commit. Editing the body or labels runs the check again.
+- The prefix is implicit in each list. Complete lists must agree. A PR-wide declaration must include every engine in the trailers. On a branch without a recognized prefix, all nonempty sources must name the same authors. Editing the body or labels runs the check again.
 
-For a small follow-up by the same engine, a missing trailer on a second commit can be covered by a single matching line in the PR description. For example, add `Author-Engine: codex` on its own line for a Codex-only change. A different engine must still review the current commit.
+If a commit lacks a trailer, a later commit cannot repair it. For a multi-commit change, list all contributors in the PR description or labels. For example, if Codex wrote both commits and only the second has a trailer, put `Author-Engine: codex` on its own line in the PR description. A different engine must still review the current commit.
 
 If GitHub cannot provide review edit history, the check cannot accept that approval. After a temporary API error, rerun PR Guards on the same head. The check reads the review history again. An edited review still requires a new submission.
 

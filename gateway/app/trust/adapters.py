@@ -290,13 +290,15 @@ def _trace_attempt(
         fields = _receipt_fields(receipt)
         if not fields.get("receipt_id"):
             fields = {}
-        # Exception and cancel paths pass error_type with an authoritative
-        # outcome (cancelled, denied, pending, error). Prefer that over a
-        # receipt row's stored outcome so a cancel after a success receipt
-        # stays cancelled in Langfuse.
-        resolved_outcome = (
-            outcome if error_type is not None else (fields.get("outcome") or outcome)
-        )
+        # Prefer the receipt's stored outcome when present so Langfuse
+        # keeps failed_refunded / insufficient_funds / denied instead of
+        # a coarse adapter "error". Cancelled invokes are the exception:
+        # keep outcome="cancelled" even when a success receipt was already
+        # attached, so a disconnect is not labeled as success.
+        if error_type == "CancelledError":
+            resolved_outcome = outcome
+        else:
+            resolved_outcome = fields.get("outcome") or outcome
         langfuse_tracing.schedule_invoke_trace(
             tool_name=fields.get("tool") or "mcp.invoke",
             permit_id=fields.get("permit_id"),

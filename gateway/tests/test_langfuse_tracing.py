@@ -1138,6 +1138,49 @@ async def test_adapter_cancel_after_receipt_keeps_receipt_trace_link(
     assert trace["permit_id"] == receipt_fields["permit_id"]
 
 
+@pytest.mark.anyio
+async def test_trace_attempt_keeps_receipt_outcome_on_governed_error(
+    monkeypatch, product_receipt_id
+):
+    # A GovernedToolError (or similar) still carries the receipt the
+    # gateway stored. Prefer that outcome over the adapter's coarse
+    # "error" so Langfuse keeps failed_refunded / insufficient_funds.
+    recorded = _record_schedule(monkeypatch)
+    persisted = await get_receipt_service().get_receipt(product_receipt_id)
+    assert persisted is not None
+    fields = _receipt_fields(persisted)
+    _trace_attempt(
+        "a" * 32,
+        _STARTED,
+        time.perf_counter(),
+        receipt={
+            **fields,
+            "outcome": "failed_refunded",
+        },
+        outcome="error",
+        error_type="GovernedToolError",
+    )
+    assert len(recorded) == 1
+    assert recorded[0]["outcome"] == "failed_refunded"
+    assert recorded[0]["error_type"] == "GovernedToolError"
+    assert recorded[0]["receipt_id"] == product_receipt_id
+
+    recorded.clear()
+    _trace_attempt(
+        "b" * 32,
+        _STARTED,
+        time.perf_counter(),
+        receipt={
+            **fields,
+            "outcome": "success",
+        },
+        outcome="cancelled",
+        error_type="CancelledError",
+    )
+    assert recorded[0]["outcome"] == "cancelled"
+    assert recorded[0]["receipt_id"] == product_receipt_id
+
+
 def test_trace_attempt_and_receipt_fields_are_fail_open(monkeypatch, caplog):
     # A raising receipt property or a raising schedule must not replace a
     # completed invoke outcome or a governance exception with a tracing

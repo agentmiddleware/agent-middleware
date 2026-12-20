@@ -187,7 +187,7 @@
           <div class="hero-v2-intro">
             <div class="home-kicker">MCP gateway</div>
             <h1>Let agents<br /> retry safely<span>.</span></h1>
-            <p class="hero-v2-audience">Set permissions and budgets for AI agents. Retry with the same key and payload. The gateway won’t send or charge for the call twice.</p>
+            <p class="hero-v2-audience">Set permissions and budgets for AI agents. Recover a saved result with the same key and payload. The gateway won’t send or charge for the call twice.</p>
             <div class="hero-v2-actions">
               <a class="hero-v2-action hero-v2-action-primary" href="#retry-demo" id="see-retry">See a retry</a>
               <button class="hero-v2-action hero-v2-action-secondary" id="home-key-trigger" type="button" aria-haspopup="dialog" aria-controls="home-key-panel" data-analytics-event="demo_key_click" data-cta-id="home-key-trigger" hidden>Get a demo key</button>
@@ -202,9 +202,18 @@
         <div class="home-width lab-grid">
           <div class="lab-copy">
             <p class="home-kicker">Interactive demo</p>
-            <h2 id="lab-title">Payout sent.<br /> Reply lost.</h2>
-            <p>The tool records a payout, but the agent times out. Retry the request and see how many times the tool runs.</p>
-            <p class="lab-context" id="lab-mode">Recorded sandbox run. No money moves.</p>
+            <h2 id="lab-title">Reply lost.<br /> What now?</h2>
+            <p>An agent times out during a payout. Check what the gateway recorded before acting.</p>
+            <dl class="lab-guide">
+              <div>
+                <dt>Success recorded</dt>
+                <dd>Recover the receipt with the same key and payload.</dd>
+              </div>
+              <div>
+                <dt>Delivery uncertain</dt>
+                <dd>Stop and check the provider. A new key could send a second payout.</dd>
+              </div>
+            </dl>
             <button type="button" id="lab-fresh" hidden>Run a fresh local test</button>
             <span id="lab-notice" role="status"></span>
           </div>
@@ -233,9 +242,17 @@
               </button>
             </div>
             <p class="lab-part" id="lab-part" role="status" hidden></p>
-            <div class="lab-message" role="status" aria-atomic="true">
-              <h3 id="lab-event">Follow the request</h3>
-              <p id="lab-story">The gateway finalizes the call before the reply is lost. A retry with the original key and payload recovers its receipt.</p>
+            <div class="lab-decision">
+              <div class="lab-message" role="status" aria-live="off" aria-atomic="true">
+                <p id="lab-mode">Recorded sandbox. No money moves.</p>
+                <h3 id="lab-event">Follow the request</h3>
+                <p id="lab-story">AMW saved the successful result before the reply was lost. A retry with the original key and payload recovers its receipt.</p>
+              </div>
+              <div class="lab-buttons">
+                <a class="lab-primary" href="/proof/replay/receipt.json" id="lab-proof" aria-describedby="lab-mode lab-event lab-story">Inspect receipt <span aria-hidden="true">↗</span></a>
+                <button type="button" id="lab-action" aria-describedby="lab-mode lab-event lab-story" hidden>Send sandbox payout</button>
+                <button type="button" id="lab-uncertain" hidden>What if delivery is uncertain?</button>
+              </div>
             </div>
             <dl class="lab-counters" hidden>
               <div><dt>Tool calls</dt><dd id="lab-sends"></dd></div>
@@ -243,10 +260,6 @@
               <div><dt>Original receipt</dt><dd id="lab-first"></dd></div>
               <div><dt>Retry receipt</dt><dd id="lab-second"></dd></div>
             </dl>
-            <div class="lab-buttons">
-              <button type="button" class="lab-action" id="lab-action" hidden>Send sandbox payout</button>
-              <a href="/proof/replay/receipt.json" id="lab-proof">Inspect receipt <span aria-hidden="true">↗</span></a>
-            </div>
           </div>
           <div class="lab-evidence">
             <a href="/proof/retry-trace.json" id="lab-log">Recorded results <span aria-hidden="true">↗</span></a>
@@ -328,7 +341,7 @@
         <div class="scenario-list">
           <article>
             <h3>Customer refunds</h3>
-            <p>The refund times out. Retry with the original key and arguments to recover the finalized result, then check the provider’s record.</p>
+            <p>If AMW recorded success, recover the receipt with the same key and arguments. If delivery is uncertain, check the provider first.</p>
             <a class="text-link" href="/docs/put-a-refund-tool-behind-amw/">Connect a refund tool <span aria-hidden="true">↗</span></a>
           </article>
           <article>
@@ -351,7 +364,7 @@
           <h2 id="how-title">What happens on retry?</h2>
           <p>For a configured upstream tool, each accepted request key allows at most one gateway dispatch and one debit.</p>
           <p>Check a real signature in your browser, change one signed field, and see why the altered copy fails verification.</p>
-          <a class="text-link" href="/proof/" data-analytics-event="proof_click" data-cta-id="home-proof">Try the receipt inspector <span aria-hidden="true">↗</span></a>
+          <a class="text-link" href="/proof/replay/receipt.json" id="home-proof" data-analytics-event="proof_click" data-cta-id="home-proof">Inspect the payout receipt <span aria-hidden="true">↗</span></a>
         </div>
         <div class="retry-cases" id="limits">
           <details name="retry" open>

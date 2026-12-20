@@ -13,6 +13,7 @@
   const params = new URLSearchParams(location.search);
   const replay = params.get("sample") === "replay";
   const run = params.get("run");
+  const sampleName = replay ? (run ? "Local payout" : "Recorded payout") : "Historical echo";
   const local = location.origin === "http://127.0.0.1:8744";
   const issuer = replay ? "http://sandbox" : "https://api.thisisatest.tech";
   const receiptId = /^rcpt-[a-f0-9]{16}$/;
@@ -23,6 +24,15 @@
     inspector.dataset.result = result;
     status.textContent = label;
     message.textContent = text;
+  }
+
+  function rejectSample(label, reason) {
+    // Validation stopped before displaySample could replace the embedded echo.
+    if (replay) {
+      byId("start-another").hidden = !run;
+      reason += " The receipt and downloads shown here belong to the historical echo sample.";
+    }
+    verdict("unavailable", label, reason);
   }
 
   // Only these two sample formats are accepted here. Use verify_receipt.py
@@ -65,13 +75,13 @@
         [claims, bundle, snapshot].some((item) => item.alg !== algorithm) ||
         bundle.canonicalization !== canonical || snapshot.canonicalization !== canonical ||
         ("canonicalization" in claims && claims.canonicalization !== canonical)) {
-      verdict("unavailable", "metadata mismatch",
+      rejectSample("metadata mismatch",
         "The sample labels do not match the signed fields or expected issuer. No signature verdict is available.");
       return;
     }
     const keys = snapshot.keys.filter((key) => key?.kid === claims.kid);
     if (keys.length !== 1 || keys[0].status !== "active" || keys[0].alg !== algorithm) {
-      verdict("unavailable", "key unavailable",
+      rejectSample("key unavailable",
         "The snapshot needs one active Ed25519 key matching this receipt. No signature check ran.");
       return;
     }
@@ -114,6 +124,7 @@
     async function check(edit) {
       if (pending) return;
       pending = true;
+      const focused = document.activeElement;
       verify.setAttribute("aria-disabled", "true");
       tamper.setAttribute("aria-disabled", "true");
       verdict("pending", "checking", "Checking the signed bytes with the sample’s public key.");
@@ -124,7 +135,8 @@
         const valid = await crypto.subtle.verify(algorithm, key, sample.signature, encoder.encode(input));
         if (valid) {
           verdict("valid", "signature valid",
-            "The signature matches this public key. Confirm who owns the key through a trusted source.");
+            `${sampleName}. The signature matches this key. Confirm its owner separately. ` +
+            `This receipt alone cannot prove call count or ${replay ? "settlement" : "downstream effects"}.`);
         } else {
           verdict("invalid", "signature invalid", changed
             ? `The charge changed from ${sample.claims.credits_charged} to ${sample.alteredClaims.credits_charged}. The original signature no longer matches.`
@@ -138,18 +150,24 @@
         pending = false;
         verify.removeAttribute("aria-disabled");
         tamper.removeAttribute("aria-disabled");
+        // Keep the controls and result together unless the reader has moved on.
+        const button = (edit ? tamper : verify).getBoundingClientRect();
+        if (document.activeElement === focused && button.bottom > 0 && button.top < innerHeight) {
+          byId("proof-check").scrollIntoView({ block: "nearest", behavior: "instant" });
+        }
       }
     }
     verify.addEventListener("click", () => check(false));
     tamper.addEventListener("click", () => check(true));
     byId("proof-actions").hidden = false;
     verdict("ready", "ready to verify",
-      "Your browser has the receipt and public key. The signature check runs locally.");
+      `${sampleName}. Your browser checks the signature locally with the supplied public key.`);
   }
 
   function displaySample(bundle, snapshot, sample, base) {
     const { claims, signature } = sample;
     const date = claims.created_at.slice(0, 10);
+    byId("sample-label").textContent = sampleName;
     byId("sample-date").textContent = date + " UTC";
     byId("sample-date").dateTime = date;
     byId("previous-charge").textContent = claims.credits_charged;
@@ -168,7 +186,6 @@
     }
 
     if (replay) {
-      byId("sample-label").textContent = run ? "Local payout" : "Recorded payout";
       byId("sample-context").textContent =
         "This sandbox payout used a local tool. No money moved. The expected issuer label is http://sandbox." +
         (run ? " Download the files before this local run expires." : "");

@@ -239,6 +239,14 @@ A visitor can change a digit in a temporary copy and restore the original.
 The matching snapshot cannot independently establish who controls the key.
 Both samples have a downloadable offline verification path.
 
+The lost reply in the recording follows a successful tool response. At that
+decision, **What if delivery is uncertain?** opens guidance about
+`delivery_uncertain`. It sends no request, hides the successful run's counts
+and receipt, and returns to the same run. Only the recorded or local run
+supplies observations. The receipt links in the walkthrough and How it works
+follow the same payout. A valid signature alone cannot establish the number
+of calls or prove settlement.
+
 For a fresh local test, build the site and run this command from the repository
 root in an environment with the gateway and Python SDK verification dependencies installed.
 

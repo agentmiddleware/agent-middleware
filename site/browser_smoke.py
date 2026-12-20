@@ -344,9 +344,10 @@ def retry_trace():
 @pytest.mark.parametrize("page", [False], indirect=True)
 def test_payout_without_javascript_links_to_the_matching_receipt(page, retry_trace):
     page.goto(ORIGIN + "/#retry-demo")
-    expect(page.locator("#lab-proof")).to_have_attribute(
-        "href", "/proof/replay/receipt.json"
-    )
+    for link in ("#lab-proof", "#home-proof"):
+        expect(page.locator(link)).to_have_attribute(
+            "href", "/proof/replay/receipt.json"
+        )
     expect(page.locator("#lab-action")).to_be_hidden()
     expect(page.locator("#lab-log")).to_have_attribute(
         "href", "/proof/retry-trace.json"
@@ -421,6 +422,84 @@ def test_hero_starts_recording_and_reset_returns_focus(page, retry_trace):
     expect(page.locator("#lab-action")).to_be_focused()
 
 
+@pytest.mark.parametrize("width,height,enlarged", [(375, 667, False), (320, 568, True)])
+def test_retry_guidance_keeps_the_decision_and_matching_proof_in_view(
+    page, retry_trace, width, height, enlarged
+):
+    page.set_viewport_size({"width": width, "height": height})
+    if enlarged:
+        page.emulate_media(reduced_motion="reduce")
+        page.add_init_script(
+            'localStorage.setItem("amw-a11y", JSON.stringify({scale: 1.4}))'
+        )
+    page.goto(ORIGIN + "/")
+    page.evaluate("document.fonts.ready")
+    if enlarged:
+        expect(page.locator("html")).to_have_css("--a11y-scale", "1.4")
+
+    console = page.locator("#lab-console")
+    mode = page.locator("#lab-mode")
+    action = page.locator("#lab-action")
+    guide = page.locator("#lab-uncertain")
+    proof = page.locator("#lab-proof")
+    receipt = retry_trace["original"]["receipt_id"]
+
+    def expect_decision(stage, primary):
+        expect(console).to_have_attribute("data-step", stage)
+        expect(primary).to_be_focused()
+        for element in (
+            mode,
+            page.locator("#lab-event"),
+            page.locator("#lab-story"),
+            primary,
+        ):
+            expect(element).to_be_in_viewport(ratio=1)
+
+    # Keyboard navigation avoids an incidental scroll from clicking an offscreen control.
+    expect(action).to_be_visible()
+    page.locator("#see-retry").press("Enter")
+    expect_decision("original", action)
+    expect(mode).to_contain_text("Recorded")
+    primary_color = action.evaluate("node => getComputedStyle(node).color")
+    expect(guide).to_be_in_viewport(ratio=1)
+    page.keyboard.press("Tab")
+    expect(guide).to_be_focused()
+    page.keyboard.press("Enter")
+    expect_decision("uncertain", action)
+    expect(mode).to_contain_text("Guidance")
+    expect(page.locator("#lab-story")).to_contain_text("provider")
+    expect(page.locator("#lab-story")).to_contain_text("new key")
+    expect(page.locator(".lab-counters")).to_be_hidden()
+    expect(proof).to_be_hidden()
+    expect(page.locator("#lab-log")).to_be_hidden()
+    expect(guide).to_be_hidden()
+    expect(console.locator("[data-part]:disabled")).to_have_count(3)
+
+    page.keyboard.press("Enter")
+    expect_decision("original", action)
+    expect(mode).to_contain_text("Recorded")
+    expect(console.locator("[data-part]:enabled")).to_have_count(3)
+    expect(page.locator("#lab-log")).to_be_visible()
+    expect(page.locator("#lab-first")).to_have_text(receipt)
+    expect(page.locator("#lab-second")).to_have_text("Awaiting retry")
+    page.keyboard.press("Enter")
+    expect_decision("retry", proof)
+    expect(proof).to_have_css("color", primary_color)
+    expect(page.locator("#lab-second")).to_have_text(receipt)
+    inspector = ORIGIN + "/proof/?sample=replay#inspector"
+    expect(page.locator("#home-proof")).to_have_js_property("href", inspector)
+    page.keyboard.press("Enter")
+    expect(page).to_have_url(inspector)
+    expect(page.locator('[data-proof-field="receipt_id"]')).to_have_text(receipt)
+    page.evaluate("document.fonts.ready")
+    verify = page.locator("#proof-verify")
+    verify.press("Enter")
+    expect(page.locator("#proof-status")).to_have_text("signature valid")
+    expect(verify).to_be_focused()
+    expect(verify).to_be_in_viewport(ratio=1)
+    expect(page.locator(".inspection-verdict")).to_be_in_viewport(ratio=1)
+
+
 def test_mismatched_trace_keeps_only_the_published_proof_available(page, retry_trace):
     # Both recorded IDs agree with each other but refer to a different receipt.
     other = json.loads((SITE / "proof/receipt.json").read_text(encoding="utf-8"))
@@ -432,6 +511,10 @@ def test_mismatched_trace_keeps_only_the_published_proof_available(page, retry_t
     )
     page.goto(ORIGIN + "/")
     expect(page.locator("#lab-notice")).to_contain_text("could not be loaded")
+    page.locator("#see-retry").press("Enter")
+    expect(page.locator("#lab-proof")).to_be_focused()
+    expect(page.locator("#lab-proof")).to_be_in_viewport(ratio=1)
+    expect(page.locator("#lab-log")).to_be_hidden()
     expect(page.locator("#lab-action")).to_be_hidden()
     expect(page.locator(".lab-counters")).to_be_hidden()
     page.locator("#lab-proof").click()
@@ -444,7 +527,8 @@ def test_proof_link_flows_with_the_text_and_wave_stays_unloaded(page, width):
     page.set_viewport_size({"width": width, "height": 900})
     page.goto(ORIGIN + "/")
     page.evaluate("document.fonts.ready")
-    proof = page.locator('#how-it-works a[href="/proof/"]')
+    proof = page.locator("#how-it-works #home-proof")
+    expect(proof).to_have_attribute("href", "/proof/?sample=replay#inspector")
     expect(proof).to_be_visible()
     assert proof.evaluate("el => el.getClientRects().length <= 2")
     assert not page.evaluate(
@@ -452,6 +536,7 @@ def test_proof_link_flows_with_the_text_and_wave_stays_unloaded(page, width):
     )
     proof.click()
     expect(page.locator("[data-proof-status]").first).to_have_text("ready to verify")
+    expect(page.locator("#sample-label")).to_have_text("Recorded payout")
 
 
 def test_proof_without_javascript_shows_the_published_sample(browser, output):

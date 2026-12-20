@@ -33,6 +33,7 @@ body.site-light #main.proof-page .inspection h1 {
   letter-spacing: -.02em;
   text-wrap: pretty;
 }
+#proof-check { scroll-margin-bottom: 24px; }
 .inspection-actions {
   display: flex;
   align-items: stretch;
@@ -274,4 +275,7 @@ body.site-light #main.proof-page .receipt-head h2 { font-size: 1.22rem; margin: 
   body.site-light #main.proof-page .receipt-head h2 { font-size: 1.05rem; }
   .receipt-details dl dd { font-size: .8rem; }
   .receipt-rows dd { font-size: .83rem; }
+}
+@media (max-height: 620px) {
+  .inspection-verdict { margin-top: .8rem; padding-top: .75rem; }
 }

@@ -22,6 +22,8 @@ function element(props = {}) {
     setAttribute(name, value) { this[name] = value; },
     removeAttribute(name) { delete this[name]; },
     getAttribute(name) { return this[name]; },
+    getBoundingClientRect() { return { top: 200, bottom: 260 }; },
+    scrollIntoView(options) { this.scrolled = { ...options }; },
   };
 }
 
@@ -52,7 +54,7 @@ async function showProof({
     },
   };
   runInNewContext(script, {
-    document, crypto, TextEncoder, atob, btoa, URLSearchParams,
+    document, crypto, TextEncoder, atob, btoa, URLSearchParams, innerHeight: 568,
     location: new URL(origin + "/proof/" + query),
     async fetch(path) {
       requests.push(path);
@@ -76,11 +78,14 @@ for (const [name, bundle, keys, query, base, origin] of [
     "/_local/replay/" + replayBundle.receipt_id + "/", local],
 ]) {
   test(name + " verifies, detects a one-byte edit and restores without a network call", async () => {
-    const { ids, fields, requests, downloads, status, verify, tamper } =
+    const { ids, fields, requests, downloads, status, message, verify, tamper } =
       await showProof({ bundle, keys, query, origin });
     const files = [base + "receipt.json", base + "trust-keys.json"];
     const raw = () => JSON.parse(ids["receipt-raw"].textContent);
     assert.equal(status.textContent, "ready to verify");
+    assert.equal(ids["sample-label"].textContent.toLowerCase(), name);
+    assert.ok(message.textContent.toLowerCase().startsWith(name));
+    assert.equal(ids["proof-check"].scrolled, undefined);
     assert.equal(ids["proof-actions"].hidden, false);
     assert.equal(fields.kid.textContent, JSON.parse(bundle.signing_input).kid);
     assert.equal(fields.receipt_id.textContent, bundle.receipt_id);
@@ -91,10 +96,17 @@ for (const [name, bundle, keys, query, base, origin] of [
     assert.deepEqual(raw(), bundle);
     await verify.click();
     assert.equal(status.textContent, "signature valid");
+    const validMessage = message.textContent;
+    assert.ok(validMessage.toLowerCase().startsWith(name));
+    assert.match(validMessage, /signature matches this key\. Confirm its owner separately\./);
+    assert.match(validMessage, /receipt alone cannot prove call count/);
+    assert.match(validMessage, query ? /settlement/ : /downstream effects/);
+    assert.deepEqual(ids["proof-check"].scrolled, { block: "nearest", behavior: "instant" });
     const bars = ids["signature-bits"].d;
     assert.ok(bars.length);
     await tamper.click();
     assert.equal(status.textContent, "signature invalid");
+    assert.doesNotMatch(message.textContent, /signature matches this key/);
     assert.equal(tamper.textContent, "Restore original");
     assert.equal(ids["signature-bits"].d, bars);
     assert.equal(fields.credits_charged.textContent, "0");
@@ -104,10 +116,19 @@ for (const [name, bundle, keys, query, base, origin] of [
     assert.equal(status.textContent, "signature invalid");
     await tamper.click();
     assert.equal(status.textContent, "signature valid");
+    assert.equal(message.textContent, validMessage);
     assert.deepEqual(raw(), bundle);
     assert.deepEqual(requests, files);
   });
 }
+
+test("a completed check does not scroll a reader back to offscreen controls", async () => {
+  const { ids, verify, status } = await showProof();
+  verify.getBoundingClientRect = () => ({ top: -90, bottom: -30 });
+  await verify.click();
+  assert.equal(status.textContent, "signature valid");
+  assert.equal(ids["proof-check"].scrolled, undefined);
+});
 
 test("verification uses the exact signing input, including whitespace", async () => {
   const bundle = { ...publishedBundle, signing_input: publishedBundle.signing_input + " " };
@@ -140,6 +161,30 @@ test("a key must be an unambiguous active Ed25519 match", async () => {
     assert.equal(status.textContent, "key unavailable");
   }
 });
+
+for (const [name, origin, query] of [
+  ["recorded payout", published, "?sample=replay"],
+  ["local payout", local, "?sample=replay&run=" + replayBundle.receipt_id],
+]) {
+  test(name + " identifies the historical echo card and downloads when validation stops", async () => {
+    for (const [reason, keys] of [
+      ["metadata mismatch", { ...replayKeys, issuer: publishedKeys.issuer }],
+      ["key unavailable", { ...replayKeys, keys: [] }],
+    ]) {
+      const { fields, ids, status, message, downloads } =
+        await showProof({ origin, query, bundle: replayBundle, keys });
+      assert.equal(status.textContent, reason);
+      assert.match(message.textContent, /receipt and downloads.*historical echo sample/);
+      assert.equal(ids["proof-actions"].hidden, true);
+      assert.equal(ids["start-another"].hidden, origin !== local);
+      assert.equal(fields.receipt_id.textContent, sample.receipt_id);
+      assert.equal(fields.tool.textContent, sample.tool);
+      assert.deepEqual(downloads.slice(0, 2).map((link) => link.href),
+        ["/proof/receipt.json", "/proof/trust-keys.json"]);
+      assert.ok(ids["proof-check-command"].textContent.endsWith("--expect-issuer " + publishedBundle.issuer));
+    }
+  });
+}
 
 test("malformed samples, unavailable crypto and rejected key imports never return a signature verdict", async () => {
   for (const changes of [

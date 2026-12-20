@@ -40,6 +40,7 @@ client.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import time
@@ -58,6 +59,7 @@ logger = logging.getLogger(__name__)
 
 _TIMEOUT_SECONDS = 2.0
 _CLOSE_TIMEOUT_SECONDS = 1.0
+_MAX_RESPONSE_BYTES = 16 * 1024
 # Only fixed warning categories are used here. Never key this by caller
 # data, credentials, URLs, tool names or exception text.
 _last_warning: dict[str, float] = {}
@@ -119,25 +121,22 @@ def invoke_trace_scope() -> Iterator[str | None]:
     degrades to ``None``.
     """
     trace_id: str | None = None
-    token = None
     try:
         if load_config() is not None:
             # Use the OTLP form so the receipt's reverse link is identical
             # to the trace id Langfuse indexes.
             trace_id = uuid.uuid4().hex
-            token = _current_invoke_trace_id.set(trace_id)
-    except Exception:
+    except (asyncio.CancelledError, Exception):
         if _should_warn("scope"):
             logger.warning(
                 "langfuse trace scope setup failed; invoke will proceed untraced"
             )
-        trace_id = None
-        token = None
+    # A disabled nested invoke must hide its parent's ID until it exits.
+    token = _current_invoke_trace_id.set(trace_id)
     try:
         yield trace_id
     finally:
-        if token is not None:
-            _current_invoke_trace_id.reset(token)
+        _current_invoke_trace_id.reset(token)
 
 
 @dataclass(frozen=True)
@@ -367,6 +366,32 @@ def _get_client(config: LangfuseConfig) -> httpx.AsyncClient:
     return _client
 
 
+async def _post_trace(
+    client: httpx.AsyncClient, url: str, payload: dict[str, Any]
+) -> None:
+    """Read only a bounded OTLP acknowledgement within the emit deadline."""
+    headers = {"x-langfuse-ingestion-version": "4", "Accept-Encoding": "identity"}
+    body = bytearray()
+    async with client.stream("POST", url, json=payload, headers=headers) as response:
+        response.raise_for_status()
+        # Apply the byte limit before any decompression or JSON parsing.
+        encoding = response.headers.get("content-encoding", "").strip().lower()
+        if encoding not in ("", "identity"):
+            raise ValueError("Unexpected collector response encoding")
+        async for chunk in response.aiter_bytes():
+            if len(body) + len(chunk) > _MAX_RESPONSE_BYTES:
+                raise ValueError("Collector response too large")
+            body.extend(chunk)
+    if body:
+        # An OTLP 200 can still reject spans. Never log provider messages
+        # or retry an entire partially accepted batch.
+        result = await asyncio.to_thread(json.loads, body)
+        partial = result.get("partialSuccess") or {}
+        rejected = int(partial.get("rejectedSpans", 0))
+        if rejected > 0 and _should_warn("partial"):
+            logger.warning("langfuse rejected %d span(s)", rejected)
+
+
 async def emit_invoke_trace(
     config: LangfuseConfig,
     *,
@@ -417,25 +442,9 @@ async def emit_invoke_trace(
             )
             if transport is not None:
                 async with _build_emit_client(config, transport=transport) as client:
-                    response = await client.post(
-                        config.traces_url,
-                        json=payload,
-                        headers={"x-langfuse-ingestion-version": "4"},
-                    )
+                    await _post_trace(client, config.traces_url, payload)
             else:
-                response = await _get_client(config).post(
-                    config.traces_url,
-                    json=payload,
-                    headers={"x-langfuse-ingestion-version": "4"},
-                )
-            response.raise_for_status()
-            # OTLP can reject spans even on HTTP 200. Never log the
-            # provider message or retry the entire partially accepted batch.
-            if response.content:
-                partial = response.json().get("partialSuccess") or {}
-                rejected = int(partial.get("rejectedSpans", 0))
-                if rejected > 0 and _should_warn("partial"):
-                    logger.warning("langfuse rejected %d span(s)", rejected)
+                await _post_trace(_get_client(config), config.traces_url, payload)
     except Exception as exc:
         if _should_warn("emit"):
             status = (

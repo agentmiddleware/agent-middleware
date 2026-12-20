@@ -20,6 +20,7 @@ import json
 import logging
 import time
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from decimal import Decimal
 
@@ -488,9 +489,10 @@ async def test_emit_deadline_covers_payload_construction(monkeypatch, caplog):
         async def __aexit__(self, *exc_info):
             return False
 
-        async def post(self, url, **kwargs):
+        @asynccontextmanager
+        async def stream(self, method, url, **kwargs):
             posted.append(url)
-            return httpx.Response(200, json={}, request=httpx.Request("POST", url))
+            yield httpx.Response(200, json={}, request=httpx.Request(method, url))
 
     monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
     started = time.monotonic()
@@ -532,12 +534,13 @@ async def test_emit_reuses_shared_client_and_shutdown_closes_it(monkeypatch, cap
         async def __aexit__(self, *exc_info):
             return False
 
-        async def post(self, url, **kwargs):
+        @asynccontextmanager
+        async def stream(self, method, url, **kwargs):
             # The response must carry its request: without one,
             # raise_for_status() raises even for HTTP 200, and the emit
             # would silently exercise its error path instead of the
             # success path this test means to pin.
-            return httpx.Response(200, json={}, request=httpx.Request("POST", url))
+            yield httpx.Response(200, json={}, request=httpx.Request(method, url))
 
         async def aclose(self):
             self.is_closed = True
@@ -1085,6 +1088,53 @@ async def test_adapter_cancelled_invoke_schedules_cancelled_trace(
         registry.unregister_local("langfuse-cancel-hung")
 
 
+@pytest.mark.parametrize("base", [asyncio.CancelledError, RuntimeError])
+async def test_unreadable_exception_receipt_preserves_invoke_error(
+    client, clean_database, monkeypatch, base, caplog
+):
+    _configure_langfuse_env(monkeypatch)
+    recorded = _record_schedule(monkeypatch)
+
+    class PipelineFailure(base):
+        @property
+        def receipt(self):
+            raise ValueError("private receipt diagnostic")
+
+    failure = PipelineFailure()
+
+    async def fail(**kwargs):
+        raise failure
+
+    monkeypatch.setattr("app.routers.mcp._execute_registered_tool", fail)
+    provisioned = await provision_agent_wallet(client)
+    adapter = McpGovernedAdapter()
+    request = await adapter.normalize_request(
+        {
+            "params": {
+                "name": "langfuse-unreadable-receipt",
+                "arguments": {},
+                "mcpContext": {
+                    "wallet_id": provisioned["agent_wallet_id"],
+                    "idempotency_key": "unreadable-receipt",
+                },
+            }
+        },
+        auth=await get_auth_context(provisioned["agent_headers"]["X-API-Key"]),
+        money=get_agent_money(),
+    )
+    with pytest.raises(PipelineFailure) as caught:
+        await adapter.invoke(request)
+    assert caught.value is failure
+    assert current_invoke_trace_id() is None
+    assert len(recorded) == 1
+    assert recorded[0]["outcome"] == (
+        "cancelled" if base is asyncio.CancelledError else "error"
+    )
+    assert recorded[0]["receipt_id"] is recorded[0]["permit_id"] is None
+    assert recorded[0]["tool_name"] == "mcp.invoke"
+    assert "private receipt diagnostic" not in caplog.text
+
+
 @pytest.mark.anyio
 async def test_adapter_cancel_after_receipt_keeps_receipt_trace_link(
     client, clean_database, monkeypatch, product_receipt_id
@@ -1175,7 +1225,7 @@ async def test_trace_attempt_keeps_receipt_outcome_on_governed_error(
             "outcome": "success",
         },
         outcome="cancelled",
-        error_type="CancelledError",
+        error_type="CustomCancellation",
     )
     assert recorded[0]["outcome"] == "cancelled"
     assert recorded[0]["receipt_id"] == product_receipt_id
@@ -1342,6 +1392,30 @@ def test_scope_is_inert_when_unconfigured(monkeypatch):
     with invoke_trace_scope() as trace_id:
         assert trace_id is None
         assert current_invoke_trace_id() is None
+
+
+@pytest.mark.parametrize("setup_error", [False, True])
+def test_disabled_nested_scope_hides_and_restores_parent(monkeypatch, setup_error):
+    _configure_langfuse_env(monkeypatch)
+
+    def unavailable():
+        if setup_error:
+            raise RuntimeError("configuration unavailable")
+        return None
+
+    def nested_invoke():
+        with invoke_trace_scope() as inner:
+            assert inner is None
+            assert current_invoke_trace_id() is None
+            raise ValueError("invoke failed")
+
+    with invoke_trace_scope() as outer:
+        assert outer is not None
+        monkeypatch.setattr(langfuse_tracing, "load_config", unavailable)
+        with pytest.raises(ValueError, match="invoke failed"):
+            nested_invoke()
+        assert current_invoke_trace_id() == outer
+    assert current_invoke_trace_id() is None
 
 
 def test_scope_logs_a_warning_when_setup_fails(monkeypatch, caplog):
@@ -1580,8 +1654,9 @@ async def test_emit_transport_client_disables_trust_env(monkeypatch):
         async def __aexit__(self, *exc_info):
             return False
 
-        async def post(self, url, **kwargs):
-            return httpx.Response(200, json={}, request=httpx.Request("POST", url))
+        @asynccontextmanager
+        async def stream(self, method, url, **kwargs):
+            yield httpx.Response(200, json={}, request=httpx.Request(method, url))
 
         async def aclose(self):
             self.is_closed = True
@@ -1610,10 +1685,11 @@ async def test_shutdown_drains_before_clearing_shared_client(monkeypatch, warm):
     class TrackingClient:
         is_closed = False
 
-        async def post(self, url, **kwargs):
+        @asynccontextmanager
+        async def stream(self, method, url, **kwargs):
             assert not self.is_closed
             posted.append(self)
-            return httpx.Response(200, json={}, request=httpx.Request("POST", url))
+            yield httpx.Response(200, json={}, request=httpx.Request(method, url))
 
         async def aclose(self):
             self.is_closed = True
@@ -1695,6 +1771,41 @@ def test_unsafe_hosts_are_rejected_without_logging_their_values(caplog):
     assert "private-value" not in caplog.text
     assert caplog.text.count("LANGFUSE_HOST rejected") == 1
     assert "sk-test" not in repr(_CONFIG)
+
+
+@pytest.mark.parametrize("mode", ["oversized", "encoded", "http_error"])
+async def test_collector_stops_reading_and_closes_response(mode, caplog):
+    events = []
+    encodings = []
+
+    class CollectorBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            events.append("start")
+            yield b" " * 8192
+            yield b" " * 8193
+            events.append("read too far")
+            yield b"private collector diagnostic"
+
+        async def aclose(self):
+            events.append("closed")
+
+    def respond(request):
+        encodings.append(request.headers.get("accept-encoding"))
+        return httpx.Response(
+            503 if mode == "http_error" else 200,
+            headers={"content-encoding": "gzip"} if mode == "encoded" else {},
+            stream=CollectorBody(),
+        )
+
+    await emit_invoke_trace(
+        _CONFIG,
+        **_payload_kwargs(receipt_id=None),
+        transport=httpx.MockTransport(respond),
+    )
+    assert encodings == ["identity"]
+    assert events == (["start", "closed"] if mode == "oversized" else ["closed"])
+    assert "langfuse trace emit failed" in caplog.text
+    assert "private collector diagnostic" not in caplog.text
 
 
 @pytest.mark.parametrize("rejected", ["2", 2, 0])

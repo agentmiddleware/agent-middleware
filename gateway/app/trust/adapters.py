@@ -227,7 +227,7 @@ def _receipt_fields(receipt: Any) -> dict[str, Any]:
             name: getattr(receipt, name, None)
             for name in ("tool", "permit_id", "receipt_id", "outcome")
         }
-    except Exception as exc:
+    except (asyncio.CancelledError, Exception) as exc:
         logger.warning(
             "receipt field extraction failed (%s), omitting trace identifiers",
             type(exc).__name__,
@@ -295,7 +295,7 @@ def _trace_attempt(
         # a coarse adapter "error". Cancelled invokes are the exception:
         # keep outcome="cancelled" even when a success receipt was already
         # attached, so a disconnect is not labeled as success.
-        if error_type == "CancelledError":
+        if outcome == "cancelled":
             resolved_outcome = outcome
         else:
             resolved_outcome = fields.get("outcome") or outcome
@@ -310,7 +310,7 @@ def _trace_attempt(
             error_type=error_type,
             trace_id=trace_id,
         )
-    except Exception as exc:
+    except (asyncio.CancelledError, Exception) as exc:
         logger.warning(
             "langfuse trace attempt failed (%s); invoke continues untraced",
             type(exc).__name__,
@@ -419,31 +419,43 @@ class McpGovernedAdapter(GovernedInvocationAdapter):
                     elif isinstance(exc, ToolPermissionDenied):
                         outcome = "denied"
                     else:
-                        outcome = _pending_or_retryable_outcome(exc) or "error"
+                        outcome = "error"
+                    # Only inspect optional metadata inside a synchronous guard.
+                    # A failing property must never replace the pipeline exception
+                    # or cancellation re-raised below.
+                    try:
+                        if outcome == "error":
+                            outcome = _pending_or_retryable_outcome(exc) or outcome
+                        trace_receipt = getattr(exc, "receipt", None)
+                    except (asyncio.CancelledError, Exception) as metadata_error:
+                        trace_receipt = None
+                        logger.warning(
+                            "exception trace metadata unavailable (%s)",
+                            type(metadata_error).__name__,
+                        )
                     _trace_attempt(
                         trace_id,
                         started_at,
                         started_perf,
-                        receipt=getattr(exc, "receipt", None),
+                        receipt=trace_receipt,
                         outcome=outcome,
                         error_type=type(exc).__name__,
                     )
                 raise
+            is_error = bool(raw.get("isError")) if isinstance(raw, dict) else False
             if trace_id is not None:
                 _trace_attempt(
                     trace_id,
                     started_at,
                     started_perf,
                     receipt=receipt,
-                    outcome="failed"
-                    if isinstance(raw, dict) and raw.get("isError")
-                    else "succeeded",
+                    outcome="failed" if is_error else "succeeded",
                 )
 
         return GovernedResult(
             protocol=self.protocol,
             raw=raw,
-            is_error=bool(raw.get("isError")) if isinstance(raw, dict) else False,
+            is_error=is_error,
             receipt=receipt,
             outcome=(receipt or {}).get("outcome"),
             ledger_entry_id=(receipt or {}).get("ledger_entry_id"),

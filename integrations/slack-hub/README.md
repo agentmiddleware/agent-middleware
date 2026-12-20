@@ -26,9 +26,22 @@ Use the repository root as the build context. Docker BuildKit reads
 `Dockerfile.dockerignore` for this image. The container starts migrations
 before the server. Set `DATABASE_URL` to the hub's own PostgreSQL database.
 The hub runs its own Alembic chain and uses its own version table.
+Pause dispatchers during an upgrade to `0004_slack_transcript_retry` so an
+older worker cannot send a delayed message early. Existing posts have no
+initial delay. Use the hub database only for these migrations.
+
 A separate worker can run `python -m slack_hub.dispatcher`. The API process
 also runs the dispatcher loop when `HUB_RUN_DISPATCHER=1` (the default).
 See [dispatch recovery](docs/dispatch-recovery.md) before releasing held work.
+
+## Worker handoff
+
+The bundled production Grok adapter returns a synchronous chat completion.
+It cannot send a job to a separate worker. Worker replies through Slack,
+the turns API and fallback delivery require a task in `awaiting_worker`.
+Only an injected provider that confirms a durable handoff or the development
+fixture can enter this state. Model text and HTTP 202 alone cannot establish
+a handoff.
 
 ## Dispatch limits
 

@@ -14,7 +14,7 @@ shared secret for HMAC authentication. Neither mechanism proves agent origin.
   posting to Slack is a side effect recorded as `transcript_posts` with retry.
 - I4 Every dispatch runs `policy.check()` first and records the decision in `audit_events` (allow or deny).
 - I5 Every state transition is written in the same DB transaction as its audit row.
-- I6 Inbound Slack events are deduped on `event_id` (DB unique) before any work.
+- I6 Inbound Slack events are deduped on the pair `(team_id, event_id)` before any work.
 
 ## 1. Package layout (Python >=3.11, mirror gateway/ conventions: FastAPI, pydantic v2, SQLAlchemy 2 async,
 Alembic, structlog, ruff line-length 100, mypy-friendly type hints, pytest + pytest-asyncio)
@@ -22,7 +22,7 @@ Alembic, structlog, ruff line-length 100, mypy-friendly type hints, pytest + pyt
 ```
 integrations/slack-hub/
   SPEC.md  README.md  pyproject.toml  Dockerfile  Dockerfile.dockerignore  .env.example  alembic.ini
-  migrations/env.py  migrations/versions/{0001_hub_initial,0002_durable_persistence,0003_slack_hub_limiter_state}.py
+  migrations/env.py  migrations/versions/{0001_hub_initial,0002_durable_persistence,0003_slack_hub_limiter_state,0004_slack_transcript_retry}.py
   src/slack_hub/
     __init__.py
     settings.py          # HubSettings (pydantic-settings), env contract §8, production guard
@@ -106,11 +106,11 @@ approvals
 - UNIQUE(task_id) WHERE status='pending'
 
 inbound_events  (dedupe, I6)
-- event_id text PK ; team_id text ; received_at ; kind text ; outcome text ('accepted','ignored','denied')
+- PRIMARY KEY (team_id, event_id) ; received_at ; kind text ; outcome text ('accepted','ignored','denied')
 
 transcript_posts
 - post_id text PK ; task_id FK ; turn_id NULL ; status ('pending','posted','failed') ; attempts int ;
-  slack_ts NULL ; last_error NULL ; created_at, updated_at
+  slack_ts NULL ; last_error NULL ; retry_at timestamptz NULL ; created_at, updated_at
 
 audit_events  (append-only; no UPDATE/DELETE in code; test asserts repo has no update path)
 - audit_id text PK ; task_id text NULL ; at timestamptz ; actor_type ('slack_user','bot','coordinator',
@@ -139,7 +139,7 @@ Transitions (anything else raises HubError `invalid_transition`, 409):
 | queued | dispatched | dispatcher leases job AND policy allow AND limiter allow |
 | queued | denied | dispatch-time policy deny (reason recorded) |
 | queued | queued | limiter says retry_after (rate). Job rescheduled, no state change, audit limit.decision |
-| dispatched | awaiting_worker | provider accepted (async) |
+| dispatched | awaiting_worker | provider confirmed a durable asynchronous handoff |
 | dispatched | completed | provider returned final output (sync) |
 | dispatched | queued | provider transient error, attempts < max_attempts |
 | dispatched | failed | provider permanent error or attempts exhausted |
@@ -174,6 +174,10 @@ creates a turn and transcript item. A confirmed pre-send failure permits a
 retry with backoff. A crash or uncertain result requires reconciliation.
 See [dispatch recovery](docs/dispatch-recovery.md).
 
+The production Grok adapter completes a synchronous request. Only an injected
+provider that confirms a handoff, or a development fixture, can move a task
+to `awaiting_worker`. Worker turns require that state.
+
 Worker turns: a registered worker bot's message in its own task thread → `turns` row (role worker) via
 `POST /v1/tasks/{id}/turns` or Slack event; it may set `final=true`. It can never create a dispatch or a
 task; an attempt returns/records `worker_dispatch_forbidden` (403).
@@ -189,8 +193,10 @@ a dependency, so a 5-line local helper is acceptable and must cite that function
 401 `slack_signature_invalid`; missing headers → 401 `slack_signature_missing`. Verification happens on
 raw bytes BEFORE JSON parsing.
 - `type=url_verification` → 200 `{"challenge": ...}` (after signature check).
-- `type=event_callback`: dedupe on `event_id` (insert inbound_events; duplicate → 200
-  `{"ok":true,"duplicate":true}` and audit event.duplicate). Also honor `X-Slack-Retry-Num` (just logged).
+- For allowed `event_callback` deliveries, deduplicate on `(team_id, event_id)`.
+  Each duplicate returns HTTP 200 with `{"ok":true,"duplicate":true}` and
+  records `event.duplicate` with those two identifiers in the acknowledgment
+  transaction. The optional `X-Slack-Retry-Num` header is logged only.
 - Allowlist (allowlist.py): team_id in HUB_ALLOWED_TEAMS, channel in HUB_ALLOWED_CHANNELS, user in
   HUB_ALLOWED_REQUESTERS (or `*` for team), bot ids in HUB_WORKER_BOTS. Not allowed → 200 `{"ok":true,
   "ignored":"not_allowlisted"}` (Slack must get 2xx) + audit deny.
@@ -315,7 +321,7 @@ tests/hub/fixtures/: slack_event_app_mention.json, slack_event_thread_reply.json
 slack_event_worker_bot_reply.json, slack_url_verification.json, settings_test.env.
 1 signature: valid; bad sig; missing headers; ts too old/new (±301s); body tampered after signing;
   verification uses raw bytes (reordered JSON fails).
-2 dedupe: same event_id twice → one task, second returns duplicate, audit event.duplicate.
+2 dedupe: same (team_id, event_id) twice → one task, second returns duplicate, audit event.duplicate.
 3 allowlist: unknown team/channel/user/bot → ignored + audit deny; self bot ignored.
 4 state machine: every allowed transition passes; a table-driven test that every non-listed pair raises
   invalid_transition; optimistic lock conflict → state_conflict; each transition writes one audit row.

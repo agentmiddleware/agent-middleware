@@ -1,18 +1,20 @@
 """AMW permit adapter.
 
-The gateway evaluates permits. This module only asks ``AgentMiddlewareClient``
-to create one permit per task when the task is queued. The SDK class is
-``amw.AgentMiddlewareClient`` (there is no ``AsyncClient`` alias).
-The test adapter and gateway-issued permit fixture stay outside this package.
+Production issuance consumes only a committed immutable permit intent.
+Legacy queued-task issuance remains available for nonproduction test fixtures;
+the production SDK adapter refuses that path.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import UTC
-from typing import Protocol
+from datetime import UTC, datetime
+from decimal import Decimal
+from typing import Any, Protocol
 
 import structlog
 from sqlalchemy import select, update
@@ -25,9 +27,43 @@ from slack_hub.settings import HubSettings
 log = structlog.get_logger(__name__)
 
 
+def aware(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+def gateway_fingerprint(settings: HubSettings) -> str:
+    # Do not persist a URL that might contain credentials or a query token.
+    return hashlib.sha256(settings.amw_gateway_url.encode()).hexdigest()
+
+
+# The gateway's permit service generates "permit-" plus 16 lowercase hex digits.
+# Restrict reconciliation evidence to this format; never retain a remote body
+# or arbitrary string that could include credentials.
+_GATEWAY_PERMIT_ID = re.compile(r"permit-[0-9a-f]{16}")
+
+
+def gateway_permit_id(value: object) -> str | None:
+    if isinstance(value, str) and _GATEWAY_PERMIT_ID.fullmatch(value):
+        return value
+    return None
+
+
+class PermitResponseMismatch(ValueError):
+    """A malformed or mismatched response may carry an unverified permit reference."""
+
+    def __init__(self, candidate_id: object) -> None:
+        self.candidate_id = gateway_permit_id(candidate_id)
+        super().__init__("gateway permit response does not match intent")
+
+
 class PermitPort(Protocol):
     async def create_for_task(self, task: Task) -> str | None:
-        """Return a permit id, or None when AMW is not configured."""
+        """Nonproduction fixture-only compatibility path."""
+
+    async def issue_intent(self, request_json: dict[str, Any]) -> str:
+        """Issue an immutable persisted request, returning a genuine permit ID."""
 
 
 class NullPermitClient:
@@ -37,6 +73,9 @@ class NullPermitClient:
         del task
         return None
 
+    async def issue_intent(self, request_json: dict[str, Any]) -> str:
+        raise RuntimeError("a production permit requires a gateway adapter")
+
 
 class SdkPermitClient:
     """Wraps ``amw.AgentMiddlewareClient.create_permit`` once per task."""
@@ -45,6 +84,8 @@ class SdkPermitClient:
         self._settings = settings
 
     async def create_for_task(self, task: Task) -> str | None:
+        if self._settings.hub_env == "production":
+            raise RuntimeError("gateway permit issuance requires a committed intent")
         from amw import AgentMiddlewareClient, PermitRequest
 
         issuer = self._settings.amw_issuer_wallet_id
@@ -73,6 +114,78 @@ class SdkPermitClient:
             await client.close()
         return permit.permit_id
 
+    async def issue_intent(self, request_json: dict[str, Any]) -> str:
+        from amw import AgentMiddlewareClient, APIError, PermitRequest
+
+        fields = request_json["permit"]
+        issuer = self._settings.amw_issuer_wallet_id
+        subject = self._settings.amw_subject_wallet_id or issuer
+        if (
+            request_json["gateway_sha256"] != gateway_fingerprint(self._settings)
+            or fields["issuer_wallet_id"] != issuer
+            or fields["subject_wallet_id"] != subject
+            or fields["nonce"]
+            != hashlib.sha256(request_json["idempotency_key"].encode()).hexdigest()
+        ):
+            raise ValueError("permit intent gateway binding changed")
+        request = PermitRequest(
+            issuer_wallet_id=fields["issuer_wallet_id"],
+            subject_wallet_id=fields["subject_wallet_id"],
+            max_credits=Decimal(fields["max_credits"]),
+            expires_at=datetime.fromisoformat(fields["expires_at"]),
+            scopes=list(fields["scopes"]),
+            allowed_tools=list(fields["allowed_tools"]),
+            nonce=fields["nonce"],
+        )
+        client = AgentMiddlewareClient(
+            api_key=self._settings.amw_api_key,
+            base_url=self._settings.amw_gateway_url,
+        )
+        try:
+            try:
+                permit = await client.create_permit(
+                    request, idempotency_key=request_json["idempotency_key"]
+                )
+            except APIError as exc:
+                # The SDK distinguishes a successful HTTP response it could
+                # not parse from a gateway HTTP error; only preserve a
+                # shape-valid reference in the former, never the raw body.
+                if (
+                    exc.status_code is None
+                    and exc.detail.startswith("invalid_permit_response:")
+                    and isinstance(exc.payload, dict)
+                ):
+                    raise PermitResponseMismatch(exc.payload.get("permit_id")) from None
+                raise
+        finally:
+            try:
+                await client.close()
+            except Exception:
+                # An HTTP client cleanup error must not obscure a received
+                # result or mismatch. Do not swallow task cancellation:
+                # it still leaves the previously committed claim held.
+                log.warning("permit_client_close_failed")
+        # Accept a matching signed permit from the configured authenticated
+        # gateway, not merely an arbitrary nonempty identifier. The gateway
+        # remains responsible for signature verification on governed calls.
+        if (
+            not gateway_permit_id(permit.permit_id)
+            or not permit.signature
+            or not permit.key_id
+            or permit.status != "active"
+            or permit.revoked_at is not None
+            or permit.issuer_wallet_id != request.issuer_wallet_id
+            or permit.subject_wallet_id != request.subject_wallet_id
+            or sorted(permit.scopes) != sorted(request.scopes)
+            or sorted(permit.allowed_tools) != sorted(request.allowed_tools)
+            or permit.nonce != request.nonce
+            or permit.max_credits != request.max_credits
+            or permit.spent_credits != 0
+            or aware(permit.expires_at) != aware(request.expires_at)
+        ):
+            raise PermitResponseMismatch(permit.permit_id)
+        return permit.permit_id
+
 
 def build_permit_client(settings: HubSettings) -> PermitPort:
     if settings.hub_env != "production":
@@ -86,7 +199,7 @@ def build_permit_client(settings: HubSettings) -> PermitPort:
 
 
 def stage_permit(session: AsyncSession, task: Task, permits: PermitPort) -> None:
-    """The queued task is the durable intent. This hint only accelerates issuance."""
+    """Nonproduction compatibility hint for the queued-task fixture adapter."""
     pending = session.info.get("hub_queued_permits")
     if pending is not None and not task.permit_id:
         pending[task.task_id] = permits
@@ -96,7 +209,7 @@ def stage_permit(session: AsyncSession, task: Task, permits: PermitPort) -> None
 async def permit_transaction(
     session: AsyncSession, factory: async_sessionmaker[AsyncSession], clock: Clock
 ) -> AsyncIterator[None]:
-    """Commit the task, approval, inbox and dispatch before contacting AMW."""
+    """Commit first; only a nonproduction path stages queued-task hints."""
     pending: dict[str, PermitPort] = {}
     async with session.begin():
         session.info["hub_queued_permits"] = pending
@@ -119,6 +232,8 @@ async def issue_queued_permit(
     """
     if isinstance(permits, NullPermitClient):
         return True
+    if isinstance(permits, SdkPermitClient) and permits._settings.hub_env == "production":
+        raise RuntimeError("production permit issuance requires a committed intent")
     installed = (
         select(Installation.slack_team_id)
         .where(

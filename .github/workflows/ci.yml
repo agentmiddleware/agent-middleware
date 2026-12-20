@@ -858,10 +858,85 @@ jobs:
           ACP_CHECKOUT_MEDIAN_BUDGET_S: "0.045"
         run: uv run --with-requirements requirements.txt python -m pytest -q tests/test_acp_bridge.py::test_acp_checkout_end_to_end_latency_budget
 
+  postgres-slack-hub:
+    # Slack hub fixtures isolate each test in its own schema on this job's
+    # disposable database. Unlike the default Python matrix, fail on any skip.
+    name: Postgres proofs / Slack hub
+    needs: detect
+    if: >-
+      ${{ always() && needs.detect.result == 'success' &&
+          contains(fromJSON(needs.detect.outputs.python || '[]'), 'integrations/slack-hub') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      AMW_TEST_DB_DISPOSABLE: "1"
+      HUB_AUDIT_TEST_DATABASE_URL: postgresql+asyncpg://sellers@127.0.0.1:55439/amw_slack_hub_ci
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: sellers
+          POSTGRES_DB: amw_slack_hub_ci
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 55439:5432
+        options: >-
+          --health-cmd "pg_isready -U sellers -d amw_slack_hub_ci"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    defaults:
+      run:
+        working-directory: integrations/slack-hub
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+          enable-cache: false
+      - name: Install declared dependencies and local SDK
+        run: |
+          uv venv
+          uv pip install -e ".[dev]" -e "../../sdk/python" "pytest==${PYTEST_VERSION}"
+      - name: Rehearse online PostgreSQL migration
+        env:
+          DATABASE_URL: postgresql+asyncpg://sellers@127.0.0.1:55439/amw_slack_hub_ci
+        run: |
+          uv run --no-sync python -m alembic upgrade 0004_slack_transcript_retry
+          uv run --no-sync python -m alembic upgrade 0005_slack_permit_intents
+          uv run --no-sync python -m alembic downgrade 0004_slack_transcript_retry
+          uv run --no-sync python -m alembic upgrade head
+      - name: Run SQLite and real PostgreSQL Slack hub tests
+        run: uv run --no-sync python -m pytest -q -rs --junitxml "$RUNNER_TEMP/slack-hub-pg.xml"
+      - name: Verify PostgreSQL cases actually ran
+        run: |
+          python3 - <<'PYTEST_REPORT'
+          import os
+          from pathlib import Path
+          from xml.etree import ElementTree
+
+          report = Path(os.environ["RUNNER_TEMP"]) / "slack-hub-pg.xml"
+          cases = ElementTree.parse(report).getroot().findall(".//testcase")
+          postgres = [
+              case for case in cases
+              if "postgresql" in case.get("name", "")
+              or case.get("classname", "").endswith("test_audit_postgres")
+              or case.get("name", "").startswith("test_postgres_idempotent_create_waits_for_winner[")
+              or case.get("name", "") == "test_two_postgres_workers_share_retry_ownership"
+          ]
+          if len(postgres) < 66:
+              raise SystemExit(f"Expected at least 66 PostgreSQL Slack hub cases, collected {len(postgres)}")
+          if any(case.find(tag) is not None for case in cases for tag in ("skipped", "failure", "error")):
+              raise SystemExit("Unexpected skipped or unsuccessful case in PostgreSQL Slack hub proof run")
+          print(f"Verified {len(postgres)} PostgreSQL cases among {len(cases)} total")
+          PYTEST_REPORT
+
   ci-result:
     # Single stable check name for branch protection, regardless of how the matrices expand.
     name: CI result
-    needs: [lint, detect, python, installed-examples, judge-e2e, framework-integrations, site, typescript, postgres-concurrency, postgres-proofs, gateway-image-smoke, engine-review-pass-tests, spec-vectors, trust_release_gate]
+    needs: [lint, detect, python, installed-examples, judge-e2e, framework-integrations, site, typescript, postgres-concurrency, postgres-proofs, postgres-slack-hub, gateway-image-smoke, engine-review-pass-tests, spec-vectors, trust_release_gate]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 2

@@ -11,6 +11,7 @@
   const wallet = byId("home-wallet-value");
   const budget = byId("home-key-budget");
   const retry = byId("home-key-retry");
+  const demo = byId("home-key-demo");
   const email = byId("home-key-email");
   const heroQuickstart = byId("home-hero-python");
   const copyHeroQuickstart = byId("home-hero-python-copy");
@@ -63,7 +64,7 @@
       error.hidden = false;
       email.hidden = outcome.code !== 403 && outcome.code !== 404;
       demoClient.showFailure(outcome, status, retry);
-      if (panel.open && !retry.disabled) retry.focus();
+      if (panel.open) (retry.disabled ? demo : retry).focus();
       return;
     }
 
@@ -114,6 +115,7 @@
   }
   retry.addEventListener("click", requestKey);
   close.addEventListener("click", closePanel);
+  demo.addEventListener("click", closePanel);
   byId("home-key-next").addEventListener("click", closePanel);
   panel.addEventListener("cancel", (event) => {
     event.preventDefault();

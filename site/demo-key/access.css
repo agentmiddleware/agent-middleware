@@ -118,7 +118,22 @@ body.site-light #main.access-page .access-title {
   padding-top: 1.25rem;
 }
 .access-sheet label, .access-sheet .demo-key-details { font-size: .95rem; }
-.access-sheet :is(.copy-row, .demo-key-copy-row) { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .6rem; }
+.access-sheet .copy-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .6rem; }
+#demo-key-result { container-type: inline-size; }
+.access-sheet .demo-key-copy-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: .5rem;
+  margin-bottom: 1rem;
+}
+.demo-key-copy-row .button { padding-inline: .75rem; }
+@container (max-width: 23rem) {
+  .demo-key-copy-row input { grid-column: 1 / -1; }
+  .access-sheet .demo-key-copy-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container (max-width: 13rem) {
+  .access-sheet .demo-key-copy-row { grid-template-columns: minmax(0, 1fr); }
+}
 .access-sheet :is(.email-input, .copy-row input, .demo-key-copy-row input) {
   background: var(--home-bg);
   color: var(--home-text);
@@ -231,5 +246,5 @@ html[data-a11y-contrast="high"] #main.access-page #try-key-panel {
   .access-replay { display: grid; grid-template-columns: auto 1fr; }
   .access-replay span { grid-column: 2; }
   .access-sheet { padding: 1rem; }
-  .access-sheet :is(.copy-row, .demo-key-copy-row) { grid-template-columns: minmax(0, 1fr); }
+  .access-sheet .copy-row { grid-template-columns: minmax(0, 1fr); }
 }

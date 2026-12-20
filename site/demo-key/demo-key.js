@@ -2,7 +2,6 @@
   if (typeof demoClient === "undefined" || demoClient.preview) return;
   const byId = (id) => document.getElementById(id);
   const issueButton = byId("get-demo-key");
-  const copyButton = byId("copy-demo-key");
   const status = byId("demo-key-status");
   const result = byId("demo-key-result");
   const keyInput = byId("demo-api-key");
@@ -30,7 +29,7 @@
 
     const data = issued.data;
     keyInput.value = data.api_key;
-    walletId.textContent = data.wallet_id;
+    walletId.value = data.wallet_id;
     budgetCredits.textContent = String(data.budget_credits);
     const tools = data.allowed_tools;
     const direct = tools == null || (Array.isArray(tools) && tools.includes("partner.echo"));
@@ -43,25 +42,43 @@
       copyStatus.textContent = "These commands use the gateway’s registered name for partner.echo.";
     }
     result.hidden = false;
-    status.textContent = "Demo key ready. Copy and store it now.";
+    status.textContent = "Demo key ready. Save your API key and wallet ID.";
   });
 
-  copyButton.addEventListener("click", async () => {
-    try {
-      await navigator.clipboard.writeText(keyInput.value);
-      status.textContent = "Demo key copied.";
-    } catch {
-      keyInput.focus({ preventScroll: true });
-      keyInput.select();
-      status.textContent = "Copy was unavailable. The key is selected so you can copy it manually.";
+  function bindCredential(input, reveal, copy, name) {
+    function show(visible) {
+      input.type = visible ? "text" : "password";
+      reveal.textContent = visible ? "Hide" : "Reveal";
+      reveal.setAttribute("aria-label", reveal.textContent + " " + name);
     }
-    status.scrollIntoView?.({ block: "nearest" });
-  });
+    reveal.addEventListener("click", () => show(input.type === "password"));
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) show(false);
+    });
+    copy.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(input.value);
+        show(false);
+        status.textContent = name === "API key" ? "API key copied." : "Wallet ID copied.";
+      } catch {
+        if (input.type === "password") {
+          reveal.focus();
+          status.textContent = "Copy was unavailable. Reveal your " + name + " to copy it manually.";
+        } else {
+          input.focus();
+          input.select();
+          status.textContent = "Copy was unavailable. Your " + name + " is selected for manual copying.";
+        }
+      }
+    });
+  }
+  bindCredential(keyInput, byId("reveal-demo-key"), byId("copy-demo-key"), "API key");
+  bindCredential(walletId, byId("reveal-demo-wallet"), byId("copy-demo-wallet"), "wallet ID");
 
   copyCommands.addEventListener("click", async () => {
     if (copyCommands.disabled) return;
     try {
-      const text = demoClient.fillCommands(commands.textContent, keyInput.value, walletId.textContent);
+      const text = demoClient.fillCommands(commands.textContent, keyInput.value, walletId.value);
       await navigator.clipboard.writeText(text);
       copyStatus.textContent = "Commands copied with your demo key and wallet ID.";
       copyStatus.scrollIntoView?.({ block: "nearest" });

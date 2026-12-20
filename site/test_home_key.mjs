@@ -22,7 +22,7 @@ function makePage(fetchResponse, {
     "home-key-title", "home-key-result", "home-key-error",
     "home-key-value", "home-wallet-value", "home-key-reveal", "home-wallet-reveal",
     "home-key-copy", "home-wallet-copy", "home-key-copy-both", "home-key-budget",
-    "home-key-retry", "home-key-email", "home-hero-python-copy",
+    "home-key-retry", "home-key-demo", "home-key-email", "home-hero-python-copy",
     "home-hero-curl-copy", "home-hero-python", "home-hero-curl", "home-hero-copy-status",
   ];
   const elements = new Map(ids.map((id) => [id, {
@@ -53,7 +53,7 @@ function makePage(fetchResponse, {
   const session = new Map(Object.entries(stored));
   const forbidden = () => { throw new Error("key must not be stored or logged"); };
   const context = createContext({
-    AbortController, setTimeout, clearTimeout,
+    AbortController, Date, setTimeout, clearTimeout,
     document: {
       referrer,
       getElementById(id) { return elements.get(id); },
@@ -356,6 +356,29 @@ test("unavailable and forbidden responses offer email and manual retry", async (
     await page.click("home-key-retry");
     assert.equal(page.requests.length, 2);
   }
+});
+
+test("a long cooldown gives a local retry time and a key-free way to try the demo", async (t) => {
+  const reset = new Date("2026-12-21T00:00:00Z");
+  const delay = 43901;
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: reset.getTime() - delay * 1000 });
+  const page = makePage(() => ({ status: 429, headers: { get: () => String(delay) } }));
+  const get = (id) => page.elements.get(id);
+  await page.click("home-key-trigger");
+  const localTime = reset.toLocaleString(undefined, {
+    month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short",
+  });
+  assert.ok(get("home-key-status").textContent.includes(localTime));
+  assert.equal(get("home-key-error").hidden, false);
+  assert.match(homeHtml, /id="home-key-demo" href="#retry-demo">See a retry without a key<\/a>/);
+  assert.equal(get("home-key-demo").focusCount, 1);
+  await page.click("home-key-demo");
+  assert.equal(get("home-key-panel").open, false);
+  t.mock.timers.tick(delay * 1000 - 1);
+  assert.equal(get("home-key-retry").disabled, true);
+  t.mock.timers.tick(1);
+  assert.equal(get("home-key-retry").disabled, false);
+  assert.equal(page.requests.length, 1);
 });
 
 test("a closed rate limited drawer accepts a new request only after the interval", async (t) => {

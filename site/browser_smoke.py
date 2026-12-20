@@ -201,6 +201,54 @@ def test_demo_key_instructions_reflow_at_large_text_size(page):
     assert commands.evaluate("el => el.scrollWidth > el.clientWidth")
 
 
+@pytest.mark.parametrize("width", [320, 1440])
+def test_demo_credentials_start_masked_and_support_keyboard_copy(page, width):
+    page.set_viewport_size({"width": width, "height": 780})
+    page.add_init_script(
+        """localStorage.setItem("amw-a11y", JSON.stringify({scale: 1.4, spacing: true}));
+        Object.defineProperty(navigator, "clipboard", {
+          value: {writeText: async value => { window.copied = value; }}
+        });"""
+    )
+    requests = []
+
+    def issue(route):
+        requests.append(route.request.method)
+        route.fulfill(
+            status=201,
+            headers={"Access-Control-Allow-Origin": ORIGIN},
+            json={
+                "api_key": "test-key",
+                "wallet_id": "test-wallet",
+                "budget_credits": 1,
+            },
+        )
+
+    page.route(ISSUE, issue)
+    page.goto(ORIGIN + "/demo-key/")
+    page.locator("#get-demo-key").click()
+    expect(page.locator("#demo-key-result")).to_be_visible()
+    page.evaluate("document.fonts.ready")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    for label, name, value in [
+        ("API key", "API key", "test-key"),
+        ("Wallet ID", "wallet ID", "test-wallet"),
+    ]:
+        field = page.get_by_label(label, exact=True)
+        expect(field).to_have_attribute("type", "password")
+        reveal = page.get_by_role("button", name="Reveal " + name)
+        reveal.press("Enter")
+        expect(field).to_have_attribute("type", "text")
+        expect(field).to_have_value(value)
+        page.get_by_role("button", name="Hide " + name).press("Space")
+        expect(field).to_have_attribute("type", "password")
+        page.get_by_role("button", name="Copy " + name).click()
+        expect(field).to_have_attribute("type", "password")
+        assert page.evaluate("window.copied") == value
+        expect(page.locator("#demo-commands")).not_to_contain_text(value)
+    assert requests == ["POST"]
+
+
 def test_demo_copy_controls_use_the_high_contrast_palette(page):
     page.add_init_script(
         'localStorage.setItem("amw-a11y", JSON.stringify({contrast: true}))'
@@ -211,7 +259,13 @@ def test_demo_copy_controls_use_the_high_contrast_palette(page):
     # Test the actual controls in their enabled state without minting a key.
     page.locator("#demo-key-result").evaluate("el => el.hidden = false")
     page.locator("#copy-demo-commands").evaluate("el => el.disabled = false")
-    for target in ["#copy-demo-key", "#copy-demo-commands"]:
+    for target in [
+        "#reveal-demo-key",
+        "#reveal-demo-wallet",
+        "#copy-demo-key",
+        "#copy-demo-wallet",
+        "#copy-demo-commands",
+    ]:
         button = page.locator(target)
         page.mouse.move(0, 0)
         button.focus()

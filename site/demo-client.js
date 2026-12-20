@@ -40,9 +40,12 @@ const demoClient = (() => {
   }
 
   function waitMessage(seconds) {
-    const unit = seconds % 3600 === 0 ? "hour" : seconds % 60 === 0 ? "minute" : "second";
-    const count = seconds / (unit === "hour" ? 3600 : unit === "minute" ? 60 : 1);
-    return `Try again in ${count} ${unit}${count === 1 ? "" : "s"}.`;
+    if (seconds < 60) return `Try again in ${seconds} second${seconds === 1 ? "" : "s"}.`;
+    const reset = new Date(Date.now() + seconds * 1000);
+    const localTime = reset.toLocaleString(undefined, {
+      month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short",
+    });
+    return `Try again around ${localTime}.`;
   }
 
   async function issue() {

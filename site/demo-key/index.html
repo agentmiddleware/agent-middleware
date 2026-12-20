@@ -106,14 +106,20 @@
               <div id="demo-key-result" hidden>
                 <label for="demo-api-key">API key</label>
                 <div class="demo-key-copy-row">
-                  <input id="demo-api-key" type="text" readonly autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="demo-key-note" />
-                  <button class="button button-secondary" id="copy-demo-key" type="button">Copy</button>
+                  <input id="demo-api-key" type="password" readonly autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="demo-key-note" />
+                  <button class="button button-secondary" id="reveal-demo-key" type="button" aria-label="Reveal API key" aria-controls="demo-api-key">Reveal</button>
+                  <button class="button button-secondary" id="copy-demo-key" type="button" aria-label="Copy API key">Copy</button>
+                </div>
+                <label for="demo-wallet-id">Wallet ID</label>
+                <div class="demo-key-copy-row">
+                  <input id="demo-wallet-id" type="password" readonly autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="demo-key-note" />
+                  <button class="button button-secondary" id="reveal-demo-wallet" type="button" aria-label="Reveal wallet ID" aria-controls="demo-wallet-id">Reveal</button>
+                  <button class="button button-secondary" id="copy-demo-wallet" type="button" aria-label="Copy wallet ID">Copy</button>
                 </div>
                 <dl class="demo-key-details">
-                  <div><dt>Wallet ID</dt><dd id="demo-wallet-id"></dd></div>
                   <div><dt>Budget credits</dt><dd id="demo-budget-credits"></dd></div>
                 </dl>
-                <p id="demo-key-note">The API key appears only once. Save it securely with your wallet ID.</p>
+                <p id="demo-key-note">Save both values securely before leaving this page. You can copy them without revealing them.</p>
               </div>
             </div>
             <div class="access-terminal">

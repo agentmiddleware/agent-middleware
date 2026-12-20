@@ -27,8 +27,10 @@ SECRET_PATTERNS = [
     re.compile(r"Bearer\s+[A-Za-z0-9._-]+", re.IGNORECASE),
     # Match key/token/secret/password even when preceded by letters or underscores
     # (api_key=, access_token:, client_secret=, AWS_SECRET_ACCESS_KEY=).
+    # Also cover quoted JSON/shell values: "api_key":"...", password='...'.
     re.compile(
-        r"(?i)[A-Za-z0-9_]*(?:key|token|secret|password)\s*[:=]\s*([^\s\"',;]+)"
+        r"(?i)([\"']?[A-Za-z0-9_]*(?:key|token|secret|password)[\"']?\s*[:=]\s*)"
+        r"(?:\"[^\"]*\"|'[^']*'|[^\s\"',;]+)"
     ),
 ]
 
@@ -37,10 +39,8 @@ def redact(text: str) -> str:
     redacted = text
     for pattern in SECRET_PATTERNS:
         if pattern.groups:
-            redacted = pattern.sub(
-                lambda match: match.group(0).replace(match.group(1), "[REDACTED]"),
-                redacted,
-            )
+            # Group 1 is the key/prefix; replace only the value portion.
+            redacted = pattern.sub(lambda match: match.group(1) + "[REDACTED]", redacted)
         else:
             redacted = pattern.sub("[REDACTED]", redacted)
     return redacted

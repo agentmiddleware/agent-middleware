@@ -254,6 +254,56 @@ class PreToolGuardTests(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, 2, msg=result.stderr)
 
+    def test_shell_cat_agents_md_is_allowed(self) -> None:
+        result = _guard(
+            {
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Bash",
+                "tool_input": {"command": "cat AGENTS.md"},
+            }
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+
+    def test_shell_command_substitution_mutation_blocked(self) -> None:
+        result = _guard(
+            {
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Bash",
+                "tool_input": {"command": "echo $(rm AGENTS.md)"},
+            }
+        )
+        self.assertEqual(result.returncode, 2, msg=result.stderr)
+
+    def test_shell_xargs_mutation_blocked(self) -> None:
+        result = _guard(
+            {
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Bash",
+                "tool_input": {"command": "ls .agents | xargs rm"},
+            }
+        )
+        self.assertEqual(result.returncode, 2, msg=result.stderr)
+
+    def test_shell_read_prefix_then_git_checkout_blocked(self) -> None:
+        result = _guard(
+            {
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Bash",
+                "tool_input": {"command": "cat AGENTS.md && git checkout -- AGENTS.md"},
+            }
+        )
+        self.assertEqual(result.returncode, 2, msg=result.stderr)
+
+    def test_hyphenated_sk_secret_in_prompt_blocked(self) -> None:
+        secret = "sk-" + "proj-" + ("a" * 20)
+        result = _guard(
+            {
+                "hook_event_name": "UserPromptSubmit",
+                "prompt": f"use {secret}",
+            }
+        )
+        self.assertEqual(result.returncode, 2, msg=result.stderr)
+
 
 class LifecycleJournalJsonTests(unittest.TestCase):
     def test_special_characters_in_env_emit_valid_jsonl(self) -> None:
@@ -373,6 +423,8 @@ class NotifyAndFailTests(unittest.TestCase):
             cs_val = "cs_live_" + "secretvalue"
             aws_val = "wJalrXUtnFEMI" + "/K7MDENG"
             aws_name = "AWS_SECRET_" + "ACCESS_KEY"
+            quoted_api = "quoted" + "secretapivalue"
+            quoted_pw = "quoted" + "passwordvalue"
             stdin = "\n".join(
                 [
                     pem,
@@ -382,6 +434,8 @@ class NotifyAndFailTests(unittest.TestCase):
                     f"access_token: {tok_val}",
                     f"client_secret={cs_val}",
                     f"{aws_name}={aws_val}",
+                    json.dumps({"api_key": quoted_api}),
+                    f"password='{quoted_pw}'",
                 ]
             )
             result = subprocess.run(
@@ -397,7 +451,16 @@ class NotifyAndFailTests(unittest.TestCase):
             raw = next(
                 iter((cwd / ".muse-state" / "friction").glob("*.jsonl"))
             ).read_text(encoding="utf-8")
-            for leak in (pem_body, gho, api_val, tok_val, cs_val, aws_val):
+            for leak in (
+                pem_body,
+                gho,
+                api_val,
+                tok_val,
+                cs_val,
+                aws_val,
+                quoted_api,
+                quoted_pw,
+            ):
                 self.assertNotIn(leak, raw)
             self.assertIn("[REDACTED]", raw)
 

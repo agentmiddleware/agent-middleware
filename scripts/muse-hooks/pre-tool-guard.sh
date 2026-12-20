@@ -76,7 +76,8 @@ PROTECTED_PATH_RE = re.compile(
 )
 
 SECRET_RE = re.compile(
-    r"(sk-[A-Za-z0-9]{20,}"
+    # Allow hyphens inside sk- values (sk-proj-..., sk-ant-...).
+    r"(sk-[A-Za-z0-9_-]{20,}"
     r"|ghp_[A-Za-z0-9]{20,}"
     r"|AKIA[0-9A-Z]{16}"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----)"
@@ -88,7 +89,22 @@ SHELL_MUTATION_RE = re.compile(
     r"|>>|"
     r"(?:^|[;&|]\s*|\n\s*)(?:cat|printf|echo)\s+.*>"
     r"|sed\s+-i"
-    r"|\bfind\b[\s\S]*?(?:-delete\b|-exec(?:dir)?\b|-ok(?:dir)?\b)",
+    r"|\bfind\b[\s\S]*?(?:-delete\b|-exec(?:dir)?\b|-ok(?:dir)?\b)"
+    # Hidden mutations: command/process substitution, xargs, interpreters.
+    r"|`|\$\(|\$\{|<\("
+    r"|\bxargs\b"
+    r"|\b(?:python3?|perl|ruby|node|php|osascript)\b",
+    re.IGNORECASE,
+)
+
+# Each shell segment must match this when a protected path is named.
+SHELL_READ_SEGMENT_RE = re.compile(
+    r"^(?:"
+    r"cd\s+\S+"
+    r"|(?:cat|head|tail|less|more|bat|rg|grep|ls|stat|file|wc|nl)\b"
+    r"|find\b(?![\s\S]*(?:-delete\b|-exec(?:dir)?\b|-ok(?:dir)?\b))"
+    r"|git\s+(?:status|log|diff|show|cat-file|ls-files|grep)\b"
+    r")",
     re.IGNORECASE,
 )
 
@@ -147,22 +163,21 @@ def is_protected(text: str) -> bool:
 
 
 def shell_is_read_only(command: str) -> bool:
+    """Allow only pure read segments when a protected path is named.
+
+    A leading read command is not enough: later segments, command
+    substitution, xargs, and interpreters can still mutate.
+    """
     if SHELL_MUTATION_RE.search(command):
         return False
-    return bool(
-        re.match(
-            r"^\s*(?:cd\s+\S+\s*(?:&&|;)\s*)?"
-            r"(?:cat|head|tail|less|more|bat|rg|grep|ls|stat|file|wc|nl)\b",
-            command,
-            re.IGNORECASE,
-        )
-        or re.match(
-            r"^\s*(?:cd\s+\S+\s*(?:&&|;)\s*)?"
-            r"find\b(?![\s\S]*(?:-delete\b|-exec(?:dir)?\b|-ok(?:dir)?\b))",
-            command,
-            re.IGNORECASE,
-        )
-    )
+    parts = [
+        part.strip()
+        for part in re.split(r"(?:&&|\|\||[;&|\n])", command)
+        if part.strip()
+    ]
+    if not parts:
+        return False
+    return all(SHELL_READ_SEGMENT_RE.match(part) for part in parts)
 
 
 raw = os.environ.get("PAYLOAD") or ""

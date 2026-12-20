@@ -10,6 +10,7 @@ import asyncio
 import hashlib
 import json
 import random
+from dataclasses import replace
 from datetime import UTC
 from decimal import Decimal
 
@@ -20,7 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from slack_hub.approvals import expire_due
 from slack_hub.audit import append_audit
 from slack_hub.clock import Clock, SystemClock
-from slack_hub.db import Task, TranscriptPost, Turn
+from slack_hub.db import Installation, Task, TranscriptPost, Turn
 from slack_hub.hub_errors import HubError
 from slack_hub.ids import is_receipt_id, new_id
 from slack_hub.limits import FixtureLimiter, Limiter, LimitKind, LimitRequest, PerfLimiterAdapter
@@ -189,6 +190,26 @@ class Dispatcher:
             ),
             self.settings,
         )
+        if decision.allowed:
+            # A lease may predate revocation or reassignment. Hold the matching
+            # installation through the claim commit, never across provider I/O.
+            workspace = await session.scalar(
+                select(Installation.slack_team_id)
+                .where(
+                    Installation.slack_team_id == task.slack_team_id,
+                    Installation.amw_tenant_id == task.amw_tenant_id,
+                    Installation.revoked_at.is_(None),
+                )
+                .with_for_update(read=True)
+            )
+            if workspace is None:
+                decision = replace(
+                    decision,
+                    allowed=False,
+                    requires_approval=False,
+                    reason_code="installation_not_found",
+                    checks={**decision.checks, "installation": "fail"},
+                )
         await record_policy(
             session,
             decision,

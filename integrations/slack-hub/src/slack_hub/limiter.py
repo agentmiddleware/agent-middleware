@@ -8,6 +8,7 @@ statement predicate as the turn increment.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -17,8 +18,10 @@ from typing import Any, Protocol
 from weakref import ref
 
 from sqlalchemy import Numeric, bindparam, text
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.exc import DBAPIError, MultipleResultsFound
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 from sqlalchemy.orm import Session
+from sqlalchemy.sql.elements import TextClause
 
 from slack_hub.config import SlackHubLimiterConfig, load_limiter_config
 from slack_hub.errors import (
@@ -163,6 +166,91 @@ def _turn_stmt(dialect: str):
     )
 
 
+class _Counters:
+    """Reserve each counter on the transaction owned by the active session."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self.session = session
+        self._sqlite: AsyncConnection | None = None
+
+    async def attach_sqlite(self) -> None:
+        # Custom sessions, execution hooks and pending ORM changes must retain
+        # SQLAlchemy's normal execution and flush behavior.
+        session = self.session
+        if session.__class__ is not AsyncSession or session.sync_session.__class__ is not Session:
+            return
+        if (
+            session.new
+            or session.dirty
+            or session.deleted
+            or session.sync_session.dispatch.do_orm_execute
+        ):
+            return
+        connection = await session.connection()
+        hooks = connection.sync_connection.dispatch
+        dialect = connection.dialect.dispatch
+        if (
+            connection.engine.sync_engine.logger.isEnabledFor(logging.INFO)
+            or hooks.before_cursor_execute
+            or hooks.after_cursor_execute
+            or hooks.before_execute
+            or hooks.after_execute
+            or dialect.do_execute
+            or dialect.handle_error
+        ):
+            return
+        # A cursor-compatible driver wrapper may omit aiosqlite's convenience
+        # method. Select the normal path before issuing any counter statement.
+        raw = await connection.get_raw_connection()
+        if callable(getattr(raw.driver_connection, "execute_fetchall", None)):
+            self._sqlite = connection
+
+    async def reserve(self, statement: TextClause, params: dict[str, Any]):
+        if self._sqlite is None:
+            return (await self.session.execute(statement, params)).one_or_none()
+
+        # The same UPSERTs use named binds and return at most one row. Drain
+        # RETURNING on aiosqlite's worker in the same trip as execution.
+        connection = self._sqlite
+        raw = await connection.get_raw_connection()
+        dialect = connection.dialect
+        if "cost" in params:
+            process = _NUMERIC.bind_processor(dialect)
+            if process is not None:
+                params = {
+                    k: process(v) if k in ("cost", "max_credits") else v for k, v in params.items()
+                }
+        try:
+            rows = await raw.driver_connection.execute_fetchall(statement.text, params)
+        except (ValueError, dialect.dbapi.Error) as exc:
+            # aiosqlite raises ValueError if its worker has already closed.
+            # Translate those two driver errors as SQLAlchemy's adapter does,
+            # and never return a disconnected handle to the pool.
+            if isinstance(exc, ValueError):
+                if str(exc).lower() not in ("no active connection", "connection closed"):
+                    raise
+                error = dialect.dbapi.OperationalError(str(exc))
+                # Older SQLAlchemy versions only recognize "no active connection".
+                disconnected = True
+            else:
+                error = exc
+                disconnected = dialect.is_disconnect(error, raw, None)
+            if disconnected:
+                await connection.invalidate(error)
+            raise DBAPIError.instance(
+                statement.text,
+                params,
+                error,
+                dialect.dbapi.Error,
+                connection_invalidated=disconnected,
+                hide_parameters=connection.engine.sync_engine.hide_parameters,
+                dialect=dialect,
+            ) from exc
+        if len(rows) > 1:
+            raise MultipleResultsFound("expected at most one counter row")
+        return rows[0] if rows else None
+
+
 _SQLITE_ROOT = "slack_hub_limiter_sqlite_root"
 
 
@@ -237,8 +325,12 @@ class SlackHubLimiter:
                 {"lock_key": (f"slack-hub:{request.workspace_id}:{request.agent_id}")},
             )
 
+        counters = _Counters(session)
+        if dialect == "sqlite" and session.bind.dialect.driver == "aiosqlite":
+            await counters.attach_sqlite()
+
         rate_count = await self._consume_rate(
-            session,
+            counters,
             workspace_id=request.workspace_id,
             agent_id=request.agent_id,
             thread_id=request.thread_id,
@@ -246,7 +338,7 @@ class SlackHubLimiter:
             now=now,
         )
         turn_count, chain_started_at = await self._consume_turns_and_wall(
-            session,
+            counters,
             workspace_id=request.workspace_id,
             agent_id=request.agent_id,
             thread_id=request.thread_id,
@@ -254,7 +346,7 @@ class SlackHubLimiter:
             dialect=dialect,
         )
         spent, maximum = await self._consume_budget(
-            session,
+            counters,
             workspace_id=request.workspace_id,
             agent_id=request.agent_id,
             thread_id=request.thread_id,
@@ -292,7 +384,7 @@ class SlackHubLimiter:
 
     async def _consume_rate(
         self,
-        session: AsyncSession,
+        counters: _Counters,
         *,
         workspace_id: str,
         agent_id: str,
@@ -300,17 +392,15 @@ class SlackHubLimiter:
         window_start: datetime,
         now: datetime,
     ) -> int:
-        row = (
-            await session.execute(
-                _rate_stmt(),
-                {
-                    "workspace_id": workspace_id,
-                    "agent_id": agent_id,
-                    "window_start": self._bind_time(session, window_start),
-                    "rate_limit": self._config.rate_limit,
-                },
-            )
-        ).one_or_none()
+        row = await counters.reserve(
+            _rate_stmt(),
+            {
+                "workspace_id": workspace_id,
+                "agent_id": agent_id,
+                "window_start": self._bind_time(counters.session, window_start),
+                "rate_limit": self._config.rate_limit,
+            },
+        )
         if row is None:
             raise RateLimitExceeded(
                 detail=(
@@ -326,7 +416,7 @@ class SlackHubLimiter:
 
     async def _consume_turns_and_wall(
         self,
-        session: AsyncSession,
+        counters: _Counters,
         *,
         workspace_id: str,
         agent_id: str,
@@ -334,23 +424,21 @@ class SlackHubLimiter:
         now: datetime,
         dialect: str,
     ) -> tuple[int, datetime]:
-        row = (
-            await session.execute(
-                _turn_stmt(dialect),
-                {
-                    "workspace_id": workspace_id,
-                    "thread_id": thread_id,
-                    "now": self._bind_time(session, now),
-                    "max_turns": self._config.max_turns,
-                    "max_wall_seconds": self._config.max_wall_seconds,
-                },
-            )
-        ).one_or_none()
+        row = await counters.reserve(
+            _turn_stmt(dialect),
+            {
+                "workspace_id": workspace_id,
+                "thread_id": thread_id,
+                "now": self._bind_time(counters.session, now),
+                "max_turns": self._config.max_turns,
+                "max_wall_seconds": self._config.max_wall_seconds,
+            },
+        )
         if row is not None:
             return int(row[0]), _coerce_datetime(row[1])
 
         existing = (
-            await session.execute(
+            await counters.session.execute(
                 text(
                     """
                     SELECT turn_count, chain_started_at
@@ -388,7 +476,7 @@ class SlackHubLimiter:
 
     async def _consume_budget(
         self,
-        session: AsyncSession,
+        counters: _Counters,
         *,
         workspace_id: str,
         agent_id: str,
@@ -405,10 +493,10 @@ class SlackHubLimiter:
             params["max_credits"] = default_max
         else:
             statement = _budget_update_stmt()
-        row = (await session.execute(statement, params)).one_or_none()
+        row = await counters.reserve(statement, params)
         if row is None:
             current = (
-                await session.execute(
+                await counters.session.execute(
                     text(
                         """
                         SELECT spent_credits, max_credits

@@ -188,6 +188,14 @@ router = APIRouter(prefix="/mcp", tags=["MCP"])
 _mcp_adapter = McpGovernedAdapter()
 
 
+async def _is_demo_wallet(wallet_id: str) -> bool:
+    from app.db.models import WalletModel
+
+    async with get_session_factory()() as session:
+        wallet = await session.get(WalletModel, wallet_id)
+    return getattr(wallet, "tenant", None) == DEMO_TENANT_LABEL
+
+
 def _ensure_local_mcp_tools_registered() -> None:
     """Align local MCP tools with proof-surface + dogfood flags (lazy + flag flips)."""
     sync_proof_surface_mcp_registration()
@@ -1921,13 +1929,8 @@ async def _execute_registered_tool_inner(
         raise OriginDenied("key_tool_not_allowed")
     demo_settings = get_settings()
     demo_tools = demo_settings.demo_allowed_tools_list
-    dedicated_demo = False
     if demo_tools or demo_settings.MCP_DEMO_ECHO_ENABLED:
-        from app.db.models import WalletModel
-
-        async with get_session_factory()() as session:
-            wallet = await session.get(WalletModel, wallet_id)
-        demo_wallet = getattr(wallet, "tenant", None) == DEMO_TENANT_LABEL
+        demo_wallet = await _is_demo_wallet(wallet_id)
         # Old keys and permits may predate the echo-only issuance policy.
         dedicated_demo = demo_settings.MCP_DEMO_ECHO_ENABLED and (
             demo_wallet or auth.tenant == DEMO_TENANT_LABEL
@@ -2003,7 +2006,12 @@ async def _execute_registered_tool_inner(
     service = registry.get_local(tool_name)
     if not service:
         service = await registry.get_persistent(tool_name)
-    if dedicated_demo and not is_demo_echo_registered(registry, settings=demo_settings):
+    if (
+        tool_name == DEMO_TOOL
+        and get_settings().MCP_DEMO_ECHO_ENABLED
+        and not is_demo_echo_registered(registry)
+        and (auth.tenant == DEMO_TENANT_LABEL or await _is_demo_wallet(wallet_id))
+    ):
         # A different service may own the same public ID. Treat it as absent
         # so an authorized retry can still retrieve a stored result.
         service = None

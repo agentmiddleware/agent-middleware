@@ -363,8 +363,13 @@ async def test_demo_auto_mint_refuses_tool_above_credit_cap(
     monkeypatch: pytest.MonkeyPatch,
     transport: str,
 ) -> None:
-    monkeypatch.setattr(demo_settings, "DEMO_AUTO_PERMIT_MAX_CREDITS", Decimal("1"))
+    # Exercise a live credential after a cap reduction. New issuance must
+    # already refuse the unaffordable tool before a call can be attempted.
     demo = await _demo_key(client)
+    monkeypatch.setattr(demo_settings, "DEMO_AUTO_PERMIT_MAX_CREDITS", Decimal("1"))
+    refused = await client.post("/v1/demo/keys", json={})
+    assert refused.status_code == 503
+    assert refused.json()["code"] == "demo_issuance_unavailable"
     response = await _call(
         client,
         transport=transport,

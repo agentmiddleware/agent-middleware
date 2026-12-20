@@ -72,10 +72,13 @@ from .idempotency import (
     IdempotencyReplay,
     IdempotencyService,
     InvalidIdempotencyKeyError,
+    InvalidIntentIdError,
     decode_idempotency_key_header,
     get_idempotency_service,
     is_releasable_denial,
+    resolve_caller_intent_id,
     resolve_client_idempotency_key,
+    validate_caller_intent_id,
     validate_client_idempotency_key,
 )
 from .metering import (
@@ -273,10 +276,13 @@ __all__ = [
     "IdempotencyCreationDisabledError",
     "IdempotencyInProgressError",
     "InvalidIdempotencyKeyError",
+    "InvalidIntentIdError",
     "decode_idempotency_key_header",
     "get_idempotency_service",
     "is_releasable_denial",
+    "resolve_caller_intent_id",
     "resolve_client_idempotency_key",
+    "validate_caller_intent_id",
     "validate_client_idempotency_key",
     # audit
     "verify_audit_chain",

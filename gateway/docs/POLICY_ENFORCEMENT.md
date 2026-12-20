@@ -235,7 +235,9 @@ The operator registry determines whether a tool is read-only. An upstream
 `readOnlyHint` cannot change this decision. `MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES`
 maps public tool IDs to `log` or `enforce` in a JSON object. A matching
 override takes precedence over any global setting, including `off` and
-`protect_pending`. Invalid overrides fail at startup.
+`protect_pending`. Without an override, a tool that declares it does not honor
+idempotency keys escalates global `off` and `log` to `enforce`. Invalid overrides
+fail at startup.
 
 Both enforcement modes write an audit event and a denial receipt and return a zero-charge denial with reason
 `duplicate_request_new_key`. A later success cannot hide an older unresolved
@@ -251,6 +253,29 @@ identity across permits use the [signed intent pilot](intent-pilot.md).
 Keep `enforce` if even confirmed successes must suppress fresh-key repeats.
 To roll back `protect_pending`, restore the previous value before starting
 any gateway revision that predates this mode.
+
+### Caller intent_id (opt-in cross-key binding)
+
+Callers may supply an optional `intent_id` in `mcpContext.intent_id` (or
+`params._meta["io.agentmiddleware/intent_id"]` on standard `/mcp`). The value
+uses the same hygiene as a request key: non-blank, at most 128 characters, no
+control characters, never trimmed. When present, the gateway binds
+`(wallet_id, permit_id, intent_id)` on the durable dispatch attempt so a
+second dispatch for that intent is caught even under a different request key.
+
+| Situation | Outcome |
+| --- | --- |
+| First call with an `intent_id` | Proceeds and records the binding. |
+| Same `intent_id` + same request hash under a new key, prior terminal | Returns the prior receipt. No second debit or dispatch. The new key stores that outcome for later replay. |
+| Same `intent_id` + same request hash, prior still in flight | `idempotency_in_progress`. No second dispatch. |
+| Same `intent_id` + different request hash | Zero-charge denial `intent_id_reused`. |
+| `intent_id` omitted | Today's behavior unchanged. |
+
+This applies to upstream MCP tools (durable dispatch attempts). A local tool
+that receives `intent_id` is refused with `intent_id_unsupported_for_backend`.
+This is distinct from the signed intent pilot (`intent_ref` / `intent_bindings`)
+and from the request-hash duplicate guard above. It does not fingerprint every
+identical tool and arguments pair by default.
 
 `/health/duplicate-guard` reports the configured global mode, the default
 window, and counters for log-mode detections (`log_mode_blocks`) and denials in
@@ -294,6 +319,7 @@ authorization guarantee.
 | `permit_aggregate_value_cap_exceeded` | B | Cumulative value cap hit |
 | `permit_constraint_unsupported_for_upstream` | B | Configured upstream call carries a usage constraint without an atomic remote enforcement lifecycle |
 | `duplicate_request_new_key` | B | Cross-key duplicate detection denied an identical new-key retry (remote tools, enforce mode only) |
+| `intent_id_reused` | B | Caller `intent_id` already bound on this wallet and permit to a different request hash (opt-in cross-key binding) |
 | `permit_forbidden_field:{field}` | B | Banned argument key present |
 | `permit_signature_invalid` | B | Permit signature failed verification |
 | `human_approval_required` | C | Wallet policy demands approval |

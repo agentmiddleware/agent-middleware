@@ -103,6 +103,10 @@ class UpstreamDispatchStatusQuery:
     upstream_tool_name: str
     request_hash: str
     dispatched_at: datetime | None
+    # Prepare-time ToolContract.status_endpoint when declared (SEL-863).
+    # Declaration alone never triggers a network call; a registered lookup
+    # for the origin is still required.
+    status_endpoint: str | None = None
 
 
 @dataclass(frozen=True)
@@ -554,7 +558,18 @@ class McpDispatchReconciliationService:
         )
         lookup = lookups.get(attempt.upstream_origin)
         if lookup is None or attempt.state != DISPATCH_CLAIMED:
+            # A declared status_endpoint without a registered lookup stays
+            # non-magical: no invented HTTP call (SEL-863).
             return None
+        # When the prepare snapshot declared a status_endpoint, prefer this
+        # registered lookup path before falling back to delivery_uncertain.
+        if attempt.status_endpoint:
+            # Log declaration only; never echo the URL (may carry a token).
+            logger.info(
+                "mcp_dispatch_status_lookup_preferred attempt_id=%s "
+                "status_endpoint_declared=true",
+                attempt.attempt_id,
+            )
         # Non-action calls forward the stored key unchanged. Action calls
         # forward a derived native key that is not persisted on the attempt.
         forwarded_key = (
@@ -571,6 +586,7 @@ class McpDispatchReconciliationService:
             upstream_tool_name=attempt.upstream_tool_name,
             request_hash=attempt.request_hash,
             dispatched_at=attempt.dispatched_at,
+            status_endpoint=attempt.status_endpoint,
         )
 
         async def _call_lookup() -> object:

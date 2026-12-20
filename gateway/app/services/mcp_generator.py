@@ -256,6 +256,7 @@ class McpGenerator:
                 "uncertainDelivery": "reconcile_without_resend",
                 "duplicateGuard": effective_duplicate_guard_mode(
                     settings.MCP_UPSTREAM_DUPLICATE_GUARD,
+                    contract.honors_idempotency_key if contract else None,
                     read_only=service.get("read_only") is True,
                     overrides_raw=settings.MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES,
                     tool_name=service["service_id"],

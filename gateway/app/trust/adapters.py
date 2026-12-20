@@ -21,7 +21,10 @@ from typing import Any
 
 from app.core.auth import AuthContext
 from app.services.agent_money import AgentMoney
-from app.services.idempotency import validate_client_idempotency_key
+from app.services.idempotency import (
+    validate_caller_intent_id,
+    validate_client_idempotency_key,
+)
 
 
 @dataclass
@@ -38,6 +41,9 @@ class GovernedRequest:
     # Signed price commitment to charge against, if the caller holds one.
     quote_id: str | None = None
     idempotency_key: str | None = None
+    # Opt-in caller binding for cross-key at-most-once. Absent leaves today's
+    # behavior unchanged. Distinct from intent_header (signed intent pilot).
+    intent_id: str | None = None
     transport: str = "adapter"
     endpoint: str = "/mcp/messages"
     request_id: str | None = None
@@ -92,7 +98,13 @@ class ToolArgumentsInvalid(GovernedRequestInvalid):
         }
 
 
-_CONTEXT_STRING_FIELDS = ("wallet_id", "permit_id", "quote_id", "request_path")
+_CONTEXT_STRING_FIELDS = (
+    "wallet_id",
+    "permit_id",
+    "quote_id",
+    "request_path",
+    "intent_id",
+)
 
 
 def validate_tools_call_params(raw: Any) -> dict[str, Any]:
@@ -151,6 +163,10 @@ def validate_tools_call_params(raw: Any) -> dict[str, Any]:
         # Raises InvalidIdempotencyKeyError, which carries its own
         # machine-actionable detail; callers surface it as invalid params.
         validate_client_idempotency_key(key, source="mcpContext.idempotency_key")
+    intent_id = mcp_context.get("intent_id")
+    if intent_id is not None:
+        # Raises InvalidIntentIdError with machine-actionable detail.
+        validate_caller_intent_id(intent_id, source="mcpContext.intent_id")
 
     return {
         **params,
@@ -224,6 +240,7 @@ class McpGovernedAdapter(GovernedInvocationAdapter):
             permit_id=mcp_context.get("permit_id"),
             quote_id=mcp_context.get("quote_id"),
             idempotency_key=idempotency_key,
+            intent_id=mcp_context.get("intent_id"),
             transport=context.get("transport", "adapter"),
             endpoint=context.get("endpoint", "/mcp/messages"),
             request_id=context.get("request_id"),
@@ -254,6 +271,7 @@ class McpGovernedAdapter(GovernedInvocationAdapter):
             permit_id=request.permit_id,
             quote_id=request.quote_id,
             idempotency_key=request.idempotency_key,
+            intent_id=request.intent_id,
             request_payload=request.request_payload,
             intent_header=request.intent_header,
         )

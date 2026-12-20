@@ -34,32 +34,15 @@ from slack_hub.tasks import (
 log = structlog.get_logger(__name__)
 
 _LEADING_MENTION = re.compile(r"^(?:<@[A-Z0-9]+>\s*)+", re.IGNORECASE)
-# Avoid ReDoS: use possessive quantifiers and anchor the pattern tightly
-# Max length to prevent ReDoS on adversarial inputs
 _MAX_TASK_COMMAND_LENGTH = 4000
+_TASK_TARGET = re.compile(r"<@([A-Za-z0-9_]+)>|@([\w.-]+)")
 
 
 def _is_task_command_prefix(text: str) -> bool:
-    """HIGH 4: Check if text starts with a task command prefix.
-
-    Returns True only for 'task ' (lowercase, with space).
-    Rejects: 'task\\t', 'task\\n', 'taskx' where x is not a space or @.
-    This shared function is used by both the worker-bot guard and the command parser.
-    """
-    if len(text) > _MAX_TASK_COMMAND_LENGTH:
-        return False
-
-    stripped = text.strip().lower()
-    # Must start with "task" followed by space or @
-    if len(stripped) < 5:  # "task " is 5 chars
-        return False
-    if not stripped.startswith("task"):
-        return False
-
-    # The character after "task" must be a space (position 4)
-    # We allow "task @bot" but not "task\t" or "task\n" or "taskx"
-    next_char = stripped[4]
-    return next_char in (" ", "@")
+    """Also deny malformed worker requests using the legacy command prefixes."""
+    return len(text) <= _MAX_TASK_COMMAND_LENGTH and text.strip().lower().startswith(
+        ("task ", "task@")
+    )
 
 
 def _targets_worker(text: str, settings: HubSettings) -> bool:
@@ -76,41 +59,16 @@ def _targets_worker(text: str, settings: HubSettings) -> bool:
 
 
 def _parse_task_command(text: str) -> tuple[str, str] | None:
-    """Parse 'task @bot body' or 'task <@BOTID> body' command.
-
-    Returns (bot_identifier, body_text) or None if not a valid task command.
-    Uses plain string parsing to avoid regex ReDoS (py/polynomial-redos).
-    HIGH 4: Uses shared _is_task_command_prefix check.
-    """
-    # Cap length before parsing
+    """Validate only the target and preserve whitespace inside the task body."""
     if len(text) > _MAX_TASK_COMMAND_LENGTH:
         return None
-
-    # HIGH 4: Use shared prefix check
-    if not _is_task_command_prefix(text):
+    parts = text.strip().split(maxsplit=2)
+    if len(parts) != 3 or parts[0].lower() != "task":
         return None
-
-    stripped = text.strip()
-
-    # Split on whitespace
-    parts = stripped.split(None, 3)  # ['task', bot_ref, ...body_parts]
-    if len(parts) < 3:
+    target = _TASK_TARGET.fullmatch(parts[1])
+    if target is None:
         return None
-
-    # parts[0] is 'task', parts[1] is the bot reference
-    bot_ref = parts[1]
-    body_text = stripped[len(parts[0]) :].lstrip()  # Everything after 'task'
-    body_text = body_text[len(bot_ref) :].lstrip()  # Everything after bot reference
-
-    # Extract bot identifier from <@BOTID> or @name
-    if bot_ref.startswith("<@") and bot_ref.endswith(">"):
-        bot_id = bot_ref[2:-1]
-        return (bot_id, body_text)
-    elif bot_ref.startswith("@"):
-        bot_name = bot_ref[1:]
-        return (bot_name, body_text)
-    else:
-        return None
+    return target.group(1) or target.group(2), parts[2]
 
 
 _COMMAND = re.compile(r"^(approve|deny|cancel|status)(?:\s+(\S+))?\s*$", re.IGNORECASE)
@@ -214,8 +172,11 @@ async def handle_event_callback(
 
     # Workers may only contribute turns in threads. Audit malformed top-level
     # task attempts as denials too, without treating them as human commands.
+    task_command = _parse_task_command(text)
     if worker_key and (
-        _is_task_command_prefix(text) or (not in_thread and _targets_worker(text, settings))
+        task_command is not None
+        or _is_task_command_prefix(text)
+        or (not in_thread and _targets_worker(text, settings))
     ):
         row.outcome = "denied"
         await _deny_audit(
@@ -267,7 +228,6 @@ async def handle_event_callback(
         row.outcome = "accepted"
         return {"ok": True, "task_id": task.task_id, "turn_id": turn.turn_id}
 
-    task_command = _parse_task_command(text)
     command = _COMMAND.match(text) if in_thread else None
     # Registered workers have their own reply path above. A wildcard requester
     # list still requires a human sender for new tasks and thread commands.

@@ -7,6 +7,7 @@ from slack_hub.db import AuditEvent, Task, Turn
 from slack_hub.dispatcher import Dispatcher
 
 from .conftest import auth_headers
+from .test_codex_round1_fixes import _event, _handle
 
 
 async def _waiting_task(hub, max_turns):
@@ -69,3 +70,28 @@ async def test_worker_reply_at_turn_boundary(hub, max_turns):
             )
         )
         assert len(failures.all()) == (1 if max_turns == 1 else 0)
+
+
+@pytest.mark.parametrize(
+    ("text", "final"),
+    [
+        ("done", True),
+        ("<@B123> DONE: finished the summary ", True),
+        ("done with step one", False),
+        ("doneness", False),
+        ("Done? More work remains.", False),
+    ],
+)
+async def test_slack_worker_requires_explicit_completion_marker(hub, text, final):
+    task_id = await _waiting_task(hub, 4)
+    async with hub.factory.begin() as session:
+        task = await session.get(Task, task_id)
+        event = _event("Ev_worker_reply", text, thread_ts=task.thread_ts, bot_id="B_WORKER")
+        result = await _handle(hub, session, event)
+        assert result["task_id"] == task_id
+    async with hub.factory() as session:
+        task = await session.get(Task, task_id)
+        assert task.state == ("completed" if final else "queued")
+        assert task.turn_count == 2
+    followups = await hub.deps.queue.lease("next", 1, 30)
+    assert [job.task_id for job in followups] == ([] if final else [task_id])

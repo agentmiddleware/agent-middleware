@@ -96,6 +96,8 @@ class HttpSlackTranscript:
         if not isinstance(body, dict) or body.get("ok") is not True:
             if isinstance(body, dict) and body.get("ok") is False:
                 error = body.get("error")
+                if error == "ratelimited":
+                    raise SlackRateLimited(response.headers.get("Retry-After"))
                 if isinstance(error, str) and error in _REJECTED:
                     raise SlackPostRejected("Slack rejected the post")
             raise RuntimeError("Slack post outcome unknown")

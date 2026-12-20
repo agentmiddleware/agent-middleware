@@ -214,7 +214,9 @@ async def handle_event_callback(
             row.outcome = "ignored"
             await _deny_audit(session, clock, None, "not_allowlisted", worker_key, actor_type="bot")
             return {"ok": True, "ignored": "not_allowlisted"}
-        final = text.lower().startswith("done")
+        # Workers finish with "done" or "done: <summary>". Progress reports
+        # such as "done with step one" still need the coordinator follow-up.
+        final = text.partition(":")[0].lower() == "done"
         turn = await append_worker_turn(
             session,
             task,

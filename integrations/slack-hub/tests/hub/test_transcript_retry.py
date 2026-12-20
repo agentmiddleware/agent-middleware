@@ -24,8 +24,22 @@ def _transcript(reply):
     return HttpSlackTranscript("TEST-ONLY", transport=httpx.MockTransport(reply))
 
 
-@pytest.mark.parametrize("header", ["30", "date", None, "NaN", "-1", "invalid"])
-async def test_retry_is_persisted_from_response_time_and_keeps_thread_order(factory, header):
+@pytest.mark.parametrize(
+    ("status", "header", "delay"),
+    [
+        (429, "30", 30),
+        (429, "date", 30),
+        (429, None, 30),
+        (429, "NaN", 30),
+        (429, "-1", 30),
+        (429, "invalid", 30),
+        (200, "12", 12),
+        (200, None, 30),
+    ],
+)
+async def test_retry_is_persisted_from_response_time_and_keeps_thread_order(
+    factory, status, header, delay
+):
     worker, task_id = await _awaiting_post(factory)
     calls = []
 
@@ -38,7 +52,12 @@ async def test_retry_is_persisted_from_response_time_and_keeps_thread_order(fact
                 if header == "date"
                 else header
             )
-            return httpx.Response(429, headers={"Retry-After": value} if value else {})
+            headers = {"Retry-After": value} if value else {}
+            if status == 200:
+                return httpx.Response(
+                    200, headers=headers, json={"ok": False, "error": "ratelimited"}
+                )
+            return httpx.Response(429, headers=headers)
         return httpx.Response(200, json={"ok": True, "ts": f"1700000000.{len(calls):06}"})
 
     worker.transcript = _transcript(reply)
@@ -46,7 +65,7 @@ async def test_retry_is_persisted_from_response_time_and_keeps_thread_order(fact
     async with factory.begin() as session:
         await queue_transcript(session, task_id=task_id, turn_id=None, at=worker.clock.now())
     restarted = copy(worker)
-    for _ in range(29):
+    for _ in range(delay - 1):
         restarted.clock.advance(1)
         await restarted.flush_transcripts()
     assert len(calls) == 1

@@ -7,6 +7,7 @@ import json
 
 from sqlalchemy import func, select
 
+from slack_hub.audit import verify_chain
 from slack_hub.db import AuditEvent, Task
 from slack_hub.hub_errors import HubError
 from slack_hub.slack.signature import verify_slack_signature
@@ -113,45 +114,31 @@ async def test_url_verification_and_bad_signature(hub) -> None:
 
 
 async def test_dedupe_creates_one_task(hub) -> None:
-    import asyncio
-
     payload = load_json("slack_event_app_mention.json")
     raw = json.dumps(payload).encode()
     headers = signed_slack(raw)
     first = await hub.client.post("/slack/events", content=raw, headers=headers)
-
-    # Wait for background task to complete
     while hub.deps.background_tasks:
-        results = await asyncio.gather(*hub.deps.background_tasks, return_exceptions=True)
-        for r in results:
-            if isinstance(r, Exception):
-                print(f"DEBUG background task exception: {r}")
-                import traceback
-
-                traceback.print_exception(type(r), r, r.__traceback__)
-
-    second = await hub.client.post(
-        "/slack/events",
-        content=raw,
-        headers={**headers, "X-Slack-Retry-Num": "1"},
-    )
-
-    # Wait for second event's background task to complete
-    while hub.deps.background_tasks:
-        results = await asyncio.gather(*hub.deps.background_tasks, return_exceptions=True)
-        for r in results:
-            if isinstance(r, Exception):
-                print(f"DEBUG second event exception: {r}")
-
+        await asyncio.gather(*hub.deps.background_tasks)
     assert first.status_code == 200
-    assert first.json()["ok"] is True
-    assert second.status_code == 200
-    assert second.json()["ok"] is True
+    assert first.json() == {"ok": True}
+
+    for retry in ({"X-Slack-Retry-Num": "1"}, {}):
+        second = await hub.client.post("/slack/events", content=raw, headers={**headers, **retry})
+        assert second.status_code == 200
+        assert second.json() == {"ok": True, "duplicate": True}
+        assert not hub.deps.background_tasks
 
     async with hub.factory() as session:
-        count = await session.scalar(select(func.count()).select_from(Task))
-    # Deduplication is now atomic - no event.duplicate audit row
-    assert count == 1
+        assert await session.scalar(select(func.count()).select_from(Task)) == 1
+        audits = (
+            await session.scalars(select(AuditEvent).where(AuditEvent.action == "event.duplicate"))
+        ).all()
+        assert len(audits) == 2
+        for event in audits:
+            assert event.reason_code == "event_duplicate"
+            assert event.details == {"team_id": payload["team_id"], "event_id": payload["event_id"]}
+        assert await verify_chain(session)
 
 
 async def _post_event(hub, payload: dict):

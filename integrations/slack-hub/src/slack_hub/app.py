@@ -529,8 +529,10 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
                         session, str(team_id), event_id, kind, deps.clock.now()
                     )
                     if not inserted:
-                        # Duplicate - already processed
-                        return JSONResponse(status_code=200, content={"ok": True})
+                        await _audit_duplicate(session, deps, str(team_id), str(event_id))
+                        return JSONResponse(
+                            status_code=200, content={"ok": True, "duplicate": True}
+                        )
 
                     # Then, persist full verified event payload with status=received
                     from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -1237,7 +1239,13 @@ async def _handle_event_background(
                         raise
     except Exception as exc:
         if _is_duplicate(exc):
-            await _audit_duplicate(deps, str(payload.get("event_id") or ""))
+            async with deps.session_factory.begin() as session:
+                await _audit_duplicate(
+                    session,
+                    deps,
+                    str(payload.get("team_id") or ""),
+                    str(payload.get("event_id") or ""),
+                )
         else:
             log.exception("event_background_failed")
 
@@ -1443,19 +1451,19 @@ async def _audit_signature(deps: AppDeps, exc: HubError) -> None:
         log.warning("signature_audit_failed", code=exc.code)
 
 
-async def _audit_duplicate(deps: AppDeps, event_id: str) -> None:
-    async with deps.session_factory() as session:
-        async with session.begin():
-            await append_audit(
-                session,
-                at=deps.clock.now(),
-                actor_type="system",
-                actor_id="slack",
-                action="event.duplicate",
-                decision="deny",
-                reason_code="event_duplicate",
-                details={"event_id": event_id},
-            )
+async def _audit_duplicate(
+    session: AsyncSession, deps: AppDeps, team_id: str, event_id: str
+) -> None:
+    await append_audit(
+        session,
+        at=deps.clock.now(),
+        actor_type="system",
+        actor_id="slack",
+        action="event.duplicate",
+        decision="deny",
+        reason_code="event_duplicate",
+        details={"team_id": team_id, "event_id": event_id},
+    )
 
 
 async def _recovery_loop(deps: AppDeps, stop: asyncio.Event) -> None:

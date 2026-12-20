@@ -182,9 +182,20 @@ class PreviewHandler(SimpleHTTPRequestHandler):
         return super().send_head()
 
 
-if __name__ == "__main__":
+def argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--port", type=int, default=8744)
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=8744,
+        choices=(8744,),
+        help="The retry demo and receipt inspector require http://127.0.0.1:8744.",
+    )
+    return parser
+
+
+if __name__ == "__main__":
+    parser = argument_parser()
     args = parser.parse_args()
     if not (DIST / "index.html").is_file():
         parser.error("Build site/dist first.")

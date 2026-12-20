@@ -8,16 +8,15 @@
 @media (prefers-reduced-motion: no-preference) {
   .tier-top { --lift: -40px; }
   .tier-base { --lift: 24px; }
-  .gateway-diagram :is(.tier-top, .tier-base) {
+  html:not([data-a11y-motion="reduce"]) .gateway-diagram :is(.tier-top, .tier-base) {
     animation: seat-layer .9s cubic-bezier(.23,.85,.28,1);
     transition: translate .36s ease-out;
   }
   @media (hover: hover) {
-    .gateway-diagram:hover .tier-top { translate: 0 -10px; }
-    .gateway-diagram:hover .tier-base { translate: 0 8px; }
+    html:not([data-a11y-motion="reduce"]) .gateway-diagram:hover .tier-top { translate: 0 -10px; }
+    html:not([data-a11y-motion="reduce"]) .gateway-diagram:hover .tier-base { translate: 0 8px; }
   }
 }
-html[data-a11y-motion="reduce"] .gateway-diagram g { translate: none; }
 
 /* Interactive payout example. */
 .lab {

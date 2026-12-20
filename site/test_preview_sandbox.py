@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 import threading
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -17,6 +18,18 @@ RUN = "X-AMW-Demo: run\r\n"
 
 
 class PreviewTest(unittest.TestCase):
+    def test_cli_only_accepts_the_browser_preview_port(self):
+        parser = preview.argument_parser()
+        self.assertEqual(parser.parse_args([]).port, 8744)
+        self.assertEqual(parser.parse_args(["--port", "8744"]).port, 8744)
+        with (
+            redirect_stderr(io.StringIO()) as errors,
+            self.assertRaises(SystemExit) as exc,
+        ):
+            parser.parse_args(["--port", "8745"])
+        self.assertEqual(exc.exception.code, 2)
+        self.assertIn("8744", errors.getvalue())
+
     def setUp(self):
         # Don't bind a port. Give the handler a byte stream as its connection.
         self.server = object.__new__(preview.PreviewServer)

@@ -246,7 +246,9 @@ root in an environment with the gateway and Python SDK verification dependencies
 python -B site/preview_sandbox.py --port 8744
 ```
 
-Open `http://127.0.0.1:8744/#retry-demo`. Only **Run a fresh local test**
+Open `http://127.0.0.1:8744/#retry-demo`. The preview requires port 8744
+because the browser only enables fresh runs and local receipt inspection on
+that origin. You can omit `--port 8744`. Only **Run a fresh local test**
 starts the isolated gateway. It uses a temporary database, per-run signing key
 and an in-memory payout simulator. No real payment is attempted. The preview
 keeps the latest 12 public bundles in memory. Save a run's files before closing

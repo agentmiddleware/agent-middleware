@@ -565,6 +565,28 @@ def test_high_contrast_retry_and_evidence_badges(page):
         expect(label).to_have_css("color", "rgb(255, 255, 255)")
 
 
+@pytest.mark.parametrize(
+    ("os_motion", "stored", "top", "base"),
+    [
+        ("no-preference", False, "0px -10px", "0px 8px"),
+        ("no-preference", True, "none", "none"),
+        ("reduce", False, "none", "none"),
+    ],
+)
+def test_gateway_motion_on_hover(page, os_motion, stored, top, base):
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.emulate_media(reduced_motion=os_motion)
+    if stored:
+        page.add_init_script(
+            'localStorage.setItem("amw-a11y", JSON.stringify({motion: true}))'
+        )
+    page.goto(ORIGIN + "/")
+    diagram = page.locator(".gateway-diagram")
+    diagram.hover()
+    expect(diagram.locator(".tier-top")).to_have_css("translate", top)
+    expect(diagram.locator(".tier-base")).to_have_css("translate", base)
+
+
 @pytest.mark.parametrize("width", [320, 390, 768, 1050, 1440])
 def test_homepage_reflows_with_large_text_and_mobile_menu(page, width):
     page.set_viewport_size({"width": width, "height": 800})

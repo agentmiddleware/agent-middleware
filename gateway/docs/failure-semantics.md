@@ -296,6 +296,18 @@ may still report individual records requiring action. Check
 `mcp_dispatch_reconciliation_failures` and the refund reconciliation logs
 alongside these timestamps.
 
+When enabled, upstream dependency health and the administrator pilot report
+show the same idle windows as the worker. `active_idle_seconds` protects
+a possibly live dispatch for 11,430 seconds. `terminal_idle_seconds` gives
+receipt, replay and budget repair a 300 second grace period.
+`releasable_budget` counts overdue returned errors with a held reservation
+and no outstanding debit. These can also need a receipt or replay repair.
+Only `budget_only` adds to the backlog beyond those existing counters.
+A worker can inspect a second page after a failed lookup or release. If both
+pages are blocked it continues past them on the next sweep, then wraps back
+to retry older items. Restarting a worker resets its scan position. The
+durable release marker still prevents returning the same reservation twice.
+
 ## The replay contract
 
 A completed or terminalized invocation replays its stored envelope without

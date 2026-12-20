@@ -342,6 +342,15 @@ class StripeIntegration:
             replay["client_secret"] = intent.client_secret
         return replay
 
+    @staticmethod
+    def valid_acp_amount(amount_minor: object) -> bool:
+        """USD PaymentIntent amounts are at least 50 cents and at most eight digits."""
+        return (
+            isinstance(amount_minor, int)
+            and not isinstance(amount_minor, bool)
+            and 50 <= amount_minor <= 99_999_999
+        )
+
     async def charge_shared_payment_token(
         self,
         *,
@@ -362,11 +371,7 @@ class StripeIntegration:
         normalized_currency = currency.lower()
         if normalized_currency != SUPPORTED_TOP_UP_CURRENCY:
             raise ValueError("unsupported_acp_currency: only USD is supported")
-        if (
-            isinstance(amount_minor, bool)
-            or not isinstance(amount_minor, int)
-            or amount_minor <= 0
-        ):
+        if not self.valid_acp_amount(amount_minor):
             raise ValueError("invalid_acp_charge_amount")
         if not spt_token:
             raise ValueError("missing_shared_payment_token")

@@ -164,7 +164,8 @@ def translate_to_permit_bounds(
     ``aggregate_value_cap``, the tool is single-use via ``max_calls_per_tool``,
     and the merchant hostname becomes the ``recipient_domain`` constraint.
     """
-    credits = total_minor_to_credits(derive_total_minor(request.line_items))
+    total_minor = derive_total_minor(request.line_items)
+    credits = total_minor_to_credits(total_minor)
     # The permit schema refuses a budget no permit can carry. Raise that as
     # the permit refusal it is, so the caller abandons the intent instead of
     # leaving it in progress behind a ValidationError. A $0 checkout keeps
@@ -172,7 +173,7 @@ def translate_to_permit_bounds(
     if credits <= 0:
         raise PermitError("max_credits_must_be_positive")
     try:
-        return PermitCreateRequest(
+        bounds = PermitCreateRequest(
             issuer_wallet_id=sponsor_wallet_id,
             subject_wallet_id=agent_wallet_id,
             subject_key_id=key_id,
@@ -188,6 +189,11 @@ def translate_to_permit_bounds(
         # Beyond the Numeric(20, 8) budget column: more whole digits than any
         # wallet balance holds, or an exchange rate finer than 8 decimals.
         raise PermitError("acp_permit_bounds_invalid") from exc
+    # Reject a known provider refusal before minting or claiming dispatch.
+    # This check only applies to new payments, after stored intent replay.
+    if not StripeIntegration.valid_acp_amount(total_minor):
+        raise PermitError("invalid_acp_charge_amount")
+    return bounds
 
 
 class _ReceiptCommitUncertain(RuntimeError):

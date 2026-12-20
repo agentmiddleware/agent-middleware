@@ -20,6 +20,7 @@ import threading
 import time
 from decimal import Decimal
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -1092,6 +1093,45 @@ async def test_acp_checkout_outside_permit_bounds_is_refused_and_frees_intent(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(("quantity", "price"), [(1, 1), (1, 49), (10, 10_000_000)])
+async def test_acp_stripe_amount_bounds_before_dispatch(
+    client, spt_stub, clean_database, quantity, price
+):
+    ctx = await provision_agent_wallet(client)
+    wallet_id = ctx["agent_wallet_id"]
+    intent = "intent-stripe-bounds"
+    body = checkout_body(
+        intent, quantity=quantity, unit_amount=price, client_total=quantity * price
+    )
+
+    async def post(payload):
+        return await client.post(
+            checkout_url(ctx), json=payload, headers=ctx["agent_headers"]
+        )
+
+    for _ in range(2):
+        refused = await post(body)
+        assert refused.status_code == 400
+        assert refused.json()["detail"]["error"] == "invalid_acp_charge_amount"
+    assert not spt_stub
+    assert (await get_permit_service().list_permits(wallet_id=wallet_id))[1] == 0
+    for endpoint in (ACP_CHECKOUT_ENDPOINT, ACP_LOST_SETTLEMENT_ENDPOINT):
+        assert (
+            await get_idempotency_service().get_record(
+                wallet_id=wallet_id, endpoint=endpoint, idempotency_key=intent
+            )
+            is None
+        )
+
+    # Two 25-cent items meet the cart minimum. The rejected intent is reusable.
+    corrected = checkout_body(intent)
+    settled = await post(corrected)
+    assert settled.status_code == 201
+    assert (await post(corrected)).json() == settled.json()
+    assert [charge["amount_minor"] for charge in spt_stub] == [50]
+
+
+@pytest.mark.anyio
 async def test_acp_rejects_malformed_checkouts(client, spt_stub, clean_database):
     ctx = await provision_agent_wallet(client)
     url = checkout_url(ctx)
@@ -1982,19 +2022,14 @@ async def test_acp_receipt_failure_never_releases_a_settled_payment(
     async def _receipt_failure(self, **receipt_kwargs):
         raise RuntimeError("induced receipt failure")
 
-    release_calls: list[str] = []
-
-    async def _broken_release(permit_id, amount, *, caller):
-        release_calls.append(permit_id)
-        raise RuntimeError("induced release failure")
-
+    release = AsyncMock(side_effect=RuntimeError("induced release failure"))
     with monkeypatch.context() as patch:
         patch.setattr(ReceiptService, "create_receipt", _receipt_failure)
-        patch.setattr(get_permit_service(), "release_budget", _broken_release)
+        patch.setattr(get_permit_service(), "release_budget", release)
         with pytest.raises(ACPBridgeError) as failed:
             await adapter.execute_checkout(request, **kwargs)
     assert failed.value.reason == "acp_intent_in_progress"
-    assert release_calls == []
+    release.assert_not_called()
     await _backdate_intent_record("intent-rollbk-1", wallet_id=ctx["agent_wallet_id"])
     with pytest.raises(ACPBridgeError, match="acp_intent_in_progress"):
         await adapter.execute_checkout(request, **kwargs)

@@ -11,7 +11,7 @@ from datetime import timedelta
 from typing import Any, cast
 
 from fastapi.encoders import jsonable_encoder
-from sqlalchemy import and_, delete, or_, select, update
+from sqlalchemy import and_, case, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
@@ -2084,65 +2084,49 @@ class IdempotencyService:
                 # rows this pass just repaired into scope.
                 await session.flush()
 
-                stuck = (
-                    (
-                        await session.execute(
-                            select(IdempotencyRecordModel)
-                            .where(
-                                cast(
-                                    ColumnElement[bool],
-                                    cast(Any, IdempotencyRecordModel.response_json).is_(
-                                        None
-                                    ),
-                                ),
-                                cast(
-                                    ColumnElement[bool],
-                                    or_(
-                                        cast(
-                                            Any, IdempotencyRecordModel.ledger_entry_id
-                                        ).is_not(None),
-                                        col(IdempotencyRecordModel.operation_kind)
-                                        == "awi_http",
-                                        col(IdempotencyRecordModel.endpoint).in_(
-                                            [
-                                                ACP_CHECKOUT_ENDPOINT,
-                                                ACP_LOST_SETTLEMENT_ENDPOINT,
-                                            ]
-                                        ),
-                                    ),
-                                ),
-                                cast(
-                                    ColumnElement[bool],
-                                    IdempotencyRecordModel.created_at < cutoff,
-                                ),
-                            )
-                            .with_for_update()
-                        )
-                    )
-                    .scalars()
-                    .all()
+                # Only ACP can verify a checkout receipt. Its ledger_entry_id
+                # holds a Stripe id, never a ledger FK. Count without taking
+                # row locks that could invert the owner-then-guard lock order
+                # of checkout completion. One snapshot counts each payment
+                # once, even if only the independent guard survives.
+                endpoint = col(IdempotencyRecordModel.endpoint)
+                record_id = col(IdempotencyRecordModel.record_id)
+                acp = endpoint.in_(
+                    [ACP_CHECKOUT_ENDPOINT, ACP_LOST_SETTLEMENT_ENDPOINT]
                 )
-                paired_guards = {
-                    f"lost-{row.record_id}"
-                    for row in stuck
-                    if row.endpoint == ACP_CHECKOUT_ENDPOINT
-                }
+                pending = and_(
+                    col(IdempotencyRecordModel.response_json).is_(None),
+                    col(IdempotencyRecordModel.created_at) < cutoff,
+                )
+                guard_id = case(
+                    (endpoint == ACP_CHECKOUT_ENDPOINT, "lost-" + record_id),
+                    else_=record_id,
+                )
+                needs_review += (
+                    await session.scalar(
+                        select(func.count(guard_id.distinct())).where(pending, acp)
+                    )
+                    or 0
+                )
+
+                stuck = (
+                    await session.scalars(
+                        select(IdempotencyRecordModel)
+                        .where(
+                            pending,
+                            ~acp,
+                            or_(
+                                col(IdempotencyRecordModel.ledger_entry_id).is_not(
+                                    None
+                                ),
+                                col(IdempotencyRecordModel.operation_kind)
+                                == "awi_http",
+                            ),
+                        )
+                        .with_for_update()
+                    )
+                ).all()
                 for record in stuck:
-                    if (
-                        record.endpoint == ACP_LOST_SETTLEMENT_ENDPOINT
-                        and record.record_id in paired_guards
-                    ):
-                        # One unresolved payment, even with both rows intact.
-                        continue
-                    # Only ACP can verify a checkout receipt and reconstruct
-                    # the typed response against the caller's original request.
-                    # Its ledger_entry_id holds a Stripe id, never a ledger FK.
-                    if record.endpoint in (
-                        ACP_CHECKOUT_ENDPOINT,
-                        ACP_LOST_SETTLEMENT_ENDPOINT,
-                    ):
-                        needs_review += 1
-                        continue
                     # Remote MCP attempts retain a bounded canonical upstream
                     # result and have a state-aware reconciler that can rebuild
                     # the exact replay contract. A generic receipt-only repair

@@ -219,6 +219,13 @@ allowlist at the schema boundary. The intent id is scoped to the agent wallet.
 The order id is bound into the tamper-evident audit chain and the signed
 receipt carries `ledger_entry_id = None`.
 
+**USD checkout limits.** The cart total for a new charge must be at least
+50 cents and no more than 99,999,999 cents. Individual items can cost less.
+AMW checks the [PaymentIntent amount limits](https://docs.stripe.com/api/payment_intents/create)
+before issuing a permit. A positive total outside those limits that passes
+permit validation returns `400 invalid_acp_charge_amount`. Correct the
+cart and retry the same intent. A stored result still replays.
+
 **Payment configuration.** A worker with a missing, whitespace-padded
 or mismatched Stripe key in the application or SDK
 returns `503 payments_not_configured` before issuing a new permit.

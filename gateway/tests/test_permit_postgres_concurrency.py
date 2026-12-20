@@ -43,6 +43,8 @@ from app.main import app
 from app.schemas.billing import ServiceCategory
 from app.services.agent_money import get_agent_money
 from app.services.idempotency import (
+    ACP_CHECKOUT_ENDPOINT,
+    ACP_PREPARING,
     GOVERNED_MCP_IDEMPOTENCY_ENDPOINT,
     get_idempotency_service,
 )
@@ -460,6 +462,50 @@ async def test_checkout_mint_holds_provisioned_signer_until_commit(
             await cleanup.execute(
                 delete(PermitModel).where(PermitModel.permit_id == permit_id)
             )
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_stale_checkout_sweep_counts_locked_owner_and_guard_once(
+    seeded_permit: SeededPermit,
+) -> None:
+    """A sweep must neither wait on checkout completion nor skip its payment."""
+    idem = get_idempotency_service()
+    factory = get_session_factory()
+    wallet_id = seeded_permit.wallet_id
+    intent_id = uuid.uuid4().hex
+    owner = await idem.begin_with_record(
+        wallet_id=wallet_id,
+        endpoint=ACP_CHECKOUT_ENDPOINT,
+        idempotency_key=intent_id,
+        request_payload={"intent_id": intent_id},
+        operation_kind=ACP_PREPARING,
+    )
+    checkout = IdempotencyRecordModel.wallet_id == wallet_id
+    try:
+        async with factory() as session, session.begin():
+            await idem.claim_acp_dispatch(
+                session,
+                wallet_id=wallet_id,
+                intent_id=intent_id,
+                record_id=owner.record_id,
+                permit_id=seeded_permit.permit_id,
+            )
+            rows = await session.scalars(select(IdempotencyRecordModel).where(checkout))
+            for record in rows:
+                record.created_at = utc_now() - timedelta(days=31)
+
+        async with factory() as writer, writer.begin():
+            # Keep both row locks until the other connection finishes.
+            locked = await writer.scalars(
+                select(IdempotencyRecordModel).where(checkout).with_for_update()
+            )
+            assert len(locked.all()) == 2
+            assert await asyncio.wait_for(
+                idem.reconcile_stuck_records(idle_seconds=30 * 86400), timeout=5
+            ) == (0, 1)
+    finally:
+        async with factory() as cleanup, cleanup.begin():
+            await cleanup.execute(delete(IdempotencyRecordModel).where(checkout))
 
 
 @pytest.mark.asyncio(loop_scope="session")

@@ -107,6 +107,20 @@ receipt tampering, and related failure modes. The same package also exists in
 `agentmiddleware/agent-middleware-api` (flat layout). This harness accepts either
 checkout via `--repo-root`.
 
+## Run one command
+
+From the repository root, set `E2B_API_KEY` in your shell or in the gitignored
+`.env` file. Use the secret beginning with `e2b_`. The shell value takes
+precedence. Keep the secret out of commits and logs.
+
+```bash
+uv run --locked --python 3.12 scripts/e2b/hello.py
+```
+
+The example creates one sandbox, prints its ID, runs `echo "Hello from E2B"`
+and prints stdout and the exit code. It lets the sandbox expire on E2B's
+default timeout. The failure lab below still shuts down its own sandboxes.
+
 ## Local dry run (no E2B key)
 
 From the repository root, with `uv` on your `PATH`:

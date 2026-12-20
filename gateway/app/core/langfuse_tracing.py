@@ -5,11 +5,12 @@ One Langfuse trace per governed invoke, emitted from the adapter seam
 outcome is known: the receipted successes and failures that return, and
 the typed governance exceptions that raise carrying their receipt.
 
-The trace is deliberately thin. It names the tool by the name it was
-invoked under (the registry public ID for upstream tools), and carries
-only linkage and outcome metadata: permit id, receipt id, outcome,
-and latency. Idempotency keys and their digests, API keys, and
-request/response bodies are excluded from traces.
+Each trace describes an attempt. Replays can share the original
+receipt without running the tool again. The adapter takes the tool
+name and IDs from the receipt. Without a receipt it emits a generic
+name, timing and outcome without identifiers from the request.
+Idempotency keys and their digests, API keys, and request/response
+bodies are excluded from traces.
 
 Cross-reference: the trace metadata carries the receipt id on every
 path that knows it, so a receipt can be located from its trace and a
@@ -258,8 +259,8 @@ def build_invoke_payload(
     """Build the OTLP payload for one governed invoke: trace + one span.
 
     The root span carries the trace (named for the tool), and the child
-    span covers the governed dispatch itself (permit check through
-    receipt). Only the fields named here are sent: no arguments, no
+    span covers the invocation, including a denial or replay that
+    never dispatches. Only these fields are sent: no arguments, no
     response payloads, idempotency keys or key digests.
     """
     metadata: dict[str, Any] = {
@@ -299,7 +300,7 @@ def build_invoke_payload(
         "traceId": otlp_trace_id,
         "spanId": uuid.uuid4().hex[:16],
         "parentSpanId": root_span_id,
-        "name": "governed_dispatch",
+        "name": "governed_invoke",
         "kind": 1,
         "startTimeUnixNano": start_nano,
         "endTimeUnixNano": end_nano,

@@ -208,14 +208,10 @@ def _receipt_fields(receipt: Any) -> dict[str, Any]:
     The governed pipeline carries receipts in two shapes: plain dicts on
     returned results, and ``ReceiptResponse`` models on the typed denial
     exceptions it raises. Both name the same fields; anything else yields
-    an empty mapping so tracing degrades to the request's own fields.
+    an empty mapping so tracing can omit unverified caller fields.
 
-    Never raises. This runs on the invoke path (on the success return
-    and inside the governance-exception handler) whether or not tracing
-    is configured, so a receipt whose serialization fails degrades to
-    no receipt fields (logged) instead of replacing the invoke's own
-    outcome: the original governance exception, or an already-completed
-    result, must reach the caller unchanged.
+    Only active traces need this conversion. A serialization failure
+    must leave the original result or governance exception unchanged.
     """
     if isinstance(receipt, dict):
         return receipt
@@ -227,7 +223,7 @@ def _receipt_fields(receipt: Any) -> dict[str, Any]:
             dumped = dump(mode="json")
         except Exception as exc:
             logger.warning(
-                "receipt serialization failed (%s), using request fields for tracing",
+                "receipt serialization failed (%s), omitting trace identifiers",
                 type(exc).__name__,
             )
             return {}
@@ -272,6 +268,32 @@ def _pending_or_retryable_outcome(exc: BaseException) -> str | None:
     if getattr(type(exc), "reason", None) == "ledger_write_contended":
         return "ledger_write_contended"
     return None
+
+
+def _trace_attempt(
+    trace_id: str,
+    started_at: datetime,
+    started_perf: float,
+    *,
+    receipt: Any,
+    outcome: str,
+    error_type: str | None = None,
+) -> None:
+    """Only use receipt fields for linkage. A request can precede authorization."""
+    fields = _receipt_fields(receipt)
+    if not fields.get("receipt_id"):
+        fields = {}
+    langfuse_tracing.schedule_invoke_trace(
+        tool_name=fields.get("tool") or "mcp.invoke",
+        permit_id=fields.get("permit_id"),
+        receipt_id=fields.get("receipt_id"),
+        outcome=fields.get("outcome") or outcome,
+        latency_ms=int((time.perf_counter() - started_perf) * 1000),
+        started_at=started_at,
+        ended_at=datetime.now(timezone.utc),
+        error_type=error_type,
+        trace_id=trace_id,
+    )
 
 
 class GovernedInvocationAdapter(ABC):
@@ -341,7 +363,7 @@ class McpGovernedAdapter(GovernedInvocationAdapter):
         """
         # Lazy import: the MCP router pulls in many services at import time, and
         # this keeps the trust package import-light and free of cycles.
-        from app.routers.mcp import _execute_registered_tool
+        from app.routers.mcp import ToolPermissionDenied, _execute_registered_tool
 
         # All transports reach this adapter. Schedule tracing here for
         # returned results, governance exceptions, and cancellations.
@@ -369,63 +391,34 @@ class McpGovernedAdapter(GovernedInvocationAdapter):
                     intent_header=request.intent_header,
                 )
                 receipt = raw.get("receipt") if isinstance(raw, dict) else None
-            except asyncio.CancelledError:
-                # CancelledError inherits from BaseException, not Exception,
-                # so the error clause below never sees a mid-flight cancel:
-                # without this clause the invoke unwinds with no trace
-                # scheduled, while a receipt the pipeline already persisted
-                # keeps the scope-minted trace id — a dangling receipt link.
-                # The receipt id is unknowable here (the receipt, if any,
-                # never returned), so the trace carries the linkage the
-                # adapter does know and the cancellation re-raises unchanged.
-                langfuse_tracing.schedule_invoke_trace(
-                    tool_name=request.tool_name,
-                    permit_id=request.permit_id,
-                    receipt_id=None,
-                    outcome="cancelled",
-                    latency_ms=int((time.perf_counter() - started_perf) * 1000),
-                    started_at=started_at,
-                    ended_at=datetime.now(timezone.utc),
-                    error_type="CancelledError",
-                    trace_id=trace_id,
-                )
+            except (asyncio.CancelledError, Exception) as exc:
+                if trace_id is not None:
+                    if isinstance(exc, asyncio.CancelledError):
+                        outcome = "cancelled"
+                    elif isinstance(exc, ToolPermissionDenied):
+                        outcome = "denied"
+                    else:
+                        outcome = _pending_or_retryable_outcome(exc) or "error"
+                    _trace_attempt(
+                        trace_id,
+                        started_at,
+                        started_perf,
+                        receipt=getattr(exc, "receipt", None),
+                        outcome=outcome,
+                        error_type=type(exc).__name__,
+                    )
                 raise
-            except Exception as exc:
-                exc_receipt = _receipt_fields(getattr(exc, "receipt", None))
-                langfuse_tracing.schedule_invoke_trace(
-                    tool_name=exc_receipt.get("tool") or request.tool_name,
-                    permit_id=exc_receipt.get("permit_id") or request.permit_id,
-                    receipt_id=exc_receipt.get("receipt_id"),
-                    outcome=(
-                        exc_receipt.get("outcome")
-                        or _pending_or_retryable_outcome(exc)
-                        or "error"
-                    ),
-                    latency_ms=int((time.perf_counter() - started_perf) * 1000),
-                    started_at=started_at,
-                    ended_at=datetime.now(timezone.utc),
-                    error_type=type(exc).__name__,
-                    trace_id=trace_id,
-                )
-                raise
-            result_receipt = _receipt_fields(receipt)
-            langfuse_tracing.schedule_invoke_trace(
-                tool_name=result_receipt.get("tool") or request.tool_name,
-                permit_id=result_receipt.get("permit_id") or request.permit_id,
-                receipt_id=result_receipt.get("receipt_id"),
-                outcome=result_receipt.get("outcome")
-                or (
-                    "failed"
+            if trace_id is not None:
+                _trace_attempt(
+                    trace_id,
+                    started_at,
+                    started_perf,
+                    receipt=receipt,
+                    outcome="failed"
                     if isinstance(raw, dict) and raw.get("isError")
-                    else "succeeded"
-                ),
-                latency_ms=int((time.perf_counter() - started_perf) * 1000),
-                started_at=started_at,
-                ended_at=datetime.now(timezone.utc),
-                trace_id=trace_id,
-            )
+                    else "succeeded",
+                )
 
-        receipt = raw.get("receipt") if isinstance(raw, dict) else None
         return GovernedResult(
             protocol=self.protocol,
             raw=raw,

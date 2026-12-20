@@ -1,10 +1,9 @@
 """Langfuse invoke tracing: payload shape, fail-open emit, adapter hook.
 
 The service tests pin the OTLP contract (one trace + one child span per
-governed invoke, linkage metadata only, no idempotency key or digest) and the fail-open contract (unconfigured, unreachable, or
-erroring Langfuse never raises into the invoke path). The adapter tests
-prove the hook fires on real governed invoke outcomes — a receipted
-success and a receipted denial — through the production pipeline.
+governed invoke, no idempotency key or digest). The adapter tests
+cover real successes, replays, and denials, including when the collector
+is unavailable.
 
 Ported from the agent-middleware-api suite. The receipt-row reverse link
 (storing the trace id on the receipt) is not covered here: the gateway
@@ -40,7 +39,11 @@ from app.core.langfuse_tracing import (
     schedule_invoke_trace,
 )
 from app.main import app
-from app.routers.mcp import HumanApprovalPendingSignal, ToolPermissionDenied
+from app.routers.mcp import (
+    HumanApprovalPendingSignal,
+    OriginDenied,
+    ToolPermissionDenied,
+)
 from app.schemas.billing import ServiceCategory
 from app.services.agent_money import get_agent_money
 from app.services.audit_log import record_audit_event
@@ -202,7 +205,7 @@ async def test_payload_shape_and_metadata(product_receipt_id):
     assert root_attributes["langfuse.trace.metadata.latency_ms"] == "1250"
     assert not any("idempotency" in key for key in root_attributes)
 
-    assert child_span["name"] == "governed_dispatch"
+    assert child_span["name"] == "governed_invoke"
     assert child_span["traceId"] == _OTLP_TRACE_ID
     assert child_span["parentSpanId"] == root_span["spanId"]
     assert child_span["spanId"] != root_span["spanId"]
@@ -278,7 +281,7 @@ async def test_emit_posts_well_formed_otlp(product_receipt_id):
     spans = _spans(captured["body"])
     assert [span["name"] for span in spans] == [
         "finance.abc123",
-        "governed_dispatch",
+        "governed_invoke",
     ]
     assert (
         _attributes(spans[0])["langfuse.trace.metadata.receipt_id"]
@@ -827,6 +830,7 @@ async def product_receipt_id(client, clean_database):
 async def test_adapter_hook_traces_success_and_denial(
     client, clean_database, monkeypatch
 ):
+    _configure_langfuse_env(monkeypatch)
     recorded: list = []
     monkeypatch.setattr(
         langfuse_tracing,
@@ -1038,7 +1042,7 @@ async def test_adapter_cancelled_invoke_schedules_cancelled_trace(
 
     registry = get_service_registry()
     try:
-        adapter, request, permit, _wallet_id = await _cancel_scenario(
+        adapter, request, _permit, _wallet_id = await _cancel_scenario(
             client,
             service_id="langfuse-cancel-hung",
             func=hung_tool,
@@ -1057,8 +1061,8 @@ async def test_adapter_cancelled_invoke_schedules_cancelled_trace(
         # no trace was ever scheduled for the cancelled invoke.
         assert len(recorded) == 1
         trace = recorded[0]
-        assert trace["tool_name"] == "langfuse-cancel-hung"
-        assert trace["permit_id"] == permit["permit_id"]
+        assert trace["tool_name"] == "mcp.invoke"
+        assert trace["permit_id"] is None
         assert trace["receipt_id"] is None
         assert trace["outcome"] == "cancelled"
         assert trace["error_type"] == "CancelledError"
@@ -1391,6 +1395,8 @@ async def test_adapter_retryable_pause_traces_non_error_outcome(
     assert trace["outcome"] == "human_approval_pending"
     assert trace["error_type"] == "HumanApprovalPendingSignal"
     assert trace["outcome"] != "error"
+    assert trace["tool_name"] == "mcp.invoke"
+    assert trace["permit_id"] is None
 
 
 def test_emit_clients_disable_trust_env(monkeypatch):
@@ -1591,3 +1597,178 @@ async def test_outage_warnings_are_safe_and_rate_limited(monkeypatch, caplog):
     )
     assert caplog.text.count("langfuse trace emit failed") == 2
     assert "status=503" in caplog.text
+
+
+@pytest.fixture
+async def local_collector(monkeypatch, request):
+    """Keep the adapter, scheduler and exporter real. Intercept only HTTP."""
+    _configure_langfuse_env(monkeypatch)
+    payloads = []
+    status = getattr(request, "param", 200)
+
+    def collect(export):
+        payloads.append(json.loads(export.content))
+        return httpx.Response(status, json={})
+
+    build = langfuse_tracing._build_emit_client
+    monkeypatch.setattr(langfuse_tracing, "_client", None)
+    monkeypatch.setattr(langfuse_tracing, "_client_config", None)
+    monkeypatch.setattr(
+        langfuse_tracing,
+        "_build_emit_client",
+        lambda config: build(config, transport=httpx.MockTransport(collect)),
+    )
+    try:
+        yield payloads
+    finally:
+        await langfuse_tracing.shutdown()
+
+
+@pytest.mark.parametrize("local_collector", [200, 503], indirect=True)
+async def test_governed_replay_exports_two_invokes_for_one_effect(
+    client, clean_database, local_collector
+):
+    provisioned = await provision_agent_wallet(client)
+    wallet_id = provisioned["agent_wallet_id"]
+    headers = provisioned["agent_headers"]
+    auth = await get_auth_context(headers["X-API-Key"])
+    registry = get_service_registry()
+    tool = "langfuse-replay"
+    calls = []
+
+    def echo(message):
+        calls.append(message)
+        return {"reply": "private-tool-result"}
+
+    registry.register_local(
+        service_id=tool,
+        name=tool,
+        description="Replay tracing test",
+        category=ServiceCategory.AGENT_COMMS,
+        func=echo,
+        credits_per_unit=2.0,
+        unit_name="call",
+    )
+    try:
+        permit = await create_tool_permit(
+            client, wallet_id=wallet_id, key_id=provisioned["key_id"], tool_name=tool
+        )
+        raw = {
+            "params": {
+                "name": tool,
+                "arguments": {"message": "private-tool-input"},
+                "mcpContext": {
+                    "wallet_id": wallet_id,
+                    "permit_id": permit["permit_id"],
+                    "idempotency_key": "private-replay-key",
+                },
+            }
+        }
+        adapter = McpGovernedAdapter()
+        request = await adapter.normalize_request(
+            raw, auth=auth, money=get_agent_money()
+        )
+        first = await adapter.invoke(request)
+        retry = await adapter.invoke(request)
+        await langfuse_tracing.drain_pending()
+        assert first.receipt is not None
+        assert retry.receipt == first.receipt
+        assert calls == ["private-tool-input"]
+        stored, total = await get_receipt_service().list_receipts(
+            wallet_id=wallet_id, tool=tool
+        )
+        assert total == 1
+        assert _receipt_fields(stored[0])["receipt_id"] == first.receipt["receipt_id"]
+        ledger = await client.get(f"/v1/billing/ledger/{wallet_id}", headers=headers)
+        assert ledger.status_code == 200
+        debits = [
+            e
+            for e in ledger.json()["entries"]
+            if tool in e["description"] and e["service_category"] == "agent_comms"
+        ]
+        assert len(debits) == 1
+        assert len(local_collector) == 2
+        assert len({_spans(payload)[0]["traceId"] for payload in local_collector}) == 2
+        for payload in local_collector:
+            root, child = _spans(payload)
+            assert child["parentSpanId"] == root["spanId"]
+            assert (
+                _attributes(root)["langfuse.trace.metadata.receipt_id"]
+                == first.receipt["receipt_id"]
+            )
+            assert (
+                _attributes(root)["langfuse.trace.metadata.permit_id"]
+                == permit["permit_id"]
+            )
+            assert "private-" not in json.dumps(payload)
+            assert child["name"] == "governed_invoke"
+    finally:
+        registry.unregister_local(tool)
+
+
+async def test_unreceipted_denial_omits_caller_fields(
+    client, clean_database, monkeypatch, local_collector
+):
+    async def refuse(**kwargs):
+        raise OriginDenied("private-denial-detail")
+
+    monkeypatch.setattr("app.routers.mcp._execute_registered_tool", refuse)
+    provisioned = await provision_agent_wallet(client)
+    auth = await get_auth_context(provisioned["agent_headers"]["X-API-Key"])
+    adapter = McpGovernedAdapter()
+    request = await adapter.normalize_request(
+        {
+            "params": {
+                "name": "private-request-text",
+                "arguments": {},
+                "mcpContext": {
+                    "wallet_id": provisioned["agent_wallet_id"],
+                    "permit_id": "private-caller-input",
+                },
+            }
+        },
+        auth=auth,
+        money=get_agent_money(),
+    )
+    with pytest.raises(OriginDenied, match="private-denial-detail"):
+        await adapter.invoke(request)
+    await langfuse_tracing.drain_pending()
+    assert len(local_collector) == 1
+    assert "private-" not in json.dumps(local_collector)
+    root, child = _spans(local_collector[0])
+    assert root["name"] == "mcp.invoke"
+    assert child["name"] == "governed_invoke"
+    attrs = _attributes(root)
+    assert attrs["langfuse.trace.metadata.outcome"] == "denied"
+    assert "langfuse.trace.metadata.permit_id" not in attrs
+    assert "langfuse.trace.metadata.receipt_id" not in attrs
+
+
+async def test_disabled_scope_stays_disabled_until_return(
+    client, clean_database, monkeypatch, local_collector
+):
+    monkeypatch.setenv("LANGFUSE_HOST", "")
+
+    async def pause(**kwargs):
+        _configure_langfuse_env(monkeypatch)
+        raise HumanApprovalPendingSignal("human_approval_pending")
+
+    monkeypatch.setattr("app.routers.mcp._execute_registered_tool", pause)
+    provisioned = await provision_agent_wallet(client)
+    auth = await get_auth_context(provisioned["agent_headers"]["X-API-Key"])
+    adapter = McpGovernedAdapter()
+    request = await adapter.normalize_request(
+        {
+            "params": {
+                "name": "langfuse-disabled",
+                "arguments": {},
+                "mcpContext": {"wallet_id": provisioned["agent_wallet_id"]},
+            }
+        },
+        auth=auth,
+        money=get_agent_money(),
+    )
+    with pytest.raises(HumanApprovalPendingSignal):
+        await adapter.invoke(request)
+    await langfuse_tracing.drain_pending()
+    assert local_collector == []

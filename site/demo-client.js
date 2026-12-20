@@ -61,7 +61,7 @@ const demoClient = (() => {
       if (code === 429 || code === 503) {
         const seconds = retryDelay(response.headers?.get("Retry-After"));
         const reason = code === 429 ? "Demo key requests are rate limited." :
-          "Demo key issuance is temporarily unavailable.";
+          "Demo key issuance is temporarily unavailable. You can verify the published sample offline.";
         const advice = seconds ? waitMessage(seconds) : "Please try again later.";
         return { code, message: reason + " " + advice, seconds };
       }

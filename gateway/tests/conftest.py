@@ -138,18 +138,22 @@ for _name in _LANGFUSE_FIELDS:
 
 
 @pytest.fixture(autouse=True)
-def disable_external_langfuse(monkeypatch):
+def disable_external_langfuse():
     """Isolate cached settings too. Tracing tests opt in with mock transports."""
     from pydantic import SecretStr
 
     from app.core.config import get_settings
 
-    settings = get_settings()
-    for name in _LANGFUSE_FIELDS:
-        monkeypatch.setenv(name, "")
-        monkeypatch.setattr(
-            settings, name, "" if name == "LANGFUSE_HOST" else SecretStr("")
-        )
+    # Keep a separate patch lifetime. Depending on pytest's monkeypatch
+    # fixture here would keep per-test database faults active during cleanup.
+    with pytest.MonkeyPatch.context() as patch:
+        settings = get_settings()
+        for name in _LANGFUSE_FIELDS:
+            patch.setenv(name, "")
+            patch.setattr(
+                settings, name, "" if name == "LANGFUSE_HOST" else SecretStr("")
+            )
+        yield
 
 
 # Set up SQLite for testing before any imports

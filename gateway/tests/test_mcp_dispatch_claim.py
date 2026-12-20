@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from types import TracebackType
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -455,7 +456,12 @@ async def test_mark_upstream_send_started_recovers_lost_commit_acknowledgement(
     original_exit = AsyncSessionTransaction.__aexit__
     acknowledgement_lost = False
 
-    async def lose_commit_ack(self, exc_type, exc, tb):  # noqa: ANN001
+    async def lose_commit_ack(
+        self: AsyncSessionTransaction,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> bool | None:
         nonlocal acknowledgement_lost
         result = await original_exit(self, exc_type, exc, tb)
         if exc_type is None and not acknowledgement_lost:

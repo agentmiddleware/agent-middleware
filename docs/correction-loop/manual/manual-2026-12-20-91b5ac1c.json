@@ -1,0 +1,16 @@
+{
+  "agent": "codex",
+  "correction": "Check the local echo price before spending issuance quota. Prefer the exact amount and treat invalid amounts as unavailable.",
+  "date": "2026-12-20",
+  "id": "manual-2026-12-20-91b5ac1c",
+  "path": "gateway/app/services/upstream_mcp.py",
+  "pattern": null,
+  "pr": 607,
+  "repo": "agentmiddleware/agent-middleware",
+  "resolved": false,
+  "reviewer": "coderabbitai",
+  "severity": "blocking",
+  "source": "manual",
+  "url": "https://github.com/agentmiddleware/agent-middleware/pull/607",
+  "wrong": "Local echo was considered available before comparing the exact local cost with the demo spending caps."
+}

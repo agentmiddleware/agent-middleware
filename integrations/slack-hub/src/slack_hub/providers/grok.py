@@ -72,6 +72,11 @@ class GrokProvider:
                 credits=Decimal("0"),
                 error_code="provider_error",
             )
+        if response.status_code != 200:
+            # This synchronous completion endpoint has no worker handoff
+            # protocol. A 202, partial response or redirect may follow a send
+            # but cannot confirm a final result, even with a choices body.
+            return ProviderResult("uncertain", "", Decimal("0"), error_code="provider_error")
         try:
             payload = response.json()
         except ValueError:

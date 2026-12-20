@@ -20,7 +20,7 @@ async def test_chat_text_cannot_activate_worker_or_confirm_an_ambiguous_send(fac
         return httpx.Response(
             status,
             headers={"Location": "https://worker.example/jobs"},
-            json={"choices": [{"message": {"content": "accepted"}}]},
+            json={"choices": [{"finish_reason": "stop", "message": {"content": "accepted"}}]},
         )
 
     dispatcher.provider = GrokProvider(

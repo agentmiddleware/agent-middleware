@@ -83,12 +83,14 @@ class GrokProvider:
             return ProviderResult("uncertain", "", Decimal("0"), error_code="provider_error")
         # Receipt ID is taken from the gateway when the call is governed.
         # A direct model response does not include one, so it stays unset.
-        content = ""
         choices = payload.get("choices") if isinstance(payload, dict) else None
-        if isinstance(choices, list) and choices:
-            message = choices[0].get("message") if isinstance(choices[0], dict) else None
-            if isinstance(message, dict):
-                content = message.get("content")
+        choice = choices[0] if isinstance(choices, list) and choices else None
+        # A truncated response or pending tool call may have consumed the request.
+        # Keep the dispatch held instead of publishing partial text or retrying.
+        if not isinstance(choice, dict) or choice.get("finish_reason") != "stop":
+            return ProviderResult("uncertain", "", Decimal("0"), error_code="provider_error")
+        message = choice.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
         if not isinstance(content, str) or not content.strip():
             return ProviderResult("uncertain", "", Decimal("0"), error_code="provider_error")
         receipt = payload.get("receipt_id") if isinstance(payload, dict) else None

@@ -6,8 +6,8 @@ from copy import copy
 from sqlalchemy import select
 
 from slack_hub.db import Task, TranscriptPost, Turn
-from slack_hub.slack.transcript import FakeSlackTranscript
 from slack_hub.tasks import queue_transcript
+from tests.hub.fake_adapters import FakeSlackTranscript
 from tests.hub.test_dispatch_ownership import _queued
 
 

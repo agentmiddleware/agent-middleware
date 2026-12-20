@@ -32,13 +32,12 @@ from slack_hub.hub_errors import HubError
 from slack_hub.limits import Limiter, load_limiter
 from slack_hub.permits import PermitPort, build_permit_client
 from slack_hub.providers.base import Provider
-from slack_hub.providers.fake import FakeProvider
 from slack_hub.providers.grok import GrokProvider
 from slack_hub.queue import DurableQueue, PostgresQueue
 from slack_hub.settings import HubSettings, assert_idempotency_key
 from slack_hub.slack.events import handle_event_callback
 from slack_hub.slack.signature import secure_compare, verify_slack_signature
-from slack_hub.slack.transcript import FakeSlackTranscript, HttpSlackTranscript, SlackTranscript
+from slack_hub.slack.transcript import HttpSlackTranscript, SlackTranscript
 from slack_hub.tasks import append_worker_turn as write_worker_turn
 from slack_hub.tasks import (
     approve_task,
@@ -140,6 +139,7 @@ class AppDeps:
 
 
 def build_deps(settings: HubSettings, *, clock: Clock | None = None) -> AppDeps:
+    settings.require_runtime_adapters()
     engine = make_engine(settings.database_url)
     factory = make_session_factory(engine)
 
@@ -148,26 +148,18 @@ def build_deps(settings: HubSettings, *, clock: Clock | None = None) -> AppDeps:
     ack_factory = make_session_factory(ack_engine)
 
     clock = clock or SystemClock()
-    if settings.hub_provider == "grok":
-        provider: Provider = GrokProvider(
-            base_url=settings.grok_api_base,
-            model=settings.grok_model,
-            api_key=settings.grok_api_key,
-        )
-    else:
-        provider = FakeProvider()
-    if settings.hub_env == "production":
-        transcript: SlackTranscript = HttpSlackTranscript(settings.slack_bot_token)
-    else:
-        transcript = FakeSlackTranscript()
     return AppDeps(
         settings=settings,
         session_factory=factory,
         ack_session_factory=ack_factory,
         queue=PostgresQueue(factory, clock),
         limiter=load_limiter(settings, clock=clock, session_factory=factory),
-        provider=provider,
-        transcript=transcript,
+        provider=GrokProvider(
+            base_url=settings.grok_api_base,
+            model=settings.grok_model,
+            api_key=settings.grok_api_key,
+        ),
+        transcript=HttpSlackTranscript(settings.slack_bot_token),
         permits=build_permit_client(settings),
         clock=clock,
     )

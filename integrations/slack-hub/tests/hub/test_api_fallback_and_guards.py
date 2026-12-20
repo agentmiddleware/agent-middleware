@@ -378,7 +378,7 @@ def test_production_guard_rejects_test_secrets(monkeypatch: pytest.MonkeyPatch) 
         )
     loaded = HubSettings(_env_file=str(FIXTURES / "settings_test.env"))
     assert loaded.slack_signing_secret == SECRET
-    assert loaded.hub_provider == "fake"
+    assert loaded.hub_provider == "grok"
     assert loaded.hub_run_dispatcher is False
 
 
@@ -478,9 +478,8 @@ def test_migrations_sqlite_and_postgres_sql(
         settings.database_url = url
         from slack_hub.app import AppDeps
         from slack_hub.limits import FixtureLimiter
-        from slack_hub.providers.fake import FakeProvider
         from slack_hub.queue import PostgresQueue
-        from slack_hub.slack.transcript import FakeSlackTranscript
+        from tests.hub.fake_adapters import FakeProvider, FakeSlackTranscript
         from tests.hub.permit_client import FakePermitClient
 
         deps = AppDeps(

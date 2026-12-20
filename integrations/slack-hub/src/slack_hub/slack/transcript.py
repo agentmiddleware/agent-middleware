@@ -60,23 +60,6 @@ class SlackTranscript(Protocol):
         """Post text and return the Slack message ts."""
 
 
-class FakeSlackTranscript:
-    """Records posts in memory. Set ``fail`` to simulate Slack being down."""
-
-    def __init__(self, *, fail: bool = False) -> None:
-        self.fail = fail
-        self.posts: list[dict[str, str | None]] = []
-
-    async def post(self, *, channel_id: str, thread_ts: str | None, text: str) -> str:
-        if self.fail:
-            raise SlackPostRejected("slack transcript unavailable")
-        ts = f"1700000000.{len(self.posts):06d}"
-        self.posts.append(
-            {"channel_id": channel_id, "thread_ts": thread_ts, "text": text, "ts": ts}
-        )
-        return ts
-
-
 class HttpSlackTranscript:
     """Posts through Slack's Web API. Tests inject a mock transport."""
 

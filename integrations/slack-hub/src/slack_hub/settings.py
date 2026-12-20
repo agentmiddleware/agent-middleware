@@ -80,7 +80,7 @@ class HubSettings(BaseSettings):
     """Process environment for one hub instance.
 
     ``HUB_ENV=production`` refuses secrets that start with ``TEST-ONLY-``,
-    the fake provider, and a fallback base URL that is not HTTPS.
+    and requires an HTTPS fallback URL when configured.
     """
 
     model_config = SettingsConfigDict(env_file=None, extra="ignore", populate_by_name=True)
@@ -148,7 +148,7 @@ class HubSettings(BaseSettings):
     )
     hub_rate_per_minute: int = Field(default=30, ge=1, validation_alias="HUB_RATE_PER_MINUTE")
     hub_limiter: str = Field(default="perf", validation_alias="HUB_LIMITER")
-    hub_provider: Literal["fake", "grok"] = Field(default="fake", validation_alias="HUB_PROVIDER")
+    hub_provider: Literal["grok"] | None = Field(default=None, validation_alias="HUB_PROVIDER")
     grok_api_base: str = Field(default="", validation_alias="GROK_API_BASE")
     grok_model: str = Field(default="", validation_alias="GROK_MODEL")
     grok_api_key: str = Field(default="", validation_alias="GROK_API_KEY")
@@ -192,6 +192,21 @@ class HubSettings(BaseSettings):
             return [part.strip() for part in parsed.split(",") if part.strip()]
         return parsed
 
+    def require_runtime_adapters(self) -> None:
+        """Validate live delivery before allocating pools or leasing work."""
+        if self.hub_provider != "grok":
+            raise ValueError("set HUB_PROVIDER=grok to enable live delivery")
+        base = urlsplit(self.grok_api_base)
+        if base.scheme not in {"http", "https"} or not base.hostname:
+            raise ValueError("configure GROK_API_BASE for live delivery")
+        for name, value in (
+            ("GROK_MODEL", self.grok_model),
+            ("GROK_API_KEY", self.grok_api_key),
+            ("SLACK_BOT_TOKEN", self.slack_bot_token),
+        ):
+            if value.strip() in {"", "change-me"} or value.strip().startswith(_TEST_PREFIX):
+                raise ValueError(f"configure {name} for live delivery")
+
     @model_validator(mode="after")
     def _production_guard(self) -> HubSettings:
         if self.hub_env != "production":
@@ -214,8 +229,8 @@ class HubSettings(BaseSettings):
                 raise ValueError("production rejects secrets that start with TEST-ONLY-")
         if not self.database_url.startswith("postgresql+asyncpg://"):
             raise ValueError("production requires a PostgreSQL hub database")
-        if self.hub_provider == "fake":
-            raise ValueError("production rejects HUB_PROVIDER=fake")
+        if self.hub_provider != "grok":
+            raise ValueError("production requires HUB_PROVIDER=grok")
         if self.hub_fallback_base_url and not self.hub_fallback_base_url.lower().startswith(
             "https://"
         ):

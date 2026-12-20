@@ -15,11 +15,10 @@ from slack_hub.app import AppDeps, create_app
 from slack_hub.clock import FrozenClock
 from slack_hub.db import Base, make_engine, make_session_factory
 from slack_hub.limits import FixtureLimiter
-from slack_hub.providers.fake import FakeProvider
 from slack_hub.queue import PostgresQueue
 from slack_hub.settings import HubSettings
 from slack_hub.slack.signature import sign_slack_body
-from slack_hub.slack.transcript import FakeSlackTranscript
+from tests.hub.fake_adapters import FakeProvider, FakeSlackTranscript
 from tests.hub.permit_client import FakePermitClient
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -63,7 +62,6 @@ def hub_settings() -> HubSettings:
         hub_fallback_key_tenants={"hub-test": "tenant-test"},
         hub_fallback_base_url="https://partner.example.com",
         slack_hub_base_url="https://test.example.com",
-        hub_provider="fake",
         hub_limiter="fixture",
         hub_run_dispatcher=False,
         hub_default_budget_credits=100,

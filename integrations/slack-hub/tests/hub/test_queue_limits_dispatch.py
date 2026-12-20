@@ -21,11 +21,10 @@ from slack_hub.limits import (
     load_limiter,
 )
 from slack_hub.providers.base import ProviderResult
-from slack_hub.providers.fake import FakeProvider
 from slack_hub.queue import InMemoryQueue, Job, PostgresQueue
-from slack_hub.slack.transcript import FakeSlackTranscript
 from slack_hub.tasks import append_worker_turn, create_task
 from tests.hub.conftest import NOW, hub_settings
+from tests.hub.fake_adapters import FakeProvider, FakeSlackTranscript
 from tests.hub.permit_client import FakePermitClient
 
 
@@ -408,11 +407,20 @@ async def test_dispatcher_real_limiter_on_sqlite(factory) -> None:
 
 async def test_build_deps_passes_session_factory() -> None:
     from slack_hub.app import build_deps
+    from slack_hub.providers.grok import GrokProvider
+    from slack_hub.slack.transcript import HttpSlackTranscript
 
     settings = hub_settings()
     settings.hub_limiter = "perf"
+    settings.hub_provider = "grok"
+    settings.grok_api_base = "https://provider.example"
+    settings.grok_model = "test"
+    settings.grok_api_key = "unused"
+    settings.slack_bot_token = "unused"
     deps = build_deps(settings)
     try:
+        assert isinstance(deps.provider, GrokProvider)
+        assert isinstance(deps.transcript, HttpSlackTranscript)
         assert isinstance(deps.limiter, PerfLimiterAdapter)
         assert deps.limiter._impl._session_factory is deps.session_factory
         assert deps.limiter._impl.config.max_turns == settings.hub_default_max_turns

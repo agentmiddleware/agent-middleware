@@ -7,7 +7,7 @@ from sqlalchemy import select
 
 from slack_hub.db import Dispatch, Task, Turn
 from slack_hub.providers.base import ProviderResult
-from slack_hub.providers.fake import FakeProvider
+from tests.hub.fake_adapters import FakeProvider
 
 from .test_dispatch_ownership import _queued
 

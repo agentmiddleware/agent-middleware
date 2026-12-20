@@ -45,14 +45,21 @@ A separate worker can run `python -m slack_hub.dispatcher`. The API process
 also runs the dispatcher loop when `HUB_RUN_DISPATCHER=1` (the default).
 See [dispatch recovery](docs/dispatch-recovery.md) before releasing held work.
 
+For live delivery, explicitly set `HUB_PROVIDER=grok`, `GROK_API_BASE`,
+`GROK_MODEL`, `GROK_API_KEY` and `SLACK_BOT_TOKEN`. Development uses the
+same provider and Slack Web API adapters as production. The default app
+and dispatcher refuse to start without these settings. Offline tests
+inject their adapters directly.
+
 ## Worker handoff
 
 The bundled production Grok adapter returns a synchronous chat completion.
 It cannot send a job to a separate worker. Worker replies through Slack,
 the turns API and fallback delivery require a task in `awaiting_worker`.
-Only an injected provider that confirms a durable handoff or the development
-fixture can enter this state. Model text and HTTP 202 alone cannot establish
-a handoff.
+Only an injected provider that confirms a durable handoff can enter this
+state. Model text and HTTP 202 alone cannot establish a handoff. Grok
+completions require a nonempty first choice with `finish_reason=stop`.
+Incomplete responses are held for reconciliation.
 
 ## Dispatch limits
 

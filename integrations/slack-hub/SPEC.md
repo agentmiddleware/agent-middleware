@@ -41,15 +41,15 @@ integrations/slack-hub/
       signature.py       # v0 HMAC verify §5.1
       events.py          # event parsing, dedupe, command parsing
       allowlist.py       # team/channel/user/bot allowlist
-      transcript.py      # SlackTranscript protocol + FakeSlackTranscript (no network in tests)
+      transcript.py      # SlackTranscript protocol + HttpSlackTranscript
     providers/
       base.py            # Provider protocol
-      fake.py            # FakeProvider (deterministic)
-      grok.py            # GrokProvider skeleton: httpx, base URL+model+key from env, never called in tests
+      grok.py            # GrokProvider uses httpx with a mock transport in tests
     fallback/
       signing.py         # partner dispatch HMAC sign/verify §5.3
       client.py          # FallbackDispatchClient (httpx) with retries/backoff/idempotency
   tests/ (fixtures only; see §10)
+    hub/fake_adapters.py # Explicitly injected provider and Slack test doubles
 ```
 pyproject: name `slack-hub-agent-middleware`, license Apache-2.0 (match other integrations), deps:
 fastapi, uvicorn[standard], pydantic>=2.14.1,<2.15, pydantic-settings, sqlalchemy[asyncio]>=2, asyncpg,
@@ -297,10 +297,11 @@ bot_id → {slack_bot_id, requires_approval, token_env}), HUB_FALLBACK_KEYS (jso
 HUB_FALLBACK_KEY_BINDINGS (json key_id to org_id and bot_id), HUB_IDEMPOTENCY_HMAC_KEY,
 HUB_SLACK_REPLAY_WINDOW_SECONDS=300, HUB_APPROVAL_TTL_SECONDS=3600,
 HUB_DEFAULT_MAX_TURNS=20, HUB_DEFAULT_DEADLINE_SECONDS=3600, HUB_RATE_PER_MINUTE=30,
-HUB_LIMITER, HUB_PROVIDER (fake|grok), GROK_API_BASE, GROK_MODEL, GROK_API_KEY,
+HUB_LIMITER, HUB_PROVIDER=grok, GROK_API_BASE, GROK_MODEL, GROK_API_KEY,
 AMW_GATEWAY_URL, AMW_API_KEY, AMW_ISSUER_WALLET_ID, HUB_RUN_DISPATCHER.
-Production guard: in HUB_ENV=production, startup fails if any secret starts with `TEST-ONLY-`, if
-HUB_PROVIDER=fake, if a fallback base URL is not https, if HUB_LIMITER is the in-memory fixture
+Runtime delivery requires explicit Grok configuration and a Slack bot token in all environments.
+In HUB_ENV=production, startup fails if any secret starts with `TEST-ONLY-`,
+if a fallback base URL is not https, if HUB_LIMITER is the in-memory fixture
 (including the default perf adapter when SlackHubLimiter is not installed), or if a fallback key
 has no tenant, organization or worker binding.
 

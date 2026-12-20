@@ -5506,7 +5506,7 @@
           "Agent Discovery"
         ],
         "summary": "List Available MCP Tools",
-        "description": "Returns all available MCP tools with their schemas and pricing.",
+        "description": "Returns tool summaries and pricing. Follow mcp_tools_json to GET /mcp/tools.json for each tool's inputSchema. Send X-API-Key on both requests in production.",
         "operationId": "list_mcp_tools_v1_discover_tools_get",
         "responses": {
           "200": {
@@ -8187,6 +8187,18 @@
             ],
             "title": "Idempotency Key",
             "description": "Replay key for governed calls"
+          },
+          "intent_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Intent Id",
+            "description": "Optional caller binding for cross-key at-most-once. When set, a second dispatch for the same intent under a different request key is caught."
           }
         },
         "type": "object",

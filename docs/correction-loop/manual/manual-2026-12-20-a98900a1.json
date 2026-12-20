@@ -1,0 +1,16 @@
+{
+  "agent": "codex",
+  "correction": "Reject unsupported preview ports at startup and test the default, explicit and rejected ports.",
+  "date": "2026-12-20",
+  "id": "manual-2026-12-20-a98900a1",
+  "path": "site/preview_sandbox.py",
+  "pattern": null,
+  "pr": 605,
+  "repo": "agentmiddleware/agent-middleware",
+  "resolved": false,
+  "reviewer": "coderabbitai",
+  "severity": "blocking",
+  "source": "manual",
+  "url": "https://github.com/agentmiddleware/agent-middleware/pull/605",
+  "wrong": "The preview accepted ports where the browser could neither run a fresh demo nor inspect its receipt."
+}

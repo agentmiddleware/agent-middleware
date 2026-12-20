@@ -308,6 +308,10 @@ async def invoke_service(
         return response.json()
 
 
+class MissingMCPDependencyError(RuntimeError):
+    """The optional MCP runtime is missing or incompatible."""
+
+
 async def serve_async(
     transport: Literal["stdio", "sse"] = "stdio",
     port: int = 8001,
@@ -329,9 +333,10 @@ async def serve_async(
         from mcp.server.fastmcp.utilities.func_metadata import ArgModelBase
         from mcp.types import CallToolResult, TextContent
         from pydantic import ConfigDict
-    except ImportError:
-        print('Error: mcp package required. Install: pip install "amw-sdk[mcp]"')
-        return
+    except ImportError as exc:
+        raise MissingMCPDependencyError(
+            'A supported MCP runtime is required. Install with pip install "amw-sdk[mcp]"'
+        ) from exc
 
     class GatewayArguments(ArgModelBase):
         """Accept any argument object and hand it to the handler unchanged.
@@ -589,12 +594,15 @@ def main() -> None:
         list_tools(api_url=args.api_url, category=args.category, api_key=catalog_key)
 
     elif args.command == "serve":
-        serve(
-            transport=args.transport,
-            port=args.port,
-            api_url=args.api_url,
-            legacy_result_format=args.legacy_result_format,
-        )
+        try:
+            serve(
+                transport=args.transport,
+                port=args.port,
+                api_url=args.api_url,
+                legacy_result_format=args.legacy_result_format,
+            )
+        except MissingMCPDependencyError as exc:
+            parser.error(str(exc))
 
     else:
         parser.print_help()

@@ -152,6 +152,43 @@ sudo journalctl -u amw-uptime.service -n 20 --no-pager
 sudo /usr/bin/python3 -I /opt/amw-uptime/uptime_probe.py --check-heartbeat /var/lib/private/amw-uptime/last
 ```
 
+### Observe scheduled coverage
+
+Use a systemd version that supplies `TRIGGER_UNIT` to timer-activated services.
+The service passes `--timer`. An API run counts only when systemd also sets
+`TRIGGER_UNIT=amw-uptime.timer`. The manual service start above can test the
+heartbeat and network, but its result is `unconfirmed`. A direct CLI probe
+is `manual`. Check for a scheduled `complete` event with `source` equal to
+`timer` before relying on the feed. Manual results, site diagnostics and
+older records without all three API paths cannot fill gaps.
+
+Read a single monitor's trusted journal feed. The observer needs a full
+window on each invocation. Include a little extra for the current partial
+slot. Keep the state file in a private directory, serialize observations
+and use a different file per monitor. Run this diagnostic from a checkout
+with permission to read the service journal.
+
+```bash
+set -o pipefail
+umask 077
+mkdir -p "$HOME/.local/state/amw-uptime"
+journalctl -u amw-uptime.service --since "25 hours ago" --no-pager -o cat |
+  python3 -I scripts/ops/uptime_probe.py --observe "$HOME/.local/state/amw-uptime/observer.json"
+```
+
+Each `coverage` record counts the last 288 completed five-minute UTC slots
+for one API host. Start is inclusive and end is exclusive. Samples use
+completion time. An observed slot counts once and remains failed if any
+final result in that slot failed after retries. Unobserved slots remain
+missing. The latest valid sample, including the current unfinished slot,
+sets the live status. Failures take precedence at equal timestamps.
+
+A transition to failed or missing emits `alert`. A return to healthy emits
+`recovery`. The observer exits 0 when both hosts are currently healthy,
+1 for a recent failure or 2 for stale or absent data or state errors.
+Inspect missing and failed counts even on exit 0. The state file records
+transitions for deduplication. It does not establish notification delivery.
+
 ### Alerts and gaps
 
 Forward the JSON journal records to the approved monitoring system. They

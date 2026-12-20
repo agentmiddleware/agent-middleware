@@ -2,13 +2,16 @@
 
 import argparse
 import json
+import os
 import socket
 import ssl
+import sys
 import time
 from html.parser import HTMLParser
 from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, build_opener
 
 HOSTS = ("api.agentmiddleware.dev", "api.thisisatest.tech")
@@ -139,12 +142,13 @@ def check(open_url, url):
     return "ok"
 
 
-def probe(open_url, *, site=False):
+def host_results(open_url, *, site=False):
     pending = (
         list(SITE_PAGES)
         if site
         else [f"https://{host}{path}" for host in HOSTS for path in PATHS]
     )
+    hosts = dict.fromkeys((urlsplit(url).hostname for url in pending), 0)
     for attempt in (1, 2):
         if attempt == 2:
             time.sleep(20)
@@ -165,9 +169,15 @@ def probe(open_url, *, site=False):
             if result not in ("ok", "canonical_redirect"):
                 failed.append(url)
         if not failed:
-            return 0
+            break
         pending = failed
-    return 1
+    for url in failed:
+        hosts[urlsplit(url).hostname] = 1
+    return hosts
+
+
+def probe(open_url, *, site=False):
+    return max(host_results(open_url, site=site).values())
 
 
 def heartbeat_status(path):
@@ -179,6 +189,97 @@ def heartbeat_status(path):
     if not 0 <= age <= MAX_AGE or status not in ("0", "1"):
         return 2
     return int(status)
+
+
+def observe(lines, state_file, now):
+    """Read a single timer's journal independently of its next successful run."""
+    # The most recent 288 complete UTC slots exclude the in-progress slot.
+    end = now // 300
+    start = end - 288
+    samples = {host: {} for host in HOSTS}
+    latest = {}
+    for line in lines:
+        try:
+            record = json.loads(
+                line, object_pairs_hook=unique_object, parse_constant=reject_constant
+            )
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(record, dict) or record.get("event") != "complete":
+            continue
+        stamp, hosts = record.get("time"), record.get("hosts")
+        if (
+            type(stamp) is not int
+            or not 0 <= stamp <= now
+            or not isinstance(hosts, dict)
+        ):
+            continue
+        if record.get("source") != "timer" or record.get("paths") != list(PATHS):
+            continue
+        slot = stamp // 300
+        for host in HOSTS:
+            value = hosts.get(host)
+            if type(value) is not int or value not in (0, 1):
+                continue
+            latest[host] = max(latest.get(host, (-1, 0)), (stamp, value))
+            if start <= slot < end:
+                # Count each slot once and retain any observed failure.
+                samples[host][slot] = max(samples[host].get(slot, 0), value)
+
+    last = {}
+    try:
+        if state_file.exists():
+            last = json.loads(
+                state_file.read_text(encoding="ascii"), object_pairs_hook=unique_object
+            )
+            if (
+                not isinstance(last, dict)
+                or set(last) != set(HOSTS)
+                or any(
+                    value not in ("healthy", "failed", "missing")
+                    for value in last.values()
+                )
+            ):
+                raise ValueError("invalid observer state")
+    except (OSError, ValueError, RecursionError):
+        emit("observer_state_unreadable")
+        return 2
+
+    current = {}
+    for host in HOSTS:
+        stamp, failed = latest.get(host, (-1, 0))
+        if stamp < 0 or now - stamp > MAX_AGE:
+            condition = "missing"
+        else:
+            condition = "failed" if failed else "healthy"
+        current[host] = condition
+        if last.get(host) != condition:
+            if condition != "healthy":
+                emit("alert", host=host, reason=condition)
+            elif host in last:
+                emit("recovery", host=host, previous=last[host])
+        emit(
+            "coverage",
+            host=host,
+            status=condition,
+            last_completion=stamp if stamp >= 0 else None,
+            start=start * 300,
+            end=end * 300,
+            expected=288,
+            observed=len(samples[host]),
+            failed=sum(samples[host].values()),
+            missing=288 - len(samples[host]),
+        )
+    try:
+        temp = state_file.with_name(state_file.name + ".tmp")
+        temp.write_text(json.dumps(current), encoding="ascii")
+        temp.replace(state_file)
+    except OSError:
+        emit("observer_state_unwritable")
+        return 2
+    if "missing" in current.values():
+        return 2
+    return int("failed" in current.values())
 
 
 def main(argv=None):
@@ -193,7 +294,24 @@ def main(argv=None):
     mode.add_argument(
         "--check-heartbeat", type=Path, help="check local state without HTTP"
     )
+    mode.add_argument(
+        "--observe",
+        type=Path,
+        metavar="STATE",
+        help="read the API timer journal on stdin, report 24h coverage and save alert state",
+    )
+    parser.add_argument(
+        "--timer",
+        action="store_true",
+        help="classify API checks triggered by amw-uptime.timer",
+    )
     args = parser.parse_args(argv)
+    if args.timer and (not args.heartbeat or args.site):
+        parser.error("--timer requires an API probe with --heartbeat")
+    if args.observe:
+        if args.site:
+            parser.error("--observe accepts API samples only")
+        return observe(sys.stdin, args.observe, int(time.time()))
     if args.check_heartbeat:
         status = heartbeat_status(args.check_heartbeat)
         emit("heartbeat", status=status)
@@ -201,7 +319,16 @@ def main(argv=None):
     path = args.heartbeat
     if path and path.exists() and heartbeat_status(path) == 2:
         emit("heartbeat_gap", max_age_seconds=MAX_AGE)
-    status = probe(build_opener(NoRedirect()).open, site=args.site)
+    source = "manual"
+    if args.timer:
+        # A manual start of the same service gets the same argv but no timer trigger.
+        source = (
+            "timer"
+            if os.getenv("TRIGGER_UNIT") == "amw-uptime.timer"
+            else "unconfirmed"
+        )
+    hosts = host_results(build_opener(NoRedirect()).open, site=args.site)
+    status = max(hosts.values())
     if path:
         try:
             temp = path.with_name(path.name + ".tmp")
@@ -210,7 +337,10 @@ def main(argv=None):
         except OSError:
             emit("heartbeat_write_failed", probe_status=status)
             return 2
-    emit("complete", status=status)
+    if args.site:
+        emit("complete", status=status)
+    else:
+        emit("complete", status=status, hosts=hosts, paths=PATHS, source=source)
     return status
 
 

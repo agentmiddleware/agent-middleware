@@ -142,8 +142,19 @@ Check `dependencies.upstream_mcp.demo_echo.status` in
 `GET /health/dependencies` on each worker. A value of `registered`
 confirms startup discovery. It cannot guarantee that the next call will
 succeed. Check the primary ID and count separately. An unavailable demo can
-coexist with a healthy primary. When the gateway cannot serve the advertised
-echo scope, `POST /v1/demo/keys` returns 503 before consuming issuance quota.
+coexist with a healthy primary.
+
+With the dedicated binding enabled, issuance also repeats MCP discovery
+against the registered echo server. The probe lists tools without invoking
+them. Concurrent requests on one worker share a single discovery. Its
+deadline is two seconds, with up to 250 ms extra for queueing. The worker
+caches both positive and negative results for five seconds. A very recent
+outage or recovery may take that long to affect issuance. If startup
+registration failed, restore the dependency and restart the worker. A
+changed input or output schema requires review and fresh registration.
+
+When the gateway cannot serve the advertised echo scope,
+`POST /v1/demo/keys` returns 503 before consuming issuance quota.
 Offer the published receipt or local walkthrough during an outage. Preserve
 existing operation files and reconcile any uncertain call before starting
 another operation.

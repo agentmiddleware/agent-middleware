@@ -19,6 +19,7 @@ from app.db.database import get_session_factory
 from app.db.models import McpDispatchAttemptModel as Attempt, ReceiptModel as Receipt
 from app.db.transparency_models import TransparencyCheckpoint, TransparencyHead
 from app.services.mcp_dispatch_attempts import (
+    DISPATCH_TERMINAL_IDLE_SECONDS,
     DUPLICATE_DENIAL_REASON_CODE,
     MAX_UPSTREAM_CALL_TIMEOUT_SECONDS,
     MAX_UPSTREAM_CONNECT_TIMEOUT_SECONDS,
@@ -122,7 +123,7 @@ async def pilot_status() -> dict[str, Any]:
             connect_timeout_seconds=MAX_UPSTREAM_CONNECT_TIMEOUT_SECONDS,
             call_timeout_seconds=MAX_UPSTREAM_CALL_TIMEOUT_SECONDS,
         ),
-        terminal_idle_seconds=300,
+        terminal_idle_seconds=DISPATCH_TERMINAL_IDLE_SECONDS,
     )
     async with get_session_factory()() as session:
         reason = col(Receipt.reason_code)
@@ -138,7 +139,11 @@ async def pilot_status() -> dict[str, Any]:
             "outcomes": await _outcomes(session, now),
             "dispatches": {
                 "overdue": dispatches.reconciliation_backlog,
+                "active_idle_seconds": dispatches.active_idle_seconds,
+                "terminal_idle_seconds": dispatches.terminal_idle_seconds,
                 "stale_active": dispatches.stale_active,
+                "releasable_budget": dispatches.releasable_budget,
+                "budget_only": dispatches.budget_only,
                 "unfinalized_terminal": dispatches.unfinalized_terminal,
                 "terminal_idempotency_incomplete": dispatches.terminal_idempotency_incomplete,
             },

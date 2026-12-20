@@ -143,9 +143,11 @@ def build_deps(settings: HubSettings, *, clock: Clock | None = None) -> AppDeps:
     engine = make_engine(settings.database_url)
     factory = make_session_factory(engine)
 
-    # Dedicated pool for fast ack-path dedup inserts (larger to handle bursts)
-    ack_engine = make_engine(settings.database_url, ack_pool=True)
-    ack_factory = make_session_factory(ack_engine)
+    # Each in-memory SQLite engine owns its own database. Share the pool so
+    # processing sees committed ACKs. PostgreSQL keeps its dedicated ACK pool.
+    ack_factory = factory
+    if engine.dialect.name != "sqlite":
+        ack_factory = make_session_factory(make_engine(settings.database_url, ack_pool=True))
 
     clock = clock or SystemClock()
     return AppDeps(
@@ -554,64 +556,33 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
             background=_make_event_background(deps, payload, retry_num),
         )
 
-    async def _authenticate_and_get_tenant(request: Request) -> tuple[str, str, str]:
-        """Authenticate API token FIRST, before body parsing.
+    async def _tenant_workspace(
+        session: AsyncSession, tenant_id: str, *, lock: bool = False
+    ) -> str:
+        """A tenant token cannot select among multiple active workspaces."""
+        from sqlalchemy import select
 
-        Returns (amw_tenant_id, slack_team_id, org_id).
-        Raises HubError with 401 if token is missing, invalid, or revoked.
-        MEDIUM 7: Uses constant-time comparison via hmac.compare_digest.
-        """
-        import hashlib
-        import hmac
+        from slack_hub.db import Installation
 
-        from slack_hub.db import ApiToken, Installation
-
-        header = request.headers.get("authorization") or ""
-        token = header[7:].strip() if header.lower().startswith("bearer ") else ""
-        if not token:
-            raise HubError("unauthorized", detail="bearer token required")
-
-        token_sha256 = hashlib.sha256(token.encode()).hexdigest()
-
-        async with deps.session_factory() as session:
-            from sqlalchemy import select
-
-            api_token_row = await session.scalar(
-                select(ApiToken).where(
-                    ApiToken.token_sha256 == token_sha256,
-                    ApiToken.revoked_at.is_(None),
-                )
+        query = (
+            select(Installation.slack_team_id)
+            .where(Installation.amw_tenant_id == tenant_id, Installation.revoked_at.is_(None))
+            .limit(2)
+        )
+        workspaces = (await session.scalars(query.with_for_update() if lock else query)).all()
+        if len(workspaces) != 1:
+            raise HubError(
+                "installation_not_found",
+                detail="exactly one active installation required for this tenant",
             )
-            if api_token_row is None:
-                raise HubError("unauthorized", detail="invalid or revoked token")
-
-            # MEDIUM 7: Constant-time verification
-            if not hmac.compare_digest(api_token_row.token_sha256, token_sha256):
-                raise HubError("unauthorized", detail="invalid or revoked token")
-
-            amw_tenant_id = api_token_row.amw_tenant_id
-
-            # Get slack_team_id from installation for this tenant
-            installation = await session.scalar(
-                select(Installation).where(
-                    Installation.amw_tenant_id == amw_tenant_id,
-                    Installation.revoked_at.is_(None),
-                )
-            )
-            if installation is None:
-                raise HubError(
-                    "installation_not_found",
-                    detail="no active installation for this tenant",
-                )
-
-            slack_team_id = installation.slack_team_id
-            org_id = slack_team_id
-            return amw_tenant_id, slack_team_id, org_id
+        return workspaces[0]
 
     @app.post("/v1/tasks")
     async def post_task(request: Request) -> JSONResponse:
         # Authenticate FIRST, before reading body
-        amw_tenant_id, slack_team_id, org_id = await _authenticate_and_get_tenant(request)
+        async with deps.session_factory() as session:
+            amw_tenant_id = await _tenant_from_token(request, session)
+            slack_team_id = await _tenant_workspace(session, amw_tenant_id)
 
         # Now parse and validate body (422 errors OK after auth)
         key = assert_idempotency_key(request.headers.get("idempotency-key"))
@@ -638,6 +609,11 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
 
         async with deps.session_factory() as session:
             async with permit_transaction(session, deps.session_factory, deps.clock):
+                # Token or installation bindings may change while the body is read.
+                if await _tenant_from_token(request, session, lock=True) != amw_tenant_id:
+                    raise HubError("unauthorized", detail="token binding changed")
+                if await _tenant_workspace(session, amw_tenant_id, lock=True) != slack_team_id:
+                    raise HubError("installation_not_found", detail="workspace binding changed")
                 outcome = await create_task(
                     session,
                     settings=deps.settings,
@@ -647,7 +623,7 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
                     idempotency_key=key,
                     slack_team_id=slack_team_id,
                     amw_tenant_id=amw_tenant_id,
-                    org_id=org_id,
+                    org_id=slack_team_id,
                     channel_id=str(raw["channel_id"]),
                     requester_user_id=str(raw["requester_user_id"]),
                     bot_id=str(raw["bot_id"]),
@@ -862,6 +838,11 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
 async def _require_tenant_token(
     request: Request, session_factory: async_sessionmaker[AsyncSession]
 ) -> str:
+    async with session_factory() as session:
+        return await _tenant_from_token(request, session)
+
+
+async def _tenant_from_token(request: Request, session: AsyncSession, *, lock: bool = False) -> str:
     """Authenticate via API token and return the tenant's amw_tenant_id.
 
     Raises HubError with 401 if token is missing, invalid, or revoked.
@@ -869,6 +850,8 @@ async def _require_tenant_token(
     """
     import hashlib
     import hmac
+
+    from sqlalchemy import select
 
     from slack_hub.db import ApiToken
 
@@ -879,24 +862,14 @@ async def _require_tenant_token(
 
     token_sha256 = hashlib.sha256(token.encode()).hexdigest()
 
-    async with session_factory() as session:
-        from sqlalchemy import select
-
-        # Look up by hash (indexed), then verify with constant-time comparison
-        api_token_row = await session.scalar(
-            select(ApiToken).where(
-                ApiToken.token_sha256 == token_sha256,
-                ApiToken.revoked_at.is_(None),
-            )
-        )
-        if api_token_row is None:
-            raise HubError("unauthorized", detail="invalid or revoked token")
-
-        # MEDIUM 7: Constant-time verification of the hash
-        if not hmac.compare_digest(api_token_row.token_sha256, token_sha256):
-            raise HubError("unauthorized", detail="invalid or revoked token")
-
-        return api_token_row.amw_tenant_id
+    query = select(ApiToken).where(
+        ApiToken.token_sha256 == token_sha256,
+        ApiToken.revoked_at.is_(None),
+    )
+    api_token_row = await session.scalar(query.with_for_update() if lock else query)
+    if api_token_row is None or not hmac.compare_digest(api_token_row.token_sha256, token_sha256):
+        raise HubError("unauthorized", detail="invalid or revoked token")
+    return api_token_row.amw_tenant_id
 
 
 def _bot_from_token(request: Request, settings: HubSettings) -> tuple[str, str]:

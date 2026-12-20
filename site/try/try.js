@@ -51,19 +51,37 @@
     void onKeyIssued({ wallet_id: data.wallet_id, fields });
   });
 
-  async function copyValue(input, label) {
-    try {
-      await navigator.clipboard.writeText(input.value);
-      status.textContent = `${label} copied.`;
-    } catch {
-      input.focus();
-      input.select();
-      status.textContent = `Copy was unavailable. The ${label.toLowerCase()} is selected so you can copy it manually.`;
+  function bindCredential(input, field, name) {
+    const reveal = document.getElementById("reveal-try-" + field);
+    const copy = document.getElementById("copy-try-" + field);
+    function show(visible) {
+      input.type = visible ? "text" : "password";
+      reveal.textContent = visible ? "Hide" : "Reveal";
+      reveal.setAttribute("aria-label", reveal.textContent + " " + name);
     }
+    reveal.addEventListener("click", () => show(input.type === "password"));
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) show(false);
+    });
+    copy.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(input.value);
+        show(false);
+        status.textContent = name === "API key" ? "API key copied." : "Wallet ID copied.";
+      } catch {
+        if (input.type === "password") {
+          reveal.focus();
+          status.textContent = "Copy was unavailable. Reveal your " + name + " to copy it manually.";
+        } else {
+          input.focus();
+          input.select();
+          status.textContent = "Copy was unavailable. Your " + name + " is selected for manual copying.";
+        }
+      }
+    });
   }
-
-  document.getElementById("copy-try-key").addEventListener("click", () => copyValue(keyInput, "API key"));
-  document.getElementById("copy-try-wallet").addEventListener("click", () => copyValue(walletInput, "Wallet ID"));
+  bindCredential(keyInput, "key", "API key");
+  bindCredential(walletInput, "wallet", "wallet ID");
 
   document.getElementById("try-key-fallback").hidden = true;
   document.getElementById("try-key-panel").hidden = false;

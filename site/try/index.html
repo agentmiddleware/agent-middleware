@@ -107,17 +107,19 @@
 
               <div id="try-key-result" hidden>
                 <p class="result-heading">Your test key is ready.</p>
-                <p class="result-note">The API key appears only once. Save it securely with your wallet ID.</p>
+                <p id="try-key-note" class="result-note">Save both values securely before leaving this page. You can copy them without revealing them.</p>
 
                 <label for="try-api-key">API key</label>
-                <div class="copy-row">
-                  <input id="try-api-key" type="text" readonly autocomplete="off" autocapitalize="off" spellcheck="false" />
+                <div class="demo-key-copy-row">
+                  <input id="try-api-key" type="password" readonly autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="try-key-note" />
+                  <button id="reveal-try-key" class="button button-secondary" type="button" aria-label="Reveal API key" aria-controls="try-api-key">Reveal</button>
                   <button id="copy-try-key" class="button button-secondary copy-button" type="button" aria-label="Copy API key">Copy</button>
                 </div>
 
                 <label for="try-wallet-id">Wallet ID</label>
-                <div class="copy-row">
-                  <input id="try-wallet-id" type="text" readonly autocomplete="off" autocapitalize="off" spellcheck="false" />
+                <div class="demo-key-copy-row">
+                  <input id="try-wallet-id" type="password" readonly autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="try-key-note" />
+                  <button id="reveal-try-wallet" class="button button-secondary" type="button" aria-label="Reveal wallet ID" aria-controls="try-wallet-id">Reveal</button>
                   <button id="copy-try-wallet" class="button button-secondary copy-button" type="button" aria-label="Copy wallet ID">Copy</button>
                 </div>
 

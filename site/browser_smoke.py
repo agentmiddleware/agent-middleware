@@ -202,7 +202,10 @@ def test_demo_key_instructions_reflow_at_large_text_size(page):
 
 
 @pytest.mark.parametrize("width", [320, 1440])
-def test_demo_credentials_start_masked_and_support_keyboard_copy(page, width):
+@pytest.mark.parametrize("path, prefix", [("/demo-key/", "demo"), ("/try/", "try")])
+def test_demo_credentials_start_masked_and_support_keyboard_copy(
+    page, width, path, prefix
+):
     page.set_viewport_size({"width": width, "height": 780})
     page.add_init_script(
         """localStorage.setItem("amw-a11y", JSON.stringify({scale: 1.4, spacing: true}));
@@ -225,9 +228,16 @@ def test_demo_credentials_start_masked_and_support_keyboard_copy(page, width):
         )
 
     page.route(ISSUE, issue)
-    page.goto(ORIGIN + "/demo-key/")
-    page.locator("#get-demo-key").click()
-    expect(page.locator("#demo-key-result")).to_be_visible()
+    if prefix == "try":
+        page.route(
+            "**/functions/v1/amw-test-signup",
+            lambda route: route.fulfill(
+                status=201, headers={"Access-Control-Allow-Origin": ORIGIN}, json={}
+            ),
+        )
+    page.goto(ORIGIN + path)
+    page.locator(f"#get-{prefix}-key").click()
+    expect(page.locator(f"#{prefix}-key-result")).to_be_visible()
     page.evaluate("document.fonts.ready")
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     for label, name, value in [
@@ -245,7 +255,7 @@ def test_demo_credentials_start_masked_and_support_keyboard_copy(page, width):
         page.get_by_role("button", name="Copy " + name).click()
         expect(field).to_have_attribute("type", "password")
         assert page.evaluate("window.copied") == value
-        expect(page.locator("#demo-commands")).not_to_contain_text(value)
+        expect(page.locator("main")).not_to_contain_text(value)
     assert requests == ["POST"]
 
 

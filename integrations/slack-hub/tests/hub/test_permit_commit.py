@@ -13,17 +13,17 @@ from slack_hub.permits import SdkPermitClient
 from tests.hub.conftest import auth_headers
 
 
-async def _create(hub, *, approval=False):
+async def _create(hub, *, approval=False, key="permit-after-commit", budget="10"):
     return await hub.client.post(
         "/v1/tasks",
-        headers={**auth_headers(), "Idempotency-Key": "permit-after-commit"},
+        headers={**auth_headers(), "Idempotency-Key": key},
         json={
             "channel_id": "C_CONNECT",
             "requester_user_id": "U_REQUESTER",
             "bot_id": "worker-bot",
             "title": "summarize",
             "input_text": "please summarize",
-            "budget_credits": "10",
+            "budget_credits": budget,
             "deadline_seconds": 3600,
             "requires_approval": approval,
         },
@@ -117,16 +117,7 @@ async def test_timeout_retries_same_sdk_request_after_lease_without_premature_di
 
     monkeypatch.setattr(amw, "AgentMiddlewareClient", OfflineGateway)
     hub.deps.permits = SdkPermitClient(hub.settings)
-    worker = Dispatcher(
-        settings=hub.settings,
-        session_factory=hub.factory,
-        queue=hub.deps.queue,
-        provider=hub.provider,
-        limiter=hub.limiter,
-        transcript=hub.transcript,
-        permits=hub.deps.permits,
-        clock=hub.clock,
-    )
+    worker = _worker(hub)
     created = await _create(hub)
     assert created.status_code == 201
     task_id = created.json()["task_id"]
@@ -153,3 +144,58 @@ async def test_timeout_retries_same_sdk_request_after_lease_without_premature_di
     async with hub.factory() as session:
         task = await session.get(Task, task_id)
         assert task.state == "awaiting_worker" and task.permit_id == issued
+
+
+def _worker(hub):
+    return Dispatcher(
+        settings=hub.settings,
+        session_factory=hub.factory,
+        queue=hub.deps.queue,
+        provider=hub.provider,
+        limiter=hub.limiter,
+        transcript=hub.transcript,
+        permits=hub.deps.permits,
+        clock=hub.clock,
+    )
+
+
+async def test_zero_budget_reaches_policy_without_permit_retry(hub):
+    result = await _create(hub, budget="0")
+    assert result.status_code == 201
+    assert not hub.permits.created
+    assert await _worker(hub).run_once() == 1
+    async with hub.factory() as session:
+        task = await session.get(Task, result.json()["task_id"])
+        assert task.state == "denied"
+    assert not hub.permits.created and hub.provider.calls == 0
+
+
+async def test_slow_permits_do_not_starve_ready_job(hub, monkeypatch):
+    issue = hub.permits.create_for_task
+    calls = 0
+    overlap = asyncio.Event()
+
+    async def delay(task):
+        nonlocal calls
+        calls += 1
+        if calls == 5:
+            return await issue(task)
+        if calls > 5:
+            if calls == 9:
+                hub.clock.advance(8)
+                overlap.set()
+            await overlap.wait()
+        raise TimeoutError
+
+    monkeypatch.setattr(hub.permits, "create_for_task", delay)
+    for i in range(5):
+        response = await _create(hub, key=f"permit-slow-batch-{i}")
+        assert response.status_code == 201
+        hub.clock.advance(1)
+    ready = response.json()
+    assert ready["permit_id"]
+    async with asyncio.timeout(3):
+        assert await _worker(hub).run_once() == 5
+    assert calls == 9 and hub.provider.calls == 1
+    async with hub.factory() as session:
+        assert (await session.get(Task, ready["task_id"])).state == "awaiting_worker"

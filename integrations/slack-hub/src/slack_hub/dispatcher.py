@@ -98,19 +98,31 @@ class Dispatcher:
                 await expire_deadlines(session, clock=self.clock)
                 await expire_due(session, at=self.clock.now())
         jobs = await self.queue.lease(self.owner, self.batch, self.lease_seconds)
-        handled = 0
-        for job in jobs:
-            await self._handle(job)
-            handled += 1
+        # Run independent permit requests concurrently. Serial gateway
+        # timeouts could otherwise consume the leases of healthy jobs.
+        ready = await asyncio.gather(*(self._permit_ready(ticket) for ticket in jobs))
+        for ticket, permitted in zip(jobs, ready, strict=True):
+            if permitted:
+                await self._handle(ticket, permit_ready=True)
         await self.flush_transcripts()
-        return handled
+        return len(jobs)
 
-    async def _handle(self, ticket: Job) -> None:
-        # Recover missing permits before converting the expiring lease to a
-        # non-expiring provider claim. No connection is held during issuance.
-        if ticket.origin == "coordinator" and not await issue_queued_permit(
+    async def _permit_ready(self, ticket: Job) -> bool:
+        expires = ticket.lease_expires_at
+        if expires is None:
+            return False
+        if expires.tzinfo is None:
+            expires = expires.replace(tzinfo=UTC)
+        if self.clock.now() >= expires:
+            return False
+        # An issuance failure leaves an expiring lease, never a permanent
+        # provider claim. No connection is held while awaiting the gateway.
+        return ticket.origin != "coordinator" or await issue_queued_permit(
             self.session_factory, self.clock, ticket.task_id, self.permits
-        ):
+        )
+
+    async def _handle(self, ticket: Job, *, permit_ready: bool = False) -> None:
+        if not permit_ready and not await self._permit_ready(ticket):
             return
         async with self.session_factory() as session:
             async with session.begin():

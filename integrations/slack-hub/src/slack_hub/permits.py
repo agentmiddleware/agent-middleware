@@ -134,6 +134,7 @@ async def issue_queued_permit(
             Task.task_id == task_id,
             Task.state == "queued",
             Task.permit_id.is_(None),
+            Task.budget_credits > 0,
             Task.deadline_at > clock.now(),
             installed,
         )

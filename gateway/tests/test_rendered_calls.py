@@ -25,7 +25,8 @@ from tests.test_mcp_retry_example import ECHO, gateway as gateway
 from tests.test_mcp_trust_mode import strict_trust_mode as strict_trust_mode
 from tests.test_standard_mcp_endpoint import MCP_HEADERS, _ledger_debits
 
-pytestmark = [pytest.mark.anyio, pytest.mark.usefixtures("strict_trust_mode")]
+# Keep the Uvicorn fixture and its curl-driving test on the same asyncio loop.
+pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("strict_trust_mode")]
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -108,7 +109,7 @@ async def test_machine_permit_and_rendered_http_call(gateway, rendered_site):
 
 
 @pytest.fixture
-async def local_gateway_url():
+async def local_gateway_url(clean_database):
     # Exercise real curl with the in-process test gateway and database.
     config = uvicorn.Config(
         app, lifespan="off", log_config=None, access_log=False, ws="none"

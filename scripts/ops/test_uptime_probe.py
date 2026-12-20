@@ -131,6 +131,56 @@ class ProbeTest(unittest.TestCase):
         self.assertEqual([e["url"] for e in events if e["attempt"] == 2], [url])
         self.assertEqual(events[-1]["result"], "primary_upstream_unavailable")
 
+    @patch.object(probe.time, "sleep")
+    @patch.object(probe.time, "monotonic", return_value=0)
+    def test_slow_api_success_retries_and_counts_by_host(self, clock, sleep):
+        # Each host returns valid JSON for all three requests. Only the second
+        # host's dependencies response meets the deadline on retry.
+        durations = iter((0, 10, 0, 0, 11, 0, 12, 9.99))
+
+        def fetch(url, timeout):
+            self.assertEqual(timeout, 10)
+            clock.return_value += next(durations)
+            if url.endswith("/ready"):
+                return response(READY)
+            return response(DEPENDENCIES if url.endswith("/dependencies") else HEALTH)
+
+        with redirect_stdout(io.StringIO()) as log:
+            hosts = probe.host_results(fetch)
+        first, second = probe.HOSTS
+        self.assertEqual(hosts, {first: 1, second: 0})
+        sleep.assert_called_once_with(20)
+        events = [json.loads(line) for line in log.getvalue().splitlines()]
+        self.assertEqual(
+            [e["url"] for e in events if e["attempt"] == 2],
+            [f"https://{host}/health/dependencies" for host in probe.HOSTS],
+        )
+        self.assertEqual(
+            [e["result"] for e in events if e["url"].endswith("/dependencies")],
+            ["timeout", "timeout", "timeout", "ok"],
+        )
+
+    @patch.object(probe.time, "sleep")
+    @patch.object(probe.time, "monotonic", return_value=0)
+    def test_slow_demo_outage_keeps_the_failure_reason(self, clock, sleep):
+        data = json.loads(DEPENDENCIES)
+        data["dependencies"]["upstream_mcp"]["demo_echo"] = {"status": "unavailable"}
+
+        def fetch(url, timeout):
+            if url.endswith("/dependencies"):
+                clock.return_value += timeout
+                return response(json.dumps(data).encode())
+            return response(READY if url.endswith("/ready") else HEALTH)
+
+        with redirect_stdout(io.StringIO()) as log:
+            self.assertEqual(probe.host_results(fetch), dict.fromkeys(probe.HOSTS, 1))
+        sleep.assert_called_once_with(20)
+        events = [json.loads(line) for line in log.getvalue().splitlines()]
+        self.assertEqual(
+            [e["result"] for e in events if e["result"] != "ok"],
+            ["demo_echo_unavailable"] * 4,
+        )
+
     def test_readiness_contract(self):
         def check(body):
             return probe.check(Mock(return_value=response(body)), "/health/ready")

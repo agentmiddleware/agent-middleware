@@ -129,7 +129,11 @@ test("hero Python copy requires an issued demo key and wallet", async () => {
 test("homepage shows no recorded receipt", () => {
   assert.doesNotMatch(homeHtml, /hero-v2-output|Recorded local run/);
   assert.doesNotMatch(homeHtml, /rcpt-[0-9a-f]{16}/);
-  assert.ok(homeHtml.includes("<h1>Let agents retry safely.</h1>\n            <p class=\"hero-v2-audience\">For developers whose AI agents call real tools and APIs, and who need every call permitted, logged and safe to retry.</p>"));
+  assert.doesNotMatch(homeHtml, /rcpt-[0-9a-z]+\u2026/);
+  assert.ok(homeHtml.includes("<h1>Every retry,<br />\n              <em>accounted for.</em>\n              </h1>"));
+  assert.ok(homeHtml.includes('<p class="ledger-lede">Agent Middleware sits between AI agents and the tools they use. It checks what an agent is allowed to do, limits what it can spend, and records what the gateway knows.</p>'));
+  assert.ok(homeHtml.includes('<h2 id="guarantee-title">At most one gateway dispatch and debit <em>per accepted key.</em></h2>'));
+  assert.ok(homeHtml.includes("<dt>Provider outcome</dt><dd>Not tested</dd>"));
   assert.ok(homeHtml.includes("<p>tool <code>partner.echo</code>, budget, expiry.</p>"));
   assert.doesNotMatch(homeHtml, /Same receipt\. The tool did not run again\.|order-123/);
   assert.match(homeHtml, /at most one gateway dispatch and one debit/);

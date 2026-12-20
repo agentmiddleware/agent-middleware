@@ -6,7 +6,9 @@ import pytest
 
 from app.core.config import DuplicateGuardMode, get_settings
 from app.main import app
+from failure_lab.claims import build_claims_manifest, supported_claims
 from failure_lab.configurations import (
+    ALL_CONFIGURATIONS,
     GATEWAY_CONFIGURATIONS,
     Configuration,
     LabEnvironment,
@@ -33,12 +35,31 @@ async def test_fresh_key_after_lost_response(tmp_path, clean_database, mode):
     env = LabEnvironment(
         run_dir=tmp_path, app=app, admin_api_key=BOOTSTRAP_HEADERS["X-API-Key"]
     )
-    result = await get_scenario("T06").run(env, configurations=GATEWAY_CONFIGURATIONS)
-    assert {entry.configuration for entry in result.configurations} == {
+    # Only a full run can qualify a sentence for the public claims manifest.
+    configurations = (
+        ALL_CONFIGURATIONS
+        if mode is DuplicateGuardMode.AUTO
+        else GATEWAY_CONFIGURATIONS
+    )
+    result = await get_scenario("T06").run(env, configurations=configurations)
+    if mode is DuplicateGuardMode.AUTO:
+        manifest = build_claims_manifest([result], environment="local")
+        assert supported_claims(manifest) == [
+            "With the default duplicate guard, a restarted agent that retries an "
+            "identical refund with a new key on the same permit within the duplicate "
+            "window causes no second gateway dispatch or debit."
+        ]
+
+    gateway = [
+        entry
+        for entry in result.configurations
+        if Configuration(entry.configuration) in GATEWAY_CONFIGURATIONS
+    ]
+    assert {entry.configuration for entry in gateway} == {
         Configuration.GATEWAY_NATIVE.value,
         Configuration.GATEWAY_NAIVE.value,
     }
-    for entry in result.configurations:
+    for entry in gateway:
         assert not entry.error, entry.error
         assert entry.expectation == Verdict.PASS.value
         assert entry.extra["first_attempt_fault_applied"]

@@ -93,9 +93,9 @@ class AgentRestartNewKey(Scenario):
     test_id = "T06"
     title = "Agent restart with a new idempotency key"
     claim = (
-        "One intended business operation executes at most once and is paid "
-        "for at most once, even when a restarted agent presents a new "
-        "idempotency key for it."
+        "With the default duplicate guard, a restarted agent that retries an "
+        "identical refund with a new key on the same permit within the duplicate "
+        "window causes no second gateway dispatch or debit."
     )
     tier = "fast"
     configurations = ALL_CONFIGURATIONS

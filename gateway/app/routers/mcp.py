@@ -96,6 +96,7 @@ from ..services.mcp_replay import (
 )
 from ..services.mcp_generator import get_mcp_generator
 from ..services.tool_diagnostics import diagnostics_requested, invocation_diagnostics
+from ..services.demo_tenant import DEMO_TENANT_LABEL, DEMO_TOOL
 from ..services.dogfood_tool import sync_dogfood_tool_registration
 from ..services.mcp_phase9_tools import sync_proof_surface_mcp_registration
 from ..services.tool_arguments import argument_violations
@@ -124,6 +125,7 @@ from ..services.upstream_mcp import (
     UpstreamMcpPreDispatchError,
     UpstreamMcpResponseRejectedError,
     UpstreamMcpReturnedError,
+    is_demo_echo_registered,
 )
 from ..schemas.billing import InsufficientFundsResponse, LedgerEntry, ServiceCategory
 
@@ -1917,16 +1919,21 @@ async def _execute_registered_tool_inner(
     # Refuse bounded credentials before permit lookup, idempotency, or dispatch.
     if auth.allowed_tools is not None and tool_name not in auth.allowed_tools:
         raise OriginDenied("key_tool_not_allowed")
-    demo_tools = get_settings().demo_allowed_tools_list
-    if demo_tools:
+    demo_settings = get_settings()
+    demo_tools = demo_settings.demo_allowed_tools_list
+    dedicated_demo = False
+    if demo_tools or demo_settings.MCP_DEMO_ECHO_ENABLED:
         from app.db.models import WalletModel
 
         async with get_session_factory()() as session:
             wallet = await session.get(WalletModel, wallet_id)
-        if (
-            wallet is not None
-            and getattr(wallet, "tenant", None) == "demo"
-            and tool_name not in demo_tools
+        demo_wallet = getattr(wallet, "tenant", None) == DEMO_TENANT_LABEL
+        # Old keys and permits may predate the echo-only issuance policy.
+        dedicated_demo = demo_settings.MCP_DEMO_ECHO_ENABLED and (
+            demo_wallet or auth.tenant == DEMO_TENANT_LABEL
+        )
+        if (demo_wallet and demo_tools and tool_name not in demo_tools) or (
+            dedicated_demo and tool_name != DEMO_TOOL
         ):
             raise OriginDenied("demo_tool_not_allowed")
 
@@ -1996,6 +2003,10 @@ async def _execute_registered_tool_inner(
     service = registry.get_local(tool_name)
     if not service:
         service = await registry.get_persistent(tool_name)
+    if dedicated_demo and not is_demo_echo_registered(registry, settings=demo_settings):
+        # A different service may own the same public ID. Treat it as absent
+        # so an authorized retry can still retrieve a stored result.
+        service = None
     if service and service.get("require_permit"):
         governed_call = True
         idempotency_endpoint = GOVERNED_MCP_IDEMPOTENCY_ENDPOINT

@@ -495,9 +495,16 @@ async def test_normal_key_still_requires_permit_and_unknown_id_is_not_found(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("dedicated", [False, True])
 async def test_normal_key_manual_rest_permit_omits_auto_permit_response_field(
-    client: AsyncClient, clean_database, demo_settings, echo_tools
+    client: AsyncClient,
+    clean_database,
+    demo_settings,
+    echo_tools,
+    monkeypatch,
+    dedicated,
 ) -> None:
+    monkeypatch.setattr(demo_settings, "MCP_DEMO_ECHO_ENABLED", dedicated)
     normal = await provision_agent_wallet(client)
     permit = await create_tool_permit(
         client,
@@ -559,4 +566,84 @@ async def test_demo_auto_permit_enforces_budget_and_expiry(
     expected = "permit_budget_exceeded" if denial == "budget" else "permit_expired"
     _error(denied, transport, expected)
     assert len(await _permits_for(demo["wallet_id"])) == 1
+    assert echo_tools == ["partner.echo"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("scope", ["", "partner.echo,partner.other"])
+async def test_dedicated_echo_restricts_existing_broad_demo_permits(
+    client: AsyncClient, clean_database, demo_settings, echo_tools, monkeypatch, scope
+) -> None:
+    monkeypatch.setattr(demo_settings, "DEMO_ALLOWED_TOOLS", scope)
+    demo = await _demo_key(client)
+    permit = await client.post(
+        "/v1/permits",
+        json={
+            "issuer_wallet_id": demo["wallet_id"],
+            "subject_wallet_id": demo["wallet_id"],
+            "allowed_tools": ["partner.other"],
+            "scopes": ["tool:partner.other:invoke", "billing:charge"],
+            "max_credits": "3",
+            "expires_at": (utc_now() + timedelta(minutes=2)).isoformat(),
+        },
+        headers={"X-API-Key": demo["api_key"], "Idempotency-Key": "legacy-permit"},
+    )
+    assert permit.status_code == 201, permit.text
+    call = dict(
+        transport="jsonrpc",
+        tool="partner.other",
+        wallet_id=demo["wallet_id"],
+        api_key=demo["api_key"],
+        permit_id=permit.json()["permit_id"],
+        request_key="legacy-other",
+    )
+    monkeypatch.setattr(demo_settings, "MCP_DEMO_ECHO_ENABLED", True)
+    _error(await _call(client, **call), "jsonrpc", "demo_tool_not_allowed")
+    assert echo_tools == []
+
+    # The opt-in guard must leave the original scope and permit usable when off.
+    monkeypatch.setattr(demo_settings, "MCP_DEMO_ECHO_ENABLED", False)
+    result = _result(await _call(client, **call), "jsonrpc")
+    assert result["receipt"]["permit_id"] == call["permit_id"]
+    assert echo_tools == ["partner.other"]
+
+
+@pytest.mark.anyio
+async def test_dedicated_echo_replays_receipt_without_dispatching_to_replacement(
+    client: AsyncClient, clean_database, demo_settings, echo_tools, monkeypatch
+) -> None:
+    demo = await _demo_key(client)
+    call = dict(
+        transport="jsonrpc",
+        tool="partner.echo",
+        wallet_id=demo["wallet_id"],
+        api_key=demo["api_key"],
+        permit_id=demo["permit_id"],
+    )
+    first = _result(await _call(client, **call, request_key="old-echo"), "jsonrpc")
+    monkeypatch.setattr(demo_settings, "MCP_DEMO_ECHO_ENABLED", True)
+
+    # The primary can own the same public ID after a configuration change.
+    from tests.test_mcp_upstream_governed import FakeUpstreamExecutor
+
+    registry = get_service_registry()
+    registry.unregister_local("partner.echo")
+    primary = FakeUpstreamExecutor("success")
+    registry.register_upstream(
+        service_id="partner.echo",
+        name="lookup",
+        description="Primary tool",
+        category=ServiceCategory.PLATFORM_FEE,
+        executor=primary,
+        input_schema={"type": "object"},
+        output_schema=None,
+        credits_per_unit=0.25,
+        upstream_tool_name="lookup",
+        upstream_origin="https://partner.example",
+    )
+    replay = _result(await _call(client, **call, request_key="old-echo"), "jsonrpc")
+    assert replay["receipt"]["receipt_id"] == first["receipt"]["receipt_id"]
+    denied = await _call(client, **call, request_key="fresh-echo")
+    assert denied.json()["error"]["code"] == -32001
+    assert primary.calls == []
     assert echo_tools == ["partner.echo"]

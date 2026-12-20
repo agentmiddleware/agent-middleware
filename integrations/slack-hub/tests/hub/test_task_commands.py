@@ -5,7 +5,7 @@ import asyncio
 import pytest
 from sqlalchemy import select
 
-from slack_hub.db import AuditEvent, Task
+from slack_hub.db import AuditEvent, InboundEvent, PersistentEvent, Task
 from slack_hub.slack.events import _parse_task_command
 from tests.hub.conftest import load_json
 from tests.hub.test_signature_and_events import _post_event
@@ -62,14 +62,29 @@ async def test_task_whitespace_shares_the_same_sender_checks(hub, worker):
         assert await session.scalar(select(AuditEvent.reason_code)) == reason
 
 
-@pytest.mark.parametrize("target", ["@other-bot", "<@B_OTHER>"])
-async def test_target_allowlist_also_applies_before_acknowledging_tabs(hub, target):
+@pytest.mark.parametrize(
+    ("target", "channel_bots"),
+    [
+        ("@other-bot", ["worker-bot"]),
+        ("<@B_OTHER>", ["worker-bot"]),
+        ("@worker-bot", []),
+        ("<@B_WORKER>", []),
+        ("@other-bot", ["other-bot"]),
+        ("<@B_OTHER>", ["B_OTHER"]),
+    ],
+)
+async def test_task_ack_requires_registered_worker_allowed_in_channel(hub, target, channel_bots):
     payload = load_json("slack_event_app_mention.json")
+    channel = payload["event"]["channel"]
+    hub.settings.hub_allowed_channels[channel].bots = channel_bots
     payload["event"]["text"] = f"task\t{target} check"
     for _ in range(2):
         response = await _post_event(hub, payload)
+        assert response.status_code == 200
         assert response.json() == {"ok": True, "ignored": "not_allowlisted"}
     assert not hub.deps.background_tasks
     async with hub.factory() as session:
+        assert list(await session.scalars(select(InboundEvent.outcome))) == ["denied"]
+        assert await session.scalar(select(PersistentEvent)) is None
         assert await session.scalar(select(Task)) is None
         assert list(await session.scalars(select(AuditEvent.reason_code))) == ["not_allowlisted"]

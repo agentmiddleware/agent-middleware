@@ -196,8 +196,8 @@
               <h1>Every retry,<br />
               <em>accounted for.</em>
               </h1>
-              <p class="ledger-lede">Agent Middleware is a gate between your AI agents and the tools that move money. It authorizes one action, debits at most once for it, and issues a signed receipt for every finalized or reconciled call, including calls it denies.</p>
-              <p class="hero-v2-boundary">For each accepted request key, the gateway calls the configured upstream tool at most once and debits at most once. Finalized or reconciled calls have a signed receipt.</p>
+              <p class="ledger-lede">Agent Middleware sits between AI agents and the tools they use. It checks what an agent is allowed to do, limits what it can spend, and records what the gateway knows.</p>
+              <p class="hero-v2-boundary">For each accepted request key, the gateway calls the configured upstream tool at most once and debits at most once. When the gateway issues a signed receipt, you can verify it offline.</p>
               <div class="hero-v2-actions">
                 <button class="hero-v2-action hero-v2-action-primary" id="home-key-trigger" type="button" aria-haspopup="dialog" aria-controls="home-key-panel" data-analytics-event="demo_key_click" data-cta-id="home-key-trigger" hidden>Get a demo key</button>
                 <a class="hero-v2-action hero-v2-action-primary" id="home-key-fallback" href="#home-hero-curl">Get a demo key with curl</a>
@@ -206,7 +206,7 @@
             </div>
             <aside class="ledger-note">
               <p class="ledger-note-title">Fig. 1. The ledger below is the product.</p>
-              <p>One permit. At most one dispatch. At most one debit. Every call is written down the same way, in the form below, and every finalized or reconciled call ends in a signed receipt.</p>
+              <p>For an accepted request key, the gateway dispatches at most once and debits at most once. The table shows what a signed gateway receipt can help you verify.</p>
               <p>No dashboards. No promises. A statement you can audit.</p>
             </aside>
           </div>
@@ -242,12 +242,12 @@
                   <tr>
                     <td>4</td>
                     <td>Receipt issued</td>
-                    <td>A signed record of the outcome for finalized or reconciled calls, denials included</td>
+                    <td>A signed record of what the gateway recorded; provider outcome needs separate evidence</td>
                   </tr>
                 </tbody>
                 <tfoot>
                   <tr>
-                    <th scope="row" colspan="2">Every call, the same form</th>
+                    <th scope="row" colspan="2">Gateway receipt format</th>
                     <td class="ledger-total-clean"><a href="/proof/">See a published receipt</a></td>
                   </tr>
                 </tfoot>
@@ -340,11 +340,11 @@ python examples/permit_echo_retry.py</code></pre>
       <section class="ledger-section" aria-labelledby="guarantee-title">
         <p class="ledger-marker" aria-hidden="true">§1</p>
         <div class="ledger-section-head">
-          <h2 id="guarantee-title">Never a duplicate charge. <em>Not always a charge.</em></h2>
+          <h2 id="guarantee-title">At most one gateway dispatch and debit <em>per accepted key.</em></h2>
         </div>
         <div class="ledger-section-body">
           <p>The guarantee is narrow on purpose. For any one accepted idempotency key, the gateway dispatches at most once and debits at most once, no matter how many times the caller retries, times out, or crashes mid-flight.</p>
-          <p>It does not promise the charge always happens. A denied permit, a failed dispatch, an uncertain provider: once those calls are finalized or reconciled, they end in receipts too, each one stating plainly what did and did not occur. That honesty is the product: a claims ceiling you can read before you sign, not after you are billed twice.</p>
+          <p>A gateway debit is not proof that the provider moved money. If delivery is uncertain, check the provider before deciding what to do next. Some requests can be refused before a signed receipt is available.</p>
         </div>
       </section>
 
@@ -358,16 +358,16 @@ python examples/permit_echo_retry.py</code></pre>
         <p class="ledger-marker" aria-hidden="true">§2</p>
         <div class="ledger-section-head">
           <h2 id="proof-title">Proof, not testimonials.</h2>
-          <p>On Dec 15 the staging gateway took a 127-call stress run against Stripe test mode: retries, timeouts, and replays included. Twenty payment intents were created. Zero duplicates. Do not take this page’s word for any of it: the published sample shows how a receipt's signature is checked, not the totals of this run. <a href="/proof/">See a published sample and verifier.</a></p>
+          <p>The published sample uses a simple echo tool. It shows what a signed gateway receipt can tell you and how to check its signature offline. It is not a payment-provider reconciliation or a staging benchmark. <a href="/proof/">See the sample and verifier.</a></p>
         </div>
-        <div class="ledger-specimen" role="group" aria-label="Summary of the Dec 15 stress run">
-          <p class="ledger-specimen-title">Run summary: Dec 15 2026, staging</p>
+        <div class="ledger-specimen" role="group" aria-label="What the published receipt sample shows">
+          <p class="ledger-specimen-title">Published sample: one gateway receipt</p>
           <dl class="ledger-specimen-rows">
-            <div><dt>Calls governed</dt><dd>127</dd></div>
-            <div><dt>Payment intents</dt><dd>20</dd></div>
-            <div><dt>Duplicate debits</dt><dd>0</dd></div>
+            <div><dt>Sample tool</dt><dd><code>partner.echo</code></dd></div>
+            <div><dt>Offline check</dt><dd>Receipt signature</dd></div>
+            <div><dt>Provider outcome</dt><dd>Not tested</dd></div>
           </dl>
-          <p class="ledger-specimen-note">Staging run against Stripe test mode. The sample and verifier on the proof page are a separate published receipt, not this run's record.</p>
+          <p class="ledger-specimen-note">This sample verifies gateway evidence; it does not establish what happened at a payment provider.</p>
         </div>
       </section>
 

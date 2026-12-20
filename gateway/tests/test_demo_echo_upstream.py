@@ -13,9 +13,12 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from fastapi import HTTPException, Request
+from sqlalchemy import func, select
 
 from app.core import health
 from app.core.config import Settings
+from app.db.database import get_session_factory
+from app.db.models import LedgerEntryModel, McpDispatchAttemptModel
 from app.routers import demo_keys
 from app.schemas.billing import ServiceCategory
 from app.services import service_registry, upstream_mcp
@@ -27,6 +30,10 @@ from app.services.upstream_mcp import (
     is_demo_echo_registered,
     register_configured_upstream_mcp,
 )
+from tests import test_demo_auto_permit as demo_helpers
+
+demo_client = demo_helpers.client
+demo_settings = demo_helpers.demo_settings
 
 PRIMARY = "http://localhost:9000/mcp"
 ECHO = "http://localhost:9001/mcp"
@@ -113,6 +120,89 @@ async def servers():
             )
 
         yield registry, register, primary_tools, demo_tools, calls
+
+
+@pytest.mark.parametrize(
+    ("transport", "issued", "key"),
+    [
+        ("jsonrpc", True, "issued"),
+        ("rest", True, "issued"),
+        ("jsonrpc", False, "automatic"),
+        ("rest", False, None),
+        ("standard", False, "automatic"),
+        ("standard", False, None),
+    ],
+)
+async def test_completed_dedicated_echo_replays_after_unregistration(
+    servers,
+    clean_database,
+    demo_client,
+    demo_settings,
+    monkeypatch,
+    transport,
+    issued,
+    key,
+):
+    registry, register, _, _, calls = servers
+    config = settings()
+    for field in config.model_fields_set:
+        if field.startswith("MCP_"):
+            monkeypatch.setattr(demo_settings, field, getattr(config, field))
+    monkeypatch.setattr(demo_settings, "ENABLE_STANDARD_MCP_ENDPOINT", True)
+    monkeypatch.setattr(service_registry, "_service_registry", registry)
+    await register(demo_settings)
+    assert is_demo_echo_registered(registry, settings=demo_settings)
+    assert registry.get_executor(TOOL).configuration.dedicated_demo_echo
+    demo = await demo_helpers._demo_key(demo_client)
+    assert demo["permit_id"]
+
+    async def invoke(request_key):
+        args = dict(tool=TOOL, api_key=demo["api_key"], request_key=request_key)
+        if transport == "standard":
+            return await demo_helpers._standard_call(demo_client, **args)
+        return await demo_helpers._call(
+            demo_client,
+            transport=transport,
+            wallet_id=demo["wallet_id"],
+            permit_id=demo["permit_id"] if issued else None,
+            **args,
+        )
+
+    first = demo_helpers._result(await invoke(key), transport)
+    assert first["receipt"]["outcome"] == "success"
+    assert (first["receipt"]["permit_id"] == demo["permit_id"]) is issued
+    assert calls == [(ECHO, TOOL)]
+    assert registry.unregister_local(TOOL)
+    assert not is_demo_echo_registered(registry, settings=demo_settings)
+    replay = demo_helpers._result(await invoke(key), transport)
+    assert replay["receipt"] == first["receipt"]
+    refused = await invoke("fresh")
+    if transport == "rest":
+        assert refused.status_code == 404
+    else:
+        assert refused.json()["error"]["code"] == -32001
+    assert calls == [(ECHO, TOOL)]
+    assert len(await demo_helpers._permits_for(demo["wallet_id"])) == (
+        0 if issued else 1
+    )
+    async with get_session_factory()() as session:
+        attempts = await session.scalars(
+            select(McpDispatchAttemptModel).where(
+                McpDispatchAttemptModel.wallet_id == demo["wallet_id"]
+            )
+        )
+        assert attempts.one().permit_id == first["receipt"]["permit_id"]
+        assert (
+            await session.scalar(
+                select(func.count())
+                .select_from(LedgerEntryModel)
+                .where(
+                    LedgerEntryModel.wallet_id == demo["wallet_id"],
+                    LedgerEntryModel.action == "debit",
+                )
+            )
+            == 1
+        )
 
 
 @pytest.mark.parametrize("multi", [False, True])

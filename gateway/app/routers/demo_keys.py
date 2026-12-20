@@ -11,9 +11,10 @@ from pydantic import BaseModel, Field, field_validator
 
 from ..core.auth import AuthContext, get_auth_context
 from ..core import product_analytics
-from ..core.config import get_settings
+from ..core.config import Settings, get_settings
 from ..core.flag_gated_route import flag_gated_route
 from ..core.rate_limiter import _client_id
+from ..core.trust_mode import is_production_like_environment
 from ..services.demo_tenant import (
     DEMO_TENANT_LABEL,
     DEMO_TOOL,
@@ -28,6 +29,8 @@ from ..services.demo_tenant import (
 )
 from ..services.demo_tenant_boundary import DemoPermitDenied, KeyAllowlistDenied
 from ..services.permits import PermitError
+from ..services.service_registry import get_service_registry
+from ..services.upstream_mcp import is_demo_echo_registered
 
 # While ENABLE_DEMO_TENANT is off the issuance routes do not match at all, so
 # GET and POST /v1/demo/keys (any body, malformed JSON included) get the same
@@ -183,6 +186,36 @@ def _reject_cross_origin(request: Request) -> None:
         )
 
 
+def _demo_issuance_ready(settings: Settings) -> bool:
+    """Check this worker's registration without calling a tool or provider."""
+    tools = settings.demo_allowed_tools_list
+    if settings.MCP_DEMO_ECHO_ENABLED:
+        return tools == [DEMO_TOOL] and is_demo_echo_registered(settings=settings)
+    if DEMO_TOOL not in tools:
+        # Legacy custom scopes do not include a bundled echo permit.
+        return True
+    registry = get_service_registry()
+    if not is_production_like_environment(settings.ENVIRONMENT):
+        record = registry.get_local(DEMO_TOOL)
+        if record and record.get("execution_backend") == "local":
+            return bool(
+                record.get("is_active")
+                and record.get("is_executable")
+                and callable(registry.get_local_func(DEMO_TOOL))
+            )
+    return is_demo_echo_registered(registry, settings=settings)
+
+
+def _issuance_unavailable() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail={
+            "error": ISSUANCE_UNAVAILABLE,
+            "message": "Demo issuance is temporarily unavailable. Try again shortly.",
+        },
+    )
+
+
 @router.get("/keys", summary="How to request a demo API key")
 async def demo_key_help(request: Request) -> dict[str, object]:
     base_url = get_settings().PUBLIC_URL.rstrip("/") or str(request.base_url).rstrip(
@@ -239,18 +272,16 @@ async def issue_demo_key(
     _require_enabled()
     _reject_cross_origin(request)
     settings = get_settings()
+    # The quota check increments counters, so check the advertised scope first.
+    if not _demo_issuance_ready(settings):
+        log_demo_event("demo_issue_unavailable")
+        raise _issuance_unavailable()
     client_id = _client_id(request)
 
     scope, limit, retry_after = await check_issuance_limits(client_id)
     if scope == "unavailable":
         log_demo_event("demo_issue_unavailable")
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail={
-                "error": ISSUANCE_UNAVAILABLE,
-                "message": "Demo issuance is temporarily unavailable. Try again shortly.",
-            },
-        )
+        raise _issuance_unavailable()
     if scope is not None:
         log_demo_event("demo_issue_rate_limited", scope=scope, limit=limit)
         raise HTTPException(
@@ -287,13 +318,7 @@ async def issue_demo_key(
             reason=reason,
             key_revoked=revoked,
         )
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail={
-                "error": ISSUANCE_UNAVAILABLE,
-                "message": "Demo issuance is temporarily unavailable. Try again shortly.",
-            },
-        ) from exc
+        raise _issuance_unavailable() from exc
     product_analytics.track_signup(minted["sponsor_wallet_id"], method="demo_key")
     base_url = settings.PUBLIC_URL.rstrip("/") if settings.PUBLIC_URL else ""
     return DemoKeyIssueResponse(

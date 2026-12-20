@@ -45,6 +45,21 @@ def test_partner_install_has_verification_extra_for_source_and_wheel():
     assert 'pip install "./amw_sdk-<version>-py3-none-any.whl[verify]"' in doc
 
 
+def test_partner_rollout_checks_the_image_and_separate_echo_registration():
+    doc = read("partner-first-tool-runbook.md")
+    assert "alembic heads" in doc and "alembic current" in doc
+    assert not re.search(r"current head\s*\(`[0-9]+_", doc)
+    for name in (
+        "MCP_DEMO_ECHO_ENABLED",
+        "MCP_DEMO_ECHO_URL",
+        "MCP_DEMO_ECHO_BEARER_TOKEN",
+        "MCP_DEMO_ECHO_CREDITS_PER_CALL",
+    ):
+        assert name in doc and name in (ROOT / ".env.example").read_text()
+    assert "dependencies.upstream_mcp.demo_echo.status" in doc
+    assert "DEMO_ALLOWED_TOOLS=partner.echo" in doc
+
+
 def test_partner_verification_uses_post_body_and_auth():
     doc = read("partner-first-tool-runbook.md")
     step = doc.split("5. Show ledger debit", 1)[1].split("6. Replay", 1)[0]

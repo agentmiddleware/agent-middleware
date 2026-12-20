@@ -116,6 +116,7 @@ from app.routers.mcp import (
     TerminalRecordContendedError,
     ToolExecutionError,
     ToolPermissionDenied,
+    _demo_echo_replay_only,
     _ensure_local_mcp_tools_registered,
     _handle_tools_call,
     _handle_tools_list,
@@ -133,6 +134,7 @@ from app.schemas.trust import PermitCreateRequest
 from app.services.agent_money import get_agent_money
 from app.services.idempotency import (
     IdempotencyConflictError,
+    IdempotencyCreationDisabledError,
     IdempotencyFence,
     IdempotencyInProgressError,
     InvalidIdempotencyKeyError,
@@ -496,7 +498,7 @@ async def _resolve_unkeyed_retry(
     *,
     auth: AuthContext,
     tool_name: str,
-    record: dict[str, Any],
+    record: dict[str, Any] | None,
     arguments: dict[str, Any],
     requires_human_approval: bool,
     map_mcp_errors: bool = True,
@@ -523,7 +525,7 @@ async def _resolve_unkeyed_retry(
         tenant=auth.tenant, requires_human_approval=requires_human_approval
     )
     wallet_id = auth.wallet_id
-    if window <= 0 or not wallet_id or record.get("read_only"):
+    if window <= 0 or not wallet_id or (record is not None and record.get("read_only")):
         return None
     try:
         principal = _verified_enterprise_principal(auth.enterprise_bearer_token)
@@ -538,8 +540,11 @@ async def _resolve_unkeyed_retry(
     )
     idem = get_idempotency_service()
     lock_key = "ulock-" + identity[:48]
+    # Read-only recovery of a prior slot needs no mint lock or fence.
+    lock_record_id = None
     try:
-        lock_record_id = await _acquire_unkeyed_retry_lock(wallet_id, lock_key)
+        if record is not None:
+            lock_record_id = await _acquire_unkeyed_retry_lock(wallet_id, lock_key)
     except IdempotencyInProgressError as exc:
         if map_mcp_errors:
             raise _mcp_error(-32005, "idempotency_in_progress") from exc
@@ -577,7 +582,9 @@ async def _resolve_unkeyed_retry(
             tool_name=tool_name,
             record=record,
             client_key=key,
-            lock_fence=(_UNKEYED_RETRY_LOCK_ENDPOINT, lock_key, lock_record_id),
+            lock_fence=(_UNKEYED_RETRY_LOCK_ENDPOINT, lock_key, lock_record_id)
+            if lock_record_id is not None
+            else None,
             requires_human_approval=requires_human_approval,
             map_mcp_errors=map_mcp_errors,
         )
@@ -585,20 +592,21 @@ async def _resolve_unkeyed_retry(
     finally:
         # Shielded so a cancelled request still releases its lock row
         # instead of blocking the identity until the stale threshold.
-        with anyio.CancelScope(shield=True):
-            await idem.abandon(
-                wallet_id=wallet_id,
-                endpoint=_UNKEYED_RETRY_LOCK_ENDPOINT,
-                idempotency_key=lock_key,
-                expected_record_id=lock_record_id,
-            )
+        if lock_record_id is not None:
+            with anyio.CancelScope(shield=True):
+                await idem.abandon(
+                    wallet_id=wallet_id,
+                    endpoint=_UNKEYED_RETRY_LOCK_ENDPOINT,
+                    idempotency_key=lock_key,
+                    expected_record_id=lock_record_id,
+                )
 
 
 async def _mint_auto_permit(
     *,
     auth: AuthContext,
     tool_name: str,
-    record: dict[str, Any],
+    record: dict[str, Any] | None,
     client_key: str | None,
     requires_human_approval: bool = False,
     map_mcp_errors: bool = True,
@@ -609,7 +617,8 @@ async def _mint_auto_permit(
     The governed replay hash covers the permit id, so a retried idempotency
     key must resolve to the SAME auto-minted permit — mint through an
     idempotency record keyed off the client's key. Generated keys are unique
-    per call and skip this bookkeeping.
+    per call and skip this bookkeeping. A missing dedicated echo record
+    allows only recovery of a previously minted permit for the same key.
     """
     wallet_id = auth.wallet_id
     if not wallet_id:  # narrowed by the caller; fail closed regardless
@@ -619,7 +628,7 @@ async def _mint_auto_permit(
     ttl_seconds = _auto_permit_ttl_seconds(
         tenant=auth.tenant, requires_human_approval=requires_human_approval
     )
-    budget = _tool_call_budget(record)
+    budget = _tool_call_budget(record) if record is not None else None
     if auth.tenant == "demo":
         demo_tools = settings.demo_allowed_tools_list
         if (
@@ -639,22 +648,31 @@ async def _mint_auto_permit(
         credit_cap = settings.DEMO_AUTO_PERMIT_MAX_CREDITS
         if settings.DEMO_MAX_PERMIT_CREDITS is not None:
             credit_cap = min(credit_cap, settings.DEMO_MAX_PERMIT_CREDITS)
-        if budget > credit_cap:
+        if budget is not None and budget > credit_cap:
             error = PermitError("demo_auto_permit_budget_exceeded")
             if map_mcp_errors:
                 raise _permit_error(error, tool_name=tool_name, record=record)
             raise error
-    permit_request = PermitCreateRequest(
-        issuer_wallet_id=wallet_id,
-        subject_wallet_id=wallet_id,
-        subject_key_id=auth.key_id,
-        allowed_tools=[tool_name],
-        max_credits=budget,
-        expires_at=utc_now() + timedelta(seconds=ttl_seconds),
-        requires_human_approval=requires_human_approval,
-    )
+
+    def unavailable() -> Exception:
+        message = f"Tool not found: {tool_name}"
+        return _mcp_error(-32001, message) if map_mcp_errors else ValueError(message)
+
+    permit_request = None
+    if budget is not None:
+        permit_request = PermitCreateRequest(
+            issuer_wallet_id=wallet_id,
+            subject_wallet_id=wallet_id,
+            subject_key_id=auth.key_id,
+            allowed_tools=[tool_name],
+            max_credits=budget,
+            expires_at=utc_now() + timedelta(seconds=ttl_seconds),
+            requires_human_approval=requires_human_approval,
+        )
 
     if not client_key:
+        if permit_request is None:
+            raise unavailable()
         try:
             permit = await get_permit_service().create_permit(
                 permit_request, subject_key_id=auth.key_id, auth=auth
@@ -685,7 +703,10 @@ async def _mint_auto_permit(
             idempotency_key=mint_key,
             request_payload=mint_payload,
             fence=lock_fence,
+            allow_new_record=permit_request is not None,
         )
+    except IdempotencyCreationDisabledError as exc:
+        raise unavailable() from exc
     except IdempotencyConflictError as exc:
         if map_mcp_errors:
             raise _mcp_error(-32003, "idempotency_key_reused") from exc
@@ -697,6 +718,8 @@ async def _mint_auto_permit(
     mint_replay = mint_begun.replay
     if mint_replay and mint_replay.response_json:
         return mint_replay.response_json["permit_id"]
+    if permit_request is None:
+        raise unavailable()
 
     # Any mint failure (PermitError, PermitWriteContendedError, another
     # exception, or cancellation) releases only this attempt's row, so a
@@ -819,7 +842,9 @@ async def _governed_tools_call(
     # require a prior tools/list before they resolve here.
     _ensure_local_mcp_tools_registered()
     record = get_service_registry().get_local(tool_name)
-    if record is None and not permit_id:
+    if not permit_id and _demo_echo_replay_only(auth, tool_name):
+        record = None
+    elif record is None and not permit_id:
         # No permit is minted for a tool that does not exist. With an explicit
         # permit the governed pipeline decides instead: it checks the permit's
         # allowlist first, so an unnamed tool is a -32003 permit denial with a
@@ -880,9 +905,7 @@ async def _governed_tools_call(
     # (SEL-484). Keyed calls are untouched.
     resolved = None
     if client_idempotency_key is None and permit_id is None:
-        # The -32001 above already refused unknown tools without a permit, so
-        # record is resolved for this unkeyed auto-mint path (#232 + #233).
-        assert record is not None
+        # A missing dedicated echo can still replay a live retry slot.
         resolved = await _resolve_unkeyed_retry(
             auth=auth,
             tool_name=tool_name,
@@ -904,8 +927,6 @@ async def _governed_tools_call(
             )
         idempotency_key = client_idempotency_key
         if not permit_id:
-            if record is None:  # Checked before any auto-mint.
-                raise RuntimeError("auto-permit mint requires a resolved tool record")
             permit_id = await _mint_auto_permit(
                 auth=auth,
                 tool_name=tool_name,

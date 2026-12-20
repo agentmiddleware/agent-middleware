@@ -362,6 +362,14 @@ if __name__ == "__main__":
     def stop(_sig, _frame):
         raise KeyboardInterrupt
 
+    def safe_error(error_type, _value, _traceback):
+        # Provider exceptions may include sensitive request details.
+        print(
+            f"AMW E2B job failed ({error_type.__name__}). Check sandbox status before retrying.",
+            file=sys.stderr,
+        )
+
+    sys.excepthook = safe_error
     signal.signal(signal.SIGTERM, stop)
     try:
         sys.exit(main())
@@ -373,9 +381,3 @@ if __name__ == "__main__":
             file=sys.stderr,
         )
         sys.exit(2)
-    except Exception as error:  # noqa: BLE001 - do not expose provider error contents
-        print(
-            f"AMW E2B job failed ({type(error).__name__}). Check sandbox status before retrying.",
-            file=sys.stderr,
-        )
-        sys.exit(1)

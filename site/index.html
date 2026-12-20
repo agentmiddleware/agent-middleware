@@ -273,10 +273,10 @@ python examples/permit_echo_retry.py</code></pre>
               <button id="home-hero-python-copy" type="button" aria-label="Copy Python commands" hidden disabled>Copy</button>
             </div>
             <div class="hero-v2-command-row hero-v2-curl-row">
-              <pre id="home-hero-curl" tabindex="0"><code>curl -s -X POST https://api.agentmiddleware.dev/v1/demo/keys</code></pre>
+              <pre id="home-hero-curl" tabindex="0"><code>curl -fsS -X POST https://api.agentmiddleware.dev/v1/demo/keys</code></pre>
               <button id="home-hero-curl-copy" type="button" aria-label="Copy curl command" hidden>Copy</button>
             </div>
-            <p class="hero-v2-code-note"><span id="home-copy-help" hidden>After you get a demo key, Copy includes the key and wallet ID in the Python commands. </span>With curl, replace both export placeholders using <code>api_key</code> and <code>wallet_id</code> from the response.</p>
+            <p class="hero-v2-code-note"><span id="home-copy-help" hidden>After you get a demo key, Copy includes the key and wallet ID in the Python commands. </span>With curl, replace both export placeholders using <code>api_key</code> and <code>wallet_id</code> from the response. The hosted demo requires <code>partner.echo</code>. If unavailable, <a href="/proof/">verify a published sample offline</a>.</p>
             <p class="hero-v2-copy-status" id="home-hero-copy-status" role="status" aria-live="polite"></p>
           </section>
           <section class="hero-v2-flow" aria-label="Four step request flow">
@@ -331,6 +331,7 @@ python examples/permit_echo_retry.py</code></pre>
           <button class="button button-primary" id="home-key-copy-both" type="button">Copy both as shell commands</button>
         </div>
         <div class="home-key-error" id="home-key-error" hidden>
+          <p><a href="/proof/">Verify the published sample offline</a> or <a href="/docs/run-locally/">run a local demo</a>. Neither needs a hosted key.</p>
           <button class="button button-secondary" id="home-key-retry" type="button">Try again</button>
           <a class="button button-secondary" id="home-key-email" href="mailto:@@PUBLIC_CONTACT_EMAIL@@?subject=Demo%20key%20request" hidden>Email us</a>
         </div>

@@ -269,7 +269,7 @@ test("issuance failures show actionable messages and allow retry", async () => {
     [403, "This page cannot issue demo keys right now. Try the curl fallback below."],
     [404, "The demo is off right now. Please try again later."],
     [429, "Demo key requests are rate limited. Please try again later."],
-    [503, "Demo key issuance is temporarily unavailable. Please try again later."],
+    [503, "Demo key issuance is temporarily unavailable. You can verify the published sample offline. Please try again later."],
   ]);
   for (const [code, message] of messages) {
     const page = makePage(async () => ({ status: code }));
@@ -333,7 +333,11 @@ test("the walkthrough binds an explicit permit and reuses a single MCP request k
   assert.equal(body.method, "tools/call");
   assert.equal(body.params.name, "partner.echo");
   assert.equal(body.params.arguments.message, "hello from the AMW demo");
-  assert.match(commandTemplate, /receipt\.get\("request_hash"\) != hashlib\.sha256/);
+  assert.match(commandTemplate, /print\(hashlib\.sha256\(encoded\.encode\(\)\)\.hexdigest\(\)\)/);
+  assert.match(commandTemplate, /receipt\.get\("request_hash"\) != sys\.argv\[3\]/);
+  assert.match(commandTemplate, /-o "\$PROOF\/receipt.json"/);
+  assert.match(commandTemplate, /-o "\$PROOF\/trust-keys.json"/);
+  assert.match(commandTemplate, /from amw import key_set_from_document, verify_bundle[\s\S]+?PERMIT_REPLY=/);
   assert.doesNotMatch(commandTemplate, /^\s*#/m, "interactive zsh treats pasted comments as commands");
   assert.ok(commandTemplate.indexOf("Permit ID:") > 0);
   assert.ok(commandTemplate.indexOf("Permit ID:") < commandTemplate.indexOf("RECEIPT=$(call_echo)"));

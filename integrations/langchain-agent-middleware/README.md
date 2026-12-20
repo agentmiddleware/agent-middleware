@@ -69,7 +69,10 @@ result = await tool.ainvoke(
 
 ## Idempotency and Replay Protection
 
-Both `idempotency_key` and `permit_idempotency_key` are **required** and must be supplied by the caller. Do not auto-generate keys.
+Supply both `idempotency_key` and `permit_idempotency_key`. Preserve each
+key exactly for retries. The wrapper refuses blank keys, leading or trailing
+whitespace, control characters and keys longer than 128 characters before
+requesting a permit.
 
 An identical replay with the same invocation key returns the original receipt
 without recharging. `idempotency_key` identifies one governed invocation, and

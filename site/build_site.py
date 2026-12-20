@@ -151,6 +151,7 @@ COPY_ASSETS = (
 )
 REQUIRED_PUBLIC_ASSETS = (
     *SITE_PARTIALS.values(),
+    "partials/request-keys.txt",
     *TEXT_ASSETS,
     *COPY_ASSETS,
     "demo-key/demo-key.js",
@@ -942,6 +943,9 @@ def render_site(output: Path, environment: dict[str, str]) -> None:
     issued_date, proof_fields = published_receipt_fields()
     markup_replacements[PROOF_RECEIPT_ISSUED_TOKEN] = issued_date
     text_replacements[PROOF_RECEIPT_ISSUED_TOKEN] = issued_date
+    text_replacements["@@REQUEST_KEYS@@"] = (
+        (SITE_ROOT / "partials/request-keys.txt").read_text(encoding="utf-8").strip()
+    )
     markup_replacements.update(proof_fields)
     _require_declared_fonts()
     partials = {

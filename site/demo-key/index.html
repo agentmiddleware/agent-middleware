@@ -74,11 +74,13 @@
         <p class="section-kicker">Preview / Try one tool call end to end.</p>
         <h1 id="demo-key-title">Get a demo key.</h1>
         <p class="proof-page-lead">
-          Free sandbox demo keys, no account needed. Create a permit, invoke
-          <code>partner.echo</code>, and fetch the portable receipt with synthetic
-          credits. Production keys are issued during the Preview pilot.
+          The free sandbox demo requires <code>partner.echo</code>. When available,
+          create a permit, call the tool with synthetic credits and check its receipt.
+          Production keys are issued during the Preview pilot.
         </p>
 
+        <p>Demo unavailable? <a href="/proof/">Verify the published sample offline</a>
+          or <a href="/docs/run-locally/">run a local demo</a>. Neither needs a hosted key.</p>
         <p>After a restart, reuse your saved API key and wallet ID while the key is valid.
           A new demo key creates a separate wallet.</p>
         <p id="demo-key-fallback"><a href="#demo-key-terminal">Get a demo key with curl</a>. Save <code>api_key</code> and <code>wallet_id</code> from the response.</p>
@@ -204,7 +206,7 @@ print("Verified signed receipt for this call:", receipt)
           <p>Keep both JSON files together. The verifier checks the receipt ID, permit, wallet, tool, outcome and request hash against signed claims. It also checks the hosted issuer label <code>https://api.thisisatest.tech</code> on both files. These labels are unsigned. Trust in the keys depends on the HTTPS connection to the gateway or a separate trusted source.</p>
           <p>The <a href="/proof/">published sample</a> verifies a different, historical call. Verifying that sample says nothing about your demo call.</p>
           <p>Get a key from the terminal</p>
-          <pre id="demo-key-terminal" tabindex="0" aria-label="Get a demo key with curl"><code>curl -s -X POST https://api.agentmiddleware.dev/v1/demo/keys</code></pre>
+          <pre id="demo-key-terminal" tabindex="0" aria-label="Get a demo key with curl"><code>curl -fsS -X POST https://api.agentmiddleware.dev/v1/demo/keys</code></pre>
         </section>
       </section>
     </main>

@@ -267,6 +267,20 @@ test("all machine briefs share retry limits and distinguish quickstart state fro
       assert.equal(text.split(guidance).length, 2, file);
       assert.match(text, /quickstart keeps its databases and signing seed/, file);
       assert.match(text, /disposable SQLite database/, file);
+      assert.match(text, /requires .*partner\.echo/, file);
+      assert.match(text, /HTTP 503/, file);
+      assert.match(text, /do not request a replacement key/i, file);
+      assert.match(text, /https:\/\/www\.agentmiddleware\.dev\/proof\//, file);
     }
+  });
+});
+
+test("built quickstart distinguishes issuing a demo key from recovering a call", () => {
+  build({}, (output) => {
+    const text = readFileSync(join(output, "docs/three-minute-quickstart/index.html"), "utf8");
+    assert.match(text, /HTTP 503/);
+    assert.match(text, /href="\/docs\/run-locally\/"/);
+    assert.match(text, /href="https:\/\/www\.agentmiddleware\.dev\/proof\/"/);
+    assert.match(text, /href="\/demo-key\/#check-call"/);
   });
 });

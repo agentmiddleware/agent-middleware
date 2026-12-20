@@ -269,7 +269,7 @@ test("issuance failures show actionable messages and allow retry", async () => {
     [403, "This page cannot issue demo keys right now. Try the curl fallback below."],
     [404, "The demo is off right now. Please try again later."],
     [429, "Demo key requests are rate limited. Please try again later."],
-    [503, "Demo key issuance is temporarily unavailable. Please try again later."],
+    [503, "Demo key issuance is temporarily unavailable. You can verify the published sample offline. Please try again later."],
   ]);
   for (const [code, message] of messages) {
     const page = makePage(async () => ({ status: code }));

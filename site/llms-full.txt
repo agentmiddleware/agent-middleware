@@ -7,7 +7,7 @@ vocabulary, and the claims that are deliberately NOT made.
 Origin roles:
 
 - https://www.agentmiddleware.dev: human site and published proof. Its homepage
-  issues free sandbox demo keys inline with no account needed. It executes no
+  accepts sandbox demo key requests without an account. It executes no
   tools and holds no customer data.
 - https://api.agentmiddleware.dev: the gateway itself. All protected actions live
   here.
@@ -25,7 +25,7 @@ for required external reconciliation.
 It is not an agent runtime, an LLM provider, an IAM replacement, a marketplace,
 one distributed ACID transaction, or proof of the downstream effect.
 
-Protected calls use `X-API-Key`. Free sandbox demo keys are available inline at
+Protected calls use `X-API-Key`. Request a free sandbox demo key at
 https://www.agentmiddleware.dev/ with no account needed. The /demo-key/ page is
 the fallback without JavaScript. Production keys are issued to design partners (Preview).
 
@@ -33,6 +33,13 @@ The homepage's three-minute hosted demo uses https://github.com/agentmiddleware/
 and Python 3.10+. It needs both api_key and wallet_id from the demo key
 response. The script issues a permit, calls partner.echo, retries with the
 same request key, and verifies the receipt offline. The curl walkthrough at /demo-key/ uses POST /mcp.
+
+The hosted demo requires partner.echo. If the tool is missing or key issuance
+returns HTTP 503, stop and do not request a replacement key. Verify the
+historical sample offline at https://www.agentmiddleware.dev/proof/ or run
+a separate local demo at https://www.agentmiddleware.dev/docs/run-locally/.
+For an interrupted call, check https://www.agentmiddleware.dev/demo-key/#check-call
+with the original wallet, permit and request key before retrying.
 
 ## Transaction loop
 
@@ -91,8 +98,7 @@ trust-keys.json --expect-issuer https://api.thisisatest.tech`. Keyless live
 calls: https://api.agentmiddleware.dev/health and
 https://api.agentmiddleware.dev/.well-known/trust-keys.json. Public API contract:
 https://api.agentmiddleware.dev/openapi.json and https://api.agentmiddleware.dev/docs.
-The free sandbox demo key can run the demo tool. Production tool calls need a
-design partner key (Preview).
+Production tool calls need a design partner key (Preview).
 
 ## Run the whole loop yourself (public source)
 

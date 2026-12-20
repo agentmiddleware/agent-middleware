@@ -89,6 +89,16 @@ async def _permit(
     return resp.json()["permit_id"]
 
 
+@pytest.fixture(params=["preflight", "prepare"])
+def intent_visibility(request, monkeypatch):
+    """A competing binding may become visible only at transactional prepare."""
+    if request.param == "prepare":
+        # Leave the dispatch service's authoritative database lookup intact.
+        monkeypatch.setattr(
+            "app.routers.mcp.find_intent_binding", AsyncMock(return_value=None)
+        )
+
+
 @pytest.mark.anyio
 async def test_same_intent_new_key_same_args_replays_without_second_dispatch(
     client, clean_database, monkeypatch
@@ -148,6 +158,7 @@ async def test_same_intent_new_key_same_args_replays_without_second_dispatch(
         get_service_registry().unregister_local(tool_name)
 
 
+@pytest.mark.usefixtures("intent_visibility")
 @pytest.mark.anyio
 async def test_same_intent_different_args_rejected(client, clean_database, monkeypatch):
     """Same intent_id + different args is refused with intent_id_reused."""
@@ -726,6 +737,7 @@ class _HangingUpstreamExecutor:
         )
 
 
+@pytest.mark.usefixtures("intent_visibility")
 @pytest.mark.anyio
 async def test_in_flight_intent_new_key_stays_retryable(
     client, clean_database, monkeypatch
@@ -887,6 +899,7 @@ async def test_rest_invoke_forwards_intent_id(client, clean_database, monkeypatc
         get_service_registry().unregister_local(tool_name)
 
 
+@pytest.mark.usefixtures("intent_visibility")
 @pytest.mark.anyio
 async def test_cross_key_intent_replay_checks_governed_access(
     client, clean_database, monkeypatch
@@ -1024,6 +1037,7 @@ async def test_key_bound_permit_wrong_api_key_cannot_read_intent_receipt(
         get_service_registry().unregister_local(tool_name)
 
 
+@pytest.mark.usefixtures("intent_visibility")
 @pytest.mark.anyio
 async def test_adopted_intent_same_key_retry_replays(
     client, clean_database, monkeypatch

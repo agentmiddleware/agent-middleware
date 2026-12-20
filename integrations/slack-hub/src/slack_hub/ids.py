@@ -1,0 +1,45 @@
+"""Identifiers for hub rows.
+
+Receipt IDs are minted by the AMW gateway (``rcpt-`` plus 16 hex characters,
+the shape used in ``gateway/app/services/receipts.py``). This module only
+checks that shape. The hub never mints a receipt ID.
+"""
+
+from __future__ import annotations
+
+import re
+import secrets
+import time
+import uuid
+
+_RECEIPT_ID = re.compile(r"^rcpt-[0-9a-f]{16}$")
+_DECISION_ID = re.compile(r"^pol-[0-9a-f]{16}$")
+
+
+def new_id(prefix: str) -> str:
+    """Return ``prefix_<time hex><random>`` so rows sort by creation time."""
+    millis = int(time.time() * 1000)
+    return f"{prefix}_{millis:012x}{secrets.token_hex(8)}"
+
+
+def new_task_id() -> str:
+    """``task_`` plus a uuid4 hex (32 chars), which satisfies the id rule."""
+    return f"task_{uuid.uuid4().hex}"
+
+
+def new_decision_id() -> str:
+    """Policy decision id, same ``pol-<16 hex>`` shape as gateway policy decisions."""
+    return f"pol-{uuid.uuid4().hex[:16]}"
+
+
+def is_receipt_id(value: str | None) -> bool:
+    """True when ``value`` has the gateway receipt ID shape. Does not mint one."""
+    if not value:
+        return False
+    return _RECEIPT_ID.fullmatch(value) is not None
+
+
+def is_decision_id(value: str | None) -> bool:
+    if not value:
+        return False
+    return _DECISION_ID.fullmatch(value) is not None

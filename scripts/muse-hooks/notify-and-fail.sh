@@ -14,14 +14,21 @@ import subprocess
 from datetime import datetime, timezone
 
 SECRET_PATTERNS = [
+    re.compile(
+        r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"
+    ),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
     re.compile(r"sk-[A-Za-z0-9_-]+"),
     re.compile(r"ghp_[A-Za-z0-9]+"),
+    re.compile(r"gho_[A-Za-z0-9]+"),
     re.compile(r"github_pat_[A-Za-z0-9_]+"),
     re.compile(r"AKIA[0-9A-Z]{16}"),
     re.compile(r"xox[baprs]-[A-Za-z0-9-]+"),
     re.compile(r"Bearer\s+[A-Za-z0-9._-]+", re.IGNORECASE),
+    # Match key/token/secret/password even when preceded by letters or underscores
+    # (api_key=, access_token:, client_secret=, AWS_SECRET_ACCESS_KEY=).
     re.compile(
-        r"(?i)\b(?:key|token|secret|password)\b\s*[:=]\s*([^\s\"',;]+)"
+        r"(?i)[A-Za-z0-9_]*(?:key|token|secret|password)\s*[:=]\s*([^\s\"',;]+)"
     ),
 ]
 
@@ -53,10 +60,26 @@ def git_out(*args: str) -> str:
         return "unknown"
 
 
+def resolve_event() -> str:
+    env_event = os.environ.get("MUSE_HOOK_EVENT")
+    if env_event:
+        return env_event
+    raw = os.environ.get("PAYLOAD") or ""
+    try:
+        data = json.loads(raw) if raw.strip() else {}
+    except json.JSONDecodeError:
+        data = {}
+    if isinstance(data, dict):
+        name = data.get("hook_event_name") or data.get("event_name") or data.get("event")
+        if isinstance(name, str) and name:
+            return name
+    return "unknown"
+
+
 detail = redact((os.environ.get("PAYLOAD") or "").strip())[:500]
 row = {
     "date": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    "event": os.environ.get("MUSE_HOOK_EVENT", "unknown"),
+    "event": resolve_event(),
     "branch": git_out("symbolic-ref", "--short", "-q", "HEAD"),
     "commit_sha": git_out("rev-parse", "-q", "--verify", "HEAD"),
     "detail": detail,

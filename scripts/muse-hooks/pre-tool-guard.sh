@@ -6,10 +6,11 @@
 # Path policy (parsed from JSON, not raw substring match):
 # - UserPromptSubmit: never blocked for path mentions (agents must be able to
 #   reference .agents/memory/MEMORY.md in prompts).
-# - Read-only tools (Read, Glob, Grep, LS, WebFetch, ...): allowed even when
-#   arguments name protected paths.
+# - Read-only tools (Read, read_file, Glob, Grep, LS, WebFetch, ...): allowed
+#   even when arguments name protected paths.
 # - Write/edit/delete/shell-mutation tools targeting protected paths exit 2.
-# Protected paths: AGENTS.md, .agents/, .muse/, .git/, .husky/, settings.json.
+# Protected paths (case-insensitive): AGENTS.md, .agents/, .muse/, .git/,
+# .husky/, settings.json.
 set -euo pipefail
 payload="$(cat)"
 PAYLOAD="$payload" python3 - <<'PY'
@@ -19,44 +20,59 @@ import re
 import sys
 
 READ_ONLY_TOOLS = {
-    "Read",
-    "Glob",
-    "Grep",
-    "LS",
-    "ListDir",
-    "WebFetch",
-    "WebSearch",
-    "SemanticSearch",
-    "SemSearch",
-    "SearchFiles",
+    "read",
+    "read_file",
+    "glob",
+    "grep",
+    "ls",
+    "listdir",
+    "webfetch",
+    "websearch",
+    "semanticsearch",
+    "semsearch",
+    "searchfiles",
     "notebook_read",
-    "ReadLints",
-    "GetDiagnostics",
+    "readlints",
+    "getdiagnostics",
 }
 
 WRITE_TOOLS = {
-    "Write",
-    "Edit",
-    "StrReplace",
-    "Delete",
-    "MultiEdit",
-    "ApplyPatch",
-    "Create",
+    "write",
+    "write_file",
+    "edit",
+    "edit_file",
+    "strreplace",
+    "delete",
+    "multiedit",
+    "applypatch",
+    "apply_patch",
+    "create",
     "create_file",
     "delete_file",
-    "EditNotebook",
+    "editnotebook",
     "notebook_edit",
 }
 
-SHELL_TOOLS = {"Bash", "Shell", "Execute", "run_terminal_cmd"}
+SHELL_TOOLS = {
+    "bash",
+    "shell",
+    "execute",
+    "run_terminal_cmd",
+    "exec_command",
+}
+
+# Delimiters around protected names include shell metacharacters.
+_BOUND = r"""(?:^|[\s\"'=/;|&<>()])"""
+_END = r"""(?:$|[\s\"';|&<>()])"""
 
 PROTECTED_PATH_RE = re.compile(
-    r"(?:^|/)(?:AGENTS\.md)(?:$|/)"
-    r"|(?:^|/)\.agents/"
-    r"|(?:^|/)\.muse/"
-    r"|(?:^|/)\.git/"
-    r"|(?:^|/)\.husky/"
-    r"|(?:^|/)settings\.json(?:$|/)"
+    rf"{_BOUND}agents\.md{_END}"
+    r"|(?:^|/)\.agents/(?:$|.)"
+    r"|(?:^|/)\.muse/(?:$|.)"
+    r"|(?:^|/)\.git/(?:$|.)"
+    r"|(?:^|/)\.husky/(?:$|.)"
+    rf"|{_BOUND}settings\.json{_END}",
+    re.IGNORECASE,
 )
 
 SECRET_RE = re.compile(
@@ -72,6 +88,8 @@ SHELL_MUTATION_RE = re.compile(
     r"|>>|"
     r"(?:^|[;&|]\s*|\n\s*)(?:cat|printf|echo)\s+.*>"
     r"|sed\s+-i"
+    r"|\bfind\b[\s\S]*?(?:-delete\b|-exec(?:dir)?\b|-ok(?:dir)?\b)",
+    re.IGNORECASE,
 )
 
 PATH_KEYS = {
@@ -81,6 +99,7 @@ PATH_KEYS = {
     "destination",
     "filename",
     "filepath",
+    "patch",
 }
 
 
@@ -113,18 +132,37 @@ def path_candidates(tool_input):
 
 def is_protected(text: str) -> bool:
     normalized = text.replace("\\", "/")
-    if PROTECTED_PATH_RE.search(normalized):
-        return True
-    if re.search(r"(?:^|[\s\"'=/])AGENTS\.md(?:$|[\s\"'])", normalized):
-        return True
-    if re.search(r"(?:^|[\s\"'=/])settings\.json(?:$|[\s\"'])", normalized):
+    folded = normalized.casefold()
+    if PROTECTED_PATH_RE.search(folded):
         return True
     if any(
-        marker in normalized
+        marker in folded
         for marker in (".agents/", ".muse/", ".git/", ".husky/")
     ):
         return True
+    # Bare directory names without trailing slash (e.g. rm -rf .agents).
+    if re.search(r"(?:^|[\s\"'=/;|&<>()])\.(?:agents|muse|git|husky)(?:$|[\s\"';|&<>()])", folded):
+        return True
     return False
+
+
+def shell_is_read_only(command: str) -> bool:
+    if SHELL_MUTATION_RE.search(command):
+        return False
+    return bool(
+        re.match(
+            r"^\s*(?:cd\s+\S+\s*(?:&&|;)\s*)?"
+            r"(?:cat|head|tail|less|more|bat|rg|grep|ls|stat|file|wc|nl)\b",
+            command,
+            re.IGNORECASE,
+        )
+        or re.match(
+            r"^\s*(?:cd\s+\S+\s*(?:&&|;)\s*)?"
+            r"find\b(?![\s\S]*(?:-delete\b|-exec(?:dir)?\b|-ok(?:dir)?\b))",
+            command,
+            re.IGNORECASE,
+        )
+    )
 
 
 raw = os.environ.get("PAYLOAD") or ""
@@ -151,6 +189,7 @@ if isinstance(event, str) and event == "UserPromptSubmit":
 tool_name = data.get("tool_name") or data.get("toolName") or ""
 if not isinstance(tool_name, str):
     tool_name = ""
+tool_key = tool_name.casefold()
 
 tool_input = data.get("tool_input") or data.get("toolInput") or data.get("input") or {}
 candidates = path_candidates(tool_input) if isinstance(tool_input, dict) else []
@@ -159,43 +198,39 @@ if not candidates:
 
 targets_protected = any(is_protected(item) for item in candidates)
 
-if tool_name in READ_ONLY_TOOLS:
+if tool_key in READ_ONLY_TOOLS:
     pass
-elif tool_name in WRITE_TOOLS and targets_protected:
+elif tool_key in WRITE_TOOLS and targets_protected:
     print("blocked: disallowed path in tool call", file=sys.stderr)
     sys.exit(2)
-elif tool_name in SHELL_TOOLS and targets_protected:
+elif tool_key in SHELL_TOOLS and targets_protected:
     command = ""
     if isinstance(tool_input, dict) and isinstance(tool_input.get("command"), str):
         command = tool_input["command"]
     else:
         command = " ".join(candidates)
-    read_only_shell = bool(
-        re.match(
-            r"^\s*(?:cd\s+\S+\s*(?:&&|;)\s*)?"
-            r"(?:cat|head|tail|less|more|bat|rg|grep|find|ls|stat|file|wc|nl)\b",
-            command,
-        )
-    )
-    if (not read_only_shell) or SHELL_MUTATION_RE.search(command):
+    if not shell_is_read_only(command):
         print("blocked: disallowed path in tool call", file=sys.stderr)
         sys.exit(2)
 elif (
-    not tool_name
+    not tool_key
     and targets_protected
     and event in {"PreToolUse", "PermissionRequest", ""}
 ):
-    if any(
-        needle in raw
-        for needle in (
-            '"Write"',
-            '"Edit"',
-            '"StrReplace"',
-            '"Delete"',
-            '"Bash"',
-            '"Shell"',
-        )
-    ):
+    writeish = (
+        '"Write"',
+        '"write_file"',
+        '"Edit"',
+        '"edit_file"',
+        '"StrReplace"',
+        '"Delete"',
+        '"Bash"',
+        '"bash"',
+        '"Shell"',
+        '"exec_command"',
+        '"apply_patch"',
+    )
+    if any(needle.casefold() in raw.casefold() for needle in writeish):
         print("blocked: disallowed path in tool call", file=sys.stderr)
         sys.exit(2)
 

@@ -11,6 +11,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 HOOKS = REPO_ROOT / "scripts" / "muse-hooks"
+HOOKS_JSON = REPO_ROOT / ".muse" / "hooks.json"
 
 
 def _run_hook(
@@ -34,59 +35,230 @@ def _run_hook(
     )
 
 
+def _guard(payload: dict) -> subprocess.CompletedProcess[str]:
+    return _run_hook("pre-tool-guard.sh", stdin=json.dumps(payload))
+
+
+class HooksJsonSchemaTests(unittest.TestCase):
+    def test_hooks_json_matches_muse_schema(self) -> None:
+        data = json.loads(HOOKS_JSON.read_text(encoding="utf-8"))
+        self.assertIn("hooks", data)
+        hooks = data["hooks"]
+        self.assertIsInstance(hooks, dict)
+        self.assertTrue(hooks, msg="expected at least one event")
+        for event, groups in hooks.items():
+            self.assertIsInstance(groups, list, msg=event)
+            self.assertTrue(groups, msg=f"{event} must have matcher groups")
+            for group in groups:
+                self.assertIsInstance(group, dict, msg=event)
+                self.assertIn("hooks", group, msg=f"{event} group missing nested hooks")
+                self.assertNotIn(
+                    "command",
+                    group,
+                    msg=f"{event} group must nest handlers under hooks, not top-level command",
+                )
+                self.assertNotIn("timeout_seconds", group, msg=event)
+                nested = group["hooks"]
+                self.assertIsInstance(nested, list, msg=event)
+                self.assertTrue(nested, msg=f"{event} hooks array empty")
+                for handler in nested:
+                    self.assertEqual(handler.get("type"), "command", msg=event)
+                    self.assertIsInstance(handler.get("command"), str, msg=event)
+                    self.assertTrue(handler["command"], msg=event)
+                    self.assertIn("timeout", handler, msg=event)
+                    self.assertIsInstance(handler["timeout"], int, msg=event)
+                    self.assertNotIn("timeout_seconds", handler, msg=event)
+
+
 class PreToolGuardTests(unittest.TestCase):
     def test_user_prompt_submit_referencing_memory_is_allowed(self) -> None:
-        payload = json.dumps(
+        result = _guard(
             {
                 "hook_event_name": "UserPromptSubmit",
                 "prompt": "Load routing from .agents/memory/MEMORY.md before work.",
             }
         )
-        result = _run_hook("pre-tool-guard.sh", stdin=payload)
-        self.assertEqual(
-            result.returncode,
-            0,
-            msg=f"stderr={result.stderr!r} stdout={result.stdout!r}",
-        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
 
     def test_readonly_pretooluse_referencing_memory_is_allowed(self) -> None:
-        payload = json.dumps(
+        result = _guard(
             {
                 "hook_event_name": "PreToolUse",
                 "tool_name": "Read",
                 "tool_input": {"file_path": ".agents/memory/MEMORY.md"},
             }
         )
-        result = _run_hook("pre-tool-guard.sh", stdin=payload)
-        self.assertEqual(
-            result.returncode,
-            0,
-            msg=f"stderr={result.stderr!r} stdout={result.stdout!r}",
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+
+    def test_read_file_memory_is_allowed(self) -> None:
+        result = _guard(
+            {
+                "hook_event_name": "PreToolUse",
+                "tool_name": "read_file",
+                "tool_input": {"file_path": ".agents/memory/MEMORY.md"},
+            }
         )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
 
     def test_write_targeting_agents_md_is_blocked(self) -> None:
-        payload = json.dumps(
+        result = _guard(
             {
                 "hook_event_name": "PreToolUse",
                 "tool_name": "Write",
                 "tool_input": {"file_path": "AGENTS.md", "content": "noop"},
             }
         )
-        result = _run_hook("pre-tool-guard.sh", stdin=payload)
-        self.assertEqual(
-            result.returncode,
-            2,
-            msg=f"stderr={result.stderr!r} stdout={result.stdout!r}",
+        self.assertEqual(result.returncode, 2, msg=result.stderr)
+
+    def test_muse_write_file_agents_md_blocked(self) -> None:
+        result = _guard(
+            {
+                "hook_event_name": "PreToolUse",
+                "tool_name": "write_file",
+                "tool_input": {"file_path": "AGENTS.md"},
+            }
         )
+        self.assertEqual(result.returncode, 2, msg=result.stderr)
+
+    def test_muse_edit_file_hooks_json_blocked(self) -> None:
+        result = _guard(
+            {
+                "hook_event_name": "PreToolUse",
+                "tool_name": "edit_file",
+                "tool_input": {"file_path": ".muse/hooks.json"},
+            }
+        )
+        self.assertEqual(result.returncode, 2, msg=result.stderr)
+
+    def test_muse_apply_patch_memory_blocked(self) -> None:
+        result = _guard(
+            {
+                "hook_event_name": "PreToolUse",
+                "tool_name": "apply_patch",
+                "tool_input": {
+                    "patch": "*** Update File: .agents/memory/MEMORY.md\n@@\n-old\n+new\n"
+                },
+            }
+        )
+        self.assertEqual(result.returncode, 2, msg=result.stderr)
+
+    def test_muse_exec_command_rm_agents_blocked(self) -> None:
+        result = _guard(
+            {
+                "hook_event_name": "PreToolUse",
+                "tool_name": "exec_command",
+                "tool_input": {"command": "rm -rf .agents"},
+            }
+        )
+        self.assertEqual(result.returncode, 2, msg=result.stderr)
+
+    def test_lowercase_bash_rm_agents_md_blocked(self) -> None:
+        result = _guard(
+            {
+                "hook_event_name": "PreToolUse",
+                "tool_name": "bash",
+                "tool_input": {"command": "rm AGENTS.md"},
+            }
+        )
+        self.assertEqual(result.returncode, 2, msg=result.stderr)
+
+    def test_find_delete_agents_blocked(self) -> None:
+        result = _guard(
+            {
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Bash",
+                "tool_input": {"command": "find .agents -delete"},
+            }
+        )
+        self.assertEqual(result.returncode, 2, msg=result.stderr)
+
+    def test_find_exec_rm_agents_blocked(self) -> None:
+        result = _guard(
+            {
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Bash",
+                "tool_input": {"command": "find .agents -type f -exec rm {} +"},
+            }
+        )
+        self.assertEqual(result.returncode, 2, msg=result.stderr)
+
+    def test_shell_delimiter_semicolon_after_agents_md_blocked(self) -> None:
+        result = _guard(
+            {
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Bash",
+                "tool_input": {"command": "rm AGENTS.md;echo done"},
+            }
+        )
+        self.assertEqual(result.returncode, 2, msg=result.stderr)
+
+    def test_shell_delimiter_and_after_agents_md_blocked(self) -> None:
+        result = _guard(
+            {
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Bash",
+                "tool_input": {"command": "rm AGENTS.md&&ls"},
+            }
+        )
+        self.assertEqual(result.returncode, 2, msg=result.stderr)
+
+    def test_shell_redirect_to_agents_md_blocked(self) -> None:
+        result = _guard(
+            {
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Bash",
+                "tool_input": {"command": "echo x>AGENTS.md"},
+            }
+        )
+        self.assertEqual(result.returncode, 2, msg=result.stderr)
+
+    def test_shell_append_settings_json_blocked(self) -> None:
+        result = _guard(
+            {
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Bash",
+                "tool_input": {"command": "cat x>>settings.json"},
+            }
+        )
+        self.assertEqual(result.returncode, 2, msg=result.stderr)
+
+    def test_case_variant_git_config_write_blocked(self) -> None:
+        result = _guard(
+            {
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Write",
+                "tool_input": {"file_path": ".GIT/config", "content": "x"},
+            }
+        )
+        self.assertEqual(result.returncode, 2, msg=result.stderr)
+
+    def test_case_variant_settings_json_write_blocked(self) -> None:
+        result = _guard(
+            {
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Write",
+                "tool_input": {"file_path": "Settings.json", "content": "x"},
+            }
+        )
+        self.assertEqual(result.returncode, 2, msg=result.stderr)
+
+    def test_case_variant_agents_md_and_muse_blocked(self) -> None:
+        for path in ("agents.md", ".MUSE/hooks.json", ".Agents/x"):
+            with self.subTest(path=path):
+                result = _guard(
+                    {
+                        "hook_event_name": "PreToolUse",
+                        "tool_name": "Write",
+                        "tool_input": {"file_path": path, "content": "x"},
+                    }
+                )
+                self.assertEqual(result.returncode, 2, msg=result.stderr)
 
 
 class LifecycleJournalJsonTests(unittest.TestCase):
     def test_special_characters_in_env_emit_valid_jsonl(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cwd = Path(tmp)
-            (cwd / "scripts" / "muse-hooks").mkdir(parents=True)
-            # Run against the real script from the repo via absolute path; cwd
-            # only affects where .muse-state is written.
             result = subprocess.run(
                 ["bash", str(HOOKS / "lifecycle-journal.sh")],
                 input="",
@@ -110,6 +282,30 @@ class LifecycleJournalJsonTests(unittest.TestCase):
             self.assertEqual(parsed["session_id"], 'a"b\\c')
             self.assertEqual(parsed["event"], 'evt"x')
             self.assertEqual(parsed["thread_id"], "t\n1")
+
+    def test_hook_event_name_from_stdin_when_env_unset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            env = {**os.environ}
+            env.pop("MUSE_HOOK_EVENT", None)
+            result = subprocess.run(
+                ["bash", str(HOOKS / "lifecycle-journal.sh")],
+                input=json.dumps(
+                    {"hook_event_name": "SessionStart", "source": "startup"}
+                ),
+                text=True,
+                capture_output=True,
+                cwd=str(cwd),
+                env=env,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, msg=result.stderr)
+            files = list((cwd / ".muse-state" / "friction").glob("*.jsonl"))
+            self.assertTrue(files)
+            parsed = json.loads(
+                files[0].read_text(encoding="utf-8").strip().splitlines()[-1]
+            )
+            self.assertEqual(parsed["event"], "SessionStart")
 
 
 class NotifyAndFailTests(unittest.TestCase):
@@ -140,10 +336,11 @@ class NotifyAndFailTests(unittest.TestCase):
     def test_secret_shapes_are_redacted_in_friction_jsonl(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cwd = Path(tmp)
-            stdin = (
-                "boom sk-testsecret123456 leaked and also "
-                "ghp_testsecret123456 in the payload"
-            )
+            # Assemble at runtime so the source file never holds a contiguous
+            # secret-shaped token for gitleaks (same pattern as gateway tests).
+            sk = "sk-" + "testsecret123456"
+            ghp = "ghp_" + "testsecret123456"
+            stdin = f"boom {sk} leaked and also {ghp} in the payload"
             result = subprocess.run(
                 ["bash", str(HOOKS / "notify-and-fail.sh")],
                 input=stdin,
@@ -158,10 +355,103 @@ class NotifyAndFailTests(unittest.TestCase):
             files = list(friction.glob("*.jsonl"))
             self.assertTrue(files)
             raw = files[0].read_text(encoding="utf-8")
-            self.assertNotIn("sk-testsecret123456", raw)
-            self.assertNotIn("ghp_testsecret123456", raw)
+            self.assertNotIn(sk, raw)
+            self.assertNotIn(ghp, raw)
             parsed = json.loads(raw.strip().splitlines()[-1])
             self.assertIn("[REDACTED]", parsed["detail"])
+
+    def test_expanded_secret_shapes_are_redacted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            pem_label = "RSA " + "PRIVATE KEY"
+            pem_body = "MIIEowIBAAKCAQEA" + "0Z3VS5JJcds3xfn/ygWyF6PZGBw="
+            pem = f"-----BEGIN {pem_label}-----\n{pem_body}\n-----END {pem_label}-----"
+            ec_label = "EC " + "PRIVATE KEY"
+            gho = "gho_" + "testoauthsecret123456"
+            api_val = "supersecret" + "apikeyvalue"
+            tok_val = "tok_" + "abc123xyz"
+            cs_val = "cs_live_" + "secretvalue"
+            aws_val = "wJalrXUtnFEMI" + "/K7MDENG"
+            aws_name = "AWS_SECRET_" + "ACCESS_KEY"
+            stdin = "\n".join(
+                [
+                    pem,
+                    f"truncated -----BEGIN {ec_label}-----",
+                    gho,
+                    f"api_key={api_val}",
+                    f"access_token: {tok_val}",
+                    f"client_secret={cs_val}",
+                    f"{aws_name}={aws_val}",
+                ]
+            )
+            result = subprocess.run(
+                ["bash", str(HOOKS / "notify-and-fail.sh")],
+                input=stdin,
+                text=True,
+                capture_output=True,
+                cwd=str(cwd),
+                env={**os.environ, "MUSE_HOOK_EVENT": "StopFailure"},
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, msg=result.stderr)
+            raw = next(
+                iter((cwd / ".muse-state" / "friction").glob("*.jsonl"))
+            ).read_text(encoding="utf-8")
+            for leak in (pem_body, gho, api_val, tok_val, cs_val, aws_val):
+                self.assertNotIn(leak, raw)
+            self.assertIn("[REDACTED]", raw)
+
+    def test_hook_event_name_from_stdin_when_env_unset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            env = {**os.environ}
+            env.pop("MUSE_HOOK_EVENT", None)
+            result = subprocess.run(
+                ["bash", str(HOOKS / "notify-and-fail.sh")],
+                input=json.dumps({"hook_event_name": "StopFailure", "detail": "x"}),
+                text=True,
+                capture_output=True,
+                cwd=str(cwd),
+                env=env,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, msg=result.stderr)
+            parsed = json.loads(
+                next(iter((cwd / ".muse-state" / "friction").glob("*.jsonl")))
+                .read_text(encoding="utf-8")
+                .strip()
+                .splitlines()[-1]
+            )
+            self.assertEqual(parsed["event"], "StopFailure")
+
+
+class PostEditGateTests(unittest.TestCase):
+    def test_gate_failure_exits_two(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            # No engine-review-pass test present: simulate failure by wrapping.
+            # Call the real script from a fake repo root that has a failing node test.
+            scripts = cwd / "scripts" / "ci"
+            scripts.mkdir(parents=True)
+            (scripts / "engine-review-pass.test.mjs").write_text(
+                "import test from 'node:test';\n"
+                "test('force fail', () => { throw new Error('fail'); });\n",
+                encoding="utf-8",
+            )
+            # Make cwd look like a git root for the gate script.
+            subprocess.run(
+                ["git", "init"], cwd=str(cwd), check=True, capture_output=True
+            )
+            result = subprocess.run(
+                ["bash", str(HOOKS / "post-edit-gate.sh")],
+                text=True,
+                capture_output=True,
+                cwd=str(cwd),
+                env=os.environ.copy(),
+                check=False,
+            )
+            self.assertEqual(result.returncode, 2, msg=result.stderr)
+            self.assertIn("engine-review-pass", result.stderr)
 
 
 if __name__ == "__main__":

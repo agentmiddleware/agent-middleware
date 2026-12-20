@@ -1,1 +1,191 @@
-{"hooks":{"Notification":[{"command":"scripts/muse-hooks/notify-and-fail.sh","timeout_seconds":5}],"PermissionRequest":[{"command":"scripts/muse-hooks/pre-tool-guard.sh","timeout_seconds":5}],"PostCompact":[{"command":"scripts/muse-hooks/lifecycle-journal.sh","timeout_seconds":5}],"PostLLMCall":[{"command":"scripts/muse-hooks/lifecycle-journal.sh","timeout_seconds":5}],"PostToolBatch":[{"command":"scripts/muse-hooks/post-edit-gate.sh","timeout_seconds":60}],"PostToolUse":[{"command":"scripts/muse-hooks/post-edit-gate.sh","timeout_seconds":60}],"PostToolUseFailure":[{"command":"scripts/muse-hooks/notify-and-fail.sh","timeout_seconds":5}],"PreCompact":[{"command":"scripts/muse-hooks/lifecycle-journal.sh","timeout_seconds":5}],"PreLLMCall":[{"command":"scripts/muse-hooks/lifecycle-journal.sh","timeout_seconds":5}],"PreToolUse":[{"command":"scripts/muse-hooks/pre-tool-guard.sh","timeout_seconds":5}],"SessionEnd":[{"command":"scripts/muse-hooks/lifecycle-journal.sh","timeout_seconds":5}],"SessionStart":[{"command":"scripts/muse-hooks/lifecycle-journal.sh","timeout_seconds":5}],"Stop":[{"command":"scripts/muse-hooks/post-edit-gate.sh","timeout_seconds":60}],"StopFailure":[{"command":"scripts/muse-hooks/notify-and-fail.sh","timeout_seconds":5}],"SubagentStart":[{"command":"scripts/muse-hooks/lifecycle-journal.sh","timeout_seconds":5}],"SubagentStop":[{"command":"scripts/muse-hooks/lifecycle-journal.sh","timeout_seconds":5}],"UserPromptSubmit":[{"command":"scripts/muse-hooks/pre-tool-guard.sh","timeout_seconds":5}]}}
+{
+  "hooks": {
+    "Notification": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "scripts/muse-hooks/notify-and-fail.sh",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PermissionRequest": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "scripts/muse-hooks/pre-tool-guard.sh",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "scripts/muse-hooks/lifecycle-journal.sh",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostLLMCall": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "scripts/muse-hooks/lifecycle-journal.sh",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolBatch": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "scripts/muse-hooks/post-edit-gate.sh",
+            "timeout": 60
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "scripts/muse-hooks/post-edit-gate.sh",
+            "timeout": 60
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "scripts/muse-hooks/notify-and-fail.sh",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "scripts/muse-hooks/lifecycle-journal.sh",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreLLMCall": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "scripts/muse-hooks/lifecycle-journal.sh",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "scripts/muse-hooks/pre-tool-guard.sh",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "scripts/muse-hooks/lifecycle-journal.sh",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "scripts/muse-hooks/lifecycle-journal.sh",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "scripts/muse-hooks/post-edit-gate.sh",
+            "timeout": 60
+          }
+        ]
+      }
+    ],
+    "StopFailure": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "scripts/muse-hooks/notify-and-fail.sh",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "scripts/muse-hooks/lifecycle-journal.sh",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "scripts/muse-hooks/lifecycle-journal.sh",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "scripts/muse-hooks/pre-tool-guard.sh",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

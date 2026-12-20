@@ -123,6 +123,13 @@ html[data-a11y-contrast="high"] body.home-light #main .hero-v2-action-primary {
   color: var(--home-primary-text);
 }
 
+/* Outrank `body.site-light #main a:hover` in styles.css, which would
+   otherwise set the primary label to var(--home-text) on the ink
+   background and make it nearly invisible. */
+body.home-light #main .hero-v2-action-primary:hover {
+  color: var(--ledger-on-ink);
+}
+
 .ledger-note {
   border-left: 1px solid var(--ledger-rule);
   padding-left: 22px;
@@ -232,15 +239,20 @@ html[data-a11y-contrast="high"] body.home-light #main .hero-v2-action-primary {
   text-align: right;
 }
 
-/* Outrank `body.site-light #main a` so the footer proof link stays
-   identifiable as a link (blue + underline), not plain table text. */
-body.site-light #main .ledger-table a {
+/* Outrank `body.site-light #main a` so links in the ledger table, the
+   numbered sections, and the colophon stay identifiable as links
+   (blue + underline), not plain text. */
+body.site-light #main .ledger-table a,
+body.site-light #main .ledger-section a,
+body.site-light #main .ledger-colophon a {
   color: var(--home-blue);
   text-decoration: underline;
   text-underline-offset: 0.16em;
 }
 
-body.site-light #main .ledger-table a:hover {
+body.site-light #main .ledger-table a:hover,
+body.site-light #main .ledger-section a:hover,
+body.site-light #main .ledger-colophon a:hover {
   color: var(--home-blue-hover);
 }
 
@@ -306,7 +318,9 @@ body.site-light #main .ledger-section-head h2 {
   color: var(--ledger-ink);
 }
 
-.ledger-motto {
+/* The doubled class outranks `.ledger-section-head p`, which would
+   otherwise keep the motto at body size and body color. */
+.ledger-section-head .ledger-motto {
   font-family: var(--font-display);
   font-size: 1.3rem;
   color: var(--ledger-muted);

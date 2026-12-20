@@ -131,7 +131,7 @@ test("homepage shows no recorded receipt", () => {
   assert.doesNotMatch(homeHtml, /rcpt-[0-9a-f]{16}/);
   assert.doesNotMatch(homeHtml, /rcpt-[0-9a-z]+\u2026/);
   assert.ok(homeHtml.includes("<h1>Every retry,<br />\n              <em>accounted for.</em>\n              </h1>"));
-  assert.ok(homeHtml.includes("<p class=\"ledger-lede\">Agent Middleware is a gate between your AI agents and the tools that move money. It authorizes one action, charges it once, and issues a receipt for whatever happened, including when the answer was no.</p>"));
+  assert.ok(homeHtml.includes("<p class=\"ledger-lede\">Agent Middleware is a gate between your AI agents and the tools that move money. It authorizes one action, debits at most once for it, and issues a signed receipt for every finalized or reconciled call, including calls it denies.</p>"));
   assert.ok(homeHtml.includes("<p>tool <code>partner.echo</code>, budget, expiry.</p>"));
   assert.doesNotMatch(homeHtml, /Same receipt\. The tool did not run again\.|order-123/);
   assert.match(homeHtml, /at most one gateway dispatch and one debit/);

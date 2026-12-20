@@ -181,7 +181,7 @@ pip install amw-sdk==0.5.0
 ```
 
 The latest release tag is `python-sdk-v0.5.0`. Source in `sdk/python/` is
-0.6.0 pre-release. The agent manifest's `integrations.python_sdk` reports the
+0.6.1 pre-release. The agent manifest's `integrations.python_sdk` reports the
 source version separately from the PyPI version and release tag. To install
 from source, clone https://github.com/agentmiddleware/agent-middleware and run
 from the repository root:

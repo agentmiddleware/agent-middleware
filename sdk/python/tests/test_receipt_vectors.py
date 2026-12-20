@@ -45,3 +45,26 @@ def test_published_receipt_vector(case):
     keys = key_set_from_document(case["keys"]) if "keys" in case else _DEFAULT_KEYS
     status = verify_bundle(case["bundle"], keys).status.value
     assert status == case["expect"]
+
+
+@pytest.mark.parametrize("case", _CASES, ids=[case["name"] for case in _CASES])
+def test_readme_verdict_matches_cli(case, tmp_path, capsys):
+    """The offline guide must classify each receipt the same way as amw verify."""
+    pytest.importorskip("cryptography")
+    from amw.cli import main
+
+    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text()
+    guide = readme.split("## Verifying a receipt offline", 1)[1]
+    snippet = guide.split("```python", 1)[1].split("```", 1)[0]
+    keys = case.get("keys", json.loads((VECTORS / "keys.json").read_text()))
+    bundle_path, keys_path = tmp_path / "bundle.json", tmp_path / "keys.json"
+    bundle_path.write_text(json.dumps(case["bundle"]))
+    keys_path.write_text(json.dumps(keys))
+
+    exit_code = main(["verify", "--bundle", str(bundle_path), "--keys", str(keys_path)])
+    capsys.readouterr()
+    exec(snippet, {"keys": keys, "bundle": case["bundle"]})
+    verdict = capsys.readouterr().out.split(":", 1)[0]
+    expected = {"verified": 0, "invalid": 1, "mismatch": 1}.get(case["expect"], 2)
+    assert exit_code == expected
+    assert verdict == ("verified", "rejected", "cannot determine")[exit_code]

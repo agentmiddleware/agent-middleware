@@ -43,7 +43,25 @@ body.home-light .hero-v2 {
 }
 
 body.home-light .ledger-inner {
-  max-width: 1200px;
+  display: flow-root;
+  max-width: calc(1200px + 2 * var(--gutter));
+  margin-inline: auto;
+  padding: 0 var(--gutter) 2rem;
+}
+
+.ledger-main {
+  overflow-wrap: anywhere;
+}
+
+.ledger-note .gateway-diagram {
+  width: min(100%, 22rem);
+  margin: 1.5rem auto 0;
+}
+
+.ledger-head-main :is(.hero-v2-boundary, .hero-v2-audience, #demo-options) {
+  margin: 1rem 0 0;
+  color: var(--ledger-muted);
+  line-height: 1.6;
 }
 
 /* ---------- Masthead ---------- */
@@ -127,7 +145,14 @@ html[data-a11y-contrast="high"] body.home-light #main .hero-v2-action-primary {
    otherwise set the primary label to var(--home-text) on the ink
    background and make it nearly invisible. */
 body.home-light #main .hero-v2-action-primary:hover {
+  background: var(--ledger-body);
   color: var(--ledger-on-ink);
+}
+
+html[data-a11y-contrast="high"] body.home-light #main .hero-v2-action-primary:hover {
+  background: var(--home-blue-hover);
+  border-color: var(--home-blue-hover);
+  color: var(--home-primary-text);
 }
 
 .ledger-note {
@@ -336,6 +361,7 @@ body.site-light #main .ledger-section-head h2 {
 }
 
 .ledger-specimen-title {
+  max-width: none;
   margin: 0 0 14px;
   padding-bottom: 12px;
   border-bottom: 1px solid var(--ledger-rule);
@@ -353,6 +379,8 @@ body.site-light #main .ledger-section-head h2 {
 
 .ledger-specimen-rows > div {
   display: flex;
+  flex-wrap: wrap;
+  gap: .25rem 1rem;
   justify-content: space-between;
   padding: 5px 0;
   font-family: var(--font-mono);
@@ -371,6 +399,7 @@ body.site-light #main .ledger-section-head h2 {
 }
 
 .ledger-specimen-note {
+  max-width: none;
   margin: 14px 0 0;
   padding-top: 12px;
   border-top: 1px solid var(--ledger-rule);

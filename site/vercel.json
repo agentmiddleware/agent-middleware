@@ -21,7 +21,7 @@
       ]
     },
     {
-      "source": "/:asset(styles.css|fonts.css|home.css|a11y.js|a11y-preload.js|analytics.js|posthog.js|utm-capture.js|home-key.js|demo-client.js|wave.js|arcade-boot.js|arcade.js|arcade.css|favicon.svg|e2b-startups-badge-black.svg|social-card.png)",
+      "source": "/:asset(styles.css|fonts.css|home.css|a11y.js|a11y-preload.js|analytics.js|posthog.js|utm-capture.js|home-key.js|retry-demo.js|experience.css|demo-client.js|wave.js|arcade-boot.js|arcade.js|arcade.css|favicon.svg|e2b-startups-badge-black.svg|gateway.svg|social-card.png)",
       "headers": [
         {
           "key": "Cache-Control",

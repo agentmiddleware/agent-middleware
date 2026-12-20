@@ -170,8 +170,8 @@ test("hero Python copy requires an issued demo key and wallet", async () => {
 test("homepage HTML does not hard-code receipt IDs", () => {
   assert.doesNotMatch(homeHtml, /hero-v2-output|Recorded local run/);
   assert.doesNotMatch(homeHtml, /rcpt-[0-9a-f]{16}/);
-  const headline = homeHtml.match(/<h1>(.*?)<\/h1>/)[1].replace(/<[^>]*>/g, "");
-  assert.equal(headline, "Let agents retry safely.");
+  assert.equal(homeHtml.match(/<h1\b/g)?.length, 1);
+  assert.ok(homeHtml.includes("<h1>Let agents<br /> retry safely<span>.</span></h1>"));
   assert.match(homeHtml, /hero-v2-audience">[^<]*completed call with the same key and payload[^<]*without another tool call or AMW debit/);
   assert.match(homeHtml, /id="demo-options">The payout demo needs no key\. Demo keys are for the hosted echo tool/);
   assert.match(homeHtml, /creates a permit for <code>partner\.echo<\/code>/);

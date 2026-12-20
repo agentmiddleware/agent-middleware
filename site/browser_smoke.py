@@ -1275,10 +1275,12 @@ def test_staging_check_separates_provider_evidence_from_gateway_results(page):
     page.on("request", lambda req: requests.append(req.url))
     expect(result).to_have_attribute("data-state", "empty")
     expect(copy).to_be_disabled()
-    expect(page.locator('#staging-questions input[value=""]:checked')).to_have_count(4)
+    expect(page.locator('#staging-questions input[value=""]:checked')).to_have_count(5)
     for name in ("replay", "counts", "signature"):
         page.locator(f'input[name="{name}"][value="yes"]').check()
     expect(result).to_have_attribute("data-state", "partial")
+    expect(page.locator("#staging-guidance")).to_contain_text("outcome")
+    page.locator('input[name="outcome"][value="success"]').check()
     expect(page.locator("#staging-guidance")).to_contain_text("provider")
     page.locator('input[value="missing"]').check()
     expect(result).to_have_attribute("data-state", "unresolved")
@@ -1296,6 +1298,8 @@ def test_staging_check_separates_provider_evidence_from_gateway_results(page):
         "One matching effect" in summary and "Evidence agrees for this run" in summary
     )
     assert "Based on your answers only" in summary and "rcpt-" not in summary
+    assert "5 of 5 answered" in summary and "Success" in summary
+    assert "reconciliation" not in summary.lower() and "Stripe" not in summary
     page.locator('input[value="conflict"]').check()
     expect(result).to_have_attribute("data-state", "review")
     expect(page.locator("#staging-message")).to_be_empty()
@@ -1305,6 +1309,77 @@ def test_staging_check_separates_provider_evidence_from_gateway_results(page):
     expect(copy).to_be_disabled()
     expect(email).to_have_attribute("href", original)
     assert all("/fonts/" in url for url in requests)
+
+
+@pytest.mark.parametrize("width,scale", [(320, 1.4), (878, 1), (1440, 1)])
+def test_uncertain_receipt_and_matching_provider_record_stay_separate(
+    page, width, scale
+):
+    page.set_viewport_size({"width": width, "height": 680})
+    page.emulate_media(reduced_motion="reduce")
+    page.add_init_script(
+        f'localStorage.setItem("amw-a11y", JSON.stringify({{scale: {scale}}}))'
+    )
+    page.add_init_script("""
+        Object.defineProperty(navigator, "clipboard", {
+            value: {writeText: async text => { window.summary = text; }}
+        });
+    """)
+    page.goto(ORIGIN + "/pilot/#staging-check")
+    page.evaluate("document.fonts.ready")
+    questions = page.locator("#staging-questions")
+    result = page.locator("#staging-result")
+    progress = page.locator("#staging-progress")
+    for name in ("replay", "counts", "signature"):
+        questions.locator(f'input[name="{name}"][value="yes"]').check()
+    questions.locator('input[value="one"]').check()
+    expect(result).to_have_attribute("data-state", "partial")
+    expect(progress).to_have_text("4 of 5 answered")
+    page.keyboard.press("Tab")
+    expect(page.locator("#staging-view")).to_be_focused()
+    page.keyboard.press("Enter")
+    expect(result).to_be_focused()
+    expect(page.locator("#staging-verdict")).to_be_in_viewport(ratio=1)
+    page.locator("#staging-return").press("Enter")
+    expect(questions.locator('input[name="outcome"][value=""]')).to_be_focused()
+    expect(
+        questions.locator("legend").filter(has_text="What outcome")
+    ).to_be_in_viewport(ratio=1)
+    questions.locator('input[value="uncertain"]').check()
+    expect(result).to_have_attribute("data-state", "unresolved")
+    expect(progress).to_have_text("5 of 5 answered")
+    expect(page.locator("#staging-verdict")).to_contain_text("reconciliation")
+    page.locator("#staging-copy").press("Enter")
+    expect(page.locator("#staging-message")).to_have_text("Summary copied.")
+    summary = page.evaluate("window.summary")
+    assert "Delivery uncertain" in summary and "One matching effect" in summary
+    assert "delivery_uncertain" in summary and "Evidence agrees" not in summary
+    assert ORIGIN + "/docs/pilot-operations/#5-2-response-procedure" in summary
+    questions.locator('input[value="duplicate"]').check()
+    expect(result).to_have_attribute("data-state", "review")
+    for issue in ("duplicate", "delivery_uncertain"):
+        expect(page.locator("#staging-guidance")).to_contain_text(issue)
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    page.locator("#staging-next").press("Enter")
+    expect(page.locator('[id="5-2-response-procedure"]')).to_be_in_viewport()
+
+
+@pytest.mark.parametrize("page", [False, True], indirect=True, ids=["no-js", "js"])
+def test_stripe_case_is_a_reference_and_never_fills_the_checklist(page):
+    page.set_viewport_size({"width": 320, "height": 720})
+    page.goto(ORIGIN + "/pilot/#staging-check")
+    case = page.locator("#stripe-evidence")
+    case.locator("summary").press("Enter")
+    expect(case.locator("code")).to_have_text(["success", "delivery_uncertain"])
+    expect(case.get_by_role("link", name="Test report #579")).to_have_attribute(
+        "href", "https://github.com/agentmiddleware/agent-middleware/pull/579"
+    )
+    expect(page.locator('#staging-questions input[value=""]:checked')).to_have_count(5)
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    case.get_by_role("link", name="Reproduce the tests").press("Enter")
+    expect(page.locator("#test-a-stripe-refund")).to_be_in_viewport()
+    expect(page.locator("main")).to_contain_text("AMW_STRIPE_OUTCOME_PROOF=success")
+    expect(page.locator("main")).to_contain_text("fc5579a")
 
 
 def test_staging_summary_cannot_restore_cleared_answers(page):

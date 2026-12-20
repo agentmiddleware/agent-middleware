@@ -85,10 +85,14 @@ measurements, and an end date with a named renewal decision owner.
 ## Staging checklist
 
 `/pilot/#staging-check` summarizes the visitor’s observations about a completed
-remote call and its retry. Receipt IDs, gateway counts and offline verification
-are separate from provider evidence. The simulator has no provider records.
-Only four affirmative observations support agreement for that run. Missing
+remote call and its retry. Receipt IDs, gateway counts, offline signature
+verification, the signed outcome and provider evidence are separate checks.
+Only five affirmative observations support agreement for that run. A later
+provider confirmation never rewrites a `delivery_uncertain` receipt. Missing
 evidence leaves the outcome open and any discrepancy calls for review.
+The Stripe sandbox comparison cites the two runs reported in PR #579. It
+never preselects answers or supplies evidence for a visitor’s own run.
+The homepage payout simulator has no provider records.
 The checklist cannot approve a replacement action or a production rollout.
 It accepts no receipts or identifiers. It sends and stores no answers.
 Copying the summary is optional. Without scripts the page shows manual steps.

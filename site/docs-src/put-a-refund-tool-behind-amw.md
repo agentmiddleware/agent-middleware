@@ -31,3 +31,34 @@ Keep the request body and Request key unchanged. For a finalized Call, a matchin
 If the outcome is `delivery_uncertain`, AMW has charged the Call and will not redispatch it. Check the provider’s records before taking further action. If you cannot confirm the refund, leave it unresolved. Never send a new key to check status.
 
 The upstream must honor the forwarded key to prevent duplicate downstream effects. Read [Limits](/docs/limits/) before using this path for real refunds.
+
+## Test a Stripe refund
+
+The [December 20, 2026 test report](https://github.com/agentmiddleware/agent-middleware/pull/579) covers two Stripe sandbox refunds on [revision fc5579a](https://github.com/agentmiddleware/agent-middleware/tree/fc5579a86048393ccecbff11df582417f5db2716). Each case used an isolated local gateway, one $1 test payment and one refund. The report records one AMW debit per refund key and no further Stripe call on replay. These observations cover those two runs only.
+
+**Start locally.** From the [repository](https://github.com/agentmiddleware/agent-middleware) root, use `uv` to exercise the gateway with a simulated Stripe response. Both the success and lost-reply tests run without Stripe credentials or provider calls.
+
+```bash
+uv run --no-project --isolated --python 3.12 \
+  --with-requirements gateway/requirements.txt \
+  --with-editable './sdk/python[verify,mcp]' \
+  python -m pytest examples/tests/test_permit_stripe_refund_retry.py -q
+```
+
+**Stripe test mode only.** The [refund example](https://github.com/agentmiddleware/agent-middleware/blob/main/examples/permit_stripe_refund_retry.py) contacts Stripe. Have your secret manager supply `STRIPE_SECRET_KEY` with test access to create and read PaymentIntents and refunds. Leave `STRIPE_TEST_PAYMENT_INTENT` unset. Each run creates a fresh $1 test payment, requests a $1 refund and retries the same request internally.
+
+```bash
+AMW_STRIPE_OUTCOME_PROOF=success \
+  uv run --no-project --isolated --python 3.12 \
+  --with-requirements gateway/requirements.txt \
+  --with-editable './sdk/python[verify,mcp]' \
+  python examples/permit_stripe_refund_retry.py
+```
+
+For a separate test, replace `success` with `drop` to discard the MCP reply after the refund. If a run fails, check Stripe’s records before taking further action. Restarting the script starts a new operation.
+
+- Compare the two refund receipt IDs. They should match. Ignore the separate echo call.
+- Look for one debit for the refund key, one Stripe refund call and one new refund on the payment.
+- Expect a separate `confirmed_success` read-back in both modes. In `drop` mode the original receipt stays `delivery_uncertain`.
+
+In the [staging checklist](/pilot/#staging-check), leave gateway counts unchecked until you confirm the gateway dispatch count separately. The SDK checks both signatures against keys from the temporary gateway. Leave offline verification unchecked until you verify the original receipt with an independently trusted key.

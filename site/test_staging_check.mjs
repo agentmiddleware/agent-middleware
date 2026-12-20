@@ -7,32 +7,45 @@ const source = readFileSync(new URL("./pilot/staging-check.js", import.meta.url)
 const window = {};
 runInNewContext(source, { window });
 const { evaluate } = window.AMWStagingCheck;
-const confirmed = Object.freeze({ replay: "yes", counts: "yes", signature: "yes", provider: "one" });
+const confirmed = Object.freeze({ replay: "yes", counts: "yes", signature: "yes", outcome: "success", provider: "one" });
 
-test("only all four positive observations describe a consistent staging run", () => {
+test("only all five positive observations agree across all 648 combinations", () => {
   const answers = ["", "yes", "no"];
   const states = { empty: 0, partial: 0, consistent: 0, unresolved: 0, review: 0 };
   for (const replay of answers) {
     for (const counts of answers) {
       for (const signature of answers) {
-        for (const provider of ["", "one", "none", "missing", "conflict"]) {
-          const input = Object.freeze({ replay, counts, signature, provider });
-          const { state, title, message } = evaluate(input);
-          assert.ok(title && message);
-          assert.ok(Object.hasOwn(states, state));
-          states[state]++;
-          if (state === "consistent") assert.deepEqual(input, confirmed);
-          if (state === "empty") assert.ok(Object.values(input).every(value => value === ""));
-          if (provider === "conflict" || provider === "none" || Object.values(input).includes("no")) {
-            assert.equal(state, "review", JSON.stringify(input));
-          } else if (provider === "missing") {
-            assert.equal(state, "unresolved", JSON.stringify(input));
+        for (const outcome of ["", "success", "uncertain", "other"]) {
+          for (const provider of ["", "one", "none", "missing", "duplicate", "conflict"]) {
+            const input = Object.freeze({ replay, counts, signature, outcome, provider });
+            const { state, title, message } = evaluate(input);
+            assert.ok(title && message);
+            assert.ok(Object.hasOwn(states, state));
+            states[state]++;
+            const values = Object.values(input);
+            const discrepancy = values.some(value => ["no", "other", "duplicate", "conflict", "none"].includes(value));
+            if (discrepancy) {
+              assert.equal(state, "review", JSON.stringify(input));
+            } else if (outcome === "uncertain" || provider === "missing") {
+              assert.equal(state, "unresolved", JSON.stringify(input));
+            } else if (values.includes("")) {
+              assert.equal(state, values.every(value => !value) ? "empty" : "partial");
+            } else {
+              assert.deepEqual(input, confirmed);
+              assert.equal(state, "consistent");
+            }
+            if (state === "review" || state === "unresolved") assert.match(message, /Pause retries.*on hold/);
+            if (outcome === "uncertain") assert.match(message, /delivery_uncertain.*Reconcile/);
+            if (provider === "missing") assert.match(message, /inconclusive/);
+            if (provider === "duplicate") assert.match(message, /Stop affected calls.*duplicate/);
+            if (provider === "conflict") assert.match(message, /mismatched/);
+            if (outcome === "other") assert.match(message, /Review the receipt outcome/);
           }
         }
       }
     }
   }
-  assert.deepEqual(states, { empty: 1, partial: 14, consistent: 1, unresolved: 8, review: 111 });
+  assert.deepEqual(states, { empty: 1, partial: 30, consistent: 1, unresolved: 40, review: 576 });
 });
 
 test("an omitted or unsupported answer points to the remaining evidence", () => {
@@ -42,6 +55,7 @@ test("an omitted or unsupported answer points to the remaining evidence", () => 
     ["replay", /receipt IDs/],
     ["counts", /dispatch.*debit/],
     ["signature", /trusted public key/],
+    ["outcome", /outcome on the original receipt/],
     ["provider", /provider’s records/],
   ]) {
     const incomplete = { ...confirmed };
@@ -53,6 +67,13 @@ test("an omitted or unsupported answer points to the remaining evidence", () => 
       assert.match(result.message, hint);
     }
   }
+});
+
+test("one matching effect leaves the original uncertain receipt unchanged", () => {
+  const result = evaluate({ ...confirmed, outcome: "uncertain" });
+  assert.equal(result.state, "unresolved");
+  assert.match(result.message, /one matching action.*Keep the original delivery_uncertain receipt.*separate provider record/);
+  assert.doesNotMatch(result.message, /did not happen|no effect/);
 });
 
 test("missing provider evidence stays unresolved and discrepancies stay visible", () => {

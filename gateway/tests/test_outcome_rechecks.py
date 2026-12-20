@@ -362,8 +362,9 @@ async def test_failed_contradiction_write_cannot_hide_behind_prior_success(
 
 @pytest.mark.parametrize("interruption", ["shutdown", "double_write_failure"])
 @pytest.mark.parametrize("near_cutoff", [False, True])
+@pytest.mark.parametrize("mapping", ["unchanged", "removed", "replaced"])
 async def test_interrupted_recheck_requires_review_after_lease_expiry(
-    clean_database, case, monkeypatch, interruption, near_cutoff
+    clean_database, case, monkeypatch, interruption, near_cutoff, mapping
 ):
     monkeypatch.setattr(get_settings(), "OUTCOME_RECHECK_SUCCESSES", True)
     refunds = [_refund(case)]
@@ -404,6 +405,13 @@ async def test_interrupted_recheck_requires_review_after_lease_expiry(
     abandoned = await _attempt(case)
     assert abandoned.reconcile_lease_owner is not None
     assert abandoned.reconcile_status == "rechecking"
+    if mapping != "unchanged":
+        tools = (
+            {}
+            if mapping == "removed"
+            else {receipt.tool: outcomes.adapters.CALENDAR_CONTRACT}
+        )
+        monkeypatch.setattr(get_settings(), "OUTCOME_TOOLS", tools)
     assert await outcomes.reconcile_outcomes() == 0
     count = len(reads)
     # The duplicate may no longer be visible to another worker.
@@ -422,6 +430,28 @@ async def test_interrupted_recheck_requires_review_after_lease_expiry(
     assert await outcomes.get_outcome(receipt.receipt_id) == first
     assert await outcomes.reconcile_outcomes() == 0
     assert len(reads) == count
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+async def test_retiring_a_tool_does_not_authorize_probes_or_flag_clean_leases(
+    clean_database, case, monkeypatch, confirmed
+):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "OUTCOME_RECHECK_SUCCESSES", True)
+    reads = _install_stripe_observer(case, [_refund(case)])
+    if confirmed:
+        assert await outcomes.reconcile_outcomes() == 1
+    attempt = await _attempt(case)
+    assert attempt.reconcile_lease_owner is None
+    count = len(reads)
+    _advance(monkeypatch, utc_now() + timedelta(minutes=5))
+    with monkeypatch.context() as patch:
+        patch.setattr(settings, "OUTCOME_TOOLS", {})
+        assert await outcomes.reconcile_outcomes() == 0
+        assert (await _attempt(case)).reconcile_status == attempt.reconcile_status
+        assert len(reads) == count
+    assert await outcomes.reconcile_outcomes() == 1
+    assert len(reads) > count
 
 
 async def test_cutoff_fallback_cannot_close_a_successor_lease(

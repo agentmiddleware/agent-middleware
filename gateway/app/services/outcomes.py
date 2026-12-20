@@ -22,6 +22,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from sqlalchemy import case, func, or_, select, tuple_, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import col
 
 from app.core.config import get_settings
@@ -589,11 +590,23 @@ async def submit_evidence(
     return await _record(receipt_id, evidence)
 
 
+def _interrupted_recheck() -> ColumnElement[bool]:
+    # Only meaningful for a due row: the lease expiry check is in _due.
+    return (col(Attempt.reconcile_status) == "rechecking") & col(
+        Attempt.reconcile_lease_owner
+    ).is_not(None)
+
+
 def _due(now: datetime) -> tuple[Any, ...]:
     return (
         col(Attempt.dispatched_at).is_not(None),
-        tuple_(col(Attempt.public_tool_id), col(Attempt.outcome_contract)).in_(
-            list(get_settings().OUTCOME_TOOLS.items())
+        or_(
+            tuple_(col(Attempt.public_tool_id), col(Attempt.outcome_contract)).in_(
+                list(get_settings().OUTCOME_TOOLS.items())
+            ),
+            # Retiring a mapping must not hide an abandoned follow-up.
+            # The claim routes it to review without another provider read.
+            _interrupted_recheck(),
         ),
         or_(
             col(Attempt.reconcile_status).is_(None),
@@ -652,9 +665,6 @@ async def _probe(receipt_id: str, attempt_id: str, created_at: datetime) -> bool
     # A released recheck always clears its owner. An expired, still-owned
     # recheck may have seen a contradiction that never committed. Inspect the
     # old owner in the claim itself so two successors cannot lose that signal.
-    interrupted = (col(Attempt.reconcile_status) == "rechecking") & col(
-        Attempt.reconcile_lease_owner
-    ).is_not(None)
     async with get_session_factory()() as session, session.begin():
         claimed = (
             await session.execute(
@@ -662,7 +672,7 @@ async def _probe(receipt_id: str, attempt_id: str, created_at: datetime) -> bool
                 .where(col(Attempt.attempt_id) == attempt_id, *_due(now))
                 .values(
                     reconcile_status=case(
-                        (interrupted, "operator_review"),
+                        (_interrupted_recheck(), "operator_review"),
                         else_=col(Attempt.reconcile_status),
                     ),
                     reconcile_lease_owner=lease,
@@ -787,11 +797,7 @@ async def _observe(receipt_id: str, attempt_id: str, lease: str) -> ObservationF
 
 async def reconcile_outcomes(*, limit: int = 100) -> int:
     """Bounded, restart-safe read-only provider probes for every opted-in dispatch."""
-    if (
-        not get_settings().OUTCOMES_ENABLED
-        or not get_settings().OUTCOME_TOOLS
-        or limit < 1
-    ):
+    if not get_settings().OUTCOMES_ENABLED or limit < 1:
         return 0
     now = utc_now()
     created = col(ReceiptModel.created_at)

@@ -145,6 +145,12 @@ It preserves the last signed observation and stops polling. This can
 require review even when the interruption happened before the read.
 Initial probes without a confirmed effect can still resume after expiry.
 
+While the outcome worker is enabled, changing or removing the tool mapping
+does not prevent this handoff. Even with no active mappings, the worker
+can send an expired, interrupted follow-up to review. It cannot start a
+provider read for a retired mapping. Other probes for that mapping stay
+paused until it is restored.
+
 Turning the switch off closes cleanly scheduled follow-ups on their next sweep
 without another provider read. Drain follow-ups this way before reverting
 to workers that do not recognize `rechecking`. A cutoff limits the cost

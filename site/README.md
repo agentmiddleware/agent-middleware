@@ -17,25 +17,38 @@ the one-tool pilot funnel and through the static pointer files.
 
 ## Shared page design
 
-All six HTML pages use `styles.css` for colors, typography, spacing, buttons,
+The public pages use `styles.css` for colors, typography, spacing, buttons,
 focus states, and accessibility preferences. `partials/nav.html` and
 `partials/footer.html` render into every page during the build, so navigation
 and contact links also work without JavaScript. Edit those shared files once;
 do not duplicate their markup in a page. Proof always opens `/proof/`, and the
-Proof, Compare, and Demo key pages mark their current navigation link.
+Proof, Compare, Pilot, and Docs pages mark their current navigation link.
+The Demo key link lives in the shared footer. On small screens, `a11y.js`
+turns the always-visible links into a keyboard-accessible menu.
 
 The stylesheet URL includes a content hash generated at build time. A style
 change therefore refreshes consistently across cached pages. The archived
 `/concept/` study stays unlisted but uses the same brand and controls, with
 only its content width in `concept/concept.css`.
 
+The pilot page uses native radio controls to show the first call and the
+same-key retry. Its small diagram comes from `pilot/test-path.svg`. The
+comparison table filters the underlying HTML by alternative and capability.
+On smaller screens it initially compares one alternative at a time. With
+JavaScript disabled all columns remain available in a scrollable table.
+
+The docs search in `docs-ui.js` uses each guide's title and description
+from the built directory. It requires no remote index. Enter opens the top
+result, the arrow keys move through results, and Escape clears the search.
+The ordinary guide list, snippets and previous/next links work without JS.
+
 ## Launch gate
 
-Pilot intake is email-first: a prospect emails the tool scenario (the tool or
-action, what goes wrong on retry, how they currently check whether the
-action happened, the cost of one duplicate or unproven call, and the budget
-owner and decision date, with synthetic or redacted examples only) and gets a written
-reply. A call happens only when a scenario needs one. The deploy build
+Pilot intake begins by email. A prospect describes what one tool changes and
+what is uncertain on retry, using a synthetic or redacted example. How they
+check the outcome, the cost of a duplicate or unconfirmed action, and the budget
+owner and decision date are optional. The team replies in writing.
+A call happens only when a scenario needs one. The deploy build
 therefore refuses to emit `dist/` until both required values are provided:
 
 - `PUBLIC_DISPLAY_NAME`: accountable public person or entity
@@ -56,8 +69,13 @@ These inputs must still be exercised manually before production because
 syntax validation cannot prove that a mailbox is monitored or a booking
 calendar works.
 
-Primary pilot links open a draft with the five intake questions; the builder
+The header leads to the pilot details. Pilot email links open a draft with
+the two initial questions and three optional prompts. The builder
 URL-encodes the subject, body, and address. No email is sent by the site.
+At `/pilot/#brief`, Copy draft uses the same fixed subject and prompts for
+webmail. If clipboard access fails, the page shows a selectable draft.
+Staging answers and calculator inputs stay out of both drafts. The questions
+and email link remain usable without JavaScript.
 Optional booking links identify the accountable contact and product, and
 nothing else: whatever calendar the operator runs, the note names the product
 and the person, so a buyer never has to hold a second or third brand in mind
@@ -68,12 +86,38 @@ service quoted separately after qualification. No fixed price is published.
 The scope includes a partner-owned acceptance flow, onboarding and operating
 measurements, and an end date with a named renewal decision owner.
 
+## Staging checklist
+
+`/pilot/#staging-check` summarizes the visitor’s observations about a completed
+remote call and its retry. Receipt IDs, gateway counts, offline signature
+verification, the signed outcome and provider evidence are separate checks.
+Only five affirmative observations support agreement for that run. A later
+provider confirmation never rewrites a `delivery_uncertain` receipt. Missing
+evidence leaves the outcome open and any discrepancy calls for review.
+The Stripe sandbox comparison cites the two runs reported in PR #579. It
+never preselects answers or supplies evidence for a visitor’s own run.
+The homepage payout simulator has no provider records.
+The checklist cannot approve a replacement action or a production rollout.
+It accepts no receipts or identifiers. It sends and stores no answers.
+Copying the summary is optional. Without scripts the page shows manual steps.
+Only the consistent result links directly to the two pilot questions.
+
 ## Economic fit
 
-`/pilot/#economic-fit` uses `/pilot-fit.js` to estimate monthly avoided duplicate loss
-from actions, baseline duplicate percentage, actual loss per duplicate, and
-expected reduction. Inputs start blank; there is no assumed performance or
-price. An optional total monthly cost enables a break-even comparison and
+Tab from the last input reaches the estimate. The chart updates while typing.
+A single status region summarizes results when a change is committed.
+On narrow screens a valid estimate also enables links between the
+inputs and the result. `/pilot/#economic-fit` uses `/pilot-fit.js`
+to estimate monthly duplicate loss
+from actions, baseline duplicate percentage and net loss per duplicate. Dividing
+total monthly cost by that loss gives the reduction needed to break even.
+With no loss there is no reduction target. A target above 100% means eliminating
+every duplicate would still fall short. Expected reduction is optional and
+only affects the projected savings comparison.
+Inputs start blank. Load example uses the worked example below, and
+Restore inputs reinstates the previous values. The chart compares estimated
+duplicate losses before and after the assumed reduction. It excludes service
+costs, which appear separately in the comparison. An optional total monthly cost enables a break-even comparison and
 loss-per-duplicate threshold. Include the service quote, buyer operations, and
 amortized setup/integration costs. Unknown cost stays unqualified; zero avoided
 duplicates never produces an infinite threshold or a positive fit recommendation.
@@ -90,12 +134,25 @@ site in a temporary directory and test its JavaScript. The Python tests
 verify the published receipt commands and exercise the UI in Chromium.
 
 ```bash
-node --test 'site/test_*.mjs'
+node --test --test-concurrency=1 'site/test_*.mjs'
 uv run --no-project --isolated --python 3.12 \
   --with pytest --with "cryptography>=50.0.0" --with playwright \
   bash -ec 'python -m playwright install chromium
-            python -m pytest site/test_verify_receipt.py site/browser_smoke.py -q'
+            python -m pytest site/test_verify_receipt.py site/test_preview_sandbox.py site/test_site_links.py site/browser_smoke.py -q'
 ```
+
+The browser suite checks local links, assets, fragments and label references
+across the generated site. It intercepts browser requests and serves the build
+locally. Use `AMW_SITE_BROWSER=firefox` or `AMW_SITE_BROWSER=webkit` with the
+corresponding Playwright browser installed to repeat the journeys there.
+On macOS WebKit the keyboard tests use Option-Tab to include links and buttons.
+
+To enable the optional accessibility scan, set `AMW_AXE_PATH` to an absolute
+path to a trusted local copy of `axe.min.js` (tested with axe-core 4.14.1).
+Run `python -m pytest site/browser_smoke.py -k pilot_journey_accessibility_scan`
+in the same Playwright environment. The scan covers the homepage, comparison,
+receipt, refund guide and two pilot states. The script stays outside the deployed site.
+Manual keyboard and screen reader checks are still important.
 
 [Site tests](../.github/workflows/ci.yml) runs the Node suites on Node 22
 and 24 and the Python checks once on the Node 22 runner. Changes to
@@ -121,10 +178,14 @@ Open `http://127.0.0.1:8765/`.
   Edit `docs-src/pilot-operations.md`; the navigation manifest, generated docs
   index, and machine-readable docs index expose it. The handbook remains a
   draft until operators supply deployment evidence and approval.
-- The hosted Python quickstart requires `partner.echo`. If demo key issuance
-  returns HTTP 503, `/`, `/try/` and `/demo-key/` offer the historical sample
-  and a local walkthrough. Only a user action retries key issuance.
-  The home panel masks the key and wallet until the visitor chooses Reveal.
+- `/` offers a free demo key and a Python quickstart for `partner.echo`.
+  The optional retry guide explains matching calls, conflicts, and uncertain
+  delivery using native disclosures. Both key buttons open the same panel
+  and reuse a pending or issued key on the page. The panel masks the key
+  and wallet until the visitor chooses Reveal.
+  The hosted quickstart requires `partner.echo`. If demo key issuance returns
+  HTTP 503, `/`, `/try/` and `/demo-key/` offer the historical sample and a
+  local walkthrough. Only a user action retries key issuance.
   The visible setup block keeps its placeholders. Copy fills in both export
   lines on the clipboard. The waiting room arcade loads on demand.
 - `/docs/` uses a native disclosure for the documentation index. On narrow
@@ -132,10 +193,13 @@ Open `http://127.0.0.1:8765/`.
 - `/proof/` — portable receipt, matching key snapshot, and offline command
 - `/pilot/` — paid pilot scope, intake questions, and economic fit calculator
 - `/compare/` — named competitor comparison, build-vs-buy, and fit/compliance FAQ
-- `/demo-key/` shows the issued credentials and a terminal fallback. The
+- `/demo-key/` masks issued credentials and includes a terminal fallback. The
   commands create an explicit permit, call `partner.echo` twice through
-  `POST /mcp` with the same request key, compare receipt IDs and fetch the
-  portable receipt. Only Copy commands inserts credentials into the script.
+  `POST /mcp` with the same request key, compare receipt IDs and verify the
+  exported receipt against the request and the hosted keys. A new private
+  directory holds the JSON files for each run. Only Copy commands inserts
+  credentials into the script. The offline guide at /proof/#your-receipt
+  keeps these files separate from the published sample.
 - `/concept/` is an unlisted design study excluded from the sitemap and
   search results. Only this page loads `/wave.js`. The renderer honors
   reduced motion and high contrast preferences and falls back to a static
@@ -208,11 +272,67 @@ headers. Confirmed on the deployed site.
 site contract tests; verify the HTTP redirect after deployment because the
 plain Python preview server does not implement Vercel routing rules.
 
-The proof page reads fields from `/proof/receipt.json`; it does not hard-code a
-receipt ID, amount, or verification verdict. If either proof file is absent or
-does not contain the receipt's matching key, the page says the artifact is not
-published and makes no validity claim. Cryptographic validity comes only from
-the offline verifier.
+## Interactive retry and receipt inspection
+
+The homepage plays a recorded sandbox payout from `proof/retry-trace.json`.
+The counts are gateway test observations. The separate signed bundle lives in
+`proof/replay/`. The walkthrough checks that the original and retry reference
+that receipt before it enables the controls. `/proof/?sample=replay#inspector`
+loads this bundle, while `/proof/` defaults to the historical echo. In browsers
+with Ed25519 support the inspector checks the actual signed bytes via Web Crypto.
+A visitor can change a digit in a temporary copy and restore the original.
+The matching snapshot cannot independently establish who controls the key.
+Both samples have a downloadable offline verification path. The inspector
+lists the active receipt ID next to its original files and uses that sample’s
+issuer in the offline command. A local run uses its own receipt and keys.
+An expired payout leaves the historical echo clearly labeled. Hosted demo key
+instructions are separate at `/proof/#your-receipt`.
+
+The homepage waits up to 10 seconds for the recording before offering a
+direct receipt link. The local preview checks runner availability in parallel
+for up to 3 seconds. A manual fresh run has a 40-second client deadline.
+The client keeps the last displayed result on failure and never resubmits
+the run automatically.
+
+While a payout loads, the inspector withholds the historical receipt, downloads
+and commands. A failed request or a 10-second timeout restores the labeled
+historical fallback. The retry results panel uses the same trace checks as
+the homepage, independently of the signature check. A missing or mismatched
+test log leaves the counts hidden and the receipt available for verification.
+
+The lost reply in the recording follows a successful tool response. At that
+decision, **What if delivery is uncertain?** opens guidance about
+`delivery_uncertain`. It sends no request, hides the successful run's counts
+and receipt, and returns to the same run. Only the recorded or local run
+supplies observations. The receipt links in the walkthrough and How it works
+follow the same payout. A valid signature alone cannot establish the number
+of calls or prove settlement.
+
+For a fresh local test, build the site and run this command from the repository
+root in an environment with the gateway and Python SDK verification dependencies installed.
+
+```sh
+python -B site/preview_sandbox.py --port 8744
+```
+
+Open `http://127.0.0.1:8744/#retry-demo`. The preview requires port 8744
+because the browser only enables fresh runs and local receipt inspection on
+that origin. You can omit `--port 8744`. Only **Run a fresh local test**
+starts the isolated gateway. It uses a temporary database, per-run signing key
+and an in-memory payout simulator. No real payment is attempted. The preview
+keeps the latest 12 public bundles in memory. Save a run's files before closing
+the server to verify it later. The static site includes neither Python utility.
+Only on this loopback origin, the walkthrough also saves the latest fresh
+test log in `sessionStorage` under `amw:latest-local-payout`. It keeps only
+the public simulator fields, without a key snapshot or credentials. The
+inspector checks this log against the selected local receipt each time.
+Blocked storage, older runs and tabs without a matching log fall back to
+receipt-only inspection. The published recording never supplies local counts.
+
+To refresh the published payout sample, run
+`python -B site/record_retry_trace.py --output <empty-directory>`. Review the
+trace, receipt and matching public keys together before replacing the three
+files in `site/proof/`. The browser and verifier tests check the artifacts.
 
 ## The waiting room
 
@@ -463,15 +583,10 @@ does not synthesise the weight. An interrupted vendoring run that empties
 
 ## Brand graphics
 
-`styles.css` is the palette's source of truth. `favicon.svg` and
-`social-card.svg` draw exclusively from its `:root` tokens — ink ground,
-text-light letterform and headline, gold seal marks (the same mark the nav
-brand carries). The favicon is a 16×16 pixel letterform, because a favicon
-is a pixel grid whatever the page looks like; the social card is set in the
-page's own Instrument Serif and IBM Plex Mono on soft corners, matching the
-pages it previews.
-Keep both graphics on the design system palette; a retired palette would make
-the tab icon and link preview disagree with the page that loaded.
+`favicon.svg` is the layered logo in the header and footer. `gateway.svg`
+is a self-contained illustration. The homepage and the social preview use
+the same two SVGs, a warm white page, and orange accents. The gateway
+artwork is decorative. All capabilities and limits appear in the text.
 
 `social-card.png` — the 1200×630 raster the `og:image`/`twitter:image` tags
 serve, because link crawlers do not rasterize SVG — is **generated**:
@@ -483,14 +598,14 @@ python3 render_social_card.py    # rasterize social-card.svg → social-card.png
 
 The script (stdlib-only, like `vendor_fonts.py`) inlines the SVG into a shim
 page, loads the vendored woff2 faces from `fonts/`, and screenshots it with
-headless Chromium, so the card's Instrument Serif headline and IBM Plex Mono
+headless Chromium, so the card's Public Sans headline and IBM Plex Mono
 labels are the site's own typography rather than an exporting machine's
 substitutes. It prefers a Playwright `headless_shell` build (found under
 `$PLAYWRIGHT_BROWSERS_PATH`; or point `$CHROMIUM` at any binary), whose
 viewport matches `--window-size`; a full-UI Chromium reserves toolbar
 height inside that size, so the script probes the render's bottom row for the
-ink ground and refuses a short viewport instead of committing a card with a
-blank band. Re-run it whenever `social-card.svg` or the vendored fonts
+off-white background and refuses a short viewport instead of committing a card with a
+blank band. Re-run it whenever the card, logo, gateway illustration, or vendored fonts
 change, and commit the SVG and PNG together. Neither the SVG nor the script
 deploys; `dist/` gets only the PNG.
 

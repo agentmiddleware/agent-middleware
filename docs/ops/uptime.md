@@ -110,7 +110,11 @@ When the API reports `demo_echo`, its status must be `registered` or the
 probe reports `demo_echo_unavailable`. Older releases omit the field.
 Passing this check does not prove that a demo call will succeed.
 
-The socket timeout is 10 seconds. The service caps the entire run at 180 seconds.
+The socket timeout is 10 seconds. A healthy API response that takes 10
+seconds or longer counts as a timeout and follows the same retry rule.
+Slow failures retain their specific reason in the log. DNS resolution and
+slow transfers can exceed the socket timeout. The service caps the entire
+run at 180 seconds.
 
 ### Optional site checks
 

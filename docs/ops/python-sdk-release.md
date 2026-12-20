@@ -8,8 +8,9 @@ manual input, both artifact names and both installed imports.
 Before uploading, the workflow installs each distribution in its own
 fresh environment and runs the release checkout's complete SDK suite against
 each installation. This includes the signed timestamp, permit forwarding,
-catalog discovery and padded key regressions. Missing required cases and
-skipped tests fail verification. The workflow also runs the shared verifier
+catalog discovery, padded keys, UTF-8 retry keys and the ASCII-only MCP
+serving bridge. Missing required cases, skipped tests and deselected tests
+fail verification. The workflow also runs the shared verifier
 vectors against the wheel and tests the unpacked archive outside the checkout.
 
 To check one artifact locally, install it with the `verify,mcp` extras,

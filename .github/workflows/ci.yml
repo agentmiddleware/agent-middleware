@@ -768,7 +768,7 @@ jobs:
           source .venv/bin/activate
           uv pip install "pytest==${PYTEST_VERSION}" "cryptography>=50.0.0" playwright
           python -m playwright install --with-deps chromium
-          python -m pytest site/test_verify_receipt.py site/browser_smoke.py -q -rs
+          python -m pytest site/test_verify_receipt.py site/test_preview_sandbox.py site/browser_smoke.py -q -rs
 
   spec-vectors:
     # The vector directory has no project manifest. Its inputs include

@@ -322,7 +322,7 @@ calls on the same permit within the repeat window, subject to overrides.
 A replacement permit falls outside this check. Neither explicit `log` mode
 nor `protect_pending` blocks a new key solely because a tool returned an
 error. See the
-[duplicate guard limits](POLICY_ENFORCEMENT.md#cross-key-duplicate-detection-remote-tools).
+[duplicate guard limits](POLICY_ENFORCEMENT.md#cross-key-duplicate-detection-remote-tools-only).
 
 | Reason code | Meaning | Remediation |
 |-------------|---------|-------------|

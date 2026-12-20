@@ -330,6 +330,7 @@
         </div>
         <div class="home-key-error" id="home-key-error" hidden>
           <p><a class="text-link" id="home-key-demo" href="#retry-demo">See a retry without a key</a></p>
+          <p><a href="/proof/">Verify the published sample offline</a> or <a href="/docs/run-locally/">run a local demo</a>. Neither needs a hosted key.</p>
           <button class="button button-secondary" id="home-key-retry" type="button">Try again</button>
           <a class="button button-secondary" id="home-key-email" href="mailto:@@PUBLIC_CONTACT_EMAIL@@?subject=Demo%20key%20request" hidden>Email us</a>
         </div>
@@ -424,7 +425,7 @@
           <div>
             <p class="home-kicker">Sandbox quickstart</p>
             <h2 id="setup-title">Run it with Python.</h2>
-            <p>The Python demo creates a permit for <code>partner.echo</code>, calls the tool, retries with the same key, and verifies the signature offline.</p>
+            <p>The Python demo creates a permit for <code>partner.echo</code>, calls the tool, retries with the same key, and verifies the signature offline. If the tool is unavailable, <a href="/proof/">verify a published sample offline</a>.</p>
             <ol>
               <li>
                 <button hidden id="home-setup-key" type="button" aria-haspopup="dialog" aria-controls="home-key-panel" data-analytics-event="demo_key_click" data-cta-id="home-setup-key">Get a demo key</button><a id="home-setup-key-curl" href="#home-hero-curl">Get a demo key with curl</a>. Save the API key and wallet ID.
@@ -440,7 +441,7 @@
                 <span class="hero-v2-tab"><code>curl</code></span>
                 <button id="home-hero-curl-copy" type="button" aria-label="Copy curl command" hidden>Copy</button>
               </div>
-              <pre id="home-hero-curl" tabindex="0"><code>curl -s -X POST https://api.agentmiddleware.dev/v1/demo/keys</code></pre>
+              <pre id="home-hero-curl" tabindex="0"><code>curl -fsS -X POST https://api.agentmiddleware.dev/v1/demo/keys</code></pre>
             </div>
             <div class="hero-v2-command-row">
               <div class="command-head">

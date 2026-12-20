@@ -183,6 +183,9 @@ Open `http://127.0.0.1:8765/`.
   delivery using native disclosures. Both key buttons open the same panel
   and reuse a pending or issued key on the page. The panel masks the key
   and wallet until the visitor chooses Reveal.
+  The hosted quickstart requires `partner.echo`. If demo key issuance returns
+  HTTP 503, `/`, `/try/` and `/demo-key/` offer the historical sample and a
+  local walkthrough. Only a user action retries key issuance.
   The visible setup block keeps its placeholders. Copy fills in both export
   lines on the clipboard. The waiting room arcade loads on demand.
 - `/docs/` uses a native disclosure for the documentation index. On narrow

@@ -75,8 +75,9 @@
         <div>
           <p class="section-kicker">Sandbox access</p>
           <h1 id="demo-key-title">Get a demo key<span>.</span></h1>
-          <p class="access-lead">Create a permit, call <code>partner.echo</code> and fetch a portable receipt. The free sandbox uses synthetic credits.</p>
+          <p class="access-lead">The free sandbox demo requires <code>partner.echo</code>. When available, create a permit, call the tool with synthetic credits and check its receipt.</p>
           <p>Demo keys work only in the sandbox. The <a href="/pilot/">paid Preview pilot</a> covers one tool in staging. Confirm any production access separately.</p>
+          <p>Demo unavailable? <a href="/proof/">Verify the published sample offline</a> or <a href="/docs/run-locally/">run a local demo</a>. Neither needs a hosted key.</p>
           <a class="access-replay text-link" href="/#retry-demo">
             <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
               <circle cx="12" cy="12" r="10"/>
@@ -127,7 +128,7 @@
                 <span>Terminal</span>
                 <span class="alternate-method">Or use curl instead</span>
               </div>
-              <pre id="demo-key-terminal" tabindex="0" aria-label="Get a demo key with curl"><code>curl -s -X POST https://api.agentmiddleware.dev/v1/demo/keys</code></pre>
+              <pre id="demo-key-terminal" tabindex="0" aria-label="Get a demo key with curl"><code>curl -fsS -X POST https://api.agentmiddleware.dev/v1/demo/keys</code></pre>
             </div>
           </div>
         </div>
@@ -139,7 +140,7 @@
             <p class="section-kicker">Sandbox quickstart</p>
             <h2 id="demo-next-title">Verify your own receipt.</h2>
             <p>The script sends an echo, retries with the same request key and checks that both responses carry the same receipt ID. It then verifies the signature and matches the receipt to your exact call.</p>
-            <p>Use curl and a Python 3.10+ virtual environment. Install the verifier first.</p>
+            <p>Use curl, a Python 3.10+ virtual environment and a private working directory. Install the verifier first.</p>
             <p><code>python3 -m pip install 'amw-sdk[verify]'</code></p>
             <p><span id="demo-copy-help" hidden>Choose <strong>Copy commands</strong> to include your key and wallet ID. </span>If copying manually, replace both placeholders.</p>
             <p class="access-warning">Each full run creates a new request key and can debit your demo wallet again.
@@ -255,6 +256,8 @@ print("Verified signed receipt for this call:", receipt)
               Confirm the outcome with the tool before retrying.</p>
             <p>To <a href="/docs/calls-and-request-keys/">retry the same call</a> after a restart,
               reuse the printed request key, permit ID, wallet and original arguments.</p>
+            <p>Keep both JSON files together. The verifier checks the receipt ID, permit, wallet, tool, outcome and request hash against signed claims. It also checks the hosted issuer label <code>https://api.thisisatest.tech</code> on both files. These labels are unsigned. Trust in the keys depends on the HTTPS connection to the gateway or a separate trusted source.</p>
+            <p>The <a href="/proof/">published sample</a> verifies a different, historical call. Verifying that sample says nothing about your demo call.</p>
           </div>
         </section>
       </div>

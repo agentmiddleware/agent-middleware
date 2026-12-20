@@ -34,7 +34,7 @@ function makePage(fetchResponse, {
     close() { this.open = false; },
     disabled: id === "home-hero-python-copy",
     textContent: id === "home-hero-python" ? heroTemplate :
-      id === "home-hero-curl" ? "curl -s -X POST https://api.agentmiddleware.dev/v1/demo/keys" :
+      id === "home-hero-curl" ? "curl -fsS -X POST https://api.agentmiddleware.dev/v1/demo/keys" :
       id === "home-key-trigger" ? "Get a free demo key" : "",
     value: "",
     type: id === "home-key-value" || id === "home-wallet-value" ? "password" : "button",
@@ -153,7 +153,7 @@ test("hero Python copy requires an issued demo key and wallet", async () => {
   assert.match(homeHtml, /id="home-hero-python-copy"[^>]*disabled/);
   assert.equal(homeHtml.match(/git clone https:\/\/github.com\/agentmiddleware\/amw-demo\.git/g)?.length, 1);
   assert.match(homeHtml, /class="hero-v2-tab"><code>curl<\/code><\/span>/);
-  assert.match(homeHtml, /<pre id="home-hero-curl"[^>]*><code>curl -s -X POST https:\/\/api\.agentmiddleware\.dev\/v1\/demo\/keys<\/code><\/pre>/);
+  assert.match(homeHtml, /<pre id="home-hero-curl"[^>]*><code>curl -fsS -X POST https:\/\/api\.agentmiddleware\.dev\/v1\/demo\/keys<\/code><\/pre>/);
   assert.match(homeHtml, /id="home-hero-curl-copy"[^>]*aria-label="Copy curl command"/);
   assert.doesNotMatch(homeHtml, /curl<\/code><span>coming soon<\/span>/);
   assert.doesNotMatch(homeHtml, /id="home-quickstart-code"|id="home-copy-quickstart"/);
@@ -161,7 +161,7 @@ test("hero Python copy requires an issued demo key and wallet", async () => {
   await page.click("home-hero-python-copy");
   await page.click("home-hero-curl-copy");
   assert.deepEqual(page.copies, [
-    "curl -s -X POST https://api.agentmiddleware.dev/v1/demo/keys",
+    "curl -fsS -X POST https://api.agentmiddleware.dev/v1/demo/keys",
   ]);
   assert.equal(page.elements.get("home-hero-copy-status").textContent, "Commands copied.");
   assert.equal(page.requests.length, 0);

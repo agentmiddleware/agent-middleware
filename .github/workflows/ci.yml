@@ -308,7 +308,7 @@ jobs:
           # exit code 5 = no tests collected; don't fail packages that have none yet
           if [ "$rc" -eq 5 ]; then echo "::notice::no tests in $PROJECT"; exit 0; fi
           exit $rc
-      - name: Runnable Python examples
+      - name: Runnable Python examples from source
         if: matrix.project == 'gateway' && matrix.python-version == '3.12'
         run: uv run --no-sync python -m pytest ../examples/tests -q -rs
       - name: Offline verifier vectors
@@ -326,6 +326,35 @@ jobs:
           # Keep the editable checkout out of the installed package's tests.
           uv run --no-project --isolated --with ".[dev,mcp]" \
             --with "pytest==${PYTEST_VERSION}" python -I -m pytest -q tests
+
+  installed-examples:
+    name: Python examples / installed SDK wheel
+    needs: detect
+    if: >-
+      ${{ always() && needs.detect.result == 'success' &&
+          (github.event_name != 'pull_request' ||
+           needs.detect.outputs.gateway == 'true' || needs.detect.outputs.shared == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+          enable-cache: false
+      - name: Install the wheel without editable sources
+        run: |
+          uv build --wheel --out-dir "$RUNNER_TEMP/wheels" sdk/python
+          wheel=("$RUNNER_TEMP"/wheels/amw_sdk-*.whl)
+          uv venv --python 3.12 "$RUNNER_TEMP/sdk-examples"
+          uv pip install --python "$RUNNER_TEMP/sdk-examples/bin/python" \
+            -r gateway/requirements.txt "${wheel[0]}[verify]" "pytest==${PYTEST_VERSION}"
+      - name: Exercise the installed SDK in a clean tree
+        run: bash .github/scripts/verify_installed_examples.sh "$RUNNER_TEMP/sdk-examples/bin/python"
 
   judge-e2e:
     name: M1 external judge / gateway
@@ -368,7 +397,7 @@ jobs:
           python-version: "3.12"
           enable-cache: false
       - name: Test framework integrations
-        run: uv run --no-project --isolated --python 3.12 --with "pytest==${PYTEST_VERSION}" --with-editable './sdk/python[verify]' python -m pytest integrations/framework_integrations/tests -q -rs
+        run: uv run --no-project --isolated --python 3.12 --with "pytest==${PYTEST_VERSION}" --with 'langchain-core>=1,<2' --with-editable './sdk/python[verify]' python -m pytest integrations/framework_integrations/tests -q -rs
 
   postgres-concurrency:
     # Proves the PostgreSQL row-lock behavior the default SQLite run cannot:
@@ -794,10 +823,7 @@ jobs:
         run: bash scripts/ci/publish-mcp-registry-gates.test.sh
 
   trust_release_gate:
-    # Non-required while trust coverage and committed OpenAPI parity fail.
-    # Keep it out of CI result until both checks are green in CI and the
-    # required-check decision is made explicitly.
-    name: Trust release gate (non-required)
+    name: Trust release gate
     needs: detect
     if: >-
       ${{ always() && needs.detect.result == 'success' &&
@@ -835,7 +861,7 @@ jobs:
   ci-result:
     # Single stable check name for branch protection, regardless of how the matrices expand.
     name: CI result
-    needs: [lint, detect, python, judge-e2e, framework-integrations, site, typescript, postgres-concurrency, postgres-proofs, gateway-image-smoke, engine-review-pass-tests, spec-vectors]
+    needs: [lint, detect, python, installed-examples, judge-e2e, framework-integrations, site, typescript, postgres-concurrency, postgres-proofs, gateway-image-smoke, engine-review-pass-tests, spec-vectors, trust_release_gate]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 2

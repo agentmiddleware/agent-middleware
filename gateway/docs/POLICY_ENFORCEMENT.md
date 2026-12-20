@@ -318,8 +318,8 @@ authorization guarantee.
 | `permit_max_calls_exceeded` | B | Per-tool call cap hit / malformed cap |
 | `permit_aggregate_value_cap_exceeded` | B | Cumulative value cap hit |
 | `permit_constraint_unsupported_for_upstream` | B | Configured upstream call carries a usage constraint without an atomic remote enforcement lifecycle |
-| `duplicate_request_new_key` | B | Cross-key duplicate detection denied an identical new-key retry (remote tools, enforce mode only) |
 | `intent_id_reused` | B | Caller `intent_id` already bound on this wallet and permit to a different request hash (opt-in cross-key binding) |
+| `duplicate_request_new_key` | B | A matching remote call used a new key. The effective `enforce` mode refuses duplicates. The `protect_pending` mode refuses only active, delivery-uncertain or response-rejected attempts. See [cross-key duplicate detection](#cross-key-duplicate-detection-remote-tools-only). |
 | `permit_forbidden_field:{field}` | B | Banned argument key present |
 | `permit_signature_invalid` | B | Permit signature failed verification |
 | `human_approval_required` | C | Wallet policy demands approval |

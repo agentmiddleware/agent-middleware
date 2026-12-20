@@ -37,6 +37,17 @@ def test_site_references(output):
     assert not errors, "\n".join(errors)
 
 
+def assert_only_static_requests(requests):
+    # Browsers can finish loading the icon or a font after an interaction starts.
+    assets = {ORIGIN + "/favicon.svg"}
+    assets.update(
+        ORIGIN + "/fonts/" + font.name for font in (SITE / "fonts").glob("*.woff2")
+    )
+    for request in requests:
+        assert request.method == "GET"
+        assert request.url in assets
+
+
 def press_tab(page, *, reverse=False):
     # Option-Tab includes links and buttons in macOS WebKit's focus order.
     mac_webkit = (
@@ -118,7 +129,7 @@ def test_demo_fallback_reaches_the_command_without_inert_controls(page):
         command = page.locator("#" + terminal)
         expect(command).to_be_in_viewport()
         expect(command).to_be_focused()
-        expect(command).to_have_text("curl -s -X POST " + ISSUE)
+        expect(command).to_have_text("curl -fsS -X POST " + ISSUE)
 
 
 def test_saved_demo_credentials_and_interrupted_calls(page):
@@ -303,6 +314,41 @@ def test_demo_copy_controls_use_the_high_contrast_palette(page):
         button.hover()
         expect(button).to_have_css("background-color", "rgb(0, 0, 0)")
         expect(button).to_have_css("color", "rgb(255, 230, 128)")
+
+
+@pytest.mark.parametrize(
+    ("path", "button", "fallback"),
+    [
+        ("/", "#home-key-trigger", "#home-key-error"),
+        ("/demo-key/", "#get-demo-key", "main"),
+        ("/try/", "#get-try-key", "main"),
+    ],
+)
+def test_unavailable_demo_links_to_existing_proof_without_issuing_again(
+    page, path, button, fallback
+):
+    requests = []
+
+    def unavailable(route):
+        requests.append(route.request.method)
+        route.fulfill(
+            status=503, headers={"Access-Control-Allow-Origin": ORIGIN}, body=""
+        )
+
+    page.route(ISSUE, unavailable)
+    page.goto(ORIGIN + path)
+    page.locator(button).click()
+    expect(page.locator(fallback)).to_be_visible()
+    expect(
+        page.get_by_role("status").filter(has_text="published sample offline")
+    ).to_be_visible()
+    link = page.locator(fallback).get_by_role(
+        "link", name="Verify the published sample offline"
+    )
+    link.click()
+    expect(page).to_have_url(ORIGIN + "/proof/")
+    expect(page.locator("[data-proof-status]").first).to_have_text("ready to verify")
+    assert requests == ["POST"]
 
 
 def test_demo_retry_is_manual_and_dialog_restores_focus(page):
@@ -853,8 +899,16 @@ def test_docs_skip_navigation_and_reflow(page):
     press_tab(page)
     page.keyboard.press("Enter")
     expect(page.locator("#docs-content")).to_be_focused()
-    press_tab(page)
-    expect(page.locator("article a").first).to_be_focused()
+    for name in (
+        "Verify a published sample offline",
+        "run a local demo",
+        "check its outcome",
+        "the demo key page",
+    ):
+        press_tab(page)
+        expect(
+            page.locator("article").get_by_role("link", name=name, exact=True)
+        ).to_be_focused()
     press_tab(page)
     expect(page.locator("article pre").first).to_be_focused()
     sidebar.locator("summary").click()
@@ -1298,7 +1352,7 @@ def test_staging_check_separates_provider_evidence_from_gateway_results(page):
     intake = page.locator("#staging-brief")
     expect(intake).to_be_hidden()
     requests = []
-    page.on("request", lambda req: requests.append(req.url))
+    page.on("request", lambda request: requests.append(request))
     expect(result).to_have_attribute("data-state", "empty")
     expect(copy).to_be_disabled()
     expect(page.locator('#staging-questions input[value=""]:checked')).to_have_count(5)
@@ -1340,7 +1394,7 @@ def test_staging_check_separates_provider_evidence_from_gateway_results(page):
     expect(page.locator("#staging-questions input:checked").first).to_be_focused()
     expect(copy).to_be_disabled()
     expect(email).to_have_attribute("href", original)
-    assert all("/fonts/" in url for url in requests)
+    assert_only_static_requests(requests)
 
 
 @pytest.mark.parametrize("width,scale", [(320, 1.4), (878, 1), (1440, 1)])
@@ -1480,7 +1534,7 @@ def test_fit_example_is_local_and_restores_visitor_inputs(page, width):
     email = page.locator(".pilot-contact .button-primary")
     original = email.get_attribute("href")
     requests = []
-    page.on("request", lambda request: requests.append(request.url))
+    page.on("request", lambda request: requests.append(request))
     expect(page.locator("#fit-actions")).to_have_value("")
     expect(page.locator(".fit-dashboard")).to_be_hidden()
     page.locator("#fit-actions").fill("34567")
@@ -1508,7 +1562,7 @@ def test_fit_example_is_local_and_restores_visitor_inputs(page, width):
     page.locator("#fit-clear").click()
     expect(page.locator("#fit-actions")).to_be_focused()
     expect(page.locator("#fit-actions")).to_have_value("")
-    assert all("/fonts/" in url for url in requests)
+    assert_only_static_requests(requests)
 
 
 def test_break_even_without_guessing_the_reduction(page):
@@ -1603,7 +1657,7 @@ def test_pilot_draft_contains_only_the_fixed_prompts(page, denied):
     page.locator("#fit-actions").fill("918273")
     page.evaluate("document.fonts.ready")
     requests = []
-    page.on("request", lambda req: requests.append(req.url))
+    page.on("request", lambda request: requests.append(request))
     copy = page.locator("#pilot-copy")
     copy.press("Enter")
     manual = page.locator("#pilot-copy-text")
@@ -1623,7 +1677,7 @@ def test_pilot_draft_contains_only_the_fixed_prompts(page, denied):
     expect(manual).to_have_value("")
     expect(link).to_have_attribute("href", href)
     assert page.url == ORIGIN + "/pilot/#brief"
-    assert all("/fonts/" in url for url in requests)
+    assert_only_static_requests(requests)
 
 
 @pytest.mark.parametrize("width,scale", [(320, 1.4), (1440, 1)])

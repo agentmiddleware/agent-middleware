@@ -54,7 +54,7 @@ uv build sdk/python --out-dir /tmp/amw-build
 - Tests may supply their own inputs and inject faults. Tool arguments, client chosen idempotency keys, fault messages, and reserved documentation addresses (RFC 5737, RFC 3849) are not synthetic data. Anything the product records, such as a wallet, debit, ledger entry id, receipt, record id, stored response, or signature, must come from the product and not be written by hand.
 - Do not force push.
 - Do not use admin merge.
-- Never touch the archived `agent-middleware-api` repository.
+- Never touch the separate `agent-middleware-api` repository.
 - Use one branch per issue.
 - QA PASS means the AMW QA Engineer posts PASS naming the head SHA.
 - The AMW PR Merger merges only after QA PASS, green `CI result`, `License result`, and `gitleaks`, an up-to-date branch with main, and all review threads resolved. See [CI](.github/workflows/ci.yml), [license check](.github/workflows/license-check.yml), and [secrets scan](.github/workflows/secrets.yml) for the check names.

@@ -81,6 +81,8 @@ SITE_PARTIALS = {
 }
 STYLES_CSS_VERSION_TOKEN = "@@STYLES_CSS_VERSION@@"
 CONCEPT_CSS_VERSION_TOKEN = "@@CONCEPT_CSS_VERSION@@"
+COMPARE_CSS_VERSION_TOKEN = "@@COMPARE_CSS_VERSION@@"
+COMPARE_JS_VERSION_TOKEN = "@@COMPARE_JS_VERSION@@"
 BUILD_DATE_TOKEN = "@@BUILD_DATE@@"
 FAQ_JSONLD_TOKEN = "@@FAQ_JSONLD@@"
 HERO_CONSOLE_TOKEN = "@@HERO_CONSOLE@@"
@@ -950,6 +952,12 @@ def render_site(output: Path, environment: dict[str, str]) -> None:
     concept_version = hashlib.sha256(
         (SITE_ROOT / "concept/concept.css").read_bytes()
     ).hexdigest()[:8]
+    compare_css_version = hashlib.sha256(
+        (SITE_ROOT / "compare/compare.css").read_bytes()
+    ).hexdigest()[:8]
+    compare_js_version = hashlib.sha256(
+        (SITE_ROOT / "compare/compare.js").read_bytes()
+    ).hexdigest()[:8]
     try:
         generated_docs = build_docs()
     except (DocsBuildError, OSError, KeyError, ValueError) as exc:
@@ -1011,6 +1019,8 @@ def render_site(output: Path, environment: dict[str, str]) -> None:
                 )
             rendered = rendered.replace(STYLES_CSS_VERSION_TOKEN, styles_version)
             rendered = rendered.replace(CONCEPT_CSS_VERSION_TOKEN, concept_version)
+            rendered = rendered.replace(COMPARE_CSS_VERSION_TOKEN, compare_css_version)
+            rendered = rendered.replace(COMPARE_JS_VERSION_TOKEN, compare_js_version)
         if posthog_config:
             rendered = rendered.replace(POSTHOG_CONFIG_TOKEN, posthog_config)
         else:

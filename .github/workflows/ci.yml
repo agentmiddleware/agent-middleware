@@ -68,6 +68,7 @@ jobs:
         run: |
           python3 -m unittest discover -s scripts/ops -p test_uptime_probe.py
           bash scripts/ci/uptime-api-json-acceptance.sh
+          node --test scripts/ci/uptime-cadence.test.mjs
       - id: d
         run: python3 .github/scripts/detect_projects.py
       - id: filter
@@ -505,6 +506,7 @@ jobs:
               "amw_action_pgproofs",
               "amw_pg_pgloop",
               "amw_pg_accounting",
+              "amw_pg_unsigned_refunds",
               "amw_action_migration",
               "amw_action_dispatch",
               "amw_pg_stress",
@@ -537,7 +539,7 @@ jobs:
           EOF
       - name: Migrate proof databases
         run: |
-          for db in amw_pg_concurrency amw_action_pgproofs amw_pg_pgloop amw_pg_accounting amw_pg_stress amw_action_multiprocess; do
+          for db in amw_pg_concurrency amw_action_pgproofs amw_pg_pgloop amw_pg_accounting amw_pg_unsigned_refunds amw_pg_stress amw_action_multiprocess; do
             DATABASE_URL="postgresql+asyncpg://sellers@127.0.0.1:55439/$db" \
               uv run --no-sync python -m alembic upgrade head
           done
@@ -588,6 +590,17 @@ jobs:
           uv run --no-sync pytest -q -rs --timeout 300 \
             tests/test_security_fuzz_battery.py::test_rapid_fire_invokes_all_accounted 2>&1 | tee "$GITHUB_WORKSPACE/proof-logs-accounting.txt"
           test "${PIPESTATUS[0]}" -eq 0
+      - name: Run unsigned refund recovery proofs
+        env:
+          DATABASE_URL: postgresql+asyncpg://sellers@127.0.0.1:55439/amw_pg_unsigned_refunds
+        run: |
+          # Reuse the setup loop for every pooled asyncpg connection.
+          uv run --no-sync pytest -q -rs --timeout 300 \
+            -o asyncio_default_fixture_loop_scope=session \
+            -o asyncio_default_test_loop_scope=session \
+            tests/test_refund_reconciliation_unsigned.py \
+            tests/test_unsigned_pending_refund_followups.py 2>&1 | tee "$GITHUB_WORKSPACE/proof-logs-refunds.txt"
+          test "${PIPESTATUS[0]}" -eq 0
       - name: Run multiprocess crash proofs
         env:
           STATE_BACKEND: postgres
@@ -606,7 +619,7 @@ jobs:
         working-directory: .
         run: |
           python3 gateway/tests/support/proof_log_gate.py \
-            "$GITHUB_WORKSPACE"/proof-logs-{concurrency,action,migration,driver,accounting,stress,action-mp}.txt
+            "$GITHUB_WORKSPACE"/proof-logs-{concurrency,action,migration,driver,accounting,refunds,stress,action-mp}.txt
 
   gateway-image-smoke:
     name: Gateway image import smoke
@@ -728,6 +741,37 @@ jobs:
           python -m playwright install --with-deps chromium
           python -m pytest site/test_verify_receipt.py site/browser_smoke.py -q -rs
 
+  spec-vectors:
+    # The vector directory has no project manifest. Its inputs include
+    # gateway fixtures as well as SDK and spec code, so run outside the matrix.
+    name: Spec vector contracts and reproducibility
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+          enable-cache: false
+      - name: Test the published vectors and generator
+        run: |
+          uv venv --python 3.12
+          uv pip install -e "./sdk/python[verify]" "pytest==${PYTEST_VERSION}"
+          .venv/bin/python -m pytest -q spec/test-vectors
+      - name: Check regenerated JSON against the published bytes
+        run: |
+          .venv/bin/python spec/test-vectors/generate.py
+          changes=$(git status --porcelain --untracked-files=all -- 'spec/test-vectors/*.json')
+          if [ -n "$changes" ]; then
+            echo "::error::Regenerate the vectors with python spec/test-vectors/generate.py and review the changes."
+            printf '%s\n' "$changes"
+            exit 1
+          fi
+
   engine-review-pass-tests:
     # Guards the Engine Review Pass inline script. Always run: cheap, and the
     # review gate must not drift even on docs-only PRs.
@@ -746,6 +790,8 @@ jobs:
           package-manager-cache: false
       - name: Test Engine Review Pass gate
         run: node --test scripts/ci/engine-review-pass.test.mjs
+      - name: Test MCP registry publish gates
+        run: bash scripts/ci/publish-mcp-registry-gates.test.sh
 
   trust_release_gate:
     # Non-required while trust coverage and committed OpenAPI parity fail.
@@ -789,7 +835,7 @@ jobs:
   ci-result:
     # Single stable check name for branch protection, regardless of how the matrices expand.
     name: CI result
-    needs: [lint, detect, python, judge-e2e, framework-integrations, site, typescript, postgres-concurrency, postgres-proofs, gateway-image-smoke, engine-review-pass-tests]
+    needs: [lint, detect, python, judge-e2e, framework-integrations, site, typescript, postgres-concurrency, postgres-proofs, gateway-image-smoke, engine-review-pass-tests, spec-vectors]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 2

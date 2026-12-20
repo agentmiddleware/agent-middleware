@@ -5478,7 +5478,7 @@
           "Agent Discovery"
         ],
         "summary": "Agent Discovery Manifest",
-        "description": "Aggregated capability index: services, MCP tools, and pricing. Bootstrap order is defined in `/.well-known/agent.json` under `agent_first.bootstrap_sequence` (this endpoint is optional after those hints).",
+        "description": "Aggregated capability index: services, MCP tools, and pricing. Bootstrap order is defined in `/.well-known/agent.json` under `agent_first.bootstrap_sequence` (this endpoint is optional after those hints). Production-like deployments require an API key in `X-API-Key` or a valid bearer token in `Authorization`. The local quickstart allows anonymous discovery.",
         "operationId": "get_discovery_manifest_v1_discover_get",
         "responses": {
           "200": {
@@ -5490,6 +5490,12 @@
                 }
               }
             }
+          },
+          "401": {
+            "description": "Credentials are missing or malformed, or the token is invalid."
+          },
+          "403": {
+            "description": "The API key was not accepted."
           }
         }
       }
@@ -8181,6 +8187,18 @@
             ],
             "title": "Idempotency Key",
             "description": "Replay key for governed calls"
+          },
+          "intent_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Intent Id",
+            "description": "Optional caller binding for cross-key at-most-once. When set, a second dispatch for the same intent under a different request key is caught."
           }
         },
         "type": "object",
@@ -10290,6 +10308,28 @@
               }
             ],
             "title": "Prev Receipt Digest"
+          },
+          "upstream_honors_idempotency_key": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Upstream Honors Idempotency Key"
+          },
+          "upstream_status_check_supported": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Upstream Status Check Supported"
           },
           "constraints_evaluated": {
             "additionalProperties": true,

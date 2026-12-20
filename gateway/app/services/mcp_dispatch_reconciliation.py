@@ -58,6 +58,7 @@ from app.services.permits import (
     permit_constraints_snapshot,
 )
 from app.services.receipts import ReceiptError, ReceiptService, get_receipt_service
+from app.services.refund_ownership import OperatorRefundOwned
 from app.services.service_registry import get_service_registry
 from app.services.jcs import CanonicalizationError
 from app.services.signing_keys import canonical_json, sha256_hex
@@ -102,6 +103,10 @@ class UpstreamDispatchStatusQuery:
     upstream_tool_name: str
     request_hash: str
     dispatched_at: datetime | None
+    # Prepare-time ToolContract.status_endpoint when declared (SEL-863).
+    # Declaration alone never triggers a network call; a registered lookup
+    # for the origin is still required.
+    status_endpoint: str | None = None
 
 
 @dataclass(frozen=True)
@@ -291,6 +296,8 @@ class McpDispatchReconciliationService:
                     terminal_recovered += 1
                 elif outcome == "status_resolved":
                     status_resolved += 1
+            except OperatorRefundOwned:
+                continue
             except Exception as exc:
                 failed.append(attempt_id)
                 logger.warning(
@@ -311,6 +318,8 @@ class McpDispatchReconciliationService:
             try:
                 await self._finalize_terminal(context)
                 idempotency_recovered += 1
+            except OperatorRefundOwned:
+                continue
             except Exception as exc:
                 failed.append(attempt_id)
                 logger.warning(
@@ -332,6 +341,8 @@ class McpDispatchReconciliationService:
             try:
                 await self._finalize_terminal(context)
                 terminal_recovered += 1
+            except OperatorRefundOwned:
+                continue
             except Exception as exc:
                 failed.append(attempt_id)
                 logger.warning(
@@ -383,6 +394,8 @@ class McpDispatchReconciliationService:
                     caller=CallerIdentity.for_wallet(attempt.wallet_id),
                 ):
                     budget_released += 1
+            except OperatorRefundOwned:
+                continue
             except Exception as exc:
                 failed.append(attempt.attempt_id)
                 logger.warning(
@@ -446,7 +459,10 @@ class McpDispatchReconciliationService:
             return
         elif attempt.state not in DISPATCH_TERMINAL_STATES:
             raise DispatchAttemptError("dispatch_reconciliation_state_invalid")
-        await self._finalize_terminal(context)
+        try:
+            await self._finalize_terminal(context)
+        except OperatorRefundOwned:
+            return
 
     async def _reconcile_active(
         self,
@@ -542,7 +558,18 @@ class McpDispatchReconciliationService:
         )
         lookup = lookups.get(attempt.upstream_origin)
         if lookup is None or attempt.state != DISPATCH_CLAIMED:
+            # A declared status_endpoint without a registered lookup stays
+            # non-magical: no invented HTTP call (SEL-863).
             return None
+        # When the prepare snapshot declared a status_endpoint, prefer this
+        # registered lookup path before falling back to delivery_uncertain.
+        if attempt.status_endpoint:
+            # Log declaration only; never echo the URL (may carry a token).
+            logger.info(
+                "mcp_dispatch_status_lookup_preferred attempt_id=%s "
+                "status_endpoint_declared=true",
+                attempt.attempt_id,
+            )
         # Non-action calls forward the stored key unchanged. Action calls
         # forward a derived native key that is not persisted on the attempt.
         forwarded_key = (
@@ -559,6 +586,7 @@ class McpDispatchReconciliationService:
             upstream_tool_name=attempt.upstream_tool_name,
             request_hash=attempt.request_hash,
             dispatched_at=attempt.dispatched_at,
+            status_endpoint=attempt.status_endpoint,
         )
 
         async def _call_lookup() -> object:
@@ -772,6 +800,7 @@ class McpDispatchReconciliationService:
             if attempt.debit_refunded_at is None:
                 await self._money.refund_charge(
                     wallet_id=attempt.wallet_id,
+                    dispatch_record_id=attempt.idempotency_record_id,
                     charge_entry_id=debit.entry_id,
                     description=(
                         f"Reconcile refunded upstream MCP dispatch {attempt.attempt_id}"
@@ -809,6 +838,7 @@ class McpDispatchReconciliationService:
                 return
         await self._permits.release_dispatch_budget_once(
             attempt.attempt_id,
+            compensating=True,
             caller=CallerIdentity.for_wallet(attempt.wallet_id),
         )
 

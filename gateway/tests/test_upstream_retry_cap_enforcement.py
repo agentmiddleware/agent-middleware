@@ -135,6 +135,7 @@ def _register_upstream(
     *,
     credits_per_call: float = 2.0,
     category: ServiceCategory = ServiceCategory.AGENT_COMMS,
+    read_only: bool = False,
 ) -> None:
     get_service_registry().register_upstream(
         service_id=tool_name,
@@ -150,6 +151,7 @@ def _register_upstream(
         credits_per_unit=credits_per_call,
         upstream_tool_name=tool_name,
         upstream_origin="https://test.example",
+        read_only=read_only,
     )
 
 
@@ -254,7 +256,7 @@ async def test_remote_cap_1_success_then_new_key_refused(client, clean_database)
                 wallet_id=wallet_id,
                 permit_id=permit_id,
                 idempotency_key="key-2",
-                message="hello",
+                message="hello-again",
             ),
             headers=agent_headers,
         )
@@ -314,6 +316,7 @@ async def test_remote_cap_1_delivery_uncertain_then_refused(client, clean_databa
                 wallet_id=wallet_id,
                 permit_id=permit_id,
                 idempotency_key="uncertain-2",
+                message="different-body",
             ),
             headers=agent_headers,
         )
@@ -919,6 +922,7 @@ async def test_remote_cap_1_post_dispatch_error_keeps_slot(client, clean_databas
                 wallet_id=wallet_id,
                 permit_id=permit_id,
                 idempotency_key="post-error-2",
+                message="different-body",
             ),
             headers=agent_headers,
         )
@@ -1055,7 +1059,7 @@ def _inject_one_lost_counter_cas(
     """Make the first permit UPDATE that carries the counter CAS predicate miss.
 
     Stands in for a concurrent writer between the read and the guarded UPDATE:
-    the statement is not executed and reports ``rowcount`` 0, exactly what the
+    the statement is not executed and returns no rows, exactly what the
     database returns when the predicate no longer matches. Every later
     statement runs normally, so a replayed transaction succeeds and a
     non-replayed one surfaces the miss.
@@ -1080,7 +1084,7 @@ def _inject_one_lost_counter_cas(
             and "tool_call_counts_json" in rendered
         ):
             misses["count"] += 1
-            return SimpleNamespace(rowcount=0)
+            return SimpleNamespace(rowcount=0, scalar_one_or_none=lambda: None)
         return await original_execute(self, statement, *args, **kwargs)
 
     async def refresh(

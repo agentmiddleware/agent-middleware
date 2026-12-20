@@ -362,18 +362,31 @@ async def _check_llm(simulation_modes: dict[str, bool]) -> dict[str, Any]:
 
 async def _check_upstream_mcp() -> dict[str, Any]:
     """Report the fail-closed startup registration without exposing secrets."""
-    settings = get_settings()
-    if not settings.MCP_UPSTREAM_ENABLED:
-        return {"status": "not_configured", "enabled": False}
-
+    from ..services.demo_tenant import DEMO_TOOL
     from ..services.service_registry import get_service_registry
+
+    settings = get_settings()
+    registry = get_service_registry()
+    optional = {}
+    if settings.MCP_DEMO_ECHO_ENABLED or (
+        settings.ENABLE_DEMO_TENANT and DEMO_TOOL in settings.demo_allowed_tools_list
+    ):
+        from ..services.upstream_mcp import is_demo_echo_registered
+
+        optional["demo_echo"] = {
+            "status": "registered"
+            if is_demo_echo_registered(registry, settings=settings)
+            else "unavailable"
+        }
+    if not settings.MCP_UPSTREAM_ENABLED:
+        return {"status": "not_configured", "enabled": False, **optional}
+
     from ..services.mcp_dispatch_attempts import (
         dispatch_reconciliation_idle_seconds,
         get_mcp_dispatch_attempt_service,
     )
     from ..services.upstream_mcp import get_upstream_mcp_metrics_snapshot
 
-    registry = get_service_registry()
     # Additive field: multi tool discovery is a Preview feature, so health
     # says so whenever it is on. Existing fields keep their meaning.
     tool_mode = (
@@ -386,6 +399,11 @@ async def _check_upstream_mcp() -> dict[str, Any]:
             service
             for service in await registry.list_local()
             if service.get("execution_backend") == "upstream_mcp"
+            # The exact demo ID is never a primary prefix plus a digest.
+            and not (
+                settings.MCP_DEMO_ECHO_ENABLED
+                and service.get("service_id") == DEMO_TOOL
+            )
             and str(service.get("service_id", "")).startswith(
                 settings.MCP_UPSTREAM_PUBLIC_TOOL_ID + "."
             )
@@ -399,6 +417,7 @@ async def _check_upstream_mcp() -> dict[str, Any]:
         for service in services
     ):
         return {
+            **optional,
             "status": "down",
             "enabled": True,
             "public_tool_id": settings.MCP_UPSTREAM_PUBLIC_TOOL_ID,
@@ -414,8 +433,9 @@ async def _check_upstream_mcp() -> dict[str, Any]:
     )
     returned_errors = dispatch_metrics.state_counts.get("returned_error", 0)
     rejected = dispatch_metrics.state_counts.get("response_rejected", 0)
-    uncertainty_count = dispatch_metrics.state_counts.get("delivery_uncertain", 0)
+    uncertainty_count = dispatch_metrics.unresolved_delivery_count
     return {
+        **optional,
         "status": "up",
         "enabled": True,
         "public_tool_id": (
@@ -467,7 +487,22 @@ async def _check_signing_key() -> dict[str, Any]:
             "error": "signing_key_unavailable",
         }
 
-    row_problem = await _configured_key_row_problem()
+    # SELECT 1 can succeed while a lock or permissions prevent the signer
+    # from reading its row. Only a successful lookup may report no problem,
+    # including a missing row that the first signature would create.
+    try:
+        row_problem = await get_signing_key_service().configured_key_problem()
+    except Exception as exc:
+        # Driver messages and SQL parameters can include internal identifiers.
+        logger.warning(
+            "signing key row check raised", extra={"error_type": type(exc).__name__}
+        )
+        return {
+            "status": "down",
+            "state": "unreadable",
+            "error": "signing_key_row_unavailable",
+        }
+
     if row_problem is not None:
         return {"status": "down", "state": "unusable", "error": row_problem}
 
@@ -480,35 +515,13 @@ async def _check_signing_key() -> dict[str, Any]:
     return {"status": "up", "state": "loaded"}
 
 
-async def _configured_key_row_problem() -> str | None:
-    """Read the configured key's row and name why it cannot sign, if it cannot.
-
-    Uses ``SigningKeyService.configured_key_problem``, the same rule
-    ``ensure_active_key`` signs by, so readiness and signing cannot disagree:
-    a retired row (or an active row with ``retired_at`` set), a disabled row,
-    an unknown status, or a row bound to other key material is reported down.
-    Read-only: it never creates or rewrites the row. A row lookup that fails
-    (for example the database is down) is left to the postgres check rather
-    than reported twice here.
-    """
-
-    try:
-        return await get_signing_key_service().configured_key_problem()
-    except Exception:
-        # Not reported down here (the postgres check owns a database outage),
-        # but never silent: a failure that is not the database would otherwise
-        # leave readiness "up" with no trace of why the row went unread.
-        logger.warning("signing key row check raised", exc_info=True)
-        return None
-
-
 async def check_signing_key_readiness() -> dict[str, Any]:
     """``/health/ready`` entry for the signing key, shared with the full report.
 
     Down when this replica's configured key cannot sign: invalid or missing key
-    material, or a key row that is retired, disabled, in an unknown status or
-    bound to other key material. A load balancer that gates on readiness then
-    stops sending governed calls to a replica that would refuse them.
+    material, or a key row that is unreadable, retired, disabled, in an unknown
+    status or bound to other key material. A load balancer using readiness
+    then stops sending governed calls to a replica that would refuse them.
     """
     return await _run_check("signing_key", _check_signing_key)
 

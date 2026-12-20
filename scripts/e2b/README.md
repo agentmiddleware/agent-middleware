@@ -28,6 +28,8 @@ scenario runs in a separate process group. A command timeout, SIGTERM or
 Ctrl-C stops the wrapper and its descendants in that group. On other
 platforms the runner terminates the direct child only.
 
+List mode needs no sandbox credentials. Payloads read regular files and directory trees from the committed revision, excluding local edits and untracked files.
+
 ## Reading the results
 
 `VERDICT` shows whether the scenario's claim held. `MATCHED EXPECTATION`

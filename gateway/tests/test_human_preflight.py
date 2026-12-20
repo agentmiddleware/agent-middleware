@@ -375,7 +375,7 @@ def test_release_requires_production_like_and_full_revision(stand_in):
     assert _run(local, AMW_EXPECTED_COMMIT=RELEASE_SHA).returncode == 1
 
 
-def _demo_target(stand_in, **changes):
+def _demo_target(stand_in, *, manifest=None, **changes):
     upstream = {
         "enabled": True,
         "status": "up",
@@ -395,7 +395,12 @@ def _demo_target(stand_in, **changes):
     return stand_in(
         production_like=True,
         catalog_status=401,
-        overrides={"/health/dependencies": (200, {"dependencies": dependencies})},
+        overrides={
+            "/health/dependencies": (200, {"dependencies": dependencies}),
+            "/.well-known/agent.json": (
+                (200, {"endpoints": {"mcp": "/mcp"}}) if manifest is None else manifest
+            ),
+        },
     )
 
 
@@ -413,7 +418,40 @@ def test_demo_release_uses_same_public_report(stand_in, mode, count):
     assert "Demo registration" in result.stdout
     assert "private-diagnostic" not in result.stdout + result.stderr
     assert requests.count(("/health/dependencies", None)) == 1
+    assert requests.count(("/.well-known/agent.json", None)) == 1
     assert all(key is None for _, key in requests)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"endpoints": {}},
+        {"endpoints": {"mcp": "/mcp/tools"}},
+        {"endpoints": {"mcp": True}},
+        {"endpoints": None},
+        {"integrations": {"standard_mcp_streamable_http": "/mcp"}},
+        b"private-diagnostic",
+    ],
+)
+def test_demo_release_requires_standard_mcp_route_only_when_requested(stand_in, body):
+    url, requests = _demo_target(stand_in, manifest=(200, body))
+    result = _run(url, **DEMO_RELEASE)
+    assert result.returncode == 1
+    assert "/.well-known/agent.json" in result.stdout
+    assert "private-diagnostic" not in result.stdout + result.stderr
+    assert requests.count(("/.well-known/agent.json", None)) == 1
+    assert all(key is None and path != "/mcp" for path, key in requests)
+    # The rollback check still supports an older release without standard MCP.
+    assert _run(url, AMW_EXPECTED_COMMIT=RELEASE_SHA).returncode == 0
+
+
+@pytest.mark.parametrize("status", [301, 503])
+def test_demo_release_requires_successful_manifest_response(stand_in, status):
+    url, _ = _demo_target(stand_in, manifest=(status, {"endpoints": {"mcp": "/mcp"}}))
+    result = _run(url, **DEMO_RELEASE)
+    assert result.returncode == 1
+    assert "/.well-known/agent.json" in result.stdout
 
 
 @pytest.mark.parametrize(

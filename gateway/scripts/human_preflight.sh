@@ -171,7 +171,22 @@ if checks["mqtt"]["status"] not in ("up", "not_used", "not_configured"):
   fi
 fi
 check_http "OpenAPI" "/openapi.json" "200"
-check_http "Agent manifest" "/.well-known/agent.json" "200"
+if [[ ${AMW_DEMO_EXPECTED_PRIMARY_ID+x} ]]; then
+  # Demo clients use standard MCP. A healthy primary and registered echo
+  # alone do not imply that the gateway serves this transport.
+  if fetch_json /.well-known/agent.json | python3 -c '
+import json, sys
+if json.load(sys.stdin)["endpoints"]["mcp"] != "/mcp":
+    sys.exit(1)
+' 2>/dev/null; then
+    echo -e "${GREEN}OK${NC}  200  Standard MCP advertised  /.well-known/agent.json"
+  else
+    echo -e "${RED}BAD${NC} /.well-known/agent.json must advertise /mcp at endpoints.mcp for the demo"
+    fail=1
+  fi
+else
+  check_http "Agent manifest" "/.well-known/agent.json" "200"
+fi
 check_http "Discover index" "/v1/discover" "$catalog_want"
 check_http "LLM docs" "/llm.txt" "200"
 check_http "MCP tools manifest" "/mcp/tools.json" "$catalog_want"

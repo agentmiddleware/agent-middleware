@@ -159,7 +159,12 @@ bash scripts/human_preflight.sh
 Setting either `AMW_DEMO_EXPECTED_PRIMARY_*` variable requires both
 and `AMW_EXPECTED_COMMIT`. This check uses public GETs and verifies
 the reported primary ID, positive tool count and echo registration on
-the stamped production-like gateway. For a single tool, use its public
+the stamped production-like gateway. The demo client calls `POST /mcp`,
+so the same preflight requires `endpoints.mcp` to equal `/mcp` in
+`/.well-known/agent.json`. Check `ENABLE_STANDARD_MCP_ENDPOINT` if the
+route is missing. This manifest check does not invoke a tool.
+
+For a single tool, use its public
 ID and count `1`. A single primary with public ID `partner.echo` cannot pass.
 For multiple tools, use the configured public prefix and the number of
 primary tools, excluding the dedicated echo. Confirm the actual catalog

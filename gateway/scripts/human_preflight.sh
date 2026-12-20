@@ -121,6 +121,36 @@ for line in sys.stdin:
 else
   check_http "Liveness" "/health" "200"
 fi
+
+# The optional demo may be missing while the primary is healthy. For a dual
+# release, check the same public report whose build stamp we verified above.
+if [[ ${AMW_DEMO_EXPECTED_PRIMARY_ID+x} || ${AMW_DEMO_EXPECTED_PRIMARY_COUNT+x} ]]; then
+  if [[ "$fail" -eq 0 && ${AMW_EXPECTED_COMMIT+x} ]] &&
+      printf '%s' "$deps_json" | python3 -c '
+import json, os, re, sys
+primary = json.load(sys.stdin)["dependencies"]["upstream_mcp"]
+expected = os.environ["AMW_DEMO_EXPECTED_PRIMARY_ID"]
+count = primary["upstream_tool_count"]
+mode = primary["upstream_tool_mode"]
+# A legacy single primary echo can itself report registered.
+if not (
+    primary["enabled"] is True and primary["status"] == "up"
+    and re.fullmatch(r"[A-Za-z0-9._-]{1,128}", expected)
+    and primary["public_tool_id"] == expected
+    and type(count) is int and count > 0
+    and str(count) == os.environ["AMW_DEMO_EXPECTED_PRIMARY_COUNT"]
+    and ((mode == "single_tool" and count == 1 and expected != "partner.echo")
+         or (mode == "multi_tool_preview" and len(expected) <= 63))
+    and primary["demo_echo"]["status"] == "registered"
+):
+    sys.exit(1)
+' 2>/dev/null; then
+    echo -e "${GREEN}OK${NC}   Demo registration and expected primary  /health/dependencies"
+  else
+    echo -e "${RED}BAD${NC}  Demo registration requires a pinned release, expected primary ID and count, and registered echo"
+    exit 1
+  fi
+fi
 if [[ "$production_like" == "true" ]]; then
   if fetch_json /health/ready | python3 -c '
 import json, sys
@@ -141,7 +171,22 @@ if checks["mqtt"]["status"] not in ("up", "not_used", "not_configured"):
   fi
 fi
 check_http "OpenAPI" "/openapi.json" "200"
-check_http "Agent manifest" "/.well-known/agent.json" "200"
+if [[ ${AMW_DEMO_EXPECTED_PRIMARY_ID+x} ]]; then
+  # Demo clients use standard MCP. A healthy primary and registered echo
+  # alone do not imply that the gateway serves this transport.
+  if fetch_json /.well-known/agent.json | python3 -c '
+import json, sys
+if json.load(sys.stdin)["endpoints"]["mcp"] != "/mcp":
+    sys.exit(1)
+' 2>/dev/null; then
+    echo -e "${GREEN}OK${NC}  200  Standard MCP advertised  /.well-known/agent.json"
+  else
+    echo -e "${RED}BAD${NC} /.well-known/agent.json must advertise /mcp at endpoints.mcp for the demo"
+    fail=1
+  fi
+else
+  check_http "Agent manifest" "/.well-known/agent.json" "200"
+fi
 check_http "Discover index" "/v1/discover" "$catalog_want"
 check_http "LLM docs" "/llm.txt" "200"
 check_http "MCP tools manifest" "/mcp/tools.json" "$catalog_want"

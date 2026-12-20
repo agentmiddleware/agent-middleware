@@ -21,6 +21,8 @@ The uptime check performs the following validations:
    - Body is exactly one JSON object
    - JSON `status` field equals `"healthy"`
    - JSON `runtime_degradation.degraded` field is `false`
+   - The primary upstream is enabled and up, with a positive whole tool count
+   - When present, the demo echo registration reports `registered`
 
 3. **Readiness** (`https://api.agentmiddleware.dev/health/ready`)
    - HTTP 200 with one JSON object and status `ready`

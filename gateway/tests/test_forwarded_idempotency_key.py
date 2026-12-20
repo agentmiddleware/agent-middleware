@@ -389,7 +389,7 @@ def _alembic_config():
     return config
 
 
-def test_migration_066_up_down(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_migration_065_up_down(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
     from alembic import command
     from alembic.script import ScriptDirectory
     from sqlalchemy import create_engine, inspect
@@ -401,7 +401,7 @@ def test_migration_066_up_down(tmp_path, monkeypatch: pytest.MonkeyPatch) -> Non
     config = _alembic_config()
 
     command.upgrade(config, "064_caller_intent_id")
-    command.upgrade(config, "066_receipt_forwarded_key_hash")
+    command.upgrade(config, "065_receipt_forwarded_key_hash")
     engine = create_engine(sync_url)
     cols = {c["name"] for c in inspect(engine).get_columns("receipts")}
     attempt_cols = {
@@ -424,10 +424,10 @@ def test_migration_066_up_down(tmp_path, monkeypatch: pytest.MonkeyPatch) -> Non
     engine.dispose()
 
     script = ScriptDirectory.from_config(config)
-    assert script.get_current_head() == "066_receipt_forwarded_key_hash"
+    assert script.get_current_head() == "065_receipt_forwarded_key_hash"
 
 
-def test_migration_066_populated_columns_refuse_downgrade(
+def test_migration_065_populated_columns_refuse_downgrade(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Downgrade refuses once product services have stored provenance."""
@@ -456,13 +456,13 @@ def test_migration_066_populated_columns_refuse_downgrade(
                 client,
                 wallet_id=provisioned["agent_wallet_id"],
                 key_id=provisioned["key_id"],
-                tool_name="fwd-066-downgrade",
-                idem_key="permit-066-downgrade",
+                tool_name="fwd-065-downgrade",
+                idem_key="permit-065-downgrade",
             )
             forwarded = derive_forwarded_idempotency_key(
                 wallet_id=provisioned["agent_wallet_id"],
                 endpoint="/mcp/messages",
-                idempotency_key="caller-066-downgrade",
+                idempotency_key="caller-065-downgrade",
                 request_hash="ab" * 32,
             )
             digest = forwarded_idempotency_key_hash(forwarded)
@@ -470,7 +470,7 @@ def test_migration_066_populated_columns_refuse_downgrade(
                 permit_id=permit["permit_id"],
                 wallet_id=provisioned["agent_wallet_id"],
                 key_id=provisioned["key_id"],
-                tool="fwd-066-downgrade",
+                tool="fwd-065-downgrade",
                 request_payload={"v": 1},
                 response_payload={"ok": True},
                 ledger_entry_id=None,
@@ -485,7 +485,7 @@ def test_migration_066_populated_columns_refuse_downgrade(
             assert receipt.receipt_id
 
             seed = await _seed_attempt(
-                client, suffix="066-populated-downgrade", state="prepared"
+                client, suffix="065-populated-downgrade", state="prepared"
             )
             context = await get_mcp_dispatch_attempt_service().get_context(
                 seed.attempt_id
@@ -504,9 +504,9 @@ def test_migration_066_populated_columns_refuse_downgrade(
             assert claimed.forwarded_idempotency_key == claimed_key
 
     with _point_app_at_database(monkeypatch, async_url):
-        command.upgrade(config, "066_receipt_forwarded_key_hash")
+        command.upgrade(config, "065_receipt_forwarded_key_hash")
         asyncio.run(_store_provenance())
-        with pytest.raises(RuntimeError, match="066 downgrade refused") as exc:
+        with pytest.raises(RuntimeError, match="065 downgrade refused") as exc:
             command.downgrade(config, "064_caller_intent_id")
         message = str(exc.value)
         assert "receipt(s) carry signed forwarded_idempotency_key_hash" in message
@@ -523,7 +523,7 @@ def test_migration_066_populated_columns_refuse_downgrade(
         engine.dispose()
 
 
-def _load_migration_066():
+def _load_migration_065():
     import importlib.util
 
     path = (
@@ -531,20 +531,20 @@ def _load_migration_066():
         / "gateway"
         / "migrations"
         / "versions"
-        / "066_receipt_forwarded_key_hash.py"
+        / "065_receipt_forwarded_key_hash.py"
     )
-    spec = importlib.util.spec_from_file_location("migration_066_lock_order", path)
+    spec = importlib.util.spec_from_file_location("migration_065_lock_order", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
-def _capture_066_downgrade(
+def _capture_065_downgrade(
     monkeypatch: pytest.MonkeyPatch, dialect_name: str
 ) -> list[str]:
-    """Run 066 downgrade against a fake connection and record statement order."""
-    module = _load_migration_066()
+    """Run 065 downgrade against a fake connection and record statement order."""
+    module = _load_migration_065()
     statements: list[str] = []
 
     class _Result:
@@ -587,11 +587,11 @@ def _capture_066_downgrade(
     return statements
 
 
-def test_066_postgres_downgrade_locks_before_populated_check(
+def test_065_postgres_downgrade_locks_before_populated_check(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    module = _load_migration_066()
-    statements = _capture_066_downgrade(monkeypatch, "postgresql")
+    module = _load_migration_065()
+    statements = _capture_065_downgrade(monkeypatch, "postgresql")
     lock_at = statements.index(
         "LOCK TABLE receipts, mcp_dispatch_attempts IN SHARE ROW EXCLUSIVE MODE"
     )
@@ -613,11 +613,11 @@ def test_066_postgres_downgrade_locks_before_populated_check(
     assert lock_at < statements.index(attempt_check)
 
 
-def test_066_sqlite_downgrade_does_not_take_postgres_lock(
+def test_065_sqlite_downgrade_does_not_take_postgres_lock(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    module = _load_migration_066()
-    statements = _capture_066_downgrade(monkeypatch, "sqlite")
+    module = _load_migration_065()
+    statements = _capture_065_downgrade(monkeypatch, "sqlite")
     assert all("LOCK" not in statement for statement in statements)
     receipt_check = (
         f"SELECT COUNT(*) FROM receipts WHERE {module.RECEIPT_COLUMN} IS NOT NULL"
@@ -638,7 +638,7 @@ def test_066_sqlite_downgrade_does_not_take_postgres_lock(
     assert immediate_at < statements.index(attempt_check)
 
 
-def test_066_sqlite_downgrade_blocks_provenance_write_between_check_and_drop(
+def test_065_sqlite_downgrade_blocks_provenance_write_between_check_and_drop(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A writer that arrives after the populated-column counts must not commit.
@@ -673,14 +673,14 @@ def test_066_sqlite_downgrade_blocks_provenance_write_between_check_and_drop(
                     client,
                     wallet_id=provisioned["agent_wallet_id"],
                     key_id=provisioned["key_id"],
-                    tool_name="fwd-066-race",
-                    idem_key="permit-066-race",
+                    tool_name="fwd-065-race",
+                    idem_key="permit-065-race",
                 )
                 receipt = await get_receipt_service().create_receipt(
                     permit_id=permit["permit_id"],
                     wallet_id=provisioned["agent_wallet_id"],
                     key_id=provisioned["key_id"],
-                    tool="fwd-066-race",
+                    tool="fwd-065-race",
                     request_payload={"v": 1},
                     response_payload={"ok": True},
                     ledger_entry_id=None,
@@ -697,7 +697,7 @@ def test_066_sqlite_downgrade_blocks_provenance_write_between_check_and_drop(
             await close_db()
 
     with _point_app_at_database(monkeypatch, async_url):
-        command.upgrade(config, "066_receipt_forwarded_key_hash")
+        command.upgrade(config, "065_receipt_forwarded_key_hash")
         receipt_id = asyncio.run(_seed_receipt())
 
         outcome: dict[str, object] = {"attempted": False, "immediate": False}

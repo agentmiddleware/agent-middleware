@@ -1,11 +1,11 @@
-# Schema 066: forwarded idempotency key provenance
+# Schema 065: forwarded idempotency key provenance
 
-Migration `066_receipt_forwarded_key_hash` revises `064_caller_intent_id`.
+Migration `065_receipt_forwarded_key_hash` revises `064_caller_intent_id`.
 It adds nullable `receipts.forwarded_idempotency_key_hash` (String(64)),
 nullable `mcp_dispatch_attempts.forwarded_idempotency_key` (String(69)), and
 nullable `mcp_dispatch_attempts.upstream_send_started_at` (DateTime).
 Existing rows stay NULL. Signatures do not cover the receipt field when it is
-absent, so receipts issued before 066 keep verifying. There is no backfill.
+absent, so receipts issued before 065 keep verifying. There is no backfill.
 
 The attempt key column stores the exact `fwd1-` or `act1-` digest the claim
 intends to place in `_meta["io.agentmiddleware/idempotency_key"]`. It is
@@ -27,8 +27,8 @@ the forwarded key itself are never stored on the receipt.
 ## Compatibility release
 
 Production boot requires the database revision to match the packaged head, so
-a 064-packaged image cannot restart after 066 is applied. Qualify a
-066-capable image against a disposable PostgreSQL upgrade from 064 first.
+a 064-packaged image cannot restart after 065 is applied. Qualify a
+065-capable image against a disposable PostgreSQL upgrade from 064 first.
 These release checks have not been run against staging or production.
 
 ## Rollback boundary
@@ -40,11 +40,11 @@ attempt recorded send-started, downgrade refuses so that evidence is not
 destroyed.
 
 Clearing a signed receipt hash changes its verification payload. Clearing an
-attempt key also activates legacy status-lookup behavior. Reapplying 066 only
+attempt key also activates legacy status-lookup behavior. Reapplying 065 only
 recreates the nullable columns; it does not restore removed values.
 
-Once any provenance exists, retain the 066-capable schema and image and roll
-forward. Do not clear provenance to force a downgrade past 066 onto
+Once any provenance exists, retain the 065-capable schema and image and roll
+forward. Do not clear provenance to force a downgrade past 065 onto
 `064_caller_intent_id`.
 
 If an older image is required and every hash, attempt key, and send-started

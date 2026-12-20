@@ -1,13 +1,13 @@
 """Add forwarded-key provenance for receipts and dispatch attempts.
 
-Revision ID: 066_receipt_forwarded_key_hash
+Revision ID: 065_receipt_forwarded_key_hash
 Revises: 064_caller_intent_id
 
 Adds nullable ``receipts.forwarded_idempotency_key_hash``,
 ``mcp_dispatch_attempts.forwarded_idempotency_key``, and
 ``mcp_dispatch_attempts.upstream_send_started_at``. Existing rows stay NULL.
 Receipt signatures do not cover the hash when it is absent, so receipts issued
-before 066 keep verifying. The attempt key column stores the exact ``fwd1-`` or
+before 065 keep verifying. The attempt key column stores the exact ``fwd1-`` or
 ``act1-`` digest claimed for the upstream send, never the raw caller key.
 ``upstream_send_started_at`` is set after claim and before ``session.call_tool``
 so crash recovery can tell claim-only from post-send. Columns are added only
@@ -17,7 +17,7 @@ when missing. No backfill.
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "066_receipt_forwarded_key_hash"
+revision: str = "065_receipt_forwarded_key_hash"
 down_revision: str = "064_caller_intent_id"
 branch_labels = None
 depends_on = None
@@ -103,7 +103,7 @@ def downgrade() -> None:
             )
     if reasons:
         raise RuntimeError(
-            "066 downgrade refused: "
+            "065 downgrade refused: "
             + "; ".join(reasons)
             + " values that 064 cannot store"
         )

@@ -11,7 +11,7 @@ This repository starts with a fresh history. Releases are listed here once tagge
   dispatched calls sign additive `forwarded_idempotency_key_hash` (SHA-256
   of the exact forwarded string); the raw and forwarded keys are never
   stored on the receipt. Spec: `spec/forwarded-key-v1/`. Migration
-  `066_receipt_forwarded_key_hash`.
+  `065_receipt_forwarded_key_hash`.
 - MCP: optional caller `intent_id` binds at most one dispatch for
   `(wallet, permit, intent_id)` across request keys on upstream MCP tools.
   Pass it as `mcpContext.intent_id` or

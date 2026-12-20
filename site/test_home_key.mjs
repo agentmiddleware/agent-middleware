@@ -12,19 +12,23 @@ const heroCode = homeHtml.match(/<pre id="home-hero-python"[^>]*><code>([\s\S]*?
 assert.ok(heroCode, "hero Python command block must exist");
 const heroTemplate = heroCode[1].replaceAll("&amp;", "&");
 
-function makePage(fetchResponse, { copyFails = false, capture = true, search = "", referrer = "", session: stored = {} } = {}) {
+function makePage(fetchResponse, {
+  copyFails = false, capture = true, search = "", referrer = "", session: stored = {},
+  origin = "https://www.agentmiddleware.dev",
+} = {}) {
   const ids = [
-    "home-key-fallback", "home-copy-help",
-    "home-key-trigger", "home-key-panel", "home-key-close", "home-key-status",
+    "home-key-fallback", "home-copy-help", "home-setup-key", "home-setup-key-curl",
+    "home-key-trigger", "home-key-panel", "home-key-close", "home-key-next", "home-key-status",
     "home-key-title", "home-key-result", "home-key-error",
     "home-key-value", "home-wallet-value", "home-key-reveal", "home-wallet-reveal",
     "home-key-copy", "home-wallet-copy", "home-key-copy-both", "home-key-budget",
-    "home-key-retry", "home-key-email", "home-hero-python-copy",
+    "home-key-retry", "home-key-demo", "home-key-email", "home-hero-python-copy",
     "home-hero-curl-copy", "home-hero-python", "home-hero-curl", "home-hero-copy-status",
   ];
   const elements = new Map(ids.map((id) => [id, {
     id,
-    hidden: ["home-key-trigger", "home-key-result", "home-key-error", "home-key-email"].includes(id),
+    hidden: ["home-key-trigger", "home-setup-key", "home-hero-curl-copy", "home-hero-python-copy",
+      "home-copy-help", "home-key-result", "home-key-error", "home-key-email"].includes(id),
     open: false,
     showModal() { this.open = true; },
     close() { this.open = false; },
@@ -49,13 +53,13 @@ function makePage(fetchResponse, { copyFails = false, capture = true, search = "
   const session = new Map(Object.entries(stored));
   const forbidden = () => { throw new Error("key must not be stored or logged"); };
   const context = createContext({
-    AbortController, setTimeout, clearTimeout,
+    AbortController, Date, setTimeout, clearTimeout,
     document: {
       referrer,
       getElementById(id) { return elements.get(id); },
       set cookie(_) { forbidden(); },
     },
-    location: { search, origin: "https://www.agentmiddleware.dev" },
+    location: new URL(search, origin),
     URL,
     URLSearchParams,
     async fetch(url, options) {
@@ -107,6 +111,43 @@ checkIssuance(makePage, {
   trigger: "home-key-trigger", retry: "home-key-retry", status: "home-key-status", result: "home-key-result",
 });
 
+test("local previews route both key links to the live page and keep curl copy available", async () => {
+  for (const hostname of ["127.0.0.1", "localhost"]) {
+    for (const port of [8743, 8744]) {
+      const page = makePage(() => assert.fail("preview must not issue keys"), {
+        origin: `http://${hostname}:${port}`,
+      });
+      const get = (id) => page.elements.get(id);
+      for (const id of ["home-key-fallback", "home-setup-key-curl"]) {
+        const link = get(id);
+        assert.equal(link.hidden, false);
+        assert.equal(link.href, "https://www.agentmiddleware.dev/demo-key/");
+        assert.equal(link.target, "_blank");
+        assert.equal(link.rel, "noopener noreferrer");
+        assert.match(link.textContent, /Get a demo key/);
+        assert.match(link.attributes["aria-label"], /live site/);
+      }
+      for (const id of ["home-key-trigger", "home-setup-key", "home-hero-python-copy", "home-copy-help"]) {
+        assert.equal(get(id).hidden, true);
+      }
+      await page.click("home-hero-curl-copy");
+      assert.deepEqual(page.copies, [get("home-hero-curl").textContent]);
+      assert.equal(page.requests.length, 0);
+    }
+  }
+});
+
+test("inline issuance remains active outside the designated local previews", async () => {
+  for (const origin of ["https://www.agentmiddleware.dev", "https://www.agentmiddleware.dev:8743", "http://localhost:8000"]) {
+    const page = makePage(() => issuedResponse(), { origin });
+    assert.equal(page.elements.get("home-key-fallback").hidden, true);
+    assert.equal(page.elements.get("home-setup-key-curl").hidden, true);
+    await page.click("home-setup-key");
+    assert.equal(page.requests.length, 1);
+    assert.equal(page.elements.get("home-key-panel").open, true);
+  }
+});
+
 test("hero Python copy requires an issued demo key and wallet", async () => {
   assert.match(heroTemplate, /export AMW_API_KEY='YOUR_DEMO_KEY'\nexport AMW_WALLET_ID='YOUR_WALLET_ID'\npython examples\/permit_echo_retry\.py$/);
   assert.match(homeHtml, /id="home-hero-python-copy"[^>]*disabled/);
@@ -126,15 +167,23 @@ test("hero Python copy requires an issued demo key and wallet", async () => {
   assert.equal(page.requests.length, 0);
 });
 
-test("homepage shows no recorded receipt", () => {
+test("homepage HTML does not hard-code receipt IDs", () => {
   assert.doesNotMatch(homeHtml, /hero-v2-output|Recorded local run/);
   assert.doesNotMatch(homeHtml, /rcpt-[0-9a-f]{16}/);
+  assert.equal(homeHtml.match(/<h1\b/g)?.length, 1);
   assert.doesNotMatch(homeHtml, /rcpt-[0-9a-z]+\u2026/);
   assert.ok(homeHtml.includes("<h1>Every retry,<br />\n              <em>accounted for.</em>\n              </h1>"));
   assert.ok(homeHtml.includes('<p class="ledger-lede">Agent Middleware sits between AI agents and the tools they use. It checks what an agent is allowed to do, limits what it can spend, and records what the gateway knows.</p>'));
   assert.ok(homeHtml.includes('<h2 id="guarantee-title">At most one gateway dispatch and debit <em>per accepted key.</em></h2>'));
   assert.ok(homeHtml.includes("<dt>Provider outcome</dt><dd>Not tested</dd>"));
-  assert.ok(homeHtml.includes("<p>tool <code>partner.echo</code>, budget, expiry.</p>"));
+  assert.doesNotMatch(homeHtml, /never recorded values/);
+  assert.ok(homeHtml.includes('<p class="ledger-footnote">The table shows the receipt format. The demo below replays a recorded sandbox payout.</p>'));
+  assert.match(homeHtml, /Some requests can be refused before a signed receipt is available\./);
+  assert.doesNotMatch(homeHtml, /127-call stress run|Summary of the Dec 15 stress run|Never a duplicate charge/);
+  assert.match(homeHtml, /hero-v2-audience">[^<]*completed call with the same key and payload[^<]*without another tool call or AMW debit/);
+  assert.match(homeHtml, /id="demo-options">The payout demo needs no key\. Demo keys are for the hosted echo tool/);
+  assert.match(homeHtml, /creates a permit for <code>partner\.echo<\/code>/);
+  assert.match(homeHtml, /delivery_uncertain[\s\S]*?Check the tool directly/);
   assert.doesNotMatch(homeHtml, /Same receipt\. The tool did not run again\.|order-123/);
   assert.match(homeHtml, /at most one gateway dispatch and one debit/);
   assert.match(homeHtml, /same key and payload to retrieve the finalized receipt/);
@@ -316,6 +365,29 @@ test("unavailable and forbidden responses offer email and manual retry", async (
     await page.click("home-key-retry");
     assert.equal(page.requests.length, 2);
   }
+});
+
+test("a long cooldown gives a local retry time and a key-free way to try the demo", async (t) => {
+  const reset = new Date("2026-12-21T00:00:00Z");
+  const delay = 43901;
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: reset.getTime() - delay * 1000 });
+  const page = makePage(() => ({ status: 429, headers: { get: () => String(delay) } }));
+  const get = (id) => page.elements.get(id);
+  await page.click("home-key-trigger");
+  const localTime = reset.toLocaleString(undefined, {
+    month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short",
+  });
+  assert.ok(get("home-key-status").textContent.includes(localTime));
+  assert.equal(get("home-key-error").hidden, false);
+  assert.match(homeHtml, /id="home-key-demo" href="#retry-demo">See a retry without a key<\/a>/);
+  assert.equal(get("home-key-demo").focusCount, 1);
+  await page.click("home-key-demo");
+  assert.equal(get("home-key-panel").open, false);
+  t.mock.timers.tick(delay * 1000 - 1);
+  assert.equal(get("home-key-retry").disabled, true);
+  t.mock.timers.tick(1);
+  assert.equal(get("home-key-retry").disabled, false);
+  assert.equal(page.requests.length, 1);
 });
 
 test("a closed rate limited drawer accepts a new request only after the interval", async (t) => {

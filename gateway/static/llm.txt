@@ -89,30 +89,46 @@ independently established.
 
 ### 4. Governed Tool Loop
 
-Register one real partner tool through the operator path, then:
+Send the wallet key in `X-API-Key` on each request. `GET /v1/discover/tools`
+returns summaries and prices. Follow `mcp_tools_json` on the same gateway to
+`GET /mcp/tools.json` and build `arguments` from the tool's `inputSchema`.
 
-```bash
-# Issue a scoped permit for that tool
+For a self-issued permit, supply the same wallet ID twice. Replace the
+tool name in both fields, set a positive credit limit and choose a future
+UTC expiry in ISO 8601 format. Use a separate persistent key for each POST.
+
+```http
 POST /v1/permits
-{"wallet_id": "...", "allowed_tools": ["partner.tool"], ...}
+X-API-Key: YOUR_API_KEY
+Idempotency-Key: YOUR_PERMIT_REQUEST_KEY
+Content-Type: application/json
 
-# Invoke via MCP with permit + idempotency key
-POST /mcp/messages
-{"jsonrpc":"2.0","method":"tools/call","params":{...}}
-
-# Export the signed receipt for offline verification
-GET /v1/receipts/{receipt_id}/portable
+{"issuer_wallet_id":"YOUR_WALLET_ID","subject_wallet_id":"YOUR_WALLET_ID","allowed_tools":["YOUR_TOOL_NAME"],"scopes":["tool:YOUR_TOOL_NAME:invoke","billing:charge"],"max_credits":"YOUR_MAX_CREDITS","expires_at":"YOUR_EXPIRY_UTC"}
 ```
 
-`partner.notes.write` is a local-only dogfood fixture. Production keeps
-`ENABLE_DOGFOOD_TOOL=false`; do not use that fixture as evidence of a partner
-integration.
+The standard transport is enabled by default. Do not assume `POST /mcp`
+is available unless the deployment's discovery manifest lists it as
+`mcp_endpoint`. Insert the returned permit ID and
+replace the empty arguments with the values required by your tool.
 
-The default available governed transport is `POST /mcp/messages`, a
-project-specific legacy JSON-RPC endpoint that does not implement standard MCP
-initialization. An operator may enable the standards-compliant Streamable HTTP
-transport at `POST /mcp`; do not assume that endpoint is available unless the
-deployment's discovery manifest lists it.
+```http
+POST /mcp
+X-API-Key: YOUR_API_KEY
+Idempotency-Key: YOUR_CALL_REQUEST_KEY
+Accept: application/json, text/event-stream
+Content-Type: application/json
+
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"YOUR_TOOL_NAME","arguments":{},"_meta":{"io.agentmiddleware/permit_id":"YOUR_PERMIT_ID"}}}
+```
+
+Check both `error` and `result.isError`. Retry a finalized call with the
+same key and payload to retrieve its receipt. Reconcile uncertain delivery
+before another attempt. Export the signed receipt with
+`GET /v1/receipts/{receipt_id}/portable` using the original wallet key.
+
+`partner.notes.write` is a local-only dogfood fixture. Production keeps
+`ENABLE_DOGFOOD_TOOL=false`. The `POST /mcp/messages` route is a
+legacy JSON-RPC endpoint that does not implement standard MCP initialization.
 
 ---
 
@@ -122,7 +138,7 @@ deployment's discovery manifest lists it.
 # List available tools
 GET /mcp/tools.json
 
-# Call a tool via MCP
+# List tools via the legacy JSON-RPC transport
 POST /mcp/messages
 {"jsonrpc": "2.0", "method": "tools/list", "id": 1}
 ```
@@ -165,7 +181,7 @@ pip install amw-sdk==0.5.0
 ```
 
 The latest release tag is `python-sdk-v0.5.0`. Source in `sdk/python/` is
-0.6.0 pre-release. The agent manifest's `integrations.python_sdk` reports the
+0.6.1 pre-release. The agent manifest's `integrations.python_sdk` reports the
 source version separately from the PyPI version and release tag. To install
 from source, clone https://github.com/agentmiddleware/agent-middleware and run
 from the repository root:

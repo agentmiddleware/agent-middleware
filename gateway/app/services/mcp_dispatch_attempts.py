@@ -2150,31 +2150,55 @@ class McpDispatchAttemptService:
         as claim-only (omit receipt hash). Once set, manufactured
         ``delivery_uncertain`` recoveries may sign the hash because the worker
         crossed the send boundary with that key.
+
+        Like ``claim_dispatch``, a driver can report a failed COMMIT after the
+        database durably applied it. Re-read the row on that uncertain
+        acknowledgement and proceed when the marker is present so the live
+        path still reaches ``call_tool`` instead of aborting with a signed
+        false-positive hash and a held charge.
         """
         factory = get_session_factory()
-        async with factory() as session:
-            async with session.begin():
-                attempt = await session.get(
+        marker_written = False
+        try:
+            async with factory() as session:
+                async with session.begin():
+                    attempt = await session.get(
+                        McpDispatchAttemptModel,
+                        attempt_id,
+                        with_for_update=True,
+                    )
+                    if attempt is None:
+                        raise DispatchAttemptError("dispatch_attempt_not_found")
+                    if attempt.state != DISPATCH_CLAIMED:
+                        raise DispatchAttemptConflictError(
+                            "dispatch_send_started_state_invalid"
+                        )
+                    if attempt.dispatched_at is None:
+                        raise DispatchAttemptConflictError(
+                            "dispatch_send_started_unclaimed"
+                        )
+                    if attempt.upstream_send_started_at is None:
+                        now = utc_now()
+                        attempt.upstream_send_started_at = now
+                        attempt.updated_at = now
+                        session.add(attempt)
+                        marker_written = True
+                    return attempt
+        except Exception:
+            if not marker_written:
+                raise
+            async with factory() as recovery_session:
+                recovered = await recovery_session.get(
                     McpDispatchAttemptModel,
                     attempt_id,
-                    with_for_update=True,
                 )
-                if attempt is None:
-                    raise DispatchAttemptError("dispatch_attempt_not_found")
-                if attempt.state != DISPATCH_CLAIMED:
-                    raise DispatchAttemptConflictError(
-                        "dispatch_send_started_state_invalid"
-                    )
-                if attempt.dispatched_at is None:
-                    raise DispatchAttemptConflictError(
-                        "dispatch_send_started_unclaimed"
-                    )
-                if attempt.upstream_send_started_at is None:
-                    now = utc_now()
-                    attempt.upstream_send_started_at = now
-                    attempt.updated_at = now
-                    session.add(attempt)
-                return attempt
+            if (
+                recovered is not None
+                and recovered.state == DISPATCH_CLAIMED
+                and recovered.upstream_send_started_at is not None
+            ):
+                return recovered
+            raise
 
     async def complete_pre_dispatch_failure(
         self,

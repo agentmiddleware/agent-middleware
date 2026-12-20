@@ -160,6 +160,7 @@
     <link rel="stylesheet" href="/fonts.css?v=@@FONTS_CSS_VERSION@@" />
     <link rel="stylesheet" href="/styles.css?v=@@STYLES_CSS_VERSION@@" />
     <link rel="stylesheet" href="/experience.css" />
+    <link rel="stylesheet" href="/home.css" />
     <script defer src="/proof/retry-evidence.js"></script>
     <script defer src="/retry-demo.js"></script>
     <!-- Blocking on purpose: saved accessibility preferences must apply before
@@ -182,21 +183,84 @@
 
     @@SITE_NAV@@
 
-    <main id="main">
+    <main id="main" class="ledger-main">
       <header class="hero-v2" id="top">
-        <div class="hero-v2-inner home-width">
-          <div class="hero-v2-intro">
-            <div class="home-kicker">MCP gateway · Preview</div>
-            <h1>Let agents<br /> retry safely<span>.</span></h1>
-            <p class="hero-v2-audience">Set permissions and budgets for AI agents. Retry a completed call with the same key and payload to recover its receipt without another tool call or AMW debit.</p>
-            <div class="hero-v2-actions">
-              <a class="hero-v2-action hero-v2-action-primary" href="#retry-demo" id="see-retry" aria-describedby="demo-options">See a retry</a>
-              <button class="hero-v2-action hero-v2-action-secondary" id="home-key-trigger" type="button" aria-describedby="demo-options" aria-haspopup="dialog" aria-controls="home-key-panel" data-analytics-event="demo_key_click" data-cta-id="home-key-trigger" hidden>Get a demo key</button>
-              <a class="hero-v2-action hero-v2-action-secondary" id="home-key-fallback" href="#home-hero-curl">Get a demo key with curl</a>
-            </div>
-            <p id="demo-options">The payout demo needs no key. Demo keys are for the hosted echo tool.</p>
+        <div class="hero-v2-inner ledger-inner">
+          <div class="ledger-masthead">
+            <p class="ledger-masthead-row">
+              <span>Agent Middleware</span>
+              <span class="ledger-masthead-center">Statement of guaranteed outcomes</span>
+              <span>Vol. 1 · Dec 2026 · Preview</span>
+            </p>
           </div>
-          <div class="gateway-diagram" aria-hidden="true">@@GATEWAY_DIAGRAM@@</div>
+
+          <div class="ledger-head">
+            <div class="ledger-head-main">
+              <h1>Every retry,<br />
+              <em>accounted for.</em>
+              </h1>
+              <p class="ledger-lede">Agent Middleware sits between AI agents and the tools they use. It checks what an agent is allowed to do, limits what it can spend, and records what the gateway knows.</p>
+              <p class="hero-v2-boundary">For each accepted request key, the gateway calls the configured upstream tool at most once and debits at most once. When the gateway issues a signed receipt, you can verify it offline.</p>
+              <p class="hero-v2-audience">Retry a completed call with the same key and payload to recover its receipt without another tool call or AMW debit.</p>
+              <div class="hero-v2-actions">
+                <a class="hero-v2-action hero-v2-action-primary" href="#retry-demo" id="see-retry" aria-describedby="demo-options">See a retry</a>
+                <button class="hero-v2-action hero-v2-action-secondary" id="home-key-trigger" type="button" aria-describedby="demo-options" aria-haspopup="dialog" aria-controls="home-key-panel" data-analytics-event="demo_key_click" data-cta-id="home-key-trigger" hidden>Get a demo key</button>
+                <a class="hero-v2-action hero-v2-action-secondary" id="home-key-fallback" href="#home-hero-curl">Get a demo key with curl</a>
+              </div>
+              <p id="demo-options">The payout demo needs no key. Demo keys are for the hosted echo tool.</p>
+            </div>
+            <aside class="ledger-note">
+              <p class="ledger-note-title">Fig. 1. The ledger below is the product.</p>
+              <p>For an accepted request key, the gateway dispatches at most once and debits at most once. The table shows what a signed gateway receipt can help you verify.</p>
+              <p>No dashboards. No promises. A statement you can audit.</p>
+              <div class="gateway-diagram" aria-hidden="true">@@GATEWAY_DIAGRAM@@</div>
+            </aside>
+          </div>
+
+          <div class="ledger-wrap">
+            <span class="ledger-stamp" aria-hidden="true">✓ Verifiable</span>
+            <div class="ledger-scroll" tabindex="0" role="region" aria-label="The form of a gateway statement">
+              <table class="ledger-table">
+                <caption>Ledger: the form of every statement.</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Step</th>
+                    <th scope="col">Entry</th>
+                    <th scope="col">What is guaranteed</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>1</td>
+                    <td>Permit issued</td>
+                    <td>Tool, spend cap, and expiry are fixed before anything runs</td>
+                  </tr>
+                  <tr>
+                    <td>2</td>
+                    <td>Debit</td>
+                    <td>At most one debit per accepted key, reserved before the tool is called</td>
+                  </tr>
+                  <tr>
+                    <td>3</td>
+                    <td>Dispatch</td>
+                    <td>The upstream tool is called at most once for each accepted key</td>
+                  </tr>
+                  <tr>
+                    <td>4</td>
+                    <td>Receipt issued</td>
+                    <td>A signed record of what the gateway recorded; provider outcome needs separate evidence</td>
+                  </tr>
+                </tbody>
+                <tfoot>
+                  <tr>
+                    <th scope="row" colspan="2">Gateway receipt format</th>
+                    <td class="ledger-total-clean"><a href="/proof/">See a published receipt</a></td>
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+          </div>
+          <p class="ledger-footnote">This page prints the form only, never recorded values. One real receipt is published in full on the proof page, with an open-source verifier.</p>
         </div>
       </header>
 
@@ -271,6 +335,17 @@
         </div>
       </section>
 
+      <section class="ledger-section" aria-labelledby="guarantee-title">
+        <p class="ledger-marker" aria-hidden="true">§1</p>
+        <div class="ledger-section-head">
+          <h2 id="guarantee-title">At most one gateway dispatch and debit <em>per accepted key.</em></h2>
+        </div>
+        <div class="ledger-section-body">
+          <p>The guarantee is narrow on purpose. For any one accepted idempotency key, the gateway dispatches at most once and debits at most once, no matter how many times the caller retries, times out, or crashes mid-flight.</p>
+          <p>A gateway debit is not proof that the provider moved money. If delivery is uncertain, check the provider before deciding what to do next. Some requests can be refused before a signed receipt is available.</p>
+        </div>
+      </section>
+
       <section class="home-features" aria-label="Gateway capabilities">
         <div class="home-width">
           <article class="hero-v2-step">
@@ -336,6 +411,23 @@
         </div>
       </dialog>
 
+      <section class="ledger-section" aria-labelledby="proof-title">
+        <p class="ledger-marker" aria-hidden="true">§2</p>
+        <div class="ledger-section-head">
+          <h2 id="proof-title">Proof, not testimonials.</h2>
+          <p>The published sample uses a simple echo tool. It shows what a signed gateway receipt can tell you and how to check its signature offline. It is not a payment-provider reconciliation or a staging benchmark. <a href="/proof/">See the sample and verifier.</a></p>
+        </div>
+        <div class="ledger-specimen" role="group" aria-label="What the published receipt sample shows">
+          <p class="ledger-specimen-title">Published sample: one gateway receipt</p>
+          <dl class="ledger-specimen-rows">
+            <div><dt>Sample tool</dt><dd><code>partner.echo</code></dd></div>
+            <div><dt>Offline check</dt><dd>Receipt signature</dd></div>
+            <div><dt>Provider outcome</dt><dd>Not tested</dd></div>
+          </dl>
+          <p class="ledger-specimen-note">This sample verifies gateway evidence; it does not establish what happened at a payment provider.</p>
+        </div>
+      </section>
+
       <section class="scenario-section home-width" aria-labelledby="scenario-title">
         <div>
           <p class="home-kicker">Failure scenarios</p>
@@ -369,7 +461,7 @@
           <p>Check a real signature in your browser, change one signed field, and see why the altered copy fails verification.</p>
           <a class="text-link" href="/proof/replay/receipt.json" id="home-proof" data-analytics-event="proof_click" data-cta-id="home-proof">Inspect the payout receipt <span aria-hidden="true">↗</span></a>
         </div>
-        <div class="retry-cases" id="limits">
+        <div class="retry-cases">
           <details name="retry" open>
             <summary>Same key, same payload</summary>
             <p>If the response gets lost after the call is finalized, your agent can retry to recover the original signed receipt. The gateway won’t call the tool or debit the wallet again.</p>
@@ -394,6 +486,7 @@
           <p class="home-kicker">Integrations</p>
           <h2 id="integration-title">Connect your stack.</h2>
           <p>Use MCP directly, call the Python SDK, or install a framework wrapper from source.</p>
+          <p><a id="source-title" href="https://github.com/agentmiddleware" rel="noopener noreferrer">Read the source code</a>. The SDKs use Apache 2.0. The gateway uses FSL-1.1-ALv2.</p>
           <a class="text-link" href="/docs/">Browse documentation <span aria-hidden="true">↗</span></a>
         </div>
         <div class="integration-index">
@@ -463,6 +556,24 @@ python examples/permit_echo_retry.py</code></pre>
         </div>
       </section>
 
+      <section class="ledger-section" id="limits" aria-labelledby="limits-title">
+        <p class="ledger-marker" aria-hidden="true">§3</p>
+        <div class="ledger-section-head">
+          <h2 id="limits-title">The limits, stated plainly.</h2>
+          <p class="ledger-motto"><em>If a vendor will not print its limits next to its claims, ask why.</em></p>
+        </div>
+        <div class="ledger-section-body">
+          <ol class="ledger-limits">
+            <li>AMW is a gateway, not a processor. Money moves on your own provider account, under your own keys.</li>
+            <li>The guarantee covers calls routed through the gateway. Side channels are side channels.</li>
+            <li>This is preview software: Fair Source FSL-1.1-ALv2, one maintainer, no SLA yet. Pilots are scoped accordingly.</li>
+          </ol>
+          <p>AMW is not exactly once. For a configured upstream tool, one accepted request key permits at most one gateway dispatch and one debit.</p>
+          <p><code>delivery_uncertain</code> means we charged this call but do not know if the tool finished. Check the tool directly before you try again. We never resend it on our own.</p>
+          <p>Receipts sign hashes of the request and response, not the content, and do not prove the tool was right. <a href="https://api.agentmiddleware.dev/SECURITY_LIMITATIONS.md" rel="noopener noreferrer">Read the limits.</a></p>
+        </div>
+      </section>
+
       <section class="home-pilot home-width" aria-labelledby="pilot-title">
         <div>
           <p class="home-kicker">Paid pilot</p>
@@ -477,6 +588,14 @@ python examples/permit_echo_retry.py</code></pre>
           <a class="hero-v2-action hero-v2-action-primary" href="@@PILOT_EMAIL_HREF@@" data-analytics-event="email_click" data-cta-id="home-pilot-email">Email about a pilot</a>
           <a class="text-link" href="/pilot/">See pilot details <span aria-hidden="true">↗</span></a>
         </div>
+      </section>
+
+      <section class="ledger-colophon" aria-label="Colophon">
+        <p class="ledger-colophon-row">
+          <span>Start a pilot: one tool, synthetic data, a receipt for every finalized or reconciled call</span>
+          <a href="mailto:@@PUBLIC_CONTACT_EMAIL@@">@@PUBLIC_CONTACT_EMAIL@@</a>
+        </p>
+        <p class="ledger-colophon-note">Set in Instrument Serif, Public Sans &amp; IBM Plex Mono · Built on the permit-to-receipt loop · © 2026 Agent Middleware</p>
       </section>
 
       <div class="waiting-room">

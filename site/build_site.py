@@ -148,6 +148,7 @@ COPY_ASSETS = (
     "robots.txt",
     "sitemap.xml",
     "styles.css",
+    "home.css",
     "utm-capture.js",
     "wave.js",
 )

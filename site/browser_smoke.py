@@ -153,6 +153,38 @@ def test_saved_demo_credentials_and_interrupted_calls(page):
     expect(page.locator("#check-call")).to_contain_text("GET /v1/receipts")
 
 
+def test_ledger_statement_is_keyboard_accessible(page):
+    page.goto(ORIGIN + "/")
+    statement = page.get_by_role("region", name="The form of a gateway statement")
+    expect(statement).to_have_attribute("tabindex", "0")
+    statement.focus()
+    expect(statement).to_be_focused()
+    expect(statement.get_by_role("columnheader")).to_have_count(3)
+    expect(statement).to_have_css("overflow-x", "auto")
+    assert statement.evaluate("el => el.scrollWidth > el.clientWidth")
+    expect(page.locator(".ledger-marker")).to_have_text(["§1", "§2", "§3"])
+    expect(page.locator("#limits")).to_contain_text("delivery_uncertain")
+    expect(page.locator(".ledger-colophon")).to_be_visible()
+
+
+def test_ledger_compare_uses_the_high_contrast_palette(page):
+    page.add_init_script(
+        'localStorage.setItem("amw-a11y", JSON.stringify({contrast: true}))'
+    )
+    page.goto(ORIGIN + "/compare/")
+    expect(page.locator(".ledger-marker")).to_have_text(["§1", "§2", "§3", "§4"])
+    expect(page.locator(".ledger-colophon")).to_be_visible()
+    retry = page.locator('.compare-actions a[href="/#retry-demo"]')
+    expect(retry).to_have_css("color", "rgb(0, 0, 0)")
+    expect(retry).to_have_css("background-color", "rgb(255, 210, 77)")
+    retry.hover()
+    expect(retry).to_have_css("background-color", "rgb(255, 230, 128)")
+    row = page.locator("#compare-matrix tbody tr").nth(1)
+    expect(row.get_by_role("rowheader")).to_have_css(
+        "background-color", "rgb(11, 11, 18)"
+    )
+
+
 def test_desktop_navigation_stays_clickable_over_quickstart(page):
     page.set_viewport_size({"width": 1440, "height": 844})
     page.goto(ORIGIN + "/")
@@ -1045,7 +1077,9 @@ def test_homepage_reflows_with_large_text_and_mobile_menu(page, width):
 )
 def test_retry_guide_and_pilot_intake(page):
     page.goto(ORIGIN + "/")
-    for summary in page.locator("#limits summary").all():
+    summaries = page.locator("#how-it-works .retry-cases summary")
+    expect(summaries).to_have_count(4)
+    for summary in summaries.all():
         summary.focus()
         if not summary.evaluate("el => el.parentElement.open"):
             page.keyboard.press("Enter")
@@ -1735,6 +1769,8 @@ def test_pilot_journey_accessibility_scan(page):
     page.goto(ORIGIN + "/")
     expect(page.locator("#lab-action")).to_be_visible()
     scan("home")
+    page.goto(ORIGIN + "/compare/")
+    scan("compare")
     page.goto(ORIGIN + "/proof/?sample=replay#retry-results")
     expect(page.locator("#trace-totals")).to_be_visible()
     scan("replay")

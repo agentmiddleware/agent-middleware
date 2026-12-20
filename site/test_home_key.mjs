@@ -171,7 +171,13 @@ test("homepage HTML does not hard-code receipt IDs", () => {
   assert.doesNotMatch(homeHtml, /hero-v2-output|Recorded local run/);
   assert.doesNotMatch(homeHtml, /rcpt-[0-9a-f]{16}/);
   assert.equal(homeHtml.match(/<h1\b/g)?.length, 1);
-  assert.ok(homeHtml.includes("<h1>Let agents<br /> retry safely<span>.</span></h1>"));
+  assert.doesNotMatch(homeHtml, /rcpt-[0-9a-z]+\u2026/);
+  assert.ok(homeHtml.includes("<h1>Every retry,<br />\n              <em>accounted for.</em>\n              </h1>"));
+  assert.ok(homeHtml.includes('<p class="ledger-lede">Agent Middleware sits between AI agents and the tools they use. It checks what an agent is allowed to do, limits what it can spend, and records what the gateway knows.</p>'));
+  assert.ok(homeHtml.includes('<h2 id="guarantee-title">At most one gateway dispatch and debit <em>per accepted key.</em></h2>'));
+  assert.ok(homeHtml.includes("<dt>Provider outcome</dt><dd>Not tested</dd>"));
+  assert.match(homeHtml, /Some requests can be refused before a signed receipt is available\./);
+  assert.doesNotMatch(homeHtml, /127-call stress run|Summary of the Dec 15 stress run|Never a duplicate charge/);
   assert.match(homeHtml, /hero-v2-audience">[^<]*completed call with the same key and payload[^<]*without another tool call or AMW debit/);
   assert.match(homeHtml, /id="demo-options">The payout demo needs no key\. Demo keys are for the hosted echo tool/);
   assert.match(homeHtml, /creates a permit for <code>partner\.echo<\/code>/);

@@ -150,8 +150,8 @@ On macOS WebKit the keyboard tests use Option-Tab to include links and buttons.
 To enable the optional accessibility scan, set `AMW_AXE_PATH` to an absolute
 path to a trusted local copy of `axe.min.js` (tested with axe-core 4.14.1).
 Run `python -m pytest site/browser_smoke.py -k pilot_journey_accessibility_scan`
-in the same Playwright environment. The scan covers the homepage, receipt,
-refund guide and two pilot states. The script stays outside the deployed site.
+in the same Playwright environment. The scan covers the homepage, comparison,
+receipt, refund guide and two pilot states. The script stays outside the deployed site.
 Manual keyboard and screen reader checks are still important.
 
 [Site tests](../.github/workflows/ci.yml) runs the Node suites on Node 22

@@ -439,3 +439,26 @@ def test_driver_times_normalize_to_the_same_utc_instant():
     assert _coerce_datetime("2026-01-01 10:00:00.456789") == expected
     assert _coerce_datetime("2026-01-01T12:00:00.456789+02:00") == expected
     assert _coerce_datetime(expected) == expected
+
+
+@pytest.mark.parametrize("prior_write", [False, True])
+async def test_caller_rollback_undoes_first_reservation(sqlite_limiter, prior_write):
+    from sqlalchemy import delete, func, select
+
+    from slack_hub.db import SlackHubAgentBudget, SlackHubRateBucket, SlackHubThreadLimit
+
+    limiter, factory, _ = sqlite_limiter
+    request = DispatchLimitRequest(workspace_id="W", agent_id="A", thread_id="T")
+    async with factory() as session:
+        async with session.begin():
+            if prior_write:
+                # Even a no-op write starts a transaction in legacy SQLite.
+                await session.execute(delete(SlackHubRateBucket).where(False))
+            first = await limiter.check_and_consume(request, session=session)
+            second = await limiter.check_and_consume(request, session=session)
+            assert (first.turn_count, second.turn_count) == (1, 2)
+            await session.rollback()
+
+    async with factory() as session:
+        for model in (SlackHubRateBucket, SlackHubThreadLimit, SlackHubAgentBudget):
+            assert await session.scalar(select(func.count()).select_from(model)) == 0

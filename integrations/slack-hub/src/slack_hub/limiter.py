@@ -181,6 +181,13 @@ class SlackHubLimiter:
     ) -> LimitCheckResult:
         """Consume atomically with the caller's dispatch or in an owned transaction."""
         if session is not None:
+            if session.bind is not None and session.bind.dialect.name == "sqlite":
+                # Legacy SQLite can defer BEGIN until the first write. Releasing
+                # a savepoint first would commit all counters before the caller.
+                connection = await session.connection()
+                raw = await connection.get_raw_connection()
+                if not raw.driver_connection.in_transaction:
+                    await connection.exec_driver_sql("BEGIN")
             # The adapter turns a typed denial into a task transition. Undo
             # partial counter writes before the outer transaction continues.
             async with session.begin_nested():

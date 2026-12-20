@@ -43,6 +43,7 @@ from .receipt_verifier import (
     VerificationResult,
     VerificationStatus,
     key_set_from_document,
+    verify_archived_receipt,
     verify_bundle,
 )
 from .request_key import RequestKeyExplanation, request_key
@@ -152,6 +153,7 @@ __all__ = [
     "key_set_from_document",
     "parse_402_response",
     "request_key",
+    "verify_archived_receipt",
     "verify_bundle",
     "verify_outcome",
     "verify_resolution",

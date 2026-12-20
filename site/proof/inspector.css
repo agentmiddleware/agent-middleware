@@ -197,7 +197,7 @@ body.site-light #main.proof-page .receipt-head h2 { font-size: 1.22rem; margin: 
   gap: .25rem;
   font-size: .88rem;
 }
-.sample-links a {
+.sample-links > * {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -207,9 +207,9 @@ body.site-light #main.proof-page .receipt-head h2 { font-size: 1.22rem; margin: 
   padding-inline: .75rem;
   font-weight: 500;
 }
-.sample-links a::before { content: ""; width: 8px; height: 8px; border-radius: 50%; border: 1px solid var(--home-muted); }
-.sample-links a[aria-current]::before { background: var(--orange); border-color: var(--orange); }
-.sample-links a[aria-current] { font-weight: 700; }
+.sample-links > *::before { content: ""; width: 8px; height: 8px; border-radius: 50%; border: 1px solid var(--home-muted); }
+.sample-links [aria-current]::before { background: var(--orange); border-color: var(--orange); }
+.sample-links [aria-current] { font-weight: 700; }
 
 .proof-page > .proof-boundary {
   padding-block: clamp(2rem, 3.8vw, 3.5rem);
@@ -223,6 +223,26 @@ body.site-light #main.proof-page .receipt-head h2 { font-size: 1.22rem; margin: 
   font-size: 1rem;
 }
 .proof-boundary p { margin: 0 0 .35rem; }
+#artifact-title, #your-receipt { scroll-margin-top: 3.5rem; }
+.offline-source { display: flex; flex-wrap: wrap; align-items: baseline; gap: .25rem .75rem; }
+.offline-source strong { color: var(--home-text); }
+#download-options { border-bottom: 1px solid var(--home-line); }
+#download-options pre { max-height: none; margin-top: 0; }
+#offline-warning { border-left: 3px solid var(--orange); padding-left: 1rem; }
+.proof-page .copy-command {
+  min-height: 44px;
+  margin: -.75rem 0 .5rem;
+  padding: 0;
+  font: inherit;
+  font-weight: 600;
+  font-size: .91rem;
+  text-decoration: underline;
+  text-underline-offset: .24em;
+  color: inherit;
+  border: 0;
+  background: none;
+  cursor: pointer;
+}
 .proof-offline .artifact-downloads { padding: 1rem 1.25rem 1.5rem; margin-top: 1.8rem; }
 .proof-offline .artifact-downloads .button {
   min-height: 43px;
@@ -236,6 +256,7 @@ body.site-light #main.proof-page .receipt-head h2 { font-size: 1.22rem; margin: 
 .proof-offline .artifact-downloads .button::after { content: "↓"; font-size: 1rem; }
 .proof-offline .artifact-downloads .button:hover { border-color: var(--home-muted); }
 .proof-more { border-top: 1px solid var(--home-line); }
+.proof-more > :is(p, pre) { max-width: 72ch; }
 .proof-page pre {
   border: 1px solid var(--home-line);
   padding: 1rem;
@@ -247,6 +268,7 @@ body.site-light #main.proof-page .receipt-head h2 { font-size: 1.22rem; margin: 
   font-size: .92rem;
   line-height: 1.6;
 }
+.proof-page pre, .proof-page pre code { white-space: pre-wrap; overflow-wrap: anywhere; }
 .offline-steps h3:not(:first-child) { margin-top: 2rem; }
 @media (max-width: 1050px) {
   .receipt-mat { padding-inline: .9rem; }

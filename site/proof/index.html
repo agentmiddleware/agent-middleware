@@ -177,7 +177,7 @@
     @@POSTHOG_CONFIG@@
     <script defer src="/analytics.js?v=posthog-2"></script>
     <script defer src="/utm-capture.js?v=utm-2"></script>
-    <script defer src="/proof/proof.js?v=gateway-20"></script>
+    <script defer src="/proof/proof.js?v=gateway-21"></script>
     <script defer src="/a11y.js?v=gateway-19"></script>
   </head>
   <body class="site-light">
@@ -258,8 +258,9 @@
             </details>
           </article>
           <nav class="sample-links" id="sample-links" aria-label="Choose a sample" hidden>
-            <a href="/proof/#inspector" id="echo-sample">Echo call</a>
-            <a href="/proof/?sample=replay#inspector" id="replay-sample">Payout retry</a>
+            <span id="local-sample" aria-current="page" hidden>Local payout</span>
+            <a href="/proof/#inspector" id="echo-sample">Historical echo</a>
+            <a href="/proof/?sample=replay#inspector" id="replay-sample">Recorded payout</a>
           </nav>
         </div>
       </section>
@@ -280,6 +281,8 @@
         <div>
           <p class="section-kicker">Independent check</p>
           <h2 id="artifact-title">Verify offline.</h2>
+          <p class="offline-source"><strong id="offline-sample">Historical echo</strong> <code id="offline-id">@@PROOF_CLAIM_RECEIPT_ID@@</code></p>
+          <p id="offline-warning" hidden>The requested payout is unavailable. The files and commands below are for the historical echo.</p>
           <p id="sample-context">
             This historical <code>partner.echo</code> sample uses the gateway’s former issuer label,
             <code>https://api.thisisatest.tech</code>. Keep this label for the sample.
@@ -324,26 +327,26 @@
           </article>
         </div>
         <div class="offline-steps">
-          <h3 id="your-receipt" tabindex="-1">Verify your own receipt</h3>
-          <p>Ran the <a href="/demo-key/#demo-next-title">demo commands</a>? Open the <code>amw-call</code> folder printed by that run. Keep its two JSON files together. The downloads on this page belong to the public example.</p>
-          <p>In the same Python environment, disconnect and run the following command from your folder. It reads the files locally. Compare the verified ID with the first receipt ID printed by your demo.</p>
-          <pre tabindex="0"><code>amw verify --bundle receipt.json \
-  --keys trust-keys.json \
-  --expect-issuer https://api.thisisatest.tech</code></pre>
-          <p>The demo gets keys from the <a href="https://api.agentmiddleware.dev/.well-known/trust-keys.json">hosted gateway</a>. For independent verification, confirm the signing key through a trusted channel. The issuer label alone cannot establish trust.</p>
-          <h3 id="verify-title">1. Prepare the public example</h3>
-          <p>In an empty folder, use curl or save all four files together. Install the Python dependency while online. This takes Python 3.9 or later.</p>
-          <pre tabindex="0"><code id="proof-download-command">curl -fsSLO https://www.agentmiddleware.dev/proof/receipt.json
+          <h3>1. Save all four files together</h3>
+          <p>Use the download links or run the commands below in an empty folder.</p>
+          <details class="receipt-details" id="download-options">
+            <summary>Download with curl</summary>
+            <pre tabindex="0"><code id="proof-download-command">curl -fsSLO https://www.agentmiddleware.dev/proof/receipt.json
 curl -fsSLO https://www.agentmiddleware.dev/proof/trust-keys.json
 curl -fsSLO https://www.agentmiddleware.dev/proof/verify_receipt.py
 curl -fsSLO https://www.agentmiddleware.dev/proof/jcs.py</code></pre>
+            <button id="copy-downloads" type="button" class="copy-command" aria-live="polite" hidden>Copy download commands</button>
+          </details>
+          <h3 id="verify-title">2. Install the dependency</h3>
+          <p>While online, run this with Python 3.9 or later.</p>
           <pre tabindex="0"><code>python3 -m pip install cryptography</code></pre>
-          <h3>2. Disconnect and verify</h3>
-          <p>The verifier reads the original files on disk. Edits to the browser copy stay on this page.</p>
+          <h3>3. Disconnect and verify</h3>
+          <p>Run this in the same folder. Check that the verified ID matches the one shown here. Browser edits leave the original files intact.</p>
           <pre tabindex="0"><code id="proof-check-command">python3 verify_receipt.py \
   --bundle receipt.json \
   --keys trust-keys.json \
   --expect-issuer https://api.thisisatest.tech</code></pre>
+          <button id="copy-check" type="button" class="copy-command" aria-live="polite" hidden>Copy verification command</button>
           <p>Exit code <code>0</code> means verified, <code>1</code> means a signature or metadata mismatch, and <code>2</code> means the verifier could not reach a verdict.</p>
           <details class="receipt-details">
             <summary>Issuer labels and current keys</summary>
@@ -351,6 +354,17 @@ curl -fsSLO https://www.agentmiddleware.dev/proof/jcs.py</code></pre>
             <p>The <a href="/docs/receipts/">SDK</a> also supports <code>amw verify</code> with the same arguments. JOSE clients can use the <a href="https://api.agentmiddleware.dev/.well-known/jwks.json">JWKS endpoint</a>.</p>
           </details>
         </div>
+      </section>
+
+      <section class="proof-more hosted-check" aria-labelledby="your-receipt">
+        <p class="section-kicker">Hosted sandbox only</p>
+        <h2 id="your-receipt" tabindex="-1">Verify a demo key receipt.</h2>
+        <p>If you ran the <a href="/demo-key/#demo-next-title">demo key commands</a>, open the <code>amw-call</code> folder that run printed. Use its two JSON files. Keep them separate from the inspector downloads above.</p>
+        <p>In the same Python environment, disconnect and run this command from that folder. Compare the verified ID with the first receipt ID printed by your demo.</p>
+        <pre tabindex="0"><code>amw verify --bundle receipt.json \
+  --keys trust-keys.json \
+  --expect-issuer https://api.thisisatest.tech</code></pre>
+        <p>The demo gets keys from the <a href="https://api.agentmiddleware.dev/.well-known/trust-keys.json">hosted gateway</a>. For independent verification, confirm the signing key through a trusted channel. The issuer label alone cannot establish trust.</p>
       </section>
 
       <section class="proof-more" aria-labelledby="live-title">
@@ -365,7 +379,7 @@ curl -sS https://api.agentmiddleware.dev/.well-known/trust-keys.json</code></pre
         <p class="section-kicker">Paid pilot</p>
         <h2 id="proof-contact-title">Test one MCP tool in staging.</h2>
         <div>
-          <p>Send a redacted example of what could go wrong on retry and how you check the outcome. We’ll assess fit by email and quote setup and recurring costs in writing. <a href="/pilot/">Read the scope</a> or <a href="/pilot/#economic-fit">estimate the cost of duplicate calls</a>.</p>
+          <p>Tell us what your tool changes and what’s uncertain on retry. Use a synthetic or redacted example. If the pilot fits, we’ll quote setup and recurring service separately by email. <a href="/pilot/">Read the scope</a> or <a href="/pilot/#economic-fit">check the break-even point</a>.</p>
           <div class="pilot-links">
             <a
               class="button button-primary"

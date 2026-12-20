@@ -41,17 +41,18 @@ CONTACT_FIELDS = {
 BOOKING_TOKEN = "@@PUBLIC_BOOKING_URL@@"
 BOOKING_CONTEXT_TOKEN = "@@BOOKING_CONTEXT@@"
 PILOT_EMAIL_TOKEN = "@@PILOT_EMAIL_HREF@@"
-PILOT_EMAIL_BODY = """One tool paid pilot enquiry
+PILOT_EMAIL_BODY = """One-tool staging pilot
 
-1. Tool or action (synthetic or redacted only):
-2. What goes wrong on retry:
-3. How we check whether the action ran:
-4. Cost of one duplicate or unproven call (money, recovery hours, or customer consequence; measured or estimated):
-5. Budget owner and target decision date:
+Use a synthetic or redacted example. Do not include production secrets, credentials, or customer data.
 
-Optional workflow assumptions: monthly actions, baseline duplicate rate, expected reduction, and total monthly cost.
+1. Which tool does your agent call, and what does it change?
 
-Do not include production secrets, credentials, or customer data.
+2. What’s uncertain when the agent retries?
+
+Optional details for scoping the pilot
+3. How do you check whether the action ran once?
+4. What does a duplicate or unconfirmed action cost in money, time, or customer impact?
+5. Who owns the budget and when do they expect to decide?
 """
 BOOKING_FIELD = "PUBLIC_BOOKING_URL"
 # Markup that only makes sense with a booking link sits between these two

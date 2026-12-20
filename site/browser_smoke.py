@@ -5,7 +5,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from playwright.sync_api import expect, sync_playwright
@@ -539,6 +539,68 @@ def test_proof_link_flows_with_the_text_and_wave_stays_unloaded(page, width):
     expect(page.locator("#sample-label")).to_have_text("Recorded payout")
 
 
+@pytest.mark.parametrize("width", [320, 878, 1280])
+def test_offline_commands_follow_the_selected_payout(page, width, retry_trace):
+    page.set_viewport_size({"width": width, "height": 820})
+    page.add_init_script("""
+        window.copies = [];
+        Object.defineProperty(navigator, "clipboard", {
+            value: {writeText: async value => window.copies.push(value)}
+        });
+    """)
+    page.goto(ORIGIN + "/proof/?sample=replay#artifact-title")
+    expect(page.locator("#offline-sample")).to_have_text("Recorded payout")
+    expect(page.locator("#offline-id")).to_have_text(retry_trace["retry"]["receipt_id"])
+    expect(page.locator("#replay-sample")).to_have_attribute("aria-current", "page")
+    expect(page.locator("#offline-warning")).to_be_hidden()
+    expect(page.locator("#local-sample")).to_be_hidden()
+    offline = page.locator(".proof-offline")
+    expect(offline).not_to_contain_text("api.thisisatest.tech")
+    expect(page.locator(".hosted-check")).to_contain_text(
+        "--expect-issuer https://api.thisisatest.tech"
+    )
+    expect(page.locator("#proof-check-command")).to_contain_text(
+        "--expect-issuer http://sandbox"
+    )
+    expect(page.locator("#proof-download-command")).to_be_hidden()
+    page.locator("#download-options summary").press("Enter")
+    expect(page.locator("#proof-download-command")).to_be_visible()
+    commands = page.locator("#proof-download-command").text_content()
+    downloads = offline.locator("a[download]").evaluate_all(
+        "links => links.map(a => a.href)"
+    )
+    assert len(downloads) == 4
+    assert downloads[0] == ORIGIN + "/proof/replay/receipt.json"
+    assert downloads[1] == ORIGIN + "/proof/replay/trust-keys.json"
+    assert commands.splitlines() == ["curl -fsSLO " + url for url in downloads]
+    assert page.evaluate("window.copies") == []
+    page.locator("#copy-downloads").click()
+    page.locator("#copy-check").click()
+    assert page.evaluate("window.copies") == [
+        commands,
+        page.locator("#proof-check-command").text_content(),
+    ]
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    for block in page.locator(".proof-offline pre, .hosted-check pre").all():
+        assert block.evaluate("el => el.scrollWidth <= el.clientWidth")
+
+
+def test_expired_payout_does_not_offer_echo_commands_as_payout(page):
+    page.route(
+        ORIGIN + "/proof/replay/receipt.json", lambda route: route.fulfill(status=404)
+    )
+    page.goto(ORIGIN + "/proof/?sample=replay#artifact-title")
+    expect(page.locator("#offline-warning")).to_be_visible()
+    expect(page.locator("#offline-sample")).to_have_text("Historical echo")
+    expect(page.locator("#offline-id")).to_have_text(
+        page.locator('[data-proof-field="receipt_id"]').text_content()
+    )
+    expect(page.locator("#copy-check")).to_be_hidden()
+    expect(page.locator("#proof-check-command")).to_contain_text(
+        "--expect-issuer https://api.thisisatest.tech"
+    )
+
+
 def test_proof_without_javascript_shows_the_published_sample(browser, output):
     proof = output / "proof"
     bundle = json.loads((proof / "receipt.json").read_text(encoding="utf-8"))
@@ -719,6 +781,19 @@ def test_retry_guide_and_pilot_intake(page):
     expect(page.locator(".pilot-links .button-primary")).to_have_attribute(
         "href", page.locator(".footer-directory .button-primary").get_attribute("href")
     )
+    href = page.locator(".pilot-links .button-primary").get_attribute("href")
+    draft = parse_qs(urlsplit(href).query)["body"][0]
+    initial, extra = draft.split("Optional details for scoping the pilot")
+    assert "Do not include production secrets, credentials, or customer data" in initial
+    questions = page.locator(".pilot-questions ol li").all_text_contents()
+    assert len(questions) == 2
+    assert all(question in initial for question in questions)
+    assert "3." not in initial and all(f"{i}." in extra for i in (3, 4, 5))
+    details = page.locator(".pilot-optional")
+    expect(details.locator("ul")).to_be_hidden()
+    details.locator("summary").press("Enter")
+    expect(details.locator("ul")).to_be_visible()
+    expect(details.locator("li")).to_have_count(3)
     if menu.is_visible():
         menu.click()
     expect(pilot).to_have_attribute("aria-current", "page")
@@ -888,6 +963,19 @@ def test_compare_without_js_exposes_the_complete_scrollable_table(page):
     page.set_viewport_size({"width": 320, "height": 700})
     page.goto(ORIGIN + "/compare/")
     page.evaluate("document.fonts.ready")
+    expect(page.locator("#provider-title")).to_have_text(
+        "Is provider idempotency enough?"
+    )
+    expect(page.locator(".provider-options > div h3")).to_have_text(
+        ["Use the provider alone", "Add Agent Middleware (AMW)"]
+    )
+    expect(page.locator("#provider-boundary")).to_contain_text(
+        "check the result with the provider"
+    )
+    assert (
+        page.locator("#provider-fit").bounding_box()["y"]
+        < page.locator("#compare-matrix").bounding_box()["y"]
+    )
     expect(page.locator("#compare-against")).to_be_hidden()
     expect(page.locator("#compare-focus")).to_be_hidden()
     region = page.locator(".matrix-scroll")
@@ -901,6 +989,9 @@ def test_compare_without_js_exposes_the_complete_scrollable_table(page):
     expect(region).to_be_focused()
     expect(region).to_have_css("overflow-x", "auto")
     assert region.evaluate("el => el.scrollWidth > el.clientWidth")
+    assert page.locator(".compare-closing pre").evaluate(
+        "el => el.scrollWidth <= el.clientWidth"
+    )
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
 
 
@@ -949,11 +1040,16 @@ def test_fit_example_is_local_and_restores_visitor_inputs(page, width):
     load.click()
     expect(page.locator("#fit-avoided")).to_have_text("$4,000.00")
     expect(page.locator("#fit-current")).to_have_text("$5,000.00")
+    expect(page.locator("#fit-required")).to_have_text("56%")
     expect(page.locator("#fit-remaining")).to_have_text("$1,000.00")
     expect(page.locator("[data-fit-guidance]")).to_contain_text("$35.00")
     expect(page.locator("[data-fit-next]")).to_be_visible()
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     page.locator("#fit-rate").fill("0.01")
+    expect(page.locator("#fit-required")).to_have_text("560%")
+    expect(page.locator("[data-fit-guidance]")).to_contain_text(
+        "cannot cover this cost"
+    )
     expect(page.locator("[data-fit-guidance]")).to_contain_text("$350.00")
     expect(page.locator("[data-fit-alternative]")).to_be_visible()
     expect(page.locator("#fit-source")).to_have_text("Edited example")
@@ -966,6 +1062,24 @@ def test_fit_example_is_local_and_restores_visitor_inputs(page, width):
     expect(page.locator("#fit-actions")).to_be_focused()
     expect(page.locator("#fit-actions")).to_have_value("")
     assert all("/fonts/" in url for url in requests)
+
+
+def test_break_even_without_guessing_the_reduction(page):
+    page.goto(ORIGIN + "/pilot/#economic-fit")
+    page.locator("#fit-actions").fill("100000")
+    page.locator("#fit-rate").fill("0.1")
+    page.locator("#fit-loss").fill("50")
+    expect(page.locator("#fit-current")).to_have_text("$5,000.00")
+    expect(page.locator("#fit-break-even")).to_be_hidden()
+    expect(page.locator("#fit-scenario")).to_be_hidden()
+    page.locator("#fit-cost").fill("2800")
+    expect(page.locator("#fit-required")).to_have_text("56%")
+    expect(page.locator("#fit-scenario")).to_be_hidden()
+    expect(page.locator("[data-fit-next]")).to_be_hidden()
+    page.locator("#fit-reduction").fill("56")
+    expect(page.locator("[data-fit-guidance]")).to_contain_text("equals monthly cost")
+    page.locator("#fit-rate").fill("0")
+    expect(page.locator("#fit-break-even")).to_be_hidden()
 
 
 def test_fit_model_handles_invalid_zero_and_unknown_cost(page):

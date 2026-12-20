@@ -84,6 +84,11 @@ for (const [name, bundle, keys, query, base, origin] of [
     const raw = () => JSON.parse(ids["receipt-raw"].textContent);
     assert.equal(status.textContent, "ready to verify");
     assert.equal(ids["sample-label"].textContent.toLowerCase(), name);
+    assert.equal(ids["offline-sample"].textContent, ids["sample-label"].textContent);
+    assert.equal(ids["offline-id"].textContent, bundle.receipt_id);
+    assert.equal(ids["offline-warning"].hidden, true);
+    assert.equal(ids["local-sample"].hidden, origin !== local);
+    assert.equal(ids["start-another"].hidden, origin !== local);
     assert.ok(message.textContent.toLowerCase().startsWith(name));
     assert.equal(ids["proof-check"].scrolled, undefined);
     assert.equal(ids["proof-actions"].hidden, false);
@@ -177,6 +182,8 @@ for (const [name, origin, query] of [
       assert.match(message.textContent, /receipt and downloads.*historical echo sample/);
       assert.equal(ids["proof-actions"].hidden, true);
       assert.equal(ids["start-another"].hidden, origin !== local);
+      assert.equal(ids["offline-warning"].hidden, false);
+      assert.equal(ids["local-sample"].hidden, true);
       assert.equal(fields.receipt_id.textContent, sample.receipt_id);
       assert.equal(fields.tool.textContent, sample.tool);
       assert.deepEqual(downloads.slice(0, 2).map((link) => link.href),
@@ -225,9 +232,12 @@ test("local runs require loopback, explicit replay, and a single valid ID", asyn
     assert.deepEqual(requests, []);
     assert.equal(status.textContent, "run unavailable");
   }
-  const { message } = await showProof({ query, origin: local,
+  const { message, ids } = await showProof({ query, origin: local,
     unavailable: "/_local/replay/" + replayBundle.receipt_id + "/receipt.json" });
   assert.match(message.textContent, /expired/);
+  assert.equal(ids["offline-warning"].hidden, false);
+  assert.equal(ids["copy-downloads"].hidden, true);
+  assert.equal(ids["copy-check"].hidden, true);
 });
 
 test("documented verification commands expect the issuer the published receipt claims", () => {

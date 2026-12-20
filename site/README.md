@@ -44,11 +44,11 @@ The ordinary guide list, snippets and previous/next links work without JS.
 
 ## Launch gate
 
-Pilot intake is email-first: a prospect emails the tool scenario (the tool or
-action, what goes wrong on retry, how they currently check whether the
-action happened, the cost of one duplicate or unproven call, and the budget
-owner and decision date, with synthetic or redacted examples only) and gets a written
-reply. A call happens only when a scenario needs one. The deploy build
+Pilot intake begins by email. A prospect describes what one tool changes and
+what is uncertain on retry, using a synthetic or redacted example. How they
+check the outcome, the cost of a duplicate or unconfirmed action, and the budget
+owner and decision date are optional. The team replies in writing.
+A call happens only when a scenario needs one. The deploy build
 therefore refuses to emit `dist/` until both required values are provided:
 
 - `PUBLIC_DISPLAY_NAME`: accountable public person or entity
@@ -69,7 +69,8 @@ These inputs must still be exercised manually before production because
 syntax validation cannot prove that a mailbox is monitored or a booking
 calendar works.
 
-The header leads to the pilot details. Pilot email links open a draft with the five intake questions; the builder
+The header leads to the pilot details. Pilot email links open a draft with
+the two initial questions and three optional prompts. The builder
 URL-encodes the subject, body, and address. No email is sent by the site.
 Optional booking links identify the accountable contact and product, and
 nothing else: whatever calendar the operator runs, the note names the product
@@ -83,9 +84,13 @@ measurements, and an end date with a named renewal decision owner.
 
 ## Economic fit
 
-`/pilot/#economic-fit` uses `/pilot-fit.js` to estimate monthly avoided duplicate loss
-from actions, baseline duplicate percentage, actual loss per duplicate, and
-expected reduction. Inputs start blank. Load example uses the worked example below, and
+`/pilot/#economic-fit` uses `/pilot-fit.js` to estimate monthly duplicate loss
+from actions, baseline duplicate percentage and net loss per duplicate. Dividing
+total monthly cost by that loss gives the reduction needed to break even.
+With no loss there is no reduction target. A target above 100% means eliminating
+every duplicate would still fall short. Expected reduction is optional and
+only affects the projected savings comparison.
+Inputs start blank. Load example uses the worked example below, and
 Restore inputs reinstates the previous values. The chart compares estimated
 duplicate losses before and after the assumed reduction. It excludes service
 costs, which appear separately in the comparison. An optional total monthly cost enables a break-even comparison and
@@ -237,7 +242,11 @@ loads this bundle, while `/proof/` defaults to the historical echo. In browsers
 with Ed25519 support the inspector checks the actual signed bytes via Web Crypto.
 A visitor can change a digit in a temporary copy and restore the original.
 The matching snapshot cannot independently establish who controls the key.
-Both samples have a downloadable offline verification path.
+Both samples have a downloadable offline verification path. The inspector
+lists the active receipt ID next to its original files and uses that sample’s
+issuer in the offline command. A local run uses its own receipt and keys.
+An expired payout leaves the historical echo clearly labeled. Hosted demo key
+instructions are separate at `/proof/#your-receipt`.
 
 The lost reply in the recording follows a successful tool response. At that
 decision, **What if delivery is uncertain?** opens guidance about

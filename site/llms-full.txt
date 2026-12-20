@@ -132,8 +132,9 @@ State these limits rather than inferring past them:
   that requires the partner's authoritative lookup or receiver-side evidence.
 - The gateway cannot prove whether the upstream tool repeated its own side
   effect. For a finalized request, a retry with the same accepted key and
-  payload returns the original receipt instead of dispatching again. A new key
-  is a new request.
+  payload returns the original receipt instead of dispatching again. By default,
+  a new key starts a separate request. For upstream tools, a matching intent_id
+  can link the same request across keys within the same wallet and permit.
   The gateway cannot control what an upstream tool does with a request it
   already received.
 - No universal governance across every agent framework.

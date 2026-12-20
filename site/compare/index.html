@@ -46,7 +46,7 @@
     <meta property="og:title" content="How agent transaction integrity compares" />
     <meta
       property="og:description"
-      content="On the configured upstream-MCP path, one logical action is bound to at most one gateway dispatch and debit, with explicit delivery uncertainty."
+      content="For a configured upstream MCP tool, each accepted request key allows at most one gateway dispatch and one AMW debit. Delivery can still be uncertain."
     />
     <meta property="og:url" content="https://www.agentmiddleware.dev/compare/" />
     <meta
@@ -63,7 +63,7 @@
     <meta name="twitter:title" content="How agent transaction integrity compares" />
     <meta
       name="twitter:description"
-      content="On the configured upstream-MCP path, one logical action is bound to at most one gateway dispatch and debit, with explicit delivery uncertainty."
+      content="For a configured upstream MCP tool, each accepted request key allows at most one gateway dispatch and one AMW debit. Delivery can still be uncertain."
     />
     <meta
       name="twitter:image"
@@ -163,9 +163,24 @@
               Same receipt
             </div>
           </div>
-          <p>Retry with the same key and payload. The gateway returns the saved receipt without a second dispatch or debit.</p>
+          <p>After the first call is finalized, retry with the same key and payload. The gateway returns the saved receipt without a second dispatch or debit.</p>
         </figure>
       </header>
+
+      <section id="provider-fit" aria-labelledby="provider-title">
+        <h2 id="provider-title">Is provider idempotency enough?</h2>
+        <div class="provider-options">
+          <div>
+            <h3>Use the provider alone</h3>
+            <p>Check that the provider prevents duplicates for the same key throughout your retry window and lets you check the result after a lost reply. That may be enough if you already have the approvals, spending limits and audit records you need.</p>
+          </div>
+          <div>
+            <h3>Add Agent Middleware (AMW)</h3>
+            <p>AMW checks a scoped permit and budget before the call. For a configured upstream MCP tool, each accepted request key allows at most one gateway dispatch and one AMW debit. A signed receipt records the gateway’s decision and outcome.</p>
+          </div>
+        </div>
+        <p id="provider-boundary"><strong>Keep provider protections in place.</strong> AMW can enforce its checks only if agents must route calls through the gateway and lack direct tool credentials. If delivery is uncertain, check the result with the provider.</p>
+      </section>
 
       <section class="matrix-section" aria-labelledby="matrix-title">
         <div class="matrix-heading">
@@ -197,7 +212,7 @@
         <p class="compare-sr" id="compare-summary" role="status" aria-atomic="true"></p>
         <div class="matrix-scroll" tabindex="0" role="region" aria-labelledby="matrix-title" aria-describedby="matrix-guide">
           <table id="compare-matrix" role="table" aria-labelledby="matrix-title">
-            <caption>For a configured upstream MCP tool, each accepted request key allows at most one AMW dispatch and debit. Reuse the same key and payload on retry. A new key starts a separate request.</caption>
+            <caption>For a configured upstream MCP tool, each accepted request key allows at most one AMW dispatch and debit. Reuse the same key and payload on retry. By default, a new key starts a separate request.</caption>
             <thead role="rowgroup">
               <tr role="row">
                 <th scope="col" role="columnheader">Capability</th>
@@ -230,7 +245,7 @@
                 <td role="cell">Not documented</td>
               </tr>
               <tr role="row" data-focus="access">
-                <th scope="row" role="rowheader">Enforces a boundary the agent cannot bypass</th>
+                <th scope="row" role="rowheader">Enforces checks when the gateway is the agent’s only route to the tool</th>
                 <td role="cell"><span class="answer-yes">Yes</span></td>
                 <td role="cell"><span class="answer-yes">Yes</span></td>
                 <td role="cell">Not documented</td>
@@ -356,11 +371,11 @@
           <dt>Can these receipts satisfy a SOC 2 or EU AI Act audit?</dt>
           <dd>A receipt alone is insufficient. A signed receipt records the authorization decision and terminal outcome. Verifying it against a trusted key can reveal later edits. The gateway signs successes, refusals and failures. A charged call can still have an uncertain delivery outcome. Confirm execution with the downstream system. Your auditor decides whether the evidence meets each control. We publish no regulatory mappings and hold no certifications. Consider an audit product if you need a mapped compliance report.</dd>
           <dt>Can I try it for free?</dt>
-          <dd>Yes. Get a free <a href="/demo-key/">sandbox demo key</a> without an account. It runs the demo tool with synthetic credits. We issue production keys during a Preview pilot and agree on scope and price after confirming fit.</dd>
+          <dd>Yes. Get a free <a href="/demo-key/">sandbox demo key</a> without an account. It runs the demo tool with synthetic credits. The paid Preview pilot covers one tool in staging. If the pilot fits, we quote setup and recurring service separately in writing.</dd>
           <dt>Is this ready for production?</dt>
           <dd>The product is in Preview. Each pilot has a dedicated gateway with separate API, PostgreSQL, Redis, signing material and administrator resources. There is no shared tenancy, replication or consensus. The supported production configuration excludes optional proof routers.</dd>
           <dt>What happens when an agent retries?</dt>
-          <dd>After a request is finalized, retrying the same accepted key and payload returns the original receipt without another gateway dispatch. A new key starts a new request. An uncertain outcome after dispatch requires manual review. If a local governed tool crashes after its side effect, one debit can remain without a receipt pending review. The gateway cannot prove whether an upstream tool repeated its own side effect.</dd>
+          <dd>After a request is finalized, retrying the same accepted key and payload returns the original receipt without another gateway dispatch. By default, a new key starts a separate request. For upstream tools, an optional <a href="/docs/calls-and-request-keys/">intent ID</a> can link matching calls across keys. An uncertain outcome after dispatch requires manual review. If a local governed tool crashes after its side effect, one debit can remain without a receipt pending review. The gateway cannot prove whether an upstream tool repeated its own side effect.</dd>
         </dl>
       </section>
 
@@ -390,10 +405,10 @@
         <div class="closing-cta">
           <h2>Try one tool in staging.</h2>
           <p>
-            We price the paid Preview pilot after confirming fit for a single tool. Email the action, retry failure, evidence,
-            cost of one duplicate, budget owner, and decision date. You get a
-            written answer on fit. <a href="/pilot/#economic-fit">Estimate economic fit</a> and
-            <a href="/pilot/">read the pilot scope</a> before writing.
+            Email the action and what’s uncertain when you retry. Evidence, the cost of one duplicate,
+            a budget owner and a decision date are optional in the first email. We’ll reply in writing
+            about whether the paid Preview pilot fits. <a href="/pilot/#economic-fit">Estimate economic fit</a>
+            or <a href="/pilot/">read the pilot scope</a>.
           </p>
           <div class="pilot-links">
             <a

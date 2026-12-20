@@ -29,6 +29,7 @@
   function rejectSample(label, reason) {
     // Validation stopped before displaySample could replace the embedded echo.
     if (replay) {
+      byId("offline-warning").hidden = false;
       byId("start-another").hidden = !run;
       reason += " The receipt and downloads shown here belong to the historical echo sample.";
     }
@@ -164,10 +165,30 @@
       `${sampleName}. Your browser checks the signature locally with the supplied public key.`);
   }
 
+  function enableCopy(buttonId, commandId) {
+    if (!globalThis.navigator?.clipboard?.writeText) return;
+    const button = byId(buttonId);
+    const label = button.textContent;
+    let reset;
+    button.hidden = false;
+    button.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(byId(commandId).textContent);
+        button.textContent = "Copied";
+      } catch {
+        button.textContent = "Select and copy the text above";
+      }
+      clearTimeout(reset);
+      reset = setTimeout(() => { button.textContent = label; }, 3000);
+    });
+  }
+
   function displaySample(bundle, snapshot, sample, base) {
     const { claims, signature } = sample;
     const date = claims.created_at.slice(0, 10);
     byId("sample-label").textContent = sampleName;
+    byId("offline-sample").textContent = sampleName;
+    byId("offline-id").textContent = claims.receipt_id;
     byId("sample-date").textContent = date + " UTC";
     byId("sample-date").dateTime = date;
     byId("previous-charge").textContent = claims.credits_charged;
@@ -198,7 +219,14 @@
       ? location.origin : "https://www.agentmiddleware.dev";
     byId("proof-download-command").textContent = [...document.querySelectorAll("a[download]")]
       .map((link) => "curl -fsSLO " + origin + link.getAttribute("href")).join("\n");
-    if (!run) byId(replay ? "replay-sample" : "echo-sample").setAttribute("aria-current", "page");
+    if (run) {
+      byId("local-sample").hidden = false;
+      byId("start-another").hidden = false;
+    } else {
+      byId(replay ? "replay-sample" : "echo-sample").setAttribute("aria-current", "page");
+    }
+    enableCopy("copy-downloads", "proof-download-command");
+    enableCopy("copy-check", "proof-check-command");
     enableCheck(bundle, sample);
   }
 
@@ -207,6 +235,8 @@
     // No user-controlled URL or hostname may participate in retrieval.
     if (run !== null && (!local || !replay || !receiptId.test(run) ||
         params.getAll("run").length !== 1 || params.getAll("sample").length !== 1)) {
+      byId("offline-warning").hidden = false;
+      byId("start-another").hidden = false;
       verdict("unavailable", "run unavailable",
         "Open a valid run on the local sandbox. Only the historical echo sample is shown here.");
       return;
@@ -222,6 +252,7 @@
       if (sample) displaySample(bundle, snapshot, sample, base);
     } catch {
       // Leave the build-time historical sample and its offline instructions intact.
+      byId("offline-warning").hidden = !replay;
       byId("start-another").hidden = !run;
       verdict("unavailable", run ? "run unavailable" : "sample", run
         ? "This local run may have expired. Showing the historical echo sample instead."

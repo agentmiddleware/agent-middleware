@@ -148,10 +148,13 @@ Open `http://127.0.0.1:8765/`.
 - `/proof/` — portable receipt, matching key snapshot, and offline command
 - `/pilot/` — paid pilot scope, intake questions, and economic fit calculator
 - `/compare/` — named competitor comparison, build-vs-buy, and fit/compliance FAQ
-- `/demo-key/` shows the issued credentials and a terminal fallback. The
+- `/demo-key/` masks issued credentials and includes a terminal fallback. The
   commands create an explicit permit, call `partner.echo` twice through
-  `POST /mcp` with the same request key, compare receipt IDs and fetch the
-  portable receipt. Only Copy commands inserts credentials into the script.
+  `POST /mcp` with the same request key, compare receipt IDs and verify the
+  exported receipt against the request and the hosted keys. A new private
+  directory holds the JSON files for each run. Only Copy commands inserts
+  credentials into the script. The offline guide at /proof/#your-receipt
+  keeps these files separate from the published sample.
 - `/concept/` is an unlisted design study excluded from the sitemap and
   search results. Only this page loads `/wave.js`. The renderer honors
   reduced motion and high contrast preferences and falls back to a static

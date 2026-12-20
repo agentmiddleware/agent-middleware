@@ -137,21 +137,27 @@
         <section class="access-grid access-run" aria-labelledby="demo-next-title">
           <div>
             <p class="section-kicker">Sandbox quickstart</p>
-            <h2 id="demo-next-title">Compare the receipt IDs.</h2>
-            <p>Run these commands in a shell with Python 3 and curl. The script checks the first MCP response, retries with the same request key and compares the two receipt IDs.</p>
+            <h2 id="demo-next-title">Verify your own receipt.</h2>
+            <p>The script sends an echo, retries with the same request key and checks that both responses carry the same receipt ID. It then verifies the signature and matches the receipt to your exact call.</p>
+            <p>Use curl and a Python 3.10+ virtual environment. Install the verifier first.</p>
+            <p><code>python3 -m pip install 'amw-sdk[verify]'</code></p>
             <p><span id="demo-copy-help" hidden>Choose <strong>Copy commands</strong> to include your key and wallet ID. </span>If copying manually, replace both placeholders.</p>
             <p class="access-warning">Each full run creates a new request key and can debit your demo wallet again.
               If a call is interrupted, <a href="#check-call">check its outcome</a> before retrying.</p>
-            <p>The final commands fetch the receipt and public keys. Follow the <a href="/proof/">offline verification guide</a> to check the signature.</p>
+            <p>Keep the printed <code>amw-call</code> folder. It contains the receipt and public keys. You can <a href="/proof/#your-receipt">verify those files offline</a> without another call.</p>
           </div>
           <div class="access-script">
             <div class="terminal-head">
-              <span>Shell · Python 3 + curl</span>
+              <span>Shell · Python 3.10+ and curl</span>
               <button class="button button-secondary" id="copy-demo-commands" type="button" hidden disabled>Copy commands</button>
             </div>
             <p id="demo-commands-status" role="status" aria-live="polite"></p>
             <pre id="demo-command-block" tabindex="0" aria-label="Demo commands"><code id="demo-commands">(
 set -eu
+umask 077
+python3 -c 'import cryptography; from amw import key_set_from_document, verify_bundle' || exit 1
+PROOF=$(mktemp -d ./amw-call.XXXXXXXX) || exit 1
+printf 'Evidence directory: %s\n' "$PROOF"
 API=https://api.agentmiddleware.dev
 KEY='YOUR_DEMO_KEY'
 WALLET='YOUR_WALLET_ID'
@@ -170,6 +176,12 @@ if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", value):
     sys.exit("No usable permit was returned.")
 print(value)') || exit 1
 
+REQUEST_HASH=$(python3 -c '
+import hashlib, json, sys
+request = {"tool_name": "partner.echo", "arguments": {"message": "hello from the AMW demo"},
+           "permit_id": sys.argv[1], "wallet_id": sys.argv[2]}
+encoded = json.dumps(request, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+print(hashlib.sha256(encoded.encode()).hexdigest())' "$PERMIT" "$WALLET") || exit 1
 CALL_IDEM=$(python3 -c 'import uuid; print(uuid.uuid4().hex)')
 printf 'Permit ID: %s\nRequest key: %s\n' "$PERMIT" "$CALL_IDEM"
 call_echo() {
@@ -178,7 +190,7 @@ call_echo() {
     -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
     -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"partner.echo\",\"arguments\":{\"message\":\"hello from the AMW demo\"},\"_meta\":{\"io.agentmiddleware/permit_id\":\"$PERMIT\"}}}") || return 1
   printf '%s' "$RESPONSE" | python3 -c '
-import hashlib, json, re, sys
+import json, re, sys
 reply = json.load(sys.stdin)
 if (not isinstance(reply, dict) or reply.get("jsonrpc") != "2.0"
         or type(reply.get("id")) is not int or reply["id"] != 1 or "error" in reply
@@ -189,19 +201,16 @@ meta = result.get("_meta", {})
 if not isinstance(meta, dict):
     sys.exit("Invalid metadata. Check the call before retrying.")
 receipt = result.get("receipt", meta.get("io.agentmiddleware/receipt"))
-request = {"tool_name": "partner.echo", "arguments": {"message": "hello from the AMW demo"},
-           "permit_id": sys.argv[1], "wallet_id": sys.argv[2]}
-encoded = json.dumps(request, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 if (result.get("isError") is not False or not isinstance(result.get("content"), list)
         or not isinstance(receipt, dict) or meta.get("io.agentmiddleware/receipt", receipt) != receipt
         or meta.get("outcome", "success") != "success" or result.get("outcome", "success") != "success"
         or receipt.get("outcome") != "success" or receipt.get("tool") != "partner.echo"
         or receipt.get("permit_id") != sys.argv[1] or receipt.get("wallet_id") != sys.argv[2]
-        or receipt.get("request_hash") != hashlib.sha256(encoded.encode()).hexdigest()
+        or receipt.get("request_hash") != sys.argv[3]
         or not isinstance(receipt.get("receipt_id"), str)
         or not re.fullmatch(r"[A-Za-z0-9_-]+", receipt["receipt_id"])):
     sys.exit("Call failed, uncertain or mismatched. Check its outcome before retrying.")
-print(receipt["receipt_id"])' "$PERMIT" "$WALLET"
+print(receipt["receipt_id"])' "$PERMIT" "$WALLET" "$REQUEST_HASH"
 }
 RECEIPT=$(call_echo) || exit 1
 printf 'First receipt: %s\n' "$RECEIPT"
@@ -209,8 +218,28 @@ REPLAY=$(call_echo) || exit 1
 printf 'Retry receipt: %s\n' "$REPLAY"
 test "$RECEIPT" = "$REPLAY" || { echo "Receipt IDs differ. Check the permit before retrying."; exit 1; }
 
-curl -fsS --max-time 30 "$API/v1/receipts/$RECEIPT/portable" -H "X-API-Key: $KEY" || exit 1
-curl -fsS --max-time 30 "$API/.well-known/trust-keys.json"
+curl -fsS --max-time 30 "$API/v1/receipts/$RECEIPT/portable" -H "X-API-Key: $KEY" \
+  -o "$PROOF/receipt.json" || exit 1
+curl -fsS --max-time 30 "$API/.well-known/trust-keys.json" \
+  -o "$PROOF/trust-keys.json" || exit 1
+
+python3 -c '
+import json, sys
+from pathlib import Path
+from amw import key_set_from_document, verify_bundle
+directory, receipt, permit, wallet, digest = sys.argv[1:]
+bundle = json.loads((Path(directory) / "receipt.json").read_bytes())
+keys = json.loads((Path(directory) / "trust-keys.json").read_bytes())
+issuer = "https://api.thisisatest.tech"
+if keys.get("issuer") != issuer:
+    sys.exit("Unexpected key issuer. Check the saved files before retrying.")
+result = verify_bundle(bundle, key_set_from_document(keys), expected_issuer=issuer)
+expected = {"receipt_id": receipt, "permit_id": permit, "wallet_id": wallet,
+            "tool": "partner.echo", "outcome": "success", "request_hash": digest}
+if not result.ok or any(result.claims.get(k) != v for k, v in expected.items()):
+    sys.exit("Receipt did not verify for this call. Reconcile before retrying.")
+print("Verified signed receipt for this call:", receipt)
+' "$PROOF" "$RECEIPT" "$PERMIT" "$WALLET" "$REQUEST_HASH"
 )</code></pre>
           </div>
         </section>

@@ -322,7 +322,14 @@
           </article>
         </div>
         <div class="offline-steps">
-          <h3 id="verify-title">1. Prepare the files</h3>
+          <h3 id="your-receipt" tabindex="-1">Verify your own receipt</h3>
+          <p>Ran the <a href="/demo-key/#demo-next-title">demo commands</a>? Open the <code>amw-call</code> folder printed by that run. Keep its two JSON files together. The downloads on this page belong to the public example.</p>
+          <p>In the same Python environment, disconnect and run the following command from your folder. It reads the files locally. Compare the verified ID with the first receipt ID printed by your demo.</p>
+          <pre tabindex="0"><code>amw verify --bundle receipt.json \
+  --keys trust-keys.json \
+  --expect-issuer https://api.thisisatest.tech</code></pre>
+          <p>The demo gets keys from the <a href="https://api.agentmiddleware.dev/.well-known/trust-keys.json">hosted gateway</a>. For independent verification, confirm the signing key through a trusted channel. The issuer label alone cannot establish trust.</p>
+          <h3 id="verify-title">1. Prepare the public example</h3>
           <p>In an empty folder, use curl or save all four files together. Install the Python dependency while online. This takes Python 3.9 or later.</p>
           <pre tabindex="0"><code id="proof-download-command">curl -fsSLO https://www.agentmiddleware.dev/proof/receipt.json
 curl -fsSLO https://www.agentmiddleware.dev/proof/trust-keys.json

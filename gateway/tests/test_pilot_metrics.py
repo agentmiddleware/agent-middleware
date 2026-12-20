@@ -19,7 +19,8 @@ from tests import test_tool_diagnostics
 from tests.test_transparency import _deny
 from tests.test_trust_helpers import BOOTSTRAP_HEADERS, provision_agent_wallet
 
-pytestmark = pytest.mark.anyio
+# Keep asyncpg connections on the session loop that created the shared pool.
+pytestmark = pytest.mark.asyncio(loop_scope="session")
 tool_pilot = test_tool_diagnostics.pilot
 STATUS = "/v1/pilot/status"
 

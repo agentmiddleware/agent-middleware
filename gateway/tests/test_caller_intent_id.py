@@ -89,7 +89,7 @@ async def _permit(
     return resp.json()["permit_id"]
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio(loop_scope="session")
 async def test_same_intent_new_key_same_args_replays_without_second_dispatch(
     client, clean_database, monkeypatch
 ):
@@ -148,7 +148,7 @@ async def test_same_intent_new_key_same_args_replays_without_second_dispatch(
         get_service_registry().unregister_local(tool_name)
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio(loop_scope="session")
 async def test_same_intent_different_args_rejected(client, clean_database, monkeypatch):
     """Same intent_id + different args is refused with intent_id_reused."""
     monkeypatch.setattr(get_settings(), "MCP_UPSTREAM_DUPLICATE_GUARD", "off")
@@ -204,7 +204,7 @@ async def test_same_intent_different_args_rejected(client, clean_database, monke
         get_service_registry().unregister_local(tool_name)
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio(loop_scope="session")
 async def test_same_key_intent_id_change_refused_before_cross_key_bind(
     client, clean_database, monkeypatch
 ):
@@ -293,7 +293,7 @@ async def test_same_key_intent_id_change_refused_before_cross_key_bind(
         get_service_registry().unregister_local(tool_name)
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio(loop_scope="session")
 async def test_same_key_absent_to_present_intent_id_refused(
     client, clean_database, monkeypatch
 ):
@@ -362,7 +362,7 @@ async def test_same_key_absent_to_present_intent_id_refused(
         get_service_registry().unregister_local(tool_name)
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio(loop_scope="session")
 async def test_omitting_intent_id_preserves_cross_key_behavior(
     client, clean_database, monkeypatch
 ):
@@ -412,7 +412,7 @@ async def test_omitting_intent_id_preserves_cross_key_behavior(
         get_service_registry().unregister_local(tool_name)
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio(loop_scope="session")
 async def test_original_key_still_replays_with_intent_id(
     client, clean_database, monkeypatch
 ):
@@ -470,7 +470,7 @@ async def test_original_key_still_replays_with_intent_id(
         get_service_registry().unregister_local(tool_name)
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio(loop_scope="session")
 async def test_blank_intent_id_refused(client, clean_database):
     provisioned = await provision_agent_wallet(client)
     wallet_id = provisioned["agent_wallet_id"]
@@ -509,7 +509,7 @@ def standard_mcp_enabled(monkeypatch):
     get_settings.cache_clear()
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio(loop_scope="session")
 async def test_local_tool_rejects_intent_id(client, clean_database):
     """Local tools refuse intent_id rather than silently skipping enforcement."""
     provisioned = await provision_agent_wallet(client)
@@ -557,7 +557,7 @@ async def test_local_tool_rejects_intent_id(client, clean_database):
         get_service_registry().unregister_local(tool_name)
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio(loop_scope="session")
 async def test_standard_mcp_local_intent_keeps_reason_code(
     client, clean_database, standard_mcp_enabled
 ):
@@ -620,7 +620,7 @@ async def test_standard_mcp_local_intent_keeps_reason_code(
         get_service_registry().unregister_local(tool_name)
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio(loop_scope="session")
 async def test_same_intent_replays_after_permit_budget_exhausted(
     client, clean_database, monkeypatch
 ):
@@ -726,7 +726,7 @@ class _HangingUpstreamExecutor:
         )
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio(loop_scope="session")
 async def test_in_flight_intent_new_key_stays_retryable(
     client, clean_database, monkeypatch
 ):
@@ -790,7 +790,7 @@ async def test_in_flight_intent_new_key_stays_retryable(
         get_service_registry().unregister_local(tool_name)
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio(loop_scope="session")
 async def test_rest_blank_intent_id_is_client_error(client, clean_database):
     """REST invoke maps invalid intent_id to 400, not an internal failure."""
     provisioned = await provision_agent_wallet(client)
@@ -827,7 +827,7 @@ async def test_rest_blank_intent_id_is_client_error(client, clean_database):
         get_service_registry().unregister_local(tool_name)
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio(loop_scope="session")
 async def test_rest_invoke_forwards_intent_id(client, clean_database, monkeypatch):
     """HTTP invoke builds mcp_payload with intent_id and enforces the binding."""
     monkeypatch.setattr(get_settings(), "MCP_UPSTREAM_DUPLICATE_GUARD", "off")
@@ -887,7 +887,7 @@ async def test_rest_invoke_forwards_intent_id(client, clean_database, monkeypatc
         get_service_registry().unregister_local(tool_name)
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio(loop_scope="session")
 async def test_cross_key_intent_replay_checks_governed_access(
     client, clean_database, monkeypatch
 ):
@@ -950,7 +950,7 @@ async def test_cross_key_intent_replay_checks_governed_access(
         get_service_registry().unregister_local(tool_name)
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio(loop_scope="session")
 async def test_key_bound_permit_wrong_api_key_cannot_read_intent_receipt(
     client, clean_database, monkeypatch
 ):
@@ -1024,7 +1024,7 @@ async def test_key_bound_permit_wrong_api_key_cannot_read_intent_receipt(
         get_service_registry().unregister_local(tool_name)
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio(loop_scope="session")
 async def test_adopted_intent_same_key_retry_replays(
     client, clean_database, monkeypatch
 ):
@@ -1098,7 +1098,7 @@ async def test_adopted_intent_same_key_retry_replays(
         get_service_registry().unregister_local(tool_name)
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio(loop_scope="session")
 async def test_intent_id_denial_same_key_retry_replays(
     client, clean_database, monkeypatch
 ):

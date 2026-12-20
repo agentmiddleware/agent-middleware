@@ -51,13 +51,26 @@ One approval is created per `(wallet, permit, tool, idempotency_key)` — kept
 in the `human_approvals` table — so retries re-check the existing approval
 instead of paging a human again.
 
+For invokes and permit requests, a Sentinel decision must identify the stored
+action in `action_id` or `id`. If both appear they must agree. IDs may contain
+1 to 64 ASCII letters, digits, underscores or hyphens. Optional `reason` and
+`decided_by` fields must be text or null. Reviewer IDs may contain up to 128
+characters.
+
+Missing or mismatched IDs, duplicate JSON fields, conflicting decisions
+and invalid reviewer metadata leave the approval pending. A poll returns
+the retryable `human_approval_unavailable` outcome. If the optional first
+wait fails after creation, the gateway keeps the original action and returns
+`human_approval_pending`. Retry with the same key in either case.
+
 ## Expiry is enforced here, not in Sentinel
 
 Sentinel's `timeout_seconds` only expires its magic-link tokens; a timed-out
 approval stays `"pending"` in its API forever. The middleware stamps
 `expires_at = requested_at + SENTINEL_APPROVAL_TIMEOUT_SECONDS` on each
-approval and checks it **before** polling Sentinel, so a decision that
-arrives after the window is not honored.
+approval. It checks expiry before polling Sentinel and again when consuming
+the decision. An approval that expires while waiting on a database row lock
+cannot authorize the call, even if the reviewer approved it earlier.
 
 ## Configuration
 

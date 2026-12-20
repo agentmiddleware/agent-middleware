@@ -252,6 +252,7 @@ async def test_pending_then_approved_mints_the_requested_terms(
     assert len(sentinel.created) == 1
     paged = sentinel.created[0]["arguments"]
     assert paged["allowed_tools"] == TOOLS
+    assert paged["subject_key_id"] == agent["key_id"]
     assert paged["max_credits"] == "20"
     assert paged["justification"] == JUSTIFICATION
 
@@ -288,6 +289,113 @@ async def test_pending_then_approved_mints_the_requested_terms(
     )
     assert fetched.status_code == 200
     assert fetched.json()["permit_id"] == permit["permit_id"]
+
+
+@pytest.mark.asyncio
+async def test_permit_request_replay_cannot_change_the_subject_key(
+    client, clean_database, monkeypatch, sentinel
+):
+    _sentinel_env(monkeypatch, simulated=False)
+    agent = await provision_agent_wallet(client)
+    first = await _request(client, agent)
+    assert first.status_code == 202
+    other = await client.post(
+        "/v1/api-keys",
+        json={"wallet_id": agent["agent_wallet_id"]},
+        headers=BOOTSTRAP_HEADERS,
+    )
+    assert other.status_code == 201
+    replacement = {**agent, "agent_headers": {"X-API-Key": other.json()["api_key"]}}
+    sentinel.status = "approved"
+    changed = await _request(client, replacement)
+    assert changed.status_code == 409
+    assert (await _load(first.json()["request_id"])).status == "pending"
+    same = await _request(client, agent)
+    assert same.json()["permit"]["subject_key_id"] == agent["key_id"]
+    assert len(sentinel.created) == 1
+
+
+@pytest.mark.asyncio
+async def test_permit_request_cannot_drop_the_approved_subject_key_at_mint(
+    client, clean_database, monkeypatch, sentinel
+):
+    _sentinel_env(monkeypatch, simulated=False)
+    agent = await provision_agent_wallet(client)
+    request_id = (await _request(client, agent)).json()["request_id"]
+    async with get_session_factory()() as session:
+        row = await session.get(PermitRequestModel, request_id)
+        assert row.subject_key_id == agent["key_id"]
+        row.subject_key_id = None
+        await session.commit()
+    sentinel.status = "approved"
+    result = await client.get(
+        f"/v1/permit-requests/{request_id}", headers=agent["agent_headers"]
+    )
+    assert result.json()["status"] == "failed"
+    assert result.json()["reason"] == "permit_request_terms_integrity_violation"
+    assert result.json()["permit_id"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "state", ["pending", "unpaged", "missing-key", "minting", "minted", "adopt"]
+)
+async def test_legacy_request_can_recover_but_never_issue_new_authority(
+    client, clean_database, monkeypatch, sentinel, state
+):
+    """Simulate the persisted format of a request created before key binding."""
+    _sentinel_env(monkeypatch, simulated=False)
+    agent = await provision_agent_wallet(client)
+    request_id = (await _request(client, agent)).json()["request_id"]
+    sentinel.status = "approved"
+    if state in {"minted", "adopt"}:
+        assert (await _request(client, agent)).json()["status"] == "approved"
+    async with get_session_factory()() as session:
+        row = await session.get(PermitRequestModel, request_id)
+        row.request_id = f"preq-{uuid.uuid4().hex[:16]}"
+        legacy_id, reserved_id = row.request_id, row.reserved_permit_id
+        if state == "missing-key":
+            row.subject_key_id = None
+        if state == "unpaged":
+            row.sentinel_action_id = None
+            row.requested_at -= timedelta(minutes=20)
+        if state in {"minting", "adopt"}:
+            row.status = "minting"
+            row.permit_id = None
+            row.mint_started_at = row.requested_at - timedelta(minutes=20)
+        row.request_hash = row.original_request_hash = (
+            permit_requests_module.permit_request_hash(
+                issuer_wallet_id=row.issuer_wallet_id,
+                subject_wallet_id=row.subject_wallet_id,
+                allowed_tools=json.loads(row.allowed_tools_json),
+                scopes=json.loads(row.scopes_json),
+                max_credits=row.max_credits,
+                permit_expires_at=row.permit_expires_at,
+                requires_human_approval=row.requires_human_approval,
+                justification=row.justification,
+            )
+        )
+        await session.commit()
+    if state == "missing-key":
+        retry = await client.get(
+            f"/v1/permit-requests/{legacy_id}", headers=agent["agent_headers"]
+        )
+    else:
+        retry = await _request(client, agent)
+    assert len(sentinel.created) == 1
+    if state in {"minted", "adopt"}:
+        assert retry.json()["permit_id"] == reserved_id
+        assert retry.json()["permit"]["subject_key_id"] == agent["key_id"]
+        return
+    assert retry.json()["status"] == "failed"
+    assert retry.json()["reason"] == "permit_request_reapproval_required"
+    assert sentinel.polls == 0
+    async with get_session_factory()() as session:
+        assert await session.get(PermitModel, reserved_id) is None
+    fresh = await _request(client, agent, idem="fresh-decision")
+    assert fresh.status_code == 202 and len(sentinel.created) == 2
+    approved = await _request(client, agent, idem="fresh-decision")
+    assert approved.json()["permit"]["subject_key_id"] == agent["key_id"]
 
 
 @pytest.mark.asyncio
@@ -712,6 +820,55 @@ async def test_sentinel_outage_on_poll_does_not_settle_the_request(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "unbound",
+    [
+        {"action_id": "act_other", "status": "approved"},
+        {"id": "act_other", "decision": "rejected"},
+        {"status": "approved"},
+        {"action_id": None, "status": "approved", "decided_by": "a" * 129},
+        {"action_id": None, "status": "approved", "reason": []},
+    ],
+    ids=[
+        "other-approval",
+        "other-rejection",
+        "missing-id",
+        "long-reviewer",
+        "bad-reason",
+    ],
+)
+async def test_permit_decision_must_identify_the_requested_action(
+    client, clean_database, monkeypatch, sentinel, unbound
+):
+    _sentinel_env(monkeypatch, simulated=False)
+    agent = await provision_agent_wallet(client)
+    request_id = (await _request(client, agent)).json()["request_id"]
+    url = f"/v1/permit-requests/{request_id}"
+
+    async def other_decision(action_id):
+        if "action_id" in unbound and unbound["action_id"] is None:
+            return {**unbound, "action_id": action_id}
+        return unbound
+
+    monkeypatch.setattr(sentinel, "get_approval", other_decision)
+    response = await client.get(url, headers=agent["agent_headers"])
+    assert response.status_code == 503
+    model = await _load(request_id)
+    assert model.status == "pending"
+    async with get_session_factory()() as session:
+        assert await session.get(PermitModel, model.reserved_permit_id) is None
+
+    async def matching_decision(action_id):
+        assert action_id == model.sentinel_action_id
+        return {"id": action_id, "decision": "approved"}
+
+    monkeypatch.setattr(sentinel, "get_approval", matching_decision)
+    recovered = await client.get(url, headers=agent["agent_headers"])
+    assert recovered.json()["permit_id"] == model.reserved_permit_id
+    assert len(sentinel.created) == 1
+
+
+@pytest.mark.asyncio
 async def test_issuer_may_request_only_from_a_funding_wallet(
     client, clean_database, monkeypatch, sentinel
 ):
@@ -772,6 +929,7 @@ async def test_approval_card_page_shows_the_reviewed_terms(
     for tool in TOOLS:
         assert tool in html
     assert agent["agent_wallet_id"] in html
+    assert agent["key_id"] in html
     assert sentinel.approval_url in html
     # Approver-supplied text is escaped, never rendered as markup.
     assert "&lt;b&gt;weekly&lt;/b&gt;" in html
@@ -1202,6 +1360,38 @@ async def test_new_client_key_needs_distinct_human_approval(
     assert still_pending.json()["status"] == "pending"
     async with get_session_factory()() as session:
         assert len((await session.execute(select(PermitModel))).scalars().all()) == 1
+
+
+@pytest.mark.asyncio
+async def test_lost_permit_response_cannot_transfer_approval_to_another_key(
+    client, clean_database, monkeypatch, fresh_service
+):
+    _sentinel_env(monkeypatch, simulated=False)
+    provider = IdempotentSentinel()
+    provider.lose_response_once = True
+    monkeypatch.setattr(fresh_service, "_sentinel", lambda: provider)
+    agent = await provision_agent_wallet(client)
+    lost = await _request(client, agent)
+    assert lost.status_code == 503
+    original_action = next(iter(provider.actions.values()))["action_id"]
+    provider.decisions[original_action] = "approved"
+
+    other = await client.post(
+        "/v1/api-keys",
+        json={"wallet_id": agent["agent_wallet_id"]},
+        headers=BOOTSTRAP_HEADERS,
+    )
+    assert other.status_code == 201
+    replacement = {**agent, "agent_headers": {"X-API-Key": other.json()["api_key"]}}
+    requested = await _request(client, replacement)
+    assert requested.status_code == 202
+    poll = await client.get(
+        f"/v1/permit-requests/{requested.json()['request_id']}",
+        headers=replacement["agent_headers"],
+    )
+    assert poll.status_code == 202
+    assert poll.json()["permit_id"] is None
+    assert len(provider.actions) == 2
 
 
 @pytest.mark.asyncio

@@ -13,6 +13,7 @@ serialized JSON contains that token is refused. A response whose
 ``Content-Encoding`` is anything other than identity is refused before the
 body is read. The byte cap counts raw bytes from the wire.
 
+Duplicate JSON fields and non-finite numbers invalidate the whole response.
 A 200 JSON object carries string ``invocation_id`` and ``status``
 (``completed``, ``not_found``, ``in_progress``, or ``unknown``). Optional
 ``tool`` and ``idempotency_key`` echoes are checked when present. The
@@ -29,6 +30,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -64,11 +66,14 @@ class FetchedStatus:
 
     ``content_encoding`` is the raw ``Content-Encoding`` value, lowercased and
     stripped. Anything other than identity means the body was not read.
+    A fetcher that caps the body must mark an oversized response even if
+    the retained prefix would be valid JSON under the lookup's own limit.
     """
 
     status_code: int
     body: bytes
     content_encoding: str = "identity"
+    over_limit: bool = False
 
 
 StatusFetcher = Callable[[str, Mapping[str, str], float], Awaitable[FetchedStatus]]
@@ -86,6 +91,21 @@ def _status_url(origin: str, status_path: str, invocation_id: str) -> str:
     quoted = quote(invocation_id, safe="")
     path = status_path.replace("{invocation_id}", quoted)
     return f"{origin}{path}"
+
+
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    # Last-value-wins parsing can flip an invocation ID or an isError flag.
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate_status_field")
+    return result
+
+
+def _finite_number(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non_finite_status_number")
+    return value
 
 
 def _value_contains_secret(value: object, secret: str) -> bool:
@@ -140,10 +160,8 @@ async def _read_limited(response: httpx.Response, limit: int) -> bytes:
     total = 0
     cap = limit + 1
     async for chunk in response.aiter_bytes():
-        if total >= cap:
-            break
         take = cap - total
-        if len(chunk) > take:
+        if len(chunk) >= take:
             chunks.append(chunk[:take])
             break
         chunks.append(chunk)
@@ -213,6 +231,7 @@ class HttpStatusFetcher:
                     status_code=response.status_code,
                     body=body,
                     content_encoding=normalized or "identity",
+                    over_limit=len(body) > self._max_response_bytes,
                 )
 
 
@@ -297,13 +316,18 @@ class ReferenceStatusLookup:
         if fetched.content_encoding.strip().lower() not in _IDENTITY_ENCODINGS:
             return None
         body = bytes(fetched.body)
-        if len(body) > self._max_response_bytes:
+        if fetched.over_limit is not False or len(body) > self._max_response_bytes:
             return None
         if fetched.status_code == 404:
             return UpstreamDispatchStatus(delivered=False)
         if fetched.status_code != 200:
             return None
-        payload = json.loads(body)
+        payload = json.loads(
+            body.decode("utf-8"),
+            object_pairs_hook=_unique_fields,
+            parse_constant=_finite_number,
+            parse_float=_finite_number,
+        )
         return _map_payload(query, payload, bearer_secret=self._bearer_secret())
 
 

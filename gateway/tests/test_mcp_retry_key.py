@@ -86,3 +86,20 @@ def test_no_effect_failure_detection():
     assert not is_no_effect_failure({**refunded, "receipt": {"outcome": "succeeded"}})
     assert not is_no_effect_failure("not json")
     assert not is_no_effect_failure(None)
+
+
+def test_refund_rollover_requires_gateway_evidence_of_non_dispatch():
+    for reason in ("upstream_pre_dispatch_failed", "failed_refunded"):
+        receipt = {"outcome": "failed_refunded", "reason_code": reason}
+        failure = {
+            "error": reason,
+            "receipt": receipt,
+            "upstream_result": {"error": "failed_refunded", "error_code": "x"},
+        }
+        assert is_no_effect_failure(failure)
+        for unsafe in ("upstream_returned_error", "delivery_uncertain", "unknown", []):
+            assert not is_no_effect_failure({**failure, "error": unsafe})
+            assert not is_no_effect_failure(
+                {**failure, "receipt": {**receipt, "reason_code": unsafe}}
+            )
+        assert not is_no_effect_failure({**failure, "error": None})

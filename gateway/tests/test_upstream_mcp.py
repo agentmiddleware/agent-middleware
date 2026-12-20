@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import ipaddress
 from collections.abc import AsyncIterator, Sequence
@@ -13,11 +14,13 @@ import json
 import logging
 import ssl
 from typing import Any
+import uuid
 
 import httpx
 import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from mcp.server.fastmcp import Context, FastMCP
@@ -1027,6 +1030,83 @@ async def test_multi_tool_discovery_filters_allowlist_and_rejects_missing_name()
     with pytest.raises(UpstreamMcpConfigurationError) as exc_info:
         await missing.discover_tools()
     assert "absent upstream tool" in exc_info.value.detail
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("multi", [False, True])
+@pytest.mark.parametrize(
+    "fault",
+    ["wrong-id", "wrong-name", "wrong-origin", "same-key", "missing-field", None],
+)
+async def test_startup_matches_intent_policies_before_registering_any_tool(
+    monkeypatch, multi, fault
+) -> None:
+    names = ["partner.read", "partner.write"] if multi else ["partner.write"]
+    session = FakeSession(
+        tools=[Tool(name=name, inputSchema={"type": "object"}) for name in names]
+    )
+
+    @asynccontextmanager
+    async def fake_session(self, **_kwargs):
+        yield session
+
+    def public_key():
+        key = Ed25519PrivateKey.generate().public_key().public_bytes_raw()
+        return base64.urlsafe_b64encode(key).decode().rstrip("=")
+
+    monkeypatch.setattr(UpstreamMcpAdapter, "_session", fake_session)
+    registry = ServiceRegistry()
+    prefix = "partner.notes.write"
+    ids = {
+        name: prefix + "." + hashlib.sha256(name.encode()).hexdigest()
+        if multi
+        else prefix
+        for name in names
+    }
+    policy = {
+        **{
+            field: uuid.uuid4().hex
+            for field in (
+                "principal",
+                "authorizer",
+                "executor",
+                "audience",
+                "provider_target",
+                "kid",
+                "executor_kid",
+            )
+        },
+        "upstream_origin": "http://localhost:9000",
+        "upstream_tool_name": "partner.write",
+        "policy_hash": hashlib.sha256(uuid.uuid4().bytes).hexdigest(),
+        "public_key": public_key(),
+        "executor_public_key": public_key(),
+    }
+    policy_id = ids["partner.write"]
+    if fault == "wrong-id":
+        policy_id = prefix if multi else prefix + ".old"
+    elif fault == "wrong-name":
+        policy["upstream_tool_name"] = "partner.read"
+    elif fault == "wrong-origin":
+        policy["upstream_origin"] = "http://localhost:9001"
+    elif fault == "same-key":
+        policy["executor_public_key"] = policy["public_key"]
+    elif fault == "missing-field":
+        del policy["principal"]
+    settings = _settings(
+        MCP_UPSTREAM_MULTI_TOOL_ENABLED=multi,
+        MCP_UPSTREAM_TOOL_NAME="" if multi else "partner.write",
+        MCP_INTENT_POLICIES={policy_id: policy},
+    )
+    if fault:
+        with pytest.raises(UpstreamMcpConfigurationError) as exc:
+            await register_configured_upstream_mcp(settings=settings, registry=registry)
+        assert "MCP_INTENT_POLICIES" in exc.value.detail
+        assert all(registry.get_local(public_id) is None for public_id in ids.values())
+    else:
+        # Unrelated tools remain opt-in on a correctly configured multi-tool server.
+        await register_configured_upstream_mcp(settings=settings, registry=registry)
+        assert all(registry.get_local(public_id) for public_id in ids.values())
 
 
 @pytest.mark.anyio

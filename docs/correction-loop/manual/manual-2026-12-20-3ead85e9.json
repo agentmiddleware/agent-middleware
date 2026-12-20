@@ -1,0 +1,16 @@
+{
+  "agent": "codex",
+  "correction": "Bound session cleanup by the same deadline as discovery, test stalled session termination and preserve caller cancellation.",
+  "date": "2026-12-20",
+  "id": "manual-2026-12-20-3ead85e9",
+  "path": "gateway/app/services/upstream_mcp.py",
+  "pattern": null,
+  "pr": 607,
+  "repo": "agentmiddleware/agent-middleware",
+  "resolved": false,
+  "reviewer": "coderabbitai",
+  "severity": "blocking",
+  "source": "manual",
+  "url": "https://github.com/agentmiddleware/agent-middleware/pull/607",
+  "wrong": "Optional echo discovery could exceed its startup deadline while closing a session after a tools/list timeout."
+}

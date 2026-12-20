@@ -782,13 +782,49 @@ def fetch_pull_requests(repo: str) -> list[dict]:
         variables["after"] = after
 
 
+# In older PRs an unfinished output block can consume the rest of the
+# template, including an example's own closing fence. Treat section titles
+# from the template as boundaries only for this historical estimate.
+_TEMPLATE_BOUNDARY = re.compile(
+    r"^ {0,3}#{1,3}[ \t]+(?:Summary|Related issues|Area and license|Spec changes|"
+    r"Risk(?: and compatibility)?|(?:Contributor )?Checklist|Examples?)[ \t#]*$",
+    re.IGNORECASE,
+)
+
+
 def evidence_kind(body: str) -> str:
     section = checks.validation_section(body)
     if checks.evidence_blocks(section):
         return "evidence-block"
-    if any(in_fence for _, in_fence in checks.fenced(section)):
-        return "fenced-output"
-    return "prose" if len(HTML_COMMENT.sub("", section).strip()) >= 40 else "none"
+    # A missing closer can put the rest of the PR template inside the fence.
+    # Count output only after a nonempty block has closed.
+    prose: list[str] = []
+    has_output = False
+    saw_heading = False
+    for line, part, _ in checks.markdown_parts(section):
+        if part == "text":
+            prose.append(line)
+        elif part == "open":
+            has_output = False
+            saw_heading = False
+        elif part == "content" and line.strip():
+            if _TEMPLATE_BOUNDARY.fullmatch(line.rstrip("\r\n")):
+                break
+            # A new labelled example following a custom heading is also
+            # ambiguous. A plain hash-prefixed line in a log is still output.
+            if re.match(r"^ {0,3}#{1,3}[ \t]+\S", line):
+                saw_heading = True
+            if (
+                saw_heading
+                and (marker := checks.FENCE_LINE.match(line))
+                and marker.group(2).strip()
+            ):
+                break
+            has_output = True
+        elif part == "close" and has_output:
+            return "fenced-output"
+    visible = HTML_COMMENT.sub("", "".join(prose)).strip()
+    return "prose" if len(visible) >= 40 else "none"
 
 
 def checks_at_head(pr: dict) -> dict[str, str]:

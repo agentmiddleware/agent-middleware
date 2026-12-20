@@ -81,25 +81,73 @@ def test_postgres_trust_regressions_run_in_proofs():
     assert "proof-logs-accounting" in workflow
 
 
-def test_trust_release_gate_is_separate_from_required_ci_result():
-    """Keep the release gate visible without blocking unrelated changes.
+def test_unsigned_refund_suites_run_together_on_postgres():
+    """Both suites must share the migrated database and pooled connection loop."""
+    import yaml
 
-    The script's first step is ``make check-railway-iac``; an undefined target
-    aborts the gate before coverage and OpenAPI parity run.
-    """
-    workflow = CI_WORKFLOW.read_text()
-    assert "\n  trust_release_gate:\n" in workflow
-    assert "name: Trust release gate (non-required)" in workflow
-    assert "scripts/trust_release_gate.sh" in workflow
-    assert 'UV_PYTHON: "3.12"' in workflow
-    assert 'ACP_CHECKOUT_MEDIAN_BUDGET_S: "0.045"' in workflow
+    steps = yaml.safe_load(CI_WORKFLOW.read_text())["jobs"]["postgres-proofs"]["steps"]
+    (proof,) = [
+        step
+        for step in steps
+        if "tests/test_refund_reconciliation_unsigned.py" in step.get("run", "")
+    ]
+    assert proof["env"]["DATABASE_URL"].startswith("postgresql+asyncpg://")
+    command = proof["run"]
+    assert "tests/test_unsigned_pending_refund_followups.py" in command
+    assert "asyncio_default_fixture_loop_scope=session" in command
+    assert "asyncio_default_test_loop_scope=session" in command
+    assert "proof-logs-refunds.txt" in command
+    (gate,) = [
+        step["run"] for step in steps if "proof_log_gate.py" in step.get("run", "")
+    ]
+    assert "refunds" in gate
+
+
+def test_trust_release_gate_contributes_to_required_ci_result():
+    """Trust checks block CI when they run and fail, with path skips preserved."""
+    import json
+    import subprocess
+
+    import yaml
+
+    jobs = yaml.safe_load(CI_WORKFLOW.read_text())["jobs"]
+    gate = jobs["trust_release_gate"]
+    assert gate["name"] == "Trust release gate"
+    assert "needs.detect.outputs.gateway == 'true'" in gate["if"]
+    assert "needs.detect.outputs.shared == 'true'" in gate["if"]
+
+    release, latency = [step for step in gate["steps"] if "run" in step]
+    assert release["run"] == "scripts/trust_release_gate.sh"
+    assert release["env"]["UV_PYTHON"] == "3.12"
+    assert latency["env"]["ACP_CHECKOUT_MEDIAN_BUDGET_S"] == "0.045"
     assert (
         "tests/test_acp_bridge.py::test_acp_checkout_end_to_end_latency_budget"
-        in workflow
+        in latency["run"]
     )
-    result_block = workflow.split("name: CI result", 1)[1].split("steps:", 1)[0]
-    assert "trust_release_gate" not in result_block
-    assert "gateway-image-smoke" in result_block
+
+    aggregate = jobs["ci-result"]
+    assert "trust_release_gate" in aggregate["needs"]
+    assert "gateway-image-smoke" in aggregate["needs"]
+    (step,) = aggregate["steps"]
+    assert step["env"]["RESULTS"] == "${{ toJSON(needs.*.result) }}"
+    for result, expected in (
+        ("success", 0),
+        ("skipped", 0),
+        ("failure", 1),
+        ("cancelled", 1),
+    ):
+        completed = subprocess.run(
+            ["bash", "-c", step["run"]],
+            env={
+                **os.environ,
+                "RESULTS": json.dumps(
+                    {"lint": "success", "trust_release_gate": result}
+                ),
+            },
+            capture_output=True,
+            check=False,
+        )
+        assert completed.returncode == expected, completed.stderr
 
     makefile = (ROOT / "gateway" / "Makefile").read_text()
     assert "\ncheck-railway-iac:" in makefile

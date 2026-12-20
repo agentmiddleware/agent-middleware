@@ -1726,6 +1726,49 @@ class MetricsTests(unittest.TestCase):
         )
         self.assertEqual(corrections.evidence_kind(inline), "prose")
 
+    def test_empty_or_unclosed_fences_do_not_count_as_output(self) -> None:
+        for block in (
+            "``` text\n \t\n```",
+            "~~~\r\n~~~\r\n```sh\r\n```",
+            "```\n\n## Risk and compatibility\n\nNone.\n## Contributor checklist\n- [ ] Tested",
+            "~~~~\nlog\n~~~",
+        ):
+            body = f"## Validation\n\n{block}\n"
+            self.assertEqual(corrections.evidence_kind(body), "none", block)
+
+    def test_later_template_fence_cannot_complete_missing_output(self) -> None:
+        for fence in ("```", "~~~~"):
+            for partial in ("", "Running the suite...\n"):
+                for title in (
+                    "Risk and compatibility",
+                    "Contributor checklist",
+                    "Examples",
+                    "Deployment notes",
+                ):
+                    body = (
+                        f"## Validation\n{fence}text\n{partial}\n## {title}\n"
+                        f"Example from the template\n{fence}sh\nmake test\n{fence}\n"
+                    )
+                    self.assertEqual(corrections.evidence_kind(body), "none", body)
+        prose = "Ran the complete suite locally and verified the binary.\n"
+        self.assertEqual(
+            corrections.evidence_kind(
+                body.replace("## Validation\n", "## Validation\n" + prose)
+            ),
+            "prose",
+        )
+
+    def test_template_boundary_does_not_hide_output_already_closed(self) -> None:
+        body = "## Validation\n```\n22 passed\n```\n\n## Risk and compatibility\n"
+        self.assertEqual(corrections.evidence_kind(body), "fenced-output")
+
+    def test_empty_fences_leave_other_evidence_intact(self) -> None:
+        body = "## Validation\n\n``` text\n\n```\n"
+        prose = "I ran the unit tests and checked the output manually.\n"
+        self.assertEqual(corrections.evidence_kind(body + prose), "prose")
+        output = "### Commands\n~~~text\n## Log heading\n~~~~\n"
+        self.assertEqual(corrections.evidence_kind(body + output), "fenced-output")
+
     def test_a_path_with_a_line_separator_stays_one_record(self) -> None:
         with TemporaryDirectory() as temp:
             folder = Path(temp)

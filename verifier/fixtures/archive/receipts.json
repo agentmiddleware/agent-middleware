@@ -1,0 +1,446 @@
+{
+  "_comment": "Receipt verification vectors. Each case is checked against keys.json unless it carries its own 'keys'. 'expect' is the verifier status.",
+  "cases": [
+    {
+      "name": "denial_constraints.valid",
+      "bundle": {
+        "receipt_id": "rcpt_golden_0002",
+        "kid": "sk_golden_0001",
+        "alg": "Ed25519",
+        "signing_input": "{\"alg\":\"Ed25519\",\"audit_event_id\":\"aud_golden_0001\",\"constraints_evaluated\":{\"allowed_tools\":[\"golden-path-echo\"],\"max_credits\":\"2.5\"},\"created_at\":\"2026-09-14T17:00:00+00:00\",\"credits_authorized\":\"2.5\",\"credits_charged\":\"0\",\"dispatch_attempt_id\":\"disp_golden_0001\",\"idempotency_record_id\":\"idem_golden_0001\",\"key_id\":\"key_golden_0001\",\"kid\":\"sk_golden_0001\",\"ledger_entry_id\":null,\"outcome\":\"denied\",\"payload_hash\":\"4382f442c7150186cf873074c391738ea3af7313abebb7c0fcdb4dddff5ec6f1\",\"permit_id\":\"pmt_golden_0001\",\"reason_code\":\"permit_budget_exceeded\",\"receipt_id\":\"rcpt_golden_0002\",\"request_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"response_hash\":null,\"tool\":\"golden-path-echo\",\"wallet_id\":\"agt-golden-0001\"}",
+        "signature": "Ipxrv7VcxEJoEL5gLBLu0m43tsJehcXPATB6vLgfK/dczRPznce3vp3by7Ndzsptqqnkmsor3XzWKUvmhvwODA=="
+      },
+      "expect": "verified"
+    },
+    {
+      "name": "denial_constraints.bad_signature",
+      "bundle": {
+        "receipt_id": "rcpt_golden_0002",
+        "kid": "sk_golden_0001",
+        "alg": "Ed25519",
+        "signing_input": "{\"alg\":\"Ed25519\",\"audit_event_id\":\"aud_golden_0001\",\"constraints_evaluated\":{\"allowed_tools\":[\"golden-path-echo\"],\"max_credits\":\"2.5\"},\"created_at\":\"2026-09-14T17:00:00+00:00\",\"credits_authorized\":\"2.5\",\"credits_charged\":\"0\",\"dispatch_attempt_id\":\"disp_golden_0001\",\"idempotency_record_id\":\"idem_golden_0001\",\"key_id\":\"key_golden_0001\",\"kid\":\"sk_golden_0001\",\"ledger_entry_id\":null,\"outcome\":\"denied\",\"payload_hash\":\"4382f442c7150186cf873074c391738ea3af7313abebb7c0fcdb4dddff5ec6f1\",\"permit_id\":\"pmt_golden_0001\",\"reason_code\":\"permit_budget_exceeded\",\"receipt_id\":\"rcpt_golden_0002\",\"request_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"response_hash\":null,\"tool\":\"golden-path-echo\",\"wallet_id\":\"agt-golden-0001\"}",
+        "signature": "I5xrv7VcxEJoEL5gLBLu0m43tsJehcXPATB6vLgfK/dczRPznce3vp3by7Ndzsptqqnkmsor3XzWKUvmhvwODA=="
+      },
+      "expect": "invalid"
+    },
+    {
+      "name": "denial_constraints.tampered_payload",
+      "bundle": {
+        "receipt_id": "rcpt_golden_0002",
+        "kid": "sk_golden_0001",
+        "alg": "Ed25519",
+        "signing_input": "{\"alg\":\"Ed25519\",\"audit_event_id\":\"aud_golden_0001\",\"constraints_evaluated\":{\"allowed_tools\":[\"golden-path-echo\"],\"max_credits\":\"2.5\"},\"created_at\":\"2026-09-14T17:00:00+00:00\",\"credits_authorized\":\"2.5\",\"credits_charged\":\"0\",\"dispatch_attempt_id\":\"disp_golden_0001\",\"idempotency_record_id\":\"idem_golden_0001\",\"key_id\":\"key_golden_0001\",\"kid\":\"sk_golden_0001\",\"ledger_entry_id\":null,\"outcome\":\"xdenied\",\"payload_hash\":\"4382f442c7150186cf873074c391738ea3af7313abebb7c0fcdb4dddff5ec6f1\",\"permit_id\":\"pmt_golden_0001\",\"reason_code\":\"permit_budget_exceeded\",\"receipt_id\":\"rcpt_golden_0002\",\"request_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"response_hash\":null,\"tool\":\"golden-path-echo\",\"wallet_id\":\"agt-golden-0001\"}",
+        "signature": "Ipxrv7VcxEJoEL5gLBLu0m43tsJehcXPATB6vLgfK/dczRPznce3vp3by7Ndzsptqqnkmsor3XzWKUvmhvwODA=="
+      },
+      "expect": "invalid"
+    },
+    {
+      "name": "denial_constraints.envelope_receipt_id_mismatch",
+      "bundle": {
+        "receipt_id": "rcpt_not_the_signed_one",
+        "kid": "sk_golden_0001",
+        "alg": "Ed25519",
+        "signing_input": "{\"alg\":\"Ed25519\",\"audit_event_id\":\"aud_golden_0001\",\"constraints_evaluated\":{\"allowed_tools\":[\"golden-path-echo\"],\"max_credits\":\"2.5\"},\"created_at\":\"2026-09-14T17:00:00+00:00\",\"credits_authorized\":\"2.5\",\"credits_charged\":\"0\",\"dispatch_attempt_id\":\"disp_golden_0001\",\"idempotency_record_id\":\"idem_golden_0001\",\"key_id\":\"key_golden_0001\",\"kid\":\"sk_golden_0001\",\"ledger_entry_id\":null,\"outcome\":\"denied\",\"payload_hash\":\"4382f442c7150186cf873074c391738ea3af7313abebb7c0fcdb4dddff5ec6f1\",\"permit_id\":\"pmt_golden_0001\",\"reason_code\":\"permit_budget_exceeded\",\"receipt_id\":\"rcpt_golden_0002\",\"request_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"response_hash\":null,\"tool\":\"golden-path-echo\",\"wallet_id\":\"agt-golden-0001\"}",
+        "signature": "Ipxrv7VcxEJoEL5gLBLu0m43tsJehcXPATB6vLgfK/dczRPznce3vp3by7Ndzsptqqnkmsor3XzWKUvmhvwODA=="
+      },
+      "expect": "mismatch"
+    },
+    {
+      "name": "denial_constraints.unknown_key",
+      "bundle": {
+        "receipt_id": "rcpt_golden_0002",
+        "kid": "sk_golden_0001",
+        "alg": "Ed25519",
+        "signing_input": "{\"alg\":\"Ed25519\",\"audit_event_id\":\"aud_golden_0001\",\"constraints_evaluated\":{\"allowed_tools\":[\"golden-path-echo\"],\"max_credits\":\"2.5\"},\"created_at\":\"2026-09-14T17:00:00+00:00\",\"credits_authorized\":\"2.5\",\"credits_charged\":\"0\",\"dispatch_attempt_id\":\"disp_golden_0001\",\"idempotency_record_id\":\"idem_golden_0001\",\"key_id\":\"key_golden_0001\",\"kid\":\"sk_golden_0001\",\"ledger_entry_id\":null,\"outcome\":\"denied\",\"payload_hash\":\"4382f442c7150186cf873074c391738ea3af7313abebb7c0fcdb4dddff5ec6f1\",\"permit_id\":\"pmt_golden_0001\",\"reason_code\":\"permit_budget_exceeded\",\"receipt_id\":\"rcpt_golden_0002\",\"request_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"response_hash\":null,\"tool\":\"golden-path-echo\",\"wallet_id\":\"agt-golden-0001\"}",
+        "signature": "Ipxrv7VcxEJoEL5gLBLu0m43tsJehcXPATB6vLgfK/dczRPznce3vp3by7Ndzsptqqnkmsor3XzWKUvmhvwODA=="
+      },
+      "keys": {
+        "keys": []
+      },
+      "expect": "unknown_key"
+    },
+    {
+      "name": "success_action_v1.valid",
+      "bundle": {
+        "receipt_id": "rcpt_golden_0001",
+        "kid": "sk_golden_0001",
+        "alg": "Ed25519",
+        "signing_input": "{\"action_contract_version\":1,\"action_payload_hash\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"action_public_tool_id\":\"golden-path-echo\",\"action_schema_id\":\"fixture-payment\",\"action_schema_version\":\"1\",\"action_upstream_binding_hash\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"alg\":\"Ed25519\",\"audit_event_id\":\"aud_golden_0001\",\"created_at\":\"2026-09-14T17:00:00+00:00\",\"credits_authorized\":\"2.5\",\"credits_charged\":\"2.5\",\"dispatch_attempt_id\":\"disp_golden_0001\",\"idempotency_record_id\":\"idem_golden_0001\",\"key_id\":\"key_golden_0001\",\"kid\":\"sk_golden_0001\",\"ledger_entry_id\":\"led_golden_0001\",\"outcome\":\"success\",\"payload_hash\":\"111bcc38dabf3f209a370dd5aa4f846329764c1174386e004837ffe19047f60a\",\"permit_id\":\"pmt_golden_0001\",\"receipt_id\":\"rcpt_golden_0001\",\"request_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"response_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"tool\":\"golden-path-echo\",\"wallet_id\":\"agt-golden-0001\"}",
+        "signature": "r7GYFvu4Yw/1bH6P13KyM3sCGaRoAxGPbi90aNNvutc5Ebe2+I8vdZ5xa6k1NuJbHntZAC1aq5Us8x2+IoF7Bw=="
+      },
+      "expect": "verified"
+    },
+    {
+      "name": "success_action_v1.bad_signature",
+      "bundle": {
+        "receipt_id": "rcpt_golden_0001",
+        "kid": "sk_golden_0001",
+        "alg": "Ed25519",
+        "signing_input": "{\"action_contract_version\":1,\"action_payload_hash\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"action_public_tool_id\":\"golden-path-echo\",\"action_schema_id\":\"fixture-payment\",\"action_schema_version\":\"1\",\"action_upstream_binding_hash\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"alg\":\"Ed25519\",\"audit_event_id\":\"aud_golden_0001\",\"created_at\":\"2026-09-14T17:00:00+00:00\",\"credits_authorized\":\"2.5\",\"credits_charged\":\"2.5\",\"dispatch_attempt_id\":\"disp_golden_0001\",\"idempotency_record_id\":\"idem_golden_0001\",\"key_id\":\"key_golden_0001\",\"kid\":\"sk_golden_0001\",\"ledger_entry_id\":\"led_golden_0001\",\"outcome\":\"success\",\"payload_hash\":\"111bcc38dabf3f209a370dd5aa4f846329764c1174386e004837ffe19047f60a\",\"permit_id\":\"pmt_golden_0001\",\"receipt_id\":\"rcpt_golden_0001\",\"request_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"response_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"tool\":\"golden-path-echo\",\"wallet_id\":\"agt-golden-0001\"}",
+        "signature": "rrGYFvu4Yw/1bH6P13KyM3sCGaRoAxGPbi90aNNvutc5Ebe2+I8vdZ5xa6k1NuJbHntZAC1aq5Us8x2+IoF7Bw=="
+      },
+      "expect": "invalid"
+    },
+    {
+      "name": "success_action_v1.tampered_payload",
+      "bundle": {
+        "receipt_id": "rcpt_golden_0001",
+        "kid": "sk_golden_0001",
+        "alg": "Ed25519",
+        "signing_input": "{\"action_contract_version\":1,\"action_payload_hash\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"action_public_tool_id\":\"golden-path-echo\",\"action_schema_id\":\"fixture-payment\",\"action_schema_version\":\"1\",\"action_upstream_binding_hash\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"alg\":\"Ed25519\",\"audit_event_id\":\"aud_golden_0001\",\"created_at\":\"2026-09-14T17:00:00+00:00\",\"credits_authorized\":\"2.5\",\"credits_charged\":\"2.5\",\"dispatch_attempt_id\":\"disp_golden_0001\",\"idempotency_record_id\":\"idem_golden_0001\",\"key_id\":\"key_golden_0001\",\"kid\":\"sk_golden_0001\",\"ledger_entry_id\":\"led_golden_0001\",\"outcome\":\"xsuccess\",\"payload_hash\":\"111bcc38dabf3f209a370dd5aa4f846329764c1174386e004837ffe19047f60a\",\"permit_id\":\"pmt_golden_0001\",\"receipt_id\":\"rcpt_golden_0001\",\"request_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"response_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"tool\":\"golden-path-echo\",\"wallet_id\":\"agt-golden-0001\"}",
+        "signature": "r7GYFvu4Yw/1bH6P13KyM3sCGaRoAxGPbi90aNNvutc5Ebe2+I8vdZ5xa6k1NuJbHntZAC1aq5Us8x2+IoF7Bw=="
+      },
+      "expect": "invalid"
+    },
+    {
+      "name": "success_action_v1.envelope_receipt_id_mismatch",
+      "bundle": {
+        "receipt_id": "rcpt_not_the_signed_one",
+        "kid": "sk_golden_0001",
+        "alg": "Ed25519",
+        "signing_input": "{\"action_contract_version\":1,\"action_payload_hash\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"action_public_tool_id\":\"golden-path-echo\",\"action_schema_id\":\"fixture-payment\",\"action_schema_version\":\"1\",\"action_upstream_binding_hash\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"alg\":\"Ed25519\",\"audit_event_id\":\"aud_golden_0001\",\"created_at\":\"2026-09-14T17:00:00+00:00\",\"credits_authorized\":\"2.5\",\"credits_charged\":\"2.5\",\"dispatch_attempt_id\":\"disp_golden_0001\",\"idempotency_record_id\":\"idem_golden_0001\",\"key_id\":\"key_golden_0001\",\"kid\":\"sk_golden_0001\",\"ledger_entry_id\":\"led_golden_0001\",\"outcome\":\"success\",\"payload_hash\":\"111bcc38dabf3f209a370dd5aa4f846329764c1174386e004837ffe19047f60a\",\"permit_id\":\"pmt_golden_0001\",\"receipt_id\":\"rcpt_golden_0001\",\"request_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"response_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"tool\":\"golden-path-echo\",\"wallet_id\":\"agt-golden-0001\"}",
+        "signature": "r7GYFvu4Yw/1bH6P13KyM3sCGaRoAxGPbi90aNNvutc5Ebe2+I8vdZ5xa6k1NuJbHntZAC1aq5Us8x2+IoF7Bw=="
+      },
+      "expect": "mismatch"
+    },
+    {
+      "name": "success_action_v1.unknown_key",
+      "bundle": {
+        "receipt_id": "rcpt_golden_0001",
+        "kid": "sk_golden_0001",
+        "alg": "Ed25519",
+        "signing_input": "{\"action_contract_version\":1,\"action_payload_hash\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"action_public_tool_id\":\"golden-path-echo\",\"action_schema_id\":\"fixture-payment\",\"action_schema_version\":\"1\",\"action_upstream_binding_hash\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"alg\":\"Ed25519\",\"audit_event_id\":\"aud_golden_0001\",\"created_at\":\"2026-09-14T17:00:00+00:00\",\"credits_authorized\":\"2.5\",\"credits_charged\":\"2.5\",\"dispatch_attempt_id\":\"disp_golden_0001\",\"idempotency_record_id\":\"idem_golden_0001\",\"key_id\":\"key_golden_0001\",\"kid\":\"sk_golden_0001\",\"ledger_entry_id\":\"led_golden_0001\",\"outcome\":\"success\",\"payload_hash\":\"111bcc38dabf3f209a370dd5aa4f846329764c1174386e004837ffe19047f60a\",\"permit_id\":\"pmt_golden_0001\",\"receipt_id\":\"rcpt_golden_0001\",\"request_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"response_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"tool\":\"golden-path-echo\",\"wallet_id\":\"agt-golden-0001\"}",
+        "signature": "r7GYFvu4Yw/1bH6P13KyM3sCGaRoAxGPbi90aNNvutc5Ebe2+I8vdZ5xa6k1NuJbHntZAC1aq5Us8x2+IoF7Bw=="
+      },
+      "keys": {
+        "keys": []
+      },
+      "expect": "unknown_key"
+    },
+    {
+      "name": "success_approval.valid",
+      "bundle": {
+        "receipt_id": "rcpt_golden_0003",
+        "kid": "sk_golden_0001",
+        "alg": "Ed25519",
+        "signing_input": "{\"alg\":\"Ed25519\",\"approval_id\":\"apr_golden_0001\",\"audit_event_id\":\"aud_golden_0001\",\"created_at\":\"2026-09-14T17:00:00+00:00\",\"credits_authorized\":\"2.5\",\"credits_charged\":\"2.5\",\"dispatch_attempt_id\":\"disp_golden_0001\",\"idempotency_record_id\":\"idem_golden_0001\",\"key_id\":\"key_golden_0001\",\"kid\":\"sk_golden_0001\",\"ledger_entry_id\":\"led_golden_0001\",\"outcome\":\"success\",\"payload_hash\":\"140da326607a5ac86da62d2d2c53c513e337e26ec2638b810c34f57d5ab4a664\",\"permit_id\":\"pmt_golden_0001\",\"receipt_id\":\"rcpt_golden_0003\",\"request_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"response_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"tool\":\"golden-path-echo\",\"wallet_id\":\"agt-golden-0001\"}",
+        "signature": "GbbSo8thFuy+PuUQDPw3GkPR0j5ebx5lgSto6CRz4YrD8KA/RwHMyo+88n5fo4M8BepW8aHVohGL04bBkrzRCQ=="
+      },
+      "expect": "verified"
+    },
+    {
+      "name": "success_approval.bad_signature",
+      "bundle": {
+        "receipt_id": "rcpt_golden_0003",
+        "kid": "sk_golden_0001",
+        "alg": "Ed25519",
+        "signing_input": "{\"alg\":\"Ed25519\",\"approval_id\":\"apr_golden_0001\",\"audit_event_id\":\"aud_golden_0001\",\"created_at\":\"2026-09-14T17:00:00+00:00\",\"credits_authorized\":\"2.5\",\"credits_charged\":\"2.5\",\"dispatch_attempt_id\":\"disp_golden_0001\",\"idempotency_record_id\":\"idem_golden_0001\",\"key_id\":\"key_golden_0001\",\"kid\":\"sk_golden_0001\",\"ledger_entry_id\":\"led_golden_0001\",\"outcome\":\"success\",\"payload_hash\":\"140da326607a5ac86da62d2d2c53c513e337e26ec2638b810c34f57d5ab4a664\",\"permit_id\":\"pmt_golden_0001\",\"receipt_id\":\"rcpt_golden_0003\",\"request_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"response_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"tool\":\"golden-path-echo\",\"wallet_id\":\"agt-golden-0001\"}",
+        "signature": "GLbSo8thFuy+PuUQDPw3GkPR0j5ebx5lgSto6CRz4YrD8KA/RwHMyo+88n5fo4M8BepW8aHVohGL04bBkrzRCQ=="
+      },
+      "expect": "invalid"
+    },
+    {
+      "name": "success_approval.tampered_payload",
+      "bundle": {
+        "receipt_id": "rcpt_golden_0003",
+        "kid": "sk_golden_0001",
+        "alg": "Ed25519",
+        "signing_input": "{\"alg\":\"Ed25519\",\"approval_id\":\"apr_golden_0001\",\"audit_event_id\":\"aud_golden_0001\",\"created_at\":\"2026-09-14T17:00:00+00:00\",\"credits_authorized\":\"2.5\",\"credits_charged\":\"2.5\",\"dispatch_attempt_id\":\"disp_golden_0001\",\"idempotency_record_id\":\"idem_golden_0001\",\"key_id\":\"key_golden_0001\",\"kid\":\"sk_golden_0001\",\"ledger_entry_id\":\"led_golden_0001\",\"outcome\":\"xsuccess\",\"payload_hash\":\"140da326607a5ac86da62d2d2c53c513e337e26ec2638b810c34f57d5ab4a664\",\"permit_id\":\"pmt_golden_0001\",\"receipt_id\":\"rcpt_golden_0003\",\"request_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"response_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"tool\":\"golden-path-echo\",\"wallet_id\":\"agt-golden-0001\"}",
+        "signature": "GbbSo8thFuy+PuUQDPw3GkPR0j5ebx5lgSto6CRz4YrD8KA/RwHMyo+88n5fo4M8BepW8aHVohGL04bBkrzRCQ=="
+      },
+      "expect": "invalid"
+    },
+    {
+      "name": "success_approval.envelope_receipt_id_mismatch",
+      "bundle": {
+        "receipt_id": "rcpt_not_the_signed_one",
+        "kid": "sk_golden_0001",
+        "alg": "Ed25519",
+        "signing_input": "{\"alg\":\"Ed25519\",\"approval_id\":\"apr_golden_0001\",\"audit_event_id\":\"aud_golden_0001\",\"created_at\":\"2026-09-14T17:00:00+00:00\",\"credits_authorized\":\"2.5\",\"credits_charged\":\"2.5\",\"dispatch_attempt_id\":\"disp_golden_0001\",\"idempotency_record_id\":\"idem_golden_0001\",\"key_id\":\"key_golden_0001\",\"kid\":\"sk_golden_0001\",\"ledger_entry_id\":\"led_golden_0001\",\"outcome\":\"success\",\"payload_hash\":\"140da326607a5ac86da62d2d2c53c513e337e26ec2638b810c34f57d5ab4a664\",\"permit_id\":\"pmt_golden_0001\",\"receipt_id\":\"rcpt_golden_0003\",\"request_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"response_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"tool\":\"golden-path-echo\",\"wallet_id\":\"agt-golden-0001\"}",
+        "signature": "GbbSo8thFuy+PuUQDPw3GkPR0j5ebx5lgSto6CRz4YrD8KA/RwHMyo+88n5fo4M8BepW8aHVohGL04bBkrzRCQ=="
+      },
+      "expect": "mismatch"
+    },
+    {
+      "name": "success_approval.unknown_key",
+      "bundle": {
+        "receipt_id": "rcpt_golden_0003",
+        "kid": "sk_golden_0001",
+        "alg": "Ed25519",
+        "signing_input": "{\"alg\":\"Ed25519\",\"approval_id\":\"apr_golden_0001\",\"audit_event_id\":\"aud_golden_0001\",\"created_at\":\"2026-09-14T17:00:00+00:00\",\"credits_authorized\":\"2.5\",\"credits_charged\":\"2.5\",\"dispatch_attempt_id\":\"disp_golden_0001\",\"idempotency_record_id\":\"idem_golden_0001\",\"key_id\":\"key_golden_0001\",\"kid\":\"sk_golden_0001\",\"ledger_entry_id\":\"led_golden_0001\",\"outcome\":\"success\",\"payload_hash\":\"140da326607a5ac86da62d2d2c53c513e337e26ec2638b810c34f57d5ab4a664\",\"permit_id\":\"pmt_golden_0001\",\"receipt_id\":\"rcpt_golden_0003\",\"request_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"response_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"tool\":\"golden-path-echo\",\"wallet_id\":\"agt-golden-0001\"}",
+        "signature": "GbbSo8thFuy+PuUQDPw3GkPR0j5ebx5lgSto6CRz4YrD8KA/RwHMyo+88n5fo4M8BepW8aHVohGL04bBkrzRCQ=="
+      },
+      "keys": {
+        "keys": []
+      },
+      "expect": "unknown_key"
+    },
+    {
+      "name": "success_legacy.valid",
+      "bundle": {
+        "receipt_id": "rcpt_golden_0001",
+        "kid": "sk_golden_0001",
+        "alg": "Ed25519",
+        "signing_input": "{\"alg\":\"Ed25519\",\"audit_event_id\":\"aud_golden_0001\",\"created_at\":\"2026-09-14T17:00:00+00:00\",\"credits_authorized\":\"2.5\",\"credits_charged\":\"2.5\",\"key_id\":\"key_golden_0001\",\"kid\":\"sk_golden_0001\",\"ledger_entry_id\":\"led_golden_0001\",\"outcome\":\"success\",\"payload_hash\":\"2f7189572cd1c881279bf88315d4727d1328f49f94e1ddd68e476c4572ffcb14\",\"permit_id\":\"pmt_golden_0001\",\"receipt_id\":\"rcpt_golden_0001\",\"request_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"response_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"tool\":\"golden-path-echo\",\"wallet_id\":\"agt-golden-0001\"}",
+        "signature": "v9Tfw25hdHlpKTxjyfht52SMHn2MgjPkMQfJxXvfE1P9QZgkSd4pZKAnp5oUjgUNXCUJyjdPC6ZPr8O618HGBw=="
+      },
+      "expect": "verified"
+    },
+    {
+      "name": "success_legacy.bad_signature",
+      "bundle": {
+        "receipt_id": "rcpt_golden_0001",
+        "kid": "sk_golden_0001",
+        "alg": "Ed25519",
+        "signing_input": "{\"alg\":\"Ed25519\",\"audit_event_id\":\"aud_golden_0001\",\"created_at\":\"2026-09-14T17:00:00+00:00\",\"credits_authorized\":\"2.5\",\"credits_charged\":\"2.5\",\"key_id\":\"key_golden_0001\",\"kid\":\"sk_golden_0001\",\"ledger_entry_id\":\"led_golden_0001\",\"outcome\":\"success\",\"payload_hash\":\"2f7189572cd1c881279bf88315d4727d1328f49f94e1ddd68e476c4572ffcb14\",\"permit_id\":\"pmt_golden_0001\",\"receipt_id\":\"rcpt_golden_0001\",\"request_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"response_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"tool\":\"golden-path-echo\",\"wallet_id\":\"agt-golden-0001\"}",
+        "signature": "vtTfw25hdHlpKTxjyfht52SMHn2MgjPkMQfJxXvfE1P9QZgkSd4pZKAnp5oUjgUNXCUJyjdPC6ZPr8O618HGBw=="
+      },
+      "expect": "invalid"
+    },
+    {
+      "name": "success_legacy.tampered_payload",
+      "bundle": {
+        "receipt_id": "rcpt_golden_0001",
+        "kid": "sk_golden_0001",
+        "alg": "Ed25519",
+        "signing_input": "{\"alg\":\"Ed25519\",\"audit_event_id\":\"aud_golden_0001\",\"created_at\":\"2026-09-14T17:00:00+00:00\",\"credits_authorized\":\"2.5\",\"credits_charged\":\"2.5\",\"key_id\":\"key_golden_0001\",\"kid\":\"sk_golden_0001\",\"ledger_entry_id\":\"led_golden_0001\",\"outcome\":\"xsuccess\",\"payload_hash\":\"2f7189572cd1c881279bf88315d4727d1328f49f94e1ddd68e476c4572ffcb14\",\"permit_id\":\"pmt_golden_0001\",\"receipt_id\":\"rcpt_golden_0001\",\"request_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"response_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"tool\":\"golden-path-echo\",\"wallet_id\":\"agt-golden-0001\"}",
+        "signature": "v9Tfw25hdHlpKTxjyfht52SMHn2MgjPkMQfJxXvfE1P9QZgkSd4pZKAnp5oUjgUNXCUJyjdPC6ZPr8O618HGBw=="
+      },
+      "expect": "invalid"
+    },
+    {
+      "name": "success_legacy.envelope_receipt_id_mismatch",
+      "bundle": {
+        "receipt_id": "rcpt_not_the_signed_one",
+        "kid": "sk_golden_0001",
+        "alg": "Ed25519",
+        "signing_input": "{\"alg\":\"Ed25519\",\"audit_event_id\":\"aud_golden_0001\",\"created_at\":\"2026-09-14T17:00:00+00:00\",\"credits_authorized\":\"2.5\",\"credits_charged\":\"2.5\",\"key_id\":\"key_golden_0001\",\"kid\":\"sk_golden_0001\",\"ledger_entry_id\":\"led_golden_0001\",\"outcome\":\"success\",\"payload_hash\":\"2f7189572cd1c881279bf88315d4727d1328f49f94e1ddd68e476c4572ffcb14\",\"permit_id\":\"pmt_golden_0001\",\"receipt_id\":\"rcpt_golden_0001\",\"request_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"response_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"tool\":\"golden-path-echo\",\"wallet_id\":\"agt-golden-0001\"}",
+        "signature": "v9Tfw25hdHlpKTxjyfht52SMHn2MgjPkMQfJxXvfE1P9QZgkSd4pZKAnp5oUjgUNXCUJyjdPC6ZPr8O618HGBw=="
+      },
+      "expect": "mismatch"
+    },
+    {
+      "name": "success_legacy.unknown_key",
+      "bundle": {
+        "receipt_id": "rcpt_golden_0001",
+        "kid": "sk_golden_0001",
+        "alg": "Ed25519",
+        "signing_input": "{\"alg\":\"Ed25519\",\"audit_event_id\":\"aud_golden_0001\",\"created_at\":\"2026-09-14T17:00:00+00:00\",\"credits_authorized\":\"2.5\",\"credits_charged\":\"2.5\",\"key_id\":\"key_golden_0001\",\"kid\":\"sk_golden_0001\",\"ledger_entry_id\":\"led_golden_0001\",\"outcome\":\"success\",\"payload_hash\":\"2f7189572cd1c881279bf88315d4727d1328f49f94e1ddd68e476c4572ffcb14\",\"permit_id\":\"pmt_golden_0001\",\"receipt_id\":\"rcpt_golden_0001\",\"request_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"response_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"tool\":\"golden-path-echo\",\"wallet_id\":\"agt-golden-0001\"}",
+        "signature": "v9Tfw25hdHlpKTxjyfht52SMHn2MgjPkMQfJxXvfE1P9QZgkSd4pZKAnp5oUjgUNXCUJyjdPC6ZPr8O618HGBw=="
+      },
+      "keys": {
+        "keys": []
+      },
+      "expect": "unknown_key"
+    },
+    {
+      "name": "success_legacy_approval.valid",
+      "bundle": {
+        "receipt_id": "rcpt_golden_0004",
+        "kid": "sk_golden_0001",
+        "alg": "Ed25519",
+        "signing_input": "{\"alg\":\"Ed25519\",\"approval_id\":\"apr_golden_0001\",\"audit_event_id\":\"aud_golden_0001\",\"created_at\":\"2026-09-14T17:00:00+00:00\",\"credits_authorized\":\"2.5\",\"credits_charged\":\"2.5\",\"key_id\":\"key_golden_0001\",\"kid\":\"sk_golden_0001\",\"ledger_entry_id\":\"led_golden_0001\",\"outcome\":\"success\",\"payload_hash\":\"da897ec3ba058eb3d1242dfcc402264f64c4e62c667efd3f74d4d457dd499058\",\"permit_id\":\"pmt_golden_0001\",\"receipt_id\":\"rcpt_golden_0004\",\"request_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"response_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"tool\":\"golden-path-echo\",\"wallet_id\":\"agt-golden-0001\"}",
+        "signature": "MbzgmetsnxkTF+oYrUoVlv4rmsswxJU7ugleAfR3l5tNC7fTKs3+E0BxyT0BuxPmKUmvv+2Xkz+E/MAAw6zDBw=="
+      },
+      "expect": "verified"
+    },
+    {
+      "name": "success_legacy_approval.bad_signature",
+      "bundle": {
+        "receipt_id": "rcpt_golden_0004",
+        "kid": "sk_golden_0001",
+        "alg": "Ed25519",
+        "signing_input": "{\"alg\":\"Ed25519\",\"approval_id\":\"apr_golden_0001\",\"audit_event_id\":\"aud_golden_0001\",\"created_at\":\"2026-09-14T17:00:00+00:00\",\"credits_authorized\":\"2.5\",\"credits_charged\":\"2.5\",\"key_id\":\"key_golden_0001\",\"kid\":\"sk_golden_0001\",\"ledger_entry_id\":\"led_golden_0001\",\"outcome\":\"success\",\"payload_hash\":\"da897ec3ba058eb3d1242dfcc402264f64c4e62c667efd3f74d4d457dd499058\",\"permit_id\":\"pmt_golden_0001\",\"receipt_id\":\"rcpt_golden_0004\",\"request_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"response_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"tool\":\"golden-path-echo\",\"wallet_id\":\"agt-golden-0001\"}",
+        "signature": "MLzgmetsnxkTF+oYrUoVlv4rmsswxJU7ugleAfR3l5tNC7fTKs3+E0BxyT0BuxPmKUmvv+2Xkz+E/MAAw6zDBw=="
+      },
+      "expect": "invalid"
+    },
+    {
+      "name": "success_legacy_approval.tampered_payload",
+      "bundle": {
+        "receipt_id": "rcpt_golden_0004",
+        "kid": "sk_golden_0001",
+        "alg": "Ed25519",
+        "signing_input": "{\"alg\":\"Ed25519\",\"approval_id\":\"apr_golden_0001\",\"audit_event_id\":\"aud_golden_0001\",\"created_at\":\"2026-09-14T17:00:00+00:00\",\"credits_authorized\":\"2.5\",\"credits_charged\":\"2.5\",\"key_id\":\"key_golden_0001\",\"kid\":\"sk_golden_0001\",\"ledger_entry_id\":\"led_golden_0001\",\"outcome\":\"xsuccess\",\"payload_hash\":\"da897ec3ba058eb3d1242dfcc402264f64c4e62c667efd3f74d4d457dd499058\",\"permit_id\":\"pmt_golden_0001\",\"receipt_id\":\"rcpt_golden_0004\",\"request_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"response_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"tool\":\"golden-path-echo\",\"wallet_id\":\"agt-golden-0001\"}",
+        "signature": "MbzgmetsnxkTF+oYrUoVlv4rmsswxJU7ugleAfR3l5tNC7fTKs3+E0BxyT0BuxPmKUmvv+2Xkz+E/MAAw6zDBw=="
+      },
+      "expect": "invalid"
+    },
+    {
+      "name": "success_legacy_approval.envelope_receipt_id_mismatch",
+      "bundle": {
+        "receipt_id": "rcpt_not_the_signed_one",
+        "kid": "sk_golden_0001",
+        "alg": "Ed25519",
+        "signing_input": "{\"alg\":\"Ed25519\",\"approval_id\":\"apr_golden_0001\",\"audit_event_id\":\"aud_golden_0001\",\"created_at\":\"2026-09-14T17:00:00+00:00\",\"credits_authorized\":\"2.5\",\"credits_charged\":\"2.5\",\"key_id\":\"key_golden_0001\",\"kid\":\"sk_golden_0001\",\"ledger_entry_id\":\"led_golden_0001\",\"outcome\":\"success\",\"payload_hash\":\"da897ec3ba058eb3d1242dfcc402264f64c4e62c667efd3f74d4d457dd499058\",\"permit_id\":\"pmt_golden_0001\",\"receipt_id\":\"rcpt_golden_0004\",\"request_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"response_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"tool\":\"golden-path-echo\",\"wallet_id\":\"agt-golden-0001\"}",
+        "signature": "MbzgmetsnxkTF+oYrUoVlv4rmsswxJU7ugleAfR3l5tNC7fTKs3+E0BxyT0BuxPmKUmvv+2Xkz+E/MAAw6zDBw=="
+      },
+      "expect": "mismatch"
+    },
+    {
+      "name": "success_legacy_approval.unknown_key",
+      "bundle": {
+        "receipt_id": "rcpt_golden_0004",
+        "kid": "sk_golden_0001",
+        "alg": "Ed25519",
+        "signing_input": "{\"alg\":\"Ed25519\",\"approval_id\":\"apr_golden_0001\",\"audit_event_id\":\"aud_golden_0001\",\"created_at\":\"2026-09-14T17:00:00+00:00\",\"credits_authorized\":\"2.5\",\"credits_charged\":\"2.5\",\"key_id\":\"key_golden_0001\",\"kid\":\"sk_golden_0001\",\"ledger_entry_id\":\"led_golden_0001\",\"outcome\":\"success\",\"payload_hash\":\"da897ec3ba058eb3d1242dfcc402264f64c4e62c667efd3f74d4d457dd499058\",\"permit_id\":\"pmt_golden_0001\",\"receipt_id\":\"rcpt_golden_0004\",\"request_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"response_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"tool\":\"golden-path-echo\",\"wallet_id\":\"agt-golden-0001\"}",
+        "signature": "MbzgmetsnxkTF+oYrUoVlv4rmsswxJU7ugleAfR3l5tNC7fTKs3+E0BxyT0BuxPmKUmvv+2Xkz+E/MAAw6zDBw=="
+      },
+      "keys": {
+        "keys": []
+      },
+      "expect": "unknown_key"
+    },
+    {
+      "name": "success_linked.valid",
+      "bundle": {
+        "receipt_id": "rcpt_golden_0001",
+        "kid": "sk_golden_0001",
+        "alg": "Ed25519",
+        "signing_input": "{\"alg\":\"Ed25519\",\"audit_event_id\":\"aud_golden_0001\",\"created_at\":\"2026-09-14T17:00:00+00:00\",\"credits_authorized\":\"2.5\",\"credits_charged\":\"2.5\",\"dispatch_attempt_id\":\"disp_golden_0001\",\"idempotency_record_id\":\"idem_golden_0001\",\"key_id\":\"key_golden_0001\",\"kid\":\"sk_golden_0001\",\"ledger_entry_id\":\"led_golden_0001\",\"outcome\":\"success\",\"payload_hash\":\"d821c53da576e9d1b9cc38e3aa2b3c8fd009ae6558de118c29f4605f17ab5787\",\"permit_id\":\"pmt_golden_0001\",\"receipt_id\":\"rcpt_golden_0001\",\"request_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"response_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"tool\":\"golden-path-echo\",\"wallet_id\":\"agt-golden-0001\"}",
+        "signature": "8CEg2Dwm2gG04zz7PPyVP6o9ZjgVptUZCi9+uCTsCio/0vtkibWA0n0KgS4Dk89+25dTBeA1kRQonxpbmO31AQ=="
+      },
+      "expect": "verified"
+    },
+    {
+      "name": "success_linked.bad_signature",
+      "bundle": {
+        "receipt_id": "rcpt_golden_0001",
+        "kid": "sk_golden_0001",
+        "alg": "Ed25519",
+        "signing_input": "{\"alg\":\"Ed25519\",\"audit_event_id\":\"aud_golden_0001\",\"created_at\":\"2026-09-14T17:00:00+00:00\",\"credits_authorized\":\"2.5\",\"credits_charged\":\"2.5\",\"dispatch_attempt_id\":\"disp_golden_0001\",\"idempotency_record_id\":\"idem_golden_0001\",\"key_id\":\"key_golden_0001\",\"kid\":\"sk_golden_0001\",\"ledger_entry_id\":\"led_golden_0001\",\"outcome\":\"success\",\"payload_hash\":\"d821c53da576e9d1b9cc38e3aa2b3c8fd009ae6558de118c29f4605f17ab5787\",\"permit_id\":\"pmt_golden_0001\",\"receipt_id\":\"rcpt_golden_0001\",\"request_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"response_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"tool\":\"golden-path-echo\",\"wallet_id\":\"agt-golden-0001\"}",
+        "signature": "8SEg2Dwm2gG04zz7PPyVP6o9ZjgVptUZCi9+uCTsCio/0vtkibWA0n0KgS4Dk89+25dTBeA1kRQonxpbmO31AQ=="
+      },
+      "expect": "invalid"
+    },
+    {
+      "name": "success_linked.tampered_payload",
+      "bundle": {
+        "receipt_id": "rcpt_golden_0001",
+        "kid": "sk_golden_0001",
+        "alg": "Ed25519",
+        "signing_input": "{\"alg\":\"Ed25519\",\"audit_event_id\":\"aud_golden_0001\",\"created_at\":\"2026-09-14T17:00:00+00:00\",\"credits_authorized\":\"2.5\",\"credits_charged\":\"2.5\",\"dispatch_attempt_id\":\"disp_golden_0001\",\"idempotency_record_id\":\"idem_golden_0001\",\"key_id\":\"key_golden_0001\",\"kid\":\"sk_golden_0001\",\"ledger_entry_id\":\"led_golden_0001\",\"outcome\":\"xsuccess\",\"payload_hash\":\"d821c53da576e9d1b9cc38e3aa2b3c8fd009ae6558de118c29f4605f17ab5787\",\"permit_id\":\"pmt_golden_0001\",\"receipt_id\":\"rcpt_golden_0001\",\"request_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"response_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"tool\":\"golden-path-echo\",\"wallet_id\":\"agt-golden-0001\"}",
+        "signature": "8CEg2Dwm2gG04zz7PPyVP6o9ZjgVptUZCi9+uCTsCio/0vtkibWA0n0KgS4Dk89+25dTBeA1kRQonxpbmO31AQ=="
+      },
+      "expect": "invalid"
+    },
+    {
+      "name": "success_linked.envelope_receipt_id_mismatch",
+      "bundle": {
+        "receipt_id": "rcpt_not_the_signed_one",
+        "kid": "sk_golden_0001",
+        "alg": "Ed25519",
+        "signing_input": "{\"alg\":\"Ed25519\",\"audit_event_id\":\"aud_golden_0001\",\"created_at\":\"2026-09-14T17:00:00+00:00\",\"credits_authorized\":\"2.5\",\"credits_charged\":\"2.5\",\"dispatch_attempt_id\":\"disp_golden_0001\",\"idempotency_record_id\":\"idem_golden_0001\",\"key_id\":\"key_golden_0001\",\"kid\":\"sk_golden_0001\",\"ledger_entry_id\":\"led_golden_0001\",\"outcome\":\"success\",\"payload_hash\":\"d821c53da576e9d1b9cc38e3aa2b3c8fd009ae6558de118c29f4605f17ab5787\",\"permit_id\":\"pmt_golden_0001\",\"receipt_id\":\"rcpt_golden_0001\",\"request_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"response_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"tool\":\"golden-path-echo\",\"wallet_id\":\"agt-golden-0001\"}",
+        "signature": "8CEg2Dwm2gG04zz7PPyVP6o9ZjgVptUZCi9+uCTsCio/0vtkibWA0n0KgS4Dk89+25dTBeA1kRQonxpbmO31AQ=="
+      },
+      "expect": "mismatch"
+    },
+    {
+      "name": "success_linked.unknown_key",
+      "bundle": {
+        "receipt_id": "rcpt_golden_0001",
+        "kid": "sk_golden_0001",
+        "alg": "Ed25519",
+        "signing_input": "{\"alg\":\"Ed25519\",\"audit_event_id\":\"aud_golden_0001\",\"created_at\":\"2026-09-14T17:00:00+00:00\",\"credits_authorized\":\"2.5\",\"credits_charged\":\"2.5\",\"dispatch_attempt_id\":\"disp_golden_0001\",\"idempotency_record_id\":\"idem_golden_0001\",\"key_id\":\"key_golden_0001\",\"kid\":\"sk_golden_0001\",\"ledger_entry_id\":\"led_golden_0001\",\"outcome\":\"success\",\"payload_hash\":\"d821c53da576e9d1b9cc38e3aa2b3c8fd009ae6558de118c29f4605f17ab5787\",\"permit_id\":\"pmt_golden_0001\",\"receipt_id\":\"rcpt_golden_0001\",\"request_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"response_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"tool\":\"golden-path-echo\",\"wallet_id\":\"agt-golden-0001\"}",
+        "signature": "8CEg2Dwm2gG04zz7PPyVP6o9ZjgVptUZCi9+uCTsCio/0vtkibWA0n0KgS4Dk89+25dTBeA1kRQonxpbmO31AQ=="
+      },
+      "keys": {
+        "keys": []
+      },
+      "expect": "unknown_key"
+    },
+    {
+      "name": "malformed.no_signature",
+      "bundle": {
+        "receipt_id": "r",
+        "kid": "sk_golden_0001",
+        "signing_input": "{}"
+      },
+      "expect": "malformed"
+    },
+    {
+      "name": "summary_record.small_direct.valid",
+      "bundle": {
+        "receipt_id": "rcpt_golden_0010",
+        "kid": "sk_golden_0001",
+        "alg": "Ed25519",
+        "canonicalization": "awi-canonical-json/1",
+        "signing_input": "{\"alg\":\"Ed25519\",\"audit_event_id\":\"aud_golden_0010\",\"canonicalization\":\"awi-canonical-json/1\",\"constraints_evaluated\":{\"allowed_tools\":[\"golden-path-echo\"],\"max_credits\":\"2.5\"},\"created_at\":\"2026-10-15T17:00:00+00:00\",\"credits_authorized\":\"2.5\",\"credits_charged\":\"1\",\"dispatch_attempt_id\":\"disp_golden_0010\",\"idempotency_record_id\":\"idem_golden_0010\",\"key_id\":\"key_golden_0001\",\"kid\":\"sk_golden_0001\",\"ledger_entry_id\":\"led_golden_0010\",\"outcome\":\"success\",\"payload_hash\":\"a2c96786438002882541ad55915e0c1e918ff660ea6b50f4ea7a33c81cb5775a\",\"permit_id\":\"pmt_golden_0001\",\"receipt_id\":\"rcpt_golden_0010\",\"request_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"response_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"tool\":\"golden-path-echo\",\"wallet_id\":\"agt-golden-0001\"}",
+        "signature": "8GeOeTrJx6BgxZcNAlm2kQ5GjktgmKvfeDdr2r2xjC/QPAV12Qad3HP4hHjArKD3EX4a0y0XULusG8OuGQTnBQ=="
+      },
+      "expect": "verified"
+    },
+    {
+      "name": "summary_record.large_summary.valid",
+      "bundle": {
+        "receipt_id": "rcpt_golden_0011",
+        "kid": "sk_golden_0001",
+        "alg": "Ed25519",
+        "canonicalization": "awi-canonical-json/1",
+        "signing_input": "{\"alg\":\"Ed25519\",\"audit_event_id\":\"aud_golden_0010\",\"canonicalization\":\"awi-canonical-json/1\",\"constraints_evaluated\":{\"allowed_tools\":[\"golden-path-tool-0000\",\"golden-path-tool-0001\",\"golden-path-tool-0002\",\"golden-path-tool-0003\",\"golden-path-tool-0004\",\"golden-path-tool-0005\",\"golden-path-tool-0006\",\"golden-path-tool-0007\",\"golden-path-tool-0008\",\"golden-path-tool-0009\",\"golden-path-tool-0010\",\"golden-path-tool-0011\",\"golden-path-tool-0012\",\"golden-path-tool-0013\",\"golden-path-tool-0014\",\"golden-path-tool-0015\",\"golden-path-tool-0016\",\"golden-path-tool-0017\",\"golden-path-tool-0018\",\"golden-path-tool-0019\",\"golden-path-tool-0020\",\"golden-path-tool-0021\",\"golden-path-tool-0022\",\"golden-path-tool-0023\",\"golden-path-tool-0024\",\"golden-path-tool-0025\",\"golden-path-tool-0026\",\"golden-path-tool-0027\",\"golden-path-tool-0028\",\"golden-path-tool-0029\",\"golden-path-tool-0030\",\"golden-path-tool-0031\",\"golden-path-tool-0032\",\"golden-path-tool-0033\",\"golden-path-tool-0034\",\"golden-path-tool-0035\",\"golden-path-tool-0036\",\"golden-path-tool-0037\",\"golden-path-tool-0038\",\"golden-path-tool-0039\",\"golden-path-tool-0040\",\"golden-path-tool-0041\",\"golden-path-tool-0042\",\"golden-path-tool-0043\",\"golden-path-tool-0044\",\"golden-path-tool-0045\",\"golden-path-tool-0046\",\"golden-path-tool-0047\",\"golden-path-tool-0048\",\"golden-path-tool-0049\",\"golden-path-tool-0050\",\"golden-path-tool-0051\",\"golden-path-tool-0052\",\"golden-path-tool-0053\",\"golden-path-tool-0054\",\"golden-path-tool-0055\",\"golden-path-tool-0056\",\"golden-path-tool-0057\",\"golden-path-tool-0058\",\"golden-path-tool-0059\",\"golden-path-tool-0060\",\"golden-path-tool-0061\",\"golden-path-tool-0062\",\"golden-path-tool-0063\",\"golden-path-tool-0064\",\"golden-path-tool-0065\",\"golden-path-tool-0066\",\"golden-path-tool-0067\",\"golden-path-tool-0068\",\"golden-path-tool-0069\",\"golden-path-tool-0070\",\"golden-path-tool-0071\",\"golden-path-tool-0072\",\"golden-path-tool-0073\",\"golden-path-tool-0074\",\"golden-path-tool-0075\",\"golden-path-tool-0076\",\"golden-path-tool-0077\",\"golden-path-tool-0078\",\"golden-path-tool-0079\",\"golden-path-tool-0080\",\"golden-path-tool-0081\",\"golden-path-tool-0082\",\"golden-path-tool-0083\",\"golden-path-tool-0084\",\"golden-path-tool-0085\",\"golden-path-tool-0086\",\"golden-path-tool-0087\",\"golden-path-tool-0088\",\"golden-path-tool-0089\",\"golden-path-tool-0090\",\"golden-path-tool-0091\",\"golden-path-tool-0092\",\"golden-path-tool-0093\",\"golden-path-tool-0094\",\"golden-path-tool-0095\",\"golden-path-tool-0096\",\"golden-path-tool-0097\",\"golden-path-tool-0098\",\"golden-path-tool-0099\",\"golden-path-tool-0100\",\"golden-path-tool-0101\",\"golden-path-tool-0102\",\"golden-path-tool-0103\",\"golden-path-tool-0104\",\"golden-path-tool-0105\",\"golden-path-tool-0106\",\"golden-path-tool-0107\",\"golden-path-tool-0108\",\"golden-path-tool-0109\",\"golden-path-tool-0110\",\"golden-path-tool-0111\",\"golden-path-tool-0112\",\"golden-path-tool-0113\",\"golden-path-tool-0114\",\"golden-path-tool-0115\",\"golden-path-tool-0116\",\"golden-path-tool-0117\",\"golden-path-tool-0118\",\"golden-path-tool-0119\",\"golden-path-tool-0120\",\"golden-path-tool-0121\",\"golden-path-tool-0122\",\"golden-path-tool-0123\",\"golden-path-tool-0124\",\"golden-path-tool-0125\",\"golden-path-tool-0126\",\"golden-path-tool-0127\",\"golden-path-tool-0128\",\"golden-path-tool-0129\",\"golden-path-tool-0130\",\"golden-path-tool-0131\",\"golden-path-tool-0132\",\"golden-path-tool-0133\",\"golden-path-tool-0134\",\"golden-path-tool-0135\",\"golden-path-tool-0136\",\"golden-path-tool-0137\",\"golden-path-tool-0138\",\"golden-path-tool-0139\",\"golden-path-tool-0140\",\"golden-path-tool-0141\",\"golden-path-tool-0142\",\"golden-path-tool-0143\",\"golden-path-tool-0144\",\"golden-path-tool-0145\",\"golden-path-tool-0146\",\"golden-path-tool-0147\",\"golden-path-tool-0148\",\"golden-path-tool-0149\",\"golden-path-tool-0150\",\"golden-path-tool-0151\",\"golden-path-tool-0152\",\"golden-path-tool-0153\",\"golden-path-tool-0154\",\"golden-path-tool-0155\",\"golden-path-tool-0156\",\"golden-path-tool-0157\",\"golden-path-tool-0158\",\"golden-path-tool-0159\",\"golden-path-tool-0160\",\"golden-path-tool-0161\",\"golden-path-tool-0162\",\"golden-path-tool-0163\",\"golden-path-tool-0164\",\"golden-path-tool-0165\",\"golden-path-tool-0166\",\"golden-path-tool-0167\",\"golden-path-tool-0168\",\"golden-path-tool-0169\",\"golden-path-tool-0170\",\"golden-path-tool-0171\",\"golden-path-tool-0172\",\"golden-path-tool-0173\",\"golden-path-tool-0174\",\"golden-path-tool-0175\",\"golden-path-tool-0176\",\"golden-path-tool-0177\",\"golden-path-tool-0178\",\"golden-path-tool-0179\",\"golden-path-tool-0180\",\"golden-path-tool-0181\",\"golden-path-tool-0182\",\"golden-path-tool-0183\",\"golden-path-tool-0184\",\"golden-path-tool-0185\",\"golden-path-tool-0186\",\"golden-path-tool-0187\",\"golden-path-tool-0188\",\"golden-path-tool-0189\",\"golden-path-tool-0190\",\"golden-path-tool-0191\",\"golden-path-tool-0192\",\"golden-path-tool-0193\",\"golden-path-tool-0194\",\"golden-path-tool-0195\",\"golden-path-tool-0196\",\"golden-path-tool-0197\",\"golden-path-tool-0198\",\"golden-path-tool-0199\"],\"max_credits\":\"2.5\"},\"created_at\":\"2026-10-15T17:00:00+00:00\",\"credits_authorized\":\"2.5\",\"credits_charged\":\"1\",\"dispatch_attempt_id\":\"disp_golden_0010\",\"idempotency_record_id\":\"idem_golden_0010\",\"key_id\":\"key_golden_0001\",\"kid\":\"sk_golden_0001\",\"ledger_entry_id\":\"led_golden_0010\",\"outcome\":\"success\",\"payload_hash\":\"6b0665279c510515cdc2e58811de33633f0298d984fdc76c8a3044fab93f8787\",\"permit_id\":\"pmt_golden_0001\",\"receipt_id\":\"rcpt_golden_0011\",\"request_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"response_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"tool\":\"golden-path-echo\",\"wallet_id\":\"agt-golden-0001\"}",
+        "signature": "Ed25519-sha256-envelope:EWM4GMMoSIo1Ow8QvSHV6Du1YIfT9VSnJQJeS3u9937uLou3JjFCmSn1WveKsV8c2YV6ra69t/VDm/mLjpYeAw=="
+      },
+      "expect": "verified"
+    },
+    {
+      "name": "summary_record.large_summary.tampered_payload",
+      "bundle": {
+        "receipt_id": "rcpt_golden_0011",
+        "kid": "sk_golden_0001",
+        "alg": "Ed25519",
+        "canonicalization": "awi-canonical-json/1",
+        "signing_input": "{\"alg\":\"Ed25519\",\"audit_event_id\":\"aud_golden_0010\",\"canonicalization\":\"awi-canonical-json/1\",\"constraints_evaluated\":{\"allowed_tools\":[\"golden-path-tool-0000\",\"golden-path-tool-0001\",\"golden-path-tool-0002\",\"golden-path-tool-0003\",\"golden-path-tool-0004\",\"golden-path-tool-0005\",\"golden-path-tool-0006\",\"golden-path-tool-0007\",\"golden-path-tool-0008\",\"golden-path-tool-0009\",\"golden-path-tool-0010\",\"golden-path-tool-0011\",\"golden-path-tool-0012\",\"golden-path-tool-0013\",\"golden-path-tool-0014\",\"golden-path-tool-0015\",\"golden-path-tool-0016\",\"golden-path-tool-0017\",\"golden-path-tool-0018\",\"golden-path-tool-0019\",\"golden-path-tool-0020\",\"golden-path-tool-0021\",\"golden-path-tool-0022\",\"golden-path-tool-0023\",\"golden-path-tool-0024\",\"golden-path-tool-0025\",\"golden-path-tool-0026\",\"golden-path-tool-0027\",\"golden-path-tool-0028\",\"golden-path-tool-0029\",\"golden-path-tool-0030\",\"golden-path-tool-0031\",\"golden-path-tool-0032\",\"golden-path-tool-0033\",\"golden-path-tool-0034\",\"golden-path-tool-0035\",\"golden-path-tool-0036\",\"golden-path-tool-0037\",\"golden-path-tool-0038\",\"golden-path-tool-0039\",\"golden-path-tool-0040\",\"golden-path-tool-0041\",\"golden-path-tool-0042\",\"golden-path-tool-0043\",\"golden-path-tool-0044\",\"golden-path-tool-0045\",\"golden-path-tool-0046\",\"golden-path-tool-0047\",\"golden-path-tool-0048\",\"golden-path-tool-0049\",\"golden-path-tool-0050\",\"golden-path-tool-0051\",\"golden-path-tool-0052\",\"golden-path-tool-0053\",\"golden-path-tool-0054\",\"golden-path-tool-0055\",\"golden-path-tool-0056\",\"golden-path-tool-0057\",\"golden-path-tool-0058\",\"golden-path-tool-0059\",\"golden-path-tool-0060\",\"golden-path-tool-0061\",\"golden-path-tool-0062\",\"golden-path-tool-0063\",\"golden-path-tool-0064\",\"golden-path-tool-0065\",\"golden-path-tool-0066\",\"golden-path-tool-0067\",\"golden-path-tool-0068\",\"golden-path-tool-0069\",\"golden-path-tool-0070\",\"golden-path-tool-0071\",\"golden-path-tool-0072\",\"golden-path-tool-0073\",\"golden-path-tool-0074\",\"golden-path-tool-0075\",\"golden-path-tool-0076\",\"golden-path-tool-0077\",\"golden-path-tool-0078\",\"golden-path-tool-0079\",\"golden-path-tool-0080\",\"golden-path-tool-0081\",\"golden-path-tool-0082\",\"golden-path-tool-0083\",\"golden-path-tool-0084\",\"golden-path-tool-0085\",\"golden-path-tool-0086\",\"golden-path-tool-0087\",\"golden-path-tool-0088\",\"golden-path-tool-0089\",\"golden-path-tool-0090\",\"golden-path-tool-0091\",\"golden-path-tool-0092\",\"golden-path-tool-0093\",\"golden-path-tool-0094\",\"golden-path-tool-0095\",\"golden-path-tool-0096\",\"golden-path-tool-0097\",\"golden-path-tool-0098\",\"golden-path-tool-0099\",\"golden-path-tool-9999\",\"golden-path-tool-0101\",\"golden-path-tool-0102\",\"golden-path-tool-0103\",\"golden-path-tool-0104\",\"golden-path-tool-0105\",\"golden-path-tool-0106\",\"golden-path-tool-0107\",\"golden-path-tool-0108\",\"golden-path-tool-0109\",\"golden-path-tool-0110\",\"golden-path-tool-0111\",\"golden-path-tool-0112\",\"golden-path-tool-0113\",\"golden-path-tool-0114\",\"golden-path-tool-0115\",\"golden-path-tool-0116\",\"golden-path-tool-0117\",\"golden-path-tool-0118\",\"golden-path-tool-0119\",\"golden-path-tool-0120\",\"golden-path-tool-0121\",\"golden-path-tool-0122\",\"golden-path-tool-0123\",\"golden-path-tool-0124\",\"golden-path-tool-0125\",\"golden-path-tool-0126\",\"golden-path-tool-0127\",\"golden-path-tool-0128\",\"golden-path-tool-0129\",\"golden-path-tool-0130\",\"golden-path-tool-0131\",\"golden-path-tool-0132\",\"golden-path-tool-0133\",\"golden-path-tool-0134\",\"golden-path-tool-0135\",\"golden-path-tool-0136\",\"golden-path-tool-0137\",\"golden-path-tool-0138\",\"golden-path-tool-0139\",\"golden-path-tool-0140\",\"golden-path-tool-0141\",\"golden-path-tool-0142\",\"golden-path-tool-0143\",\"golden-path-tool-0144\",\"golden-path-tool-0145\",\"golden-path-tool-0146\",\"golden-path-tool-0147\",\"golden-path-tool-0148\",\"golden-path-tool-0149\",\"golden-path-tool-0150\",\"golden-path-tool-0151\",\"golden-path-tool-0152\",\"golden-path-tool-0153\",\"golden-path-tool-0154\",\"golden-path-tool-0155\",\"golden-path-tool-0156\",\"golden-path-tool-0157\",\"golden-path-tool-0158\",\"golden-path-tool-0159\",\"golden-path-tool-0160\",\"golden-path-tool-0161\",\"golden-path-tool-0162\",\"golden-path-tool-0163\",\"golden-path-tool-0164\",\"golden-path-tool-0165\",\"golden-path-tool-0166\",\"golden-path-tool-0167\",\"golden-path-tool-0168\",\"golden-path-tool-0169\",\"golden-path-tool-0170\",\"golden-path-tool-0171\",\"golden-path-tool-0172\",\"golden-path-tool-0173\",\"golden-path-tool-0174\",\"golden-path-tool-0175\",\"golden-path-tool-0176\",\"golden-path-tool-0177\",\"golden-path-tool-0178\",\"golden-path-tool-0179\",\"golden-path-tool-0180\",\"golden-path-tool-0181\",\"golden-path-tool-0182\",\"golden-path-tool-0183\",\"golden-path-tool-0184\",\"golden-path-tool-0185\",\"golden-path-tool-0186\",\"golden-path-tool-0187\",\"golden-path-tool-0188\",\"golden-path-tool-0189\",\"golden-path-tool-0190\",\"golden-path-tool-0191\",\"golden-path-tool-0192\",\"golden-path-tool-0193\",\"golden-path-tool-0194\",\"golden-path-tool-0195\",\"golden-path-tool-0196\",\"golden-path-tool-0197\",\"golden-path-tool-0198\",\"golden-path-tool-0199\"],\"max_credits\":\"2.5\"},\"created_at\":\"2026-10-15T17:00:00+00:00\",\"credits_authorized\":\"2.5\",\"credits_charged\":\"1\",\"dispatch_attempt_id\":\"disp_golden_0010\",\"idempotency_record_id\":\"idem_golden_0010\",\"key_id\":\"key_golden_0001\",\"kid\":\"sk_golden_0001\",\"ledger_entry_id\":\"led_golden_0010\",\"outcome\":\"success\",\"payload_hash\":\"6b0665279c510515cdc2e58811de33633f0298d984fdc76c8a3044fab93f8787\",\"permit_id\":\"pmt_golden_0001\",\"receipt_id\":\"rcpt_golden_0011\",\"request_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"response_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"tool\":\"golden-path-echo\",\"wallet_id\":\"agt-golden-0001\"}",
+        "signature": "Ed25519-sha256-envelope:EWM4GMMoSIo1Ow8QvSHV6Du1YIfT9VSnJQJeS3u9937uLou3JjFCmSn1WveKsV8c2YV6ra69t/VDm/mLjpYeAw=="
+      },
+      "expect": "invalid"
+    },
+    {
+      "name": "summary_record.large_summary.wrong_key",
+      "bundle": {
+        "receipt_id": "rcpt_golden_0011",
+        "kid": "sk_golden_0001",
+        "alg": "Ed25519",
+        "canonicalization": "awi-canonical-json/1",
+        "signing_input": "{\"alg\":\"Ed25519\",\"audit_event_id\":\"aud_golden_0010\",\"canonicalization\":\"awi-canonical-json/1\",\"constraints_evaluated\":{\"allowed_tools\":[\"golden-path-tool-0000\",\"golden-path-tool-0001\",\"golden-path-tool-0002\",\"golden-path-tool-0003\",\"golden-path-tool-0004\",\"golden-path-tool-0005\",\"golden-path-tool-0006\",\"golden-path-tool-0007\",\"golden-path-tool-0008\",\"golden-path-tool-0009\",\"golden-path-tool-0010\",\"golden-path-tool-0011\",\"golden-path-tool-0012\",\"golden-path-tool-0013\",\"golden-path-tool-0014\",\"golden-path-tool-0015\",\"golden-path-tool-0016\",\"golden-path-tool-0017\",\"golden-path-tool-0018\",\"golden-path-tool-0019\",\"golden-path-tool-0020\",\"golden-path-tool-0021\",\"golden-path-tool-0022\",\"golden-path-tool-0023\",\"golden-path-tool-0024\",\"golden-path-tool-0025\",\"golden-path-tool-0026\",\"golden-path-tool-0027\",\"golden-path-tool-0028\",\"golden-path-tool-0029\",\"golden-path-tool-0030\",\"golden-path-tool-0031\",\"golden-path-tool-0032\",\"golden-path-tool-0033\",\"golden-path-tool-0034\",\"golden-path-tool-0035\",\"golden-path-tool-0036\",\"golden-path-tool-0037\",\"golden-path-tool-0038\",\"golden-path-tool-0039\",\"golden-path-tool-0040\",\"golden-path-tool-0041\",\"golden-path-tool-0042\",\"golden-path-tool-0043\",\"golden-path-tool-0044\",\"golden-path-tool-0045\",\"golden-path-tool-0046\",\"golden-path-tool-0047\",\"golden-path-tool-0048\",\"golden-path-tool-0049\",\"golden-path-tool-0050\",\"golden-path-tool-0051\",\"golden-path-tool-0052\",\"golden-path-tool-0053\",\"golden-path-tool-0054\",\"golden-path-tool-0055\",\"golden-path-tool-0056\",\"golden-path-tool-0057\",\"golden-path-tool-0058\",\"golden-path-tool-0059\",\"golden-path-tool-0060\",\"golden-path-tool-0061\",\"golden-path-tool-0062\",\"golden-path-tool-0063\",\"golden-path-tool-0064\",\"golden-path-tool-0065\",\"golden-path-tool-0066\",\"golden-path-tool-0067\",\"golden-path-tool-0068\",\"golden-path-tool-0069\",\"golden-path-tool-0070\",\"golden-path-tool-0071\",\"golden-path-tool-0072\",\"golden-path-tool-0073\",\"golden-path-tool-0074\",\"golden-path-tool-0075\",\"golden-path-tool-0076\",\"golden-path-tool-0077\",\"golden-path-tool-0078\",\"golden-path-tool-0079\",\"golden-path-tool-0080\",\"golden-path-tool-0081\",\"golden-path-tool-0082\",\"golden-path-tool-0083\",\"golden-path-tool-0084\",\"golden-path-tool-0085\",\"golden-path-tool-0086\",\"golden-path-tool-0087\",\"golden-path-tool-0088\",\"golden-path-tool-0089\",\"golden-path-tool-0090\",\"golden-path-tool-0091\",\"golden-path-tool-0092\",\"golden-path-tool-0093\",\"golden-path-tool-0094\",\"golden-path-tool-0095\",\"golden-path-tool-0096\",\"golden-path-tool-0097\",\"golden-path-tool-0098\",\"golden-path-tool-0099\",\"golden-path-tool-0100\",\"golden-path-tool-0101\",\"golden-path-tool-0102\",\"golden-path-tool-0103\",\"golden-path-tool-0104\",\"golden-path-tool-0105\",\"golden-path-tool-0106\",\"golden-path-tool-0107\",\"golden-path-tool-0108\",\"golden-path-tool-0109\",\"golden-path-tool-0110\",\"golden-path-tool-0111\",\"golden-path-tool-0112\",\"golden-path-tool-0113\",\"golden-path-tool-0114\",\"golden-path-tool-0115\",\"golden-path-tool-0116\",\"golden-path-tool-0117\",\"golden-path-tool-0118\",\"golden-path-tool-0119\",\"golden-path-tool-0120\",\"golden-path-tool-0121\",\"golden-path-tool-0122\",\"golden-path-tool-0123\",\"golden-path-tool-0124\",\"golden-path-tool-0125\",\"golden-path-tool-0126\",\"golden-path-tool-0127\",\"golden-path-tool-0128\",\"golden-path-tool-0129\",\"golden-path-tool-0130\",\"golden-path-tool-0131\",\"golden-path-tool-0132\",\"golden-path-tool-0133\",\"golden-path-tool-0134\",\"golden-path-tool-0135\",\"golden-path-tool-0136\",\"golden-path-tool-0137\",\"golden-path-tool-0138\",\"golden-path-tool-0139\",\"golden-path-tool-0140\",\"golden-path-tool-0141\",\"golden-path-tool-0142\",\"golden-path-tool-0143\",\"golden-path-tool-0144\",\"golden-path-tool-0145\",\"golden-path-tool-0146\",\"golden-path-tool-0147\",\"golden-path-tool-0148\",\"golden-path-tool-0149\",\"golden-path-tool-0150\",\"golden-path-tool-0151\",\"golden-path-tool-0152\",\"golden-path-tool-0153\",\"golden-path-tool-0154\",\"golden-path-tool-0155\",\"golden-path-tool-0156\",\"golden-path-tool-0157\",\"golden-path-tool-0158\",\"golden-path-tool-0159\",\"golden-path-tool-0160\",\"golden-path-tool-0161\",\"golden-path-tool-0162\",\"golden-path-tool-0163\",\"golden-path-tool-0164\",\"golden-path-tool-0165\",\"golden-path-tool-0166\",\"golden-path-tool-0167\",\"golden-path-tool-0168\",\"golden-path-tool-0169\",\"golden-path-tool-0170\",\"golden-path-tool-0171\",\"golden-path-tool-0172\",\"golden-path-tool-0173\",\"golden-path-tool-0174\",\"golden-path-tool-0175\",\"golden-path-tool-0176\",\"golden-path-tool-0177\",\"golden-path-tool-0178\",\"golden-path-tool-0179\",\"golden-path-tool-0180\",\"golden-path-tool-0181\",\"golden-path-tool-0182\",\"golden-path-tool-0183\",\"golden-path-tool-0184\",\"golden-path-tool-0185\",\"golden-path-tool-0186\",\"golden-path-tool-0187\",\"golden-path-tool-0188\",\"golden-path-tool-0189\",\"golden-path-tool-0190\",\"golden-path-tool-0191\",\"golden-path-tool-0192\",\"golden-path-tool-0193\",\"golden-path-tool-0194\",\"golden-path-tool-0195\",\"golden-path-tool-0196\",\"golden-path-tool-0197\",\"golden-path-tool-0198\",\"golden-path-tool-0199\"],\"max_credits\":\"2.5\"},\"created_at\":\"2026-10-15T17:00:00+00:00\",\"credits_authorized\":\"2.5\",\"credits_charged\":\"1\",\"dispatch_attempt_id\":\"disp_golden_0010\",\"idempotency_record_id\":\"idem_golden_0010\",\"key_id\":\"key_golden_0001\",\"kid\":\"sk_golden_0001\",\"ledger_entry_id\":\"led_golden_0010\",\"outcome\":\"success\",\"payload_hash\":\"6b0665279c510515cdc2e58811de33633f0298d984fdc76c8a3044fab93f8787\",\"permit_id\":\"pmt_golden_0001\",\"receipt_id\":\"rcpt_golden_0011\",\"request_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"response_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"tool\":\"golden-path-echo\",\"wallet_id\":\"agt-golden-0001\"}",
+        "signature": "Ed25519-sha256-envelope:tAedfgpBjkaSmzXlFWIq9md6XW0+B/mXmyGlQ73TKzAP5J4yxHacbJfJTJqS3aR1QbH33JhhilhPLIfLoyWNCw=="
+      },
+      "expect": "invalid"
+    },
+    {
+      "name": "summary_record.large_direct.valid",
+      "bundle": {
+        "receipt_id": "rcpt_golden_0011",
+        "kid": "sk_golden_0001",
+        "alg": "Ed25519",
+        "canonicalization": "awi-canonical-json/1",
+        "signing_input": "{\"alg\":\"Ed25519\",\"audit_event_id\":\"aud_golden_0010\",\"canonicalization\":\"awi-canonical-json/1\",\"constraints_evaluated\":{\"allowed_tools\":[\"golden-path-tool-0000\",\"golden-path-tool-0001\",\"golden-path-tool-0002\",\"golden-path-tool-0003\",\"golden-path-tool-0004\",\"golden-path-tool-0005\",\"golden-path-tool-0006\",\"golden-path-tool-0007\",\"golden-path-tool-0008\",\"golden-path-tool-0009\",\"golden-path-tool-0010\",\"golden-path-tool-0011\",\"golden-path-tool-0012\",\"golden-path-tool-0013\",\"golden-path-tool-0014\",\"golden-path-tool-0015\",\"golden-path-tool-0016\",\"golden-path-tool-0017\",\"golden-path-tool-0018\",\"golden-path-tool-0019\",\"golden-path-tool-0020\",\"golden-path-tool-0021\",\"golden-path-tool-0022\",\"golden-path-tool-0023\",\"golden-path-tool-0024\",\"golden-path-tool-0025\",\"golden-path-tool-0026\",\"golden-path-tool-0027\",\"golden-path-tool-0028\",\"golden-path-tool-0029\",\"golden-path-tool-0030\",\"golden-path-tool-0031\",\"golden-path-tool-0032\",\"golden-path-tool-0033\",\"golden-path-tool-0034\",\"golden-path-tool-0035\",\"golden-path-tool-0036\",\"golden-path-tool-0037\",\"golden-path-tool-0038\",\"golden-path-tool-0039\",\"golden-path-tool-0040\",\"golden-path-tool-0041\",\"golden-path-tool-0042\",\"golden-path-tool-0043\",\"golden-path-tool-0044\",\"golden-path-tool-0045\",\"golden-path-tool-0046\",\"golden-path-tool-0047\",\"golden-path-tool-0048\",\"golden-path-tool-0049\",\"golden-path-tool-0050\",\"golden-path-tool-0051\",\"golden-path-tool-0052\",\"golden-path-tool-0053\",\"golden-path-tool-0054\",\"golden-path-tool-0055\",\"golden-path-tool-0056\",\"golden-path-tool-0057\",\"golden-path-tool-0058\",\"golden-path-tool-0059\",\"golden-path-tool-0060\",\"golden-path-tool-0061\",\"golden-path-tool-0062\",\"golden-path-tool-0063\",\"golden-path-tool-0064\",\"golden-path-tool-0065\",\"golden-path-tool-0066\",\"golden-path-tool-0067\",\"golden-path-tool-0068\",\"golden-path-tool-0069\",\"golden-path-tool-0070\",\"golden-path-tool-0071\",\"golden-path-tool-0072\",\"golden-path-tool-0073\",\"golden-path-tool-0074\",\"golden-path-tool-0075\",\"golden-path-tool-0076\",\"golden-path-tool-0077\",\"golden-path-tool-0078\",\"golden-path-tool-0079\",\"golden-path-tool-0080\",\"golden-path-tool-0081\",\"golden-path-tool-0082\",\"golden-path-tool-0083\",\"golden-path-tool-0084\",\"golden-path-tool-0085\",\"golden-path-tool-0086\",\"golden-path-tool-0087\",\"golden-path-tool-0088\",\"golden-path-tool-0089\",\"golden-path-tool-0090\",\"golden-path-tool-0091\",\"golden-path-tool-0092\",\"golden-path-tool-0093\",\"golden-path-tool-0094\",\"golden-path-tool-0095\",\"golden-path-tool-0096\",\"golden-path-tool-0097\",\"golden-path-tool-0098\",\"golden-path-tool-0099\",\"golden-path-tool-0100\",\"golden-path-tool-0101\",\"golden-path-tool-0102\",\"golden-path-tool-0103\",\"golden-path-tool-0104\",\"golden-path-tool-0105\",\"golden-path-tool-0106\",\"golden-path-tool-0107\",\"golden-path-tool-0108\",\"golden-path-tool-0109\",\"golden-path-tool-0110\",\"golden-path-tool-0111\",\"golden-path-tool-0112\",\"golden-path-tool-0113\",\"golden-path-tool-0114\",\"golden-path-tool-0115\",\"golden-path-tool-0116\",\"golden-path-tool-0117\",\"golden-path-tool-0118\",\"golden-path-tool-0119\",\"golden-path-tool-0120\",\"golden-path-tool-0121\",\"golden-path-tool-0122\",\"golden-path-tool-0123\",\"golden-path-tool-0124\",\"golden-path-tool-0125\",\"golden-path-tool-0126\",\"golden-path-tool-0127\",\"golden-path-tool-0128\",\"golden-path-tool-0129\",\"golden-path-tool-0130\",\"golden-path-tool-0131\",\"golden-path-tool-0132\",\"golden-path-tool-0133\",\"golden-path-tool-0134\",\"golden-path-tool-0135\",\"golden-path-tool-0136\",\"golden-path-tool-0137\",\"golden-path-tool-0138\",\"golden-path-tool-0139\",\"golden-path-tool-0140\",\"golden-path-tool-0141\",\"golden-path-tool-0142\",\"golden-path-tool-0143\",\"golden-path-tool-0144\",\"golden-path-tool-0145\",\"golden-path-tool-0146\",\"golden-path-tool-0147\",\"golden-path-tool-0148\",\"golden-path-tool-0149\",\"golden-path-tool-0150\",\"golden-path-tool-0151\",\"golden-path-tool-0152\",\"golden-path-tool-0153\",\"golden-path-tool-0154\",\"golden-path-tool-0155\",\"golden-path-tool-0156\",\"golden-path-tool-0157\",\"golden-path-tool-0158\",\"golden-path-tool-0159\",\"golden-path-tool-0160\",\"golden-path-tool-0161\",\"golden-path-tool-0162\",\"golden-path-tool-0163\",\"golden-path-tool-0164\",\"golden-path-tool-0165\",\"golden-path-tool-0166\",\"golden-path-tool-0167\",\"golden-path-tool-0168\",\"golden-path-tool-0169\",\"golden-path-tool-0170\",\"golden-path-tool-0171\",\"golden-path-tool-0172\",\"golden-path-tool-0173\",\"golden-path-tool-0174\",\"golden-path-tool-0175\",\"golden-path-tool-0176\",\"golden-path-tool-0177\",\"golden-path-tool-0178\",\"golden-path-tool-0179\",\"golden-path-tool-0180\",\"golden-path-tool-0181\",\"golden-path-tool-0182\",\"golden-path-tool-0183\",\"golden-path-tool-0184\",\"golden-path-tool-0185\",\"golden-path-tool-0186\",\"golden-path-tool-0187\",\"golden-path-tool-0188\",\"golden-path-tool-0189\",\"golden-path-tool-0190\",\"golden-path-tool-0191\",\"golden-path-tool-0192\",\"golden-path-tool-0193\",\"golden-path-tool-0194\",\"golden-path-tool-0195\",\"golden-path-tool-0196\",\"golden-path-tool-0197\",\"golden-path-tool-0198\",\"golden-path-tool-0199\"],\"max_credits\":\"2.5\"},\"created_at\":\"2026-10-15T17:00:00+00:00\",\"credits_authorized\":\"2.5\",\"credits_charged\":\"1\",\"dispatch_attempt_id\":\"disp_golden_0010\",\"idempotency_record_id\":\"idem_golden_0010\",\"key_id\":\"key_golden_0001\",\"kid\":\"sk_golden_0001\",\"ledger_entry_id\":\"led_golden_0010\",\"outcome\":\"success\",\"payload_hash\":\"6b0665279c510515cdc2e58811de33633f0298d984fdc76c8a3044fab93f8787\",\"permit_id\":\"pmt_golden_0001\",\"receipt_id\":\"rcpt_golden_0011\",\"request_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"response_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"tool\":\"golden-path-echo\",\"wallet_id\":\"agt-golden-0001\"}",
+        "signature": "UitN+BE3HJBdWiMyNRxDhLUdEC+o/tUzUS6tG9T2e3LNF1WquYIz3AsUgyAhS0P98MaimiYjMLW96nD+0AbsDQ=="
+      },
+      "expect": "verified"
+    },
+    {
+      "name": "summary_record.small_summary.rejected",
+      "bundle": {
+        "receipt_id": "rcpt_golden_0010",
+        "kid": "sk_golden_0001",
+        "alg": "Ed25519",
+        "canonicalization": "awi-canonical-json/1",
+        "signing_input": "{\"alg\":\"Ed25519\",\"audit_event_id\":\"aud_golden_0010\",\"canonicalization\":\"awi-canonical-json/1\",\"constraints_evaluated\":{\"allowed_tools\":[\"golden-path-echo\"],\"max_credits\":\"2.5\"},\"created_at\":\"2026-10-15T17:00:00+00:00\",\"credits_authorized\":\"2.5\",\"credits_charged\":\"1\",\"dispatch_attempt_id\":\"disp_golden_0010\",\"idempotency_record_id\":\"idem_golden_0010\",\"key_id\":\"key_golden_0001\",\"kid\":\"sk_golden_0001\",\"ledger_entry_id\":\"led_golden_0010\",\"outcome\":\"success\",\"payload_hash\":\"a2c96786438002882541ad55915e0c1e918ff660ea6b50f4ea7a33c81cb5775a\",\"permit_id\":\"pmt_golden_0001\",\"receipt_id\":\"rcpt_golden_0010\",\"request_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"response_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"tool\":\"golden-path-echo\",\"wallet_id\":\"agt-golden-0001\"}",
+        "signature": "Ed25519-sha256-envelope:For3UCIjKP3iv67koylMIMgmLqnQZJk41wXf6RZ93a6rBdtjPYaPrTs/wxUvy3/v9ahlW1nX/7BZpTwoB7ZnBQ=="
+      },
+      "expect": "mismatch"
+    },
+    {
+      "name": "summary_record.unknown_scheme",
+      "bundle": {
+        "receipt_id": "rcpt_golden_0011",
+        "kid": "sk_golden_0001",
+        "alg": "Ed25519",
+        "canonicalization": "awi-canonical-json/1",
+        "signing_input": "{\"alg\":\"Ed25519\",\"audit_event_id\":\"aud_golden_0010\",\"canonicalization\":\"awi-canonical-json/1\",\"constraints_evaluated\":{\"allowed_tools\":[\"golden-path-tool-0000\",\"golden-path-tool-0001\",\"golden-path-tool-0002\",\"golden-path-tool-0003\",\"golden-path-tool-0004\",\"golden-path-tool-0005\",\"golden-path-tool-0006\",\"golden-path-tool-0007\",\"golden-path-tool-0008\",\"golden-path-tool-0009\",\"golden-path-tool-0010\",\"golden-path-tool-0011\",\"golden-path-tool-0012\",\"golden-path-tool-0013\",\"golden-path-tool-0014\",\"golden-path-tool-0015\",\"golden-path-tool-0016\",\"golden-path-tool-0017\",\"golden-path-tool-0018\",\"golden-path-tool-0019\",\"golden-path-tool-0020\",\"golden-path-tool-0021\",\"golden-path-tool-0022\",\"golden-path-tool-0023\",\"golden-path-tool-0024\",\"golden-path-tool-0025\",\"golden-path-tool-0026\",\"golden-path-tool-0027\",\"golden-path-tool-0028\",\"golden-path-tool-0029\",\"golden-path-tool-0030\",\"golden-path-tool-0031\",\"golden-path-tool-0032\",\"golden-path-tool-0033\",\"golden-path-tool-0034\",\"golden-path-tool-0035\",\"golden-path-tool-0036\",\"golden-path-tool-0037\",\"golden-path-tool-0038\",\"golden-path-tool-0039\",\"golden-path-tool-0040\",\"golden-path-tool-0041\",\"golden-path-tool-0042\",\"golden-path-tool-0043\",\"golden-path-tool-0044\",\"golden-path-tool-0045\",\"golden-path-tool-0046\",\"golden-path-tool-0047\",\"golden-path-tool-0048\",\"golden-path-tool-0049\",\"golden-path-tool-0050\",\"golden-path-tool-0051\",\"golden-path-tool-0052\",\"golden-path-tool-0053\",\"golden-path-tool-0054\",\"golden-path-tool-0055\",\"golden-path-tool-0056\",\"golden-path-tool-0057\",\"golden-path-tool-0058\",\"golden-path-tool-0059\",\"golden-path-tool-0060\",\"golden-path-tool-0061\",\"golden-path-tool-0062\",\"golden-path-tool-0063\",\"golden-path-tool-0064\",\"golden-path-tool-0065\",\"golden-path-tool-0066\",\"golden-path-tool-0067\",\"golden-path-tool-0068\",\"golden-path-tool-0069\",\"golden-path-tool-0070\",\"golden-path-tool-0071\",\"golden-path-tool-0072\",\"golden-path-tool-0073\",\"golden-path-tool-0074\",\"golden-path-tool-0075\",\"golden-path-tool-0076\",\"golden-path-tool-0077\",\"golden-path-tool-0078\",\"golden-path-tool-0079\",\"golden-path-tool-0080\",\"golden-path-tool-0081\",\"golden-path-tool-0082\",\"golden-path-tool-0083\",\"golden-path-tool-0084\",\"golden-path-tool-0085\",\"golden-path-tool-0086\",\"golden-path-tool-0087\",\"golden-path-tool-0088\",\"golden-path-tool-0089\",\"golden-path-tool-0090\",\"golden-path-tool-0091\",\"golden-path-tool-0092\",\"golden-path-tool-0093\",\"golden-path-tool-0094\",\"golden-path-tool-0095\",\"golden-path-tool-0096\",\"golden-path-tool-0097\",\"golden-path-tool-0098\",\"golden-path-tool-0099\",\"golden-path-tool-0100\",\"golden-path-tool-0101\",\"golden-path-tool-0102\",\"golden-path-tool-0103\",\"golden-path-tool-0104\",\"golden-path-tool-0105\",\"golden-path-tool-0106\",\"golden-path-tool-0107\",\"golden-path-tool-0108\",\"golden-path-tool-0109\",\"golden-path-tool-0110\",\"golden-path-tool-0111\",\"golden-path-tool-0112\",\"golden-path-tool-0113\",\"golden-path-tool-0114\",\"golden-path-tool-0115\",\"golden-path-tool-0116\",\"golden-path-tool-0117\",\"golden-path-tool-0118\",\"golden-path-tool-0119\",\"golden-path-tool-0120\",\"golden-path-tool-0121\",\"golden-path-tool-0122\",\"golden-path-tool-0123\",\"golden-path-tool-0124\",\"golden-path-tool-0125\",\"golden-path-tool-0126\",\"golden-path-tool-0127\",\"golden-path-tool-0128\",\"golden-path-tool-0129\",\"golden-path-tool-0130\",\"golden-path-tool-0131\",\"golden-path-tool-0132\",\"golden-path-tool-0133\",\"golden-path-tool-0134\",\"golden-path-tool-0135\",\"golden-path-tool-0136\",\"golden-path-tool-0137\",\"golden-path-tool-0138\",\"golden-path-tool-0139\",\"golden-path-tool-0140\",\"golden-path-tool-0141\",\"golden-path-tool-0142\",\"golden-path-tool-0143\",\"golden-path-tool-0144\",\"golden-path-tool-0145\",\"golden-path-tool-0146\",\"golden-path-tool-0147\",\"golden-path-tool-0148\",\"golden-path-tool-0149\",\"golden-path-tool-0150\",\"golden-path-tool-0151\",\"golden-path-tool-0152\",\"golden-path-tool-0153\",\"golden-path-tool-0154\",\"golden-path-tool-0155\",\"golden-path-tool-0156\",\"golden-path-tool-0157\",\"golden-path-tool-0158\",\"golden-path-tool-0159\",\"golden-path-tool-0160\",\"golden-path-tool-0161\",\"golden-path-tool-0162\",\"golden-path-tool-0163\",\"golden-path-tool-0164\",\"golden-path-tool-0165\",\"golden-path-tool-0166\",\"golden-path-tool-0167\",\"golden-path-tool-0168\",\"golden-path-tool-0169\",\"golden-path-tool-0170\",\"golden-path-tool-0171\",\"golden-path-tool-0172\",\"golden-path-tool-0173\",\"golden-path-tool-0174\",\"golden-path-tool-0175\",\"golden-path-tool-0176\",\"golden-path-tool-0177\",\"golden-path-tool-0178\",\"golden-path-tool-0179\",\"golden-path-tool-0180\",\"golden-path-tool-0181\",\"golden-path-tool-0182\",\"golden-path-tool-0183\",\"golden-path-tool-0184\",\"golden-path-tool-0185\",\"golden-path-tool-0186\",\"golden-path-tool-0187\",\"golden-path-tool-0188\",\"golden-path-tool-0189\",\"golden-path-tool-0190\",\"golden-path-tool-0191\",\"golden-path-tool-0192\",\"golden-path-tool-0193\",\"golden-path-tool-0194\",\"golden-path-tool-0195\",\"golden-path-tool-0196\",\"golden-path-tool-0197\",\"golden-path-tool-0198\",\"golden-path-tool-0199\"],\"max_credits\":\"2.5\"},\"created_at\":\"2026-10-15T17:00:00+00:00\",\"credits_authorized\":\"2.5\",\"credits_charged\":\"1\",\"dispatch_attempt_id\":\"disp_golden_0010\",\"idempotency_record_id\":\"idem_golden_0010\",\"key_id\":\"key_golden_0001\",\"kid\":\"sk_golden_0001\",\"ledger_entry_id\":\"led_golden_0010\",\"outcome\":\"success\",\"payload_hash\":\"6b0665279c510515cdc2e58811de33633f0298d984fdc76c8a3044fab93f8787\",\"permit_id\":\"pmt_golden_0001\",\"receipt_id\":\"rcpt_golden_0011\",\"request_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"response_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"tool\":\"golden-path-echo\",\"wallet_id\":\"agt-golden-0001\"}",
+        "signature": "Ed25519ph:EWM4GMMoSIo1Ow8QvSHV6Du1YIfT9VSnJQJeS3u9937uLou3JjFCmSn1WveKsV8c2YV6ra69t/VDm/mLjpYeAw=="
+      },
+      "expect": "malformed"
+    }
+  ]
+}

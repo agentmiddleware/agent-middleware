@@ -191,6 +191,8 @@ body.site-light #main.pilot-page .pilot-fit {
 }
 .fit-notes { margin-top: 1.5rem; align-items: baseline; font-size: .92rem; }
 .fit-fields:not([hidden]) { align-content: start; align-items: end; margin: 0; gap: 1.5rem 1.25rem; }
+.fit-field { display: grid; gap: .5rem; min-width: 0; }
+.fit-field.fit-wide { grid-column: 1 / -1; }
 .fit-fields label { font-size: .96rem; font-weight: 550; }
 .fit-fields input {
   min-width: 0;
@@ -201,7 +203,7 @@ body.site-light #main.pilot-page .pilot-fit {
   border-radius: 7px;
   padding: .85rem;
 }
-.fit-fields label[for="fit-loss"] { grid-column: 1 / -1; }
+.fit-field .fit-error { color: var(--home-error); font-size: .88rem; font-weight: 550; line-height: 1.4; }
 .fit-fields :is(#fit-rate-help, #fit-loss-help, #fit-cost-help) {
   grid-column: 1 / -1;
   font-size: .88rem;

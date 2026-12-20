@@ -5,6 +5,13 @@
   if (!calculator) return;
 
   const fields = Array.from(calculator.querySelectorAll("input"));
+  const fieldErrors = {
+    "fit-actions": "For actions per month, enter zero or a positive whole number.",
+    "fit-rate": "Duplicate rate must be between 0% and 100%.",
+    "fit-loss": "Net loss per duplicate must be zero or more.",
+    "fit-cost": "Total monthly cost must be zero or more.",
+    "fit-reduction": "Expected reduction must be between 0% and 100%.",
+  };
   const summary = calculator.querySelector("[data-fit-summary]");
   const guidance = calculator.querySelector("[data-fit-guidance]");
   const next = calculator.querySelector("[data-fit-next]");
@@ -40,16 +47,19 @@
     next.hidden = alternative.hidden = dashboard.hidden = true;
     summary.hidden = false;
     guidance.textContent = "";
+    const errors = [];
     for (const field of fields) {
       const invalid = field.validity.badInput ||
         (field.value !== "" && (!field.checkValidity() || !Number.isFinite(field.valueAsNumber)));
       field.setAttribute("aria-invalid", String(invalid));
+      const error = document.getElementById(field.id + "-error");
+      error.textContent = invalid ? fieldErrors[field.id] : "";
+      error.hidden = !invalid;
+      if (invalid) errors.push(error.textContent);
     }
-    const invalid = fields.find(field => field.getAttribute("aria-invalid") === "true");
-    if (invalid) {
-      summary.textContent = "Check the highlighted input.";
-      guidance.textContent = invalid.id === "fit-actions" ? "Enter a whole number of actions, zero or higher." :
-        invalid.max === "100" ? "Enter a percentage from 0 to 100." : "Use zero or a positive amount.";
+    if (errors.length) {
+      summary.textContent = errors.length === 1 ? "Check one input." : "Check " + errors.length + " inputs.";
+      guidance.textContent = errors.join(" ");
       return;
     }
     if (fields.some(field => field.required && field.value === "")) {

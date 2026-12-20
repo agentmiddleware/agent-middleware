@@ -172,7 +172,8 @@ test("homepage HTML does not hard-code receipt IDs", () => {
   assert.doesNotMatch(homeHtml, /rcpt-[0-9a-f]{16}/);
   const headline = homeHtml.match(/<h1>(.*?)<\/h1>/)[1].replace(/<[^>]*>/g, "");
   assert.equal(headline, "Let agents retry safely.");
-  assert.match(homeHtml, /hero-v2-audience">[^<]*same key and payload[^<]*gateway won’t send or charge for the call twice/);
+  assert.match(homeHtml, /hero-v2-audience">[^<]*completed call with the same key and payload[^<]*without another tool call or AMW debit/);
+  assert.match(homeHtml, /id="demo-options">The payout demo needs no key\. Demo keys are for the hosted echo tool/);
   assert.match(homeHtml, /creates a permit for <code>partner\.echo<\/code>/);
   assert.match(homeHtml, /delivery_uncertain[\s\S]*?Check the tool directly/);
   assert.doesNotMatch(homeHtml, /Same receipt\. The tool did not run again\.|order-123/);

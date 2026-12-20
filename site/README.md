@@ -248,6 +248,12 @@ issuer in the offline command. A local run uses its own receipt and keys.
 An expired payout leaves the historical echo clearly labeled. Hosted demo key
 instructions are separate at `/proof/#your-receipt`.
 
+While a payout loads, the inspector withholds the historical receipt, downloads
+and commands. A failed request or a 10-second timeout restores the labeled
+historical fallback. The retry results panel uses the same trace checks as
+the homepage, independently of the signature check. A missing or mismatched
+test log leaves the counts hidden and the receipt available for verification.
+
 The lost reply in the recording follows a successful tool response. At that
 decision, **What if delivery is uncertain?** opens guidance about
 `delivery_uncertain`. It sends no request, hides the successful run's counts
@@ -270,6 +276,12 @@ starts the isolated gateway. It uses a temporary database, per-run signing key
 and an in-memory payout simulator. No real payment is attempted. The preview
 keeps the latest 12 public bundles in memory. Save a run's files before closing
 the server to verify it later. The static site includes neither Python utility.
+Only on this loopback origin, the walkthrough also saves the latest fresh
+test log in `sessionStorage` under `amw:latest-local-payout`. It keeps only
+the public simulator fields, without a key snapshot or credentials. The
+inspector checks this log against the selected local receipt each time.
+Blocked storage, older runs and tabs without a matching log fall back to
+receipt-only inspection. The published recording never supplies local counts.
 
 To refresh the published payout sample, run
 `python -B site/record_retry_trace.py --output <empty-directory>`. Review the

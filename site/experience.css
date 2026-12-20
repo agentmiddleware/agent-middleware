@@ -1,5 +1,12 @@
 /* The illustration shares the hero's coordinate system and has one assembly motion. */
 .gateway-diagram > svg { display: block; width: 100%; height: auto; overflow: visible; }
+body.home-light .hero-v2-intro #demo-options {
+  margin-top: .9rem;
+  max-width: 45ch;
+  font-size: .91rem;
+  line-height: 1.5;
+  letter-spacing: -.005em;
+}
 
 @keyframes seat-layer {
   from { translate: 0 var(--lift); }

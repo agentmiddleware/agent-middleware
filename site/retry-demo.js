@@ -35,23 +35,6 @@
     return response.json();
   }
 
-  // The signed receipt and the independent test observations must refer to
-  // one run. Signature verification is a separate action in the inspector.
-  function checkRun(data, receipt) {
-    const claims = JSON.parse(receipt.signing_input);
-    const id = claims.receipt_id;
-    if (!/^rcpt-[a-f0-9]{16}$/.test(id) || receipt.receipt_id !== id ||
-        data.original.receipt_id !== id || data.retry.receipt_id !== id ||
-        data.tool !== "sandbox.payout.send" || data.tool !== claims.tool ||
-        receipt.issuer !== "http://sandbox" || claims.outcome !== "success" ||
-        claims.created_at !== data.created_at || claims.credits_charged !== data.credits_charged ||
-        data.changed_amount_usd === data.amount_usd || data.conflict.error !== "idempotency_key_reused" ||
-        ![data.original, data.retry, data.conflict].every(row => row.dispatches === 1 && row.debits === 1) ||
-        ![data.amount_usd, data.changed_amount_usd].every(value => /^\d+\.\d{2}$/.test(value)) ||
-        !data.invoice || !data.request_key) throw new Error("Inconsistent evidence");
-    return data;
-  }
-
   function describePart(part) {
     const details = {
       agent: `The agent saves request key ${trace.request_key} for invoice ${trace.invoice} before sending.`,
@@ -85,7 +68,7 @@
         `The agent missed the ${amount} payout reply. Retry with the same key and payload to recover the receipt.`, "Retry request"],
       // A recovery rule, not a fabricated fourth trace or a new request.
       uncertain: ["Recovery guide", "If delivery is uncertain",
-        "AMW charged the call and won’t resend it. Check the provider’s record to find out what happened. Never use a new key to check status.", "Back to saved result"],
+        "AMW debited credits and won’t resend. The payout is unconfirmed. Check the provider’s record. Never retry with a new key.", "Back to saved result"],
       retry: ["02 / Receipt recovered", "Both receipt IDs match.",
         "AMW returned the original receipt without another tool call or debit.", "Try " + changed + " with this key"],
       conflict: ["03 / Conflict", "The gateway rejected the change.",
@@ -119,7 +102,8 @@
   }
 
   function useRun(data, receipt, isFresh) {
-    trace = checkRun(data, receipt);
+    const evidence = window.AMWRetryEvidence;
+    trace = isFresh ? evidence.rememberLocalRun(data, receipt) : evidence.checkRun(data, receipt);
     local = isFresh;
     linkReceipt(local ? trace.original.receipt_id : null);
     action.hidden = false;

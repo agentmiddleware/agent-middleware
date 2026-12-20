@@ -160,6 +160,7 @@
     <link rel="stylesheet" href="/fonts.css?v=@@FONTS_CSS_VERSION@@" />
     <link rel="stylesheet" href="/styles.css?v=@@STYLES_CSS_VERSION@@" />
     <link rel="stylesheet" href="/experience.css" />
+    <script defer src="/proof/retry-evidence.js"></script>
     <script defer src="/retry-demo.js"></script>
     <!-- Blocking on purpose: saved accessibility preferences must apply before
          first paint. Kept in a file rather than inline so the Content-Security-
@@ -185,14 +186,15 @@
       <header class="hero-v2" id="top">
         <div class="hero-v2-inner home-width">
           <div class="hero-v2-intro">
-            <div class="home-kicker">MCP gateway</div>
+            <div class="home-kicker">MCP gateway · Preview</div>
             <h1>Let agents<br /> retry safely<span>.</span></h1>
-            <p class="hero-v2-audience">Set permissions and budgets for AI agents. Recover a saved result with the same key and payload. The gateway won’t send or charge for the call twice.</p>
+            <p class="hero-v2-audience">Set permissions and budgets for AI agents. Retry a completed call with the same key and payload to recover its receipt without another tool call or AMW debit.</p>
             <div class="hero-v2-actions">
-              <a class="hero-v2-action hero-v2-action-primary" href="#retry-demo" id="see-retry">See a retry</a>
-              <button class="hero-v2-action hero-v2-action-secondary" id="home-key-trigger" type="button" aria-haspopup="dialog" aria-controls="home-key-panel" data-analytics-event="demo_key_click" data-cta-id="home-key-trigger" hidden>Get a demo key</button>
+              <a class="hero-v2-action hero-v2-action-primary" href="#retry-demo" id="see-retry" aria-describedby="demo-options">See a retry</a>
+              <button class="hero-v2-action hero-v2-action-secondary" id="home-key-trigger" type="button" aria-describedby="demo-options" aria-haspopup="dialog" aria-controls="home-key-panel" data-analytics-event="demo_key_click" data-cta-id="home-key-trigger" hidden>Get a demo key</button>
               <a class="hero-v2-action hero-v2-action-secondary" id="home-key-fallback" href="#home-hero-curl">Get a demo key with curl</a>
             </div>
+            <p id="demo-options">The payout demo needs no key. Demo keys are for the hosted echo tool.</p>
           </div>
           <div class="gateway-diagram" aria-hidden="true">@@GATEWAY_DIAGRAM@@</div>
         </div>
@@ -256,7 +258,7 @@
             </div>
             <dl class="lab-counters" hidden>
               <div><dt>Tool calls</dt><dd id="lab-sends"></dd></div>
-              <div><dt>Debits</dt><dd id="lab-debits"></dd></div>
+              <div><dt>AMW debits</dt><dd id="lab-debits"></dd></div>
               <div><dt>Original receipt</dt><dd id="lab-first"></dd></div>
               <div><dt>Retry receipt</dt><dd id="lab-second"></dd></div>
             </dl>

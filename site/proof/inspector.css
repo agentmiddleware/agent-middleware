@@ -110,6 +110,17 @@ body.site-light #main.proof-page .inspection h1 {
 [data-result="invalid"] #proof-status { color: var(--bad); }
 [data-result="invalid"] .inspection-verdict::before { content: "×"; border: 0; background: var(--bad); }
 .inspection-intro .text-link { margin: .65rem 1rem 0 0; }
+/* Reserve space without offering files from the default echo while a payout loads. */
+#inspector[data-result="loading"] .receipt-paper,
+#inspector[data-result="loading"] ~ .proof-offline :is(#offline-originals, .offline-steps) {
+  visibility: hidden;
+}
+/* Even a very short inherited visibility transition can leave the receipt
+   blank for a frame after its verdict appears. Change both together. */
+html[data-a11y-motion="reduce"] .proof-page * { transition-property: none; }
+@media (prefers-reduced-motion: reduce) {
+  .proof-page * { transition-property: none; }
+}
 
 /* The receipt uses its actual signature bits as the machine-readable stripe. */
 .receipt-mat {
@@ -223,6 +234,45 @@ body.site-light #main.proof-page .receipt-head h2 { font-size: 1.22rem; margin: 
   font-size: 1rem;
 }
 .proof-boundary p { margin: 0 0 .35rem; }
+@media (min-width: 801px) {
+  .proof-boundary { grid-template-rows: auto 1fr; row-gap: 1.65rem; }
+  .proof-boundary:has(#trace-record[hidden]) { grid-template-rows: auto; }
+  #trace-record { grid-area: 1 / 2 / 3 / 3; }
+}
+#trace-summary .section-kicker { margin-bottom: 1rem; }
+#trace-totals { font-size: clamp(1.8rem, 3.3vw, 3rem); line-height: 1.1; text-wrap: balance; }
+#trace-totals span { display: inline-block; }
+#trace-record {
+  padding: 1.2rem clamp(1rem, 2.1vw, 1.75rem) .4rem;
+  align-self: start;
+  border: 1px solid var(--home-line);
+  border-radius: .6rem;
+  background: var(--sheet);
+}
+.trace-key, .trace-events strong {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: .25rem 1rem;
+}
+.trace-key code, .trace-events code { color: var(--home-muted); font: 500 .86rem/1.5 var(--font-mono); }
+.trace-events { padding: 0; list-style: none; margin: 1rem 0 0; }
+.trace-events li { padding: .95rem 0 .95rem 1.35rem; border-top: 1px solid var(--home-line); position: relative; }
+.trace-events li::before {
+  content: "";
+  position: absolute;
+  width: .55rem;
+  height: .55rem;
+  left: .06rem;
+  top: 1.36rem;
+  border: 1.5px solid currentColor;
+  border-radius: 50%;
+}
+.trace-events li:first-child::before { background: currentColor; }
+.trace-events li:last-child::before { border-radius: 2px; background: var(--orange); border-color: var(--orange); }
+.trace-events strong { margin-bottom: .15rem; font-weight: 575; line-height: 1.4; }
+.trace-events strong span { font-variant-numeric: tabular-nums; }
 #artifact-title, #your-receipt { scroll-margin-top: 3.5rem; }
 .offline-source { display: flex; flex-wrap: wrap; align-items: baseline; gap: .25rem .75rem; }
 .offline-source strong { color: var(--home-text); }

@@ -183,6 +183,53 @@
     });
   }
 
+  async function readFiles(paths) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 10000);
+    try {
+      return await Promise.all(paths.map(async path => {
+        const response = await fetch(path, {
+          credentials: "omit", redirect: "error", cache: "no-store", signal: controller.signal,
+        });
+        if (!response.ok) throw new Error("File unavailable");
+        return response.json();
+      }));
+    } finally {
+      clearTimeout(timeout);
+      controller.abort();
+    }
+  }
+
+  // Observations are separate from the signed fields. A missing log must
+  // never disable signature verification or substitute another run's totals.
+  async function showResults(bundle) {
+    const evidence = globalThis.AMWRetryEvidence;
+    byId("trace-note").textContent = "Looking for a test log matching this receipt…";
+    let trace;
+    try {
+      const data = run ? evidence.localTrace() : (await readFiles(["/proof/retry-trace.json"]))[0];
+      trace = evidence.checkRun(data, bundle);
+    } catch {
+      byId("trace-note").textContent = (run
+        ? "This tab has no matching log for the local payout."
+        : "The recorded test log is unavailable or does not match this receipt.") +
+        " You can still verify the signature. The receipt alone cannot establish how many times the tool ran.";
+      return;
+    }
+    byId("trace-source").textContent = sampleName + " · Test log";
+    byId("trace-calls").textContent = trace.conflict.dispatches + " tool call.";
+    byId("trace-debits").textContent = trace.conflict.debits + " AMW debit.";
+    byId("trace-key").textContent = trace.request_key;
+    byId("trace-amount").textContent = byId("trace-repeat").textContent = "$" + trace.amount_usd;
+    byId("trace-change").textContent = "$" + trace.changed_amount_usd;
+    byId("trace-original").textContent = trace.original.receipt_id;
+    byId("trace-retry").textContent = trace.retry.receipt_id;
+    byId("trace-conflict").textContent = trace.conflict.error;
+    byId("trace-json").textContent = JSON.stringify(trace, null, 2);
+    byId("trace-fallback").hidden = true;
+    byId("trace-summary").hidden = byId("trace-record").hidden = byId("results-link").hidden = false;
+  }
+
   function displaySample(bundle, snapshot, sample, base) {
     const { claims, signature } = sample;
     const date = claims.created_at.slice(0, 10);
@@ -228,9 +275,11 @@
     enableCopy("copy-downloads", "proof-download-command");
     enableCopy("copy-check", "proof-check-command");
     enableCheck(bundle, sample);
+    if (replay) showResults(bundle);
   }
 
   async function load() {
+    byId("offline-static").hidden = true;
     byId("sample-links").hidden = false;
     // No user-controlled URL or hostname may participate in retrieval.
     if (run !== null && (!local || !replay || !receiptId.test(run) ||
@@ -242,12 +291,12 @@
       return;
     }
     const base = run ? "/_local/replay/" + run + "/" : replay ? "/proof/replay/" : "/proof/";
+    if (replay) {
+      byId("offline-loading").hidden = false;
+      verdict("loading", "loading payout", "Waiting for the matching receipt and public key.");
+    }
     try {
-      const [bundle, snapshot] = await Promise.all(["receipt.json", "trust-keys.json"].map(async (file) => {
-        const response = await fetch(base + file, { credentials: "omit", redirect: "error", cache: "no-store" });
-        if (!response.ok) throw new Error("Sample unavailable");
-        return response.json();
-      }));
+      const [bundle, snapshot] = await readFiles([base + "receipt.json", base + "trust-keys.json"]);
       const sample = readSample(bundle, snapshot);
       if (sample) displaySample(bundle, snapshot, sample, base);
     } catch {
@@ -257,6 +306,8 @@
       verdict("unavailable", run ? "run unavailable" : "sample", run
         ? "This local run may have expired. Showing the historical echo sample instead."
         : "Could not read this receipt or key. Showing the historical echo sample. Retry the downloads before verifying offline.");
+    } finally {
+      byId("offline-loading").hidden = true;
     }
   }
 

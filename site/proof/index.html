@@ -177,7 +177,8 @@
     @@POSTHOG_CONFIG@@
     <script defer src="/analytics.js?v=posthog-2"></script>
     <script defer src="/utm-capture.js?v=utm-2"></script>
-    <script defer src="/proof/proof.js?v=gateway-21"></script>
+    <script defer src="/proof/retry-evidence.js"></script>
+    <script defer src="/proof/proof.js?v=gateway-22"></script>
     <script defer src="/a11y.js?v=gateway-19"></script>
   </head>
   <body class="site-light">
@@ -205,8 +206,9 @@
               <p data-proof-message>Use the offline verifier below to check this published receipt against its key snapshot.</p>
             </div>
           </div>
-          <a class="text-link" href="/#retry-demo" id="start-another" hidden>Start another run <span aria-hidden="true">↗</span></a>
+          <a class="text-link" href="#retry-results" id="results-link" hidden>See retry results <span aria-hidden="true">↓</span></a>
           <a class="text-link" href="#artifact-title">Verify offline <span aria-hidden="true">↓</span></a>
+          <a class="text-link" href="/#retry-demo" id="start-another" hidden>Start another run <span aria-hidden="true">↗</span></a>
         </header>
 
         <div class="receipt-mat">
@@ -265,14 +267,31 @@
         </div>
       </section>
 
-      <section class="proof-boundary" aria-label="Scope of verification">
+      <section class="proof-boundary" id="retry-results" tabindex="-1" aria-label="Scope of verification">
+        <div id="trace-summary" hidden>
+          <p class="section-kicker" id="trace-source"></p>
+          <h2 id="trace-totals"><span id="trace-calls"></span> <span id="trace-debits"></span></h2>
+          <p>The retry recovered the original receipt. The gateway rejected a different amount under the same key. Counts come from the unsigned test log. No money moved.</p>
+        </div>
+        <div id="trace-record" hidden>
+          <p class="trace-key">Request key <code id="trace-key"></code></p>
+          <ol class="trace-events">
+            <li><strong>Original request <span id="trace-amount"></span></strong><code id="trace-original"></code></li>
+            <li><strong>Same-key retry <span id="trace-repeat"></span></strong><code id="trace-retry"></code></li>
+            <li><strong>Rejected change <span id="trace-change"></span></strong><code id="trace-conflict"></code></li>
+          </ol>
+          <details class="receipt-details">
+            <summary>Inspect the test log</summary>
+            <pre tabindex="0"><code id="trace-json"></code></pre>
+          </details>
+        </div>
         <div>
           <h2>What a valid signature tells you</h2>
           <p>The signed fields, including the request and response hashes, match the supplied key. Confirm that key through a trusted channel before relying on the signer’s identity.</p>
         </div>
-        <div>
+        <div id="trace-fallback">
           <h2>Did the tool run twice?</h2>
-          <p>A single receipt cannot establish the number of dispatches or the downstream result. The retry demo shows the gateway’s behavior with a local payout tool.</p>
+          <p id="trace-note">A single receipt cannot establish the number of dispatches or the downstream result. The retry demo shows the gateway’s behavior with a local payout tool.</p>
           <a href="/#retry-demo" class="text-link">Explore the retry demo <span aria-hidden="true">↗</span></a>
         </div>
       </section>
@@ -281,50 +300,54 @@
         <div>
           <p class="section-kicker">Independent check</p>
           <h2 id="artifact-title">Verify offline.</h2>
-          <p class="offline-source"><strong id="offline-sample">Historical echo</strong> <code id="offline-id">@@PROOF_CLAIM_RECEIPT_ID@@</code></p>
-          <p id="offline-warning" hidden>The requested payout is unavailable. The files and commands below are for the historical echo.</p>
-          <p id="sample-context">
-            This historical <code>partner.echo</code> sample uses the gateway’s former issuer label,
-            <code>https://api.thisisatest.tech</code>. Keep this label for the sample.
-          </p>
-          <article class="proof-col replay artifact-downloads">
-            <div class="proof-label">
-              <span>Download originals</span>
-              <span class="badge">4 files</span>
-            </div>
-            <a
-              class="button button-secondary"
-              href="/proof/receipt.json"
-              download
-              data-analytics-event="proof_click" data-cta-id="proof-download-receipt"
-              aria-label="receipt.json: sample Ed25519 receipt"
-              >receipt.json</a
-            >
-            <a
-              class="button button-secondary"
-              href="/proof/trust-keys.json"
-              download
-              data-analytics-event="proof_click" data-cta-id="proof-download-trust-keys"
-              aria-label="trust-keys.json: Ed25519 public keys"
-              >trust-keys.json</a
-            >
-            <a
-              class="button button-secondary"
-              href="/proof/verify_receipt.py"
-              download
-              data-analytics-event="proof_click" data-cta-id="proof-download-verifier"
-              aria-label="verify_receipt.py: standalone offline verifier"
-              >verify_receipt.py</a
-            >
-            <a
-              class="button button-secondary"
-              href="/proof/jcs.py"
-              download
-              data-analytics-event="proof_click" data-cta-id="proof-download-jcs"
-              aria-label="jcs.py: RFC 8785 canonicalization helper required by verify_receipt.py"
-              >jcs.py</a
-            >
-          </article>
+          <p id="offline-loading" role="status" hidden>Loading the payout receipt and its public key…</p>
+          <p id="offline-static">Without JavaScript, the inspector and downloads show only the historical echo.</p>
+          <div id="offline-originals">
+            <p class="offline-source"><strong id="offline-sample">Historical echo</strong> <code id="offline-id">@@PROOF_CLAIM_RECEIPT_ID@@</code></p>
+            <p id="offline-warning" hidden>The requested payout is unavailable. The files and commands below are for the historical echo.</p>
+            <p id="sample-context">
+              This historical <code>partner.echo</code> sample uses the gateway’s former issuer label,
+              <code>https://api.thisisatest.tech</code>. Keep this label for the sample.
+            </p>
+            <article class="proof-col replay artifact-downloads">
+              <div class="proof-label">
+                <span>Download originals</span>
+                <span class="badge">4 files</span>
+              </div>
+              <a
+                class="button button-secondary"
+                href="/proof/receipt.json"
+                download
+                data-analytics-event="proof_click" data-cta-id="proof-download-receipt"
+                aria-label="receipt.json: sample Ed25519 receipt"
+                >receipt.json</a
+              >
+              <a
+                class="button button-secondary"
+                href="/proof/trust-keys.json"
+                download
+                data-analytics-event="proof_click" data-cta-id="proof-download-trust-keys"
+                aria-label="trust-keys.json: Ed25519 public keys"
+                >trust-keys.json</a
+              >
+              <a
+                class="button button-secondary"
+                href="/proof/verify_receipt.py"
+                download
+                data-analytics-event="proof_click" data-cta-id="proof-download-verifier"
+                aria-label="verify_receipt.py: standalone offline verifier"
+                >verify_receipt.py</a
+              >
+              <a
+                class="button button-secondary"
+                href="/proof/jcs.py"
+                download
+                data-analytics-event="proof_click" data-cta-id="proof-download-jcs"
+                aria-label="jcs.py: RFC 8785 canonicalization helper required by verify_receipt.py"
+                >jcs.py</a
+              >
+            </article>
+          </div>
         </div>
         <div class="offline-steps">
           <h3>1. Save all four files together</h3>

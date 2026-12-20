@@ -520,6 +520,85 @@ def test_mismatched_trace_keeps_only_the_published_proof_available(page, retry_t
     page.locator("#lab-proof").click()
     expect(page.locator("#proof-status")).to_have_text("ready to verify")
     expect(page.locator('[data-proof-field="tool"]')).to_have_text(retry_trace["tool"])
+    expect(page.locator("#trace-note")).to_contain_text("does not match")
+    expect(page.locator("#trace-record")).to_be_hidden()
+    expect(page.locator("#results-link")).to_be_hidden()
+    page.locator("#proof-verify").click()
+    expect(page.locator("#proof-status")).to_have_text("signature valid")
+
+
+@pytest.mark.parametrize("width", [320, 878, 1366])
+def test_retry_results_distinguish_observations_from_signed_fields(
+    page, retry_trace, width
+):
+    page.set_viewport_size({"width": width, "height": 768})
+    page.goto(ORIGIN + "/proof/?sample=replay#inspector")
+    expect(page.locator("#results-link")).to_be_visible()
+    expect(page.locator("#proof-status")).to_have_text("ready to verify")
+    page.locator("#results-link").press("Enter")
+    expect(page.locator("#retry-results")).to_be_focused()
+    expect(page.locator("#trace-totals")).to_be_in_viewport()
+    expect(page.locator("#trace-totals")).to_have_text("1 tool call. 1 AMW debit.")
+    expect(page.locator("#trace-summary")).to_contain_text("unsigned test log")
+    expect(page.locator("#trace-key")).to_have_text(retry_trace["request_key"])
+    for step in ("original", "retry"):
+        expect(page.locator("#trace-" + step)).to_have_text(
+            retry_trace[step]["receipt_id"]
+        )
+    expect(page.locator("#trace-conflict")).to_have_text(
+        retry_trace["conflict"]["error"]
+    )
+    expect(page.locator("#trace-change")).to_have_text(
+        "$" + retry_trace["changed_amount_usd"]
+    )
+    page.locator("#trace-record summary").press("Enter")
+    raw = page.locator("#trace-json")
+    expect(raw).to_be_visible()
+    assert json.loads(raw.text_content()) == retry_trace
+    page.locator("#proof-tamper").click()
+    expect(page.locator("#proof-status")).to_have_text("signature invalid")
+    assert json.loads(raw.text_content()) == retry_trace
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    assert page.evaluate("sessionStorage.getItem('amw:latest-local-payout')") is None
+    page.locator("#echo-sample").click()
+    expect(page.locator("#proof-status")).to_have_text("ready to verify")
+    expect(page.locator("#sample-label")).to_have_text("Historical echo")
+    expect(page.locator("#trace-record")).to_be_hidden()
+    expect(page.locator("#results-link")).to_be_hidden()
+
+
+@pytest.mark.parametrize("timeout", [False, True], ids=["slow-keys", "timeout"])
+def test_payout_downloads_wait_for_both_files(page, output, timeout):
+    page.emulate_media(reduced_motion="reduce")
+    page.clock.install()
+    pending = []
+    keys = ORIGIN + "/proof/replay/trust-keys.json"
+    page.route(keys, lambda route: pending.append(route))
+    with page.expect_request(keys):
+        page.goto(ORIGIN + "/proof/?sample=replay#artifact-title")
+    expect(page.locator("#offline-loading")).to_be_visible()
+    expect(page.locator(".receipt-paper")).to_be_hidden()
+    expect(page.locator(".artifact-downloads")).to_be_hidden()
+    expect(page.locator(".offline-steps")).to_be_hidden()
+    expect(page.locator("#your-receipt")).to_be_visible()
+    receipt = page.locator(".artifact-downloads a").first
+    if timeout:
+        page.clock.fast_forward(11000)
+        expect(page.locator("#offline-warning")).to_be_visible()
+        expect(page.locator("#offline-sample")).to_have_text("Historical echo")
+        expect(receipt).to_have_attribute("href", "/proof/receipt.json")
+        expect(page.locator("#trace-record")).to_be_hidden()
+    else:
+        pending[0].fulfill(path=output / "proof/replay/trust-keys.json")
+        expect(page.locator("#offline-sample")).to_have_text("Recorded payout")
+        expect(receipt).to_have_attribute("href", "/proof/replay/receipt.json")
+        expect(page.locator("#offline-warning")).to_be_hidden()
+    expect(page.locator("#offline-loading")).to_be_hidden()
+    receipt_id = page.locator('[data-proof-field="receipt_id"]')
+    expect(receipt_id).to_have_css("transition-property", "none")
+    expect(receipt_id).to_have_text(page.locator("#offline-id").text_content())
+    expect(receipt).to_be_visible()
+    expect(page.locator(".offline-steps")).to_be_visible()
 
 
 @pytest.mark.parametrize("width", [390, 1440])
@@ -550,6 +629,7 @@ def test_offline_commands_follow_the_selected_payout(page, width, retry_trace):
     """)
     page.goto(ORIGIN + "/proof/?sample=replay#artifact-title")
     expect(page.locator("#offline-sample")).to_have_text("Recorded payout")
+    expect(page.locator("#offline-static")).to_be_hidden()
     expect(page.locator("#offline-id")).to_have_text(retry_trace["retry"]["receipt_id"])
     expect(page.locator("#replay-sample")).to_have_attribute("aria-current", "page")
     expect(page.locator("#offline-warning")).to_be_hidden()
@@ -610,6 +690,10 @@ def test_proof_without_javascript_shows_the_published_sample(browser, output):
         page.set_content((proof / "index.html").read_text(encoding="utf-8"))
         expect(page.locator("[data-proof-status]")).to_have_text("sample")
         expect(page.locator("[data-proof-message]")).to_contain_text("offline verifier")
+        expect(page.locator("#offline-static")).to_be_visible()
+        expect(page.locator("#offline-static")).to_contain_text(
+            "only the historical echo"
+        )
         fields = page.locator("[data-proof-field]")
         expect(fields).to_have_count(8)
         for field in fields.all():
@@ -800,6 +884,31 @@ def test_retry_guide_and_pilot_intake(page):
     assert pilot.evaluate(
         "el => getComputedStyle(el).color !== getComputedStyle(el).backgroundColor"
     )
+
+
+def test_mobile_accessibility_panel_returns_to_its_trigger(page):
+    page.set_viewport_size({"width": 320, "height": 548})
+    page.goto(ORIGIN + "/proof/")
+    toggle = page.locator(".site-nav .amw-a11y-toggle")
+    panel = page.locator("#amw-a11y-panel")
+    toggle.press("Enter")
+    expect(panel).to_be_focused()
+    page.keyboard.press("Shift+Tab")
+    expect(toggle).to_be_focused()
+    expect(panel).to_be_hidden()
+    toggle.press("Enter")
+    page.keyboard.press("Tab")
+    smaller = page.get_by_role("button", name="Decrease text size")
+    expect(smaller).to_be_focused()
+    page.keyboard.press("Tab")
+    expect(page.get_by_role("button", name="Increase text size")).to_be_focused()
+    page.keyboard.press("Shift+Tab")
+    expect(smaller).to_be_focused()
+    page.keyboard.press("Shift+Tab")
+    expect(toggle).to_be_focused()
+    expect(toggle).to_have_attribute("aria-expanded", "false")
+    page.keyboard.press("Tab")
+    expect(page.get_by_role("button", name="Menu")).to_be_focused()
 
 
 def test_demo_key_continues_to_commands_without_reissuing(page):
@@ -1080,6 +1189,41 @@ def test_break_even_without_guessing_the_reduction(page):
     expect(page.locator("[data-fit-guidance]")).to_contain_text("equals monthly cost")
     page.locator("#fit-rate").fill("0")
     expect(page.locator("#fit-break-even")).to_be_hidden()
+
+
+def test_calculator_names_each_invalid_percentage_and_keeps_focus(page):
+    page.set_viewport_size({"width": 320, "height": 640})
+    page.goto(ORIGIN + "/pilot/#economic-fit")
+    page.locator("#fit-example-load").click()
+    rate = page.locator("#fit-rate")
+    reduction = page.locator("#fit-reduction")
+    rate.fill("101")
+    reduction.fill("-1")
+    expect(reduction).to_be_focused()
+    expect(page.locator(".fit-dashboard")).to_be_hidden()
+    expect(page.locator(".fit-error:visible")).to_have_count(2)
+    for key, label in [("rate", "Duplicate rate"), ("reduction", "Expected reduction")]:
+        error = page.locator(f"#fit-{key}-error")
+        expect(error).to_contain_text(label + " must be between 0% and 100%")
+        expect(page.locator("[data-fit-guidance]")).to_contain_text(
+            error.text_content()
+        )
+        assert (
+            f"fit-{key}-error"
+            in page.locator(f"#fit-{key}").get_attribute("aria-describedby").split()
+        )
+    assert "fit-rate-help" in rate.get_attribute("aria-describedby").split()
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    reduction.fill("80")
+    expect(page.locator("#fit-reduction-error")).to_be_hidden()
+    expect(page.locator("#fit-rate-error")).to_be_visible()
+    rate.fill("0.01")
+    expect(rate).to_be_focused()
+    expect(page.locator(".fit-error:visible")).to_have_count(0)
+    expect(page.locator("#fit-required")).to_have_text("560%")
+    page.locator("[data-fit-alternative] a").click()
+    expect(page).to_have_url(ORIGIN + "/compare/#provider-fit")
+    expect(page.locator("#provider-title")).to_be_in_viewport()
 
 
 def test_fit_model_handles_invalid_zero_and_unknown_cost(page):

@@ -11,6 +11,7 @@ const publishedBundle = JSON.parse(source("receipt.json"));
 const publishedKeys = JSON.parse(source("trust-keys.json"));
 const replayBundle = JSON.parse(source("replay/receipt.json"));
 const replayKeys = JSON.parse(source("replay/trust-keys.json"));
+const trace = JSON.parse(source("retry-trace.json"));
 const sample = JSON.parse(publishedBundle.signing_input);
 const published = "https://www.agentmiddleware.dev";
 const local = "http://127.0.0.1:8744";
@@ -30,7 +31,7 @@ function element(props = {}) {
 // Use the page's actual selectors, bundled samples and Web Crypto verification.
 async function showProof({
   bundle = publishedBundle, keys = publishedKeys, unavailable,
-  origin = published, query = "", crypto = webcrypto,
+  origin = published, query = "", crypto = webcrypto, stored = trace,
 } = {}) {
   const ids = Object.fromEntries([...markup.matchAll(/\bid="([^"]+)"([^>]*)>/g)]
     .map(([, id, attrs]) => [id, element({ hidden: attrs.includes("hidden") })]));
@@ -53,14 +54,19 @@ async function showProof({
       return downloads.find((link) => selector === '[href="' + link.href + '"]');
     },
   };
-  runInNewContext(script, {
+  runInNewContext("window = globalThis;\n" + source("retry-evidence.js") + "\n" + script, {
     document, crypto, TextEncoder, atob, btoa, URLSearchParams, innerHeight: 568,
+    AbortController, setTimeout, clearTimeout,
+    sessionStorage: { getItem() { return JSON.stringify(stored); } },
     location: new URL(origin + "/proof/" + query),
     async fetch(path) {
       requests.push(path);
       return {
         ok: path !== unavailable,
-        async json() { return structuredClone(path.endsWith("receipt.json") ? bundle : keys); },
+        async json() {
+          if (path === "/proof/retry-trace.json") return structuredClone(trace);
+          return structuredClone(path.endsWith("receipt.json") ? bundle : keys);
+        },
       };
     },
   });
@@ -89,6 +95,14 @@ for (const [name, bundle, keys, query, base, origin] of [
     assert.equal(ids["offline-warning"].hidden, true);
     assert.equal(ids["local-sample"].hidden, origin !== local);
     assert.equal(ids["start-another"].hidden, origin !== local);
+    assert.equal(ids["trace-record"].hidden, !query);
+    assert.equal(ids["results-link"].hidden, !query);
+    if (query) {
+      assert.equal(ids["trace-original"].textContent, bundle.receipt_id);
+      assert.equal(ids["trace-retry"].textContent, bundle.receipt_id);
+      assert.equal(ids["trace-conflict"].textContent, trace.conflict.error);
+      assert.deepEqual(JSON.parse(ids["trace-json"].textContent), trace);
+    }
     assert.ok(message.textContent.toLowerCase().startsWith(name));
     assert.equal(ids["proof-check"].scrolled, undefined);
     assert.equal(ids["proof-actions"].hidden, false);
@@ -123,9 +137,24 @@ for (const [name, bundle, keys, query, base, origin] of [
     assert.equal(status.textContent, "signature valid");
     assert.equal(message.textContent, validMessage);
     assert.deepEqual(raw(), bundle);
-    assert.deepEqual(requests, files);
+    assert.deepEqual(requests, query && origin === published ? [...files, "/proof/retry-trace.json"] : files);
   });
 }
+
+test("local receipt checks survive missing or stale tab logs without using the published trace", async () => {
+  for (const stored of [null, { ...trace, retry: { ...trace.retry, receipt_id: sample.receipt_id } }]) {
+    const id = replayBundle.receipt_id;
+    const { ids, requests, status, verify } = await showProof({
+      bundle: replayBundle, keys: replayKeys, origin: local, query: "?sample=replay&run=" + id, stored,
+    });
+    assert.equal(ids["trace-record"].hidden, true);
+    assert.equal(ids["results-link"].hidden, true);
+    assert.match(ids["trace-note"].textContent, /no matching log/);
+    await verify.click();
+    assert.equal(status.textContent, "signature valid");
+    assert.deepEqual(requests, ["receipt.json", "trust-keys.json"].map(file => "/_local/replay/" + id + "/" + file));
+  }
+});
 
 test("a completed check does not scroll a reader back to offscreen controls", async () => {
   const { ids, verify, status } = await showProof();

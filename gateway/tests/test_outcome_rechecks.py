@@ -187,8 +187,9 @@ async def test_failed_recheck_backs_off_without_forgetting_success(
 
 
 @pytest.mark.parametrize("clock", ["same_time", "deadline"])
+@pytest.mark.parametrize("write_fails", [False, True])
 async def test_stale_or_out_of_window_contradiction_cannot_append(
-    clean_database, case, monkeypatch, clock
+    clean_database, case, monkeypatch, clock, write_fails
 ):
     monkeypatch.setattr(get_settings(), "OUTCOME_RECHECK_SUCCESSES", True)
     records = [_refund(case)]
@@ -214,8 +215,14 @@ async def test_stale_or_out_of_window_contradiction_cannot_append(
         )
         return result
 
+    async def interrupted_write(*args, **kwargs):
+        raise RuntimeError("temporary recording failure")
+
     monkeypatch.setattr(outcomes.adapters, "read_back", cross_boundary)
-    assert await outcomes.reconcile_outcomes() == 1
+    if write_fails:
+        monkeypatch.setattr(outcomes, "_record", interrupted_write)
+    expected = 0 if write_fails and clock == "same_time" else 1
+    assert await outcomes.reconcile_outcomes() == expected
     assert await outcomes.get_outcome(receipt.receipt_id) == first
     assert (await _attempt(case)).reconcile_status == (
         "rechecking" if clock == "same_time" else "confirmed_success"

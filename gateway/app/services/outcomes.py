@@ -486,6 +486,12 @@ async def _schedule(
         raise OutcomeError("outcome_lease_lost")
 
 
+def _readback_trust(binding: _Binding, fields: ObservationFields) -> Trust:
+    if fields.observation_source == _SOURCES[binding.contract]:
+        return "provider_readback"
+    return "none"
+
+
 async def _record(
     receipt_id: str,
     fields: ObservationFields,
@@ -508,9 +514,7 @@ async def _record(
             else:
                 if binding.attempt.reconcile_lease_owner != lease:
                     raise OutcomeError("outcome_lease_lost")
-                trust = "none"
-                if fields.observation_source == _SOURCES[binding.contract]:
-                    trust = "provider_readback"
+                trust = _readback_trust(binding, fields)
             decision = _decide(binding, fields, trust, now)
             # SQLite can see a concurrent commit between two SELECTs even
             # inside session.begin(). Read the head before checking historical
@@ -606,28 +610,40 @@ def _due(now: datetime) -> tuple[Any, ...]:
     )
 
 
-async def _expired_recheck_status(
-    session: AsyncSession, receipt_id: str, attempt_id: str, lease: str
+async def _failed_recheck_status(
+    session: AsyncSession,
+    receipt_id: str,
+    attempt_id: str,
+    lease: str,
+    fields: ObservationFields | None,
+    now: datetime,
 ) -> str:
-    """Close from authenticated evidence, never from the queue state alone."""
+    """Recover from a failed probe using the same evidence rules as _record."""
     try:
         binding = await _binding(session, receipt_id, writing=True)
         attempt = binding.attempt
         if attempt.attempt_id != attempt_id or attempt.reconcile_lease_owner != lease:
             raise OutcomeError("outcome_lease_lost")
         latest = await _find(session, binding)
+        if (
+            attempt.reconcile_status != "rechecking"
+            or latest is None
+            or latest.observation_trust != "provider_readback"
+            or latest.outcome != "confirmed_success"
+        ):
+            return "operator_review"
+        if fields is not None and fields.verdict == "FAIL":
+            trust = _readback_trust(binding, fields)
+            decision = _decide(binding, fields, trust, now)
+            # A qualifying contradiction was lost when the write rolled back.
+            # Stale or inconclusive reads would only have advanced the schedule.
+            if not _keep_verified_observation(latest, fields, trust, decision, binding):
+                return "operator_review"
+        return _status(binding, latest, now)
     except OutcomeError as exc:
         if exc.reason == "outcome_lease_lost":
             raise
         return "operator_review"
-    if (
-        attempt.reconcile_status == "rechecking"
-        and latest is not None
-        and latest.observation_trust == "provider_readback"
-        and latest.outcome == "confirmed_success"
-    ):
-        return "confirmed_success"
-    return "operator_review"
 
 
 async def _probe(receipt_id: str, attempt_id: str, created_at: datetime) -> bool:
@@ -669,23 +685,17 @@ async def _probe(receipt_id: str, attempt_id: str, created_at: datetime) -> bool
         now = utc_now()
         deadline = created_at + OBSERVATION_WINDOW
         rechecking = prior_status == "rechecking"
-        # A timely contradiction can be lost if the revision write rolls
-        # back. A later empty read must not silently close that case.
-        unrecorded_mismatch = (
-            rechecking
-            and fields is not None
-            and fields.verdict == "FAIL"
-            and to_naive_utc(datetime.fromisoformat(fields.observed_at)) < deadline
-        )
         async with get_session_factory()() as session, session.begin():
-            if invalid or unrecorded_mismatch:
+            if invalid:
                 status = "operator_review"
+            elif rechecking and (
+                now >= deadline or (fields is not None and fields.verdict == "FAIL")
+            ):
+                status = await _failed_recheck_status(
+                    session, receipt_id, attempt_id, lease, fields, now
+                )
             elif now < deadline:
                 status = "rechecking" if rechecking else "observing"
-            elif rechecking:
-                status = await _expired_recheck_status(
-                    session, receipt_id, attempt_id, lease
-                )
             else:
                 status = "operator_review"
             await _schedule(

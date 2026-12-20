@@ -61,14 +61,14 @@
     @@FONT_PRELOADS@@
     <link rel="stylesheet" href="/fonts.css?v=@@FONTS_CSS_VERSION@@" />
     <link rel="stylesheet" href="/styles.css?v=@@STYLES_CSS_VERSION@@" />
-    <link rel="stylesheet" href="/pilot/pilot.css?v=outcomes-1" />
+    <link rel="stylesheet" href="/pilot/pilot.css?v=intake-1" />
     <script src="/a11y-preload.js?v=gateway-19"></script>
     @@POSTHOG_CONFIG@@
     <script defer src="/analytics.js?v=posthog-2"></script>
     <script defer src="/utm-capture.js?v=utm-2"></script>
-    <script defer src="/pilot-fit.js?v=pilot-4"></script>
+    <script defer src="/pilot-fit.js?v=pilot-5"></script>
     <script defer src="/pilot/staging-check.js?v=outcomes-1"></script>
-    <script defer src="/pilot/staging-ui.js?v=outcomes-1"></script>
+    <script defer src="/pilot/staging-ui.js?v=outcomes-2"></script>
     <script defer src="/a11y.js?v=gateway-19"></script>
   </head>
   <body class="site-light">
@@ -220,6 +220,7 @@
           </div>
           <p class="staging-limit">Based on your answers only. This check cannot authorize a replacement action or production use.</p>
           <a id="staging-next" href="/docs/pilot-operations/#5-2-response-procedure" hidden>Review reconciliation steps&nbsp;<span aria-hidden="true">↗</span></a>
+          <a id="staging-brief" href="#brief" hidden>Review the pilot questions&nbsp;<span aria-hidden="true">↓</span></a>
           <div class="staging-actions">
             <button type="button" id="staging-copy">Copy summary</button>
             <button type="button" id="staging-reset">Clear answers</button>
@@ -275,12 +276,12 @@
             </div>
             <p id="fit-cost-help">Include the service quote, operations, and setup costs spread over time. Leave unknown values blank.</p>
           </fieldset>
-          <div id="fit-estimate" class="fit-result" tabindex="-1" role="status" aria-label="Monthly estimate" aria-live="polite" aria-atomic="true" data-fit-result hidden>
+          <div id="fit-estimate" class="fit-result" tabindex="0" role="region" aria-label="Monthly estimate" aria-describedby="fit-announcement" data-fit-result hidden>
             <div class="fit-caption"><span>Monthly estimate</span><span id="fit-source">Your inputs</span></div>
             <div class="fit-dashboard" hidden>
               <div id="fit-break-even" hidden>
                 <span>Reduction needed to break even</span>
-                <output id="fit-required" for="fit-actions fit-rate fit-loss fit-cost"></output>
+                <span id="fit-required"></span>
               </div>
               <div class="fit-chart">
                 <div class="bar-title">Duplicate losses today <span id="fit-current"></span></div>
@@ -299,6 +300,7 @@
             <p data-fit-alternative hidden><a href="/compare/#provider-fit">Check if your provider is enough <span aria-hidden="true">↗</span></a></p>
           </div>
         </div>
+        <p id="fit-announcement" role="status" aria-atomic="true"></p>
         <div class="fit-notes">
           <p id="fit-assumptions">This estimate covers duplicate losses only. Monthly amounts are rounded to cents. Validate any expected reduction in staging. Inputs stay in this tab and won’t be added to your email.</p>
           <details class="fit-example">
@@ -310,23 +312,11 @@
           <noscript><p>Use the formula and example above to estimate fit, then include any relevant assumptions in your email.</p></noscript>
         </div>
       </section>
-      <section id="brief" class="pilot-brief" aria-labelledby="brief-title">
+      <section id="brief" class="pilot-brief" tabindex="-1" aria-labelledby="brief-title">
         <div>
           <p class="section-kicker">Pilot intake</p>
           <h2 id="brief-title">Start with two questions.</h2>
-          <p>Two short answers are enough for a first email. We’ll reply in writing about whether a staging test fits.</p>
-          <p>Use synthetic or redacted examples only. Leave out credentials, production secrets, and customer data.</p>
-          <div class="pilot-contact">
-            <a class="button button-primary" href="@@PILOT_EMAIL_HREF@@" data-analytics-event="email_click" data-cta-id="pilot-brief-email">Open email draft <span aria-hidden="true">↗</span></a>
-            <a href="mailto:@@PUBLIC_CONTACT_EMAIL@@" data-analytics-event="email_click" data-cta-id="pilot-contact-email">@@PUBLIC_CONTACT_EMAIL@@</a>
-            <!-- booking:start -->
-            <a href="@@PUBLIC_BOOKING_URL@@" target="_blank" rel="noopener noreferrer"
-              data-analytics-event="booking_click" data-cta-id="pilot-booking"
-              aria-label="Book a call if your scenario needs one (opens in a new tab)"
-              >Book a call if your scenario needs one <span aria-hidden="true">↗</span></a>
-            <span class="booking-context">@@BOOKING_CONTEXT@@</span>
-            <!-- booking:end -->
-          </div>
+          <p>Send two short answers. We’ll reply by email about whether a staging test fits.</p>
         </div>
         <div class="pilot-questions">
           <ol>
@@ -341,6 +331,26 @@
               <li>Who owns the budget and when they expect to decide.</li>
             </ul>
           </details>
+        </div>
+        <div class="pilot-send">
+          <p>Use synthetic or redacted examples only. Leave out credentials, production secrets, and customer data.</p>
+          <div class="pilot-contact">
+            <a class="button button-primary" href="@@PILOT_EMAIL_HREF@@" data-analytics-event="email_click" data-cta-id="pilot-brief-email">Open email draft <span aria-hidden="true">↗</span></a>
+            <button id="pilot-copy" type="button" hidden>
+              <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2"/></svg>
+              Copy draft
+            </button>
+            <a class="pilot-recipient" href="mailto:@@PUBLIC_CONTACT_EMAIL@@" data-analytics-event="email_click" data-cta-id="pilot-contact-email">@@PUBLIC_CONTACT_EMAIL@@</a>
+            <!-- booking:start -->
+            <a href="@@PUBLIC_BOOKING_URL@@" target="_blank" rel="noopener noreferrer"
+              data-analytics-event="booking_click" data-cta-id="pilot-booking"
+              aria-label="Book a call if your scenario needs one (opens in a new tab)"
+              >Book a call if your scenario needs one <span aria-hidden="true">↗</span></a>
+            <span class="booking-context">@@BOOKING_CONTEXT@@</span>
+            <!-- booking:end -->
+          </div>
+          <p id="pilot-copy-message" role="status"></p>
+          <textarea id="pilot-copy-text" aria-label="Email draft for manual copying" rows="9" readonly hidden></textarea>
         </div>
       </section>
       <aside class="local-proof">

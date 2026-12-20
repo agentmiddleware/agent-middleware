@@ -23,6 +23,8 @@
   const scenario = document.getElementById("fit-scenario");
   const load = document.getElementById("fit-example-load");
   const source = document.getElementById("fit-source");
+  const estimate = document.getElementById("fit-estimate");
+  const announcement = document.getElementById("fit-announcement");
   const money = new Intl.NumberFormat("en-US", {
     style: "currency", currency: "USD", maximumFractionDigits: 2
   });
@@ -128,11 +130,21 @@
     }
   }
 
+  // Update the chart while typing, but announce one short summary on commit.
+  function announce() {
+    const text = dashboard.hidden ? summary.textContent :
+      "Monthly duplicate loss " + document.getElementById("fit-current").textContent + "." +
+      (breakEven.hidden ? "" : " Reduction needed to break even " + required.textContent + ".") +
+      (scenario.hidden ? "" : " Estimated avoided loss " + document.getElementById("fit-avoided").textContent + ".");
+    if (announcement.textContent !== text) announcement.textContent = text;
+  }
+
   function fill(values) {
     fields.forEach((field, i) => { field.value = values[i]; });
     load.textContent = previous ? "Restore inputs" : "Load example";
     source.textContent = previous ? "Example only" : "Your inputs";
     update();
+    announce();
   }
 
   load.addEventListener("click", () => {
@@ -153,6 +165,13 @@
   calculator.addEventListener("input", () => {
     if (previous) source.textContent = "Edited example";
     update();
+  });
+  calculator.addEventListener("change", announce);
+  estimate.addEventListener("focus", () => {
+    // Tab can center the tall chart with its headline above the viewport.
+    if (estimate.matches(":focus-visible")) {
+      estimate.scrollIntoView({ block: "start", behavior: "instant" });
+    }
   });
   calculator.querySelector("[data-fit-inputs]").hidden = false;
   calculator.querySelector("[data-fit-result]").hidden = false;

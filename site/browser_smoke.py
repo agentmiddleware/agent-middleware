@@ -1,4 +1,4 @@
-"""Test the production build in Chromium without contacting external services."""
+"""Test the production build in a local browser without contacting external services."""
 
 import json
 import os
@@ -8,6 +8,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from check_site_links import check_site_links
 from playwright.sync_api import expect, sync_playwright
 
 SITE = Path(__file__).resolve().parent
@@ -31,12 +32,30 @@ def output(tmp_path_factory):
     return target
 
 
+def test_site_references(output):
+    errors = check_site_links(output)
+    assert not errors, "\n".join(errors)
+
+
+def press_tab(page, *, reverse=False):
+    # Option-Tab includes links and buttons in macOS WebKit's focus order.
+    mac_webkit = (
+        sys.platform == "darwin" and page.context.browser.browser_type.name == "webkit"
+    )
+    key = "Alt+Tab" if mac_webkit else "Tab"
+    page.keyboard.press(("Shift+" if reverse else "") + key)
+
+
 @pytest.fixture(scope="module")
 def browser():
+    engine = os.getenv("AMW_SITE_BROWSER", "chromium")
+    if engine not in {"chromium", "firefox", "webkit"}:
+        pytest.fail("AMW_SITE_BROWSER must be chromium, firefox or webkit")
     with sync_playwright() as playwright:
-        instance = playwright.chromium.launch(
-            executable_path=os.getenv("CHROMIUM_EXECUTABLE_PATH")
-        )
+        options = {}
+        if engine == "chromium" and os.getenv("CHROMIUM_EXECUTABLE_PATH"):
+            options["executable_path"] = os.environ["CHROMIUM_EXECUTABLE_PATH"]
+        instance = getattr(playwright, engine).launch(**options)
         yield instance
         instance.close()
 
@@ -313,9 +332,9 @@ def test_demo_retry_is_manual_and_dialog_restores_focus(page):
     expect(retry).to_be_enabled()
     assert requests == ["POST"]
     retry.focus()
-    page.keyboard.press("Tab")
+    press_tab(page)
     expect(page.locator("#home-key-close")).to_be_focused()
-    page.keyboard.press("Shift+Tab")
+    press_tab(page, reverse=True)
     expect(retry).to_be_focused()
     retry.click()
     expect(retry).to_be_disabled()
@@ -535,7 +554,7 @@ def test_retry_guidance_keeps_the_decision_and_matching_proof_in_view(
     expect(mode).to_contain_text("Recorded")
     primary_color = action.evaluate("node => getComputedStyle(node).color")
     expect(guide).to_be_in_viewport(ratio=1)
-    page.keyboard.press("Tab")
+    press_tab(page)
     expect(guide).to_be_focused()
     page.keyboard.press("Enter")
     expect_decision("uncertain", action)
@@ -831,12 +850,12 @@ def test_docs_skip_navigation_and_reflow(page):
     sidebar = page.locator(".docs-sidebar details")
     expect(sidebar).to_have_js_property("open", False)
     expect(page.locator("article h1")).to_be_in_viewport()
-    page.keyboard.press("Tab")
+    press_tab(page)
     page.keyboard.press("Enter")
     expect(page.locator("#docs-content")).to_be_focused()
-    page.keyboard.press("Tab")
+    press_tab(page)
     expect(page.locator("article a").first).to_be_focused()
-    page.keyboard.press("Tab")
+    press_tab(page)
     expect(page.locator("article pre").first).to_be_focused()
     sidebar.locator("summary").click()
     expect(sidebar).to_have_js_property("open", True)
@@ -882,7 +901,7 @@ def test_settings_never_cover_focus_outside_the_panel(page):
     expect(panel).to_be_visible()
     panel.locator("button").last.focus()
     for _ in range(3):
-        page.keyboard.press("Tab")
+        press_tab(page)
         if not panel.is_visible():
             break
     expect(panel).to_be_hidden()
@@ -956,7 +975,7 @@ def test_homepage_reflows_with_large_text_and_mobile_menu(page, width):
         page.keyboard.press("Enter")
         expect(page.locator("#nav-links")).to_be_visible()
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-        page.keyboard.press("Tab")
+        press_tab(page)
         expect(page.get_by_role("link", name="How it works")).to_be_focused()
         page.keyboard.press("Escape")
         expect(menu).to_be_focused()
@@ -1014,21 +1033,21 @@ def test_mobile_accessibility_panel_returns_to_its_trigger(page):
     panel = page.locator("#amw-a11y-panel")
     toggle.press("Enter")
     expect(panel).to_be_focused()
-    page.keyboard.press("Shift+Tab")
+    press_tab(page, reverse=True)
     expect(toggle).to_be_focused()
     expect(panel).to_be_hidden()
     toggle.press("Enter")
-    page.keyboard.press("Tab")
+    press_tab(page)
     smaller = page.get_by_role("button", name="Decrease text size")
     expect(smaller).to_be_focused()
-    page.keyboard.press("Tab")
+    press_tab(page)
     expect(page.get_by_role("button", name="Increase text size")).to_be_focused()
-    page.keyboard.press("Shift+Tab")
+    press_tab(page, reverse=True)
     expect(smaller).to_be_focused()
-    page.keyboard.press("Shift+Tab")
+    press_tab(page, reverse=True)
     expect(toggle).to_be_focused()
     expect(toggle).to_have_attribute("aria-expanded", "false")
-    page.keyboard.press("Tab")
+    press_tab(page)
     expect(page.get_by_role("button", name="Menu")).to_be_focused()
 
 
@@ -1191,8 +1210,9 @@ def test_compare_compact_defaults_preserve_an_explicit_choice(page):
 @pytest.mark.parametrize("page", [False], indirect=True)
 def test_compare_without_js_exposes_the_complete_scrollable_table(page):
     page.set_viewport_size({"width": 320, "height": 700})
-    page.goto(ORIGIN + "/compare/")
-    page.evaluate("document.fonts.ready")
+    # With scripts disabled, Firefox can leave the font promise pending.
+    # Let the intercepted font requests finish before measuring the table.
+    page.goto(ORIGIN + "/compare/", wait_until="networkidle")
     expect(page.locator("#provider-title")).to_have_text(
         "Is provider idempotency enough?"
     )
@@ -1249,6 +1269,10 @@ def test_pilot_path_is_keyboard_accessible(page, request):
     expect(page.locator("#repeat-call-note")).to_be_visible()
     expect(page.locator(".to-agent")).to_have_css("stroke", "rgb(255, 100, 26)")
     if not request.node.callspec.params["page"]:
+        expect(page.locator("#pilot-copy")).to_be_hidden()
+        expect(page.locator("#brief .pilot-questions ol li")).to_have_count(2)
+        expect(page.locator("#brief .pilot-recipient")).to_be_visible()
+        expect(page.locator("#brief .button-primary")).to_be_visible()
         expect(page.locator("#fit-example-load")).to_be_hidden()
         page.locator(".fit-example summary").click()
         expect(page.locator(".fit-example")).to_contain_text("$35 per duplicate")
@@ -1271,6 +1295,8 @@ def test_staging_check_separates_provider_evidence_from_gateway_results(page):
     copy = page.locator("#staging-copy")
     email = page.locator(".pilot-contact .button-primary")
     original = email.get_attribute("href")
+    intake = page.locator("#staging-brief")
+    expect(intake).to_be_hidden()
     requests = []
     page.on("request", lambda req: requests.append(req.url))
     expect(result).to_have_attribute("data-state", "empty")
@@ -1285,12 +1311,17 @@ def test_staging_check_separates_provider_evidence_from_gateway_results(page):
     page.locator('input[value="missing"]').check()
     expect(result).to_have_attribute("data-state", "unresolved")
     expect(page.locator("#staging-next")).to_be_visible()
+    expect(intake).to_be_hidden()
     page.locator('input[name="provider"][value="none"]').check()
     expect(result).to_have_attribute("data-state", "review")
     expect(page.locator("#staging-guidance")).to_contain_text("did not happen")
     page.locator('input[value="one"]').check()
     expect(result).to_have_attribute("data-state", "consistent")
     expect(page.locator("#staging-next")).to_be_hidden()
+    expect(intake).to_be_visible()
+    intake.press("Enter")
+    expect(page.locator("#brief")).to_be_focused()
+    expect(page.locator("#brief-title")).to_be_in_viewport(ratio=1)
     copy.press("Enter")
     expect(page.locator("#staging-message")).to_have_text("Summary copied.")
     (summary,) = page.evaluate("window.copies")
@@ -1303,6 +1334,7 @@ def test_staging_check_separates_provider_evidence_from_gateway_results(page):
     page.locator('input[value="conflict"]').check()
     expect(result).to_have_attribute("data-state", "review")
     expect(page.locator("#staging-message")).to_be_empty()
+    expect(intake).to_be_hidden()
     page.locator("#staging-reset").press("Enter")
     expect(result).to_have_attribute("data-state", "empty")
     expect(page.locator("#staging-questions input:checked").first).to_be_focused()
@@ -1332,10 +1364,10 @@ def test_uncertain_receipt_and_matching_provider_record_stay_separate(
     progress = page.locator("#staging-progress")
     for name in ("replay", "counts", "signature"):
         questions.locator(f'input[name="{name}"][value="yes"]').check()
-    questions.locator('input[value="one"]').check()
+    questions.locator('input[value="one"]').press("Space")
     expect(result).to_have_attribute("data-state", "partial")
     expect(progress).to_have_text("4 of 5 answered")
-    page.keyboard.press("Tab")
+    press_tab(page)
     expect(page.locator("#staging-view")).to_be_focused()
     page.keyboard.press("Enter")
     expect(result).to_be_focused()
@@ -1432,7 +1464,7 @@ def test_enlarged_fit_estimate_has_a_keyboard_return_path(page):
     view.press("Enter")
     expect(page.locator("#fit-estimate")).to_be_focused()
     expect(page.locator("#fit-required")).to_be_in_viewport(ratio=1)
-    page.keyboard.press("Tab")
+    press_tab(page)
     expect(page.locator("#fit-edit")).to_be_focused()
     page.keyboard.press("Enter")
     expect(page.locator("#fit-actions")).to_be_focused()
@@ -1548,3 +1580,160 @@ def test_fit_model_handles_invalid_zero_and_unknown_cost(page):
     )
     expect(page.locator("[data-fit-alternative]")).to_be_hidden()
     expect(page.locator("[data-fit-next]")).to_be_hidden()
+
+
+@pytest.mark.parametrize("denied", [False, True], ids=["webmail", "manual"])
+def test_pilot_draft_contains_only_the_fixed_prompts(page, denied):
+    page.emulate_media(reduced_motion="reduce")
+    page.add_init_script("""
+        Object.defineProperty(navigator, "clipboard", {value: {
+            writeText: async text => {
+                if (window.denied) throw new Error("Clipboard disabled");
+                window.copied = text;
+            }
+        }});
+    """)
+    page.goto(ORIGIN + "/pilot/#brief")
+    page.evaluate("flag => {window.denied = flag}", denied)
+    link = page.locator("#brief .button-primary")
+    href = link.get_attribute("href")
+    draft = parse_qs(urlsplit(href).query)
+    expected = "Subject: " + draft["subject"][0] + "\n\n" + draft["body"][0]
+    page.locator('input[name="outcome"][value="uncertain"]').check()
+    page.locator("#fit-actions").fill("918273")
+    page.evaluate("document.fonts.ready")
+    requests = []
+    page.on("request", lambda req: requests.append(req.url))
+    copy = page.locator("#pilot-copy")
+    copy.press("Enter")
+    manual = page.locator("#pilot-copy-text")
+    status = page.locator("#pilot-copy-message")
+    if denied:
+        expect(status).to_have_text("Select and copy the draft below.")
+        expect(manual).to_be_focused()
+        expect(manual).to_have_value(expected)
+        assert manual.evaluate(
+            "e => e.selectionStart === 0 && e.selectionEnd === e.value.length"
+        )
+        page.evaluate("window.denied = false")
+        copy.press("Enter")
+    expect(status).to_have_text("Draft copied.")
+    assert page.evaluate("window.copied") == expected
+    expect(manual).to_be_hidden()
+    expect(manual).to_have_value("")
+    expect(link).to_have_attribute("href", href)
+    assert page.url == ORIGIN + "/pilot/#brief"
+    assert all("/fonts/" in url for url in requests)
+
+
+@pytest.mark.parametrize("width,scale", [(320, 1.4), (1440, 1)])
+def test_pilot_fit_inputs_lead_directly_to_the_monthly_estimate(page, width, scale):
+    page.set_viewport_size({"width": width, "height": 568})
+    page.emulate_media(reduced_motion="reduce")
+    page.add_init_script(
+        f'localStorage.setItem("amw-a11y", JSON.stringify({{scale: {scale}}}))'
+    )
+    page.goto(ORIGIN + "/pilot/#economic-fit")
+    page.evaluate("document.fonts.ready")
+    for field, value in [
+        ("actions", "100000"),
+        ("rate", "0.1"),
+        ("loss", "50"),
+        ("cost", "2800"),
+        ("reduction", "80"),
+    ]:
+        page.locator("#fit-" + field).fill(value)
+    press_tab(page)
+    result = page.get_by_role("region", name="Monthly estimate")
+    expect(result).to_be_focused()
+    expect(page.locator("#fit-required")).to_be_in_viewport(ratio=1)
+    expect(result.get_by_role("status")).to_have_count(0)
+    announcement = page.locator("#fit-announcement")
+    expect(announcement).to_contain_text("$5,000.00")
+    expect(announcement).to_contain_text("56%")
+    expect(announcement).to_contain_text("$4,000.00")
+
+
+@pytest.mark.skipif(
+    not os.getenv("AMW_AXE_PATH"), reason="AMW_AXE_PATH needs a local axe.min.js"
+)
+def test_pilot_journey_accessibility_scan(page):
+    page.emulate_media(reduced_motion="reduce")
+    page.add_init_script(path=os.environ["AMW_AXE_PATH"])
+    page.add_init_script(
+        "Object.defineProperty(navigator, 'clipboard', {value: undefined})"
+    )
+
+    def scan(state):
+        page.evaluate("document.fonts.ready")
+        findings = page.evaluate("""async () => {
+            const {violations} = await axe.run(document, {
+                resultTypes: ["violations"],
+                runOnly: {type: "tag", values: [
+                    "wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa", "best-practice"
+                ]}
+            });
+            return violations.flatMap(rule => rule.nodes.map(node =>
+                [rule.id, node.target, node.failureSummary]));
+        }""")
+        assert not findings, (state, findings)
+
+    page.goto(ORIGIN + "/")
+    expect(page.locator("#lab-action")).to_be_visible()
+    scan("home")
+    page.goto(ORIGIN + "/proof/?sample=replay#retry-results")
+    expect(page.locator("#trace-totals")).to_be_visible()
+    scan("replay")
+    page.goto(ORIGIN + "/docs/put-a-refund-tool-behind-amw/#test-a-stripe-refund")
+    scan("refund guide")
+    page.goto(ORIGIN + "/pilot/#staging-check")
+    scan("pilot")
+    page.locator("#stripe-evidence summary").click()
+    page.locator("#fit-example-load").click()
+    page.locator('input[name="outcome"][value="uncertain"]').check()
+    page.locator('input[name="provider"][value="one"]').check()
+    page.locator("#pilot-copy").press("Enter")
+    expect(page.locator("#pilot-copy-text")).to_be_visible()
+    scan("expanded pilot and manual copy")
+
+
+@pytest.mark.parametrize("target", ["pilot", "staging"])
+def test_pilot_pointer_copy_failure_keeps_directions_in_view(page, target):
+    page.set_viewport_size({"width": 320, "height": 568})
+    page.emulate_media(reduced_motion="reduce")
+    page.add_init_script("""
+        localStorage.setItem("amw-a11y", JSON.stringify({scale: 1.4}));
+        Object.defineProperty(navigator, "clipboard", {value: undefined});
+    """)
+    page.goto(ORIGIN + "/pilot/")
+    page.evaluate("document.fonts.ready")
+    if target == "staging":
+        page.locator('input[name="counts"][value="no"]').check()
+        message, manual = "#staging-message", "#staging-text"
+    else:
+        message, manual = "#pilot-copy-message", "#pilot-copy-text"
+    copy = page.locator(f"#{target}-copy")
+    copy.evaluate("el => el.scrollIntoView({block: 'end'})")
+    copy.click()
+    expect(page.locator(manual)).to_be_visible()
+    expect(page.locator(message)).to_be_in_viewport(ratio=0.99, timeout=1500)
+    expect(page.locator(manual)).to_be_in_viewport()
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
+
+def test_pilot_clipboard_response_does_not_steal_focus_after_navigation(page):
+    page.emulate_media(reduced_motion="reduce")
+    page.add_init_script("""
+        Object.defineProperty(navigator, "clipboard", {value: {
+            writeText: () => new Promise((resolve, reject) => {window.deny = reject})
+        }});
+    """)
+    page.goto(ORIGIN + "/pilot/#brief")
+    button = page.locator("#pilot-copy")
+    button.press("Enter")
+    press_tab(page)
+    recipient = page.locator("#brief .pilot-recipient")
+    expect(recipient).to_be_focused()
+    page.evaluate("window.deny()")
+    expect(page.locator("#pilot-copy-text")).to_be_visible()
+    expect(recipient).to_be_focused()

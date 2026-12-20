@@ -72,6 +72,10 @@ calendar works.
 The header leads to the pilot details. Pilot email links open a draft with
 the two initial questions and three optional prompts. The builder
 URL-encodes the subject, body, and address. No email is sent by the site.
+At `/pilot/#brief`, Copy draft uses the same fixed subject and prompts for
+webmail. If clipboard access fails, the page shows a selectable draft.
+Staging answers and calculator inputs stay out of both drafts. The questions
+and email link remain usable without JavaScript.
 Optional booking links identify the accountable contact and product, and
 nothing else: whatever calendar the operator runs, the note names the product
 and the person, so a buyer never has to hold a second or third brand in mind
@@ -96,11 +100,14 @@ The homepage payout simulator has no provider records.
 The checklist cannot approve a replacement action or a production rollout.
 It accepts no receipts or identifiers. It sends and stores no answers.
 Copying the summary is optional. Without scripts the page shows manual steps.
+Only the consistent result links directly to the two pilot questions.
 
 ## Economic fit
 
-On narrow screens a valid estimate enables keyboard links between the
-calculator inputs and the result. `/pilot/#economic-fit` uses `/pilot-fit.js`
+Tab from the last input reaches the estimate. The chart updates while typing.
+A single status region summarizes results when a change is committed.
+On narrow screens a valid estimate also enables links between the
+inputs and the result. `/pilot/#economic-fit` uses `/pilot-fit.js`
 to estimate monthly duplicate loss
 from actions, baseline duplicate percentage and net loss per duplicate. Dividing
 total monthly cost by that loss gives the reduction needed to break even.
@@ -127,12 +134,25 @@ site in a temporary directory and test its JavaScript. The Python tests
 verify the published receipt commands and exercise the UI in Chromium.
 
 ```bash
-node --test 'site/test_*.mjs'
+node --test --test-concurrency=1 'site/test_*.mjs'
 uv run --no-project --isolated --python 3.12 \
   --with pytest --with "cryptography>=50.0.0" --with playwright \
   bash -ec 'python -m playwright install chromium
-            python -m pytest site/test_verify_receipt.py site/test_preview_sandbox.py site/browser_smoke.py -q'
+            python -m pytest site/test_verify_receipt.py site/test_preview_sandbox.py site/test_site_links.py site/browser_smoke.py -q'
 ```
+
+The browser suite checks local links, assets, fragments and label references
+across the generated site. It intercepts browser requests and serves the build
+locally. Use `AMW_SITE_BROWSER=firefox` or `AMW_SITE_BROWSER=webkit` with the
+corresponding Playwright browser installed to repeat the journeys there.
+On macOS WebKit the keyboard tests use Option-Tab to include links and buttons.
+
+To enable the optional accessibility scan, set `AMW_AXE_PATH` to an absolute
+path to a trusted local copy of `axe.min.js` (tested with axe-core 4.14.1).
+Run `python -m pytest site/browser_smoke.py -k pilot_journey_accessibility_scan`
+in the same Playwright environment. The scan covers the homepage, receipt,
+refund guide and two pilot states. The script stays outside the deployed site.
+Manual keyboard and screen reader checks are still important.
 
 [Site tests](../.github/workflows/ci.yml) runs the Node suites on Node 22
 and 24 and the Python checks once on the Node 22 runner. Changes to

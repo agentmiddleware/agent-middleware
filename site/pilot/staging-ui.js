@@ -1,7 +1,60 @@
-// One staging run, selected by the reader. No receipt, calculator or mail data.
+// The fixed pilot draft and the visitor's staging summary are separate actions.
 (() => {
   "use strict";
   const byId = id => document.getElementById(id);
+
+  function bindCopy(button, message, manual, label, getText) {
+    let revision = 0;
+    function reset() {
+      revision++;
+      message.textContent = "";
+      manual.hidden = true;
+      manual.value = "";
+    }
+    button.addEventListener("click", async () => {
+      const focused = document.activeElement;
+      reset();
+      const current = revision;
+      const text = getText();
+      try {
+        await navigator.clipboard.writeText(text);
+        if (current !== revision) return;
+        message.textContent = label === "draft" ? "Draft copied." : "Summary copied.";
+      } catch {
+        // A late response must never restore a cleared or superseded summary.
+        if (current !== revision) return;
+        message.textContent = "Select and copy the " + label + " below.";
+        manual.value = text;
+        manual.hidden = false;
+      }
+      // WebKit can focus a button's ancestor on click. Only follow the
+      // result if the visitor has stayed on the original control or section.
+      if (document.activeElement !== focused || !focused?.contains(button)) return;
+      const rect = button.getBoundingClientRect();
+      if (rect.bottom <= 0 || rect.top >= innerHeight) return;
+      if (!manual.hidden) {
+        manual.focus({ preventScroll: true });
+        manual.select();
+      }
+      message.scrollIntoView({ block: manual.hidden ? "nearest" : "center", behavior: "instant" });
+    });
+    return reset;
+  }
+
+  function setupDraft() {
+    const link = document.querySelector("#brief .pilot-contact .button-primary");
+    const button = byId("pilot-copy");
+    if (link?.protocol !== "mailto:" || !button) return;
+    // Capture just the same two fixed fields the native mail client receives.
+    const draft = new URL(link.href).searchParams;
+    if (!draft.get("subject") || !draft.get("body")) return;
+    const text = "Subject: " + draft.get("subject") + "\n\n" + draft.get("body");
+    bindCopy(button, byId("pilot-copy-message"), byId("pilot-copy-text"), "draft", () => text);
+    button.hidden = false;
+  }
+  setupDraft();
+
+  // One staging run, selected by the reader. No receipt, calculator or mail data.
   const questions = byId("staging-questions");
   const model = window.AMWStagingCheck;
   if (!questions || !model) return;
@@ -15,13 +68,10 @@
   const back = byId("staging-return");
   const procedure = byId("staging-next");
   const progress = byId("staging-progress");
-  let revision = 0;
+  const resetCopy = bindCopy(copy, message, manual, "summary", summary);
 
   function update() {
-    revision++;
-    message.textContent = "";
-    manual.hidden = true;
-    manual.value = "";
+    resetCopy();
     const answers = {};
     for (const input of questions.querySelectorAll("input:checked")) {
       answers[input.name] = input.value;
@@ -34,6 +84,7 @@
     byId("staging-verdict").textContent = title;
     byId("staging-guidance").textContent = guidance;
     procedure.hidden = state !== "review" && state !== "unresolved";
+    byId("staging-brief").hidden = state !== "consistent";
     copy.disabled = clear.disabled = state === "empty";
   }
 
@@ -69,26 +120,6 @@
   byId("staging-view").addEventListener("click", () => {
     result.focus({ preventScroll: true });
     result.scrollIntoView({ block: "start", behavior: "instant" });
-  });
-  copy.addEventListener("click", async () => {
-    const current = revision;
-    const text = summary();
-    try {
-      await navigator.clipboard.writeText(text);
-      if (current !== revision) return;
-      manual.hidden = true;
-      message.textContent = "Summary copied.";
-    } catch {
-      // Keep an older clipboard request from restoring cleared answers.
-      if (current !== revision) return;
-      message.textContent = "Select and copy the summary below.";
-      manual.value = text;
-      manual.hidden = false;
-      if (document.activeElement === copy) {
-        manual.focus();
-        manual.select();
-      }
-    }
   });
   clear.addEventListener("click", () => {
     for (const group of groups) group.querySelector('input[value=""]').checked = true;

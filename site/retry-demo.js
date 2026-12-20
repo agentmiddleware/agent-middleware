@@ -162,8 +162,10 @@
       } else if (view.dataset.step === "ready" && !action.disabled) {
         show("original");
       }
-      // Let native fragment navigation (including Back) finish before aligning the decision.
-      requestAnimationFrame(revealRequestedDecision);
+      // Firefox can paint before native fragment navigation moves focus.
+      // Reopening the same fragment will not fire hashchange.
+      if (location.hash === "#retry-demo") requestAnimationFrame(revealRequestedDecision);
+      else window.addEventListener("hashchange", revealRequestedDecision, { once: true });
     });
   }
 

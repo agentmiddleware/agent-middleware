@@ -252,9 +252,10 @@
 
     // On small screens the trigger moves to the header, but the panel
     // remains after the footer. Back out to the trigger instead of the footer.
+    // WebKit on macOS uses Option-Tab to reach buttons and links.
     panel.addEventListener("keydown", function (event) {
       if (event.key !== "Tab" || !event.shiftKey || event.defaultPrevented ||
-          event.ctrlKey || event.altKey || event.metaKey || panel.hidden ||
+          event.ctrlKey || event.metaKey || panel.hidden ||
           !menu || !nav.contains(toggle)) return;
       var first = Array.from(panel.querySelectorAll("button:enabled")).find(function (button) {
         return button.tabIndex >= 0 && button.getClientRects().length > 0;

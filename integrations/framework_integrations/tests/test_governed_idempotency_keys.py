@@ -223,3 +223,47 @@ def test_wrapper_declared_action_id_is_stripped_from_invoke_arguments():
     assert session.keys == plain_session.keys
     with pytest.raises(ValueError, match="action_id"):
         asyncio.run(echo(message="hello", action_id="  "))
+
+
+def test_langgraph_schema_preserves_distinct_actions_and_exact_retries():
+    pytest.importorskip("langchain_core")
+    from framework_integrations.langgraph_middleware import LangGraphGovernedTools
+
+    async def echo(message: str):
+        """Send an echo through the gateway."""
+        raise AssertionError("stub body must never run locally")
+
+    session = _FakeSession()
+    tools = LangGraphGovernedTools(session)
+    wrapped, tool = tools.wrap(echo), tools.as_tool(echo)
+    for action_id in ("a", "b", "a"):
+        asyncio.run(wrapped(message="hello", action_id=action_id))
+        asyncio.run(tool.ainvoke({"message": "hello", "action_id": action_id}))
+    assert session.keys[::2] == session.keys[1::2]
+    assert session.keys[1] == session.keys[5] != session.keys[3]
+    assert {"action_id", "idempotency_key"} <= tool.args.keys()
+    asyncio.run(
+        tool.ainvoke(
+            {"message": "hello", "action_id": "a", "idempotency_key": "caller"}
+        )
+    )
+    assert session.keys[-1] == "caller"
+    assert session.calls == [("echo", {"message": "hello"})] * 7
+    with pytest.raises(ValueError, match="action_id"):
+        asyncio.run(tool.ainvoke({"message": "hello", "action_id": " "}))
+    assert len(session.calls) == 7
+
+
+def test_langgraph_keeps_declared_identity_fields():
+    pytest.importorskip("langchain_core")
+    from framework_integrations.langgraph_middleware import LangGraphGovernedTools
+
+    async def echo(message: str, *, idempotency_key: str):
+        """Send an echo through the gateway."""
+
+    session = _FakeSession()
+    tool = LangGraphGovernedTools(session).as_tool(echo)
+    assert {"action_id", "idempotency_key"} <= tool.args.keys()
+    with pytest.raises(ValueError, match="idempotency_key"):
+        asyncio.run(tool.ainvoke({"message": "hello", "action_id": "a"}))
+    assert session.calls == []

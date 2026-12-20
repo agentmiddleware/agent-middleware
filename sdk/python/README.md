@@ -375,23 +375,23 @@ from amw import key_set_from_document, verify_bundle
 result = verify_bundle(bundle, key_set_from_document(keys))
 
 if result.ok:
-    print(result.claims["tool"], result.claims["credits_charged"])
-elif result.is_tampered:
-    print("receipt does not verify:", result.reason)
+    print("verified:", result.claims["tool"], result.claims["credits_charged"])
+elif result.is_rejected:
+    print("rejected:", result.status.value, result.reason)
 else:
     print("cannot determine:", result.status.value, result.reason)
 ```
 
-That three-way split is deliberate. `is_tampered` is a verdict on the receipt;
-`UNKNOWN_KEY`, `MALFORMED`, and `UNSUPPORTED` say only that this verifier could
-not decide, usually because the key set is stale. Treating them alike turns an
-outage into a fraud alarm.
+Use `is_rejected` to handle both `INVALID` and `MISMATCH`. A mismatch
+can mean the signature is valid but the signed payload disagrees with
+the envelope or the expected issuer. Reject that receipt. An unknown key,
+malformed input or unsupported format leaves the verdict undetermined.
 
 The same check from a shell:
 
 ```bash
 amw verify --bundle receipt.json --keys trust-keys.json
-# exit 0 verified, 1 forged, 2 undetermined
+# exit 0 verified, 1 rejected, 2 undetermined
 ```
 
 Pass `--issuer https://api.example.com` to fetch the key set instead of

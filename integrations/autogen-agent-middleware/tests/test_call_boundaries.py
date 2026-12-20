@@ -2,8 +2,7 @@
 
 The trust plane stores an idempotency key verbatim and hashes the whole permit
 body, including the expiry. These tests cover the cases where a retry would
-either conflict with a key the SDK already collapsed, or mint a permit for a
-call that cannot succeed.
+either change a request key or mint a permit for a call that cannot succeed.
 """
 
 import json
@@ -12,7 +11,7 @@ from decimal import Decimal
 
 import httpx
 import pytest
-from b2a_sdk import IdempotencyConflictError, TransportError
+from b2a_sdk import TransportError
 
 from autogen_b2a import B2AClient, B2AFunctionTool
 
@@ -97,46 +96,23 @@ def _valid_call(**overrides) -> dict:
 
 
 @pytest.mark.asyncio
-async def test_padded_permit_key_reuses_one_permit_body():
-    """A padded permit key and its stripped form are one server key.
+@pytest.mark.parametrize("field", ["idempotency_key", "permit_idempotency_key"])
+@pytest.mark.parametrize(
+    "key", [" job-1", "job-1 ", "\tjob-1", "job-1\n", "\u00a0job-1", "jo\x00b-1"]
+)
+async def test_bad_key_does_not_reach_permit_or_invocation(field, key):
+    calls = []
 
-    b2a_sdk strips the key before it is sent. Caching the raw text misses on
-    the retry, builds a new expiry, and the trust plane rejects the second
-    body as a conflict.
-    """
-    bodies: list[dict] = []
-
-    async def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/v1/permits":
-            body = json.loads(request.content)
-            if bodies and body["expires_at"] != bodies[0]["expires_at"]:
-                return httpx.Response(409, json={"detail": "idempotency_key_reused"})
-            assert request.headers["idempotency-key"] == "permit-pad"
-            bodies.append(body)
-            return httpx.Response(201, json=_permit_payload())
-        if request.url.path == "/mcp/messages":
-            return httpx.Response(200, json=_mcp_ok("invoke"))
-        return httpx.Response(404, json={"detail": "missing"})
+    async def handler(request):
+        calls.append(request.url.path)
+        return httpx.Response(201, json=_permit_payload())
 
     bound = _BoundTool(handler)
     try:
-        first = await bound.tool.call_mcp_tool(
-            **_valid_call(
-                idempotency_key="invoke-1",
-                permit_idempotency_key="  permit-pad  ",
-            )
-        )
-        second = await bound.tool.call_mcp_tool(
-            **_valid_call(
-                idempotency_key="invoke-2",
-                permit_idempotency_key="permit-pad",
-            )
-        )
-    except IdempotencyConflictError as exc:  # the old cache miss surfaces here
-        pytest.fail(f"padded permit key conflicted with its stripped form: {exc}")
-    else:
-        assert len(bodies) == 1
-        assert first["receipt_id"] == second["receipt_id"] == "receipt-success"
+        with pytest.raises(ValueError, match=field):
+            await bound.tool.call_mcp_tool(**_valid_call(**{field: key}))
+        assert calls == []
+        assert not bound.tool._permit_requests
     finally:
         await bound.close()
 

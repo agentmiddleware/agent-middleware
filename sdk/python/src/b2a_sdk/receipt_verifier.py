@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import json
 from dataclasses import dataclass, field
 from enum import Enum
@@ -47,6 +48,7 @@ __all__ = [
     "VerificationStatus",
     "canonical_json",
     "key_set_from_document",
+    "verify_archived_receipt",
     "verify_bundle",
     "verify_ed25519",
     "verify_permit_bundle",
@@ -365,11 +367,27 @@ def _fail(
     )
 
 
+_SUMMARY_ALGORITHM = "Ed25519-sha256-envelope"
+
+
+def _archived_message(kid: str, original: bytes) -> bytes | None:
+    """Only the archived receipt contract permits summary signatures above 4 KiB."""
+    if len(original) <= 4096:
+        return None
+    summary = {
+        "alg": _SUMMARY_ALGORITHM,
+        "kid": kid,
+        "payload_sha256": hashlib.sha256(original).hexdigest(),
+    }
+    return canonical_json(summary).encode("utf-8")
+
+
 def _verify_signed_bundle(
     bundle: Any,
     key_set: dict[str, bytes | VerificationKey],
     *,
     id_field: str,
+    archived_receipt: bool = False,
     expected_issuer: str | None = None,
 ) -> VerificationResult:
     """Shared core behind :func:`verify_bundle` and :func:`verify_permit_bundle`.
@@ -382,6 +400,7 @@ def _verify_signed_bundle(
         key_set: Mapping of key id to raw Ed25519 bytes or a tagged P-256
             public key, as produced by :func:`key_set_from_document`.
         id_field: The signed object id to verify against the envelope.
+        archived_receipt: Accept legacy summary signatures for archived receipts only.
         expected_issuer: When given, the unauthenticated envelope's ``issuer``
             label must match. This catches accidental relabeling but does not
             authenticate the issuer; that requires a trusted public key.
@@ -461,6 +480,13 @@ def _verify_signed_bundle(
     algorithm = payload.get("alg", "Ed25519")
     signed_canonicalization = payload.get("canonicalization")
 
+    summary = (
+        archived_receipt
+        and id_field == "receipt_id"
+        and signature_b64.startswith(_SUMMARY_ALGORITHM + ":")
+    )
+    if summary:
+        signature_b64 = signature_b64.removeprefix(_SUMMARY_ALGORITHM + ":")
     signature = _b64decode(signature_b64)
     if signature is None:
         return _fail(
@@ -484,6 +510,12 @@ def _verify_signed_bundle(
                 probe_bytes = signing_input.encode("utf-8")
             except UnicodeEncodeError:
                 probe_bytes = None
+            if summary and probe_bytes is not None:
+                probe_bytes = (
+                    _archived_message(envelope_key_id, probe_bytes)
+                    if isinstance(envelope_key, bytes)
+                    else None
+                )
             if (
                 probe_bytes is not None
                 and _verify_signature_for_key(envelope_key, signature, probe_bytes) is True
@@ -523,7 +555,18 @@ def _verify_signed_bundle(
             key_id=key_id,
         )
 
-    # The signature covers signing_input verbatim. Re-serializing the parsed
+    if summary:
+        if not isinstance(raw_public_key, bytes):
+            return _fail(VerificationStatus.MALFORMED, "summary requires Ed25519", key_id=key_id)
+        message = _archived_message(key_id, signing_bytes)
+        if message is None:
+            return _fail(
+                VerificationStatus.MISMATCH, "summary requires more than 4096 bytes", key_id=key_id
+            )
+        signing_bytes = message
+
+    # The signature covers the original bytes or their exact signed digest.
+    # Re-serializing the parsed
     # object here would silently "fix" a payload whose bytes were altered in a
     # way that survives a JSON round trip, so the original string is used.
     signature_valid = _verify_signature_for_key(raw_public_key, signature, signing_bytes)
@@ -701,6 +744,26 @@ def verify_bundle(
     """
     return _verify_signed_bundle(
         bundle, key_set, id_field="receipt_id", expected_issuer=expected_issuer
+    )
+
+
+def verify_archived_receipt(
+    bundle: Any,
+    key_set: dict[str, bytes | VerificationKey],
+    *,
+    expected_issuer: str | None = None,
+) -> VerificationResult:
+    """Check a receipt issued under the archived summary-signature contract.
+
+    Choose this path from trusted issuer policy before inspecting the bundle.
+    Never retry a rejected current-format receipt with this verifier.
+    """
+    return _verify_signed_bundle(
+        bundle,
+        key_set,
+        id_field="receipt_id",
+        expected_issuer=expected_issuer,
+        archived_receipt=True,
     )
 
 

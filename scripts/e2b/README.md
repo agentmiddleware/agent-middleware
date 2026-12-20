@@ -1,4 +1,63 @@
-# E2B failure lab runner
+# Run AMW jobs on E2B
+
+Use `jobs.py` for authorized testing of committed AMW code. From the root of a
+trusted checkout with `uv`, set `E2B_API_KEY` in the host environment or a
+gitignored, owner-only `.env`. Keep the key out of commands, prompts and commits.
+Use the approved sponsor workspace when configured. The default runs the
+focused gateway regression suite. Each job consumes E2B credits.
+
+```sh
+uv run --no-env-file --locked --python 3.12 scripts/e2b/jobs.py
+uv run --no-env-file --locked --python 3.12 scripts/e2b/jobs.py sdk
+uv run --no-env-file --locked --python 3.12 scripts/e2b/jobs.py gateway tests/test_packaging_deps.py
+uv run --no-env-file --locked --python 3.12 scripts/e2b/jobs.py --rev HEAD lab T04 T06
+```
+
+Where the `amw-e2b` launcher is installed, use it in place of the entire
+command through `jobs.py`. The launcher uses its installed runner, even when
+testing another branch. The source revision always comes from the calling
+AMW checkout.
+
+| Job | Coverage |
+| --- | --- |
+| `gateway` | Packaging, duplicate protection, restart, uncertain delivery and failure runner tests. Optional gateway-relative test paths replace the default selection. |
+| `pilot` | The gateway's `make test-innovation-pilot` using test doubles. |
+| `sdk` | Python SDK tests, published receipt vectors, source distribution and wheel build. Build outputs stay in the disposable sandbox. |
+| `typescript` | Install with the npm lockfile, lint, type-check, build and test the TypeScript SDK on Node 22. |
+| `integrations` | Agent framework wrappers, including LangChain tool creation. |
+| `site` | Build pages and check the E2B sponsor badge and the public receipt verifier. |
+| `lint` | Pinned Ruff checks and formatting for the gateway, Python SDK and E2B scripts. Runs the offline runner unit tests when present at the chosen revision. |
+| `lab` | Existing failure lab. Supply scenario IDs or omit them to run all 14, with at most four concurrent sandboxes. |
+| `agent` | A standalone Python, Node or Bash snippet supplied on standard input. |
+
+## Scope and cleanup
+
+- Jobs take regular files only from the Git commit shown in the output. The
+  launcher rejects dirty inputs by default. `--rev HEAD` deliberately tests
+  the last commit. `--rev <sha>` can select a locally available PR commit.
+  The result says nothing about later changes. Review committed inputs before
+  upload. Path filters cannot recognize every embedded secret.
+- A project job prepares dependencies online, then disables internet access
+  before running checks. Use trusted dependencies. The separate failure lab
+  retains its own network, retry and shutdown behavior. See below for how
+  to interpret an expected failure. No production or live provider checks run
+  by default.
+- For an isolated agent task, pipe only reviewed, nonsensitive source (UTF-8,
+  64 KiB maximum) into `amw-e2b agent python`, `amw-e2b agent node` or
+  `amw-e2b agent sh`. The sandbox starts with internet disabled, no checkout
+  and no host environment. The built-in input check is only a backstop.
+  Never include credentials, personal data, logs or customer payloads.
+- Each new job requests a fresh sandbox and stops it on exit, including
+  failures. Project sandboxes expire after ten minutes at most and snippets
+  after 90 seconds. A nonzero exit, interruption or unconfirmed cleanup
+  requires checking the sandbox status before retrying. There is no local
+  fallback. Treat remote output as untrusted text.
+- These checks supplement required CI, independent review and explicit
+  approvals. No agent gains permission to spend, send, deploy or merge.
+
+Run `python3 -B -m unittest discover -s scripts/e2b` for the offline launcher tests.
+
+## Failure lab runner
 
 Runs the fourteen AMW Preview `failure_lab` scenarios (T01 through T14), each
 in its own [E2B](https://e2b.dev) cloud sandbox, in parallel.

@@ -10,6 +10,16 @@ Use Python 3.11 or newer and `uv`. CI tests Python 3.11 through 3.14; the comman
 uv run --no-project --isolated --python 3.12 --with-requirements gateway/requirements.txt --with-editable './sdk/python[verify]' python -m pytest --version
 ```
 
+## E2B execution
+
+For authorized, nonsensitive AMW checks with a configured E2B project, default to
+the smallest matching [E2B job](scripts/e2b/README.md). Use `amw-e2b` if installed,
+or `uv run --no-env-file --locked --python 3.12 scripts/e2b/jobs.py`. Use `lab` for
+failure scenarios and `agent` for standalone snippets. Verify the commit and actual
+results, including skips and cleanup. The remote job tests committed code. Test
+uncommitted work separately within local permissions. Keep secrets, live services,
+migrations, deployments and required CI gates on their approved paths.
+
 ## Test
 
 Run the tests serially. Use `python -m pytest` because the `pytest` launcher can have a bad interpreter path when this checkout path contains spaces.

@@ -1,0 +1,381 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["e2b==2.68.0", "python-dotenv>=1.2.4,<2"]
+# ///
+"""Run AMW checks in E2B. The caller's checkout is data, never a host plugin."""
+
+from __future__ import annotations
+
+import argparse
+import io
+import os
+import re
+import runpy
+import shlex
+import signal
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import uuid
+from pathlib import Path
+from typing import BinaryIO
+
+HERE = Path(__file__).resolve().parent
+LAB = runpy.run_path(str(HERE / "run_failure_tests"))
+SDK = ("sdk/python", "spec/test-vectors", "spec/request-key-v1")
+GATEWAY = (*SDK, "gateway", "scripts/e2b/run_failure_tests")
+PATHS = {
+    "gateway": GATEWAY,
+    "pilot": GATEWAY,
+    "sdk": (*SDK, "verifier"),
+    "integrations": (*SDK, "integrations/framework_integrations"),
+    "typescript": ("sdk/typescript", *SDK[1:]),
+    "site": ("site",),
+    "lint": (*GATEWAY[:-1], "scripts/e2b"),
+    "lab": ("gateway", "sdk/python"),
+}
+LANGUAGES = {"python": "python3", "node": "node", "sh": "bash"}
+REMOTE = "/home/user/amw"
+PRIVATE = {"allow_public_traffic": False, "expose_localhost_ports": False}
+DEFAULT_TESTS = [
+    "tests/test_packaging_deps.py",
+    "tests/test_duplicate_guard_config.py",
+    "tests/test_duplicate_guard_restart.py",
+    "tests/test_delivery_uncertain_replay.py",
+    "tests/test_failure_lab_e2b_runner.py",
+]
+# No shell or test options from caller input.
+TARGET = re.compile(r"tests/(?:[\w-]+/)*test_[\w-]+\.py(?:::[\w]+){0,2}", re.ASCII)
+PRIVATE_TEXT = re.compile(
+    rb"(?i)(?:\b(?:E2B_API_KEY|[A-Z0-9_]+_(?:API_KEY|PASSWORD|TOKEN))\s*=|"
+    rb"\be2b_[a-z0-9_-]{24,}\b|-----BEGIN [A-Z ]*PRIVATE KEY-----|"
+    rb"\b(?:sk-|ghp_|github_pat_|xox[baprs]-)[a-z0-9_-]{16,})"
+)
+
+
+class InputError(ValueError):
+    """Safe to show the operator."""
+
+
+def gateway_tests(items: list[str]) -> str:
+    if not all(TARGET.fullmatch(item) for item in items):
+        raise InputError("Use gateway-relative tests/test_name.py or ::test_function.")
+    return shlex.join(items or DEFAULT_TESTS)
+
+
+def read_code(stream: BinaryIO) -> bytes:
+    code = stream.read(65537)
+    if not code.strip() or len(code) > 65536 or b"\0" in code:
+        raise InputError("Agent jobs accept 1 to 65536 bytes of nonempty UTF-8 source.")
+    try:
+        code.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise InputError("Expected UTF-8 source.") from error
+    if PRIVATE_TEXT.search(code):
+        raise InputError("Possible credential in input. Supply only nonsensitive code.")
+    return code
+
+
+def git(root: Path, *args: str) -> bytes:
+    return subprocess.run(
+        ["git", "-C", str(root), *args],
+        check=True,
+        capture_output=True,
+        timeout=90,
+        env={
+            k: os.environ[k]
+            for k in ("PATH", "HOME", "TMPDIR", "LANG")
+            if k in os.environ
+        },
+    ).stdout
+
+
+def pack(root: Path, sha: str, paths: tuple[str, ...], *, key: str = "") -> bytes:
+    """Preserve relative paths. No index, working tree, git history, links or private files."""
+    source = git(root, "archive", "--format=tar", sha, "--", *paths)
+    if key and key.encode() in source:
+        raise InputError("Unexpected key in source")
+    result = io.BytesIO()
+    with (
+        tarfile.open(fileobj=io.BytesIO(source), mode="r:") as src,
+        tarfile.open(fileobj=result, mode="w:gz") as dest,
+    ):
+        for entry in src:
+            path = Path(entry.name)
+            if not entry.isfile() or path.is_absolute() or ".." in path.parts:
+                continue
+            if LAB["_is_sensitive_payload_path"](entry.name):
+                continue
+            info = tarfile.TarInfo(entry.name)
+            info.size = entry.size
+            info.mode = entry.mode & 0o755
+            dest.addfile(info, src.extractfile(entry))
+    return result.getvalue()
+
+
+def project_job(name: str, items: list[str]) -> tuple[str, str]:
+    """Return dependency preparation and the offline command separately."""
+    if name == "typescript":
+        return (
+            (
+                "npm install --prefix /tmp/js --ignore-scripts --no-audit --no-fund node-linux-x64@22.18.0\n"
+                "export PATH=/tmp/js/node_modules/node-linux-x64/bin:$PATH\ncd sdk/typescript\nnpm ci --ignore-scripts --no-audit --no-fund"
+            ),
+            (
+                "export PATH=/tmp/js/node_modules/node-linux-x64/bin:$PATH\n"
+                "cd sdk/typescript\nnode --version\nnpm run lint\nnpm run typecheck\nnpm test"
+            ),
+        )
+    setup = (
+        "python3 -m pip install --disable-pip-version-check -q --target /tmp/tools uv==0.13.17\n"
+        "export PATH=/tmp/tools/bin:$PATH\nuv venv --python 3.12 .venv\nuv pip install --quiet "
+    )
+    commands = {
+        "gateway": (
+            "-r gateway/requirements.txt -e './sdk/python[verify,mcp]'",
+            "cd gateway\npython -m pytest -q -rs --tb=short " + gateway_tests(items),
+        ),
+        "pilot": (
+            "-r gateway/requirements.txt -e './sdk/python[verify,mcp]'",
+            "cd gateway\nUV_OFFLINE=1 PYTEST_ADDOPTS=-rs make test-innovation-pilot",
+        ),
+        "sdk": (
+            "'hatchling' -e './sdk/python[dev,mcp]'",
+            (
+                "python -m pytest -q -rs --tb=short sdk/python/tests\n"
+                "python verifier/check_vectors.py\n"
+                "uv build --no-build-isolation --offline sdk/python --out-dir /tmp/amw-build"
+            ),
+        ),
+        "integrations": (
+            "pytest langchain-core -e './sdk/python[verify]'",
+            "python -m pytest -q -rs --tb=short integrations/framework_integrations/tests",
+        ),
+        "site": (
+            "pytest 'cryptography>=50.0.0'",
+            (
+                "node --test site/test_footer_sponsor.mjs\n"
+                "python -m pytest -q -rs --tb=short site/test_verify_receipt.py"
+            ),
+        ),
+        "lint": (
+            "\"$(grep -E '^ruff==[0-9.]+$' gateway/requirements-dev.txt)\"",
+            (
+                "ruff check gateway sdk/python scripts/e2b\n"
+                "ruff format --check gateway sdk/python scripts/e2b\n"
+                "if test -f scripts/e2b/test_jobs.py; then python -B -m unittest discover -s scripts/e2b; fi"
+            ),
+        ),
+    }
+    deps, check = commands[name]
+    return setup + deps, 'export PATH="$PWD/.venv/bin:/tmp/tools/bin:$PATH"\n' + check
+
+
+def lab(root: Path, sha: str, cases: list[str], key: str) -> int:
+    """Give the existing failure lab a stable HEAD and its scenario definitions."""
+    flags = [
+        "--concurrency",
+        "4",
+        "--command-timeout",
+        "180",
+        "--sandbox-timeout",
+        "600",
+    ]
+    for case in cases:
+        flags.extend(["--test", case])
+    with tempfile.TemporaryDirectory(prefix="amw-lab-") as folder:
+        snapshot = Path(folder)
+        git(root, "clone", "--shared", "--no-checkout", "--quiet", str(root), folder)
+        git(snapshot, "update-ref", "--no-deref", "HEAD", sha)
+        git(
+            snapshot,
+            "restore",
+            "--source=HEAD",
+            "--worktree",
+            "--",
+            "gateway/failure_lab/scenarios",
+            "sdk/python/pyproject.toml",
+        )
+        os.environ["E2B_API_KEY"] = key
+        return LAB["main"](["--repo-root", folder, *flags])
+
+
+def run_box(
+    name: str, key: str, sha: str, payload: bytes, setup: str, check: str
+) -> int:
+    if key and key.encode() in payload:
+        raise InputError("Credential in job input.")
+    from e2b import Sandbox
+
+    agent = name in LANGUAGES
+    start = time.monotonic()
+    sandbox = Sandbox.create(
+        api_key=key,
+        timeout=90 if agent else 600,
+        idempotency_key=str(uuid.uuid4()),
+        network=PRIVATE.copy(),
+        allow_internet_access=not agent,
+        metadata={"app": "amw", "job": name, "commit": sha},
+    )
+    try:
+        print(f"Sandbox {sandbox.sandbox_id}", flush=True)
+        if agent:
+            sandbox.files.write("/home/user/task", payload)
+        else:
+            sandbox.files.write("/home/user/source.tgz", payload)
+            code = command(
+                sandbox,
+                key,
+                f"mkdir -p {REMOTE}\ntar -xzf /home/user/source.tgz -C {REMOTE}\ncd {REMOTE}\n"
+                + setup,
+                210,
+            )
+            if code:
+                return code
+            sandbox.update_network({"allow_internet_access": False})
+            check = f"cd {REMOTE}\n" + check
+        if sandbox.get_info().allow_internet_access is not False:
+            raise RuntimeError("Cannot confirm offline execution")
+        print("Internet disabled for execution", flush=True)
+        return command(sandbox, key, check, 45 if agent else 330)
+    finally:
+        stopped = sandbox.kill()
+        print(
+            f"Sandbox {sandbox.sandbox_id} stopped={stopped} duration={time.monotonic() - start:.1f}s",
+            flush=True,
+        )
+        if not stopped:
+            raise RuntimeError("Cleanup unconfirmed")
+
+
+def command(sandbox, key: str, script: str, timeout: int) -> int:
+    result = LAB["_run_sandbox_command"](
+        sandbox, "set -eo pipefail\n" + script, timeout=timeout
+    )
+    code, out, err = LAB["_command_output"](result)
+    for stream, text in ((sys.stdout, out), (sys.stderr, err)):
+        if text:
+            print(
+                LAB["_redact"](text.replace(key, "[redacted]"))[-12000:],
+                file=stream,
+                flush=True,
+            )
+    print(f"Exit code {code}", flush=True)
+    return code
+
+
+def verify_env_file(path: Path) -> None:
+    if path.is_symlink() or not path.is_file() or path.stat().st_mode & 0o077:
+        raise InputError("Use an owner-only, Git-ignored environment file.")
+    try:
+        git(path.parent, "check-ignore", "-q", "--", path.name)
+    except subprocess.CalledProcessError as error:
+        raise InputError("Environment file must be Git-ignored.") from error
+
+
+def credential(root: Path) -> str:
+    from dotenv import dotenv_values
+
+    path = Path(os.environ.get("AMW_E2B_ENV_FILE", root / ".env"))
+    if any(
+        os.environ.get(k)
+        for k in ("E2B_DOMAIN", "E2B_API_URL", "E2B_SANDBOX_URL", "E2B_DEBUG")
+    ):
+        raise InputError("Remove custom E2B endpoints or debug settings.")
+    key = os.environ.get("E2B_API_KEY")
+    if not key and path.exists():
+        verify_env_file(path)
+        key = dotenv_values(path, interpolate=False).get("E2B_API_KEY")
+    if not key or not re.fullmatch(r"e2b_[A-Za-z0-9_-]{10,}", key):
+        raise InputError("Missing or invalid E2B_API_KEY. No local fallback.")
+    return key
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--rev", help="Committed revision to test. Defaults to clean HEAD."
+    )
+    parser.add_argument("job", choices=[*PATHS, "agent"], default="gateway", nargs="?")
+    parser.add_argument(
+        "targets", nargs="*", help="Gateway pytest paths, lab IDs or agent language"
+    )
+    args = parser.parse_args()
+    job, items = args.job, args.targets
+    if job == "agent":
+        if (
+            args.rev
+            or len(items) != 1
+            or items[0] not in LANGUAGES
+            or sys.stdin.isatty()
+        ):
+            parser.error(
+                "Pipe nonsensitive source to agent python, agent node or agent sh."
+            )
+        code = read_code(sys.stdin.buffer)
+        return run_box(
+            items[0],
+            credential(Path.cwd()),
+            "none",
+            code,
+            "",
+            LANGUAGES[items[0]] + " /home/user/task",
+        )
+    if items and job not in ("gateway", "lab"):
+        parser.error("Only gateway and lab take test names.")
+    if job == "lab" and not all(re.fullmatch("T(0[1-9]|1[0-4])", i) for i in items):
+        parser.error("Use lab IDs T01 through T14.")
+    root = Path(git(Path.cwd(), "rev-parse", "--show-toplevel").decode().strip())
+    sha = (
+        git(
+            root,
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            (args.rev or "HEAD") + "^{commit}",
+        )
+        .decode()
+        .strip()
+    )
+    if (
+        not (root / "gateway/failure_lab/scenarios").is_dir()
+        or not (root / "sdk/python/pyproject.toml").is_file()
+    ):
+        raise InputError("Run inside the AMW monorepo.")
+    if not args.rev and git(root, "status", "--porcelain", "--", *PATHS[job]):
+        raise InputError(
+            "Uncommitted job inputs. Commit first or select a snapshot with --rev HEAD."
+        )
+    print(f"AMW {job} commit {sha}", flush=True)
+    key = credential(root)
+    if job == "lab":
+        return lab(root, sha, items, key)
+    setup, check = project_job(job, items)
+    payload = pack(root, sha, PATHS[job], key=key)
+    return run_box(job, key, sha, payload, setup, check)
+
+
+if __name__ == "__main__":
+
+    def stop(_sig, _frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, stop)
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except InputError as error:
+        print(
+            str(error),
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    except Exception as error:  # noqa: BLE001 - do not expose provider error contents
+        print(
+            f"AMW E2B job failed ({type(error).__name__}). Check sandbox status before retrying.",
+            file=sys.stderr,
+        )
+        sys.exit(1)

@@ -4561,11 +4561,24 @@ async def _execute_upstream_after_charge(
                 dispatch_attempt.attempt_id,
                 forwarded_idempotency_key=forwarded_key,
             )
+            # Durable send-started evidence after claim and before call_tool.
+            # Claim-only crash faults fire inside claim_dispatch, so this
+            # marker is absent when the worker dies before the upstream send.
+            await dispatch_service.mark_upstream_send_started(
+                dispatch_attempt.attempt_id
+            )
         except DispatchIntentRejectedError as exc:
             intent_rejection = str(exc)
             raise UpstreamMcpPreDispatchError(intent_rejection) from exc
         except DispatchClaimUnavailableError as exc:
             raise UpstreamMcpDispatchClaimUnavailableError() from exc
+        except DispatchAttemptConflictError as exc:
+            # Claim succeeded but send-started could not be recorded. Fail
+            # closed before the upstream send so recovery never signs a key
+            # that was never placed.
+            raise UpstreamMcpPreDispatchError(
+                "upstream_dispatch_checkpoint_failed"
+            ) from exc
 
     async def raise_response_rejected(
         error_code: str,

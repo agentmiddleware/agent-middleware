@@ -1107,13 +1107,16 @@ class McpDispatchReconciliationService:
         ``claim_dispatch`` stores the forwarded key (and ``dispatched_at``)
         before ``session.call_tool``. A worker can die in that window, so
         claim evidence alone must not sign the receipt member. Keep the
-        stored key for status lookup; omit the hash for manufactured
-        ``delivery_uncertain`` recoveries. Other terminal states imply the
-        send path progressed past claim with a classified outcome. A NULL
-        column is a pre-066 send: omit rather than signing a raw caller key
-        or a key rebuilt from the current action binding. Live paths that
-        reach ``call_tool`` pass the hash explicitly and do not rely on this
-        helper.
+        stored key for status lookup.
+
+        ``upstream_send_started_at`` is written after claim and immediately
+        before the send. Manufactured ``delivery_uncertain`` signs the hash
+        only when that marker is present (post-send crash or live uncertain
+        whose receipt is written later). Claim-only recoveries omit it.
+        Other terminal states (including status-proven success) imply a
+        classified outcome past claim and may sign from the stored key.
+        A NULL forwarded key is a pre-066 send: omit rather than inventing
+        one. Live paths that reach ``call_tool`` pass the hash explicitly.
         """
         if attempt.dispatched_at is None:
             return None
@@ -1121,7 +1124,9 @@ class McpDispatchReconciliationService:
         if stored is None:
             return None
         if attempt.state == "delivery_uncertain":
-            return None
+            if attempt.upstream_send_started_at is None:
+                return None
+            return forwarded_idempotency_key_hash(stored)
         return forwarded_idempotency_key_hash(stored)
 
     async def _get_or_create_receipt(

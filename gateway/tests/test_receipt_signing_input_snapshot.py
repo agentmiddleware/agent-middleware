@@ -159,7 +159,7 @@ CASES = {
         ),
         True,
     ),
-    # Migration 058: forwarded upstream key hash signed only when set.
+    # Migration 066: forwarded upstream key hash signed only when set.
     "success_forwarded_key": (
         _base_model(
             receipt_id="rcpt_golden_0007",

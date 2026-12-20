@@ -2139,6 +2139,43 @@ class McpDispatchAttemptService:
                 return recovered
             raise
 
+    async def mark_upstream_send_started(
+        self,
+        attempt_id: str,
+    ) -> McpDispatchAttemptModel:
+        """Record that this claim is about to enter ``session.call_tool``.
+
+        Must run after a successful ``claim_dispatch`` and before the upstream
+        send. Crash recovery treats a stored forwarded key without this marker
+        as claim-only (omit receipt hash). Once set, manufactured
+        ``delivery_uncertain`` recoveries may sign the hash because the worker
+        crossed the send boundary with that key.
+        """
+        factory = get_session_factory()
+        async with factory() as session:
+            async with session.begin():
+                attempt = await session.get(
+                    McpDispatchAttemptModel,
+                    attempt_id,
+                    with_for_update=True,
+                )
+                if attempt is None:
+                    raise DispatchAttemptError("dispatch_attempt_not_found")
+                if attempt.state != DISPATCH_CLAIMED:
+                    raise DispatchAttemptConflictError(
+                        "dispatch_send_started_state_invalid"
+                    )
+                if attempt.dispatched_at is None:
+                    raise DispatchAttemptConflictError(
+                        "dispatch_send_started_unclaimed"
+                    )
+                if attempt.upstream_send_started_at is None:
+                    now = utc_now()
+                    attempt.upstream_send_started_at = now
+                    attempt.updated_at = now
+                    session.add(attempt)
+                return attempt
+
     async def complete_pre_dispatch_failure(
         self,
         *,

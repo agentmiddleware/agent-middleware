@@ -1,26 +1,30 @@
 """Add forwarded-key provenance for receipts and dispatch attempts.
 
 Revision ID: 066_receipt_forwarded_key_hash
-Revises: 065_resolution_evidence
+Revises: 064_caller_intent_id
 
-Adds nullable ``receipts.forwarded_idempotency_key_hash`` and
-``mcp_dispatch_attempts.forwarded_idempotency_key``. Existing rows stay NULL.
+Adds nullable ``receipts.forwarded_idempotency_key_hash``,
+``mcp_dispatch_attempts.forwarded_idempotency_key``, and
+``mcp_dispatch_attempts.upstream_send_started_at``. Existing rows stay NULL.
 Receipt signatures do not cover the hash when it is absent, so receipts issued
-before 066 keep verifying. The attempt column stores the exact ``fwd1-`` or
+before 066 keep verifying. The attempt key column stores the exact ``fwd1-`` or
 ``act1-`` digest claimed for the upstream send, never the raw caller key.
-Columns are added only when missing. No backfill.
+``upstream_send_started_at`` is set after claim and before ``session.call_tool``
+so crash recovery can tell claim-only from post-send. Columns are added only
+when missing. No backfill.
 """
 
 import sqlalchemy as sa
 from alembic import op
 
 revision: str = "066_receipt_forwarded_key_hash"
-down_revision: str = "065_resolution_evidence"
+down_revision: str = "064_caller_intent_id"
 branch_labels = None
 depends_on = None
 
 RECEIPT_COLUMN = "forwarded_idempotency_key_hash"
 ATTEMPT_COLUMN = "forwarded_idempotency_key"
+SEND_STARTED_COLUMN = "upstream_send_started_at"
 
 
 def _columns(table: str) -> set[str]:
@@ -37,6 +41,15 @@ def _add(table: str, column: str, length: int) -> None:
 def upgrade() -> None:
     _add("receipts", RECEIPT_COLUMN, 64)
     _add("mcp_dispatch_attempts", ATTEMPT_COLUMN, 69)
+    if SEND_STARTED_COLUMN not in _columns("mcp_dispatch_attempts"):
+        with op.batch_alter_table("mcp_dispatch_attempts") as batch_op:
+            batch_op.add_column(
+                sa.Column(SEND_STARTED_COLUMN, sa.DateTime(), nullable=True)
+            )
+            batch_op.create_index(
+                f"ix_mcp_dispatch_attempts_{SEND_STARTED_COLUMN}",
+                [SEND_STARTED_COLUMN],
+            )
 
 
 def downgrade() -> None:
@@ -77,15 +90,32 @@ def downgrade() -> None:
             reasons.append(
                 f"{stored} dispatch attempt(s) store forwarded_idempotency_key"
             )
+    if SEND_STARTED_COLUMN in _columns("mcp_dispatch_attempts"):
+        started = bind.execute(
+            sa.text(
+                "SELECT COUNT(*) FROM mcp_dispatch_attempts "
+                f"WHERE {SEND_STARTED_COLUMN} IS NOT NULL"
+            )
+        ).scalar_one()
+        if started:
+            reasons.append(
+                f"{started} dispatch attempt(s) record upstream_send_started_at"
+            )
     if reasons:
         raise RuntimeError(
             "066 downgrade refused: "
             + "; ".join(reasons)
-            + " values that 065 cannot store"
+            + " values that 064 cannot store"
         )
     if RECEIPT_COLUMN in _columns("receipts"):
         with op.batch_alter_table("receipts") as batch_op:
             batch_op.drop_column(RECEIPT_COLUMN)
-    if ATTEMPT_COLUMN in _columns("mcp_dispatch_attempts"):
+    if ATTEMPT_COLUMN in _columns(
+        "mcp_dispatch_attempts"
+    ) or SEND_STARTED_COLUMN in _columns("mcp_dispatch_attempts"):
         with op.batch_alter_table("mcp_dispatch_attempts") as batch_op:
-            batch_op.drop_column(ATTEMPT_COLUMN)
+            if SEND_STARTED_COLUMN in _columns("mcp_dispatch_attempts"):
+                batch_op.drop_index(f"ix_mcp_dispatch_attempts_{SEND_STARTED_COLUMN}")
+                batch_op.drop_column(SEND_STARTED_COLUMN)
+            if ATTEMPT_COLUMN in _columns("mcp_dispatch_attempts"):
+                batch_op.drop_column(ATTEMPT_COLUMN)

@@ -75,6 +75,11 @@ async def test_claim_is_durable_before_the_upstream_send() -> None:
             assert forwarded_idempotency_key == expected_forwarded
             events.append("claim")
 
+        async def mark_upstream_send_started(self, attempt_id: str) -> None:
+            assert attempt_id == "attempt-1"
+            assert events == ["claim"]
+            events.append("send_started")
+
     from app.services.forwarded_idempotency_key import derive_forwarded_idempotency_key
 
     expected_forwarded = derive_forwarded_idempotency_key(
@@ -102,7 +107,7 @@ async def test_claim_is_durable_before_the_upstream_send() -> None:
     with pytest.raises(_StopAfterSend):
         await _execute(executor=Executor(), dispatch_service=DispatchService())
 
-    assert events == ["claim", "send"]
+    assert events == ["claim", "send_started", "send"]
 
 
 @pytest.mark.anyio

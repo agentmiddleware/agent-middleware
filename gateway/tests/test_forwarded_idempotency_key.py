@@ -400,7 +400,7 @@ def test_migration_066_up_down(tmp_path, monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.setenv("DATABASE_URL", async_url)
     config = _alembic_config()
 
-    command.upgrade(config, "065_resolution_evidence")
+    command.upgrade(config, "064_caller_intent_id")
     command.upgrade(config, "066_receipt_forwarded_key_hash")
     engine = create_engine(sync_url)
     cols = {c["name"] for c in inspect(engine).get_columns("receipts")}
@@ -409,9 +409,10 @@ def test_migration_066_up_down(tmp_path, monkeypatch: pytest.MonkeyPatch) -> Non
     }
     assert "forwarded_idempotency_key_hash" in cols
     assert "forwarded_idempotency_key" in attempt_cols
+    assert "upstream_send_started_at" in attempt_cols
     engine.dispose()
 
-    command.downgrade(config, "065_resolution_evidence")
+    command.downgrade(config, "064_caller_intent_id")
     engine = create_engine(sync_url)
     cols = {c["name"] for c in inspect(engine).get_columns("receipts")}
     attempt_cols = {
@@ -419,6 +420,7 @@ def test_migration_066_up_down(tmp_path, monkeypatch: pytest.MonkeyPatch) -> Non
     }
     assert "forwarded_idempotency_key_hash" not in cols
     assert "forwarded_idempotency_key" not in attempt_cols
+    assert "upstream_send_started_at" not in attempt_cols
     engine.dispose()
 
     script = ScriptDirectory.from_config(config)
@@ -505,7 +507,7 @@ def test_migration_066_populated_columns_refuse_downgrade(
         command.upgrade(config, "066_receipt_forwarded_key_hash")
         asyncio.run(_store_provenance())
         with pytest.raises(RuntimeError, match="066 downgrade refused") as exc:
-            command.downgrade(config, "065_resolution_evidence")
+            command.downgrade(config, "064_caller_intent_id")
         message = str(exc.value)
         assert "receipt(s) carry signed forwarded_idempotency_key_hash" in message
         assert "dispatch attempt(s) store forwarded_idempotency_key" in message
@@ -517,6 +519,7 @@ def test_migration_066_populated_columns_refuse_downgrade(
         }
         assert "forwarded_idempotency_key_hash" in cols
         assert "forwarded_idempotency_key" in attempt_cols
+        assert "upstream_send_started_at" in attempt_cols
         engine.dispose()
 
 
@@ -740,7 +743,7 @@ def test_066_sqlite_downgrade_blocks_provenance_write_between_check_and_drop(
 
         event.listen(Engine, "after_cursor_execute", _after_cursor_execute)
         try:
-            command.downgrade(config, "065_resolution_evidence")
+            command.downgrade(config, "064_caller_intent_id")
         finally:
             event.remove(Engine, "after_cursor_execute", _after_cursor_execute)
 
@@ -860,11 +863,13 @@ async def test_claim_only_crash_recovery_omits_forwarded_key_hash(
 ) -> None:
     """Claim stores the key before call_tool; recovery must not sign it alone.
 
-    A worker that dies between ``claim_dispatch`` and ``session.call_tool``
-    leaves ``dispatched_at`` and ``forwarded_idempotency_key`` set. Stale
+    A worker that dies between ``claim_dispatch`` and
+    ``mark_upstream_send_started`` leaves ``dispatched_at`` and
+    ``forwarded_idempotency_key`` set with a NULL send-started marker. Stale
     recovery manufactures ``delivery_uncertain``. The receipt contract signs
-    the hash only when a call places the key in ``_meta``, so this path omits
-    the member while keeping the persisted key for status lookup.
+    the hash only when the send boundary was crossed (or status lookup proves
+    delivery), so this path omits the member while keeping the persisted key
+    for status lookup.
     """
     from app.services.service_registry import get_service_registry
     from tests.test_mcp_dispatch_status_lookup import _seed_claimed
@@ -876,6 +881,7 @@ async def test_claim_only_crash_recovery_omits_forwarded_key_hash(
         attempt = await session.get(McpDispatchAttemptModel, seed.attempt_id)
         assert attempt is not None
         assert attempt.dispatched_at is not None
+        assert attempt.upstream_send_started_at is None
         attempt.forwarded_idempotency_key = sent
         record_id = attempt.idempotency_record_id
         session.add(attempt)
@@ -900,6 +906,53 @@ async def test_claim_only_crash_recovery_omits_forwarded_key_hash(
     assert signing is not None
     assert "forwarded_idempotency_key_hash" not in signing
     assert forwarded_idempotency_key_hash(sent) not in signing
+
+
+@pytest.mark.anyio
+async def test_send_started_uncertain_recovery_signs_forwarded_key_hash(
+    client: AsyncClient,
+    clean_database: None,
+) -> None:
+    """Post-send crash recovery keeps the hash when send-started is durable.
+
+    After ``mark_upstream_send_started``, a worker that dies before the
+    terminal commit still looks like ``dispatch_claimed``. Manufactured
+    ``delivery_uncertain`` must sign the stored key because the send
+    boundary was crossed.
+    """
+    from app.core.time import utc_now
+    from app.services.service_registry import get_service_registry
+    from tests.test_mcp_dispatch_status_lookup import _seed_claimed
+
+    seed = await _seed_claimed(client, "fwd-send-started-uncertain")
+    sent = "fwd1-" + ("ef" * 32)
+    factory = get_session_factory()
+    async with factory() as session:
+        attempt = await session.get(McpDispatchAttemptModel, seed.attempt_id)
+        assert attempt is not None
+        attempt.forwarded_idempotency_key = sent
+        attempt.upstream_send_started_at = utc_now()
+        record_id = attempt.idempotency_record_id
+        session.add(attempt)
+        await session.commit()
+    get_service_registry()._executor_registry.pop(seed.tool_name, None)
+    result = await McpDispatchReconciliationService(
+        max_result_bytes=4096,
+        status_lookups={},
+    ).reconcile(idle_seconds=300)
+    assert result.dispatched_uncertain == 1
+    receipt = await get_receipt_service().get_receipt_by_idempotency_record_id(
+        record_id
+    )
+    assert receipt is not None
+    assert receipt.outcome == "delivery_uncertain"
+    assert receipt.forwarded_idempotency_key_hash == forwarded_idempotency_key_hash(
+        sent
+    )
+    signing = await get_receipt_service().signing_input(receipt.receipt_id)
+    assert signing is not None
+    assert forwarded_idempotency_key_hash(sent) in signing
+    assert sent not in signing
 
 
 @pytest.mark.anyio

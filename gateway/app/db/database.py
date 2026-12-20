@@ -138,6 +138,8 @@ REQUIRED_TRUST_COLUMNS = {
             "intent_ref",
             "execution_ref",
             "dispatch_claim_hash",
+            "forwarded_idempotency_key",
+            "upstream_send_started_at",
             "reconcile_status",
             "reconcile_lease_owner",
             "reconcile_lease_expires_at",
@@ -185,6 +187,7 @@ REQUIRED_TRUST_COLUMNS = {
             "action_upstream_binding_hash",
             "enforcement_mode",
             "gateway_build",
+            "forwarded_idempotency_key_hash",
         }
     ),
 }

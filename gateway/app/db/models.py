@@ -1290,6 +1290,13 @@ class McpDispatchAttemptModel(SQLModel, table=True):
     # NULL is a pre-066 attempt: reconciliation must not invent a key for it.
     # The raw caller key is never stored here.
     forwarded_idempotency_key: Optional[str] = Field(default=None, max_length=69)
+    # Set after claim_dispatch succeeds and immediately before session.call_tool.
+    # Distinguishes claim-only crashes (key stored, send never started) from
+    # post-send crashes that still look like dispatch_claimed. NULL means the
+    # worker never crossed that boundary for this claim.
+    upstream_send_started_at: Optional[datetime] = Field(
+        sa_type=NaiveUTCDateTime, default=None, index=True
+    )
     # Tracks whether this attempt holds a per-tool call slot from the permit's
     # max_calls_per_tool cap. The slot is reserved atomically with budget at
     # preparation and released only when compensated before dispatch.

@@ -121,8 +121,10 @@ Open `http://127.0.0.1:8765/`.
   Edit `docs-src/pilot-operations.md`; the navigation manifest, generated docs
   index, and machine-readable docs index expose it. The handbook remains a
   draft until operators supply deployment evidence and approval.
-- `/` offers a free demo key and a Python quickstart for `partner.echo`.
-  The panel masks the key and wallet until the visitor chooses Reveal.
+- The hosted Python quickstart requires `partner.echo`. If demo key issuance
+  returns HTTP 503, `/`, `/try/` and `/demo-key/` offer the historical sample
+  and a local walkthrough. Only a user action retries key issuance.
+  The home panel masks the key and wallet until the visitor chooses Reveal.
   The visible setup block keeps its placeholders. Copy fills in both export
   lines on the clipboard. The waiting room arcade loads on demand.
 - `/docs/` uses a native disclosure for the documentation index. On narrow

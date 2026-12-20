@@ -7,9 +7,9 @@ description: Find the live API contract and invoke a governed MCP tool.
 
 # HTTP API
 
-Read `GET /openapi.json` on your gateway for its current HTTP contract. Send your wallet key in `X-API-Key` to `GET /v1/discover/tools`. Look for `mcp_endpoint` and choose a tool and its argument schema. The standard endpoint is `POST /mcp`. The deprecated `POST /mcp/messages` and REST invoke routes remain available for existing clients.
+Read `GET /openapi.json` on your gateway for its current HTTP contract. Send your wallet key in `X-API-Key` to `GET /v1/discover/tools` for summaries and pricing. Check that `mcp_endpoint` advertises the standard endpoint `POST /mcp`. Follow `mcp_tools_json` to `GET /mcp/tools.json` on the same gateway with the same key. Use the selected tool's `inputSchema` to construct `arguments`. The deprecated `POST /mcp/messages` and REST invoke routes remain available for existing clients.
 
-Create a [Permit](/docs/permits/) with `POST /v1/permits` and its own `Idempotency-Key` header. The following Call uses a separate Request key. The gateway reads the wallet from your API key and the Permit ID from `params._meta`.
+Create a [Permit](/docs/permits/) with `POST /v1/permits` and its own `Idempotency-Key` header. For a self-issued Permit, set both `issuer_wallet_id` and `subject_wallet_id` to your wallet ID. The following Call uses a separate Request key. The gateway reads the wallet from your API key and the Permit ID from `params._meta`.
 
 Set `AMW_API_KEY` to your wallet key. Replace the API URL, Request key, tool name, arguments and Permit ID before running the command.
 

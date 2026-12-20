@@ -62,9 +62,9 @@ The forwarded address contract is tested in `gateway/tests/test_forwarded_addres
 
 ## Database Migrations on Container Start
 
-When `RUN_MIGRATIONS_ON_START=true` and `DATABASE_URL` is non-empty, the container runs Alembic migrations (`alembic upgrade head`) before starting uvicorn. This is documented in `gateway/scripts/docker_entrypoint.sh` (lines 1-18).
+Leave `RUN_MIGRATIONS_ON_START` unset or set it to `false` to skip startup migrations. Set it to `true` to run `alembic upgrade head` before uvicorn or any command override. The entrypoint rejects every other value, including `TRUE`.
 
-The script fails closed: setting `RUN_MIGRATIONS_ON_START=true` with an empty `DATABASE_URL` exits non-zero instead of starting uvicorn against an unmigrated database.
+Startup migrations require an explicit `DATABASE_URL` with a database name. Production-like deployments and the PostgreSQL state backend require PostgreSQL. Local development also supports an on-disk SQLite file. If the URL is missing, blank, or incompatible, startup stops before Alembic can select its fallback database.
 
 **When to use it**:
 

@@ -59,7 +59,9 @@ class GrokProvider:
         except httpx.HTTPError:
             return ProviderResult("uncertain", "", Decimal("0"), error_code="provider_error")
         if response.status_code == 429:
-            return ProviderResult("transient", "", Decimal("0"), error_code="rate_limited")
+            # A proxy can rate-limit after forwarding. Retry-After cannot prove
+            # that the model did not run, so keep the dispatch held.
+            return ProviderResult("uncertain", "", Decimal("0"), error_code="rate_limited")
         if response.status_code == 504:
             return ProviderResult("timeout", "", Decimal("0"), error_code="provider_timeout")
         if response.status_code >= 500:
@@ -81,8 +83,6 @@ class GrokProvider:
             payload = response.json()
         except ValueError:
             return ProviderResult("uncertain", "", Decimal("0"), error_code="provider_error")
-        # Receipt ID is taken from the gateway when the call is governed.
-        # A direct model response does not include one, so it stays unset.
         choices = payload.get("choices") if isinstance(payload, dict) else None
         choice = choices[0] if isinstance(choices, list) and choices else None
         # A truncated response or pending tool call may have consumed the request.
@@ -93,11 +93,6 @@ class GrokProvider:
         content = message.get("content") if isinstance(message, dict) else None
         if not isinstance(content, str) or not content.strip():
             return ProviderResult("uncertain", "", Decimal("0"), error_code="provider_error")
-        receipt = payload.get("receipt_id") if isinstance(payload, dict) else None
-        receipt_id = receipt if isinstance(receipt, str) else None
-        return ProviderResult(
-            status="final",
-            content=content,
-            credits=Decimal("1"),
-            receipt_id=receipt_id,
-        )
+        # This request went directly to the model. Only a governed gateway
+        # call can supply a receipt for this turn.
+        return ProviderResult(status="final", content=content, credits=Decimal("1"))

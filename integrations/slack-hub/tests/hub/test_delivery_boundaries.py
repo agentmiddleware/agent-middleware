@@ -117,4 +117,5 @@ async def test_coordinator_and_worker_followups_use_chat_roles():
     )
     history = [TurnView(1, "coordinator", "one", "first"), TurnView(2, "worker", "two", "second")]
     result = await client.run(SimpleNamespace(input_text="topic"), history)
-    assert result.status == "transient" and result.credits == 0
+    assert result.status == "uncertain" and result.credits == 0
+    assert result.error_code == "rate_limited"

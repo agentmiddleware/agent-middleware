@@ -21,6 +21,7 @@ SITE_PAGES = {
     for host in ("agentmiddleware.dev", "www.agentmiddleware.dev")
     for path in ("/", "/docs/three-minute-quickstart/")
 }
+API_TIMEOUT = 10
 SITE_TIMEOUT = 8
 LIMIT = 65536
 MAX_AGE = 660
@@ -65,7 +66,8 @@ class SitePage(HTMLParser):
 def check(open_url, url):
     canonical = SITE_PAGES.get(url)
     try:
-        with open_url(url, timeout=SITE_TIMEOUT if canonical else 10) as response:
+        timeout = SITE_TIMEOUT if canonical else API_TIMEOUT
+        with open_url(url, timeout=timeout) as response:
             if response.status != 200:
                 return f"http_{response.status}"
             body = response.read(LIMIT + 1)
@@ -163,6 +165,7 @@ def check(open_url, url):
 
 
 def host_results(open_url, *, site=False):
+    timeout = SITE_TIMEOUT if site else API_TIMEOUT
     pending = (
         list(SITE_PAGES)
         if site
@@ -177,7 +180,9 @@ def host_results(open_url, *, site=False):
             start = time.monotonic()
             result = check(open_url, url)
             elapsed = time.monotonic() - start
-            if site and elapsed >= SITE_TIMEOUT:
+            # A socket timeout limits individual waits, not the whole attempt.
+            # Keep specific API failures such as an unavailable demo in the log.
+            if elapsed >= timeout and (site or result == "ok"):
                 result = "timeout"
             emit(
                 "probe",

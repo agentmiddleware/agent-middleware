@@ -106,7 +106,7 @@ async def transition(
             updated_at=at,
             spent_credits=task.spent_credits,
             turn_count=task.turn_count,
-            permit_id=task.permit_id,
+            # A concurrent permit attachment owns permit_id independently.
             last_receipt_id=task.last_receipt_id,
             # Thread binding has its own writer. A stale transition must
             # never overwrite a Slack timestamp committed during the send.

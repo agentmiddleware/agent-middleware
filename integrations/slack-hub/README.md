@@ -154,7 +154,13 @@ to `postgresql+asyncpg://` for SQLAlchemy.
 
 Production requires an HTTPS `AMW_GATEWAY_URL`, `AMW_API_KEY`, and
 `AMW_ISSUER_WALLET_ID`. An omitted `AMW_SUBJECT_WALLET_ID` defaults to the
-issuer. The hub obtains a task permit at queue time. Direct Grok requests
+issuer. The hub requests a permit immediately after committing the queued task,
+approval and dispatch. The task can briefly be queued with an empty permit ID.
+The dispatcher recovers interrupted requests with the same task ID and
+idempotency key. In production it cannot reserve credits or invoke the
+provider without a stored permit ID. A cancelled, expired or reassigned task
+cannot pick up a late permit. Restart older dispatchers with the new code
+before accepting requests. Direct Grok requests
 use provider credentials and give no proof of gateway execution.
 
 Use a stable, private `HUB_IDEMPOTENCY_HMAC_KEY` on every replica. Changing

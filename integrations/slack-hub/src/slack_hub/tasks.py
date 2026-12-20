@@ -28,7 +28,7 @@ from slack_hub.db import TERMINAL_STATES, Task, TranscriptPost, Turn
 from slack_hub.hub_errors import HubError
 from slack_hub.idempotency import compute_idempotency_hmac
 from slack_hub.ids import is_receipt_id, new_id, new_task_id
-from slack_hub.permits import PermitPort
+from slack_hub.permits import PermitPort, stage_permit
 from slack_hub.policy import Action, ActorType, PolicyDecision, PolicyInput, check
 from slack_hub.queue import DurableQueue
 from slack_hub.settings import HubSettings
@@ -139,14 +139,6 @@ async def load_task(
         # MEDIUM 6: Use "not_found" (not "task_not_found") for byte-identical 404 body
         raise HubError("not_found", detail="task not found")
     return task
-
-
-async def ensure_permit(task: Task, permits: PermitPort) -> None:
-    if task.permit_id:
-        return
-    permit_id = await permits.create_for_task(task)
-    if permit_id:
-        task.permit_id = permit_id
 
 
 async def bind_thread(session: AsyncSession, task: Task, thread_ts: str) -> None:
@@ -461,7 +453,6 @@ async def create_task(
         )
         return CreateOutcome(task, created=True)
 
-    await ensure_permit(task, permits)
     await transition(
         session,
         task,
@@ -472,6 +463,7 @@ async def create_task(
         reason_code="queued",
     )
     await queue.enqueue(task.task_id, now, session=session)
+    stage_permit(session, task, permits)
     return CreateOutcome(task, created=True)
 
 
@@ -528,7 +520,6 @@ async def approve_task(
     task.approved_by_user_id = approver_user_id
     if task.state == "expired":
         return task
-    await ensure_permit(task, permits)
     await transition(
         session,
         task,
@@ -539,6 +530,7 @@ async def approve_task(
         reason_code="approval_granted",
     )
     await queue.enqueue(task.task_id, now, session=session)
+    stage_permit(session, task, permits)
     return task
 
 

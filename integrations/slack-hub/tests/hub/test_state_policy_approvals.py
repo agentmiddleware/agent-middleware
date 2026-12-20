@@ -14,6 +14,7 @@ from slack_hub.approvals import expire_due
 from slack_hub.audit import append_audit, verify_chain
 from slack_hub.db import TASK_STATES, TERMINAL_STATES, AuditEvent, Task
 from slack_hub.hub_errors import HubError
+from slack_hub.permits import permit_transaction
 from slack_hub.policy import PolicyInput, check
 from slack_hub.state_machine import legal_pairs, transition
 from slack_hub.tasks import approve_task, bind_thread, cancel_task, create_task, deny_task
@@ -288,7 +289,7 @@ async def test_approvals_grant_deny_requester_and_expiry(factory, monkeypatch) -
                 )
             assert caught.value.code == "approver_is_requester"
     async with factory() as session:
-        async with session.begin():
+        async with permit_transaction(session, factory, clock):
             task = await session.get(Task, granted_id)
             assert task is not None
             await approve_task(
@@ -301,7 +302,9 @@ async def test_approvals_grant_deny_requester_and_expiry(factory, monkeypatch) -
                 clock=clock,
             )
             assert task.state == "queued"
-            assert task.permit_id
+            assert task.permit_id is None
+        await session.refresh(task)
+        assert task.permit_id and permits.created == [task.permit_id]
 
     denied_id, _ = await _create("apr-deny", requester="U_REQUESTER")
     async with factory() as session:

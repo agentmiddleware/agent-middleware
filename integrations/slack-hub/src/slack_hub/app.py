@@ -30,7 +30,7 @@ from slack_hub.dispatcher import Dispatcher, _loop
 from slack_hub.fallback.inbound import handle_fallback
 from slack_hub.hub_errors import HubError
 from slack_hub.limits import Limiter, load_limiter
-from slack_hub.permits import PermitPort, build_permit_client
+from slack_hub.permits import PermitPort, build_permit_client, permit_transaction
 from slack_hub.providers.base import Provider
 from slack_hub.providers.grok import GrokProvider
 from slack_hub.queue import DurableQueue, PostgresQueue
@@ -637,7 +637,7 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
             )
 
         async with deps.session_factory() as session:
-            async with session.begin():
+            async with permit_transaction(session, deps.session_factory, deps.clock):
                 outcome = await create_task(
                     session,
                     settings=deps.settings,
@@ -660,11 +660,13 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
                     actor_type="coordinator",
                     actor_id="admin",
                 )
-                view = task_dict(await load_task(session, outcome.task.task_id))
+                task_id = outcome.task.task_id
                 if outcome.error is not None:
                     return JSONResponse(
                         status_code=outcome.error.http_status, content=outcome.error.body()
                     )
+            session.expire_all()
+            view = task_dict(await load_task(session, task_id))
         status = 201 if outcome.created else 200
         return JSONResponse(status_code=status, content=view)
 
@@ -745,7 +747,7 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
         if not isinstance(approver, str) or not approver:
             raise HubError("validation_error", detail="approver_user_id is required")
         async with deps.session_factory() as session:
-            async with session.begin():
+            async with permit_transaction(session, deps.session_factory, deps.clock):
                 task = await load_task(session, task_id)
                 await approve_task(
                     session,
@@ -757,7 +759,8 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
                     clock=deps.clock,
                     actor_type="coordinator",
                 )
-                view = task_dict(await load_task(session, task_id))
+            session.expire_all()
+            view = task_dict(await load_task(session, task_id))
         return JSONResponse(status_code=200, content=view)
 
     @app.post("/v1/tasks/{task_id}/deny")
@@ -1107,7 +1110,7 @@ async def _process_event_from_persistence(
     failure: tuple[str, BaseException] | None = None
     try:
         async with deps.session_factory() as session:
-            async with session.begin():
+            async with permit_transaction(session, deps.session_factory, deps.clock):
                 # Claim the event for processing with optimistic locking
                 result = await session.execute(
                     update(PersistentEvent)
@@ -1184,7 +1187,7 @@ async def _handle_event_background(
     """Legacy: Process event in background after returning 200 to Slack."""
     try:
         async with deps.session_factory() as session:
-            async with session.begin():
+            async with permit_transaction(session, deps.session_factory, deps.clock):
                 try:
                     await handle_event_callback(
                         session,
@@ -1265,7 +1268,7 @@ async def _process_interaction_from_persistence(
     }
     try:
         async with deps.session_factory() as session:
-            async with session.begin():
+            async with permit_transaction(session, deps.session_factory, deps.clock):
                 # Claim the interaction for processing
                 result = await session.execute(
                     update(PersistentInteraction)
@@ -1344,7 +1347,7 @@ async def _handle_interaction_background(
         from slack_hub.slack.interactions import handle_interaction
 
         async with deps.session_factory() as session:
-            async with session.begin():
+            async with permit_transaction(session, deps.session_factory, deps.clock):
                 await handle_interaction(
                     session,
                     settings=deps.settings,

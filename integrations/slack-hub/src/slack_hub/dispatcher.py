@@ -25,7 +25,7 @@ from slack_hub.db import Installation, Task, TranscriptPost, Turn
 from slack_hub.hub_errors import HubError
 from slack_hub.ids import is_receipt_id, new_id
 from slack_hub.limits import FixtureLimiter, Limiter, LimitKind, LimitRequest, PerfLimiterAdapter
-from slack_hub.permits import PermitPort
+from slack_hub.permits import NullPermitClient, PermitPort, issue_queued_permit
 from slack_hub.policy import PolicyInput, check
 from slack_hub.providers.base import Provider, ProviderResult, TurnView
 from slack_hub.queue import DurableQueue, Job
@@ -106,6 +106,12 @@ class Dispatcher:
         return handled
 
     async def _handle(self, ticket: Job) -> None:
+        # Recover missing permits before converting the expiring lease to a
+        # non-expiring provider claim. No connection is held during issuance.
+        if ticket.origin == "coordinator" and not await issue_queued_permit(
+            self.session_factory, self.clock, ticket.task_id, self.permits
+        ):
+            return
         async with self.session_factory() as session:
             async with session.begin():
                 job = await self.queue.claim(ticket, session=session)
@@ -248,6 +254,13 @@ class Dispatcher:
             await self._limit_denied(
                 session, task, job, LimitKind.TURN, "turn_limit_exceeded", None
             )
+            return None
+
+        if not task.permit_id and (
+            self.settings.hub_env == "production" or not isinstance(self.permits, NullPermitClient)
+        ):
+            # The issuance snapshot became stale. No quota or provider call.
+            await self.queue.retry(job, 2.0, "permit_pending", session=session)
             return None
 
         if isinstance(self.limiter, FixtureLimiter):

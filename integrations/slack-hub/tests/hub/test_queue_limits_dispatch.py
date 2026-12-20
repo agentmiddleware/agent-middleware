@@ -485,11 +485,14 @@ async def test_dispatcher_e2e_and_transcript_failure(factory) -> None:
             )
             task_id = outcome.task.task_id
             assert outcome.task.state == "queued"
-            assert outcome.task.permit_id
+            # A direct caller can commit without running the post-commit hook.
+            assert outcome.task.permit_id is None
+            assert permits.created == []
     assert await dispatcher.run_once() == 1
     async with factory() as session:
         task = await session.get(Task, task_id)
         assert task is not None
+        assert task.permit_id and permits.created == [task.permit_id]
         assert task.state == "awaiting_worker"
         assert task.turn_count == 1
         assert Decimal(task.spent_credits) == Decimal("1")

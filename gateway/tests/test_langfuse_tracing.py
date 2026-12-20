@@ -56,6 +56,7 @@ from app.trust.adapters import (
     McpGovernedAdapter,
     _pending_or_retryable_outcome,
     _receipt_fields,
+    _trace_attempt,
 )
 from tests.test_trust_helpers import create_tool_permit, provision_agent_wallet
 
@@ -463,9 +464,15 @@ async def test_emit_enforces_total_deadline(monkeypatch):
 async def test_emit_deadline_covers_payload_construction(monkeypatch, caplog):
     monkeypatch.setattr(langfuse_tracing, "_TIMEOUT_SECONDS", 0.2)
     real_build = langfuse_tracing.build_invoke_payload
+    build_started = asyncio.Event()
+    build_finished: list[bool] = []
 
     def slow_build(**kwargs):
+        # Runs in a worker thread via asyncio.to_thread so the event loop
+        # can still deliver the emission deadline while this sleeps.
+        build_started.set()
         time.sleep(0.5)
+        build_finished.append(True)
         return real_build(**kwargs)
 
     monkeypatch.setattr(langfuse_tracing, "build_invoke_payload", slow_build)
@@ -482,15 +489,11 @@ async def test_emit_deadline_covers_payload_construction(monkeypatch, caplog):
             return False
 
         async def post(self, url, **kwargs):
-            # A real (if short) suspension: the blown deadline is
-            # delivered here, before the POST records. A bare sleep(0)
-            # would resume ahead of the overdue deadline callback and
-            # mask the overrun.
-            await asyncio.sleep(0.05)
             posted.append(url)
             return httpx.Response(200, json={}, request=httpx.Request("POST", url))
 
     monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+    started = time.monotonic()
     with caplog.at_level(logging.WARNING, logger="app.core.langfuse_tracing"):
         await emit_invoke_trace(
             _CONFIG,
@@ -503,11 +506,13 @@ async def test_emit_deadline_covers_payload_construction(monkeypatch, caplog):
             ended_at=_ENDED,
             transport=httpx.MockTransport(lambda request: httpx.Response(200)),
         )
-    # The 0.5s build consumed the whole 0.2s total emission deadline, so
-    # the POST never went out and the overrun surfaced as a swallowed
-    # emit failure. On the pre-fix code the build ran before the
-    # deadline started, so the POST went out under a fresh deadline.
+    elapsed = time.monotonic() - started
+    # The wait on the 0.5s threaded build is cancelled by the 0.2s total
+    # emission deadline, so the POST never starts and the emit returns
+    # without waiting out the sleep. A synchronous on-loop build would
+    # finish the sleep first and only then notice the overdue deadline.
     assert posted == []
+    assert elapsed < 0.45
     assert any(
         "langfuse trace emit failed" in record.getMessage() for record in caplog.records
     )
@@ -959,10 +964,11 @@ async def test_adapter_hook_traces_success_and_denial(
 #
 # A mid-flight cancellation (client disconnect, request timeout, shutdown)
 # raises asyncio.CancelledError out of the pipeline. CancelledError inherits
-# from BaseException, not Exception, so the adapter's error clause never
-# sees it — these tests pin the dedicated cancellation clause that keeps the
-# receipt → trace link from dangling when a receipt was already persisted,
-# and prove the cancellation itself is never swallowed.
+# from BaseException, not Exception, so a bare ``except Exception`` never
+# sees it. The adapter's shared cancel/exception clause schedules a cancelled
+# trace, including when the pipeline already persisted a receipt and attached
+# it to the CancelledError, and proves the cancellation itself is never
+# swallowed.
 
 
 def _configure_langfuse_env(monkeypatch):
@@ -1077,6 +1083,101 @@ async def test_adapter_cancelled_invoke_schedules_cancelled_trace(
         assert uuid.UUID(trace["trace_id"]).hex == trace["trace_id"]
     finally:
         registry.unregister_local("langfuse-cancel-hung")
+
+
+@pytest.mark.anyio
+async def test_adapter_cancel_after_receipt_keeps_receipt_trace_link(
+    client, clean_database, monkeypatch, product_receipt_id
+):
+    # After the pipeline has persisted a receipt, a disconnect can still
+    # raise CancelledError carrying that receipt. The cancelled trace must
+    # keep the receipt_id so the receipt → trace link does not dangle.
+    _configure_langfuse_env(monkeypatch)
+    recorded = _record_schedule(monkeypatch)
+    persisted = await get_receipt_service().get_receipt(product_receipt_id)
+    assert persisted is not None
+    receipt_fields = _receipt_fields(persisted)
+    assert receipt_fields["receipt_id"] == product_receipt_id
+
+    async def raise_cancel_with_receipt(*args, **kwargs):
+        err = asyncio.CancelledError()
+        err.receipt = persisted
+        raise err
+
+    monkeypatch.setattr(
+        "app.routers.mcp._execute_registered_tool", raise_cancel_with_receipt
+    )
+
+    provisioned = await provision_agent_wallet(client)
+    auth = await get_auth_context(provisioned["agent_headers"]["X-API-Key"])
+    money = get_agent_money()
+    adapter = McpGovernedAdapter()
+    request = await adapter.normalize_request(
+        {
+            "params": {
+                "name": "langfuse-cancel-after-receipt",
+                "arguments": {"message": "hi"},
+                "mcpContext": {
+                    "wallet_id": provisioned["agent_wallet_id"],
+                    "idempotency_key": "langfuse-cancel-after-receipt-1",
+                },
+            }
+        },
+        auth=auth,
+        money=money,
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await adapter.invoke(request)
+
+    assert len(recorded) == 1
+    trace = recorded[0]
+    assert trace["outcome"] == "cancelled"
+    assert trace["error_type"] == "CancelledError"
+    assert trace["receipt_id"] == product_receipt_id
+    assert trace["tool_name"] == receipt_fields["tool"]
+    assert trace["permit_id"] == receipt_fields["permit_id"]
+
+
+def test_trace_attempt_and_receipt_fields_are_fail_open(monkeypatch, caplog):
+    # A raising receipt property or a raising schedule must not replace a
+    # completed invoke outcome or a governance exception with a tracing
+    # failure.
+    class ExplodingReceipt:
+        @property
+        def model_dump(self):
+            raise RuntimeError("receipt dump boom")
+
+        @property
+        def receipt_id(self):
+            raise RuntimeError("receipt id boom")
+
+    with caplog.at_level(logging.WARNING, logger="app.trust.adapters"):
+        assert _receipt_fields(ExplodingReceipt()) == {}
+    assert any(
+        "receipt field extraction failed" in record.getMessage()
+        for record in caplog.records
+    )
+    assert "receipt dump boom" not in caplog.text
+
+    caplog.clear()
+    monkeypatch.setattr(
+        langfuse_tracing,
+        "schedule_invoke_trace",
+        lambda **kwargs: (_ for _ in ()).throw(RuntimeError("schedule boom")),
+    )
+    with caplog.at_level(logging.WARNING, logger="app.trust.adapters"):
+        _trace_attempt(
+            "a" * 32,
+            _STARTED,
+            time.perf_counter(),
+            receipt=None,
+            outcome="succeeded",
+        )
+    assert any(
+        "langfuse trace attempt failed" in record.getMessage()
+        for record in caplog.records
+    )
+    assert "schedule boom" not in caplog.text
 
 
 @pytest.mark.anyio

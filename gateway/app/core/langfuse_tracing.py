@@ -399,7 +399,12 @@ async def emit_invoke_trace(
     """
     try:
         async with asyncio.timeout(_TIMEOUT_SECONDS):
-            payload = build_invoke_payload(
+            # Payload construction can be CPU-bound. Run it off the event
+            # loop so asyncio.timeout can cancel the wait when a slow
+            # build exceeds the total emission deadline; a synchronous
+            # build on the loop would finish before the deadline fires.
+            payload = await asyncio.to_thread(
+                build_invoke_payload,
                 trace_id=trace_id or uuid.uuid4().hex,
                 tool_name=tool_name,
                 permit_id=permit_id,

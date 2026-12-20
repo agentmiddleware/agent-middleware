@@ -210,28 +210,29 @@ def _receipt_fields(receipt: Any) -> dict[str, Any]:
     exceptions it raises. Both name the same fields; anything else yields
     an empty mapping so tracing can omit unverified caller fields.
 
-    Only active traces need this conversion. A serialization failure
-    must leave the original result or governance exception unchanged.
+    Only active traces need this conversion. Attribute access and
+    serialization failures must leave the original result or governance
+    exception unchanged.
     """
     if isinstance(receipt, dict):
         return receipt
     if receipt is None:
         return {}
-    dump = getattr(receipt, "model_dump", None)
-    if callable(dump):
-        try:
+    try:
+        dump = getattr(receipt, "model_dump", None)
+        if callable(dump):
             dumped = dump(mode="json")
-        except Exception as exc:
-            logger.warning(
-                "receipt serialization failed (%s), omitting trace identifiers",
-                type(exc).__name__,
-            )
-            return {}
-        return dumped if isinstance(dumped, dict) else {}
-    return {
-        name: getattr(receipt, name, None)
-        for name in ("tool", "permit_id", "receipt_id", "outcome")
-    }
+            return dumped if isinstance(dumped, dict) else {}
+        return {
+            name: getattr(receipt, name, None)
+            for name in ("tool", "permit_id", "receipt_id", "outcome")
+        }
+    except Exception as exc:
+        logger.warning(
+            "receipt field extraction failed (%s), omitting trace identifiers",
+            type(exc).__name__,
+        )
+        return {}
 
 
 def _pending_or_retryable_outcome(exc: BaseException) -> str | None:
@@ -279,21 +280,39 @@ def _trace_attempt(
     outcome: str,
     error_type: str | None = None,
 ) -> None:
-    """Only use receipt fields for linkage. A request can precede authorization."""
-    fields = _receipt_fields(receipt)
-    if not fields.get("receipt_id"):
-        fields = {}
-    langfuse_tracing.schedule_invoke_trace(
-        tool_name=fields.get("tool") or "mcp.invoke",
-        permit_id=fields.get("permit_id"),
-        receipt_id=fields.get("receipt_id"),
-        outcome=fields.get("outcome") or outcome,
-        latency_ms=int((time.perf_counter() - started_perf) * 1000),
-        started_at=started_at,
-        ended_at=datetime.now(timezone.utc),
-        error_type=error_type,
-        trace_id=trace_id,
-    )
+    """Schedule a fail-open trace for one invoke outcome.
+
+    Only receipt fields are used for linkage. A request can precede
+    authorization. Any failure here must leave the invoke result or
+    exception unchanged, including a raising receipt property.
+    """
+    try:
+        fields = _receipt_fields(receipt)
+        if not fields.get("receipt_id"):
+            fields = {}
+        # Exception and cancel paths pass error_type with an authoritative
+        # outcome (cancelled, denied, pending, error). Prefer that over a
+        # receipt row's stored outcome so a cancel after a success receipt
+        # stays cancelled in Langfuse.
+        resolved_outcome = (
+            outcome if error_type is not None else (fields.get("outcome") or outcome)
+        )
+        langfuse_tracing.schedule_invoke_trace(
+            tool_name=fields.get("tool") or "mcp.invoke",
+            permit_id=fields.get("permit_id"),
+            receipt_id=fields.get("receipt_id"),
+            outcome=resolved_outcome,
+            latency_ms=int((time.perf_counter() - started_perf) * 1000),
+            started_at=started_at,
+            ended_at=datetime.now(timezone.utc),
+            error_type=error_type,
+            trace_id=trace_id,
+        )
+    except Exception as exc:
+        logger.warning(
+            "langfuse trace attempt failed (%s); invoke continues untraced",
+            type(exc).__name__,
+        )
 
 
 class GovernedInvocationAdapter(ABC):

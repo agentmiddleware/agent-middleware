@@ -58,6 +58,7 @@ _BLOCKED_HOSTNAMES = frozenset(
     }
 )
 _BLOCKED_HOST_SUFFIXES = (".internal", ".local")
+_DEMO_STARTUP_TIMEOUT_SECONDS = 10.0
 _DEMO_PROBE_TIMEOUT_SECONDS = 2.0
 _DEMO_PROBE_TTL_SECONDS = 5.0
 _MAX_DISCOVERY_PAGES = 100
@@ -588,6 +589,14 @@ class _PinnedAsyncTransport(httpx.AsyncBaseTransport):
             raise UpstreamMcpConfigurationError(
                 "upstream MCP HTTP client attempted an unconfigured endpoint"
             )
+
+        # The MCP SDK starts a best-effort DELETE in its finally block.
+        # Once discovery has been cancelled, asyncio's timeout has already
+        # fired and a new request could outlive the entire startup or probe budget.
+        if request.method == "DELETE" and _ECHO_SESSION.get():
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                raise httpx.RequestError("cancelled demo echo session", request=request)
 
         extensions = dict(request.extensions)
         extensions["sni_hostname"] = self._server_name
@@ -1557,7 +1566,7 @@ async def register_configured_upstream_mcp(
                 http_client=echo_http_client,
                 resolver=resolver,
             )
-            async with asyncio.timeout(10):
+            async with asyncio.timeout(_DEMO_STARTUP_TIMEOUT_SECONDS):
                 tool = await echo.discover_tool()
             _register_tool(active_registry, echo, tool)
         except (

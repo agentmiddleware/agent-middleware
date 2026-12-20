@@ -27,7 +27,7 @@ In scope:
   (`gateway/app/core/trust_mode.py` `validate_trust_mode_config`;
   `gateway/TROUBLESHOOTING.md` DATABASE_URL sections).
 - The upgrade, downgrade, and verification pattern in
-  `gateway/docs/schema-040-rollout.md` through `gateway/docs/schema-062-rollout.md`.
+  `gateway/docs/schema-040-rollout.md` through `gateway/docs/schema-064-rollout.md`.
 
 Out of scope unless an operator separately backs them up. This repository
 defines no dump or restore procedure for them:
@@ -106,10 +106,11 @@ when the dialect is not PostgreSQL). SQLite-only repair: migration
 `051_sqlite_boolean_defaults` (`gateway/docs/schema-051-rollout.md`; PostgreSQL
 schema and data are unchanged).
 
-Packaged Alembic revisions in `gateway/migrations/versions/` run from
-`001_initial` (`down_revision = None`) through `062_intents`
-(`down_revision = "061_transparency"`). Two files share the numeric
-prefix 025 (`025_refresh_token_key_binding.py` then
+The Alembic chain in `gateway/migrations/versions/` starts at `001_initial`.
+After `062_intents`, [063](schema-063-rollout.md) adds tool capability
+snapshots and [064](schema-064-rollout.md) adds caller intent bindings.
+Use `alembic heads` in the selected image to identify its packaged revision.
+Two files share the numeric prefix 025 (`025_refresh_token_key_binding.py` then
 `025_remove_plaintext_owner_keys.py`). `gateway/scripts/check_alembic_chain.py`
 documents that duplicate prefix as a legacy naming anomaly.
 
@@ -290,9 +291,8 @@ Confirm a single packaged head before migration work:
   `alembic heads`.
 - `gateway/docs/partner-first-tool-runbook.md` Rolling deployment safety:
   confirm with `alembic heads` rather than trusting the head named in that
-  paragraph. That paragraph still names `033_drop_optimizer_telemetry`; the
-  versions directory currently packages through `062_intents`.
-  Trust `alembic heads` and the versions directory.
+  paragraph. Compare the single head from the candidate image with its
+  migration files and the corresponding rollout note.
 
 ### `alembic current`
 
@@ -380,6 +380,73 @@ actual recovery method on an isolated database and verify the restored
 revision, signed artifacts, audit continuity and replay before relying on it.
 A local logical dump rehearsal does not validate a hosted PITR restore.
 
+### Restricted evidence for a hosted restore drill
+
+Before a schema change that relies on Railway recovery, require the operator
+to demonstrate the selected method on an isolated hosted target. Keep the
+target off production routes with workers and external dispatch disabled.
+Compare records at the drill cutoff with the restored database before
+replaying anything. Reconnect to the isolated database for the replay.
+Keep the provider operation, cutoff, identity and timing records, verifier
+results, reconciliation and routing evidence together in restricted storage.
+A capacity estimate, an incomplete audit walk or a local restore leaves
+this prerequisite open.
+
+From `gateway/`, validate the pre-collected summary offline with Python
+3.11 or later on Linux. Supply source IDs, the method, the drill cutoff and
+the expected source revision independently from the release inventory.
+Use the cutoff for this drill. The after-drain check above still needs its
+own fresh cutoff and backup evidence.
+
+```bash
+python3 scripts/railway_restore_evidence.py \
+  --project "$PROJECT_ID" --environment "$ENVIRONMENT_ID" \
+  --service "$POSTGRES_SERVICE_ID" --volume-instance "$VOLUME_INSTANCE_ID" \
+  --method "$DRILL_METHOD" --cutoff "$DRILL_CUTOFF" \
+  --revision "$DRILL_REVISION" --evidence "$DRILL_REPORT"
+```
+
+Use one private UTF-8 JSON file outside Git, at most 64 KiB, owned by the
+operator with mode 0400 or 0600. Use a regular file without a symlink.
+Exclude credentials, URLs, row data, payloads, keys and signatures.
+Include exactly the following objects and fields with no duplicate keys.
+
+| Object | Required fields and checks |
+| --- | --- |
+| `source`, `target` | Each has `project`, `environment`, `service`, `volume_instance` as lowercase hyphenated Railway UUIDs. Require a new volume instance and a distinct service instance. In the same environment, require a new service with no app routing or shared consumers. Never swap the source volume. |
+| `restore` | `provider` is `railway`, `method` is `snapshot` or `pitr`, `status` is `completed`. Use the provider's `operation_id` (1 to 128 letters, digits, underscores or hyphens) and the five timestamps below. |
+| `schema` | `source_revision`, `restored_revision`, `packaged_head` all equal the expected revision. Set `required_objects_present` to true only after checking required tables, columns and view. |
+| `receipts` | Include the four comparison fields below. `signatures_verified` counts distinct restored receipts verified with trusted public keys. |
+| `ledger` | Include the comparison fields and `entries_checked`. Require `reconciled` true after reconciling restored entries against balances and charges. |
+| `audit` | Include the comparison fields and `checked_events`. Require both `valid` and `complete` true across every chain through the head and deleted-tail checks. |
+| `replay` | Require `reconnected`, `same_key`, `same_payload`, `same_receipt`, `same_response` true for a previously completed invocation. `new_debits`, `new_receipts` and `redispatches` must each be integer zero. |
+| `isolation` | Require `isolated` true and both `production_traffic` and `external_dispatches` false throughout the drill. |
+
+Record `restore.cutoff` from the hosted source clock after the final
+drill write. Obtain `recovery_point`, `started_at` and `finished_at`
+from provider records for that restore. Record `verified_at` when the
+last verification finishes. Use timestamps with seconds, up to six
+fractional digits and a time zone (`Z` or numeric offset with a colon).
+PITR must recover at the requested cutoff. A snapshot must be taken at
+or after cutoff. Recovery must start at or after the recovery point and
+finish later, before or at verification. Future timestamps block.
+
+For each of `receipts`, `ledger_entries` and `control_plane_audit_events`,
+supply `source_rows`, `restored_rows`, `source_sha256` and `restored_sha256`
+in its corresponding object. Use identical full-row serialization and
+primary-key ordering on both sides. Compare lowercase SHA-256 hex digests.
+Both row counts and the verified or checked count must be equal positive
+integers. For a capped audit walk resume each wallet using both cursors,
+include all pages and count each event once. A valid prefix alone fails.
+
+Exit zero confirms internal consistency of the supplied summary. The
+output gives restore duration, recovery point offset and time from cutoff
+to verification in seconds. The command never contacts Railway, runs a
+restore, verifies signatures itself or authenticates the report. Review
+the original restricted records independently, including provenance,
+freshness and isolation. These observations establish no RPO or RTO and
+confer no migration approval.
+
 ## Upgrade procedure
 
 Pattern taken from `gateway/docs/schema-040-rollout.md` through
@@ -403,9 +470,11 @@ section 7.
 4. While writers are still serving, verify that a recovery method is available
    for the correct database. See [Railway recovery checks](#railway-recovery-checks)
    or qualify a PostgreSQL dump and restore. Record the image and recovery
-   owner. Leave traffic running if capacity or access is uncertain.
+   owner. Require [hosted drill evidence](#restricted-evidence-for-a-hosted-restore-drill)
+   for the chosen Railway method. Leave traffic running if capacity,
+   evidence or access is uncertain.
 5. Stop or freeze affected writers as required by the revision. For
-   [059 through 062](schema-059-rollout.md), drain all old writers, including
+   [059 through 064](schema-059-rollout.md), drain all old writers, including
    background workers, then record the cutoff. Take and verify the backup or
    verify point-in-time recovery through that cutoff **before** migration.
    If this fails and no migration started, resume the original image only
@@ -450,6 +519,14 @@ upgrade and individual rollback guards are documented in
 [059](schema-059-rollout.md), [060](schema-060-rollout.md),
 [061](schema-061-rollout.md) and [062](schema-062-rollout.md). Never restart
 a 057 or 058 image against 062. Prefer a qualified build at the current head.
+
+For `063_tool_capability_snapshot`, preserve signed capability fields.
+[Rollback to 062](schema-063-rollout.md#rollback-boundary) refuses while
+any receipt stores those fields. For `064_caller_intent_id`, preserve caller
+intent bindings. [Rollback to 063](schema-064-rollout.md#rollback-boundary)
+refuses while any attempt stores a non-null `intent_id`. Recover with a
+compatible image and verify that the restored revision matches its packaged
+head before resuming traffic. Never clear evidence to make a downgrade pass.
 
 ## Restore and rollback
 
@@ -592,8 +669,8 @@ The repository does not show:
 - Where dump files are stored, encrypted, or tested.
 - Whether production currently sets `RUN_MIGRATIONS_ON_START=true`.
 - The live production Alembic revision. `gateway/docs/schema-050-rollout.md`
-  says staging and production are at `050_demo_key_first_used`; later
-  revisions 051 through 062 exist in `gateway/migrations/versions/`.
+  records a historical deployment. Obtain the current stamp from the
+  selected database and compare it with the serving image.
 - The hosted-service deploy runbook, `.railway/railway.ts`, and
   `prepare_railway_release.py` (named, not shipped).
 - A dump/restore wrapper.

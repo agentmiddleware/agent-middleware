@@ -43,6 +43,12 @@ provisioning enabled. State and the signing key persist under
 
 ### Using the hosted endpoint instead
 
+The hosted demo requires `partner.echo`. If the tool is unavailable or
+key issuance returns HTTP 503, use the local steps above or
+[verify a published sample offline](https://www.agentmiddleware.dev/proof/).
+A separate local call cannot recover an interrupted hosted call. For that,
+[check the original outcome](https://www.agentmiddleware.dev/demo-key/#check-call).
+
 To use the hosted demo, skip `make quickstart` and step 1. [Get a demo
 key](https://www.agentmiddleware.dev/demo-key/). In Bash, start in the
 parent directory that contains `agent-middleware`. Paste the key when prompted.
@@ -58,8 +64,8 @@ printf '\n'
 export AGENT_API_KEY
 ```
 
-Continue at step 2. The demo tenant can issue a bounded permit for
-`partner.echo` automatically. The example sends a `message` to that tool.
+Once you have a key and `partner.echo` is available, continue at step 2.
+The demo tenant can issue a bounded permit for `partner.echo` automatically. The example sends a `message` to that tool.
 The note count check applies only to the local server.
 
 ### 1. Provision a local key and issue a permit

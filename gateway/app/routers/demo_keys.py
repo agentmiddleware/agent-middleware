@@ -14,7 +14,6 @@ from ..core import product_analytics
 from ..core.config import Settings, get_settings
 from ..core.flag_gated_route import flag_gated_route
 from ..core.rate_limiter import _client_id
-from ..core.trust_mode import is_production_like_environment
 from ..services.demo_tenant import (
     DEMO_TENANT_LABEL,
     DEMO_TOOL,
@@ -29,7 +28,6 @@ from ..services.demo_tenant import (
 )
 from ..services.demo_tenant_boundary import DemoPermitDenied, KeyAllowlistDenied
 from ..services.permits import PermitError
-from ..services.service_registry import get_service_registry
 from ..services.upstream_mcp import is_demo_echo_registered
 
 # While ENABLE_DEMO_TENANT is off the issuance routes do not match at all, so
@@ -189,21 +187,12 @@ def _reject_cross_origin(request: Request) -> None:
 def _demo_issuance_ready(settings: Settings) -> bool:
     """Check this worker's registration without calling a tool or provider."""
     tools = settings.demo_allowed_tools_list
-    if settings.MCP_DEMO_ECHO_ENABLED:
-        return tools == [DEMO_TOOL] and is_demo_echo_registered(settings=settings)
+    if settings.MCP_DEMO_ECHO_ENABLED and tools != [DEMO_TOOL]:
+        return False
     if DEMO_TOOL not in tools:
         # Legacy custom scopes do not include a bundled echo permit.
         return True
-    registry = get_service_registry()
-    if not is_production_like_environment(settings.ENVIRONMENT):
-        record = registry.get_local(DEMO_TOOL)
-        if record and record.get("execution_backend") == "local":
-            return bool(
-                record.get("is_active")
-                and record.get("is_executable")
-                and callable(registry.get_local_func(DEMO_TOOL))
-            )
-    return is_demo_echo_registered(registry, settings=settings)
+    return is_demo_echo_registered(settings=settings)
 
 
 def _issuance_unavailable() -> HTTPException:

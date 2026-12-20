@@ -20,7 +20,21 @@ not the supported design-partner deployment path.
 
 - Python 3.11+
 - The API running locally (see [docs/quickstart.md](../gateway/docs/quickstart.md))
-- `b2a_sdk` installed: `python -m pip install -e './sdk/python[dev]'`
+- Install this checkout's SDK with `python -m pip install -e './sdk/python[dev,mcp]'`.
+
+### SDK version for these examples
+
+Use the matching checkout, including its gateway, for the typed-action fixture,
+the refund outcome proof and `one_tool_call.py`. These examples require the
+0.6.0 SDK features or fixes. The 0.5.0 package lacks `ActionPermitRequest` and
+`verify_outcome` and can reject a valid receipt whose UTC timestamp has no
+offset. Keep verification enabled. Check the [published version](https://pypi.org/project/amw-sdk/)
+before relying on a registry install.
+
+CI runs the examples from source and against an installed wheel in a separate
+directory without SDK sources. To repeat the second check, install the wheel
+with its `verify` extra and `gateway/requirements.txt` into a fresh virtual
+environment. From a clean checkout, run `bash .github/scripts/verify_installed_examples.sh /absolute/path/to/venv/bin/python`.
 
 ## Available Examples
 

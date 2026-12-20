@@ -212,15 +212,31 @@ async def add_turn(
     return turn
 
 
+STATUS_POST_PREFIX = "pst_status_"
+
+
+def status_post_scope(task: Task) -> str:
+    """Bind a status-only outbox ID to the original tenant and Slack thread."""
+    scope = (task.task_id, task.slack_team_id, task.amw_tenant_id, task.channel_id, task.thread_ts)
+    return STATUS_POST_PREFIX + hashlib.sha256(json.dumps(scope).encode()).hexdigest()
+
+
 async def queue_transcript(
     session: AsyncSession,
     *,
     task_id: str,
     turn_id: str | None,
     at: Any,
+    status_for: Task | None = None,
 ) -> TranscriptPost:
+    # A status reply must not create a billable turn or enter provider context.
+    prefix = "pst"
+    if status_for is not None:
+        if task_id != status_for.task_id or not status_for.thread_ts or turn_id is not None:
+            raise ValueError("a status reply requires its bound task thread")
+        prefix = status_post_scope(status_for)
     post = TranscriptPost(
-        post_id=new_id("pst"),
+        post_id=new_id(prefix),
         task_id=task_id,
         turn_id=turn_id,
         status="pending",

@@ -449,7 +449,7 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
             task_command = _parse_task_command(text)
             if not bot_id and task_command is not None and user_id_str:
                 target, _ = task_command
-                mentioned_bot = deps.settings.bot_id_for_slack(target) or target
+                mentioned_bot = deps.settings.task_target(target)
                 if not requester_allowed(
                     deps.settings, team_id_str, user_id_str
                 ) or not bot_allowed(deps.settings, channel_id_str, mentioned_bot):

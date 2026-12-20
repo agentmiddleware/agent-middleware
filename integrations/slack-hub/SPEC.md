@@ -292,7 +292,7 @@ gateway/app/core/db_urls.py), PORT, HUB_ENV (development|test|production), SLACK
 SLACK_BOT_TOKEN (transcript posting; unused in tests), HUB_SELF_BOT_ID, HUB_ALLOWED_TEAMS,
 HUB_ALLOWED_CHANNELS (json: channel_id → {org_id, slack_connect: bool, bots: [...]}),
 HUB_ALLOWED_REQUESTERS (json org → [user|*]), HUB_APPROVERS (json org → [user]), HUB_WORKER_BOTS (json
-bot_id → {slack_bot_id, requires_approval, token_env}), HUB_FALLBACK_KEYS (json key_id
+bot_id → {slack_bot_id, optional slack_user_id, requires_approval, token_env}), HUB_FALLBACK_KEYS (json key_id
 → secret env name), HUB_FALLBACK_KEY_TENANTS (json key_id to amw_tenant_id),
 HUB_FALLBACK_KEY_BINDINGS (json key_id to org_id and bot_id), HUB_IDEMPOTENCY_HMAC_KEY,
 HUB_SLACK_REPLAY_WINDOW_SECONDS=300, HUB_APPROVAL_TTL_SECONDS=3600,

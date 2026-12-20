@@ -61,6 +61,8 @@ class ChannelRule(BaseModel):
 
 class WorkerBot(BaseModel):
     slack_bot_id: str
+    # Slack's mention picker identifies the bot user, not the bot itself.
+    slack_user_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_]+$")
     requires_approval: bool = False
     token_env: str
     # Scope the HTTP worker credential independently of the Slack bot identity.
@@ -207,6 +209,18 @@ class HubSettings(BaseSettings):
             if value.strip() in {"", "change-me"} or value.strip().startswith(_TEST_PREFIX):
                 raise ValueError(f"configure {name} for live delivery")
 
+    @field_validator("hub_worker_bots")
+    @classmethod
+    def _unique_worker_mentions(cls, workers: dict[str, WorkerBot]) -> dict[str, WorkerBot]:
+        reserved = set(workers) | {worker.slack_bot_id for worker in workers.values()}
+        for worker in workers.values():
+            user_id = worker.slack_user_id
+            if user_id is not None:
+                if user_id in reserved:
+                    raise ValueError("slack_user_id must uniquely identify one worker")
+                reserved.add(user_id)
+        return workers
+
     @model_validator(mode="after")
     def _production_guard(self) -> HubSettings:
         if self.hub_env != "production":
@@ -270,6 +284,13 @@ class HubSettings(BaseSettings):
         if bot is None:
             return ""
         return os.environ.get(bot.token_env, "")
+
+    def task_target(self, target: str) -> str:
+        """Resolve picker mentions, retaining legacy bot mentions and worker keys."""
+        for key, worker in self.hub_worker_bots.items():
+            if target == worker.slack_user_id:
+                return key
+        return self.bot_id_for_slack(target) or target
 
     def bot_id_for_slack(self, slack_bot_id: str) -> str | None:
         for bot_id, bot in self.hub_worker_bots.items():

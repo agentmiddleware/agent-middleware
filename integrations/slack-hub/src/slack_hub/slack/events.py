@@ -29,6 +29,7 @@ from slack_hub.tasks import (
     create_task,
     deny_task,
     load_task,
+    queue_transcript,
 )
 
 log = structlog.get_logger(__name__)
@@ -55,7 +56,7 @@ def _targets_worker(text: str, settings: HubSettings) -> bool:
     if len(fields) < 2 or fields[0].lower() not in ("task", "taskx"):
         return False
     target = fields[1].removeprefix("<").removeprefix("@").removesuffix(">")
-    return target in settings.hub_worker_bots or settings.bot_id_for_slack(target) is not None
+    return settings.task_target(target) in settings.hub_worker_bots
 
 
 def _parse_task_command(text: str) -> tuple[str, str] | None:
@@ -256,7 +257,7 @@ async def handle_event_callback(
 
     if task_command is not None and not in_thread:
         slack_or_key, body_text = task_command
-        bot_key = settings.bot_id_for_slack(slack_or_key) or slack_or_key
+        bot_key = settings.task_target(slack_or_key)
         if bot_key not in settings.hub_worker_bots:
             row.outcome = "ignored"
             await _deny_audit(session, clock, None, "not_allowlisted", user_id or "unknown")
@@ -329,6 +330,11 @@ async def handle_event_callback(
             row.outcome = "ignored"
             return {"ok": True, "ignored": "not_allowlisted"}
         if name == "status":
+            # Persist in the event transaction. The HTTP acknowledgment is
+            # already complete and the callback's return value is not delivered.
+            await queue_transcript(
+                session, task_id=task.task_id, turn_id=None, at=clock.now(), status_for=task
+            )
             row.outcome = "accepted"
             return {"ok": True, "task_id": task.task_id, "state": task.state}
         if name == "approve":

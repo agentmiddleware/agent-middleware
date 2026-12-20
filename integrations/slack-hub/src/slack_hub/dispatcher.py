@@ -30,13 +30,16 @@ from slack_hub.policy import PolicyInput, check
 from slack_hub.providers.base import Provider, ProviderResult, TurnView
 from slack_hub.queue import DurableQueue, Job
 from slack_hub.settings import HubSettings
+from slack_hub.slack.allowlist import channel_allowed, team_allowed
 from slack_hub.slack.transcript import SlackPostRejected, SlackRateLimited, SlackTranscript
 from slack_hub.state_machine import transition
 from slack_hub.tasks import (
+    STATUS_POST_PREFIX,
     add_turn,
     expire_deadlines,
     queue_transcript,
     record_policy,
+    status_post_scope,
 )
 
 log = structlog.get_logger(__name__)
@@ -518,8 +521,25 @@ class Dispatcher:
                 if task is None:
                     continue
                 turn_id = row.turn_id
-                turn = await session.get(Turn, turn_id) if turn_id else None
-                text = turn.content if turn else task.input_text
+                if post_id.startswith(STATUS_POST_PREFIX):
+                    # Recheck on each attempt, including after worker handoff.
+                    installation = await session.get(Installation, task.slack_team_id)
+                    if (
+                        not task.thread_ts
+                        or not post_id.startswith(status_post_scope(task) + "_")
+                        or installation is None
+                        or installation.revoked_at is not None
+                        or installation.amw_tenant_id != task.amw_tenant_id
+                        or not team_allowed(self.settings, task.slack_team_id)
+                        or not channel_allowed(self.settings, task.channel_id, task.slack_team_id)
+                    ):
+                        row.status = "failed"
+                        row.last_error = "status_thread_unavailable"
+                        continue
+                    text = f"Task {task.task_id}: {task.state}"
+                else:
+                    turn = await session.get(Turn, turn_id) if turn_id else None
+                    text = turn.content if turn else task.input_text
                 channel_id, thread_ts = task.channel_id, task.thread_ts
 
             # A rolled-back completion must never authorize a second post.

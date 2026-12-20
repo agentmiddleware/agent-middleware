@@ -163,3 +163,24 @@ key, configure the secret environment variable in `HUB_FALLBACK_KEYS`, the
 tenant in `HUB_FALLBACK_KEY_TENANTS`, and the organization and assigned
 worker in `HUB_FALLBACK_KEY_BINDINGS`. Give each key a distinct secret.
 The receiver checks the current assignment on every delivery and replay.
+
+## Slack worker mentions and task status
+
+For each worker in `HUB_WORKER_BOTS`, keep `slack_bot_id` set to the bot ID
+that appears on incoming worker events. Set `slack_user_id` to the bot
+user's Slack member ID so the mention picker resolves the same worker.
+The member ID must be distinct from other member IDs, worker keys and bot IDs.
+Without it, use the existing `task @worker-key` form. Channel and requester
+permissions still apply.
+
+An allowed requester can send `status` or `status <task-id>` in the bound
+thread. The hub queues the reply in the same transaction as the event.
+The dispatcher reports the task ID and current state when sending the
+reply. Status requests do not create turns, spend credits or call a model.
+The dispatcher checks the original thread, active tenant and channel before
+each attempt.
+
+Stop older dispatchers before enabling these commands. Upgrade every
+dispatcher and the event handler together. Older dispatchers interpret
+a transcript without a turn as task input and cannot render a status reply.
+Drain pending status replies with a compatible worker before rolling back.

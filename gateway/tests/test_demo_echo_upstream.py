@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -421,3 +422,51 @@ async def test_cancelled_probe_propagates_and_does_not_amplify_retries(
             await first
         assert not await is_demo_echo_available(settings=config)
     discovery.assert_awaited_once()
+
+
+@pytest.mark.parametrize("failure", ["malformed", "notification"])
+async def test_echo_sdk_diagnostics_do_not_log_response_data(
+    registered_echo, monkeypatch, caplog, failure
+):
+    config, _, _, _ = registered_echo
+    received = asyncio.Event()
+    release = asyncio.Event()
+    original = httpx.MockTransport.handle_async_request
+    sdk = logging.getLogger("mcp.client.streamable_http")
+
+    async def respond(transport, request):
+        if json.loads(await request.aread())["method"] != "tools/list":
+            return await original(transport, request)
+        received.set()
+        await release.wait()
+        logging.warning("unrelated application record")
+        if failure == "malformed":
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/json"},
+                content=b"private-response secondary-credential",
+            )
+        return httpx.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "method": "notifications/unknown",
+                "params": {"detail": "private-response secondary-credential"},
+            },
+        )
+
+    monkeypatch.setattr(httpx.MockTransport, "handle_async_request", respond)
+    monkeypatch.setattr(upstream_mcp, "_DEMO_PROBE_TIMEOUT_SECONDS", 0.5)
+    async with asyncio.timeout(2):
+        attempt = asyncio.create_task(is_demo_echo_available(settings=config))
+        await received.wait()
+        sdk.warning("concurrent transport record")
+        release.set()
+        assert not await attempt
+    sdk.warning("normal transport record")
+    assert "private-response" not in caplog.text
+    assert "secondary-credential" not in caplog.text
+    assert "unrelated application record" in caplog.text
+    assert "concurrent transport record" in caplog.text
+    assert "normal transport record" in caplog.text
+    assert "Dedicated demo MCP diagnostic redacted" in caplog.text

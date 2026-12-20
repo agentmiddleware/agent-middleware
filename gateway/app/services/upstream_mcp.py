@@ -20,6 +20,7 @@ import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
@@ -747,6 +748,24 @@ class _DemoEchoProbe:
     available: bool = False
 
 
+_ECHO_SESSION = ContextVar("dedicated_demo_echo_session", default=False)
+_SDK_HTTP_LOGGER = "mcp.client.streamable_http"
+
+
+def _protect_echo_diagnostics(record: logging.LogRecord) -> bool:
+    # The SDK includes raw messages in transport exceptions and logs
+    # invalid notifications directly to the root logger from shared/session.py.
+    # Keep severity and source, but never relay reflected response data.
+    if _ECHO_SESSION.get() and (
+        record.name == _SDK_HTTP_LOGGER
+        or record.pathname.replace("\\", "/").endswith("/mcp/shared/session.py")
+    ):
+        record.msg = "Dedicated demo MCP diagnostic redacted"
+        record.args = ()
+        record.exc_info = record.exc_text = record.stack_info = None
+    return True
+
+
 class UpstreamMcpAdapter:
     """Discover remote tools and invoke one tool bound to this adapter."""
 
@@ -764,6 +783,11 @@ class UpstreamMcpAdapter:
         self._echo_probe = (
             _DemoEchoProbe() if configuration.dedicated_demo_echo else None
         )
+        if configuration.dedicated_demo_echo:
+            # addFilter deduplicates by identity. Context-local activation
+            # keeps other requests and primary sessions unaffected.
+            logging.getLogger(_SDK_HTTP_LOGGER).addFilter(_protect_echo_diagnostics)
+            logging.getLogger().addFilter(_protect_echo_diagnostics)
 
     async def check_demo_echo(self) -> bool:
         """Coalesce anonymous issuance probes without changing dispatch state."""
@@ -872,14 +896,18 @@ class UpstreamMcpAdapter:
         *,
         response_guard: _ResponseGuardState | None = None,
     ) -> AsyncIterator[McpSession]:
-        async with self._http_client(response_guard=response_guard) as client:
-            async with streamable_http_client(
-                self.configuration.url,
-                http_client=client,
-                terminate_on_close=True,
-            ) as (read_stream, write_stream, _get_session_id):
-                async with ClientSession(read_stream, write_stream) as session:
-                    yield cast(McpSession, session)
+        token = _ECHO_SESSION.set(self.configuration.dedicated_demo_echo)
+        try:
+            async with self._http_client(response_guard=response_guard) as client:
+                async with streamable_http_client(
+                    self.configuration.url,
+                    http_client=client,
+                    terminate_on_close=True,
+                ) as (read_stream, write_stream, _get_session_id):
+                    async with ClientSession(read_stream, write_stream) as session:
+                        yield cast(McpSession, session)
+        finally:
+            _ECHO_SESSION.reset(token)
 
     async def _initialize_session(
         self,

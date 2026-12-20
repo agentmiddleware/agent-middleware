@@ -26,6 +26,7 @@ from sqlalchemy import (
     event,
     text,
 )
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -33,7 +34,7 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
-from sqlalchemy.pool import StaticPool
+from sqlalchemy.pool import AsyncAdaptedQueuePool
 
 TASK_STATES = (
     "received",
@@ -430,7 +431,14 @@ def make_engine(url: str, *, ack_pool: bool = False) -> AsyncEngine:
     """Create an async engine. In-memory SQLite uses one shared connection."""
     kwargs: dict[str, Any] = {}
     if url.startswith("sqlite"):
-        kwargs["poolclass"] = StaticPool
+        target = make_url(url)
+        if target.database in (None, "", ":memory:", "file::memory:") or (
+            target.query.get("mode") == "memory"
+        ):
+            # StaticPool can hand the same connection to overlapping sessions.
+            # A memory database needs one connection, exclusively leased until
+            # the outer transaction returns it. Files can use separate connections.
+            kwargs.update(poolclass=AsyncAdaptedQueuePool, pool_size=1, max_overflow=0)
         kwargs["connect_args"] = {"check_same_thread": False}
     elif url.startswith("postgresql"):
         if ack_pool:

@@ -4,17 +4,16 @@ from __future__ import annotations
 
 import pytest
 import pytest_asyncio
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from slack_hub.config import SlackHubLimiterConfig
-from slack_hub.db import Base
+from slack_hub.db import Base, make_engine, make_session_factory
 from slack_hub.limiter import SlackHubLimiter
 
 
 @pytest_asyncio.fixture
 async def sqlite_limiter():
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
-    session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    engine = make_engine("sqlite+aiosqlite:///:memory:")
+    session_factory = make_session_factory(engine)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
 

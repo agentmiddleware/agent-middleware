@@ -59,6 +59,13 @@ transaction-control SQL such as `BEGIN`, `SAVEPOINT`, `RELEASE`, `COMMIT`
 or `ROLLBACK`. SQLAlchemy cannot track those changes. Releasing a raw
 SQLite savepoint can commit counters even if the session later rolls back.
 
+The hub leases its in-memory SQLite connection to one session at a time.
+Finish the outer transaction before awaiting another session on that engine.
+For concurrent connections use a SQLite file or PostgreSQL. If you supply
+your own session factory, its pool must give each transaction exclusive
+use of its connection. SQLAlchemy's SQLite `StaticPool` allows overlapping
+checkouts, so use `slack_hub.db.make_engine` for in-memory SQLite.
+
 For SQLite tests, reserve limits before the first SQL statement inside a
 caller savepoint. The limiter needs to start or verify the outer transaction
 first. If a SQLAlchemy savepoint is already active and the limiter cannot

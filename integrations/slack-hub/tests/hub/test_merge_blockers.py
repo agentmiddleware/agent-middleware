@@ -608,26 +608,26 @@ async def test_dedup_by_team_and_event_id(
         assert event_a is not None
         assert event_b is not None
 
-        # Test retry handling: send same event again with retry headers
-        async with httpx.AsyncClient(
-            transport=ASGITransport(app=app), base_url="http://test"
-        ) as client:
-            response_retry = await client.post(
-                "/slack/events",
-                content=body_a,
-                headers={
-                    "X-Slack-Request-Timestamp": str(int(time.time())),
-                    "X-Slack-Signature": sign_slack_request(
-                        settings.slack_signing_secret,
-                        str(int(time.time())),
-                        body_a,
-                    ),
-                    "X-Slack-Retry-Num": "1",
-                    "X-Slack-Retry-Reason": "http_timeout",
-                    "Content-Type": "application/json",
-                },
-            )
-            assert response_retry.status_code == 200
+    # Test retry handling: send same event again with retry headers
+    async with httpx.AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response_retry = await client.post(
+            "/slack/events",
+            content=body_a,
+            headers={
+                "X-Slack-Request-Timestamp": str(int(time.time())),
+                "X-Slack-Signature": sign_slack_request(
+                    settings.slack_signing_secret,
+                    str(int(time.time())),
+                    body_a,
+                ),
+                "X-Slack-Retry-Num": "1",
+                "X-Slack-Retry-Reason": "http_timeout",
+                "Content-Type": "application/json",
+            },
+        )
+        assert response_retry.status_code == 200
 
     # Should not create duplicate InboundEvent
     async with factory() as session:

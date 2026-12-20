@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
+from unittest.mock import patch
 from urllib.parse import urlencode
 
 import pytest
 from fastapi import BackgroundTasks
 from sqlalchemy import select
 
-from slack_hub.app import _recover_stuck_items
+from slack_hub.app import _recover_stuck_items, _track_background_task
 from slack_hub.db import (
     AuditEvent,
     Dispatch,
@@ -89,10 +89,14 @@ def drop_after_ack(monkeypatch):
 
 async def _recover_once(hub):
     hub.clock.advance(5)
-    await _recover_stuck_items(hub.deps, threshold_seconds=1)
-    assert len(hub.deps.background_tasks) == 1
-    await asyncio.gather(*hub.deps.background_tasks)
-    await _recover_stuck_items(hub.deps, threshold_seconds=1)
+    # A recovered event may finish while the interaction scan awaits the
+    # same SQLite connection. Count tasks scheduled, including completed ones.
+    with patch("slack_hub.app._track_background_task", wraps=_track_background_task) as track:
+        await _recover_stuck_items(hub.deps, threshold_seconds=1)
+        track.assert_called_once()
+        await track.call_args.args[1]
+        await _recover_stuck_items(hub.deps, threshold_seconds=1)
+        track.assert_called_once()
     assert not hub.deps.background_tasks
 
 

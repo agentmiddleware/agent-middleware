@@ -153,6 +153,18 @@ outage or recovery may take that long to affect issuance. If startup
 registration failed, restore the dependency and restart the worker. A
 changed input or output schema requires review and fresh registration.
 
+Allow ten seconds for optional echo discovery during startup. Normal
+sessions send a termination request. A cancelled dedicated echo session
+skips a new termination request so a slow server cannot extend the deadline.
+Configure the echo server to expire abandoned sessions.
+
+Before switching to echo-only mode, save any outstanding request keys and
+permit IDs. After the switch, verify that a caller with the same credentials
+and original permit can recover an authorized, completed result with its
+original request key. A new non-echo request from a demo credential must
+remain blocked. For local walkthroughs, check the registered price against
+the funded wallet and the demo caps before issuing a key.
+
 When the gateway cannot serve the advertised echo scope,
 `POST /v1/demo/keys` returns 503 before consuming issuance quota.
 Offer the published receipt or local walkthrough during an outage. Preserve

@@ -1,4 +1,4 @@
-"""Single-server Streamable HTTP MCP adapter for the design-partner pilot.
+"""Streamable HTTP MCP adapter for the design-partner pilot.
 
 The adapter deliberately owns only remote transport concerns. Permit checks,
 metering, dispatch-attempt persistence, compensation, receipts, and audit stay
@@ -37,6 +37,7 @@ from ..core.config import Settings, get_settings
 from ..core.trust_mode import is_production_like_environment
 from ..core.url_guard import address_is_blocked, is_ambiguous_ipv4_literal
 from ..schemas.billing import ServiceCategory
+from .demo_tenant import DEMO_TOOL
 from .mcp_dispatch_attempts import (
     MAX_UPSTREAM_CALL_TIMEOUT_SECONDS,
     MAX_UPSTREAM_CONNECT_TIMEOUT_SECONDS,
@@ -192,6 +193,7 @@ class UpstreamMcpConfiguration:
     environment: str
     multi_tool_enabled: bool = False
     tool_allowlist: tuple[str, ...] = ()
+    dedicated_demo_echo: bool = False
 
     @classmethod
     def from_settings(cls, settings: Settings) -> UpstreamMcpConfiguration:
@@ -1255,11 +1257,107 @@ class UpstreamMcpAdapter:
             )
 
 
+def _fits_demo_budget(settings: Settings, credits: Decimal) -> bool:
+    caps = (
+        settings.DEMO_WALLET_CREDITS,
+        settings.DEMO_AUTO_PERMIT_MAX_CREDITS,
+        settings.DEMO_MAX_PERMIT_CREDITS,
+        settings.DEMO_WALLET_DAILY_LIMIT,
+    )
+    return all(credits <= cap for cap in caps if cap is not None)
+
+
+def is_demo_echo_registered(
+    registry: ServiceRegistry | None = None, *, settings: Settings | None = None
+) -> bool:
+    """Check the actual registration without contacting either server."""
+    active = registry or get_service_registry()
+    settings = settings or get_settings()
+    record = active.get_local(DEMO_TOOL)
+    if not record or not record.get("is_active") or not record.get("is_executable"):
+        return False
+    allow_local = (
+        not settings.MCP_DEMO_ECHO_ENABLED
+        and not is_production_like_environment(settings.ENVIRONMENT)
+    )
+    if record.get("execution_backend") == "local":
+        return allow_local and callable(active.get_local_func(DEMO_TOOL))
+    if record.get("execution_backend") != "upstream_mcp" or record.get(
+        "upstream_tool_name"
+    ) not in (DEMO_TOOL, "echo"):
+        return False
+    executor = active.get_executor(DEMO_TOOL)
+    if not isinstance(executor, UpstreamMcpAdapter):
+        # The offline judge registers an in-process executor with no credentials.
+        return allow_local and callable(getattr(executor, "call_tool", None))
+    config = executor.configuration
+    return bool(
+        config.dedicated_demo_echo == settings.MCP_DEMO_ECHO_ENABLED
+        and config.public_tool_id == DEMO_TOOL
+        and record.get("upstream_tool_name") == config.tool_name
+        and record.get("upstream_origin") == config.origin
+        and _fits_demo_budget(settings, config.credits_per_call)
+    )
+
+
+def _demo_echo_configuration(
+    settings: Settings, primary: UpstreamMcpConfiguration
+) -> UpstreamMcpConfiguration:
+    if not settings.ENABLE_DEMO_TENANT or settings.demo_allowed_tools_list != [
+        DEMO_TOOL
+    ]:
+        raise UpstreamMcpConfigurationError("the demo requires an echo-only allowlist")
+    # Use the same transport, URL and NUMERIC(20,8) guards as every remote tool.
+    dedicated = settings.model_copy(
+        update={
+            "MCP_UPSTREAM_URL": settings.MCP_DEMO_ECHO_URL,
+            "MCP_UPSTREAM_BEARER_TOKEN": settings.MCP_DEMO_ECHO_BEARER_TOKEN,
+            "MCP_UPSTREAM_CREDITS_PER_CALL": Decimal(
+                settings.MCP_DEMO_ECHO_CREDITS_PER_CALL
+            ),
+            "MCP_UPSTREAM_PUBLIC_TOOL_ID": DEMO_TOOL,
+            "MCP_UPSTREAM_TOOL_NAME": DEMO_TOOL,
+            "MCP_UPSTREAM_MULTI_TOOL_ENABLED": False,
+            "MCP_UPSTREAM_TOOL_ALLOWLIST": "",
+        }
+    )
+    echo = UpstreamMcpConfiguration.from_settings(dedicated)
+    if (
+        echo.origin == primary.origin
+        or echo.bearer_token == primary.bearer_token
+        or not _fits_demo_budget(settings, echo.credits_per_call)
+    ):
+        raise UpstreamMcpConfigurationError("invalid dedicated demo binding")
+    return replace(echo, dedicated_demo_echo=True)
+
+
+def _register_tool(
+    registry: ServiceRegistry,
+    adapter: UpstreamMcpAdapter,
+    discovered: DiscoveredUpstreamTool,
+) -> dict[str, Any]:
+    config = adapter.configuration
+    return registry.register_upstream(
+        service_id=config.public_tool_id,
+        name=discovered.name,
+        description=discovered.description,
+        category=ServiceCategory.PLATFORM_FEE,
+        executor=adapter,
+        input_schema=discovered.input_schema,
+        output_schema=discovered.output_schema,
+        credits_per_unit=float(config.credits_per_call),
+        upstream_tool_name=discovered.name,
+        upstream_origin=config.origin,
+        credits_per_unit_exact=format(config.credits_per_call, "f"),
+    )
+
+
 async def register_configured_upstream_mcp(
     *,
     settings: Settings | None = None,
     registry: ServiceRegistry | None = None,
     http_client: httpx.AsyncClient | None = None,
+    echo_http_client: httpx.AsyncClient | None = None,
     resolver: Resolver | None = None,
 ) -> dict[str, Any] | list[dict[str, Any]] | None:
     """Discover and register configured executable upstream tools."""
@@ -1311,21 +1409,33 @@ async def register_configured_upstream_mcp(
             else adapter
         )
         tool_adapter._discovered_tool = discovered
-        bindings.append((public_tool_id, discovered, tool_adapter))
+        bindings.append((tool_adapter, discovered))
     registered = [
-        active_registry.register_upstream(
-            service_id=public_tool_id,
-            name=discovered.name,
-            description=discovered.description,
-            category=ServiceCategory.PLATFORM_FEE,
-            executor=tool_adapter,
-            input_schema=discovered.input_schema,
-            output_schema=discovered.output_schema,
-            credits_per_unit=float(configuration.credits_per_call),
-            upstream_tool_name=discovered.name,
-            upstream_origin=configuration.origin,
-            credits_per_unit_exact=format(configuration.credits_per_call, "f"),
-        )
-        for public_tool_id, discovered, tool_adapter in bindings
+        _register_tool(active_registry, executor, tool) for executor, tool in bindings
     ]
+
+    # A demo outage must not remove the primary integration or delay startup
+    # indefinitely. Preserve the primary return shape and startup diagnostics.
+    if active_settings.MCP_DEMO_ECHO_ENABLED:
+        try:
+            if active_registry.get_local(DEMO_TOOL) is not None:
+                raise UpstreamMcpConfigurationError(
+                    "demo tool ID is already registered"
+                )
+            echo = UpstreamMcpAdapter(
+                _demo_echo_configuration(active_settings, configuration),
+                http_client=echo_http_client,
+                resolver=resolver,
+            )
+            async with asyncio.timeout(10):
+                tool = await echo.discover_tool()
+            _register_tool(active_registry, echo, tool)
+        except (
+            UpstreamMcpConfigurationError,
+            InvalidOperation,
+            ValueError,
+            httpx.HTTPError,
+            OSError,  # Includes TimeoutError from the startup deadline.
+        ):
+            logger.warning("optional demo echo registration unavailable")
     return registered if configuration.multi_tool_enabled else registered[0]

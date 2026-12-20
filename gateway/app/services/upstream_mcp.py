@@ -56,6 +56,8 @@ _BLOCKED_HOSTNAMES = frozenset(
     }
 )
 _BLOCKED_HOST_SUFFIXES = (".internal", ".local")
+_DEMO_PROBE_TIMEOUT_SECONDS = 2.0
+_DEMO_PROBE_TTL_SECONDS = 5.0
 _MAX_DISCOVERY_PAGES = 100
 _MAX_DISCOVERY_TOOLS = 1024
 _CREDITS_QUANTUM = Decimal("0.00000001")
@@ -729,6 +731,22 @@ def get_upstream_mcp_metrics_snapshot() -> dict[str, Any]:
         }
 
 
+def _echo_tool_identity(tool: DiscoveredUpstreamTool) -> str:
+    # Python dict equality treats False as 0, unlike JSON Schema.
+    return json.dumps(
+        [tool.name, tool.input_schema, tool.output_schema],
+        sort_keys=True,
+        allow_nan=False,
+    )
+
+
+@dataclass
+class _DemoEchoProbe:
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    expires_at: float = 0.0
+    available: bool = False
+
+
 class UpstreamMcpAdapter:
     """Discover remote tools and invoke one tool bound to this adapter."""
 
@@ -743,6 +761,46 @@ class UpstreamMcpAdapter:
         self._injected_http_client = http_client
         self._resolver = resolver
         self._discovered_tool: DiscoveredUpstreamTool | None = None
+        self._echo_probe = (
+            _DemoEchoProbe() if configuration.dedicated_demo_echo else None
+        )
+
+    async def check_demo_echo(self) -> bool:
+        """Coalesce anonymous issuance probes without changing dispatch state."""
+        probe = self._echo_probe
+        if probe is None or self._discovered_tool is None:
+            return False
+        async with probe.lock:
+            if time.monotonic() < probe.expires_at:
+                return probe.available
+            # Discovery updates an adapter's schema. Use a separate adapter
+            # for the exact registered destination and transport policy.
+            verifier = UpstreamMcpAdapter(
+                self.configuration,
+                http_client=self._injected_http_client,
+                resolver=self._resolver,
+            )
+            available = False
+            try:
+                async with asyncio.timeout(_DEMO_PROBE_TIMEOUT_SECONDS):
+                    discovered = await verifier.discover_tool()
+                    available = _echo_tool_identity(discovered) == _echo_tool_identity(
+                        self._discovered_tool
+                    )
+            except (
+                UpstreamMcpConfigurationError,
+                TypeError,
+                ValueError,
+                httpx.HTTPError,
+                OSError,
+            ):
+                return False
+            finally:
+                # Cache failure even when a caller disconnects. Cancellation
+                # still propagates without triggering a new probe per waiter.
+                probe.available = available
+                probe.expires_at = time.monotonic() + _DEMO_PROBE_TTL_SECONDS
+            return available
 
     @property
     def discovered_tool(self) -> DiscoveredUpstreamTool | None:
@@ -1329,6 +1387,32 @@ def _demo_echo_configuration(
     ):
         raise UpstreamMcpConfigurationError("invalid dedicated demo binding")
     return replace(echo, dedicated_demo_echo=True)
+
+
+async def is_demo_echo_available(*, settings: Settings) -> bool:
+    """Verify dedicated echo before issuance. Health uses registration only."""
+    registry = get_service_registry()
+    if not is_demo_echo_registered(registry, settings=settings):
+        return False
+    if not settings.MCP_DEMO_ECHO_ENABLED:
+        return True
+    executor = registry.get_executor(DEMO_TOOL)
+    if not settings.MCP_UPSTREAM_ENABLED or not isinstance(
+        executor, UpstreamMcpAdapter
+    ):
+        return False
+    try:
+        # A warm cache must not authorize a changed destination, a rotated
+        # credential, or reuse of the primary secret. Never contact the primary.
+        primary = UpstreamMcpConfiguration.from_settings(settings)
+        if _demo_echo_configuration(settings, primary) != executor.configuration:
+            return False
+        # Bound queueing as well as the inner discovery deadline.
+        async with asyncio.timeout(_DEMO_PROBE_TIMEOUT_SECONDS + 0.25):
+            ready = await executor.check_demo_echo()
+    except (UpstreamMcpConfigurationError, InvalidOperation, ValueError, TimeoutError):
+        return False
+    return ready and registry.get_executor(DEMO_TOOL) is executor
 
 
 def _register_tool(

@@ -28,7 +28,7 @@ from ..services.demo_tenant import (
 )
 from ..services.demo_tenant_boundary import DemoPermitDenied, KeyAllowlistDenied
 from ..services.permits import PermitError
-from ..services.upstream_mcp import is_demo_echo_registered
+from ..services.upstream_mcp import is_demo_echo_available
 
 # While ENABLE_DEMO_TENANT is off the issuance routes do not match at all, so
 # GET and POST /v1/demo/keys (any body, malformed JSON included) get the same
@@ -184,15 +184,15 @@ def _reject_cross_origin(request: Request) -> None:
         )
 
 
-def _demo_issuance_ready(settings: Settings) -> bool:
-    """Check this worker's registration without calling a tool or provider."""
+async def _demo_issuance_ready(settings: Settings) -> bool:
+    """Check registration and dedicated echo discovery before spending quota."""
     tools = settings.demo_allowed_tools_list
     if settings.MCP_DEMO_ECHO_ENABLED and tools != [DEMO_TOOL]:
         return False
     if DEMO_TOOL not in tools:
         # Legacy custom scopes do not include a bundled echo permit.
         return True
-    return is_demo_echo_registered(settings=settings)
+    return await is_demo_echo_available(settings=settings)
 
 
 def _issuance_unavailable() -> HTTPException:
@@ -262,7 +262,7 @@ async def issue_demo_key(
     _reject_cross_origin(request)
     settings = get_settings()
     # The quota check increments counters, so check the advertised scope first.
-    if not _demo_issuance_ready(settings):
+    if not await _demo_issuance_ready(settings):
         log_demo_event("demo_issue_unavailable")
         raise _issuance_unavailable()
     client_id = _client_id(request)

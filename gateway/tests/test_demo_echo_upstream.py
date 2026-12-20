@@ -2,19 +2,27 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from fastapi import HTTPException, Request
 
 from app.core import health
 from app.core.config import Settings
+from app.routers import demo_keys
 from app.schemas.billing import ServiceCategory
-from app.services import service_registry
+from app.services import service_registry, upstream_mcp
 from app.services.service_registry import ServiceRegistry
 from app.services.upstream_mcp import (
+    UpstreamMcpAdapter,
     UpstreamMcpConfigurationError,
+    is_demo_echo_available,
     is_demo_echo_registered,
     register_configured_upstream_mcp,
 )
@@ -63,7 +71,11 @@ def endpoint(url, token, tools, calls):
         elif method == "tools/list":
             result = {
                 "tools": [
-                    {"name": name, "inputSchema": {"type": "object"}} for name in tools
+                    {
+                        "name": name,
+                        "inputSchema": {"type": "object", "additionalProperties": True},
+                    }
+                    for name in tools
                 ]
             }
         else:
@@ -197,7 +209,9 @@ async def test_echo_never_shadows_the_primary_or_masks_its_failure(servers):
 
 
 @pytest.mark.parametrize("remote", ["echo", TOOL])
-async def test_existing_single_upstream_echo_remains_usable(servers, remote):
+async def test_existing_single_upstream_echo_remains_usable(
+    servers, remote, monkeypatch
+):
     registry, register, primary_tools, _, _ = servers
     primary_tools[:] = [remote]
     config = settings(
@@ -208,6 +222,11 @@ async def test_existing_single_upstream_echo_remains_usable(servers, remote):
     )
     await register(config)
     assert is_demo_echo_registered(registry, settings=config)
+    monkeypatch.setattr(service_registry, "_service_registry", registry)
+    discovery = AsyncMock()
+    monkeypatch.setattr(UpstreamMcpAdapter, "discover_tool", discovery)
+    assert await is_demo_echo_available(settings=config)
+    discovery.assert_not_awaited()
     await register(settings(MCP_UPSTREAM_ENABLED=False))
     assert registry.get_executor(TOOL) is None
 
@@ -269,3 +288,136 @@ async def test_local_callable_only_qualifies_for_legacy_local_demo(monkeypatch):
     config.MCP_DEMO_ECHO_ENABLED = False
     config.ENVIRONMENT = "staging"
     assert not is_demo_echo_registered(registry, settings=config)
+
+
+@pytest.fixture
+async def registered_echo(servers, monkeypatch):
+    registry, register, _, tools, calls = servers
+    config = settings()
+    await register(config)
+    monkeypatch.setattr(service_registry, "_service_registry", registry)
+    monkeypatch.setattr(demo_keys, "get_settings", lambda: config)
+    return config, registry.get_executor(TOOL), tools, calls
+
+
+async def test_echo_issuance_coalesces_probes_and_recovers(
+    registered_echo, monkeypatch
+):
+    config, executor, tools, calls = registered_echo
+    now = 100.0
+    monkeypatch.setattr(upstream_mcp, "time", SimpleNamespace(monotonic=lambda: now))
+    discover = UpstreamMcpAdapter.discover_tool
+    probes = []
+
+    async def track(adapter):
+        assert adapter is not executor
+        probes.append(adapter.configuration.url)
+        return await discover(adapter)
+
+    monkeypatch.setattr(UpstreamMcpAdapter, "discover_tool", track)
+
+    async def burst():
+        return await asyncio.gather(
+            *(is_demo_echo_available(settings=config) for _ in range(10))
+        )
+
+    assert is_demo_echo_registered(settings=config)
+    assert probes == []
+    assert await burst() == [True] * 10
+    tools.clear()
+    now += 4.9
+    assert await is_demo_echo_available(settings=config)
+    assert probes == [ECHO]
+    now += 0.2
+    assert await burst() == [False] * 10
+    assert is_demo_echo_registered(settings=config)
+    tools.append(TOOL)
+    assert not await is_demo_echo_available(settings=config)
+    assert probes == [ECHO, ECHO]
+    now += 5.1
+    assert await burst() == [True] * 10
+    assert probes == [ECHO] * 3
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "failure", ["timeout", "unauthorized", "schema", "boolean", "unregistered"]
+)
+async def test_probe_failure_blocks_issuance_before_quota_and_preserves_schema(
+    registered_echo, monkeypatch, failure
+):
+    _, executor, _, calls = registered_echo
+    original = executor.discovered_tool
+    quota = AsyncMock()
+    monkeypatch.setattr(demo_keys, "check_issuance_limits", quota)
+    monkeypatch.setattr(upstream_mcp, "_DEMO_PROBE_TIMEOUT_SECONDS", 0.05)
+
+    async def probe(adapter):
+        if failure == "timeout":
+            await asyncio.Event().wait()
+        if failure == "unauthorized":
+            raise httpx.HTTPStatusError(
+                "unauthorized",
+                request=httpx.Request("POST", ECHO),
+                response=httpx.Response(401),
+            )
+        if failure == "boolean":
+            return replace(
+                original, input_schema={"type": "object", "additionalProperties": 1}
+            )
+        if failure == "unregistered":
+            service_registry.get_service_registry().unregister_local(TOOL)
+            return original
+        return replace(
+            original, input_schema={"type": "object", "required": ["changed"]}
+        )
+
+    monkeypatch.setattr(UpstreamMcpAdapter, "discover_tool", probe)
+    with pytest.raises(HTTPException) as denied:
+        async with asyncio.timeout(1):
+            await demo_keys.issue_demo_key(Request({"type": "http", "headers": []}))
+    assert denied.value.status_code == 503
+    assert denied.value.detail["error"] == "demo_issuance_unavailable"
+    quota.assert_not_awaited()
+    assert executor.discovered_tool is original
+    assert calls == []
+
+
+async def test_warm_cache_never_authorizes_changed_binding(
+    registered_echo, monkeypatch
+):
+    config, _, _, _ = registered_echo
+    assert await is_demo_echo_available(settings=config)
+    discovery = AsyncMock()
+    monkeypatch.setattr(UpstreamMcpAdapter, "discover_tool", discovery)
+    for changed in [
+        settings(MCP_DEMO_ECHO_BEARER_TOKEN=""),
+        settings(MCP_DEMO_ECHO_BEARER_TOKEN="changed"),
+        settings(MCP_UPSTREAM_BEARER_TOKEN="secondary-credential"),
+        settings(MCP_DEMO_ECHO_URL=PRIMARY),
+        settings(MCP_DEMO_ECHO_URL=ECHO + "/changed"),
+    ]:
+        assert not await is_demo_echo_available(settings=changed)
+    discovery.assert_not_awaited()
+
+
+async def test_cancelled_probe_propagates_and_does_not_amplify_retries(
+    registered_echo, monkeypatch
+):
+    config, _, _, _ = registered_echo
+    started = asyncio.Event()
+
+    async def wait():
+        started.set()
+        await asyncio.Event().wait()
+
+    discovery = AsyncMock(side_effect=wait)
+    monkeypatch.setattr(UpstreamMcpAdapter, "discover_tool", discovery)
+    first = asyncio.create_task(is_demo_echo_available(settings=config))
+    async with asyncio.timeout(1):
+        await started.wait()
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        assert not await is_demo_echo_available(settings=config)
+    discovery.assert_awaited_once()

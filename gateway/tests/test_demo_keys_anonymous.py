@@ -32,6 +32,7 @@ from app.services.signing_keys import get_signing_key_service
 from app.services.upstream_mcp import (
     DiscoveredUpstreamTool,
     UpstreamMcpAdapter,
+    is_demo_echo_registered,
     register_configured_upstream_mcp,
 )
 
@@ -110,7 +111,8 @@ async def _permit(permit_id: str) -> PermitModel:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    "failure", ["missing", "inactive", "no_callable", "hosted_local"]
+    "failure",
+    ["missing", "inactive", "no_callable", "hosted_local", "over_budget", "bad_price"],
 )
 async def test_demo_key_requires_usable_echo_before_quota_or_wallet(
     clean_database,
@@ -125,6 +127,10 @@ async def test_demo_key_requires_usable_echo_before_quota_or_wallet(
         demo_registry.get_local("partner.echo")["is_active"] = False
     elif failure == "no_callable":
         demo_registry._func_registry.pop("partner.echo")
+    elif failure == "over_budget":
+        monkeypatch.setattr(demo_settings, "DEMO_MAX_PERMIT_CREDITS", Decimal("0.99"))
+    elif failure == "bad_price":
+        demo_registry.get_local("partner.echo")["credits_per_unit"] = "invalid"
     else:
         monkeypatch.setattr(demo_settings, "ENVIRONMENT", "production")
     limits = AsyncMock(return_value=(None, None, None))
@@ -139,6 +145,41 @@ async def test_demo_key_requires_usable_echo_before_quota_or_wallet(
     limits.assert_not_awaited()
     mint.assert_not_awaited()
     assert await count_live_demo_keys() == 0
+
+
+@pytest.mark.parametrize("backend", ["local", "offline_judge"])
+@pytest.mark.parametrize(
+    ("exact", "available"),
+    [
+        ("1.00000000", True),
+        ("1.00000001", False),
+        ("invalid", False),
+        ("NaN", False),
+        ("0", False),
+    ],
+)
+def test_demo_echo_registration_checks_exact_price_before_issuance(
+    demo_registry, demo_settings, monkeypatch, backend, exact, available
+):
+    monkeypatch.setattr(demo_settings, "DEMO_MAX_PERMIT_CREDITS", Decimal("1"))
+    if backend == "offline_judge":
+        demo_registry.unregister_local("partner.echo")
+        demo_registry.register_upstream(
+            service_id="partner.echo",
+            name="partner.echo",
+            description="In-process demo echo",
+            category=ServiceCategory.AGENT_COMMS,
+            executor=AsyncMock(),
+            input_schema={"type": "object"},
+            output_schema=None,
+            credits_per_unit=1.0,
+            upstream_tool_name="partner.echo",
+            upstream_origin="https://partner.invalid",
+            credits_per_unit_exact=exact,
+        )
+    else:
+        demo_registry.get_local("partner.echo")["credits_per_unit_exact"] = exact
+    assert is_demo_echo_registered(demo_registry, settings=demo_settings) is available
 
 
 @pytest.mark.anyio

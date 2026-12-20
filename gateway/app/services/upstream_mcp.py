@@ -43,6 +43,7 @@ from .mcp_dispatch_attempts import (
     MAX_UPSTREAM_CALL_TIMEOUT_SECONDS,
     MAX_UPSTREAM_CONNECT_TIMEOUT_SECONDS,
 )
+from .pricing import tool_price
 from .service_registry import ServiceRegistry, get_service_registry
 from .signing_keys import canonical_json
 
@@ -1353,6 +1354,15 @@ def _fits_demo_budget(settings: Settings, credits: Decimal) -> bool:
     return all(credits <= cap for cap in caps if cap is not None)
 
 
+def _local_demo_price_fits_budget(settings: Settings, record: dict[str, Any]) -> bool:
+    # Use the same exact price and validation as governed dispatch.
+    try:
+        credits = tool_price(record, ServiceCategory(record["category"]))
+    except (KeyError, ValueError):
+        return False
+    return _fits_demo_budget(settings, credits)
+
+
 def is_demo_echo_registered(
     registry: ServiceRegistry | None = None, *, settings: Settings | None = None
 ) -> bool:
@@ -1367,7 +1377,11 @@ def is_demo_echo_registered(
         and not is_production_like_environment(settings.ENVIRONMENT)
     )
     if record.get("execution_backend") == "local":
-        return allow_local and callable(active.get_local_func(DEMO_TOOL))
+        return (
+            allow_local
+            and callable(active.get_local_func(DEMO_TOOL))
+            and _local_demo_price_fits_budget(settings, record)
+        )
     if record.get("execution_backend") != "upstream_mcp" or record.get(
         "upstream_tool_name"
     ) not in (DEMO_TOOL, "echo"):
@@ -1375,7 +1389,11 @@ def is_demo_echo_registered(
     executor = active.get_executor(DEMO_TOOL)
     if not isinstance(executor, UpstreamMcpAdapter):
         # The offline judge registers an in-process executor with no credentials.
-        return allow_local and callable(getattr(executor, "call_tool", None))
+        return (
+            allow_local
+            and callable(getattr(executor, "call_tool", None))
+            and _local_demo_price_fits_budget(settings, record)
+        )
     config = executor.configuration
     return bool(
         config.dedicated_demo_echo == settings.MCP_DEMO_ECHO_ENABLED

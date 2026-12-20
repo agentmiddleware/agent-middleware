@@ -95,15 +95,28 @@ Please do not claim production guarantees, traction, or exactly-once behavior un
 
 ## Declaring the author engine (Engine Review Pass)
 
-The `PR Guards` / `Engine Review Pass` check requires a pull request review (not a comment) whose body contains `REVIEW: PASS <engine> <40-char head SHA>`. The reviewer must be an OWNER, MEMBER, or COLLABORATOR, and the reviewer engine must differ from the author engine. Markers for older SHAs are ignored after a push, so request a fresh review after each push.
+The `PR Guards` / `Engine Review Pass` check requires a submitted pull request review from an OWNER, MEMBER, or COLLABORATOR. Put `REVIEW: PASS <engine> <40-char head SHA>` on a line by itself. Request a fresh review on the current commit after each push. The gate counts PASS only on an unedited review tied to the current commit. If you edit the review body, submit a new review to confirm approval. The reviewer engine must be independent of every author.
 
-Branches whose first path segment is an engine name, `ci`, or `dependabot` (for example `claude/...` or `ci/...`) identify the author engine from the prefix. Other branches such as `fix/` and `amw/<area>-<slug>` must declare `Author-Engine: <engine>` in one or more of these ways:
+Use a branch with a prefix and a slash. A name such as `topic` fails the existing branch check even with an author trailer. An engine branch prefix such as `claude/` always counts as an author. Declare each additional engine, including any engine that adds a follow-up commit. Branches such as `fix/` or `amw/` require explicit author declarations. The gate checks declarations even on `ci/` and `dependabot/` branches.
 
-- a commit trailer on its own line in the commit message (merge commits are ignored; every non-merge commit trailer counts)
-- a standalone PR body line
-- an `author-engine:<engine>` label
+- Prefer an `Author-Engine: <engine>` trailer on each non-merge commit. Use one line per engine.
+- For a pull request with multiple non-merge commits and any missing trailers, list all contributing engines on standalone lines in the PR body or with separate `author-engine:<engine>` labels. This lets you complete the record without rewriting history. Automated `ci/` and `dependabot/` branches may omit declarations.
+- The prefix is implicit in each list. Complete lists must agree. A PR-wide declaration must include every engine in the trailers. On a branch without a recognized prefix, all nonempty sources must name the same authors. Editing the body or labels runs the check again.
 
-If more than one Author-Engine source is present, they must name the same set of author engines or the check fails. That set may contain more than one engine (for example two different trailers on non-merge commits), and a REVIEW: PASS from any engine in the set is ignored. No declaration on such a branch also fails. Allowed engines: `claude`, `codex`, `cursor`, `gemini`, `grok`, `muse`, `kimi`, `pi`, `deepseek`, `hermes`, `antigravity`, `visual-designer`, `product-designer`, `oz`. Prefer the trailer: changing it changes the head SHA and invalidates old PASS markers. Editing the body or labels re-runs the check.
+If a commit lacks a trailer, a later commit cannot repair it. For a multi-commit change, list all contributors in the PR description or labels. For example, if Codex wrote both commits and only the second has a trailer, put `Author-Engine: codex` on its own line in the PR description. A different engine must still review the current commit.
+
+If GitHub cannot provide review edit history, the check cannot accept that approval. After a temporary API error, rerun PR Guards on the same head. The check reads the review history again. An edited review still requires a new submission.
+
+For example, when Codex contributes to a `claude/` branch, list both engines in the PR body and obtain a review from another engine.
+
+```text
+Author-Engine: claude
+Author-Engine: codex
+```
+
+The shared GitHub account cannot identify an engine omitted from the declarations. Keep this record accurate when handing work to another engine.
+
+Allowed engines include `claude`, `codex`, `cursor`, `gemini`, `grok`, `muse`, `kimi`, `pi`, `deepseek`, `hermes`, `antigravity`, `visual-designer`, `product-designer`, `oz`.
 
 `oz` identifies the Warp/Oz authoring harness, not its dynamically selected
 underlying model. Declare Oz-authored work as `Author-Engine: oz` (or use an

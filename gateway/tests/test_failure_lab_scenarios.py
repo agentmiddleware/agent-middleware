@@ -158,18 +158,14 @@ def test_every_scenario_is_actually_implemented(test_id):
     )
 
 
-def test_the_expected_map_records_the_known_business_level_gap():
-    """T06 is the test the PRD says must exist even though it fails today.
-
-    An agent that restarts and mints a fresh idempotency key for the same
-    business operation is not covered by a guarantee keyed on that key. If a
-    future change makes this pass, that is good news — and it must be
-    accompanied by a documentation change, which is why this assertion exists.
-    """
+def test_t06_documents_both_gateway_arms_and_the_direct_controls():
     scenario = get_scenario("T06")
-    assert scenario.expected["C_gateway_with_native_idempotency"] == Verdict.FAIL.value
-    assert scenario.expected["D_gateway_naive_downstream"] == Verdict.FAIL.value
-    assert scenario.expected["B_direct_native_idempotency"] == Verdict.PASS.value
+    assert scenario.expected == {
+        "A_direct_naive": Verdict.OBSERVED.value,
+        "B_direct_native_idempotency": Verdict.PASS.value,
+        "C_gateway_with_native_idempotency": Verdict.PASS.value,
+        "D_gateway_naive_downstream": Verdict.PASS.value,
+    }
 
 
 @pytest.mark.anyio

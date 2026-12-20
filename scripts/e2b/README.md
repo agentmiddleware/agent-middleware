@@ -32,19 +32,22 @@ platforms the runner terminates the direct child only.
 
 `VERDICT` shows whether the scenario's claim held. `MATCHED EXPECTATION`
 compares that observation with the documented behavior. `RUNNER` can show
-`PASS` when the verdict is `FAIL`. Two scenarios deliberately check claims
-that go beyond the gateway's guarantees.
+`PASS` when the verdict is `FAIL`. T04 and T06 illustrate the difference.
 
 - **T04, crash before dispatch.** If the gateway crashes just after recording
   the key, nothing has been reserved, charged or sent. Recovery can release the
   key so a retry reaches the tool for the first time. That contradicts the
   scenario's claim that a retry with the same key never reaches the tool.
-- **T06, agent restart with a new key.** The gateway treats a fresh key as a
-  new operation and can charge twice, even if the downstream tool deduplicates
-  the effect. Keep the original key when retrying the same business operation.
+  Expect `FAIL`, `yes`, `PASS`.
+- **T06, agent restart with a new key.** After the refund executes and its
+  response is lost, the default guard denies an identical write on the same
+  permit within the duplicate window. Expect `PASS`, `yes`, `PASS`. New
+  permits, opt-outs and altered payloads can allow another charge. Keep the
+  original key when retrying. The [log-mode control](../../gateway/docs/failure-lab-suite.md#t06-checks-a-fresh-key-after-a-lost-response)
+  shows how a duplicate charge can still occur.
 
-Both cases normally show `FAIL`, `yes`, `PASS`. An unexpected result, a
-missing report or a failed command fails the runner and makes it exit nonzero.
+An unexpected result, a missing report or a failed command makes the runner
+exit nonzero.
 When a scenario process exits nonzero with empty stdout (common after exit
 137 / SIGKILL), the summary reports that exit status, with an out-of-memory
 hint for 137, instead of only "no scenario report". On exit 137 the E2B path

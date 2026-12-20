@@ -15,6 +15,8 @@ from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -320,23 +322,16 @@ async def create_task(
         raw_key=idempotency_key,
         secret=settings.hub_idempotency_hmac_key,
     )
-    existing = await session.scalar(select(Task).where(Task.idempotency_key == idempotency_hmac))
-    if existing is not None:
-        stored = await _stored_fingerprint(session, existing.task_id)
-        if stored == fingerprint:
-            return CreateOutcome(existing, created=False)
-        raise HubError(
-            "idempotency_conflict",
-            detail="this idempotency key was already used with a different body",
-            details={"task_id": existing.task_id},
-        )
-
     now = clock.now()
     turns = max_turns if max_turns is not None else settings.hub_default_max_turns
     seconds = (
         deadline_seconds if deadline_seconds is not None else settings.hub_default_deadline_seconds
     )
-    task = Task(
+    # Claim this one key before permit creation or any other effects. A
+    # concurrent insert waits for its owner to commit or roll back. Target
+    # only the idempotency constraint so unrelated failures still propagate.
+    insert = pg_insert if session.get_bind().dialect.name == "postgresql" else sqlite_insert
+    candidate = insert(Task).values(
         task_id=new_task_id(),
         slack_team_id=slack_team_id,
         amw_tenant_id=amw_tenant_id,
@@ -361,14 +356,24 @@ async def create_task(
         created_at=now,
         updated_at=now,
     )
-    session.add(task)
-    try:
-        await session.flush()
-    except IntegrityError as exc:
+    task = await session.scalar(
+        candidate.on_conflict_do_nothing(index_elements=[Task.idempotency_key]).returning(Task)
+    )
+    if task is None:
+        # A separate READ COMMITTED statement sees the winner and its
+        # creation audit together. The caller's transaction is still usable.
+        existing = await session.scalar(
+            select(Task).where(Task.idempotency_key == idempotency_hmac)
+        )
+        if existing is None:
+            raise HubError("state_conflict", detail="the original task is no longer available")
+        if await _stored_fingerprint(session, existing.task_id) == fingerprint:
+            return CreateOutcome(existing, created=False)
         raise HubError(
             "idempotency_conflict",
-            detail="this idempotency key was already used",
-        ) from exc
+            detail="this idempotency key was already used with a different body",
+            details={"task_id": existing.task_id},
+        )
     if thread_ts:
         await bind_thread(session, task, thread_ts)
 

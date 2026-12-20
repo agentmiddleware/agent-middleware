@@ -19,8 +19,15 @@ async def test_optional_echo_deadline_includes_session_cleanup(
     registry = ServiceRegistry()
     config = settings()
     monkeypatch.setattr(upstream_mcp, "get_service_registry", lambda: registry)
-    monkeypatch.setattr(upstream_mcp, "_DEMO_STARTUP_TIMEOUT_SECONDS", 0.2)
-    monkeypatch.setattr(upstream_mcp, "_DEMO_PROBE_TIMEOUT_SECONDS", 0.2)
+    # Only shorten the deadline under test. The successful startup before
+    # each probe and explicit cancellation must not race the stall timer.
+    if stall in {"delete", "list_and_delete"}:
+        deadline = (
+            "_DEMO_STARTUP_TIMEOUT_SECONDS"
+            if phase == "startup"
+            else "_DEMO_PROBE_TIMEOUT_SECONDS"
+        )
+        monkeypatch.setattr(upstream_mcp, deadline, 1.0)
     mode = "none" if phase == "probe" else stall
     listed = asyncio.Event()
     delete_finished = asyncio.Event()

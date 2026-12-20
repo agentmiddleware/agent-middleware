@@ -151,6 +151,11 @@ can send an expired, interrupted follow-up to review. It cannot start a
 provider read for a retired mapping. Other probes for that mapping stay
 paused until it is restored.
 
+When retiring the last Stripe mapping, unset `OUTCOME_STRIPE_TEST_KEY`
+and `OUTCOME_STRIPE_TEST_WALLET_ID` before restarting. A configured Stripe
+observer with no matching tool prevents worker startup. Keep
+`OUTCOMES_ENABLED=true` until abandoned follow-ups have reached review.
+
 Turning the switch off closes cleanly scheduled follow-ups on their next sweep
 without another provider read. Drain follow-ups this way before reverting
 to workers that do not recognize `rechecking`. A cutoff limits the cost

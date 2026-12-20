@@ -15,7 +15,9 @@ uv run --no-project --isolated --python 3.12 --with-requirements gateway/require
 For authorized, nonsensitive AMW checks with a configured E2B project, default to
 the smallest matching [E2B job](scripts/e2b/README.md). Use `amw-e2b` if installed,
 or `uv run --no-env-file --locked --python 3.12 scripts/e2b/jobs.py`. Use `lab` for
-failure scenarios and `agent` for standalone snippets. Verify the commit and actual
+failure scenarios and `agent` for standalone snippets. Prefer the pinned private
+build for project jobs. If dependency inputs change, review them before rebuilding.
+Never silently switch to online setup. Verify the commit and actual
 results, including skips and cleanup. The remote job tests committed code. Test
 uncommitted work separately within local permissions. Keep secrets, live services,
 migrations, deployments and required CI gates on their approved paths.

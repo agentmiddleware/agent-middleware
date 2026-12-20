@@ -69,6 +69,55 @@ class Lifecycle(unittest.TestCase):
             {"allow_internet_access": False}
         )
 
+    def image_job(self):
+        return jobs.run_box(
+            "gateway",
+            self.key,
+            "revision",
+            b"source",
+            "setup",
+            "test",
+            image=("pin", "expected", "fingerprint"),
+        )
+
+    def test_pinned_image_is_offline_before_upload_and_setup(self):
+        self.box.get_info.return_value.template_id = "expected"
+        self.box.files.read.return_value = "fingerprint\n"
+        self.box.commands.run.side_effect = [self.success, self.success]
+        self.assertEqual(self.image_job(), 0)
+        self.assertEqual(self.create.call_args.kwargs["template"], "pin")
+        self.assertFalse(self.create.call_args.kwargs["allow_internet_access"])
+        self.assertEqual(
+            [c[0] for c in self.box.method_calls],
+            [
+                "get_info",
+                "files.read",
+                "files.write",
+                "commands.run",
+                "get_info",
+                "commands.run",
+                "kill",
+            ],
+        )
+        self.box.update_network.assert_not_called()
+
+    def test_image_mismatch_or_network_failure_prevents_upload(self):
+        for network, template_id, marker in [
+            (True, "expected", "fingerprint"),
+            (None, "expected", "fingerprint"),
+            (False, "wrong", "fingerprint"),
+            (False, "expected", "wrong"),
+        ]:
+            self.box.reset_mock()
+            self.box.get_info.return_value.allow_internet_access = network
+            self.box.get_info.return_value.template_id = template_id
+            self.box.files.read.return_value = marker
+            with self.assertRaises(RuntimeError):
+                self.image_job()
+            self.box.files.write.assert_not_called()
+            self.box.commands.run.assert_not_called()
+            self.box.kill.assert_called_once()
+
     def test_setup_fails_before_running_tests(self):
         self.box.commands.run.side_effect = Exit()
         self.assertEqual(self.run_job(), 7)

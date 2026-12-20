@@ -30,6 +30,43 @@ AMW checkout.
 | `lab` | Existing failure lab. Supply scenario IDs or omit them to run all 14, with at most four concurrent sandboxes. |
 | `agent` | A standalone Python, Node or Bash snippet supplied on standard input. |
 
+## Private dependency template
+
+A trusted maintainer can build a private E2B template for the seven project
+jobs. Review the committed dependency files first. Building and running
+sandboxes consume E2B resources. From a trusted checkout, run
+
+```sh
+uv run --no-env-file --locked --python 3.12 scripts/e2b/jobs.py build-template
+```
+
+The builder reads the committed gateway requirements and dev requirements,
+the Python SDK's `pyproject.toml` and the TypeScript SDK's `package-lock.json`.
+It uses an empty build context and sends only public dependency coordinates,
+installation commands and a dependency fingerprint. It keeps the AMW checkout
+and host credentials out of the image. It refuses to replace an existing
+template. The image contains Python 3.12, uv, a gateway environment, Node 22
+and caches for offline Python and npm installs. Dependencies with version
+ranges resolve at build time. Pin the resulting build for repeatable checks.
+
+Verify the printed private template ID and set the printed
+`AMW_E2B_TEMPLATE` value in the trusted runner environment. It includes the
+build UUID. A branch cannot select a template via a checked-in file. The
+installed launcher can pin this value directly. Verify a candidate with
+`amw-e2b gateway tests/test_packaging_deps.py` once configured. Check the
+commit, build, test results, skips and teardown. Compare with
+`amw-e2b --base gateway tests/test_packaging_deps.py` only when online
+dependency preparation is authorized. Readiness measures time from the
+sandbox create request through setup. It excludes host preparation and
+the provider's template lookup.
+
+The pinned path checks the dependency fingerprint, template privacy,
+sandbox identity and disabled internet access before uploading source.
+The SDK comes from the selected commit. A changed manifest, missing package
+or failed check stops the job. Review dependency changes and build a new
+image before updating the pin. There is no automatic online retry.
+`agent` and `lab` keep their separate environments.
+
 ## Scope and cleanup
 
 - Jobs take regular files only from the Git commit shown in the output. The
@@ -37,8 +74,9 @@ AMW checkout.
   the last commit. `--rev <sha>` can select a locally available PR commit.
   The result says nothing about later changes. Review committed inputs before
   upload. Path filters cannot recognize every embedded secret.
-- A project job prepares dependencies online, then disables internet access
-  before running checks. Use trusted dependencies. The separate failure lab
+- Pinned jobs start offline. With no pin, or an explicit `--base`, project
+  jobs prepare trusted dependencies online and disable internet access
+  before running checks. The separate failure lab
   retains its own network, retry and shutdown behavior. See below for how
   to interpret an expected failure. No production or live provider checks run
   by default.

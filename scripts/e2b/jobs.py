@@ -20,10 +20,12 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from typing import BinaryIO
 
 HERE = Path(__file__).resolve().parent
 LAB = runpy.run_path(str(HERE / "run_failure_tests"))
+IMAGE = SimpleNamespace(**runpy.run_path(str(HERE / "prewarm.py")))
 SDK = ("sdk/python", "spec/test-vectors", "spec/request-key-v1")
 GATEWAY = (*SDK, "gateway", "scripts/e2b/run_failure_tests")
 PATHS = {
@@ -115,22 +117,29 @@ def pack(root: Path, sha: str, paths: tuple[str, ...], *, key: str = "") -> byte
     return result.getvalue()
 
 
-def project_job(name: str, items: list[str]) -> tuple[str, str]:
+def project_job(name: str, items: list[str], *, warm: bool = False) -> tuple[str, str]:
     """Return dependency preparation and the offline command separately."""
     if name == "typescript":
+        if warm:
+            setup = IMAGE.OFFLINE
+            env = IMAGE.OFFLINE
+        else:
+            setup = (
+                "npm install --prefix /tmp/js --ignore-scripts --no-audit --no-fund "
+                f"node-linux-x64@{IMAGE.NODE}\n"
+            )
+            env = "export PATH=/tmp/js/node_modules/node-linux-x64/bin:$PATH\n"
+            setup += env
         return (
-            (
-                "npm install --prefix /tmp/js --ignore-scripts --no-audit --no-fund node-linux-x64@22.18.0\n"
-                "export PATH=/tmp/js/node_modules/node-linux-x64/bin:$PATH\ncd sdk/typescript\nnpm ci --ignore-scripts --no-audit --no-fund"
-            ),
-            (
-                "export PATH=/tmp/js/node_modules/node-linux-x64/bin:$PATH\n"
-                "cd sdk/typescript\nnode --version\nnpm run lint\nnpm run typecheck\nnpm test"
-            ),
+            setup
+            + "cd sdk/typescript\nnpm ci --ignore-scripts --no-audit --no-fund"
+            + (" --offline" if warm else ""),
+            env
+            + "cd sdk/typescript\nnode --version\nnpm run lint\nnpm run typecheck\nnpm test",
         )
     setup = (
-        "python3 -m pip install --disable-pip-version-check -q --target /tmp/tools uv==0.13.17\n"
-        "export PATH=/tmp/tools/bin:$PATH\nuv venv --python 3.12 .venv\nuv pip install --quiet "
+        f"python3 -m pip install --disable-pip-version-check -q --target /tmp/tools uv=={IMAGE.UV}\n"
+        f"export PATH=/tmp/tools/bin:$PATH\nuv venv --python {IMAGE.PYTHON} .venv\nuv pip install --quiet "
     )
     commands = {
         "gateway": (
@@ -170,6 +179,20 @@ def project_job(name: str, items: list[str]) -> tuple[str, str]:
         ),
     }
     deps, check = commands[name]
+    if warm:
+        venv = (
+            f"ln -s {IMAGE.BASE}/gateway .venv"
+            if name in ("gateway", "pilot")
+            else f"uv venv --python {IMAGE.PYTHON} .venv"
+        )
+        install = IMAGE.OFFLINE + venv + "\nuv pip install --offline --quiet " + deps
+        if name in ("gateway", "pilot", "sdk", "integrations"):
+            install += (
+                "\n.venv/bin/python -c 'from pathlib import Path; import amw; "
+                'assert Path(amw.__file__).resolve().is_relative_to(Path("sdk/python/src").resolve())'
+                "'"
+            )
+        return install, IMAGE.OFFLINE + 'export PATH="$PWD/.venv/bin:$PATH"\n' + check
     return setup + deps, 'export PATH="$PWD/.venv/bin:/tmp/tools/bin:$PATH"\n' + check
 
 
@@ -202,8 +225,33 @@ def lab(root: Path, sha: str, cases: list[str], key: str) -> int:
         return LAB["main"](["--repo-root", folder, *flags])
 
 
+def resolve_image(pin: str, digest: str, key: str) -> tuple[str, str, str]:
+    name, _, build = pin.partition(":")
+    if name != "amw-checks-" + digest[:16]:
+        raise InputError(
+            "Dependency inputs changed. Review and rebuild the private template."
+        )
+    if not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", build):
+        raise InputError("Pin the template to a build ID.")
+    from e2b import Template
+
+    info = Template.get_info(name, api_key=key)
+    if not IMAGE.matches(info, build):
+        raise InputError(
+            "Expected the pinned, ready, private build. Check the E2B template."
+        )
+    return pin, info.template_id, digest
+
+
 def run_box(
-    name: str, key: str, sha: str, payload: bytes, setup: str, check: str
+    name: str,
+    key: str,
+    sha: str,
+    payload: bytes,
+    setup: str,
+    check: str,
+    *,
+    image: tuple[str, str, str] | None = None,
 ) -> int:
     if key and key.encode() in payload:
         raise InputError("Credential in job input.")
@@ -211,16 +259,29 @@ def run_box(
 
     agent = name in LANGUAGES
     start = time.monotonic()
+    if image and name not in IMAGE.JOBS:
+        raise InputError("Private dependency images are only for AMW project jobs.")
+    if image:
+        print(f"Private E2B build {image[0]}", flush=True)
     sandbox = Sandbox.create(
+        **({"template": image[0]} if image else {}),
         api_key=key,
         timeout=90 if agent else 600,
         idempotency_key=str(uuid.uuid4()),
         network=PRIVATE.copy(),
-        allow_internet_access=not agent,
+        allow_internet_access=not (agent or image),
         metadata={"app": "amw", "job": name, "commit": sha},
     )
     try:
         print(f"Sandbox {sandbox.sandbox_id}", flush=True)
+        if image:
+            info = sandbox.get_info()
+            if info.allow_internet_access is not False or info.template_id != image[1]:
+                raise RuntimeError("Unexpected template or network state")
+            if sandbox.files.read(IMAGE.BASE + "/signature").strip() != image[2]:
+                raise RuntimeError("Template signature mismatch")
+            print("Private image verified, internet disabled before upload", flush=True)
+            setup = 'test "$(id -un)" = user\n' + setup
         if agent:
             sandbox.files.write("/home/user/task", payload)
         else:
@@ -234,7 +295,9 @@ def run_box(
             )
             if code:
                 return code
-            sandbox.update_network({"allow_internet_access": False})
+            if not image:
+                sandbox.update_network({"allow_internet_access": False})
+            print(f"Ready for tests in {time.monotonic() - start:.2f}s", flush=True)
             check = f"cd {REMOTE}\n" + check
         if sandbox.get_info().allow_internet_access is not False:
             raise RuntimeError("Cannot confirm offline execution")
@@ -298,12 +361,21 @@ def main() -> int:
     parser.add_argument(
         "--rev", help="Committed revision to test. Defaults to clean HEAD."
     )
-    parser.add_argument("job", choices=[*PATHS, "agent"], default="gateway", nargs="?")
+    parser.add_argument(
+        "--base",
+        action="store_true",
+        help="Use E2B base with online preparation instead of the private build.",
+    )
+    parser.add_argument(
+        "job", choices=[*PATHS, "agent", "build-template"], default="gateway", nargs="?"
+    )
     parser.add_argument(
         "targets", nargs="*", help="Gateway pytest paths, lab IDs or agent language"
     )
     args = parser.parse_args()
     job, items = args.job, args.targets
+    if args.base and job not in IMAGE.JOBS:
+        parser.error("--base only applies to project test jobs.")
     if job == "agent":
         if (
             args.rev
@@ -344,7 +416,9 @@ def main() -> int:
         or not (root / "sdk/python/pyproject.toml").is_file()
     ):
         raise InputError("Run inside the AMW monorepo.")
-    if not args.rev and git(root, "status", "--porcelain", "--", *PATHS[job]):
+    building = job == "build-template"
+    paths = IMAGE.MANIFESTS if building else PATHS[job]
+    if not args.rev and git(root, "status", "--porcelain", "--", *paths):
         raise InputError(
             "Uncommitted job inputs. Commit first or select a snapshot with --rev HEAD."
         )
@@ -352,9 +426,31 @@ def main() -> int:
     key = credential(root)
     if job == "lab":
         return lab(root, sha, items, key)
-    setup, check = project_job(job, items)
+    pin = "" if args.base else os.environ.get("AMW_E2B_TEMPLATE", "")
+    image = None
+    if building or pin:
+        data = {path: git(root, "show", f"{sha}:{path}") for path in IMAGE.MANIFESTS}
+        if any(
+            key.encode() in content or PRIVATE_TEXT.search(content)
+            for content in data.values()
+        ):
+            raise InputError("Unexpected credential in dependency inputs.")
+        try:
+            digest = IMAGE.signature(data)
+        except (KeyError, TypeError, ValueError, AttributeError) as error:
+            raise InputError(
+                "Review changed dependency files before using the private template."
+            ) from error
+        if building:
+            try:
+                IMAGE.build(data, key)
+            except IMAGE.ExistingBuild as error:
+                raise InputError(str(error)) from error
+            return 0
+        image = resolve_image(pin, digest, key)
+    setup, check = project_job(job, items, warm=bool(image))
     payload = pack(root, sha, PATHS[job], key=key)
-    return run_box(job, key, sha, payload, setup, check)
+    return run_box(job, key, sha, payload, setup, check, image=image)
 
 
 if __name__ == "__main__":

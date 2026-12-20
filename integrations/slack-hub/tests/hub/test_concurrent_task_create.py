@@ -7,8 +7,9 @@ import pytest
 from sqlalchemy import func, select, text
 
 from slack_hub.clock import FrozenClock
-from slack_hub.db import AuditEvent, Base, Dispatch, Task, make_session_factory
+from slack_hub.db import AuditEvent, Base, Dispatch, Installation, Task, make_session_factory
 from slack_hub.hub_errors import HubError
+from slack_hub.permits import permit_transaction
 from slack_hub.queue import PostgresQueue
 from slack_hub.tasks import create_task
 
@@ -48,6 +49,10 @@ async def test_postgres_idempotent_create_waits_for_winner(pools, changed):
     async with pools[0].begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     first, second = map(make_session_factory, pools)
+    async with first.begin() as session:
+        session.add(
+            Installation(slack_team_id="T_TEST", amw_tenant_id="tenant-test", installed_at=NOW)
+        )
     permits = FakePermitClient()
     entering = asyncio.get_running_loop().create_future()
 
@@ -62,7 +67,7 @@ async def test_postgres_idempotent_create_waits_for_winner(pools, changed):
                 return error
 
     async with asyncio.timeout(10), asyncio.TaskGroup() as group:
-        async with first.begin() as session:
+        async with first() as session, permit_transaction(session, first, FrozenClock(NOW)):
             winner = await _create(session, first, permits, "same")
             other = group.create_task(retry())
             # Commit only once the second connection is actually waiting on our insert.

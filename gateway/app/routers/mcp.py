@@ -1927,18 +1927,6 @@ async def _execute_registered_tool_inner(
     # Refuse bounded credentials before permit lookup, idempotency, or dispatch.
     if auth.allowed_tools is not None and tool_name not in auth.allowed_tools:
         raise OriginDenied("key_tool_not_allowed")
-    demo_settings = get_settings()
-    demo_tools = demo_settings.demo_allowed_tools_list
-    if demo_tools or demo_settings.MCP_DEMO_ECHO_ENABLED:
-        demo_wallet = await _is_demo_wallet(wallet_id)
-        # Old keys and permits may predate the echo-only issuance policy.
-        dedicated_demo = demo_settings.MCP_DEMO_ECHO_ENABLED and (
-            demo_wallet or auth.tenant == DEMO_TENANT_LABEL
-        )
-        if (demo_wallet and demo_tools and tool_name not in demo_tools) or (
-            dedicated_demo and tool_name != DEMO_TOOL
-        ):
-            raise OriginDenied("demo_tool_not_allowed")
 
     try:
         verified_intent = verify_intent(
@@ -2000,6 +1988,48 @@ async def _execute_registered_tool_inner(
     replay = None
     idem_started = False
     idem_begin: IdempotencyBegin | None = None
+
+    # A completed call under an earlier demo scope remains evidence. Read only
+    # an exact terminal owner: never begin, reconcile or release a fresh key.
+    demo_replay = None
+    demo_settings = get_settings()
+    demo_tools = demo_settings.demo_allowed_tools_list
+    if demo_tools or demo_settings.MCP_DEMO_ECHO_ENABLED:
+        demo_wallet = await _is_demo_wallet(wallet_id)
+        dedicated_demo = demo_settings.MCP_DEMO_ECHO_ENABLED and (
+            demo_wallet or auth.tenant == DEMO_TENANT_LABEL
+        )
+        if dedicated_demo and tool_name != DEMO_TOOL:
+            if not permit_id or not idempotency_key:
+                raise OriginDenied("demo_tool_not_allowed")
+            stored = await idem.get_record(
+                wallet_id=wallet_id,
+                endpoint=GOVERNED_MCP_IDEMPOTENCY_ENDPOINT,
+                idempotency_key=idempotency_key,
+            )
+            if (
+                stored is None
+                or stored.request_hash != effective_request_hash
+                or not stored.response_json
+            ):
+                raise OriginDenied("demo_tool_not_allowed")
+            try:
+                payload = json.loads(stored.response_json)
+            except ValueError:
+                raise OriginDenied("demo_tool_not_allowed") from None
+            if not isinstance(payload, dict) or not payload:
+                raise OriginDenied("demo_tool_not_allowed")
+            demo_replay = IdempotencyBegin(
+                record_id=stored.record_id,
+                request_hash=stored.request_hash,
+                replay=IdempotencyReplay(
+                    response_reference=stored.response_reference,
+                    response_json=payload,
+                    status_code=stored.status_code,
+                ),
+            )
+        elif demo_wallet and demo_tools and tool_name not in demo_tools:
+            raise OriginDenied("demo_tool_not_allowed")
 
     _ensure_local_mcp_tools_registered()
     registry = get_service_registry()
@@ -2222,7 +2252,7 @@ async def _execute_registered_tool_inner(
             else "unresolved"
         )
         try:
-            idem_begin = await _begin_governed_mcp_idempotency(
+            idem_begin = demo_replay or await _begin_governed_mcp_idempotency(
                 idem=idem,
                 wallet_id=wallet_id,
                 idempotency_key=idempotency_key,
@@ -2281,6 +2311,10 @@ async def _execute_registered_tool_inner(
             await _assert_replay_iga_access(auth=auth, tool_name=tool_name)
             await _raise_replayed_error(replay)
             return replay.response_json
+
+    if demo_replay is not None:
+        # A stored demo owner can only exit through the authorized replay above.
+        raise OriginDenied("demo_tool_not_allowed")
 
     if governed_call and permit_id and action_identity is None:
         # Decide permit refusals without a registered price. Denials authorize

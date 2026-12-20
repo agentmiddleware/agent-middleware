@@ -6,6 +6,7 @@ import base64
 import json
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from unittest.mock import AsyncMock
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -15,15 +16,25 @@ from cryptography.hazmat.primitives.serialization import (
     PrivateFormat,
 )
 from httpx import ASGITransport, AsyncClient
+from pydantic import SecretStr
 from sqlalchemy import select
 
 from app.core.config import get_settings
 from app.db.database import get_session_factory
 from app.db.models import APIKeyModel, PermitModel
 from app.main import app
+from app.routers import demo_keys
+from app.schemas.billing import ServiceCategory
+from app.services import service_registry
 from app.services.demo_tenant import _memory_counters, count_live_demo_keys
 from app.services.permits import PermitCreationRejectedError, get_permit_service
 from app.services.signing_keys import get_signing_key_service
+from app.services.upstream_mcp import (
+    DiscoveredUpstreamTool,
+    UpstreamMcpAdapter,
+    is_demo_echo_registered,
+    register_configured_upstream_mcp,
+)
 
 RATE_LIMIT_HEADERS = ("X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset")
 
@@ -34,7 +45,25 @@ def _client(host: str) -> AsyncClient:
 
 
 @pytest.fixture
-def demo_settings(monkeypatch: pytest.MonkeyPatch):
+def demo_registry(monkeypatch: pytest.MonkeyPatch):
+    registry = service_registry.ServiceRegistry()
+    monkeypatch.setattr(service_registry, "_service_registry", registry)
+
+    def echo(message: str) -> str:
+        return message
+
+    registry.register_local(
+        service_id="partner.echo",
+        name="partner.echo",
+        description="Local demo echo",
+        category=ServiceCategory.AGENT_COMMS,
+        func=echo,
+    )
+    return registry
+
+
+@pytest.fixture
+def demo_settings(monkeypatch: pytest.MonkeyPatch, demo_registry):
     settings = get_settings()
     signing_key = base64.b64encode(
         Ed25519PrivateKey.generate().private_bytes(
@@ -46,6 +75,7 @@ def demo_settings(monkeypatch: pytest.MonkeyPatch):
         "ENVIRONMENT": "local",
         "REDIS_URL": "",
         "ENABLE_DEMO_TENANT": True,
+        "MCP_DEMO_ECHO_ENABLED": False,
         "DEMO_ALLOWED_TOOLS": "partner.echo",
         "DEMO_KEY_TTL_DAYS": 1,
         "DEMO_KEY_MAX_USES": None,
@@ -77,6 +107,162 @@ async def _permit(permit_id: str) -> PermitModel:
         permit = await session.get(PermitModel, permit_id)
     assert permit is not None
     return permit
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "failure",
+    ["missing", "inactive", "no_callable", "hosted_local", "over_budget", "bad_price"],
+)
+async def test_demo_key_requires_usable_echo_before_quota_or_wallet(
+    clean_database,
+    demo_settings,
+    demo_registry,
+    monkeypatch: pytest.MonkeyPatch,
+    failure,
+) -> None:
+    if failure == "missing":
+        demo_registry.unregister_local("partner.echo")
+    elif failure == "inactive":
+        demo_registry.get_local("partner.echo")["is_active"] = False
+    elif failure == "no_callable":
+        demo_registry._func_registry.pop("partner.echo")
+    elif failure == "over_budget":
+        monkeypatch.setattr(demo_settings, "DEMO_MAX_PERMIT_CREDITS", Decimal("0.99"))
+    elif failure == "bad_price":
+        demo_registry.get_local("partner.echo")["credits_per_unit"] = "invalid"
+    else:
+        monkeypatch.setattr(demo_settings, "ENVIRONMENT", "production")
+    limits = AsyncMock(return_value=(None, None, None))
+    mint = AsyncMock(wraps=demo_keys.mint_demo_keypair)
+    monkeypatch.setattr(demo_keys, "check_issuance_limits", limits)
+    monkeypatch.setattr(demo_keys, "mint_demo_keypair", mint)
+    async with _client("203.0.113.235") as client:
+        response = await client.post("/v1/demo/keys", json={})
+    assert response.status_code == 503
+    assert response.json()["detail"]["error"] == "demo_issuance_unavailable"
+    assert "api_key" not in response.text
+    limits.assert_not_awaited()
+    mint.assert_not_awaited()
+    assert await count_live_demo_keys() == 0
+
+
+@pytest.mark.parametrize("backend", ["local", "offline_judge"])
+@pytest.mark.parametrize(
+    ("exact", "available"),
+    [
+        ("1.00000000", True),
+        ("1.00000001", False),
+        ("invalid", False),
+        ("NaN", False),
+        ("0", False),
+    ],
+)
+def test_demo_echo_registration_checks_exact_price_before_issuance(
+    demo_registry, demo_settings, monkeypatch, backend, exact, available
+):
+    monkeypatch.setattr(demo_settings, "DEMO_MAX_PERMIT_CREDITS", Decimal("1"))
+    if backend == "offline_judge":
+        demo_registry.unregister_local("partner.echo")
+        demo_registry.register_upstream(
+            service_id="partner.echo",
+            name="partner.echo",
+            description="In-process demo echo",
+            category=ServiceCategory.AGENT_COMMS,
+            executor=AsyncMock(),
+            input_schema={"type": "object"},
+            output_schema=None,
+            credits_per_unit=1.0,
+            upstream_tool_name="partner.echo",
+            upstream_origin="https://partner.invalid",
+            credits_per_unit_exact=exact,
+        )
+    else:
+        demo_registry.get_local("partner.echo")["credits_per_unit_exact"] = exact
+    assert is_demo_echo_registered(demo_registry, settings=demo_settings) is available
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "allowlist", ["", "partner.other", "partner.echo,partner.other", "partner.echo"]
+)
+async def test_dedicated_echo_never_issues_for_wrong_scope_or_local_substitute(
+    clean_database, demo_settings, monkeypatch: pytest.MonkeyPatch, allowlist
+) -> None:
+    monkeypatch.setattr(demo_settings, "MCP_DEMO_ECHO_ENABLED", True)
+    monkeypatch.setattr(demo_settings, "DEMO_ALLOWED_TOOLS", allowlist)
+    async with _client("203.0.113.237") as client:
+        response = await client.post("/v1/demo/keys", json={})
+    assert response.status_code == 503
+    assert response.json()["detail"]["error"] == "demo_issuance_unavailable"
+    assert not _memory_counters
+    assert await count_live_demo_keys() == 0
+
+
+@pytest.mark.anyio
+async def test_echo_recovery_restores_issuance_without_charging_failed_requests(
+    clean_database, demo_settings, demo_registry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    demo_registry.unregister_local("partner.echo")
+    monkeypatch.setattr(demo_settings, "DEMO_ISSUE_PER_IP_PER_DAY", 1)
+
+    async def discover(adapter):
+        return DiscoveredUpstreamTool(
+            name=adapter.configuration.tool_name,
+            description="Offline demo tool",
+            input_schema={"type": "object"},
+            output_schema=None,
+        )
+
+    monkeypatch.setattr(UpstreamMcpAdapter, "discover_tool", discover)
+    async with _client("203.0.113.238") as client:
+        for public_id, remote_name in (
+            ("partner.other", "other"),
+            ("partner.echo", "other"),
+            ("partner.echo", "echo"),
+        ):
+            configured = demo_settings.model_copy(
+                update={
+                    "MCP_UPSTREAM_ENABLED": True,
+                    "MCP_UPSTREAM_MULTI_TOOL_ENABLED": False,
+                    "MCP_UPSTREAM_URL": "http://localhost:9000/mcp",
+                    "MCP_UPSTREAM_TOOL_NAME": remote_name,
+                    "MCP_UPSTREAM_PUBLIC_TOOL_ID": public_id,
+                    "MCP_UPSTREAM_BEARER_TOKEN": SecretStr("offline-test-only"),
+                    "MCP_UPSTREAM_CREDITS_PER_CALL": Decimal("1"),
+                }
+            )
+            await register_configured_upstream_mcp(
+                settings=configured, registry=demo_registry
+            )
+            response = await client.post("/v1/demo/keys", json={})
+            if remote_name == "echo":
+                assert response.status_code == 201
+                assert response.json()["permit_id"]
+            else:
+                assert response.status_code == 503
+                assert not _memory_counters
+                assert await count_live_demo_keys() == 0
+        assert (await client.post("/v1/demo/keys", json={})).status_code == 429
+
+
+@pytest.mark.anyio
+async def test_missing_echo_keeps_disabled_origin_and_custom_scope_behavior(
+    clean_database, demo_settings, demo_registry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    demo_registry.unregister_local("partner.echo")
+    async with _client("203.0.113.236") as client:
+        blocked = await client.post(
+            "/v1/demo/keys", json={}, headers={"Origin": "https://untrusted.invalid"}
+        )
+        assert blocked.status_code == 403
+        monkeypatch.setattr(demo_settings, "ENABLE_DEMO_TENANT", False)
+        assert (await client.post("/v1/demo/keys", json={})).status_code == 404
+        monkeypatch.setattr(demo_settings, "ENABLE_DEMO_TENANT", True)
+        monkeypatch.setattr(demo_settings, "DEMO_ALLOWED_TOOLS", "partner.other")
+        issued = await client.post("/v1/demo/keys", json={})
+        assert issued.status_code == 201
+        assert issued.json()["permit_id"] is None
 
 
 @pytest.mark.anyio

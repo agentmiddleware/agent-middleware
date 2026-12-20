@@ -156,6 +156,29 @@ for (const branch of ['cursor', '/cursor', '']) {
   });
 }
 
+test('a trailer on a slashless branch cannot replace a missing branch prefix', async () => {
+  const result = await evaluate({
+    branch: 'topic',
+    commits: [commitWithTrailer('codex')],
+    reviews: [review('grok')],
+  });
+  expectVerdict(result, INVALID_AUTHOR);
+  assert.deepEqual(result.calls, []);
+});
+
+test('a single-author follow-up can supply missing trailers in the current PR body', async () => {
+  const commits = [commitWithTrailer('codex'), commitWithTrailer(null)];
+  for (const branch of ['fix/topic', 'codex/topic']) {
+    const opts = { branch, commits, reviews: [review('grok')] };
+    const incomplete = await evaluate(opts);
+    assert.match(incomplete.failures[0], /Declare all contributing engines/);
+    assert.ok(!incomplete.calls.includes('reviews'));
+    const updated = { ...opts, currentBody: 'Author-Engine: codex' };
+    expectVerdict(await evaluate(updated));
+    expectVerdict(await evaluate({ ...updated, reviews: [review('codex')] }), NO_PASS);
+  }
+});
+
 test('unknown/fix without an Author-Engine declaration fails before reading reviews', async () => {
   const result = await evaluate({ branch: 'unknown/fix', reviews: [review()] });
   expectVerdict(result, MISSING_AUTHOR_DECLARATION);
@@ -676,6 +699,24 @@ test('an error looking up review edits fails the check', async () => {
     allowErrors: true,
   });
   expectVerdict(result, 'review metadata unavailable');
+});
+
+test('a temporary metadata outage cannot admit a PASS or poison a later rerun', async () => {
+  const reviews = [review('grok')];
+  const unavailable = await evaluate({
+    reviews,
+    reviewEdit: async () => { throw new Error('HTTP 503'); },
+    allowErrors: true,
+  });
+  expectVerdict(unavailable, 'HTTP 503');
+  assert.equal(unavailable.statuses.length, 1);
+  const fresh = await evaluate({ reviews });
+  expectVerdict(fresh);
+  assert.ok(fresh.calls.includes('edit:review-1'));
+  const edited = await evaluate({
+    reviews, reviewEdit: async () => ({ lastEditedAt: '2026-11-18T13:00:00Z' }),
+  });
+  expectVerdict(edited, NO_PASS);
 });
 
 test('a PR-wide author list must include every contributor from partial trailers', async () => {

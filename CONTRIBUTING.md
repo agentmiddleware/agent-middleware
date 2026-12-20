@@ -97,11 +97,15 @@ Please do not claim production guarantees, traction, or exactly-once behavior un
 
 The `PR Guards` / `Engine Review Pass` check requires a submitted pull request review from an OWNER, MEMBER, or COLLABORATOR. Put `REVIEW: PASS <engine> <40-char head SHA>` on a line by itself. Request a fresh review on the current commit after each push. The gate counts PASS only on an unedited review tied to the current commit. If you edit the review body, submit a new review to confirm approval. The reviewer engine must be independent of every author.
 
-An engine branch prefix such as `claude/` always counts as an author. Declare each additional engine, including any engine that adds a follow-up commit. Branches such as `fix/` or `amw/` require explicit author declarations. The gate checks declarations even on `ci/` and `dependabot/` branches.
+Use a branch with a prefix and a slash. A name such as `topic` fails the existing branch check even with an author trailer. An engine branch prefix such as `claude/` always counts as an author. Declare each additional engine, including any engine that adds a follow-up commit. Branches such as `fix/` or `amw/` require explicit author declarations. The gate checks declarations even on `ci/` and `dependabot/` branches.
 
 - Prefer an `Author-Engine: <engine>` trailer on each non-merge commit. Use one line per engine.
 - For a pull request with multiple non-merge commits and any missing trailers, list all contributing engines on standalone lines in the PR body or with separate `author-engine:<engine>` labels. This lets you complete the record without rewriting history. Automated `ci/` and `dependabot/` branches may omit declarations.
 - The prefix is implicit in each list. Complete lists must agree. A PR-wide declaration must include every engine in the trailers. On a branch without a recognized prefix, all nonempty sources must name the same authors. Add any missing trailers in a follow-up commit. Editing the body or labels runs the check again.
+
+For a small follow-up by the same engine, a missing trailer on a second commit can be covered by a single matching line in the PR description. For example, add `Author-Engine: codex` on its own line for a Codex-only change. A different engine must still review the current commit.
+
+If GitHub cannot provide review edit history, the check cannot accept that approval. After a temporary API error, rerun PR Guards on the same head. The check reads the review history again. An edited review still requires a new submission.
 
 For example, when Codex contributes to a `claude/` branch, list both engines in the PR body and obtain a review from another engine.
 

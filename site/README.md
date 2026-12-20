@@ -82,9 +82,22 @@ service quoted separately after qualification. No fixed price is published.
 The scope includes a partner-owned acceptance flow, onboarding and operating
 measurements, and an end date with a named renewal decision owner.
 
+## Staging checklist
+
+`/pilot/#staging-check` summarizes the visitor’s observations about a completed
+remote call and its retry. Receipt IDs, gateway counts and offline verification
+are separate from provider evidence. The simulator has no provider records.
+Only four affirmative observations support agreement for that run. Missing
+evidence leaves the outcome open and any discrepancy calls for review.
+The checklist cannot approve a replacement action or a production rollout.
+It accepts no receipts or identifiers. It sends and stores no answers.
+Copying the summary is optional. Without scripts the page shows manual steps.
+
 ## Economic fit
 
-`/pilot/#economic-fit` uses `/pilot-fit.js` to estimate monthly duplicate loss
+On narrow screens a valid estimate enables keyboard links between the
+calculator inputs and the result. `/pilot/#economic-fit` uses `/pilot-fit.js`
+to estimate monthly duplicate loss
 from actions, baseline duplicate percentage and net loss per duplicate. Dividing
 total monthly cost by that loss gives the reduction needed to break even.
 With no loss there is no reduction target. A target above 100% means eliminating
@@ -247,6 +260,12 @@ lists the active receipt ID next to its original files and uses that sample’s
 issuer in the offline command. A local run uses its own receipt and keys.
 An expired payout leaves the historical echo clearly labeled. Hosted demo key
 instructions are separate at `/proof/#your-receipt`.
+
+The homepage waits up to 10 seconds for the recording before offering a
+direct receipt link. The local preview checks runner availability in parallel
+for up to 3 seconds. A manual fresh run has a 40-second client deadline.
+The client keeps the last displayed result on failure and never resubmits
+the run automatically.
 
 While a payout loads, the inspector withholds the historical receipt, downloads
 and commands. A failed request or a 10-second timeout restores the labeled

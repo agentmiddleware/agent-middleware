@@ -24,4 +24,10 @@ export MCP_UPSTREAM_CREDITS_PER_CALL='YOUR_CREDITS_PER_CALL'
 
 At startup, AMW initializes the upstream, lists its tools, and checks for the exact configured name. Read `GET /mcp/tools.json` to confirm the public ID. Then issue a Permit for `YOUR_REFUND_TOOL_ID` with scopes `tool:YOUR_REFUND_TOOL_ID:invoke` and `billing:charge`. Follow the [partner tool runbook](https://github.com/agentmiddleware/agent-middleware/blob/main/gateway/docs/partner-first-tool-runbook.md) for the wallet, Permit, Call, and Receipt sequence.
 
-Keep the request body and Request key stable during a retry. For a finalized Call, a retry with the same key returns the original receipt instead of dispatching again. A new key is a new request. A `delivery_uncertain` outcome needs reconciliation with the upstream before anyone decides whether the refund happened. The upstream must honor the forwarded key to prevent duplicate downstream effects. Read [Limits](/docs/limits/) before using this path for real refunds.
+## Recover a lost reply
+
+Keep the request body and Request key unchanged. For a finalized Call, a matching retry returns the original Receipt without another dispatch. By default, a new key starts a separate request. For upstream MCP tools, an optional [intent ID](/docs/calls-and-request-keys/#optional-intent-id) can link matching requests across keys within the same wallet and Permit.
+
+If the outcome is `delivery_uncertain`, AMW has charged the Call and will not redispatch it. Check the provider’s records before taking further action. If you cannot confirm the refund, leave it unresolved. Never send a new key to check status.
+
+The upstream must honor the forwarded key to prevent duplicate downstream effects. Read [Limits](/docs/limits/) before using this path for real refunds.

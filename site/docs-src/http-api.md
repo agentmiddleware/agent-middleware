@@ -23,6 +23,6 @@ curl -sS -X POST "$API_URL/mcp" \
   -d '{"jsonrpc":"2.0","id":"YOUR_REQUEST_KEY","method":"tools/call","params":{"name":"YOUR_TOOL_NAME","arguments":{},"_meta":{"io.agentmiddleware/permit_id":"YOUR_PERMIT_ID"}}}'
 ```
 
-Check for `error` and `result.isError` even on HTTP 200. Read `result.receipt` for the signed outcome. If delivery is uncertain, [reconcile with the upstream](/docs/errors/) before taking further action. For a finalized Call, a retry with the same key and payload returns the original receipt instead of dispatching again. A new key is a new request.
+Check for `error` and `result.isError` even on HTTP 200. Read `result.receipt` for the signed outcome. If delivery is uncertain, [reconcile with the upstream](/docs/errors/) before taking further action. For a finalized Call, a retry with the same key and payload returns the original receipt instead of dispatching again. By default, a new key starts a separate request.
 
 Use `GET /v1/receipts/{receipt_id}/portable` to export an authorized Receipt. Its public verification keys are at `GET /.well-known/trust-keys.json` without a credential. See the [gateway routes](https://github.com/agentmiddleware/agent-middleware/tree/main/gateway/app/routers), the [Python SDK](/docs/python-sdk/), and the [AMW site](https://www.agentmiddleware.dev/).

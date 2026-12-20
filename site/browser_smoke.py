@@ -422,6 +422,79 @@ def test_hero_starts_recording_and_reset_returns_focus(page, retry_trace):
     expect(page.locator("#lab-action")).to_be_focused()
 
 
+@pytest.mark.parametrize("timeout", [True, False], ids=["stalled", "reader-moved"])
+def test_delayed_recording_preserves_the_readers_choice(page, retry_trace, timeout):
+    page.emulate_media(reduced_motion="reduce")
+    page.clock.install()
+    pending = []
+    log = ORIGIN + "/proof/retry-trace.json"
+    page.route(log, lambda route: pending.append(route))
+    with page.expect_request(log):
+        page.goto(ORIGIN + "/")
+    console = page.locator("#lab-console")
+    expect(console).to_have_attribute("aria-busy", "true")
+    expect(page.locator("#lab-event")).to_contain_text("Loading")
+    expect(page.locator("#lab-proof")).to_be_hidden()
+    expect(page.locator("#lab-log")).to_be_hidden()
+    page.locator("#see-retry").press("Enter")
+    expect(page.locator("#retry-demo")).to_be_focused()
+    if timeout:
+        page.clock.fast_forward(11000)
+        expect(console).to_have_attribute("data-step", "unavailable")
+        expect(page.locator("#lab-proof")).to_be_focused()
+        expect(page.locator("#lab-proof")).to_be_in_viewport()
+        expect(page.locator("#lab-proof")).to_have_attribute(
+            "href", "/proof/?sample=replay#inspector"
+        )
+        expect(page.locator("#lab-action")).to_be_hidden()
+    else:
+        page.locator("#home-proof").focus()
+        pending[0].fulfill(json=retry_trace)
+        expect(console).to_have_attribute("data-step", "original")
+        expect(page.locator("#home-proof")).to_be_focused()
+    assert console.get_attribute("aria-busy") is None
+    assert len(pending) == 1
+
+
+def test_stalled_local_run_is_never_resubmitted(page, output):
+    # Route all preview traffic to the build fixture, including the fake runner.
+    local = "http://127.0.0.1:8744"
+    pending = []
+
+    def preview(route):
+        request = route.request
+        if request.url == local + "/_local/health":
+            return route.fulfill(json={"sandbox": True})
+        if request.url == local + "/_local/retry":
+            pending.append(route)
+            return
+        assert request.method == "GET"
+        file = output / urlsplit(request.url).path.lstrip("/")
+        assert file.resolve().is_relative_to(output)
+        route.fulfill(path=file / "index.html" if file.is_dir() else file)
+
+    page.route(local + "/**", preview)
+    page.clock.install()
+    page.goto(local + "/")
+    page.locator("#lab-action").click()
+    page.locator("#lab-action").click()
+    first = page.locator("#lab-first").text_content()
+    fresh = page.locator("#lab-fresh")
+    with page.expect_request(local + "/_local/retry"):
+        fresh.press("Enter")
+    expect(fresh).to_have_attribute("aria-disabled", "true")
+    fresh.press("Enter")
+    expect(page.locator("#lab-action")).to_be_disabled()
+    page.clock.fast_forward(41000)
+    expect(page.locator("#lab-notice")).to_contain_text("Fresh run unavailable")
+    expect(page.locator("#lab-action")).to_be_enabled()
+    expect(fresh).to_be_enabled()
+    expect(page.locator("#lab-console")).to_have_attribute("data-step", "retry")
+    expect(page.locator("#lab-first")).to_have_text(first)
+    page.clock.fast_forward(41000)
+    assert [route.request.method for route in pending] == ["POST"]
+
+
 @pytest.mark.parametrize("width,height,enlarged", [(375, 667, False), (320, 568, True)])
 def test_retry_guidance_keeps_the_decision_and_matching_proof_in_view(
     page, retry_trace, width, height, enlarged
@@ -557,6 +630,7 @@ def test_retry_results_distinguish_observations_from_signed_fields(
     assert json.loads(raw.text_content()) == retry_trace
     page.locator("#proof-tamper").click()
     expect(page.locator("#proof-status")).to_have_text("signature invalid")
+    expect(page.locator("#previous-charge")).to_have_attribute("aria-hidden", "true")
     assert json.loads(raw.text_content()) == retry_trace
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     assert page.evaluate("sessionStorage.getItem('amw:latest-local-payout')") is None
@@ -565,6 +639,53 @@ def test_retry_results_distinguish_observations_from_signed_fields(
     expect(page.locator("#sample-label")).to_have_text("Historical echo")
     expect(page.locator("#trace-record")).to_be_hidden()
     expect(page.locator("#results-link")).to_be_hidden()
+    expect(page.locator(".trace-links")).to_be_hidden()
+
+
+@pytest.mark.parametrize(
+    "target,width",
+    [("retry-results", 390), ("retry-results", 1440), ("artifact-title", 390)],
+)
+def test_direct_proof_links_stay_in_place_as_results_arrive(
+    page, retry_trace, target, width
+):
+    page.set_viewport_size({"width": width, "height": 844})
+    page.emulate_media(reduced_motion="reduce")
+    pending = []
+    log = ORIGIN + "/proof/retry-trace.json"
+    page.route(log, lambda route: pending.append(route))
+    with page.expect_request(log):
+        page.goto(ORIGIN + "/proof/?sample=replay#" + target)
+    page.evaluate("document.fonts.ready")
+    fragment = page.locator("#" + target)
+    expect(fragment).to_be_focused()
+    pending[0].fulfill(json=retry_trace)
+    expect(page.locator("#trace-totals")).to_be_visible()
+    expect(fragment).to_be_focused()
+    if target == "retry-results":
+        expect(page.locator("#trace-totals")).to_be_in_viewport(ratio=1)
+        assert fragment.evaluate("""node => Math.abs(node.getBoundingClientRect().top -
+            parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop)) < 2""")
+        page.get_by_role("link", name="Reproduce locally").press("Enter")
+        expect(page.locator("#reproduce-the-payout-locally")).to_be_in_viewport()
+    else:
+        expect(fragment).to_be_in_viewport(ratio=1)
+
+
+def test_late_log_does_not_pull_a_reader_back_to_results(page, retry_trace):
+    page.emulate_media(reduced_motion="reduce")
+    pending = []
+    log = ORIGIN + "/proof/retry-trace.json"
+    page.route(log, lambda route: pending.append(route))
+    with page.expect_request(log):
+        page.goto(ORIGIN + "/proof/?sample=replay#retry-results")
+    page.evaluate("document.fonts.ready")
+    expect(page.locator("#retry-results")).to_be_focused()
+    page.locator("#artifact-title").evaluate("el => el.scrollIntoView()")
+    pending[0].fulfill(json=retry_trace)
+    expect(page.locator("#trace-totals")).to_be_visible()
+    expect(page.locator("#artifact-title")).to_be_in_viewport(ratio=1)
+    expect(page.locator("#trace-totals")).not_to_be_in_viewport()
 
 
 @pytest.mark.parametrize("timeout", [False, True], ids=["slow-keys", "timeout"])
@@ -1131,6 +1252,116 @@ def test_pilot_path_is_keyboard_accessible(page, request):
         expect(page.locator("#fit-example-load")).to_be_hidden()
         page.locator(".fit-example summary").click()
         expect(page.locator(".fit-example")).to_contain_text("$35 per duplicate")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
+
+def test_staging_check_separates_provider_evidence_from_gateway_results(page):
+    page.emulate_media(reduced_motion="reduce")
+    page.add_init_script("""
+        window.copies = [];
+        Object.defineProperty(navigator, "clipboard", {
+            value: {writeText: async value => window.copies.push(value)}
+        });
+    """)
+    page.goto(ORIGIN + "/proof/?sample=replay#retry-results")
+    page.get_by_role("link", name="Check your staging results").press("Enter")
+    expect(page.locator("#staging-check")).to_be_focused()
+    expect(page.locator("#staging-title")).to_be_in_viewport(ratio=1)
+    result = page.locator("#staging-result")
+    copy = page.locator("#staging-copy")
+    email = page.locator(".pilot-contact .button-primary")
+    original = email.get_attribute("href")
+    requests = []
+    page.on("request", lambda req: requests.append(req.url))
+    expect(result).to_have_attribute("data-state", "empty")
+    expect(copy).to_be_disabled()
+    expect(page.locator('#staging-questions input[value=""]:checked')).to_have_count(4)
+    for name in ("replay", "counts", "signature"):
+        page.locator(f'input[name="{name}"][value="yes"]').check()
+    expect(result).to_have_attribute("data-state", "partial")
+    expect(page.locator("#staging-guidance")).to_contain_text("provider")
+    page.locator('input[value="missing"]').check()
+    expect(result).to_have_attribute("data-state", "unresolved")
+    expect(page.locator("#staging-next")).to_be_visible()
+    page.locator('input[name="provider"][value="none"]').check()
+    expect(result).to_have_attribute("data-state", "review")
+    expect(page.locator("#staging-guidance")).to_contain_text("did not happen")
+    page.locator('input[value="one"]').check()
+    expect(result).to_have_attribute("data-state", "consistent")
+    expect(page.locator("#staging-next")).to_be_hidden()
+    copy.press("Enter")
+    expect(page.locator("#staging-message")).to_have_text("Summary copied.")
+    (summary,) = page.evaluate("window.copies")
+    assert (
+        "One matching effect" in summary and "Evidence agrees for this run" in summary
+    )
+    assert "Based on your answers only" in summary and "rcpt-" not in summary
+    page.locator('input[value="conflict"]').check()
+    expect(result).to_have_attribute("data-state", "review")
+    expect(page.locator("#staging-message")).to_be_empty()
+    page.locator("#staging-reset").press("Enter")
+    expect(result).to_have_attribute("data-state", "empty")
+    expect(page.locator("#staging-questions input:checked").first).to_be_focused()
+    expect(copy).to_be_disabled()
+    expect(email).to_have_attribute("href", original)
+    assert all("/fonts/" in url for url in requests)
+
+
+def test_staging_summary_cannot_restore_cleared_answers(page):
+    page.set_viewport_size({"width": 320, "height": 568})
+    page.add_init_script("""
+        localStorage.setItem("amw-a11y", JSON.stringify({scale: 1.4}));
+        Object.defineProperty(navigator, "clipboard", {value: {
+            writeText: () => new Promise((resolve, reject) => {window.deny = reject})
+        }});
+    """)
+    page.goto(ORIGIN + "/pilot/#staging-check")
+    page.locator('input[name="counts"][value="no"]').check()
+    manual = page.locator("#staging-text")
+    page.locator("#staging-copy").press("Enter")
+    page.evaluate("window.deny()")
+    expect(manual).to_be_focused()
+    assert "Stop and review" in manual.input_value()
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    page.locator('input[name="counts"][value="yes"]').check()
+    expect(manual).to_be_hidden()
+    expect(manual).to_have_value("")
+    page.locator("#staging-copy").press("Enter")
+    page.locator("#staging-reset").press("Enter")
+    page.evaluate("window.deny()")
+    expect(manual).to_be_hidden()
+    expect(manual).to_have_value("")
+    expect(page.locator("#staging-message")).to_be_empty()
+
+
+@pytest.mark.parametrize("page", [False], indirect=True)
+def test_staging_check_without_scripts_offers_manual_steps(page):
+    page.goto(ORIGIN + "/pilot/#staging-check")
+    expect(page.locator("#staging-manual")).to_contain_text("provider")
+    expect(page.locator("#staging-questions")).to_be_hidden()
+    expect(page.locator("#staging-result")).to_be_hidden()
+    page.get_by_role("link", name="Open the pilot handbook").click()
+    expect(page.locator('[id="3-6-acceptance-evidence-entry"]')).to_be_in_viewport()
+
+
+def test_enlarged_fit_estimate_has_a_keyboard_return_path(page):
+    page.set_viewport_size({"width": 320, "height": 568})
+    page.emulate_media(reduced_motion="reduce")
+    page.add_init_script(
+        'localStorage.setItem("amw-a11y", JSON.stringify({scale: 1.4}))'
+    )
+    page.goto(ORIGIN + "/pilot/#economic-fit")
+    view = page.locator("#fit-view")
+    expect(view).to_be_hidden()
+    page.locator("#fit-example-load").press("Enter")
+    view.press("Enter")
+    expect(page.locator("#fit-estimate")).to_be_focused()
+    expect(page.locator("#fit-required")).to_be_in_viewport(ratio=1)
+    page.keyboard.press("Tab")
+    expect(page.locator("#fit-edit")).to_be_focused()
+    page.keyboard.press("Enter")
+    expect(page.locator("#fit-actions")).to_be_focused()
+    expect(page.locator("#fit-actions")).to_be_in_viewport(ratio=1)
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
 
 

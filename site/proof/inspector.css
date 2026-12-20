@@ -242,6 +242,8 @@ body.site-light #main.proof-page .receipt-head h2 { font-size: 1.22rem; margin: 
 #trace-summary .section-kicker { margin-bottom: 1rem; }
 #trace-totals { font-size: clamp(1.8rem, 3.3vw, 3rem); line-height: 1.1; text-wrap: balance; }
 #trace-totals span { display: inline-block; }
+.trace-links { display: flex; align-items: center; flex-wrap: wrap; gap: 0 1.25rem; margin-top: .65rem; }
+.trace-links .text-link { min-height: 44px; font-size: .94rem; }
 #trace-record {
   padding: 1.2rem clamp(1rem, 2.1vw, 1.75rem) .4rem;
   align-self: start;

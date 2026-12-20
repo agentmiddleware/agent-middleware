@@ -3,6 +3,7 @@
 (() => {
   "use strict";
   const byId = (id) => document.getElementById(id);
+  const demo = byId("retry-demo");
   const view = byId("lab-console");
   const action = byId("lab-action");
   const uncertain = byId("lab-uncertain");
@@ -27,12 +28,29 @@
     byId("home-proof").href = href;
   }
 
-  async function read(path, options = {}) {
-    const response = await fetch(path, {
-      credentials: "omit", cache: "no-store", redirect: "error", ...options,
-    });
-    if (!response.ok) throw new Error("Unavailable");
-    return response.json();
+  // Bound both the network request and the body read. The deadline also
+  // works in browsers that cannot cancel an in-flight fetch.
+  async function read(path, timeout = 10000, options = {}) {
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    let timer;
+    try {
+      const response = fetch(path, {
+        credentials: "omit", cache: "no-store", redirect: "error",
+        signal: controller?.signal, ...options,
+      }).then(result => {
+        if (!result.ok) throw new Error("Unavailable");
+        return result.json();
+      });
+      const deadline = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error("Timed out"));
+          controller?.abort();
+        }, timeout);
+      });
+      return await Promise.race([response, deadline]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   function describePart(part) {
@@ -129,20 +147,35 @@
     show("ready");
     revealDecision();
   });
+  function revealRequestedDecision() {
+    if (location.hash !== "#retry-demo" || document.activeElement !== demo ||
+        view.dataset.step === "loading" || fresh.getAttribute("aria-disabled") === "true") return;
+    revealDecision();
+  }
+
   for (const link of document.querySelectorAll('a[href="#retry-demo"]')) {
     link.addEventListener("click", (event) => {
       if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-      if (!trace && view.dataset.step !== "unavailable") startRequested = true;
-      else if (view.dataset.step === "ready") show("original");
+      if (view.dataset.step === "loading") {
+        startRequested = true;
+        notice.textContent = "Loading the recorded payout…";
+      } else if (view.dataset.step === "ready" && !action.disabled) {
+        show("original");
+      }
       // Let native fragment navigation (including Back) finish before aligning the decision.
-      requestAnimationFrame(() => {
-        if (!startRequested && location.hash === "#retry-demo") revealDecision();
-      });
+      requestAnimationFrame(revealRequestedDecision);
     });
   }
 
   async function prepare() {
     linkReceipt();
+    view.dataset.step = "loading";
+    view.setAttribute("aria-busy", "true");
+    proof.hidden = byId("lab-log").hidden = true;
+    byId("lab-event").textContent = "Loading payout recording…";
+    byId("lab-story").textContent = "Checking that the test log and receipt belong to the same run.";
+    // Probe concurrently, but never allow the recording to overwrite a fresh run.
+    const health = isPreview ? read("/_local/health", 3000).catch(() => null) : null;
     try {
       const [data, receipt] = await Promise.all([
         read("/proof/retry-trace.json"), read("/proof/replay/receipt.json"),
@@ -150,30 +183,31 @@
       useRun(data, receipt, false);
     } catch {
       view.dataset.step = "unavailable";
-      byId("lab-log").hidden = true;
+      proof.hidden = false;
       byId("lab-mode").textContent = "Published sample. No money moves.";
       byId("lab-event").textContent = "Recording unavailable";
       byId("lab-story").textContent = "You can still inspect the published payout receipt.";
       notice.textContent = "The recording could not be loaded.";
     }
+    view.removeAttribute("aria-busy");
     view.querySelector(".lab-message").setAttribute("aria-live", "polite");
-    if (startRequested && document.activeElement === byId("retry-demo")) revealDecision();
+    if (startRequested) {
+      const bounds = demo.getBoundingClientRect();
+      if (bounds.bottom > 0 && bounds.top < innerHeight) revealRequestedDecision();
+    }
     startRequested = false;
-    if (!isPreview) return;
-    try {
-      const health = await read("/_local/health");
-      if (health.sandbox === true) fresh.hidden = false;
-    } catch { /* A static preview has no local runner. */ }
+    if ((await health)?.sandbox === true && window.AMWRetryEvidence) fresh.hidden = false;
   }
 
   fresh.addEventListener("click", async () => {
-    if (!isPreview || fresh.getAttribute("aria-disabled") === "true") return;
+    if (!isPreview || fresh.hidden || fresh.getAttribute("aria-disabled") === "true") return;
     fresh.setAttribute("aria-disabled", "true");
     reset.disabled = action.disabled = uncertain.disabled = true;
     const focused = document.activeElement;
     notice.textContent = "Running the gateway in a temporary sandbox…";
     try {
-      const run = await read("/_local/retry", {
+      // Allow for the recorder's 30-second sandbox limit. Never retry a POST.
+      const run = await read("/_local/retry", 40000, {
         method: "POST", headers: { "X-AMW-Demo": "run" },
       });
       useRun(run.trace, run.receipt, true);

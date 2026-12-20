@@ -200,6 +200,15 @@
     }
   }
 
+  // Both the receipt above the results and the log within them can change
+  // height. Preserve the fragment only while the reader is still on it.
+  function alignedResults() {
+    const results = byId("retry-results");
+    if (location.hash !== "#retry-results" || document.activeElement !== results) return null;
+    const top = parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop);
+    return Math.abs(results.getBoundingClientRect().top - top) < 2 ? results : null;
+  }
+
   // Observations are separate from the signed fields. A missing log must
   // never disable signature verification or substitute another run's totals.
   async function showResults(bundle) {
@@ -226,11 +235,14 @@
     byId("trace-retry").textContent = trace.retry.receipt_id;
     byId("trace-conflict").textContent = trace.conflict.error;
     byId("trace-json").textContent = JSON.stringify(trace, null, 2);
+    const target = alignedResults();
     byId("trace-fallback").hidden = true;
     byId("trace-summary").hidden = byId("trace-record").hidden = byId("results-link").hidden = false;
+    target?.scrollIntoView({ behavior: "instant" });
   }
 
   function displaySample(bundle, snapshot, sample, base) {
+    const target = alignedResults();
     const { claims, signature } = sample;
     const date = claims.created_at.slice(0, 10);
     byId("sample-label").textContent = sampleName;
@@ -275,6 +287,7 @@
     enableCopy("copy-downloads", "proof-download-command");
     enableCopy("copy-check", "proof-check-command");
     enableCheck(bundle, sample);
+    target?.scrollIntoView({ behavior: "instant" });
     if (replay) showResults(bundle);
   }
 

@@ -227,7 +227,7 @@
               <div><dt>Outcome</dt><dd data-proof-field="outcome">@@PROOF_CLAIM_OUTCOME@@</dd></div>
               <div class="receipt-charge">
                 <dt>Credits charged</dt>
-                <dd><s id="previous-charge" hidden></s><span data-proof-field="credits_charged">@@PROOF_CLAIM_CREDITS_CHARGED@@</span></dd>
+                <dd><s id="previous-charge" aria-hidden="true" hidden></s> <span data-proof-field="credits_charged">@@PROOF_CLAIM_CREDITS_CHARGED@@</span></dd>
               </div>
               <div><dt>Receipt ID</dt><dd data-proof-field="receipt_id">@@PROOF_CLAIM_RECEIPT_ID@@</dd></div>
             </dl>
@@ -272,6 +272,10 @@
           <p class="section-kicker" id="trace-source"></p>
           <h2 id="trace-totals"><span id="trace-calls"></span> <span id="trace-debits"></span></h2>
           <p>The retry recovered the original receipt. The gateway rejected a different amount under the same key. Counts come from the unsigned test log. No money moved.</p>
+          <div class="trace-links">
+            <a class="text-link" href="/docs/proof-and-published-receipts/#reproduce-the-payout-locally">Reproduce locally <span aria-hidden="true">↗</span></a>
+            <a class="text-link" href="/pilot/#staging-check">Check your staging results <span aria-hidden="true">↗</span></a>
+          </div>
         </div>
         <div id="trace-record" hidden>
           <p class="trace-key">Request key <code id="trace-key"></code></p>
@@ -299,7 +303,7 @@
       <section class="proof-offline" aria-labelledby="artifact-title">
         <div>
           <p class="section-kicker">Independent check</p>
-          <h2 id="artifact-title">Verify offline.</h2>
+          <h2 id="artifact-title" tabindex="-1">Verify offline.</h2>
           <p id="offline-loading" role="status" hidden>Loading the payout receipt and its public key…</p>
           <p id="offline-static">Without JavaScript, the inspector and downloads show only the historical echo.</p>
           <div id="offline-originals">

@@ -17,6 +17,7 @@
   const next = calculator.querySelector("[data-fit-next]");
   const alternative = calculator.querySelector("[data-fit-alternative]");
   const dashboard = calculator.querySelector(".fit-dashboard");
+  const viewEstimate = document.getElementById("fit-view");
   const breakEven = document.getElementById("fit-break-even");
   const required = document.getElementById("fit-required");
   const scenario = document.getElementById("fit-scenario");
@@ -44,7 +45,7 @@
   }
 
   function update() {
-    next.hidden = alternative.hidden = dashboard.hidden = true;
+    next.hidden = alternative.hidden = dashboard.hidden = viewEstimate.hidden = true;
     summary.hidden = false;
     guidance.textContent = "";
     const errors = [];
@@ -93,7 +94,7 @@
     document.getElementById("fit-remaining").textContent = hasEstimate ? money.format(currentLoss - avoidedLoss) : "";
     document.getElementById("fit-remaining-bar").style.width =
       hasEstimate && currentLoss > 0 ? (100 - reduction) + "%" : "0%";
-    dashboard.hidden = false;
+    dashboard.hidden = viewEstimate.hidden = false;
     const perDuplicate = threshold === null || cost === 0 ? "" :
       " At your estimated reduction, the break-even loss is " + money.format(threshold) + " per duplicate.";
     if (currentLoss === 0) {

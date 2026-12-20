@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from typing import Protocol
 
 import httpx
@@ -27,6 +29,30 @@ _REJECTED = frozenset(
 
 class SlackPostRejected(RuntimeError):
     """The adapter knows this attempt did not post a message."""
+
+
+class SlackRateLimited(SlackPostRejected):
+    """Slack refused the post and supplied a minimum delay before retry."""
+
+    def __init__(self, retry_after: str | None) -> None:
+        super().__init__("rate limited")
+        self.retry_after = (retry_after or "").strip()
+
+    def deadline(self, now: datetime) -> datetime:
+        value = self.retry_after
+        if value.isascii() and value.isdecimal():
+            try:
+                return now + timedelta(seconds=int(value))
+            except (ValueError, OverflowError):
+                # Never wrap an unrepresentably large wait into an early retry.
+                return datetime.max.replace(tzinfo=UTC)
+        try:
+            stamp = parsedate_to_datetime(value)
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=UTC)
+            return max(now, stamp.astimezone(UTC))
+        except (ValueError, TypeError, OverflowError):
+            return now + timedelta(seconds=30)
 
 
 class SlackTranscript(Protocol):
@@ -81,7 +107,7 @@ class HttpSlackTranscript:
         except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
             raise SlackPostRejected("connection unavailable") from exc
         if response.status_code == 429:
-            raise SlackPostRejected("rate limited")
+            raise SlackRateLimited(response.headers.get("Retry-After"))
         response.raise_for_status()
         body = response.json()
         if not isinstance(body, dict) or body.get("ok") is not True:

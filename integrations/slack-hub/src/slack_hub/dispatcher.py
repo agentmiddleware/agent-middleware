@@ -29,7 +29,7 @@ from slack_hub.policy import PolicyInput, check
 from slack_hub.providers.base import Provider, ProviderResult, TurnView
 from slack_hub.queue import DurableQueue, Job
 from slack_hub.settings import HubSettings
-from slack_hub.slack.transcript import SlackPostRejected, SlackTranscript
+from slack_hub.slack.transcript import SlackPostRejected, SlackRateLimited, SlackTranscript
 from slack_hub.state_machine import transition
 from slack_hub.tasks import (
     add_turn,
@@ -144,9 +144,18 @@ class Dispatcher:
             code = exc.code if isinstance(exc, HubError) else type(exc).__name__
             log.warning("dispatch_outcome_unknown", dispatch_id=job.dispatch_id, code=code)
             return
-        if result.status in {"timeout", "uncertain"}:
+        # A provider response is untrusted at runtime despite the Literal type.
+        # Only explicit acceptance may unlock worker and fallback replies.
+        if not isinstance(result, ProviderResult) or result.status not in (
+            "accepted",
+            "final",
+            "transient",
+            "permanent",
+        ):
             log.warning(
-                "dispatch_outcome_unknown", dispatch_id=job.dispatch_id, code=result.error_code
+                "dispatch_outcome_unknown",
+                dispatch_id=job.dispatch_id,
+                code=result.error_code if isinstance(result, ProviderResult) else "invalid_result",
             )
             return
 
@@ -440,7 +449,11 @@ class Dispatcher:
         post = TranscriptPost
         eligible = or_(
             and_(post.status == "pending", post.last_error.is_(None)),
-            and_(post.status == "failed", post.attempts < MAX_ATTEMPTS),
+            and_(
+                post.status == "failed",
+                post.attempts < MAX_ATTEMPTS,
+                or_(post.retry_at.is_(None), post.retry_at <= self.clock.now()),
+            ),
         )
         async with self.session_factory() as session:
             candidates = (
@@ -451,13 +464,13 @@ class Dispatcher:
                 )
             ).all()
         for post_id, task_id in candidates:
-            # An unresolved earlier post (including a lost response) must
-            # continue to own thread creation, even if the worker crashes.
+            # A delayed, exhausted or uncertain root still owns the thread.
+            # Eligibility decides when to retry it, never whether to skip it.
             first = (
                 select(post.post_id)
                 .where(
                     post.task_id == task_id,
-                    or_(post.status == "pending", eligible),
+                    post.status != "posted",
                 )
                 .order_by(post.created_at, post.post_id)
                 .limit(1)
@@ -472,6 +485,7 @@ class Dispatcher:
                         status="pending",
                         attempts=post.attempts + 1,
                         last_error=token,
+                        retry_at=None,
                         updated_at=self.clock.now(),
                     )
                     .returning(post)
@@ -495,11 +509,16 @@ class Dispatcher:
                 ts = await self.transcript.post(
                     channel_id=channel_id, thread_ts=thread_ts, text=text
                 )
-            except SlackPostRejected:
+            except SlackPostRejected as exc:
+                now = self.clock.now()
+                retry_at = exc.deadline(now) if isinstance(exc, SlackRateLimited) else None
                 async with self.session_factory.begin() as session:
                     await session.execute(
                         finish.values(
-                            status="failed", last_error="post_rejected", updated_at=self.clock.now()
+                            status="failed",
+                            last_error="rate_limited" if retry_at else "post_rejected",
+                            retry_at=retry_at,
+                            updated_at=now,
                         )
                     )
                 continue

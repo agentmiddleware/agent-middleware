@@ -52,6 +52,12 @@ commit. Retry is safe only after a confirmed pre-send failure. Uncertain
 results remain held for reconciliation. Use `HUB_LIMITER=fixture` only in
 development or tests.
 
+For SQLite tests with a caller-owned session, reserve limits before the
+first SQL statement inside a caller savepoint. The limiter needs to start
+or verify the outer transaction first. If a savepoint is already active
+and the limiter cannot verify its parent, it raises `RuntimeError` before
+writing counters. PostgreSQL supports the normal nested transaction path.
+
 Each tenant and organization has independent agent budgets and rate
 windows. The task ID anchors the thread's turn and wall-clock counters even
 before its first Slack post. Task-specific budget, deadline and turn limits

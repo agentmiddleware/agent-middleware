@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 from decimal import Decimal
 
@@ -442,7 +443,8 @@ def test_driver_times_normalize_to_the_same_utc_instant():
 
 
 @pytest.mark.parametrize("prior_write", [False, True])
-async def test_caller_rollback_undoes_first_reservation(sqlite_limiter, prior_write):
+@pytest.mark.parametrize("nested", [False, True])
+async def test_caller_rollback_undoes_first_reservation(sqlite_limiter, prior_write, nested):
     from sqlalchemy import delete, func, select
 
     from slack_hub.db import SlackHubAgentBudget, SlackHubRateBucket, SlackHubThreadLimit
@@ -454,11 +456,67 @@ async def test_caller_rollback_undoes_first_reservation(sqlite_limiter, prior_wr
             if prior_write:
                 # Even a no-op write starts a transaction in legacy SQLite.
                 await session.execute(delete(SlackHubRateBucket).where(False))
-            first = await limiter.check_and_consume(request, session=session)
-            second = await limiter.check_and_consume(request, session=session)
-            assert (first.turn_count, second.turn_count) == (1, 2)
+            async with session.begin_nested() if nested else nullcontext():
+                first = await limiter.check_and_consume(request, session=session)
+                second = await limiter.check_and_consume(request, session=session)
+                assert (first.turn_count, second.turn_count) == (1, 2)
             await session.rollback()
 
     async with factory() as session:
         for model in (SlackHubRateBucket, SlackHubThreadLimit, SlackHubAgentBudget):
             assert await session.scalar(select(func.count()).select_from(model)) == 0
+
+
+async def test_sqlite_rejects_ambiguous_savepoint_on_reused_session(sqlite_limiter):
+    from sqlalchemy import func, select
+
+    from slack_hub.db import SlackHubRateBucket
+
+    limiter, factory, _ = sqlite_limiter
+    request = DispatchLimitRequest(workspace_id="W", agent_id="A", thread_id="T")
+    async with factory() as session:
+        await limiter.check_and_consume(request, session=session)
+        await session.rollback()
+        async with session.begin():
+            async with session.begin_nested():
+                await session.execute(select(1))
+                with pytest.raises(RuntimeError, match="caller savepoint"):
+                    await limiter.check_and_consume(request, session=session)
+        assert await session.scalar(select(func.count()).select_from(SlackHubRateBucket)) == 0
+
+
+async def test_sqlite_rejects_ambiguous_connection_savepoint(sqlite_limiter):
+    from sqlalchemy import func, select
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from slack_hub.db import SlackHubRateBucket
+
+    limiter, _, engine = sqlite_limiter
+    request = DispatchLimitRequest(workspace_id="W", agent_id="A", thread_id="T")
+    async with engine.begin() as connection:
+        async with connection.begin_nested():
+            async with AsyncSession(bind=connection) as session:
+                with pytest.raises(RuntimeError, match="caller savepoint"):
+                    await limiter.check_and_consume(request, session=session)
+        assert await connection.scalar(select(func.count()).select_from(SlackHubRateBucket)) == 0
+
+
+@pytest.mark.parametrize("release", [False, True])
+async def test_sqlite_caller_savepoint_owns_its_reservation(sqlite_limiter, release):
+    from sqlalchemy import func, select
+
+    from slack_hub.db import SlackHubAgentBudget, SlackHubRateBucket, SlackHubThreadLimit
+
+    limiter, factory, _ = sqlite_limiter
+    request = DispatchLimitRequest(workspace_id="W", agent_id="A", thread_id="T")
+    async with factory.begin() as session:
+        nested = await session.begin_nested()
+        await limiter.check_and_consume(request, session=session)
+        if release:
+            await nested.commit()
+        else:
+            await nested.rollback()
+
+    async with factory() as session:
+        for model in (SlackHubRateBucket, SlackHubThreadLimit, SlackHubAgentBudget):
+            assert await session.scalar(select(func.count()).select_from(model)) == int(release)

@@ -14,9 +14,11 @@ from decimal import Decimal
 from functools import cache
 from math import ceil
 from typing import Any, Protocol
+from weakref import ref
 
 from sqlalchemy import Numeric, bindparam, text
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
 
 from slack_hub.config import SlackHubLimiterConfig, load_limiter_config
 from slack_hub.errors import (
@@ -161,6 +163,31 @@ def _turn_stmt(dialect: str):
     )
 
 
+_SQLITE_ROOT = "slack_hub_limiter_sqlite_root"
+
+
+def _ensure_sqlite_root(session: Session) -> None:
+    """Start SQLite's outer transaction before SQLAlchemy emits a SAVEPOINT."""
+    # session.connection() would materialize the caller's pending savepoints
+    # first. Ask the root transaction directly while BEGIN can still precede them.
+    root = session.get_transaction()
+    if root is None:
+        connection = session.connection()
+        root = session.get_transaction()
+    else:
+        connection = root.connection(None)
+    if connection.in_nested_transaction():
+        # SQLite reports in_transaction even for an outermost savepoint.
+        # Only reuse a root we verified before that savepoint was opened.
+        known = session.info.get(_SQLITE_ROOT)
+        if known is None or known() is not root:
+            raise RuntimeError("reserve SQLite limits before issuing SQL in a caller savepoint")
+        return
+    if not connection.connection.driver_connection.in_transaction:
+        connection.exec_driver_sql("BEGIN")
+    session.info[_SQLITE_ROOT] = ref(root)
+
+
 class SlackHubLimiter:
     """Enforce turns, wall time, rate, and budget before every dispatch."""
 
@@ -181,13 +208,8 @@ class SlackHubLimiter:
     ) -> LimitCheckResult:
         """Consume atomically with the caller's dispatch or in an owned transaction."""
         if session is not None:
-            if session.bind is not None and session.bind.dialect.name == "sqlite":
-                # Legacy SQLite can defer BEGIN until the first write. Releasing
-                # a savepoint first would commit all counters before the caller.
-                connection = await session.connection()
-                raw = await connection.get_raw_connection()
-                if not raw.driver_connection.in_transaction:
-                    await connection.exec_driver_sql("BEGIN")
+            if session.get_bind().dialect.name == "sqlite":
+                await session.run_sync(_ensure_sqlite_root)
             # The adapter turns a typed denial into a task transition. Undo
             # partial counter writes before the outer transaction continues.
             async with session.begin_nested():

@@ -1,7 +1,9 @@
 """Exercise the runner and its exit codes without starting a lab or sandbox."""
 
+import errno
 import io
 import json
+import os
 import runpy
 import signal
 import subprocess
@@ -76,23 +78,28 @@ def dry_run(monkeypatch, capsys):
     return invoke
 
 
-@pytest.mark.parametrize(
-    ("test_id", "explanation"),
-    [("T04", "same key safe to retry"), ("T06", "second charge")],
-)
-def test_expected_failure_is_visible_even_when_runner_passes(
-    dry_run, test_id, explanation
-):
-    row = {"test_id": test_id, "verdict": "FAIL", "matches_expectation": True}
-    code, fields, output = dry_run(test_id, {"scenarios": [row], "exit_status": 0}, 0)
+def test_expected_failure_is_visible_even_when_runner_passes(dry_run):
+    row = {"test_id": "T04", "verdict": "FAIL", "matches_expectation": True}
+    code, fields, output = dry_run("T04", {"scenarios": [row], "exit_status": 0}, 0)
     assert code == 0
     assert fields == ["FAIL", "yes", "PASS"]
-    assert explanation in output
+    assert "same key safe to retry" in output
     assert "0 PASS, 1 FAIL" in output
     assert "1 passed, 0 failed" in output
 
 
-@pytest.mark.parametrize(("test_id", "verdict"), [("T03", "FAIL"), ("T06", "PASS")])
+def test_t06_reports_the_limits_of_the_default_guard(dry_run):
+    row = {"test_id": "T06", "verdict": "PASS", "matches_expectation": True}
+    code, fields, output = dry_run("T06", {"scenarios": [row], "exit_status": 0}, 0)
+    assert code == 0
+    assert fields == ["PASS", "yes", "PASS"]
+    for limit in ("new permits", "opt-outs", "altered payloads"):
+        assert limit in output.lower()
+
+
+@pytest.mark.parametrize(
+    ("test_id", "verdict"), [("T03", "FAIL"), ("T06", "PASS"), ("T06", "FAIL")]
+)
 @pytest.mark.parametrize("returncode", [0, 1])
 def test_divergence_keeps_verdict_and_fails_runner(
     dry_run, test_id, verdict, returncode
@@ -572,3 +579,111 @@ def test_payload_filters_committed_git_path_before_rename(tmp_path, monkeypatch)
     assert not any(name.endswith("leak.txt") for name in names), names
     assert not any("credentials" in name for name in names), names
     assert "gateway/failure_lab/scenarios/t01.py" in names
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "normal",
+        "cancel",
+        "configure_failure",
+        "start_failure",
+        "interrupt_before",
+        "interrupt_after",
+    ],
+)
+def test_watcher_releases_pipe_and_restores_signal_state(monkeypatch, outcome):
+    runner = runpy.run_path(str(RUNNER))
+    handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
+    pipe = os.pipe()
+    monkeypatch.setattr(os, "pipe", lambda: pipe)
+
+    def unexpected_wakeup(*args, **kwargs):
+        pytest.fail("the runner must leave an embedding event loop's wakeup fd alone")
+
+    monkeypatch.setattr(signal, "set_wakeup_fd", unexpected_wakeup)
+    start = threading.Thread.start
+
+    def fail_start(thread):
+        if outcome == "start_failure":
+            raise RuntimeError("unable to start watcher")
+        if outcome == "interrupt_after":
+            start(thread)
+        raise KeyboardInterrupt
+
+    def fail_configure(*args):
+        raise OSError("unable to configure pipe")
+
+    try:
+        if outcome == "configure_failure":
+            monkeypatch.setattr(os, "set_blocking", fail_configure)
+            with pytest.raises(OSError, match="unable to configure pipe"):
+                runner["_install_signal_handlers"]()
+        elif outcome in ("start_failure", "interrupt_before", "interrupt_after"):
+            monkeypatch.setattr(threading.Thread, "start", fail_start)
+            error = RuntimeError if outcome == "start_failure" else KeyboardInterrupt
+            with pytest.raises(error):
+                runner["_install_signal_handlers"]()
+        else:
+            runner["_install_signal_handlers"]()
+            runner["_install_signal_handlers"]()
+            if outcome == "cancel":
+                runner["_begin_shutdown"]()
+        runner["_stop_shutdown_watcher"]()
+        runner["_stop_shutdown_watcher"]()
+        assert not any(t.name == "e2b-signal-watcher" for t in threading.enumerate())
+        for fd in pipe:
+            with pytest.raises(OSError, match=f"Errno {errno.EBADF}"):
+                os.fstat(fd)
+        assert runner["_SHUTTING_DOWN"].is_set() is (outcome == "cancel")
+        assert all(signal.getsignal(sig) == orig for sig, orig in handlers.items())
+    finally:
+        runner["_stop_shutdown_watcher"]()
+        for sig, orig in handlers.items():
+            signal.signal(sig, orig)
+
+
+def test_shutdown_does_not_start_another_command(monkeypatch):
+    runner = runpy.run_path(str(RUNNER))
+    runner["_SHUTTING_DOWN"].set()
+    layout = runner["resolve_layout"](RUNNER.parents[2])
+    scenario = runner["discover_scenarios"](layout)[0]
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("a worker launched a command after cancellation")
+
+    monkeypatch.setattr(subprocess, "Popen", unexpected)
+    result = runner["run_local"](layout, scenario, 30)
+    assert result.status == "ERROR"
+    assert "cancel" in result.error
+
+
+def test_local_command_drains_both_pipes_across_shutdown_checks(tmp_path):
+    runner = runpy.run_path(str(RUNNER))
+    command = [
+        sys.executable,
+        "-c",
+        "import sys, time; print('first', flush=True); time.sleep(0.5); "
+        "print('last'); print('message', file=sys.stderr); sys.exit(3)",
+    ]
+    result = runner["_local_command"](command, cwd=tmp_path, timeout=5)
+    assert result.returncode == 3
+    assert result.stdout == "first\nlast\n"
+    assert result.stderr == "message\n"
+
+
+@pytest.mark.parametrize("timeout", ["0", "-1"])
+def test_command_timeout_must_be_positive_except_for_list(timeout, monkeypatch):
+    runner = runpy.run_path(str(RUNNER))
+    args = ["--test", "T01", "--command-timeout", timeout]
+    assert runner["main"](["--list", *args]) == 0
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("invalid timeout reached execution")
+
+    monkeypatch.setitem(
+        runner["main"].__globals__, "_install_signal_handlers", unexpected
+    )
+    with pytest.raises(SystemExit) as exc:
+        runner["main"](["--dry-run", *args])
+    assert exc.value.code == 2

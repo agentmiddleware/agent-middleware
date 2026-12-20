@@ -131,13 +131,13 @@ class AgentTests(unittest.TestCase):
         pr = pull_request(branch="fix/retry", body="Summary\n\nAuthor-Engine: Grok\n")
         self.assertEqual(corrections.agent_of(pr), "grok")
 
-    def test_an_engine_branch_prefix_wins_over_a_declaration(self) -> None:
+    def test_an_engine_prefix_and_all_declarations_are_recorded(self) -> None:
         pr = pull_request(
             branch="claude/retry",
             body="Author-Engine: grok\n",
             declared=declared("Fix retry\n\nAuthor-Engine: cursor\n"),
         )
-        self.assertEqual(corrections.agent_of(pr), "claude")
+        self.assertEqual(corrections.agent_of(pr), "claude+cursor+grok")
 
     def test_a_commit_declaration_names_the_engine(self) -> None:
         pr = pull_request(
@@ -161,16 +161,16 @@ class AgentTests(unittest.TestCase):
         )
         self.assertEqual(corrections.agent_of(both), "claude+cursor")
 
-    def test_a_commit_declaration_is_read_before_the_body_and_the_label(self) -> None:
+    def test_contradictory_author_sources_are_retained_for_audit(self) -> None:
         pr = pull_request(
             branch="fix/retry",
             body="Author-Engine: claude\n",
             labels={"nodes": [{"name": "author-engine:muse"}]},
             declared=declared("Fix retry\n\nAuthor-Engine: cursor\n"),
         )
-        self.assertEqual(corrections.agent_of(pr), "cursor")
+        self.assertEqual(corrections.agent_of(pr), "claude+cursor+muse")
         no_commit_line = dict(pr, declared=declared("Fix retry\n"))
-        self.assertEqual(corrections.agent_of(no_commit_line), "claude")
+        self.assertEqual(corrections.agent_of(no_commit_line), "claude+muse")
 
     def test_a_merge_commit_declares_nothing(self) -> None:
         pr = pull_request(
@@ -240,10 +240,10 @@ class AgentTests(unittest.TestCase):
             set(corrections.GATE_BRANCH_PREFIXES),
         )
 
-    def test_a_prefix_the_gate_accepts_decides_and_any_other_is_declared(self) -> None:
+    def test_a_recognized_prefix_contributes_to_authorship(self) -> None:
         for prefix in ("visual-designer", "product-designer", "oz", "dependabot"):
             pr = pull_request(branch=f"{prefix}/x", body="Author-Engine: claude\n")
-            self.assertEqual(corrections.agent_of(pr), prefix)
+            self.assertEqual(corrections.agent_of(pr), f"claude+{prefix}")
         # The gate lets ci/ stand as the author. It is not an engine, so the log reads
         # what the branch declares, and says so when it declares nothing.
         self.assertIn("ci", corrections.GATE_BRANCH_PREFIXES)
@@ -1320,7 +1320,16 @@ class PaginationTests(unittest.TestCase):
             "checks": {"node": {"statusCheckRollup": {"contexts": self.page([ci])}}},
             "reviews": next_pr_page("reviews", failed),
             "threads": next_pr_page("reviewThreads", thread("Comment", "reviewer")),
-            "commits": next_pr_page("declared", {"commit": {"oid": sha}}),
+            "commits": next_pr_page(
+                "declared",
+                {
+                    "commit": {
+                        "oid": sha,
+                        "message": "Author-Engine: Cursor",
+                        "parents": {"totalCount": 1},
+                    }
+                },
+            ),
             None: self.repo_page([pr], 1, "next-pr"),
             "next-pr": self.repo_page([], 1),
         }
@@ -1350,6 +1359,7 @@ class PaginationTests(unittest.TestCase):
             ["review_verdict", "review_thread"],
         )
         self.assertEqual(loaded["declared"]["nodes"][0]["commit"]["oid"], sha)
+        self.assertEqual(corrections.agent_of(loaded), "claude+cursor")
 
     def test_missing_cursor_does_not_publish_partial_counts(self) -> None:
         pr = self.sync_pr(

@@ -277,7 +277,7 @@ nightly, and release candidates.
 | T03 | Execute then lose response | fast | The ambiguous outcome becomes a distinct receipted state, never a claim of success |
 | T04 | Crash before dispatch | slow | A death before the one-shot claim provably sent nothing, so recovery refunds |
 | T05 | Crash after dispatch | slow | A death after the claim is receipted uncertain and never redispatched |
-| T06 | Agent restart with a new key | fast | **Expected to fail.** See below. |
+| T06 | Agent restart with a new key | fast | The default guard refuses an identical write on the same permit within the window. |
 | T07 | Concurrent budget race | slow | Concurrent consumption never exceeds the authorised limit |
 | T08 | Permit revocation race | slow | Authorisation is evaluated at one well-defined point |
 | T09 | Forbidden parameter | slow | Out-of-permit operations are refused before anything is dispatched |
@@ -373,21 +373,23 @@ to `PUBLIC_URL`. Both can be empty in a sandbox. Neither field is signed.
 An offline holder needs an independently trusted public key and expected
 issuer to establish who signed the receipt.
 
-### T06 is expected to fail, and it stays
+### T06 checks a fresh key after a lost response
 
-An agent that restarts and replans may mint a **new** idempotency key for the
-**same** business operation. The gateway's guarantee is keyed on the
-idempotency key, so two distinct keys are two distinct operations by design —
-and the duplicate business effect is not prevented.
+The tool completes a refund and loses the response. The restarted agent
+retains the permit and arguments but uses a new key. With the default
+`auto` guard, both gateway configurations should report `PASS`. The gateway
+denies the second attempt as `duplicate_request_new_key` before another
+dispatch or debit. Both configurations record one debit and one effect.
 
-This test exists because the PRD requires it to, and it must not be softened to
-make the product look better. The result is reported in full: which layer
-caught the duplicate (in configuration C it is the downstream, not the
-gateway), and the fact that the gateway still charged twice. The mitigation is
-in the agent: derive your idempotency key from the business operation, not from
-the attempt. `failure_lab/identity.py` keeps `request_id`,
-`idempotency_key` and `business_operation_id` as three separate things
-precisely so this test can be asked.
+Set `MCP_UPSTREAM_DUPLICATE_GUARD=log` for the negative control. The same
+fault and retry then produce two charges on both gateway paths. Native
+downstream idempotency limits configuration C to one effect. Configuration D
+executes twice. This diverges from the default expectations and exits nonzero.
+
+The guard compares identical requests on the same permit within its
+duplicate window. New permits, opt-outs, altered payloads and retries after
+the window can allow another charge. Keep the original idempotency key
+when retrying the same business operation.
 
 ---
 

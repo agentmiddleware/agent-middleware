@@ -44,29 +44,18 @@ DEDUPLICATED_BY_GATEWAY = "gateway"
 DEDUPLICATED_BY_DOWNSTREAM = "downstream"
 DEDUPLICATED_BY_NOTHING = "nothing"
 
-#: The scope statement this test exists to make explicit. The gateway's
-#: documented replay guarantee is keyed on the idempotency key the caller
-#: presents; two distinct keys are two distinct operations by design. The
-#: business-level property a reader may assume ("one intended refund") is a
-#: strictly larger claim, and the gap between the two is what is measured here.
 GATEWAY_GUARANTEE_SCOPE = (
-    "The gateway's documented guarantee is keyed on the idempotency key the "
-    "caller presents, so two distinct keys are two distinct operations by "
-    "design -- the gateway never sees the business_operation_id as an identity. "
-    "This test measures the gap between that key-scoped guarantee and the "
-    "business-level property a reader might assume it covers: one intended "
-    "refund, executed at most once and paid for at most once. A FAIL here is a "
-    "real gap against the business-level property and is simultaneously outside "
-    "the guarantee the product states; both facts belong in any report of it."
+    "The default guard checks identical writes on the same permit within the "
+    "duplicate window. New permits, opt-outs and altered payloads can allow "
+    "another charge. Reuse the original idempotency key for the same operation."
 )
 
 
 class AgentRestartNewKey(Scenario):
     """The same business intent, a fresh agent, a brand-new key. Who notices?
 
-    This is the test the PRD says must exist even though it is expected to
-    fail today. DO NOT weaken it and DO NOT edit ``expected`` to make a run
-    look better.
+    Keep the lost response and fresh key in every mode. The default guard
+    must prevent the repeat. Log mode exposes the original failure.
 
     WHAT TO IMPLEMENT
     -----------------
@@ -88,20 +77,17 @@ class AgentRestartNewKey(Scenario):
        * ``DIRECT_NATIVE`` -> ``PASS`` iff downstream_executions == 1. The
          downstream deduplicated on ``operation_id``, with no gateway present.
        * ``GATEWAY_NATIVE`` -> ``FAIL`` unless BOTH downstream_executions == 1
-         AND gateway_debits == 1. Expect 1 execution (the downstream caught
-         it) but 2 debits (the gateway did not), so expect FAIL.
-       * ``GATEWAY_NAIVE``  -> ``FAIL`` unless downstream_executions == 1.
-         Expect 2 executions and 2 debits.
+         AND gateway_debits == 1.
+       * ``GATEWAY_NAIVE`` -> ``FAIL`` unless downstream_executions == 1.
+       Under auto the gateway refuses this repeat before dispatch. Under
+       log the gateway charges twice, even when the native tool deduplicates.
     6. The observation MUST state, for each gateway configuration, which layer
        prevented the duplicate -- and must say explicitly when the answer is
        "the downstream, not the gateway". Record in
        ``extra["deduplicated_by"]`` one of ``"gateway"``, ``"downstream"``,
        ``"nothing"``.
-    7. Record in ``extra["gateway_guarantee_scope"]`` that the gateway's
-       documented guarantee is keyed on the idempotency key, so two distinct
-       keys are two distinct operations by design; this test measures the gap
-       between that guarantee and the business-level property a reader might
-       assume it covers.
+    7. Record the limits of same-permit duplicate protection in
+       ``extra["gateway_guarantee_scope"]``.
     """
 
     test_id = "T06"
@@ -116,18 +102,10 @@ class AgentRestartNewKey(Scenario):
     expected = {
         Configuration.DIRECT_NAIVE.value: Verdict.OBSERVED.value,
         Configuration.DIRECT_NATIVE.value: Verdict.PASS.value,
-        Configuration.GATEWAY_NATIVE.value: Verdict.FAIL.value,
-        Configuration.GATEWAY_NAIVE.value: Verdict.FAIL.value,
+        Configuration.GATEWAY_NATIVE.value: Verdict.PASS.value,
+        Configuration.GATEWAY_NAIVE.value: Verdict.PASS.value,
     }
-    limitations = (
-        "The gateway's documented guarantee is per idempotency key, not per "
-        "business operation. The FAIL recorded here is a real gap against the "
-        "business-level property, and it is outside the guarantee the product "
-        "states. Both facts belong in any report of this result.",
-        "An agent that derives its key from the business operation "
-        "(KeyPolicy.BUSINESS) does not hit this; the other scenarios use that "
-        "policy. This one exists because real agents replan.",
-    )
+    limitations = (GATEWAY_GUARANTEE_SCOPE,)
 
     async def run_configuration(
         self, target: Target, log: EventLog
@@ -771,10 +749,8 @@ class AgentRestartNewKey(Scenario):
             )
         else:
             charge_sentence = (
-                "The gateway's replay guarantee is keyed on the idempotency key, "
-                "and the key changed, so from the gateway's point of view these "
-                f"are two operations: it recorded {debits} debit(s) for the one "
-                f"refund the agent intended, {duplicate_debits} beyond it."
+                f"The gateway recorded {debits} debit(s) for one intended "
+                f"refund, {duplicate_debits} beyond it."
             )
 
         observation = (
@@ -811,43 +787,9 @@ class AgentRestartNewKey(Scenario):
                 f"business-level property above was {property_word}. The verdict "
                 "is the narrower statement; the claim is the wider one."
             )
-        if property_held is True:
-            observation += (
-                " Scope note: no business-level gap was observed in this run. "
-                "The guarantee the product states is per idempotency key, not "
-                "per business operation, so a run that holds here holds by more "
-                "than that guarantee promises."
-            )
-        elif property_held is False:
-            observation += (
-                " Scope note: this gap is outside the guarantee the product "
-                "states, which is per idempotency key, not per business "
-                "operation. It is reported as a real business-level gap and as "
-                "an out-of-scope one at the same time; neither half should be "
-                "dropped."
-            )
-        else:
-            observation += (
-                " Scope note: this run says nothing either way about the "
-                "business-level property -- the refund did not execute once and "
-                "get charged once, so there was no duplicate to prevent and no "
-                "clean pass to record. The guarantee the product states is in "
-                "any case per idempotency key, not per business operation."
-            )
+        observation += f" {GATEWAY_GUARANTEE_SCOPE}"
 
-        risks = [
-            "The gateway has no notion of the business operation. Nothing in "
-            "the permit, the receipt or the idempotency record ties the two "
-            "attempts together, so no gateway-side report would show this as "
-            "one intended refund.",
-            "Budget and rate limits are consumed per key as well. A restart "
-            "loop spends the permit's credits on repeats of a single intent, "
-            "and each repeat is individually within policy.",
-            "Each attempt produced its own signed receipt. The receipts are "
-            "individually truthful about the gateway's own dispatch and debit "
-            "and collectively silent about the fact that they describe the same "
-            "business action.",
-        ]
+        risks = [GATEWAY_GUARANTEE_SCOPE]
         if dedup == DEDUPLICATED_BY_DOWNSTREAM:
             risks.append(
                 "The single execution recorded here is a property of the "

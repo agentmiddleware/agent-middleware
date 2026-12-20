@@ -130,6 +130,37 @@ class HistoryTests(HistoryCase):
             ],
         )
 
+    def test_dependabot_exemption_is_independent_of_engine_attribution(self) -> None:
+        commit = retro.main_commits(self.root, "main")[1]
+        pr = {
+            "number": 12,
+            "headRefName": "dependabot/x",
+            "title": "Update dependencies",
+            "createdAt": "2026-12-01T00:00:00Z",
+            "body": "Author-Engine: claude",
+            "commits": {"nodes": [{"commit": {"oid": self.third}}]},
+        }
+        self.assertTrue(retro.opened_by_dependabot(pr))
+        self.assertFalse(retro.opened_by_dependabot({**pr, "author": None}))
+        for login, exempt in (
+            ("dependabot", True),
+            ("dependabot[bot]", True),
+            ("contributor", False),
+        ):
+            with self.subTest(login=login):
+                pr["author"] = {"login": login}
+                merged = retro.merged_entry(self.root, commit, {12: pr})
+                opened = retro.open_entry(self.root, pr, "main")
+                assert opened is not None
+                for entry in (merged, opened):
+                    self.assertEqual(entry["agent"], "claude+dependabot")
+                    self.assertEqual(retro.reported(entry, "AMW005"), not exempt)
+                text = retro.render([merged, opened], "main", "2026-12-12")
+                cells = " | ".join(["not checked"] * len(checks.RULES))
+                self.assertEqual(
+                    f"| #12 | claude+dependabot | {cells} |" in text, exempt
+                )
+
     def test_a_sign_off_above_the_trailer_block_is_not_a_sign_off(self) -> None:
         self.write("docs/e.md", "text\n")
         fourth = self.commit(
@@ -162,7 +193,13 @@ class HistoryTests(HistoryCase):
             "labels": {"nodes": []},
             "declared": {
                 "nodes": [
-                    {"commit": {"oid": original}},
+                    {
+                        "commit": {
+                            "oid": original,
+                            "message": "Author-Engine: Claude",
+                            "parents": {"totalCount": 1},
+                        }
+                    },
                     {"commit": {"oid": self.third}},
                 ]
             },
@@ -177,6 +214,7 @@ class HistoryTests(HistoryCase):
                 f"## Validation\n<!-- amw-evidence commit={sha} exit={exit_code} tree={tree} -->\n"
             )
             entry = retro.merged_entry(self.root, commit, {12: pr})
+            self.assertEqual(entry["agent"], "claude+codex")
             self.assertEqual(entry["evidence_problems"], problems)
             self.assertEqual(retro.reported(entry, "AMW005"), bool(problems))
 

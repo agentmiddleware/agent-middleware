@@ -18,8 +18,10 @@ def _tree_command(folder: Path) -> list[str]:
     # The grandchild holds the pipe open and ignores graceful termination.
     child = """
 from pathlib import Path
-import signal, time
+import fcntl, signal, time
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
+held = open("held", "w")
+fcntl.flock(held, fcntl.LOCK_EX)
 Path('started').touch()
 time.sleep(1.8)
 Path('orphan').touch()
@@ -31,11 +33,27 @@ subprocess.run([sys.executable, "-c", {child!r}], check=True)
     return [sys.executable, "-c", parent]
 
 
+def _assert_grandchild_released_lock(tmp_path):
+    import fcntl
+
+    with (tmp_path / "held").open("r+") as handle:
+        deadline = time.monotonic() + 1
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    pytest.fail("the grandchild still holds the lock")
+                time.sleep(0.01)
+
+
 def test_timeout_stops_process_tree(tmp_path):
     runner = runpy.run_path(str(RUNNER))
     with pytest.raises(subprocess.TimeoutExpired):
         runner["_local_command"](_tree_command(tmp_path), cwd=tmp_path, timeout=1)
     assert (tmp_path / "started").is_file()
+    _assert_grandchild_released_lock(tmp_path)
     time.sleep(1.9)
     assert not (tmp_path / "orphan").exists()
 
@@ -102,6 +120,7 @@ raise SystemExit(runner["main"](["--dry-run", "--command-timeout", "60"]))
         finally:
             if proc.poll() is None:
                 proc.kill()
+    _assert_grandchild_released_lock(tmp_path)
     time.sleep(1.9)
     assert not (tmp_path / "orphan").exists()
 

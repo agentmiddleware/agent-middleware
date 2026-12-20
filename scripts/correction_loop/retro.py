@@ -167,6 +167,19 @@ def main_commits(root: Path, branch: str) -> list[dict]:
     return commits
 
 
+def opened_by_dependabot(pr: dict) -> bool:
+    """Match the workflow's actor independently of branch and engine labels."""
+    if "author" not in pr:
+        # Old snapshots only have a branch name.
+        return pr["headRefName"].lower().startswith("dependabot/")
+    return (pr["author"] or {}).get("login") in ("dependabot", "dependabot[bot]")
+
+
+def exempt(entry: dict) -> bool:
+    """Older report entries only recorded a single engine name."""
+    return entry.get("dependabot", entry["agent"] == "dependabot")
+
+
 def merged_entry(root: Path, commit: dict, prs: dict[int, dict]) -> dict:
     pr = prs.get(commit["pr"] or -1)
     entry = {
@@ -176,6 +189,7 @@ def merged_entry(root: Path, commit: dict, prs: dict[int, dict]) -> dict:
         "date": commit["date"],
         "title": commit["subject"][:120],
         "agent": corrections.agent_of(pr) if pr else "unknown",
+        "dependabot": opened_by_dependabot(pr) if pr else False,
         "rules": measure(root, commit["parent"], commit["sha"]),
         "unsigned_commits": 0 if commit["signed_off"] else 1,
         "evidence": corrections.evidence_kind(pr.get("body") or "")
@@ -213,6 +227,7 @@ def open_entry(root: Path, pr: dict, branch: str) -> dict | None:
         "date": pr["createdAt"][:10],
         "title": pr["title"][:120],
         "agent": corrections.agent_of(pr),
+        "dependabot": opened_by_dependabot(pr),
         "rules": measure(root, base, head),
         "unsigned_commits": len(unsigned),
         "evidence": corrections.evidence_kind(body),
@@ -252,7 +267,7 @@ def fetch_heads(root: Path, shas: list[str]) -> None:
 
 def reported(entry: dict, rule_id: str) -> bool:
     """Would this rule have reported the pull request? Dependabot's are not checked."""
-    if entry["agent"] == "dependabot":
+    if exempt(entry):
         return False
     if rule_id == "AMW004":
         return entry["unsigned_commits"] > 0
@@ -385,7 +400,7 @@ def render(
         for entry in sorted(opened, key=lambda entry: entry["pr"]):
             cells = []
             for rule_id in rule_ids:
-                if entry["agent"] == "dependabot":
+                if exempt(entry):
                     cells.append("not checked")
                 elif rule_id == "AMW004":
                     cells.append(

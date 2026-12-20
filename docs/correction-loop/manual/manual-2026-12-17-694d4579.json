@@ -1,0 +1,16 @@
+{
+  "agent": "codex",
+  "correction": "Check the review edit metadata and require a fresh submission before accepting PASS.",
+  "date": "2026-12-17",
+  "id": "manual-2026-12-17-694d4579",
+  "path": ".github/workflows/engine-review-pass.yml",
+  "pattern": "ci-workflow-config",
+  "pr": 569,
+  "repo": "agentmiddleware/agent-middleware",
+  "resolved": false,
+  "reviewer": "cursor",
+  "severity": "blocking",
+  "source": "manual",
+  "url": "https://github.com/agentmiddleware/agent-middleware/pull/569",
+  "wrong": "An older review could pass if GitHub reassociated it with the current commit and someone edited the review marker to name that commit."
+}

@@ -6108,6 +6108,16 @@ async def _audit_mcp_invocation(
         raise TerminalRecordContendedError(AUDIT_CHAIN_CONTENDED_AFTER_EFFECTS) from exc
 
 
+def _demo_echo_replay_only(auth: AuthContext, tool_name: str) -> bool:
+    """A missing or replaced dedicated echo cannot authorize a new permit."""
+    return (
+        auth.tenant == DEMO_TENANT_LABEL
+        and tool_name == DEMO_TOOL
+        and get_settings().MCP_DEMO_ECHO_ENABLED
+        and not is_demo_echo_registered(get_service_registry())
+    )
+
+
 async def _maybe_mint_demo_permit(request: GovernedRequest) -> str | None:
     """Use the standard MCP mint for a demo call without a permit."""
     if (
@@ -6132,9 +6142,11 @@ async def _maybe_mint_demo_permit(request: GovernedRequest) -> str | None:
     _ensure_local_mcp_tools_registered()
     registry = get_service_registry()
     record = registry.get_local(request.tool_name)
-    if record is None:
+    if _demo_echo_replay_only(request.auth, request.tool_name):
+        record = None
+    elif record is None:
         raise ValueError(f"Tool not found: {request.tool_name}")
-    if registry.get_action_binding(record) is not None:
+    elif registry.get_action_binding(record) is not None:
         raise ToolPermissionDenied("action_permit_required")
 
     from .mcp_standard import (

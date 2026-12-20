@@ -20,7 +20,7 @@ from sqlalchemy import select
 from app.core.config import get_settings
 from app.core.time import utc_now
 from app.db.database import get_session_factory
-from app.db.models import PermitModel
+from app.db.models import IdempotencyRecordModel, PermitModel
 from app.main import app
 from app.routers import mcp as mcp_router
 from app.schemas.billing import ServiceCategory
@@ -170,7 +170,7 @@ async def _call(
 
 
 async def _standard_call(
-    client: AsyncClient, *, tool: str, api_key: str, request_key: str
+    client: AsyncClient, *, tool: str, api_key: str, request_key: str | None
 ):
     return await client.post(
         "/mcp",
@@ -182,7 +182,7 @@ async def _standard_call(
         },
         headers={
             "X-API-Key": api_key,
-            "Idempotency-Key": request_key,
+            **({"Idempotency-Key": request_key} if request_key is not None else {}),
             **STANDARD_MCP_HEADERS,
         },
     )
@@ -623,6 +623,16 @@ async def test_dedicated_echo_replays_receipt_without_dispatching_to_replacement
     first = _result(await _call(client, **call, request_key="old-echo"), "jsonrpc")
     monkeypatch.setattr(demo_settings, "MCP_DEMO_ECHO_ENABLED", True)
 
+    primary = _replace_echo_with_primary(0.25)
+    replay = _result(await _call(client, **call, request_key="old-echo"), "jsonrpc")
+    assert replay["receipt"]["receipt_id"] == first["receipt"]["receipt_id"]
+    denied = await _call(client, **call, request_key="fresh-echo")
+    assert denied.json()["error"]["code"] == -32001
+    assert primary.calls == []
+    assert echo_tools == ["partner.echo"]
+
+
+def _replace_echo_with_primary(cost: float):
     # The primary can own the same public ID after a configuration change.
     from tests.test_mcp_upstream_governed import FakeUpstreamExecutor
 
@@ -637,13 +647,90 @@ async def test_dedicated_echo_replays_receipt_without_dispatching_to_replacement
         executor=primary,
         input_schema={"type": "object"},
         output_schema=None,
-        credits_per_unit=0.25,
+        credits_per_unit=cost,
         upstream_tool_name="lookup",
         upstream_origin="https://partner.example",
     )
-    replay = _result(await _call(client, **call, request_key="old-echo"), "jsonrpc")
+    return primary
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("transport", ["standard", "jsonrpc", "rest"])
+@pytest.mark.parametrize("key", ["old-echo", None])
+@pytest.mark.parametrize("replacement_cost", [None, 0.25, 9.5])
+async def test_dedicated_echo_outage_only_replays_existing_auto_permits(
+    client: AsyncClient,
+    clean_database,
+    demo_settings,
+    echo_tools,
+    monkeypatch,
+    transport,
+    key,
+    replacement_cost,
+) -> None:
+    monkeypatch.setattr(demo_settings, "ENABLE_STANDARD_MCP_ENDPOINT", True)
+    demo = await _demo_key(client)
+
+    async def call(request_key):
+        options = dict(
+            tool="partner.echo", api_key=demo["api_key"], request_key=request_key
+        )
+        if transport == "standard":
+            return await _standard_call(client, **options)
+        return await _call(
+            client, transport=transport, wallet_id=demo["wallet_id"], **options
+        )
+
+    async def record_ids():
+        async with get_session_factory()() as session:
+            ids = await session.scalars(
+                select(IdempotencyRecordModel.record_id).where(
+                    IdempotencyRecordModel.wallet_id == demo["wallet_id"]
+                )
+            )
+            return set(ids)
+
+    first = _result(await call(key), transport)
+    original_ids = await record_ids()
+    monkeypatch.setattr(demo_settings, "MCP_DEMO_ECHO_ENABLED", True)
+    primary = None
+    if replacement_cost is None:
+        get_service_registry().unregister_local("partner.echo")
+    else:
+        primary = _replace_echo_with_primary(replacement_cost)
+
+    replay = _result(await call(key), transport)
     assert replay["receipt"]["receipt_id"] == first["receipt"]["receipt_id"]
-    denied = await _call(client, **call, request_key="fresh-echo")
-    assert denied.json()["error"]["code"] == -32001
-    assert primary.calls == []
+    assert replay["permit_id"] == first["permit_id"]
+    # A keyed original leaves no unkeyed slot, and conversely.
+    denied = await call(None if key else "fresh-echo")
+    if transport == "rest":
+        assert denied.status_code == 404
+    else:
+        assert denied.json()["error"]["code"] == -32001
+    assert echo_tools == ["partner.echo"]
+    assert primary is None or primary.calls == []
+    assert len(await _permits_for(demo["wallet_id"])) == 1
+    assert await record_ids() == original_ids
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("key", ["normal-echo", None])
+async def test_dedicated_echo_outage_keeps_normal_auto_mint(
+    client: AsyncClient, clean_database, demo_settings, echo_tools, monkeypatch, key
+) -> None:
+    normal = await provision_agent_wallet(client)
+    monkeypatch.setattr(demo_settings, "ENABLE_STANDARD_MCP_ENDPOINT", True)
+    monkeypatch.setattr(demo_settings, "MCP_DEMO_ECHO_ENABLED", True)
+    monkeypatch.setattr(
+        demo_settings, "MCP_AUTO_MINT_SELF_ISSUED_PERMIT_KEY_IDS", normal["key_id"]
+    )
+    response = await _standard_call(
+        client,
+        tool="partner.echo",
+        api_key=normal["agent_headers"]["X-API-Key"],
+        request_key=key,
+    )
+    result = _result(response, "standard")
+    assert result["receipt"]["wallet_id"] == normal["agent_wallet_id"]
     assert echo_tools == ["partner.echo"]

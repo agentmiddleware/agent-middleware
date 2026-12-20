@@ -156,18 +156,32 @@ jobs:
               PARSE_OK=1
             fi
 
-            # jq -e fails closed when a required field is missing or has the wrong value.
-            if [ "$CURL_RC" -eq 0 ] && [ "$PARSE_OK" -eq 1 ] && [ "$HTTP_CODE" = "200" ] && jq -e '.status == "healthy"' "$BODY_FILE" >/dev/null && jq -e '.runtime_degradation.degraded == false' "$BODY_FILE" >/dev/null; then
+            # The hosted API requires its primary upstream even when overall
+            # health accepts not_configured. Older releases omit demo_echo.
+            UPSTREAM_OK=0
+            if [ "$PARSE_OK" -eq 1 ] && jq -e '
+              .dependencies.upstream_mcp |
+              type == "object" and .enabled == true and .status == "up" and
+              (.upstream_tool_count | type == "number" and . >= 1 and . <= 9007199254740991 and . == floor) and
+              ((has("demo_echo") | not) or (.demo_echo | type == "object" and .status == "registered"))
+            ' "$BODY_FILE" >/dev/null; then
+              UPSTREAM_OK=1
+            fi
+
+            if [ "$CURL_RC" -eq 0 ] && [ "$PARSE_OK" -eq 1 ] && [ "$HTTP_CODE" = "200" ] &&
+               [ "$UPSTREAM_OK" -eq 1 ] &&
+               jq -e '.status == "healthy"' "$BODY_FILE" >/dev/null &&
+               jq -e '.runtime_degradation.degraded == false' "$BODY_FILE" >/dev/null; then
               PASS=1
               break
             fi
 
             # Display only. This does not decide pass/fail.
             STATUS=$(jq -r '.status // "missing"' "$BODY_FILE" 2>/dev/null || echo "parse-error")
-            DEGRADED=$(jq -r '.runtime_degradation.degraded // "missing"' "$BODY_FILE" 2>/dev/null || echo "parse-error")
+            DEGRADED=$(jq -r 'if .runtime_degradation.degraded == null then "missing" else .runtime_degradation.degraded end' "$BODY_FILE" 2>/dev/null || echo "parse-error")
 
             if [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ]; then
-              echo "Attempt ${ATTEMPT} failed (curl ${CURL_RC}, HTTP ${HTTP_CODE}, json_ok ${PARSE_OK}, status '${STATUS:-empty}', degraded '${DEGRADED:-empty}'); retrying in 20 seconds"
+              echo "Attempt ${ATTEMPT} failed (curl ${CURL_RC}, HTTP ${HTTP_CODE}, json_ok ${PARSE_OK}, status '${STATUS:-empty}', degraded '${DEGRADED:-empty}', upstream_ok ${UPSTREAM_OK}); retrying in 20 seconds"
               sleep 20
             fi
             ATTEMPT=$((ATTEMPT + 1))
@@ -213,7 +227,11 @@ jobs:
               exit 1
             fi
 
-            # If we reach here, .status was healthy but .runtime_degradation.degraded check failed.
+            if [ "$UPSTREAM_OK" -ne 1 ]; then
+              echo "::error::Expected an enabled, healthy primary upstream with a positive tool count and registered demo_echo when present"
+              exit 1
+            fi
+
             # REASONS is display only.
             REASONS=$(jq -r '.runtime_degradation.reasons // [] | join(", ")' "$BODY_FILE" 2>/dev/null || echo "")
             echo "::error::Dependencies endpoint missing .runtime_degradation.degraded field or degraded is not false (actual: '$DEGRADED') (latency: ${LATENCY_MS}ms)"
@@ -225,6 +243,28 @@ jobs:
           fi
 
           echo "✅ Dependencies endpoint OK (${LATENCY_MS}ms)"
+
+      - name: Check /health/ready endpoint
+        id: readiness
+        run: |
+          URL="https://api.agentmiddleware.dev/health/ready"
+          BODY_FILE=$(mktemp)
+          trap 'rm -f "$BODY_FILE"' EXIT
+          for ATTEMPT in 1 2; do
+            CURL_RC=0
+            START_MS=$(date +%s%3N)
+            HTTP_CODE=$(curl -sS --max-time 10 --max-filesize 65536 -o "$BODY_FILE" -w '%{http_code}' "$URL") || CURL_RC=$?
+            LATENCY_MS=$(( $(date +%s%3N) - START_MS ))
+            echo "### /health/ready (attempt $ATTEMPT, HTTP $HTTP_CODE, ${LATENCY_MS}ms)" >> "$GITHUB_STEP_SUMMARY"
+            if [ "$CURL_RC" -eq 0 ] && jq -e -s 'length == 1 and (.[0] | type == "object")' "$BODY_FILE" >/dev/null &&
+               [ "$HTTP_CODE" = "200" ] &&
+               jq -e '.status == "ready" and (.checks | .state_store.status == "up" and .database.status == "up" and .signing_key.status == "up" and (.mqtt.status | IN("up", "not_used", "not_configured")))' "$BODY_FILE" >/dev/null; then
+              exit 0
+            fi
+            if [ "$ATTEMPT" -eq 1 ]; then sleep 20; fi
+          done
+          echo "::error::Gateway failed readiness twice (curl $CURL_RC, HTTP $HTTP_CODE)"
+          exit 1
 
       - name: Check TLS certificate expiry
         run: |

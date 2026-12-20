@@ -121,6 +121,11 @@ previously recorded calls remain bound to their original run. Changing the
 runner's permit budget or TTL does not alter a persisted permit request; use a
 new run for new limits.
 
+The JSON store serializes writers on a local filesystem with an adjacent
+`.lock` file. Keep that file in place while workers are running. A conflicting
+first write for the same key fails before dispatch. Reload the saved request
+on retry. Use a transactional database for workers on multiple hosts.
+
 Older stores without request snapshots can reuse permits whose IDs were
 already saved. An incomplete legacy permit cannot safely reconstruct the
 original request and is refused. Legacy records that contain neither a wallet

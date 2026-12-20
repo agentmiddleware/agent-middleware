@@ -2,12 +2,16 @@
 title: Three minute quickstart
 section: Start
 order: 2
-description: Get a free hosted sandbox key, run the demo Call and retry, and verify its Receipt.
+description: Try the hosted demo when available or verify a published sample Receipt offline.
 ---
 
 # Three minute quickstart
 
-Use the hosted AMW sandbox to make one `partner.echo` Call, retry it with the same Request key, and check its Receipt. You need Python 3.10 or later and `git`.
+The hosted demo requires `partner.echo`, Python 3.10 or later and `git`. When the tool is available, you can make one Call, retry it with the same Request key and check its Receipt.
+
+If the tool is missing or key issuance returns HTTP 503, stop here. Do not request a replacement key. [Verify a published sample offline](https://www.agentmiddleware.dev/proof/) or [run a local demo](/docs/run-locally/) without a hosted key. The sample is a separate historical call.
+
+If you already started a call, [check its outcome](/demo-key/#check-call) using the original wallet, permit and Request key. A replacement key creates a separate wallet.
 
 ## Get a demo key
 
@@ -17,7 +21,7 @@ Get a free demo key with the button on [the demo key page](https://www.agentmidd
 curl -fsS -X POST https://api.agentmiddleware.dev/v1/demo/keys
 ```
 
-Save `api_key` and `wallet_id` from the response. Never paste the key into an issue or chat.
+Continue only if the response includes both `api_key` and `wallet_id`. Save them together. Never paste the key into an issue or chat.
 
 ## Run the example
 
@@ -38,6 +42,6 @@ python examples/permit_echo_retry.py
 
 Look for the same Receipt ID twice. The example retries the completed Call with the same Request key and arguments, then verifies the Receipt offline. Running the script again generates a new Request key and starts a new action.
 
-Read [Receipts](/docs/receipts/) for what that verification establishes and see the separate [published sample proof](https://www.agentmiddleware.dev/proof/).
+Read [Receipts](/docs/receipts/) for what that verification establishes.
 
 For the gateway checkout and local server, see [Run locally](/docs/run-locally/).

@@ -19,8 +19,13 @@ from sqlalchemy import and_, exists, func, not_, or_, select, update as sa_updat
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
+from sqlmodel import col
 
-from app.core.config import DuplicateGuardMode, get_settings
+from app.core.config import (
+    DuplicateGuardMode,
+    effective_duplicate_guard_mode,
+    get_settings,
+)
 from app.core.resilience import (
     run_with_write_conflict_retry,
     WRITE_CONFLICT_MAX_ATTEMPTS,
@@ -44,16 +49,175 @@ from app.services.intents import (
     reserve_intent,
     transition_intent,
 )
+from app.services.outcome_metrics import dispatch_state_counts, outcome_counts
 from app.services.permits import (
     PermitService,
     PermitValidation,
     PermitWriteContendedError,
     get_permit_service,
 )
+from app.services.service_registry import get_service_registry
 from app.services.signing_keys import canonical_json, sha256_hex
-from app.services.refund_reconciliation import UNSIGNED_RECEIPT_KEY
+from app.services.idempotency import (
+    IdempotencyInProgressError,
+    InvalidIntentIdError,
+)
+from app.services.refund_ownership import UNSIGNED_RECEIPT_KEY
 
 logger = logging.getLogger(__name__)
+
+INTENT_ID_REUSED_REASON_CODE = "intent_id_reused"
+
+
+def assert_stored_intent_id_matches(
+    attempt: McpDispatchAttemptModel | None,
+    *,
+    intent_id: str | None,
+) -> None:
+    """Refuse when a same-key request's intent_id differs from the stored binding.
+
+    A completed key that never bound an intent_id must not later claim one
+    (and vice versa). Otherwise a new key with the claimed intent_id can
+    dispatch a second time under the opt-in binding.
+
+    No dispatch attempt is not a conflict: cross-key adopt-without-attempt and
+    stored effect-free denials complete the idempotency key without creating
+    an attempt. Governed MCP request fingerprints include intent_id for those
+    replays. Action owners hash without intent_id, but effect-free action
+    denials abandon the owner instead of storing a no-attempt terminal
+    response, and a successful action always leaves an attempt for this check.
+    """
+    if attempt is None:
+        return
+    if attempt.intent_id == intent_id:
+        return
+    raise InvalidIntentIdError(
+        "intent_id_conflict",
+        "invalid_intent_id: same request key already bound to a different "
+        "intent_id (or none); reuse the original intent_id or a new key",
+        source="intent_id",
+    )
+
+
+def _is_intent_id_unique_conflict(exc: IntegrityError) -> bool:
+    """True when the DB rejected a duplicate (wallet, permit, intent_id)."""
+    message = str(getattr(exc, "orig", exc)).lower()
+    if "uq_dispatch_wallet_permit_intent_id" in message:
+        return True
+    # SQLite: UNIQUE constraint failed: ...wallet_id, ...permit_id, ...intent_id
+    return (
+        "intent_id" in message
+        and "permit_id" in message
+        and "wallet_id" in message
+        and ("unique" in message or "duplicate" in message)
+    )
+
+
+class IntentIdCrossKeyReplay(Exception):
+    """Same intent_id + same request hash already finished under another key.
+
+    The safer money path returns the prior terminal receipt instead of a
+    second debit or dispatch. The router completes the new key with this
+    payload so retries of the new key also replay.
+    """
+
+    def __init__(
+        self,
+        *,
+        prior_attempt_id: str,
+        prior_state: str,
+        request_hash: str,
+        response_json: dict[str, Any],
+        status_code: int,
+        response_reference: str | None,
+    ) -> None:
+        super().__init__("intent_id_cross_key_replay")
+        self.prior_attempt_id = prior_attempt_id
+        self.prior_state = prior_state
+        self.request_hash = request_hash
+        self.response_json = response_json
+        self.status_code = status_code
+        self.response_reference = response_reference
+
+
+async def find_intent_binding(
+    session: AsyncSession,
+    *,
+    wallet_id: str,
+    permit_id: str,
+    intent_id: str,
+) -> McpDispatchAttemptModel | None:
+    """Return the durable attempt already bound to this caller intent_id."""
+    from sqlmodel import col
+
+    stmt = (
+        select(McpDispatchAttemptModel)
+        .where(
+            col(McpDispatchAttemptModel.wallet_id) == wallet_id,
+            col(McpDispatchAttemptModel.permit_id) == permit_id,
+            col(McpDispatchAttemptModel.intent_id) == intent_id,
+        )
+        .limit(1)
+    )
+    return (await session.execute(stmt)).scalar_one_or_none()
+
+
+async def classify_intent_binding(
+    session: AsyncSession,
+    *,
+    prior: McpDispatchAttemptModel,
+    request_hash: str,
+    permit: PermitModel,
+) -> tuple[PermitValidation, McpDispatchAttemptModel | None] | None:
+    """Apply intent_id conflict / in-progress / replay rules.
+
+    Returns a denial tuple, raises ``IntentIdCrossKeyReplay`` or
+    ``IdempotencyInProgressError``, or returns ``None`` when the prior row
+    is invariant-equivalent to adopting the current prepare (should not
+    normally happen for a different idempotency record).
+    """
+    if prior.request_hash != request_hash:
+        return (
+            PermitValidation(
+                False,
+                INTENT_ID_REUSED_REASON_CODE,
+                permit,
+                {
+                    "prior_attempt_id": prior.attempt_id,
+                    "prior_state": prior.state,
+                    "prior_request_hash": prior.request_hash,
+                    "request_hash": request_hash,
+                },
+            ),
+            None,
+        )
+
+    prior_record = await session.get(
+        IdempotencyRecordModel, prior.idempotency_record_id
+    )
+    if (
+        prior_record is not None
+        and prior_record.response_json
+        and prior.state in DISPATCH_TERMINAL_STATES
+    ):
+        try:
+            decoded = json.loads(prior_record.response_json)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            raise IdempotencyInProgressError("idempotency_in_progress") from None
+        if not isinstance(decoded, dict):
+            raise IdempotencyInProgressError("idempotency_in_progress")
+        raise IntentIdCrossKeyReplay(
+            prior_attempt_id=prior.attempt_id,
+            prior_state=prior.state,
+            request_hash=request_hash,
+            response_json=decoded,
+            status_code=prior_record.status_code,
+            response_reference=prior_record.response_reference,
+        )
+
+    # Same intent still running, or terminal without a storable response yet.
+    raise IdempotencyInProgressError("idempotency_in_progress")
+
 
 # In-memory duplicate guard metrics for observability. Both counters are
 # process-local: they reset on restart and, under several workers, describe
@@ -147,6 +311,22 @@ async def count_duplicate_denial_receipts() -> tuple[int | None, str | None]:
     return count, None
 
 
+def governed_tool_is_read_only(public_tool_id: str) -> bool:
+    """Whether the operator registry declares this tool free of side effects.
+
+    This is the same ``read_only`` flag the unkeyed retry key consults. It is
+    an operator declaration, never the upstream ``readOnlyHint`` (a remote
+    server could set that hint to dodge duplicate enforcement). A tool with
+    no registry record, or with the flag missing or not True, is treated as
+    non-read-only so an unknown or unannotated tool fails safe into enforce
+    when the guard mode is ``auto``.
+    """
+    record = get_service_registry().get_local(public_tool_id)
+    if not record:
+        return False
+    return record.get("read_only") is True
+
+
 async def get_duplicate_guard_metrics() -> dict[str, Any]:
     """Return the effective duplicate guard mode and its metrics.
 
@@ -185,6 +365,8 @@ DISPATCH_TERMINAL_STATES = frozenset(
 )
 DISPATCH_SENT_STATES = frozenset({DISPATCH_LEGACY_DISPATCHED, DISPATCH_CLAIMED})
 DISPATCH_ACTIVE_STATES = frozenset({DISPATCH_PREPARED, *DISPATCH_SENT_STATES})
+# Terminal work cannot dispatch again and only needs a short repair grace.
+DISPATCH_TERMINAL_IDLE_SECONDS = 300
 _MIN_DISPATCH_IDLE_SECONDS = 300
 _DISPATCH_CLEANUP_MARGIN_SECONDS = 30
 # These maxima are a rolling-deployment safety contract. Reconciliation uses
@@ -200,6 +382,22 @@ _DISPATCH_RECONCILIATION_IDLE_SECONDS = max(
 )
 
 
+def snapshot_tool_contract(public_tool_id: str) -> tuple[bool | None, str | None]:
+    """Return the operator-declared contract for ``public_tool_id`` at prepare.
+
+    Unknown tools and undeclared fields yield ``(None, None)``. Never invents
+    ``True`` for ``honors_idempotency_key``.
+    """
+    # Late import: service_registry imports action_permits which can import
+    # dispatch helpers during package init.
+    from app.services.service_registry import get_service_registry
+
+    contract = get_service_registry().get_tool_contract(public_tool_id)
+    if contract is None:
+        return None, None
+    return contract.honors_idempotency_key, contract.status_endpoint
+
+
 async def find_blocking_duplicate(
     session: AsyncSession,
     permit: PermitModel,
@@ -213,7 +411,6 @@ async def find_blocking_duplicate(
     A prepared attempt can still run. An error returned before dispatch cannot
     block an older effectful attempt in the same window.
     """
-    from sqlmodel import col
 
     window = permit.repeat_window_seconds
     if window is None:
@@ -312,9 +509,15 @@ class DispatchAttemptMetrics:
     """Payload-free operator metrics for the remote dispatch state machine."""
 
     state_counts: dict[str, int]
+    unresolved_delivery_count: int
     stale_active: int
     unfinalized_terminal: int
     terminal_idempotency_incomplete: int
+    releasable_budget: int
+    # Only completed replays with a receipt are missing from the other counts.
+    budget_only: int
+    active_idle_seconds: int
+    terminal_idle_seconds: int
 
     @property
     def reconciliation_backlog(self) -> int:
@@ -322,6 +525,7 @@ class DispatchAttemptMetrics:
             self.stale_active
             + self.unfinalized_terminal
             + self.terminal_idempotency_incomplete
+            + self.budget_only
         )
 
 
@@ -499,6 +703,24 @@ def _matching_operation_debit(*, linked_by_entry_id: bool) -> ColumnElement[bool
     )
 
 
+def _dispatch_owns_checkpoint() -> ColumnElement[bool]:
+    """Exclude unsigned pending refunds before applying either sweep's limit.
+
+    Each alternative stands alone so that a NULL response keeps the attempt
+    listed. A signed refund can still need the budget-only sweep (#434).
+    """
+    return or_(
+        cast(Any, IdempotencyRecordModel.response_json).is_(None),
+        cast(Any, IdempotencyRecordModel.response_reference).is_not(None),
+        cast(Any, IdempotencyRecordModel.ledger_entry_id).is_(None),
+        not_(
+            cast(Any, IdempotencyRecordModel.response_json).contains(
+                f'"{UNSIGNED_RECEIPT_KEY}"', autoescape=True
+            )
+        ),
+    )
+
+
 def _releasable_budget_reservation() -> ColumnElement[bool]:
     """Reservations the budget sweep can give back without cutting a live debit.
 
@@ -522,6 +744,17 @@ def _releasable_budget_reservation() -> ColumnElement[bool]:
             cast(Any, McpDispatchAttemptModel.debit_refunded_at).is_not(None),
             not_(holds_unrefunded_debit),
         ),
+    )
+
+
+def _pending_budget_release(cutoff: datetime) -> ColumnElement[bool]:
+    """Use the same eligibility rules for the worker and backlog counters."""
+    return and_(
+        col(McpDispatchAttemptModel.state) == "returned_error",
+        col(McpDispatchAttemptModel.budget_released_at).is_(None),
+        col(McpDispatchAttemptModel.updated_at) < cutoff,
+        _dispatch_owns_checkpoint(),
+        _releasable_budget_reservation(),
     )
 
 
@@ -593,6 +826,7 @@ class McpDispatchAttemptService:
         upstream_origin: str,
         request_hash: str,
         credits_authorized: Decimal,
+        intent_id: str | None = None,
     ) -> None:
         expected = {
             "idempotency_record_id": idempotency_record_id,
@@ -605,6 +839,7 @@ class McpDispatchAttemptService:
             "upstream_origin": upstream_origin,
             "request_hash": request_hash,
             "credits_authorized": credits_authorized,
+            "intent_id": intent_id,
         }
         if any(getattr(attempt, name) != value for name, value in expected.items()):
             raise DispatchAttemptConflictError("dispatch_idempotency_conflict")
@@ -694,6 +929,7 @@ class McpDispatchAttemptService:
                     )
                     return existing
 
+                honors_key, status_endpoint = snapshot_tool_contract(public_tool_id)
                 attempt = McpDispatchAttemptModel(
                     attempt_id=f"dsp-{uuid.uuid4().hex[:16]}",
                     idempotency_record_id=idempotency_record_id,
@@ -707,6 +943,8 @@ class McpDispatchAttemptService:
                     request_hash=request_hash,
                     credits_authorized=credits_authorized,
                     state=DISPATCH_PREPARED,
+                    honors_idempotency_key=honors_key,
+                    status_endpoint=status_endpoint,
                 )
                 session.add(attempt)
                 try:
@@ -816,6 +1054,7 @@ class McpDispatchAttemptService:
         arguments: dict[str, Any] | None = None,
         permit_service: PermitService | None = None,
         verified_intent: VerifiedIntent | None = None,
+        intent_id: str | None = None,
     ) -> tuple[PermitValidation, McpDispatchAttemptModel | None]:
         """Atomically reserve permit budget and establish ``prepared``.
 
@@ -912,6 +1151,7 @@ class McpDispatchAttemptService:
                             upstream_origin=upstream_origin,
                             request_hash=request_hash,
                             credits_authorized=credits_authorized,
+                            intent_id=intent_id,
                         )
                         if not await binding_matches(
                             session, existing, verified_intent
@@ -940,6 +1180,36 @@ class McpDispatchAttemptService:
                         )
                         return replay_access, existing
 
+                    # Opt-in caller intent_id: resolve before new-execution
+                    # budget or call-cap checks so a settled same-hash replay
+                    # still returns the prior receipt after the first call
+                    # exhausted the permit.
+                    if intent_id is not None:
+                        prior_intent = await find_intent_binding(
+                            session,
+                            wallet_id=wallet_id,
+                            permit_id=permit_id,
+                            intent_id=intent_id,
+                        )
+                        if prior_intent is not None:
+                            if (
+                                prior_intent.idempotency_record_id
+                                == idempotency_record_id
+                            ):
+                                # Same key already owns this binding; fall
+                                # through to the prepared-row adopt path above
+                                # on the next prepare of this record.
+                                pass
+                            else:
+                                classified = await classify_intent_binding(
+                                    session,
+                                    prior=prior_intent,
+                                    request_hash=request_hash,
+                                    permit=permit,
+                                )
+                                if classified is not None:
+                                    return classified
+
                     validation = await permits._validate_model_for_action(
                         session=session,
                         model=permit,
@@ -953,10 +1223,18 @@ class McpDispatchAttemptService:
                         return validation, None
 
                     # Cross-key duplicate detection: check for prior attempts with the
-                    # same (permit_id, public_tool_id, request_hash). Filter
-                    # unresolved attempts under the permit lock before reserving.
+                    # same (permit_id, public_tool_id, request_hash) under the permit
+                    # lock. Same-key replay already returned above. The effective
+                    # mode selects unresolved attempts or all relevant attempts.
+                    honors_key, status_endpoint = snapshot_tool_contract(public_tool_id)
                     settings = get_settings()
-                    duplicate_mode = settings.MCP_UPSTREAM_DUPLICATE_GUARD
+                    duplicate_mode = effective_duplicate_guard_mode(
+                        settings.MCP_UPSTREAM_DUPLICATE_GUARD,
+                        honors_key,
+                        read_only=governed_tool_is_read_only(public_tool_id),
+                        overrides_raw=settings.MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES,
+                        tool_name=public_tool_id,
+                    )
                     if (
                         duplicate_mode != DuplicateGuardMode.OFF
                         and not permit.allow_identical_repeats
@@ -975,7 +1253,8 @@ class McpDispatchAttemptService:
                                 f"identical request hash (permit={permit_id}, "
                                 f"tool={public_tool_id}, request_hash={request_hash[:16]}..., "
                                 f"prior_attempt={blocking_prior.attempt_id}, "
-                                f"prior_state={blocking_prior.state})"
+                                f"prior_state={blocking_prior.state}, "
+                                f"effective_mode={duplicate_mode.value})"
                             )
                             if duplicate_mode == DuplicateGuardMode.LOG:
                                 logger.warning(f"{msg} - allowing in observe mode")
@@ -1066,6 +1345,9 @@ class McpDispatchAttemptService:
                         credits_authorized=credits_authorized,
                         state=DISPATCH_PREPARED,
                         call_slot_reserved=call_slot_reserved,
+                        intent_id=intent_id,
+                        honors_idempotency_key=honors_key,
+                        status_endpoint=status_endpoint,
                     )
                     try:
                         check_binding(
@@ -1262,6 +1544,10 @@ class McpDispatchAttemptService:
                             session, attempt.attempt_id, verified_intent
                         )
                 return validation, attempt
+        except IntentIdCrossKeyReplay:
+            raise
+        except IdempotencyInProgressError:
+            raise
         except IntentError as exc:
             # A competing grant won or this grant expired. The entire transaction
             # rolled back, including budget and slot. Reload the persisted permit.
@@ -1276,6 +1562,37 @@ class McpDispatchAttemptService:
             # adopt: not a commit-uncertain case. The router classifies it as
             # retryable and releases the in-progress idempotency record.
             raise
+        except IntegrityError as exc:
+            # Lost a race on the partial unique intent_id index. The insert
+            # (and reservation) rolled back; classify against the winner.
+            # Unrelated constraint failures must surface as persistence errors.
+            if intent_id is None or not _is_intent_id_unique_conflict(exc):
+                raise
+            async with factory() as race_session:
+                prior_intent = await find_intent_binding(
+                    race_session,
+                    wallet_id=wallet_id,
+                    permit_id=permit_id,
+                    intent_id=intent_id,
+                )
+                permit = await race_session.get(PermitModel, permit_id)
+                if prior_intent is None or permit is None:
+                    raise IdempotencyInProgressError(
+                        "idempotency_in_progress"
+                    ) from None
+                if prior_intent.idempotency_record_id == idempotency_record_id:
+                    raise IdempotencyInProgressError(
+                        "idempotency_in_progress"
+                    ) from None
+                classified = await classify_intent_binding(
+                    race_session,
+                    prior=prior_intent,
+                    request_hash=request_hash,
+                    permit=permit,
+                )
+                if classified is not None:
+                    return classified
+                raise IdempotencyInProgressError("idempotency_in_progress") from None
         except Exception as exc:
             # A database driver can report a failed COMMIT after the server
             # durably applied it. Adopt only the exact prepared identity; a
@@ -1369,6 +1686,7 @@ class McpDispatchAttemptService:
                     upstream_origin=upstream_origin,
                     request_hash=request_hash,
                     credits_authorized=credits_authorized,
+                    intent_id=intent_id,
                 )
             except DispatchAttemptError as invariant_exc:
                 raise DispatchPrepareCommitUncertainError(
@@ -2285,29 +2603,7 @@ class McpDispatchAttemptService:
                             ColumnElement[bool],
                             cast(Any, ReceiptModel.receipt_id).is_(None),
                         ),
-                        # A pending refund recorded without a receipt ID
-                        # (RefundReconciliationService.create_pending) is
-                        # owned by sign_unsigned_pending and the operator
-                        # retry, exactly as a signed failed_unrefunded receipt
-                        # is: compensating it here as well could refund money
-                        # that the unsigned item still lists as owed. Only a
-                        # charged record with no receipt reference can be such
-                        # an item, so no other attempt is left out, whatever
-                        # text its stored response contains. Each test stands
-                        # alone so that a NULL response_json keeps the attempt
-                        # listed.
-                        or_(
-                            cast(Any, IdempotencyRecordModel.response_json).is_(None),
-                            cast(Any, IdempotencyRecordModel.response_reference).is_not(
-                                None
-                            ),
-                            cast(Any, IdempotencyRecordModel.ledger_entry_id).is_(None),
-                            not_(
-                                cast(
-                                    Any, IdempotencyRecordModel.response_json
-                                ).contains(f'"{UNSIGNED_RECEIPT_KEY}"', autoescape=True)
-                            ),
-                        ),
+                        _dispatch_owns_checkpoint(),
                     )
                     .order_by(
                         cast(ColumnElement[Any], McpDispatchAttemptModel.updated_at)
@@ -2391,6 +2687,7 @@ class McpDispatchAttemptService:
         *,
         idle_seconds: int = 300,
         limit: int = 100,
+        after: tuple[datetime, str] | None = None,
     ) -> list[McpDispatchAttemptModel]:
         """Return releasable terminal attempts whose reservation is still held.
 
@@ -2424,41 +2721,28 @@ class McpDispatchAttemptService:
         if idle_seconds < 0 or not 1 <= limit <= 500:
             raise DispatchAttemptError("dispatch_reconciliation_query_invalid")
         cutoff = utc_now() - timedelta(seconds=idle_seconds)
-        factory = get_session_factory()
-        async with factory() as session:
-            return list(
-                (
-                    await session.execute(
-                        select(McpDispatchAttemptModel)
-                        .where(
-                            cast(
-                                ColumnElement[bool],
-                                McpDispatchAttemptModel.state == "returned_error",
-                            ),
-                            cast(
-                                ColumnElement[bool],
-                                cast(
-                                    Any, McpDispatchAttemptModel.budget_released_at
-                                ).is_(None),
-                            ),
-                            cast(
-                                ColumnElement[bool],
-                                McpDispatchAttemptModel.updated_at < cutoff,
-                            ),
-                            _releasable_budget_reservation(),
-                        )
-                        .order_by(
-                            cast(
-                                ColumnElement[Any],
-                                McpDispatchAttemptModel.updated_at,
-                            )
-                        )
-                        .limit(limit)
-                    )
-                )
-                .scalars()
-                .all()
+        updated = col(McpDispatchAttemptModel.updated_at)
+        attempt_id = col(McpDispatchAttemptModel.attempt_id)
+        query = (
+            select(McpDispatchAttemptModel)
+            .join(
+                IdempotencyRecordModel,
+                col(IdempotencyRecordModel.record_id)
+                == col(McpDispatchAttemptModel.idempotency_record_id),
             )
+            .where(_pending_budget_release(cutoff))
+        )
+        if after is not None:
+            timestamp, key = after
+            query = query.where(
+                updated >= timestamp,
+                or_(updated > timestamp, and_(updated == timestamp, attempt_id > key)),
+            )
+        async with get_session_factory()() as session:
+            rows = await session.execute(
+                query.order_by(updated, attempt_id).limit(limit)
+            )
+            return list(rows.scalars())
 
     async def summarize(
         self,
@@ -2472,18 +2756,12 @@ class McpDispatchAttemptService:
         )
         if idle_seconds < 0 or terminal_idle < 0:
             raise DispatchAttemptError("dispatch_reconciliation_query_invalid")
-        active_cutoff = utc_now() - timedelta(seconds=idle_seconds)
-        terminal_cutoff = utc_now() - timedelta(seconds=terminal_idle)
+        now = utc_now()
+        active_cutoff = now - timedelta(seconds=idle_seconds)
+        terminal_cutoff = now - timedelta(seconds=terminal_idle)
         factory = get_session_factory()
         async with factory() as session:
-            state_rows = (
-                await session.execute(
-                    select(
-                        cast(Any, McpDispatchAttemptModel.state),
-                        func.count(),
-                    ).group_by(cast(Any, McpDispatchAttemptModel.state))
-                )
-            ).all()
+            state_rows = (await outcome_counts(session, dispatch_state_counts)).all()
             stale_active = await session.scalar(
                 select(func.count())
                 .select_from(McpDispatchAttemptModel)
@@ -2500,73 +2778,58 @@ class McpDispatchAttemptService:
                     ),
                 )
             )
-            unfinalized_terminal = await session.scalar(
-                select(func.count())
-                .select_from(McpDispatchAttemptModel)
-                .outerjoin(
-                    ReceiptModel,
-                    cast(
-                        ColumnElement[bool],
-                        ReceiptModel.dispatch_attempt_id
-                        == McpDispatchAttemptModel.attempt_id,
-                    ),
-                )
-                .where(
-                    cast(
-                        ColumnElement[bool],
-                        cast(Any, McpDispatchAttemptModel.state).in_(
+            # PostgreSQL READ COMMITTED takes a new snapshot per statement.
+            # A receipt and replay can complete while the budget stays held.
+            # Read all terminal categories together so that transition cannot
+            # count one attempt both as unfinalized and as budget-only.
+            has_receipt = col(ReceiptModel.receipt_id).is_not(None)
+            has_record = col(IdempotencyRecordModel.record_id).is_not(None)
+            has_response = col(IdempotencyRecordModel.response_json).is_not(None)
+            pending = and_(has_record, _pending_budget_release(terminal_cutoff))
+            (
+                unfinalized_terminal,
+                terminal_idempotency_incomplete,
+                releasable,
+                budget_only,
+            ) = (
+                await session.execute(
+                    select(
+                        func.count().filter(not_(has_receipt)),
+                        func.count().filter(
+                            has_receipt, has_record, not_(has_response)
+                        ),
+                        func.count().filter(pending),
+                        func.count().filter(has_receipt, has_response, pending),
+                    )
+                    .select_from(McpDispatchAttemptModel)
+                    .outerjoin(
+                        IdempotencyRecordModel,
+                        col(IdempotencyRecordModel.record_id)
+                        == col(McpDispatchAttemptModel.idempotency_record_id),
+                    )
+                    .outerjoin(
+                        ReceiptModel,
+                        col(ReceiptModel.dispatch_attempt_id)
+                        == col(McpDispatchAttemptModel.attempt_id),
+                    )
+                    .where(
+                        col(McpDispatchAttemptModel.state).in_(
                             DISPATCH_TERMINAL_STATES
                         ),
-                    ),
-                    cast(
-                        ColumnElement[bool],
-                        McpDispatchAttemptModel.updated_at < terminal_cutoff,
-                    ),
-                    cast(
-                        ColumnElement[bool],
-                        cast(Any, ReceiptModel.receipt_id).is_(None),
-                    ),
+                        col(McpDispatchAttemptModel.updated_at) < terminal_cutoff,
+                    )
                 )
-            )
-            terminal_idempotency_incomplete = await session.scalar(
-                select(func.count())
-                .select_from(McpDispatchAttemptModel)
-                .join(
-                    IdempotencyRecordModel,
-                    cast(
-                        ColumnElement[bool],
-                        IdempotencyRecordModel.record_id
-                        == McpDispatchAttemptModel.idempotency_record_id,
-                    ),
-                )
-                .join(
-                    ReceiptModel,
-                    cast(
-                        ColumnElement[bool],
-                        ReceiptModel.dispatch_attempt_id
-                        == McpDispatchAttemptModel.attempt_id,
-                    ),
-                )
-                .where(
-                    cast(
-                        ColumnElement[bool],
-                        cast(Any, McpDispatchAttemptModel.state).in_(
-                            DISPATCH_TERMINAL_STATES
-                        ),
-                    ),
-                    cast(
-                        ColumnElement[bool],
-                        McpDispatchAttemptModel.updated_at < terminal_cutoff,
-                    ),
-                    cast(
-                        ColumnElement[bool],
-                        cast(Any, IdempotencyRecordModel.response_json).is_(None),
-                    ),
-                )
-            )
+            ).one()
         return DispatchAttemptMetrics(
-            state_counts={str(state): int(count) for state, count in state_rows},
+            state_counts={str(state): int(count) for state, count, _ in state_rows},
+            unresolved_delivery_count=sum(
+                unresolved for _, _, unresolved in state_rows
+            ),
+            active_idle_seconds=idle_seconds,
+            terminal_idle_seconds=terminal_idle,
             stale_active=int(stale_active or 0),
+            releasable_budget=int(releasable),
+            budget_only=int(budget_only),
             unfinalized_terminal=int(unfinalized_terminal or 0),
             terminal_idempotency_incomplete=int(terminal_idempotency_incomplete or 0),
         )

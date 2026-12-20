@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { checkIssuance } from "./demo-key-test-cases.mjs";
@@ -18,7 +18,10 @@ function makePage(fetchResponse, options = {}) {
     "demo-key-fallback",
     "demo-copy-help",
     "get-demo-key",
+    "reveal-demo-key",
     "copy-demo-key",
+    "reveal-demo-wallet",
+    "copy-demo-wallet",
     "demo-key-status",
     "demo-key-result",
     "demo-api-key",
@@ -32,7 +35,10 @@ function makePage(fetchResponse, options = {}) {
   const elements = new Map(ids.map((id) => [id, {
     disabled: id === "copy-demo-commands",
     hidden: true,
+    type: id === "demo-api-key" || id === "demo-wallet-id" ? "password" : "",
     focus() { this.focused = true; },
+    select() { this.selected = true; },
+    setAttribute(name, value) { this[name] = value; },
     textContent: id === "demo-commands" ? commandTemplate : "",
     value: "",
     listeners: {},
@@ -43,8 +49,12 @@ function makePage(fetchResponse, options = {}) {
   const copies = [];
   const session = new Map(Object.entries(options.session || {}));
   const forbidden = () => { throw new Error("key must not be persisted or logged"); };
+  const visibility = [];
   const document = {
     referrer: options.referrer || "",
+    addEventListener(name, listener) {
+      if (name === "visibilitychange") visibility.push(listener);
+    },
     getElementById(id) { return elements.get(id); },
     set cookie(_) { forbidden(); },
   };
@@ -80,6 +90,10 @@ function makePage(fetchResponse, options = {}) {
     requests,
     copies,
     session,
+    hide() {
+      document.hidden = true;
+      for (const listener of visibility) listener();
+    },
     async click(id) {
       const element = elements.get(id);
       if (!element.disabled) await element.listeners.click();
@@ -91,7 +105,7 @@ checkIssuance(makePage, {
   trigger: "get-demo-key", status: "demo-key-status", result: "demo-key-result",
 });
 
-test("issuance uses an empty credential-free POST and renders one key as text", async () => {
+test("issuance uses an empty credential-free POST and keeps credentials out of the command block", async () => {
   const key = "demo_<img src=x onerror=alert(1)>";
   const page = makePage(async () => ({
     status: 201,
@@ -114,7 +128,7 @@ test("issuance uses an empty credential-free POST and renders one key as text", 
   assert.equal(page.elements.get("get-demo-key").disabled, true);
   assert.equal(page.elements.get("demo-key-result").hidden, false);
   assert.equal(page.elements.get("demo-api-key").value, key);
-  assert.equal(page.elements.get("demo-wallet-id").textContent, "wallet_demo_1");
+  assert.equal(page.elements.get("demo-wallet-id").value, "wallet_demo_1");
   assert.equal(page.elements.get("demo-budget-credits").textContent, "25");
   assert.equal(page.elements.get("demo-commands").textContent, commandTemplate);
   await page.click("copy-demo-commands");
@@ -128,6 +142,84 @@ test("issuance uses an empty credential-free POST and renders one key as text", 
   assert.equal(page.requests.length, 1);
   assert.equal(page.session.size, 0);
   assert.equal([...page.session.values()].some((value) => value.includes(key)), false);
+});
+
+test("reveal is per credential and switching tabs or copying masks credentials again", async () => {
+  const key = randomUUID(), wallet = randomUUID();
+  const page = makePage(() => ({
+    status: 201,
+    async json() { return { api_key: key, wallet_id: wallet, budget_credits: 1 }; },
+  }));
+  await page.click("get-demo-key");
+  const api = page.elements.get("demo-api-key");
+  const id = page.elements.get("demo-wallet-id");
+  assert.match(pageHtml, /id="demo-api-key" type="password" readonly/);
+  assert.match(pageHtml, /id="demo-wallet-id" type="password" readonly/);
+  await page.click("copy-demo-key");
+  assert.equal(api.type, "password");
+  await page.click("reveal-demo-wallet");
+  assert.equal(id.type, "text");
+  assert.equal(api.type, "password");
+  await page.click("copy-demo-wallet");
+  assert.equal(id.type, "password");
+  assert.deepEqual(page.copies, [key, wallet]);
+  await page.click("reveal-demo-key");
+  await page.click("reveal-demo-wallet");
+  page.hide();
+  assert.equal(api.type, "password");
+  assert.equal(id.type, "password");
+  assert.equal(page.elements.get("reveal-demo-key")["aria-label"], "Reveal API key");
+  assert.equal(page.elements.get("reveal-demo-wallet")["aria-label"], "Reveal wallet ID");
+  assert.equal(page.requests.length, 1);
+});
+
+test("blocked clipboard never reveals the masked credential without an explicit click", async () => {
+  const page = makePage(() => ({
+    status: 201,
+    async json() { return { api_key: randomUUID(), wallet_id: randomUUID(), budget_credits: 1 }; },
+  }), { copyFails: true });
+  await page.click("get-demo-key");
+  const input = page.elements.get("demo-api-key");
+  await page.click("copy-demo-key");
+  assert.equal(input.type, "password");
+  assert.equal(page.elements.get("reveal-demo-key").focused, true);
+  assert.match(page.elements.get("demo-key-status").textContent, /Reveal your API key/);
+  await page.click("reveal-demo-key");
+  assert.equal(input.type, "text");
+  await page.click("copy-demo-key");
+  assert.equal(input.selected, true);
+  assert.equal(input.focused, true);
+  assert.deepEqual(page.copies, []);
+});
+
+test("scoped echo commands bind the same public tool in the permit, invocation and receipt checks", async () => {
+  const alias = "finance." + createHash("sha256").update("partner.echo").digest("hex");
+  for (const [allowed, name] of [
+    [["partner.echo"], "partner.echo"], [[alias], alias], [null, "partner.echo"],
+    [[], null], [[alias + "$(id)"], null], [[alias, "other"], null], ["partner.echo", null],
+  ]) {
+    const key = randomUUID(), wallet = randomUUID();
+    const page = makePage(async () => ({
+      status: 201,
+      async json() {
+        return { api_key: key, wallet_id: wallet, budget_credits: 1, allowed_tools: allowed,
+          base_url: "https://untrusted.invalid", demo_tool: "$(id)" };
+      },
+    }));
+    await page.click("get-demo-key");
+    const displayed = page.elements.get("demo-commands").textContent;
+    assert(!displayed.includes(key) && !displayed.includes(wallet));
+    assert(!displayed.includes("untrusted.invalid") && !displayed.includes("$(id)"));
+    assert.equal(page.elements.get("copy-demo-commands").disabled, !name);
+    await page.click("copy-demo-commands");
+    if (!name) {
+      assert.deepEqual(page.copies, []);
+      assert.match(page.elements.get("demo-commands-status").textContent, /cannot run/);
+      continue;
+    }
+    assert.equal(displayed, commandTemplate.replaceAll("partner.echo", name));
+    assert.equal(page.copies[0], displayed.replace("YOUR_DEMO_KEY", key).replace("YOUR_WALLET_ID", wallet));
+  }
 });
 
 test("dollar sequences in response values remain literal in commands", async () => {
@@ -293,6 +385,7 @@ test("utm-capture.js and demo-key.js share one classic-script global", () => {
     AbortController, setTimeout, clearTimeout,
     document: {
       referrer: "https://news.example/item",
+      addEventListener() {},
       getElementById(id) {
         return {
           disabled: false,

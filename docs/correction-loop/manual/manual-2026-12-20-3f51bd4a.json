@@ -1,0 +1,16 @@
+{
+  "agent": "codex",
+  "correction": "Gate animation and hover on both the system preference and the saved site setting. Test the computed offsets in Chromium.",
+  "date": "2026-12-20",
+  "id": "manual-2026-12-20-3f51bd4a",
+  "path": "site/experience.css",
+  "pattern": null,
+  "pr": 605,
+  "repo": "agentmiddleware/agent-middleware",
+  "resolved": false,
+  "reviewer": "coderabbitai",
+  "severity": "blocking",
+  "source": "manual",
+  "url": "https://github.com/agentmiddleware/agent-middleware/pull/605",
+  "wrong": "Hover still moved the gateway layers when visitors chose reduced motion in the site settings."
+}

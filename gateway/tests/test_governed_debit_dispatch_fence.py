@@ -366,7 +366,11 @@ async def test_upstream_health_uses_global_reconciliation_window(
             return_value=SimpleNamespace(
                 state_counts={},
                 unresolved_delivery_count=0,
+                active_idle_seconds=11_430,
+                terminal_idle_seconds=300,
                 stale_active=0,
+                releasable_budget=0,
+                budget_only=0,
                 unfinalized_terminal=0,
                 terminal_idempotency_incomplete=0,
                 reconciliation_backlog=0,
@@ -393,5 +397,7 @@ async def test_upstream_health_uses_global_reconciliation_window(
         call_timeout_seconds=100.0,
     )
     assert result["status"] == "up"
-    dispatch.summarize.assert_awaited_once_with(idle_seconds=expected)
+    dispatch.summarize.assert_awaited_once_with(
+        idle_seconds=expected, terminal_idle_seconds=300
+    )
     assert expected > 300

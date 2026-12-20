@@ -36,7 +36,11 @@ class GrokProvider:
         if not self._base_url or not self._api_key or not self._model:
             return ProviderResult("permanent", "", Decimal("0"), error_code="provider_error")
         messages = [{"role": "user", "content": task.input_text}]
-        messages.extend({"role": turn.role, "content": turn.content} for turn in turns)
+        # The hub owns the only assistant role. Worker text remains user input.
+        messages.extend(
+            {"role": "assistant" if turn.role == "coordinator" else "user", "content": turn.content}
+            for turn in turns
+        )
         try:
             async with httpx.AsyncClient(
                 base_url=self._base_url,
@@ -54,6 +58,8 @@ class GrokProvider:
             return ProviderResult("timeout", "", Decimal("0"), error_code="provider_timeout")
         except httpx.HTTPError:
             return ProviderResult("uncertain", "", Decimal("0"), error_code="provider_error")
+        if response.status_code == 429:
+            return ProviderResult("transient", "", Decimal("0"), error_code="rate_limited")
         if response.status_code == 504:
             return ProviderResult("timeout", "", Decimal("0"), error_code="provider_timeout")
         if response.status_code >= 500:

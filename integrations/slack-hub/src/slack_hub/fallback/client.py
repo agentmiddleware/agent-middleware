@@ -11,6 +11,8 @@ import asyncio
 import json
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
+from math import isfinite
 from typing import Any
 
 import httpx
@@ -86,26 +88,39 @@ class FallbackDispatchClient:
                 except (httpx.TransportError, httpx.TimeoutException):
                     if attempt == _MAX_ATTEMPTS:
                         raise
-                    await self.sleep(_delay(attempt, None))
+                    await self.sleep(_backoff(attempt))
                     continue
                 last = response
                 if response.status_code not in _RETRY_STATUSES:
                     return response
                 if attempt == _MAX_ATTEMPTS:
                     return response
-                await self.sleep(_delay(attempt, response.headers.get("Retry-After")))
+                delay = _delay(attempt, response.headers.get("Retry-After"), self.clock.now())
+                if delay is None:
+                    # Returning the rejection respects a partner's long wait without
+                    # tying up this dispatcher or sending another request too soon.
+                    return response
+                await self.sleep(delay)
         assert last is not None
         return last
 
 
-def _delay(attempt: int, retry_after: str | None) -> float:
-    if retry_after:
+def _delay(attempt: int, retry_after: str | None, now: datetime) -> float | None:
+    if not retry_after:
+        return _backoff(attempt)
+    try:
+        seconds = float(retry_after)
+    except ValueError:
         try:
-            parsed = float(retry_after)
-        except ValueError:
-            parsed = _backoff(attempt)
-        return parsed
-    return _backoff(attempt)
+            stamp = parsedate_to_datetime(retry_after)
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=UTC)
+            seconds = (stamp - now).total_seconds()
+        except (ValueError, TypeError, OverflowError):
+            return _backoff(attempt)
+    if not isfinite(seconds) or seconds < 0:
+        return _backoff(attempt)
+    return seconds if seconds <= _CAP_DELAY else None
 
 
 def _backoff(attempt: int) -> float:

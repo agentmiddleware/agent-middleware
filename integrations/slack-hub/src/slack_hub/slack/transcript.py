@@ -6,6 +6,24 @@ from typing import Protocol
 
 import httpx
 
+# Slack documents internal and fatal errors as possibly partially successful.
+# Allow a retry only when Slack explicitly refused the request before posting.
+_REJECTED = frozenset(
+    {
+        "channel_not_found",
+        "invalid_auth",
+        "invalid_blocks",
+        "is_archived",
+        "missing_scope",
+        "msg_too_long",
+        "no_text",
+        "not_authed",
+        "not_in_channel",
+        "restricted_action",
+        "token_revoked",
+    }
+)
+
 
 class SlackPostRejected(RuntimeError):
     """The adapter knows this attempt did not post a message."""
@@ -34,7 +52,7 @@ class FakeSlackTranscript:
 
 
 class HttpSlackTranscript:
-    """Posts through Slack's Web API. Not used by the fixture tests."""
+    """Posts through Slack's Web API. Tests inject a mock transport."""
 
     def __init__(
         self,
@@ -66,9 +84,13 @@ class HttpSlackTranscript:
             raise SlackPostRejected("rate limited")
         response.raise_for_status()
         body = response.json()
-        if isinstance(body, dict) and body.get("ok") is False:
-            raise SlackPostRejected("Slack rejected the post")
-        ts = body.get("ts") if isinstance(body, dict) else None
+        if not isinstance(body, dict) or body.get("ok") is not True:
+            if isinstance(body, dict) and body.get("ok") is False:
+                error = body.get("error")
+                if isinstance(error, str) and error in _REJECTED:
+                    raise SlackPostRejected("Slack rejected the post")
+            raise RuntimeError("Slack post outcome unknown")
+        ts = body.get("ts")
         if not isinstance(ts, str) or not ts:
             raise RuntimeError("slack transcript response did not include ts")
         return ts

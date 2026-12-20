@@ -15,7 +15,14 @@ from urllib.error import HTTPError, URLError
 import uptime_probe as probe
 
 HEALTH = b'{"status":"healthy"}'
-DEPENDENCIES = b'{"status":"healthy","runtime_degradation":{"degraded":false}}'
+PRIMARY = {"status": "up", "enabled": True, "upstream_tool_count": 2}
+DEPENDENCIES = json.dumps(
+    {
+        "status": "healthy",
+        "runtime_degradation": {"degraded": False},
+        "dependencies": {"upstream_mcp": PRIMARY},
+    }
+).encode()
 
 
 READY = json.dumps(
@@ -64,6 +71,65 @@ class ProbeTest(unittest.TestCase):
                     ),
                     "ok",
                 )
+
+    def test_hosted_upstream_required(self):
+        def check(dependencies):
+            data = json.loads(DEPENDENCIES)
+            data["dependencies"] = dependencies
+            body = json.dumps(data).encode()
+            return probe.check(
+                Mock(return_value=response(body)), "/health/dependencies"
+            )
+
+        for invalid in (None, [], {}, {"upstream_mcp": None}, {"upstream_mcp": []}):
+            with self.subTest(dependencies=invalid):
+                self.assertEqual(check(invalid), "primary_upstream_unavailable")
+        for field, values in (
+            ("enabled", (False, 1, "true")),
+            ("status", ("down", "not_configured")),
+            ("upstream_tool_count", (True, "2", 0, -1, 0.5, 2**53)),
+        ):
+            for value in (*values, None):
+                with self.subTest(field=field, value=value):
+                    primary = PRIMARY.copy()
+                    if value is None:
+                        del primary[field]
+                    else:
+                        primary[field] = value
+                    self.assertEqual(
+                        check({"upstream_mcp": primary}), "primary_upstream_unavailable"
+                    )
+
+        self.assertEqual(check({"upstream_mcp": PRIMARY}), "ok")
+        for echo in (None, [], {}, {"status": "missing"}, {"status": "registered"}):
+            with self.subTest(echo=echo):
+                primary = {**PRIMARY, "demo_echo": echo}
+                expected = (
+                    "ok"
+                    if echo == {"status": "registered"}
+                    else "demo_echo_unavailable"
+                )
+                self.assertEqual(check({"upstream_mcp": primary}), expected)
+
+    @patch.object(probe.time, "sleep")
+    def test_disabled_upstream_retries_only_affected_host(self, sleep):
+        url = f"https://{probe.HOSTS[1]}/health/dependencies"
+
+        def fetch(target, timeout):
+            if target == url:
+                return response(DEPENDENCIES.replace(b"true", b"false"))
+            if target.endswith("/ready"):
+                return response(READY)
+            return response(
+                DEPENDENCIES if target.endswith("/dependencies") else HEALTH
+            )
+
+        with redirect_stdout(io.StringIO()) as log:
+            self.assertEqual(probe.probe(fetch), 1)
+        sleep.assert_called_once_with(20)
+        events = [json.loads(line) for line in log.getvalue().splitlines()]
+        self.assertEqual([e["url"] for e in events if e["attempt"] == 2], [url])
+        self.assertEqual(events[-1]["result"], "primary_upstream_unavailable")
 
     def test_readiness_contract(self):
         def check(body):
@@ -265,3 +331,176 @@ class SiteProbeTest(unittest.TestCase):
         self.assertEqual(events[-1]["url"], events[0]["url"])
         self.assertEqual(events[-1]["result"], "ok")
         self.assertEqual(events[-1]["attempt"], 2)
+
+
+class ObserverTest(unittest.TestCase):
+    now = 300000
+    first, second = probe.HOSTS
+
+    def setUp(self):
+        self.folder = TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.state = Path(self.folder.name) / "transitions"
+
+    def observe(self, lines, when=None, expected=0):
+        with redirect_stdout(io.StringIO()) as log:
+            status = probe.observe(lines, self.state, when or self.now)
+        self.assertEqual(status, expected)
+        return [json.loads(line) for line in log.getvalue().splitlines()]
+
+    def record(self, stamp, hosts=None, **changes):
+        data = {
+            "event": "complete",
+            "time": stamp,
+            "hosts": hosts if hosts is not None else dict.fromkeys(probe.HOSTS, 0),
+            "source": "timer",
+            "paths": list(probe.PATHS),
+        }
+        return json.dumps({**data, **changes})
+
+    def test_rolling_coverage_out_of_order_retries_and_ties(self):
+        records = [self.record(self.now - 300 * i) for i in range(1, 289)]
+        records.append(self.record(self.now - 1, {self.first: 1}))
+        records.append(self.record(self.now - 1, {self.first: 0}))
+        records.append(self.record(self.now - 300 * 289, {self.second: 1}))
+        result = self.observe(records, expected=1)
+        alert, first, second = result
+        self.assertEqual((alert["host"], alert["reason"]), (self.first, "failed"))
+        self.assertEqual((first["failed"], second["failed"]), (1, 0))
+        for row in first, second:
+            self.assertEqual(row["event"], "coverage")
+            self.assertEqual((row["observed"], row["missing"]), (288, 0))
+            self.assertEqual((row["start"], row["end"]), (self.now - 86400, self.now))
+        self.assertEqual(len(self.observe(reversed(records), expected=1)), 2)
+        records.append(self.record(self.now, {self.first: 0}))
+        recovery, first, second = self.observe(records)
+        self.assertEqual(
+            (recovery["event"], recovery["previous"]), ("recovery", "failed")
+        )
+        self.assertEqual((first["failed"], first["status"]), (1, "healthy"))
+
+    def test_alerts_independent_of_other_host_and_historical_gaps(self):
+        records = [self.record(self.now - probe.MAX_AGE)]
+        self.observe(records)
+        records.append(self.record(self.now, {self.first: 0}))
+        first, alert, second = self.observe(records, self.now + 1, expected=2)
+        self.assertEqual((alert["host"], alert["reason"]), (self.second, "missing"))
+        self.assertEqual((first["observed"], second["observed"]), (1, 1))
+        records.append(self.record(self.now + 2))
+        first, recovery, second = self.observe(records, self.now + 2)
+        self.assertEqual(
+            (recovery["host"], recovery["previous"]), (self.second, "missing")
+        )
+        self.assertEqual((first["missing"], second["missing"]), (287, 287))
+
+    def test_invalid_and_unverified_events_do_not_fill_slots(self):
+        stamp = self.now - 1
+        records = [
+            self.record(stamp, source="manual"),
+            self.record(stamp, source="unconfirmed"),
+            self.record(stamp, paths=list(probe.PATHS[:2])),
+            self.record(stamp, paths=list(probe.SITE_PAGES)),
+            self.record(stamp, {self.first: False, self.second: 2}),
+            self.record(self.now + 1),
+            self.record(stamp, event="probe"),
+            self.record(stamp)[:-1] + ', "other": NaN}',
+            self.record(stamp)[:-1] + ', "time": 299999}',
+            "incomplete",
+            "null",
+        ]
+        rows = self.observe(records, expected=2)
+        self.assertEqual(
+            [r["missing"] for r in rows if r["event"] == "coverage"], [288, 288]
+        )
+        self.assertEqual(
+            [r["reason"] for r in rows if r["event"] == "alert"], ["missing"] * 2
+        )
+
+    def test_invalid_state_is_preserved_and_unwritable_state_reports_error(self):
+        for data in (
+            "{",
+            "null",
+            '{"other": "healthy"}',
+            json.dumps({host: [] for host in probe.HOSTS}),
+        ):
+            self.state.write_text(data)
+            result = self.observe([], expected=2)
+            self.assertEqual(result[0]["event"], "observer_state_unreadable")
+            self.assertEqual(self.state.read_text(), data)
+        self.state = self.state / "invalid"
+        result = self.observe([self.record(self.now)], expected=2)
+        self.assertEqual(result[-1]["event"], "observer_state_unwritable")
+
+    @patch.object(probe.time, "sleep")
+    @patch.object(probe, "build_opener")
+    def test_timer_keeps_readiness_failure_separate_and_retries_only_failures(
+        self, opener, sleep
+    ):
+        opener.return_value.open.side_effect = [
+            response(HEALTH),
+            response(DEPENDENCIES),
+            response(HEALTH),
+            TimeoutError,
+            response(DEPENDENCIES),
+            response(READY),
+            response(HEALTH),
+            response(HEALTH),
+        ]
+        args = ["--timer", "--heartbeat", str(self.state.parent / "last")]
+        with (
+            patch.dict("os.environ", {"TRIGGER_UNIT": "amw-uptime.timer"}),
+            redirect_stdout(io.StringIO()) as log,
+        ):
+            self.assertEqual(probe.main(args), 1)
+        sleep.assert_called_once_with(20)
+        events = [json.loads(line) for line in log.getvalue().splitlines()]
+        self.assertEqual(
+            [e["url"] for e in events if e.get("attempt") == 2],
+            [f"https://{self.first}/health/ready", f"https://{self.second}/health"],
+        )
+        self.assertEqual(events[-1]["hosts"], {self.first: 1, self.second: 0})
+        self.assertEqual(events[-1]["source"], "timer")
+        self.assertEqual(events[-1]["paths"], list(probe.PATHS))
+        with (
+            patch.object(probe.sys, "stdin", io.StringIO(log.getvalue())),
+            redirect_stdout(io.StringIO()) as report,
+        ):
+            self.assertEqual(probe.main(["--observe", str(self.state)]), 1)
+        self.assertEqual(
+            json.loads(report.getvalue().splitlines()[0])["host"], self.first
+        )
+
+    @patch.object(probe, "build_opener")
+    def test_manual_entries_do_not_mark_scheduled_coverage(self, opener):
+        for command, trigger in (
+            ([], "amw-uptime.timer"),
+            (["--timer"], ""),
+            (["--timer"], "other.timer"),
+        ):
+            args = [*command, "--heartbeat", str(self.state.parent / "last")]
+            opener.return_value.open.side_effect = [
+                response(x) for x in (HEALTH, DEPENDENCIES, READY) * 2
+            ]
+            with (
+                patch.dict("os.environ", {"TRIGGER_UNIT": trigger}),
+                redirect_stdout(io.StringIO()) as log,
+            ):
+                self.assertEqual(probe.main(args), 0)
+            self.assertNotEqual(
+                json.loads(log.getvalue().splitlines()[-1])["source"], "timer"
+            )
+            self.observe(log.getvalue().splitlines(), expected=2)
+
+    @patch.object(probe, "build_opener")
+    def test_observer_modes_never_contact_hosts(self, opener):
+        for args in (
+            ["--timer"],
+            ["--site", "--timer", "--heartbeat", "unused"],
+            ["--site", "--observe", "unused"],
+            ["--timer", "--observe", "unused"],
+        ):
+            with patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+                probe.main(args)
+        with patch("sys.stdin", io.StringIO("")), redirect_stdout(io.StringIO()):
+            self.assertEqual(probe.main(["--observe", str(self.state)]), 2)
+        opener.assert_not_called()

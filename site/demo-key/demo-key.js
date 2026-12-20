@@ -12,6 +12,12 @@
   const copyCommands = byId("copy-demo-commands");
   const copyStatus = byId("demo-commands-status");
 
+  // Multi-tool gateways expose <namespace>.<sha256(upstream tool name)>.
+  // Only substitute this known echo route. Never put an API-provided tool
+  // name or host into a shell command.
+  const echoAlias = "finance.e89d6b4a4f741ee8774ad05cddea15bbc9b730aac58cff0a161955d0b14faa01";
+  const template = commands.textContent;
+
   issueButton.addEventListener("click", async () => {
     issueButton.disabled = true;
     status.textContent = "Requesting a demo key…";
@@ -26,7 +32,16 @@
     keyInput.value = data.api_key;
     walletId.textContent = data.wallet_id;
     budgetCredits.textContent = String(data.budget_credits);
-    copyCommands.disabled = false;
+    const tools = data.allowed_tools;
+    const direct = tools == null || (Array.isArray(tools) && tools.includes("partner.echo"));
+    const aliased = !direct && Array.isArray(tools) && tools.length === 1 && tools[0] === echoAlias;
+    commands.textContent = aliased ? template.replaceAll("partner.echo", echoAlias) : template;
+    copyCommands.disabled = !(direct || aliased);
+    if (copyCommands.disabled) {
+      copyStatus.textContent = "This key does not include the echo tool. The example commands cannot run with it.";
+    } else if (aliased) {
+      copyStatus.textContent = "These commands use the gateway’s registered name for partner.echo.";
+    }
     result.hidden = false;
     status.textContent = "Demo key ready. Copy and store it now.";
   });
@@ -44,6 +59,7 @@
   });
 
   copyCommands.addEventListener("click", async () => {
+    if (copyCommands.disabled) return;
     try {
       const text = demoClient.fillCommands(commands.textContent, keyInput.value, walletId.textContent);
       await navigator.clipboard.writeText(text);

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { checkIssuance } from "./demo-key-test-cases.mjs";
@@ -128,6 +128,36 @@ test("issuance uses an empty credential-free POST and renders one key as text", 
   assert.equal(page.requests.length, 1);
   assert.equal(page.session.size, 0);
   assert.equal([...page.session.values()].some((value) => value.includes(key)), false);
+});
+
+test("scoped echo commands bind the same public tool in the permit, invocation and receipt checks", async () => {
+  const alias = "finance." + createHash("sha256").update("partner.echo").digest("hex");
+  for (const [allowed, name] of [
+    [["partner.echo"], "partner.echo"], [[alias], alias], [null, "partner.echo"],
+    [[], null], [[alias + "$(id)"], null], [[alias, "other"], null], ["partner.echo", null],
+  ]) {
+    const key = randomUUID(), wallet = randomUUID();
+    const page = makePage(async () => ({
+      status: 201,
+      async json() {
+        return { api_key: key, wallet_id: wallet, budget_credits: 1, allowed_tools: allowed,
+          base_url: "https://untrusted.invalid", demo_tool: "$(id)" };
+      },
+    }));
+    await page.click("get-demo-key");
+    const displayed = page.elements.get("demo-commands").textContent;
+    assert(!displayed.includes(key) && !displayed.includes(wallet));
+    assert(!displayed.includes("untrusted.invalid") && !displayed.includes("$(id)"));
+    assert.equal(page.elements.get("copy-demo-commands").disabled, !name);
+    await page.click("copy-demo-commands");
+    if (!name) {
+      assert.deepEqual(page.copies, []);
+      assert.match(page.elements.get("demo-commands-status").textContent, /cannot run/);
+      continue;
+    }
+    assert.equal(displayed, commandTemplate.replaceAll("partner.echo", name));
+    assert.equal(page.copies[0], displayed.replace("YOUR_DEMO_KEY", key).replace("YOUR_WALLET_ID", wallet));
+  }
 });
 
 test("dollar sequences in response values remain literal in commands", async () => {

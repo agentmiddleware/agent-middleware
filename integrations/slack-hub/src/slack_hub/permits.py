@@ -3,7 +3,7 @@
 The gateway evaluates permits. This module only asks ``AgentMiddlewareClient``
 to create one permit per task when the task is queued. The SDK class is
 ``amw.AgentMiddlewareClient`` (there is no ``AsyncClient`` alias).
-Tests use :class:`FakePermitClient`, which builds a ``Permit`` via ``from_dict``.
+The test adapter and gateway-issued permit fixture stay outside this package.
 """
 
 from __future__ import annotations
@@ -25,38 +25,6 @@ class NullPermitClient:
     async def create_for_task(self, task: Task) -> str | None:
         del task
         return None
-
-
-class FakePermitClient:
-    """Deterministic permit client for fixtures. No network."""
-
-    def __init__(self) -> None:
-        self.created: list[str] = []
-
-    async def create_for_task(self, task: Task) -> str | None:
-        from amw import Permit
-
-        permit = Permit.from_dict(
-            {
-                "permit_id": f"perm_{task.task_id}",
-                "issuer_wallet_id": "wal_hub_issuer",
-                "subject_wallet_id": "wal_hub_subject",
-                "subject_key_id": None,
-                "scopes": ["slack-hub:dispatch"],
-                "allowed_tools": [task.assigned_bot_id],
-                "max_credits": format(task.budget_credits, "f"),
-                "spent_credits": "0",
-                "expires_at": task.deadline_at.isoformat(),
-                "nonce": "TEST-ONLY-permit-nonce",
-                "status": "active",
-                "signature": "TEST-ONLY-permit-signature",
-                "key_id": "TEST-ONLY-permit-key",
-                "issued_at": task.created_at.isoformat(),
-                "revoked_at": None,
-            }
-        )
-        self.created.append(permit.permit_id)
-        return permit.permit_id
 
 
 class SdkPermitClient:
@@ -92,11 +60,11 @@ class SdkPermitClient:
 
 
 def build_permit_client(settings: HubSettings) -> PermitPort:
-    if (
-        settings.hub_env == "production"
-        and settings.amw_gateway_url
-        and settings.amw_api_key
-        and settings.amw_issuer_wallet_id
+    if settings.hub_env != "production":
+        return NullPermitClient()
+    if not all(
+        field.strip()
+        for field in (settings.amw_gateway_url, settings.amw_api_key, settings.amw_issuer_wallet_id)
     ):
-        return SdkPermitClient(settings)
-    return NullPermitClient()
+        raise ValueError("production requires AMW permit configuration")
+    return SdkPermitClient(settings)

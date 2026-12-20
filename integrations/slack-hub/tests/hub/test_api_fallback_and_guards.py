@@ -439,10 +439,10 @@ def test_migrations_sqlite_and_postgres_sql(
         settings.database_url = url
         from slack_hub.app import AppDeps
         from slack_hub.limits import FixtureLimiter
-        from slack_hub.permits import FakePermitClient
         from slack_hub.providers.fake import FakeProvider
         from slack_hub.queue import PostgresQueue
         from slack_hub.slack.transcript import FakeSlackTranscript
+        from tests.hub.permit_client import FakePermitClient
 
         deps = AppDeps(
             settings=settings,

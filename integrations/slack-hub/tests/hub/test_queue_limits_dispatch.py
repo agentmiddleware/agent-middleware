@@ -20,13 +20,13 @@ from slack_hub.limits import (
     PerfLimiterAdapter,
     load_limiter,
 )
-from slack_hub.permits import FakePermitClient
 from slack_hub.providers.base import ProviderResult
 from slack_hub.providers.fake import FakeProvider
 from slack_hub.queue import InMemoryQueue, Job, PostgresQueue
 from slack_hub.slack.transcript import FakeSlackTranscript
 from slack_hub.tasks import append_worker_turn, create_task
 from tests.hub.conftest import NOW, hub_settings
+from tests.hub.permit_client import FakePermitClient
 
 
 async def _queue_cases(queue, factory, clock: FrozenClock) -> None:

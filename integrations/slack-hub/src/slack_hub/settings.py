@@ -12,6 +12,7 @@ import os
 import re
 from decimal import Decimal
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -219,8 +220,11 @@ class HubSettings(BaseSettings):
             "https://"
         ):
             raise ValueError("production fallback base URL must use https")
-        if self.amw_gateway_url and not self.amw_gateway_url.lower().startswith("https://"):
-            raise ValueError("production AMW gateway URL must use https")
+        gateway = urlsplit(self.amw_gateway_url)
+        if gateway.scheme != "https" or not gateway.hostname:
+            raise ValueError("production AMW gateway URL must use https with a host")
+        if not self.amw_issuer_wallet_id.strip():
+            raise ValueError("production requires an AMW issuer wallet")
         limiter = (self.hub_limiter or "perf").strip()
         if limiter in {"fixture", "slack_hub.limits.FixtureLimiter"} or (
             limiter == "perf" and not _perf_limiter_importable()

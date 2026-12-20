@@ -362,13 +362,22 @@ def test_production_rejects_fixture_limiter(monkeypatch: pytest.MonkeyPatch) -> 
         "hub_provider": "grok",
         "hub_fallback_base_url": "https://partner.example.com",
         "amw_gateway_url": "https://gateway.example.com",
+        "amw_issuer_wallet_id": hub_settings().amw_issuer_wallet_id,
         "hub_fallback_keys": {"hub-test": "HUB_FALLBACK_SECRET_TEST"},
         "hub_fallback_key_bindings": {"hub-test": {"org_id": "T_TEST", "bot_id": "worker-bot"}},
         "hub_fallback_key_tenants": {"hub-test": "tenant-test"},
     }
     with pytest.raises(ValueError, match="fixture limiter"):
         HubSettings(**common, hub_limiter="fixture")
-    assert HubSettings(**common).hub_limiter == "perf"
+    configured = HubSettings(**common)
+    assert configured.hub_limiter == "perf"
+    from slack_hub.permits import SdkPermitClient, build_permit_client
+
+    assert isinstance(build_permit_client(configured), SdkPermitClient)
+    for field in ("amw_gateway_url", "amw_issuer_wallet_id"):
+        for value in ("", "  "):
+            with pytest.raises(ValueError, match="AMW"):
+                HubSettings(**{**common, field: value})
     with pytest.raises(ValueError, match="fixture limiter"):
         HubSettings(**common, hub_limiter="slack_hub.limits.FixtureLimiter")
     with pytest.raises(ValueError, match="PostgreSQL"):

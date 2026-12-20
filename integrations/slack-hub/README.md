@@ -101,6 +101,11 @@ See `.env.example`. `DATABASE_URL` may use `postgres://`; startup rewrites it
 to `postgresql+asyncpg://` for SQLAlchemy.
 
 
+Production requires an HTTPS `AMW_GATEWAY_URL`, `AMW_API_KEY`, and
+`AMW_ISSUER_WALLET_ID`. An omitted `AMW_SUBJECT_WALLET_ID` defaults to the
+issuer. The hub obtains a task permit at queue time. Direct Grok requests
+use provider credentials and give no proof of gateway execution.
+
 Use a stable, private `HUB_IDEMPOTENCY_HMAC_KEY` on every replica. Changing
 it invalidates lookups of previously stored request keys. For each fallback
 key, configure the secret environment variable in `HUB_FALLBACK_KEYS`, the

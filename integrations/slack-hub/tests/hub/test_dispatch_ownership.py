@@ -11,13 +11,13 @@ from slack_hub.db import Dispatch, Task, Turn
 from slack_hub.dispatcher import Dispatcher
 from slack_hub.hub_errors import HubError
 from slack_hub.limits import FixtureLimiter
-from slack_hub.permits import FakePermitClient
 from slack_hub.providers.fake import FakeProvider
 from slack_hub.providers.grok import GrokProvider
 from slack_hub.queue import InMemoryQueue, PostgresQueue
 from slack_hub.slack.transcript import FakeSlackTranscript
 from slack_hub.tasks import cancel_task, create_task
 from tests.hub.conftest import NOW, hub_settings
+from tests.hub.permit_client import FakePermitClient
 
 
 async def _queued(factory, memory=False, *, key="dispatch-ownership"):

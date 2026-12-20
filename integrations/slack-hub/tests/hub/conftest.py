@@ -15,12 +15,12 @@ from slack_hub.app import AppDeps, create_app
 from slack_hub.clock import FrozenClock
 from slack_hub.db import Base, make_engine, make_session_factory
 from slack_hub.limits import FixtureLimiter
-from slack_hub.permits import FakePermitClient
 from slack_hub.providers.fake import FakeProvider
 from slack_hub.queue import PostgresQueue
 from slack_hub.settings import HubSettings
 from slack_hub.slack.signature import sign_slack_body
 from slack_hub.slack.transcript import FakeSlackTranscript
+from tests.hub.permit_client import FakePermitClient
 
 FIXTURES = Path(__file__).parent / "fixtures"
 SECRET = "TEST-ONLY-slack-signing-secret"

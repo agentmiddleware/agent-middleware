@@ -236,8 +236,8 @@ async def test_approvals_grant_deny_requester_and_expiry(factory, monkeypatch) -
     settings = hub_settings()
     settings.hub_worker_bots["worker-bot"].requires_approval = True
     from slack_hub.clock import FrozenClock
-    from slack_hub.permits import FakePermitClient
     from slack_hub.queue import PostgresQueue
+    from tests.hub.permit_client import FakePermitClient
 
     clock = FrozenClock(NOW)
     queue = PostgresQueue(factory, clock)

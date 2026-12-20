@@ -36,7 +36,7 @@ integrations/slack-hub/
     policy.py            # PolicyInput/PolicyDecision, check() §6
     limits.py            # Limiter protocol + FixtureLimiter + adapter to Performance module §6.3
     approvals.py         # approval request/grant/deny/expire §3.3
-    permits.py           # AMW permit adapter (wraps b2a_sdk) + FakePermitClient §9
+    permits.py           # AMW permit adapter (wraps amw) §9
     slack/
       signature.py       # v0 HMAC verify §5.1
       events.py          # event parsing, dedupe, command parsing
@@ -303,7 +303,7 @@ has no tenant, organization or worker binding.
   idempotency_key=f"hub-task-{task_id}")` once per task at queued time, scopes `["slack-hub:dispatch"]`,
   allowed_tools `[bot_id]`, max_credits = budget_credits, expires_at = deadline_at; store permit_id.
   Do NOT reimplement permit evaluation; the gateway evaluates permits on governed calls. FakePermitClient
-  in tests returns deterministic Permit objects (use `Permit.from_dict`).
+  lives in the test package and reads a gateway permit fixture with `Permit.from_dict`.
 - Receipt IDs: when the provider call goes through the AMW gateway, store the gateway's `receipt_id`
   on turns/tasks/audit (format `rcpt-<16 hex>`, from gateway/app/services/receipts.py). The hub never
   mints receipt IDs; `ids.is_receipt_id()` only validates shape. When AMW is not configured

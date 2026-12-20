@@ -1465,6 +1465,8 @@ async def test_remote_claim_commit_before_send_crash_never_redispatches(
         assert after.debit_refunded is False
         assert after.idempotency_completed is True
         assert after.receipt_ids == (receipt["receipt_id"],)
+        # Claim-only: send never started, so the recovery receipt omits the hash.
+        assert receipt.get("forwarded_idempotency_key_hash") is None
         assert (
             await _partner_executions(stress_harness, remote_partner, seeded.call_token)
             == []

@@ -34,6 +34,7 @@ from app.services.idempotency import (
 )
 from app.services.permits import PermitWriteContendedError
 from app.services.receipts import ReceiptWriteContendedError
+from app.services.signing_keys import SigningKeyUnavailableError
 
 logger = logging.getLogger(__name__)
 
@@ -224,11 +225,10 @@ def _receipt_fields(receipt: Any) -> dict[str, Any]:
     if callable(dump):
         try:
             dumped = dump(mode="json")
-        except Exception:  # noqa: BLE001 -- tracing boundary: receipt extraction is best-effort observation; a serialization failure degrades to no receipt fields and must never replace the invoke outcome
+        except Exception as exc:
             logger.warning(
-                "receipt serialization failed; tracing degrades to the "
-                "request's own fields",
-                exc_info=True,
+                "receipt serialization failed (%s), using request fields for tracing",
+                type(exc).__name__,
             )
             return {}
         return dumped if isinstance(dumped, dict) else {}
@@ -241,13 +241,14 @@ def _receipt_fields(receipt: Any) -> dict[str, Any]:
 def _pending_or_retryable_outcome(exc: BaseException) -> str | None:
     """Non-error trace outcome for a retryable/pending pipeline pause.
 
-    Human-approval waits, in-progress idempotency, and write contention
-    escape ``invoke`` without a receipt outcome. They are not terminal
-    failures: the caller is expected to retry. Map them to the same
+    Human-approval waits, signing readiness failures, in-progress idempotency,
+    and write contention escape ``invoke`` without a receipt outcome.
+    The caller is expected to retry. Map them to the same
     reason codes the MCP routers already publish, instead of defaulting
     the Langfuse outcome to ``error``.
     """
     mapping: tuple[tuple[type[BaseException], str], ...] = (
+        (SigningKeyUnavailableError, SigningKeyUnavailableError.reason),
         (IdempotencyInProgressError, "idempotency_in_progress"),
         (AuditChainContendedError, "audit_chain_head_contention"),
         (ReceiptWriteContendedError, "receipt_write_contended"),
@@ -342,17 +343,11 @@ class McpGovernedAdapter(GovernedInvocationAdapter):
         # this keeps the trust package import-light and free of cycles.
         from app.routers.mcp import _execute_registered_tool
 
-        # This adapter is the single funnel every governed invoke crosses —
-        # all transports normalize into it — so it is where the Langfuse
-        # invoke trace is observed: the request carries the tool name,
-        # permit and idempotency key, and every outcome is known here,
-        # whether the pipeline returns a receipted result or raises a
-        # typed governance exception carrying its receipt. Tracing is
-        # fail-open and non-blocking (see app.core.langfuse_tracing);
-        # it is scheduled, never awaited, on both paths. The trace scope
-        # mints the trace id before the pipeline runs and publishes it in
-        # context, so records the invoke produces can be linked to the
-        # same id the trace is emitted under.
+        # All transports reach this adapter. Schedule tracing here for
+        # returned results, governance exceptions, and cancellations.
+        # Keep the idempotency key in the governed pipeline, outside the
+        # tracing interface. The scope publishes the trace id in context
+        # before dispatch so in-process records can link to the trace.
         started_at = datetime.now(timezone.utc)
         started_perf = time.perf_counter()
         with langfuse_tracing.invoke_trace_scope() as trace_id:
@@ -389,14 +384,13 @@ class McpGovernedAdapter(GovernedInvocationAdapter):
                     receipt_id=None,
                     outcome="cancelled",
                     latency_ms=int((time.perf_counter() - started_perf) * 1000),
-                    idempotency_key=request.idempotency_key,
                     started_at=started_at,
                     ended_at=datetime.now(timezone.utc),
                     error_type="CancelledError",
                     trace_id=trace_id,
                 )
                 raise
-            except Exception as exc:  # noqa: BLE001 -- observation boundary: the trace records the outcome and the exception is always re-raised unchanged; tracing must not alter invoke error semantics
+            except Exception as exc:
                 exc_receipt = _receipt_fields(getattr(exc, "receipt", None))
                 langfuse_tracing.schedule_invoke_trace(
                     tool_name=exc_receipt.get("tool") or request.tool_name,
@@ -408,7 +402,6 @@ class McpGovernedAdapter(GovernedInvocationAdapter):
                         or "error"
                     ),
                     latency_ms=int((time.perf_counter() - started_perf) * 1000),
-                    idempotency_key=request.idempotency_key,
                     started_at=started_at,
                     ended_at=datetime.now(timezone.utc),
                     error_type=type(exc).__name__,
@@ -427,7 +420,6 @@ class McpGovernedAdapter(GovernedInvocationAdapter):
                     else "succeeded"
                 ),
                 latency_ms=int((time.perf_counter() - started_perf) * 1000),
-                idempotency_key=request.idempotency_key,
                 started_at=started_at,
                 ended_at=datetime.now(timezone.utc),
                 trace_id=trace_id,

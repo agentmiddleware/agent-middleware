@@ -130,6 +130,28 @@ def iter_routes(routes):
             yield from iter_routes(original.routes)
 
 
+# Override inherited credentials before any app import. Empty environment
+# values take precedence over a developer's .env, including in child processes.
+_LANGFUSE_FIELDS = ("LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY", "LANGFUSE_HOST")
+for _name in _LANGFUSE_FIELDS:
+    os.environ[_name] = ""
+
+
+@pytest.fixture(autouse=True)
+def disable_external_langfuse(monkeypatch):
+    """Isolate cached settings too. Tracing tests opt in with mock transports."""
+    from pydantic import SecretStr
+
+    from app.core.config import get_settings
+
+    settings = get_settings()
+    for name in _LANGFUSE_FIELDS:
+        monkeypatch.setenv(name, "")
+        monkeypatch.setattr(
+            settings, name, "" if name == "LANGFUSE_HOST" else SecretStr("")
+        )
+
+
 # Set up SQLite for testing before any imports
 # One SQLite file per pytest-xdist worker so parallel runs do not share a
 # lock. Workers inherit the controller's environment, so the default the

@@ -8,8 +8,8 @@ the typed governance exceptions that raise carrying their receipt.
 The trace is deliberately thin. It names the tool by the name it was
 invoked under (the registry public ID for upstream tools), and carries
 only linkage and outcome metadata: permit id, receipt id, outcome,
-latency, and a SHA-256 hash of the idempotency key. The raw idempotency
-key, API keys, and request/response bodies never leave the gateway.
+and latency. Idempotency keys and their digests, API keys, and
+request/response bodies are excluded from traces.
 
 Cross-reference: the trace metadata carries the receipt id on every
 path that knows it, so a receipt can be located from its trace and a
@@ -39,14 +39,14 @@ client.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import logging
 import os
+import time
 import uuid
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlparse
@@ -56,6 +56,20 @@ import httpx
 logger = logging.getLogger(__name__)
 
 _TIMEOUT_SECONDS = 2.0
+_CLOSE_TIMEOUT_SECONDS = 1.0
+# Only fixed warning categories are used here. Never key this by caller
+# data, credentials, URLs, tool names or exception text.
+_last_warning: dict[str, float] = {}
+
+
+def _should_warn(category: str) -> bool:
+    now = time.monotonic()
+    last = _last_warning.get(category)
+    if last is not None and now - last < 60:
+        return False
+    _last_warning[category] = now
+    return True
+
 
 # In-flight emits are capped; beyond this, new traces are dropped so a
 # slow or down Langfuse can never pile up unbounded tasks (the same
@@ -111,11 +125,11 @@ def invoke_trace_scope() -> Iterator[str | None]:
             # to the trace id Langfuse indexes.
             trace_id = uuid.uuid4().hex
             token = _current_invoke_trace_id.set(trace_id)
-    except Exception:  # noqa: BLE001 -- tracing boundary: establishing the trace scope is best-effort; the governed invoke must proceed untraced rather than fail
-        logger.warning(
-            "langfuse trace scope setup failed; invoke will proceed untraced",
-            exc_info=True,
-        )
+    except Exception:
+        if _should_warn("scope"):
+            logger.warning(
+                "langfuse trace scope setup failed; invoke will proceed untraced"
+            )
         trace_id = None
         token = None
     try:
@@ -129,8 +143,8 @@ def invoke_trace_scope() -> Iterator[str | None]:
 class LangfuseConfig:
     """Langfuse OTEL endpoint and credentials, from the environment."""
 
-    public_key: str
-    secret_key: str
+    public_key: str = field(repr=False)
+    secret_key: str = field(repr=False)
     host: str
 
     @property
@@ -155,8 +169,14 @@ def _host_is_allowed(host: str) -> bool:
     any real host; http is accepted only for loopback hosts, where the
     traffic never leaves the machine (a local development Langfuse).
     """
-    parsed = urlparse(host)
-    if parsed.hostname is None:
+    if any(c.isspace() or c in "\\?#" for c in host):
+        return False
+    try:
+        parsed = urlparse(host)
+        if parsed.hostname is None or parsed.username is not None or parsed.port == 0:
+            return False
+    except ValueError:
+        # Malformed IPv6 literals and invalid ports are configuration errors.
         return False
     if parsed.scheme == "https":
         return True
@@ -200,15 +220,11 @@ def load_config(env: Mapping[str, str] | None = None) -> LangfuseConfig | None:
     if not (public_key and secret_key and host):
         return None
     if not _host_is_allowed(host):
-        parsed = urlparse(host)
-        logger.warning(
-            "LANGFUSE_HOST rejected (scheme %r, host %r): tracing requires "
-            "https, or http to a loopback host for local development; "
-            "plaintext http to a remote host would expose the Langfuse "
-            "secret in cleartext",
-            parsed.scheme,
-            parsed.hostname,
-        )
+        if _should_warn("host"):
+            logger.warning(
+                "LANGFUSE_HOST rejected: use HTTPS without credentials, query or "
+                "fragment; plaintext http is allowed only for loopback"
+            )
         return None
     return LangfuseConfig(public_key=public_key, secret_key=secret_key, host=host)
 
@@ -235,7 +251,6 @@ def build_invoke_payload(
     receipt_id: str | None,
     outcome: str,
     latency_ms: int,
-    idempotency_key: str | None,
     started_at: datetime,
     ended_at: datetime,
     error_type: str | None = None,
@@ -245,7 +260,7 @@ def build_invoke_payload(
     The root span carries the trace (named for the tool), and the child
     span covers the governed dispatch itself (permit check through
     receipt). Only the fields named here are sent: no arguments, no
-    response payloads, no raw idempotency key.
+    response payloads, idempotency keys or key digests.
     """
     metadata: dict[str, Any] = {
         "outcome": outcome,
@@ -255,10 +270,6 @@ def build_invoke_payload(
         metadata["permit_id"] = permit_id
     if receipt_id is not None:
         metadata["receipt_id"] = receipt_id
-    if idempotency_key is not None:
-        metadata["idempotency_key_hash"] = hashlib.sha256(
-            idempotency_key.encode("utf-8")
-        ).hexdigest()
     if error_type is not None:
         metadata["error_type"] = error_type
 
@@ -319,10 +330,8 @@ def _build_emit_client(
 ) -> httpx.AsyncClient:
     """Build an emit client that never honors ambient proxy env vars.
 
-    ``trust_env=False`` keeps ``HTTP_PROXY`` / ``HTTPS_PROXY`` /
-    ``ALL_PROXY`` from redirecting a request that carries the Langfuse
-    secret as HTTP Basic auth, including loopback ``http://`` hosts,
-    where a proxy would send the plaintext secret off-machine.
+    Disable environment proxies so the Langfuse credentials go only
+    to the configured endpoint, including when testing on loopback.
     """
     kwargs: dict[str, Any] = {
         "timeout": _TIMEOUT_SECONDS,
@@ -345,12 +354,12 @@ def _get_client(config: LangfuseConfig) -> httpx.AsyncClient:
     unclosed, as in product_analytics: config changes are boot-time
     events in practice, and the old pool idles out.
 
-    During :func:`shutdown`, a missing or closed client is refused
-    rather than stashing a replacement that shutdown would never close.
+    Queued exports may still create the first client during the drain.
+    Shutdown captures and closes it once the queue has drained.
     """
     global _client, _client_config
     if _client is None or _client.is_closed or _client_config != config:
-        if _shutting_down:
+        if _shutting_down and asyncio.current_task() not in _pending_tasks:
             raise RuntimeError("langfuse client unavailable during shutdown")
         _client = _build_emit_client(config)
         _client_config = config
@@ -365,7 +374,6 @@ async def emit_invoke_trace(
     receipt_id: str | None,
     outcome: str,
     latency_ms: int,
-    idempotency_key: str | None,
     started_at: datetime,
     ended_at: datetime,
     error_type: str | None = None,
@@ -397,7 +405,6 @@ async def emit_invoke_trace(
                 receipt_id=receipt_id,
                 outcome=outcome,
                 latency_ms=latency_ms,
-                idempotency_key=idempotency_key,
                 started_at=started_at,
                 ended_at=ended_at,
                 error_type=error_type,
@@ -416,13 +423,23 @@ async def emit_invoke_trace(
                     headers={"x-langfuse-ingestion-version": "4"},
                 )
             response.raise_for_status()
-    except Exception:  # noqa: BLE001 -- tracing boundary: a Langfuse failure must never reach the governed invoke path; the trace is best-effort and the invoke outcome is already final
-        logger.warning(
-            "langfuse trace emit failed for tool %s (outcome %s)",
-            tool_name,
-            outcome,
-            exc_info=True,
-        )
+            # OTLP can reject spans even on HTTP 200. Never log the
+            # provider message or retry the entire partially accepted batch.
+            if response.content:
+                partial = response.json().get("partialSuccess") or {}
+                rejected = int(partial.get("rejectedSpans", 0))
+                if rejected > 0 and _should_warn("partial"):
+                    logger.warning("langfuse rejected %d span(s)", rejected)
+    except Exception as exc:
+        if _should_warn("emit"):
+            status = (
+                exc.response.status_code
+                if isinstance(exc, httpx.HTTPStatusError)
+                else None
+            )
+            logger.warning(
+                "langfuse trace emit failed (%s, status=%s)", type(exc).__name__, status
+            )
 
 
 def schedule_invoke_trace(
@@ -432,7 +449,6 @@ def schedule_invoke_trace(
     receipt_id: str | None,
     outcome: str,
     latency_ms: int,
-    idempotency_key: str | None,
     started_at: datetime,
     ended_at: datetime,
     error_type: str | None = None,
@@ -445,6 +461,8 @@ def schedule_invoke_trace(
     carries the invoke scope's id through to the emit so the trace lands
     under the same id the scope published in context.
     """
+    if _shutting_down:
+        return
     try:
         config = load_config()
         if config is None:
@@ -453,13 +471,10 @@ def schedule_invoke_trace(
             # Saturation drops the trace, loudly: queueing it would pile
             # up tasks behind a slow or down Langfuse, and blocking here
             # would break the non-blocking contract outright.
-            logger.warning(
-                "langfuse trace dropped for tool %s (outcome %s): "
-                "%d emits already in flight",
-                tool_name,
-                outcome,
-                len(_pending_tasks),
-            )
+            if _should_warn("capacity"):
+                logger.warning(
+                    "langfuse trace dropped: %d emits in flight", len(_pending_tasks)
+                )
             return
         task = asyncio.get_running_loop().create_task(
             emit_invoke_trace(
@@ -469,20 +484,15 @@ def schedule_invoke_trace(
                 receipt_id=receipt_id,
                 outcome=outcome,
                 latency_ms=latency_ms,
-                idempotency_key=idempotency_key,
                 started_at=started_at,
                 ended_at=ended_at,
                 error_type=error_type,
                 trace_id=trace_id,
             )
         )
-    except Exception:  # noqa: BLE001 -- tracing boundary: scheduling a best-effort trace must never fail the governed invoke it observes
-        logger.warning(
-            "langfuse trace scheduling failed for tool %s (outcome %s)",
-            tool_name,
-            outcome,
-            exc_info=True,
-        )
+    except Exception:
+        if _should_warn("schedule"):
+            logger.warning("langfuse trace scheduling failed")
         return
     _pending_tasks.add(task)
     task.add_done_callback(_pending_tasks.discard)
@@ -507,6 +517,13 @@ async def _wait_for_pending(timeout: float) -> bool:
         return True
     _, pending = await asyncio.wait(set(_pending_tasks), timeout=timeout)
     return not pending
+
+
+async def _close_client(client: httpx.AsyncClient) -> None:
+    try:
+        await client.aclose()
+    except Exception as exc:
+        logger.warning("langfuse shared client close failed (%s)", type(exc).__name__)
 
 
 async def shutdown() -> None:
@@ -538,10 +555,8 @@ async def shutdown() -> None:
         except asyncio.CancelledError:
             caller_cancelled = True
             drained = not _pending_tasks
-        except Exception:  # noqa: BLE001 -- tracing boundary: shutdown must proceed even if the drain errors
-            logger.warning(
-                "langfuse trace drain did not complete at shutdown", exc_info=True
-            )
+        except Exception as exc:
+            logger.warning("langfuse trace drain failed (%s)", type(exc).__name__)
             drained = not _pending_tasks
         if not drained:
             logger.warning(
@@ -557,27 +572,31 @@ async def shutdown() -> None:
                 await _wait_for_pending(1.0)
             except asyncio.CancelledError:
                 caller_cancelled = True
-            except Exception:  # noqa: BLE001 -- tracing boundary: stragglers are abandoned with the process
-                pass
+            except Exception as exc:
+                logger.warning(
+                    "langfuse trace cancellation failed (%s)", type(exc).__name__
+                )
         # Clear only after the drain: a pending emit that has not yet
         # reached _get_client must still see the shared client, and must
         # not create a replacement that this shutdown would never close.
         client, _client = _client, None
         _client_config = None
         if client is not None and not client.is_closed:
+            # A close that suppresses cancellation must not block shutdown.
+            close_task = asyncio.create_task(_close_client(client))
             try:
-                async with asyncio.timeout(1.0):
-                    await client.aclose()
-            except TimeoutError:
-                logger.warning(
-                    "langfuse shared client close exceeded its shutdown bound"
+                _, pending = await asyncio.wait(
+                    {close_task}, timeout=_CLOSE_TIMEOUT_SECONDS
                 )
+                if pending:
+                    logger.warning(
+                        "langfuse shared client close exceeded its shutdown bound"
+                    )
             except asyncio.CancelledError:
                 caller_cancelled = True
-            except Exception:  # noqa: BLE001 -- tracing boundary: a failed close must not fail shutdown
-                logger.warning(
-                    "langfuse shared client close failed at shutdown", exc_info=True
-                )
+            finally:
+                if not close_task.done():
+                    close_task.cancel()
     finally:
         _shutting_down = False
     if caller_cancelled:

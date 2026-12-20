@@ -80,6 +80,31 @@
       if (stacked.addEventListener) stacked.addEventListener("change", updateIndex);
     }
 
+    // The full directory stays visible if the script fails to load.
+    var menu = document.querySelector(".nav-toggle");
+    if (menu) {
+      var nav = menu.closest("nav");
+      var collapse = function () {
+        menu.setAttribute("aria-expanded", "false");
+      };
+      menu.addEventListener("click", function () {
+        menu.setAttribute("aria-expanded", String(menu.getAttribute("aria-expanded") !== "true"));
+      });
+      nav.addEventListener("keydown", function (event) {
+        if (event.key === "Escape" && menu.getAttribute("aria-expanded") === "true") {
+          collapse();
+          menu.focus();
+        }
+      });
+      nav.addEventListener("click", function (event) {
+        if (event.target.closest("a")) collapse();
+      });
+      nav.addEventListener("focusout", function (event) {
+        if (!nav.contains(event.relatedTarget)) collapse();
+      });
+      menu.hidden = false;
+    }
+
     var toggle = document.createElement("button");
     toggle.type = "button";
     toggle.className = "amw-a11y-toggle";
@@ -225,6 +250,21 @@
       }
     });
 
+    // On small screens the trigger moves to the header, but the panel
+    // remains after the footer. Back out to the trigger instead of the footer.
+    // WebKit on macOS uses Option-Tab to reach buttons and links.
+    panel.addEventListener("keydown", function (event) {
+      if (event.key !== "Tab" || !event.shiftKey || event.defaultPrevented ||
+          event.ctrlKey || event.metaKey || panel.hidden ||
+          !menu || !nav.contains(toggle)) return;
+      var first = Array.from(panel.querySelectorAll("button:enabled")).find(function (button) {
+        return button.tabIndex >= 0 && button.getClientRects().length > 0;
+      });
+      if (event.target !== panel && event.target !== first) return;
+      event.preventDefault();
+      closePanel(true);
+    });
+
     document.addEventListener("keydown", function (event) {
       if (event.key === "Escape" && !panel.hidden) {
         closePanel(true);
@@ -240,8 +280,20 @@
     document.addEventListener("click", dismissOutside);
     document.addEventListener("focusin", dismissOutside);
 
-    document.body.appendChild(toggle);
     document.body.appendChild(panel);
+    // On a phone, a floating control can cover the end of a receipt ID.
+    // Keep it beside Menu whenever the header scrolls with the page.
+    if (menu && window.matchMedia) {
+      var small = window.matchMedia("(max-width: 980px)");
+      function placeSettings() {
+        if (small.matches) nav.insertBefore(toggle, menu);
+        else document.body.insertBefore(toggle, panel);
+      }
+      placeSettings();
+      if (small.addEventListener) small.addEventListener("change", placeSettings);
+    } else {
+      document.body.insertBefore(toggle, panel);
+    }
   }
 
   if (document.readyState === "loading") {

@@ -11,7 +11,9 @@ import os
 from logging.config import fileConfig
 
 from alembic import context
-from sqlalchemy import Connection, pool
+from alembic.util import CommandError
+from sqlalchemy import Connection, inspect, pool
+from sqlalchemy.exc import NoSuchTableError
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from slack_hub.db import Base
@@ -62,6 +64,18 @@ def _do_run_migrations(connection: Connection) -> None:
         version_table="slack_hub_alembic_version",
     )
     with context.begin_transaction():
+        # A pre-release schema used the same 0001 revision without task tenancy.
+        # Also catch databases previously advanced from that revision to head.
+        if context.get_context().get_current_heads():
+            try:
+                columns = {col["name"] for col in inspect(connection).get_columns("tasks")}
+            except NoSuchTableError:
+                columns = set()
+            if not {"slack_team_id", "amw_tenant_id"} <= columns:
+                raise CommandError(
+                    "Incompatible Slack hub schema missing task tenancy. "
+                    "Preserve the database and follow the legacy upgrade notes in README.md."
+                )
         context.run_migrations()
     if connection.in_transaction():
         connection.commit()

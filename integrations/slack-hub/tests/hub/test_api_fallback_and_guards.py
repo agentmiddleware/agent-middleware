@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+from contextlib import closing
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -11,6 +13,7 @@ import httpx
 import pytest
 from alembic import command
 from alembic.config import Config
+from alembic.util import CommandError
 from sqlalchemy import func, select
 
 from slack_hub.app import create_app
@@ -19,6 +22,7 @@ from slack_hub.db import Task, make_engine, make_session_factory
 from slack_hub.fallback.client import FallbackDispatchClient
 from slack_hub.fallback.signing import new_nonce, sign_fallback, verify_fallback_signature
 from slack_hub.hub_errors import HubError
+from slack_hub.ids import new_task_id
 from slack_hub.settings import HubSettings
 from tests.hub.conftest import FIXTURES, NOW, SECRET, auth_headers, hub_settings
 
@@ -376,6 +380,41 @@ def test_production_guard_rejects_test_secrets(monkeypatch: pytest.MonkeyPatch) 
     assert loaded.slack_signing_secret == SECRET
     assert loaded.hub_provider == "fake"
     assert loaded.hub_run_dispatcher is False
+
+
+@pytest.mark.parametrize(
+    ("revision", "task_columns"),
+    [
+        ("0001_hub_initial", ()),
+        ("0001_hub_initial", ("slack_team_id",)),
+        ("0001_hub_initial", ("amw_tenant_id",)),
+        ("0001_hub_initial", None),
+        ("0004_slack_transcript_retry", ()),
+    ],
+)
+def test_reject_legacy_hub_without_task_tenancy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    revision: str,
+    task_columns: tuple[str, ...] | None,
+) -> None:
+    database = tmp_path / "legacy.db"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{database}")
+    config = Config(str(ROOT / "alembic.ini"))
+    config.set_main_option("script_location", str(ROOT / "migrations"))
+    with closing(sqlite3.connect(database)) as db:
+        db.execute("CREATE TABLE slack_hub_alembic_version (version_num TEXT PRIMARY KEY)")
+        db.execute("INSERT INTO slack_hub_alembic_version VALUES (?)", (revision,))
+        if task_columns is not None:
+            db.execute("CREATE TABLE tasks (task_id TEXT PRIMARY KEY)")
+            for column in task_columns:
+                db.execute(f"ALTER TABLE tasks ADD COLUMN {column} TEXT")
+            db.execute("INSERT INTO tasks (task_id) VALUES (?)", (new_task_id(),))
+        db.commit()
+        before = list(db.iterdump())
+        with pytest.raises(CommandError, match="missing task tenancy"):
+            command.upgrade(config, "head")
+        assert list(db.iterdump()) == before
 
 
 def test_migrations_sqlite_and_postgres_sql(

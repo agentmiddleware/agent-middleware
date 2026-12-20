@@ -30,6 +30,17 @@ Pause dispatchers during an upgrade to `0004_slack_transcript_retry` so an
 older worker cannot send a delayed message early. Existing posts have no
 initial delay. Use the hub database only for these migrations.
 
+**Legacy upgrade notes.** The pre-release limiter branch (#454) reused
+`0001_hub_initial` without task tenancy and tracked each agent's budget across
+workspaces in `0002_slack_hub_limiter_state`. Neither version supports an
+in-place upgrade. Online migrations check the task columns before proceeding.
+Offline SQL cannot inspect the target database. If either `tasks.slack_team_id`
+or `tasks.amw_tenant_id` is missing, stop workers and preserve a snapshot.
+Do not stamp the database or apply offline SQL. For retained data, reconcile
+task ownership and outstanding spend per workspace on an isolated copy before
+importing into a fresh hub. Verify audit continuity and pending work before
+resuming dispatch. A disposable development database can start fresh.
+
 A separate worker can run `python -m slack_hub.dispatcher`. The API process
 also runs the dispatcher loop when `HUB_RUN_DISPATCHER=1` (the default).
 See [dispatch recovery](docs/dispatch-recovery.md) before releasing held work.

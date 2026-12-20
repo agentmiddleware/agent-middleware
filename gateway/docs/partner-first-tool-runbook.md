@@ -48,9 +48,11 @@ Do not mount AWI/media/oracle for this session.
 
 ## Rolling deployment safety
 
-Apply Alembic through the current head (`033_drop_optimizer_telemetry`)
-before current workers take traffic. Confirm with `alembic heads` rather than
-trusting this line — a stale head here under-migrates the deployment.
+Run `alembic heads` inside the selected gateway image. Require a single head.
+Compare it with `alembic current` on the intended database. Follow the
+[backup and restore runbook](backup-restore-runbook.md) before applying
+migrations. Bring the database to the image's head before routing traffic.
+Historical revisions below describe individual compatibility constraints.
 
 Revision `027_governed_mcp_identity` adds a rolling-compatible unique index
 that serializes pre-026 physical MCP endpoint keys with the current
@@ -117,6 +119,40 @@ The service exposes public `GET /health` and authenticated Streamable HTTP at
 live checklist below, then replace it with the real partner endpoint. Never
 describe the smoke server as evidence of partner adoption or remote
 exactly-once side effects.
+
+### Keep the demo alongside the primary tool
+
+Leave the primary `MCP_UPSTREAM_*` settings intact. For a separate echo
+service, use the following settings on a staging gateway first.
+
+* Enable the primary upstream and `ENABLE_DEMO_TENANT`. Set
+  `DEMO_ALLOWED_TOOLS=partner.echo` as the only demo scope.
+* Set `MCP_DEMO_ECHO_URL` to the separate server's HTTPS MCP endpoint on a
+  different origin. Reference its dedicated bearer secret through
+  `MCP_DEMO_ECHO_BEARER_TOKEN`. Never reuse the primary token.
+* Set `MCP_DEMO_ECHO_CREDITS_PER_CALL` to a positive amount within the
+  funded wallet and all permit and daily limits. Check the demo client's
+  requested permit against those limits before the walkthrough.
+* Set `MCP_DEMO_ECHO_ENABLED=true` and restart. The public ID and selected
+  remote name are both `partner.echo`. Existing permit, key scope, billing
+  and replay rules still apply. Authorized non-demo clients can also request
+  this tool.
+
+Check `dependencies.upstream_mcp.demo_echo.status` in
+`GET /health/dependencies` on each worker. A value of `registered`
+confirms startup discovery. It cannot guarantee that the next call will
+succeed. Check the primary ID and count separately. An unavailable demo can
+coexist with a healthy primary. When the gateway cannot serve the advertised
+echo scope, `POST /v1/demo/keys` returns 503 before consuming issuance quota.
+Offer the published receipt or local walkthrough during an outage. Preserve
+existing operation files and reconcile any uncertain call before starting
+another operation.
+
+Verify one permitted echo and a same-key replay in staging. Expect a
+single dispatch, debit and signed receipt. Check that the demo key cannot
+invoke the primary. To remove the extra registration, disable
+`MCP_DEMO_ECHO_ENABLED` and restart. Leave issuance unavailable until
+the advertised echo tool is ready.
 
 ## Live checklist
 

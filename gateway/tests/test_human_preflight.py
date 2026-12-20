@@ -34,6 +34,11 @@ REFUSAL = {
     }
 }
 RELEASE_SHA = "106835ec0ff107411481ac73aefb688f06dacb0c"
+DEMO_RELEASE = {
+    "AMW_EXPECTED_COMMIT": RELEASE_SHA,
+    "AMW_DEMO_EXPECTED_PRIMARY_ID": "tools",
+    "AMW_DEMO_EXPECTED_PRIMARY_COUNT": "1",
+}
 AGENT_FIRST = {"start_here": "/.well-known/agent.json"}
 
 pytestmark = pytest.mark.skipif(
@@ -136,7 +141,8 @@ def _run(api_url, **extra_env):
         if key.lower() not in {"http_proxy", "https_proxy", "all_proxy"}
     }
     env.update(API_URL=api_url, NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
-    env.pop("AMW_EXPECTED_COMMIT", None)
+    for name in DEMO_RELEASE:
+        env.pop(name, None)
     env.update(extra_env)
     return subprocess.run(
         ["bash", str(SCRIPT)],
@@ -319,6 +325,7 @@ def test_preflight_ignores_ambient_proxy(stand_in):
             key: value
             for key, value in os.environ.items()
             if key.lower() not in {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}
+            and key not in DEMO_RELEASE
         }
         for name in (
             "HTTP_PROXY",
@@ -366,6 +373,107 @@ def test_release_requires_production_like_and_full_revision(stand_in):
     assert _run(url, AMW_EXPECTED_COMMIT=RELEASE_SHA[:7]).returncode == 1
     local, _ = stand_in(production_like=False, catalog_status=200)
     assert _run(local, AMW_EXPECTED_COMMIT=RELEASE_SHA).returncode == 1
+
+
+def _demo_target(stand_in, **changes):
+    upstream = {
+        "enabled": True,
+        "status": "up",
+        "public_tool_id": "tools",
+        "upstream_tool_mode": "single_tool",
+        "upstream_tool_count": 1,
+        "demo_echo": {"status": "registered"},
+        "diagnostic": "private-diagnostic",
+    }
+    upstream.update(changes)
+    if "demo_echo" in changes and changes["demo_echo"] is None:
+        del upstream["demo_echo"]
+    dependencies = {
+        name: {"status": "up"} for name in ("postgres", "signing_key", "redis")
+    }
+    dependencies["upstream_mcp"] = upstream
+    return stand_in(
+        production_like=True,
+        catalog_status=401,
+        overrides={"/health/dependencies": (200, {"dependencies": dependencies})},
+    )
+
+
+@pytest.mark.parametrize(
+    ("mode", "count"), [("single_tool", 1), ("multi_tool_preview", 2)]
+)
+def test_demo_release_uses_same_public_report(stand_in, mode, count):
+    url, requests = _demo_target(
+        stand_in, upstream_tool_mode=mode, upstream_tool_count=count
+    )
+    result = _run(
+        url, **(DEMO_RELEASE | {"AMW_DEMO_EXPECTED_PRIMARY_COUNT": str(count)})
+    )
+    assert result.returncode == 0
+    assert "Demo registration" in result.stdout
+    assert "private-diagnostic" not in result.stdout + result.stderr
+    assert requests.count(("/health/dependencies", None)) == 1
+    assert all(key is None for _, key in requests)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"demo_echo": None},
+        {"demo_echo": {"status": "unavailable"}},
+        {"demo_echo": "private-diagnostic"},
+        {"enabled": False},
+        {"enabled": 1},
+        {"status": "not_configured"},
+        {"public_tool_id": "private-diagnostic"},
+        {"upstream_tool_count": True},
+        {"upstream_tool_count": 2, "upstream_tool_mode": "multi_tool_preview"},
+        {"upstream_tool_mode": "unknown"},
+    ],
+)
+def test_demo_release_rejects_wrong_registration_only_when_requested(stand_in, changes):
+    url, _ = _demo_target(stand_in, **changes)
+    assert _run(url, AMW_EXPECTED_COMMIT=RELEASE_SHA).returncode == 0
+    result = _run(url, **DEMO_RELEASE)
+    assert result.returncode == 1
+    assert "private-diagnostic" not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("name", DEMO_RELEASE)
+def test_demo_release_requires_all_pins(stand_in, name):
+    url, _ = _demo_target(stand_in)
+    partial = DEMO_RELEASE.copy()
+    del partial[name]
+    assert _run(url, **partial).returncode == 1
+    assert _run(url, **(DEMO_RELEASE | {name: ""})).returncode == 1
+
+
+@pytest.mark.parametrize(
+    ("mode", "primary", "count", "accepted"),
+    [
+        ("single_tool", "partner.echo", 1, False),
+        ("multi_tool_preview", "partner.echo", 1, True),
+        ("single_tool", "tools", 2, False),
+        ("multi_tool_preview", "tools", 0, False),
+        ("multi_tool_preview", "x" * 64, 1, False),
+        ("single_tool", "private-diagnostic invalid", 1, False),
+    ],
+)
+def test_demo_release_validates_matching_pins(stand_in, mode, primary, count, accepted):
+    url, _ = _demo_target(
+        stand_in,
+        public_tool_id=primary,
+        upstream_tool_mode=mode,
+        upstream_tool_count=count,
+    )
+    result = _run(
+        url,
+        AMW_EXPECTED_COMMIT=RELEASE_SHA,
+        AMW_DEMO_EXPECTED_PRIMARY_ID=primary,
+        AMW_DEMO_EXPECTED_PRIMARY_COUNT=str(count),
+    )
+    assert result.returncode == (0 if accepted else 1)
+    assert "private-diagnostic" not in result.stdout + result.stderr
 
 
 @pytest.mark.parametrize(

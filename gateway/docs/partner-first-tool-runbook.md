@@ -144,6 +144,27 @@ confirms startup discovery. It cannot guarantee that the next call will
 succeed. Check the primary ID and count separately. An unavailable demo can
 coexist with a healthy primary.
 
+For the staging release, run this check from `gateway/` against each
+worker. Take the full lowercase commit SHA from the release record and
+the primary ID and count from the approved primary configuration.
+
+```bash
+API_URL="${STAGING_GATEWAY_URL:?}" \
+AMW_EXPECTED_COMMIT="${RELEASE_SHA:?}" \
+AMW_DEMO_EXPECTED_PRIMARY_ID="${PRIMARY_PUBLIC_ID:?}" \
+AMW_DEMO_EXPECTED_PRIMARY_COUNT="${PRIMARY_TOOL_COUNT:?}" \
+bash scripts/human_preflight.sh
+```
+
+Setting either `AMW_DEMO_EXPECTED_PRIMARY_*` variable requires both
+and `AMW_EXPECTED_COMMIT`. This check uses public GETs and verifies
+the reported primary ID, positive tool count and echo registration on
+the stamped production-like gateway. For a single tool, use its public
+ID and count `1`. A single primary with public ID `partner.echo` cannot pass.
+For multiple tools, use the configured public prefix and the number of
+primary tools, excluding the dedicated echo. Confirm the actual catalog
+separately. The check cannot verify tool membership or current reachability.
+
 With the dedicated binding enabled, issuance also repeats MCP discovery
 against the registered echo server. The probe lists tools without invoking
 them. Concurrent requests on one worker share a single discovery. Its
@@ -175,7 +196,10 @@ Verify one permitted echo and a same-key replay in staging. Expect a
 single dispatch, debit and signed receipt. Check that the demo key cannot
 invoke the primary. To remove the extra registration, disable
 `MCP_DEMO_ECHO_ENABLED` and restart. Leave issuance unavailable until
-the advertised echo tool is ready.
+the advertised echo tool is ready. For rollback, omit both
+`AMW_DEMO_EXPECTED_PRIMARY_*` variables, pin `AMW_EXPECTED_COMMIT` to
+the rollback revision and repeat the standard preflight. Verify the
+primary is still available before resuming traffic.
 
 ## Live checklist
 

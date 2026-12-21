@@ -81,12 +81,15 @@ def browser():
 @pytest.fixture
 def page(browser, output, request):
     headers = json.loads((SITE / "vercel.json").read_text())["headers"]
-    policy = {
-        entry["key"]: entry["value"]
+    rules = {
+        rule["source"]: {entry["key"]: entry["value"] for entry in rule["headers"]}
         for rule in headers
-        if rule["source"] == "/(.*)"
-        for entry in rule["headers"]
     }
+    # The homepage document is served under its own rule; every other path
+    # takes the global rule. Fail loudly if a rule disappears, so the smoke
+    # pages can never silently lose their security headers again.
+    policies = {"/": rules["/"], "global": rules["/(.+)"]}
+    assert all(policies.values())
     errors = []
     context = browser.new_context(
         viewport={"width": 390, "height": 844},
@@ -109,6 +112,7 @@ def page(browser, output, request):
             if file.is_dir():
                 file /= "index.html"
             if file.is_file() and file.resolve().is_relative_to(output):
+                policy = policies["/"] if path == "" else policies["global"]
                 route.fulfill(path=file, headers=policy)
                 return
         errors.append(request.url)

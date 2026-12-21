@@ -768,7 +768,7 @@ jobs:
           source .venv/bin/activate
           uv pip install "pytest==${PYTEST_VERSION}" "cryptography>=50.0.0" playwright
           python -m playwright install --with-deps chromium
-          python -m pytest site/test_verify_receipt.py site/browser_smoke.py -q -rs
+          python -m pytest site/test_verify_receipt.py site/test_preview_sandbox.py site/browser_smoke.py -q -rs
 
   spec-vectors:
     # The vector directory has no project manifest. Its inputs include
@@ -823,10 +823,7 @@ jobs:
         run: bash scripts/ci/publish-mcp-registry-gates.test.sh
 
   trust_release_gate:
-    # Non-required while trust coverage and committed OpenAPI parity fail.
-    # Keep it out of CI result until both checks are green in CI and the
-    # required-check decision is made explicitly.
-    name: Trust release gate (non-required)
+    name: Trust release gate
     needs: detect
     if: >-
       ${{ always() && needs.detect.result == 'success' &&
@@ -864,7 +861,7 @@ jobs:
   ci-result:
     # Single stable check name for branch protection, regardless of how the matrices expand.
     name: CI result
-    needs: [lint, detect, python, installed-examples, judge-e2e, framework-integrations, site, typescript, postgres-concurrency, postgres-proofs, gateway-image-smoke, engine-review-pass-tests, spec-vectors]
+    needs: [lint, detect, python, installed-examples, judge-e2e, framework-integrations, site, typescript, postgres-concurrency, postgres-proofs, gateway-image-smoke, engine-review-pass-tests, spec-vectors, trust_release_gate]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 2

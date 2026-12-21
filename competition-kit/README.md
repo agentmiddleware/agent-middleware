@@ -53,8 +53,8 @@ Status, also from the README: Preview, solo maintainer.
 5. **Read what we claim and do not claim (1 minute).** [CLAIMS.md](CLAIMS.md).
 
 Use `git clone` for the demo so the gateway, SDK and examples match.
-[amw-sdk 0.5.0](https://pypi.org/project/amw-sdk/0.5.0/) is also available
-for standalone Python clients.
+[amw-sdk 0.5.1](https://pypi.org/project/amw-sdk/0.5.1/) is also available
+for standalone Python clients with `pip install amw-sdk`.
 
 ## Kit contents
 
@@ -62,7 +62,7 @@ for standalone Python clients.
 | --- | --- |
 | [README.md](README.md) | This page |
 | [DEMO-SCRIPT.md](DEMO-SCRIPT.md) | Step by step demo against endpoints that exist in this repo |
-| [DUPLICATE-COST.md](DUPLICATE-COST.md) | The duplicate cost narrative, what exists today, and the planned Stripe test mode demo (T-03, not built) |
+| [DUPLICATE-COST.md](DUPLICATE-COST.md) | The duplicate cost narrative, what exists today, and the Stripe test mode refund demo (T-03, built as `examples/permit_stripe_refund_retry.py`) |
 | [CLAIMS.md](CLAIMS.md) | What we claim and what we explicitly do not claim |
 
 ## Further reading in this repo

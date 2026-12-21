@@ -32,10 +32,18 @@ _ESCAPABLE_CONTAINERS = frozenset({"textarea", "title"})
 # Each rawtext re-extract parses another container. A few hundred nested
 # iframes would otherwise hit the recursion limit and fail the whole extract.
 _MAX_RAWTEXT_REEXTRACT_DEPTH = 32
+_BOUNDED_SKIP_END = {
+    "script": re.compile(r"</script(?=[\t\n\r\f />])[^>]*>", re.IGNORECASE),
+    "style": re.compile(r"</style(?=[\t\n\r\f />])[^>]*>", re.IGNORECASE),
+}
 
 
 def _strip_markup_bounded(data: str) -> str:
-    """Drop script/style and other tags without starting another parser."""
+    """Drop script/style and other tags without starting another parser.
+
+    A bare ``<`` is text. Only a start tag opens a script or style region, so
+    ``</script>`` does not swallow the text that follows it.
+    """
     parts: list[str] = []
     index = 0
     length = len(data)
@@ -44,37 +52,51 @@ def _strip_markup_bounded(data: str) -> str:
             parts.append(data[index])
             index += 1
             continue
+        parsed = _tag_at(data, index)
         end = data.find(">", index + 1)
-        if end < 0:
-            parts.append(data[index:])
-            break
-        tag_name = _tag_name_at(data, index)
-        if tag_name in ("script", "style"):
-            match = re.compile(
-                rf"</{tag_name}(?=[\t\n\r\f />])[^>]*>",
-                re.IGNORECASE,
-            ).search(data, end + 1)
+        if parsed is None:
+            parts.append("<")
+            index += 1
+            continue
+        tag_name, is_end = parsed
+        if tag_name in _BOUNDED_SKIP_END and not is_end:
+            # An unclosed script/style has no safe tail. Drop the rest.
+            if end < 0:
+                break
+            match = _BOUNDED_SKIP_END[tag_name].search(data, end + 1)
             if match is None:
                 break
             parts.append(" ")
             index = match.end()
             continue
+        if end < 0:
+            parts.append(data[index:])
+            break
         parts.append(" ")
         index = end + 1
     return "".join(parts)
 
 
-def _tag_name_at(data: str, index: int) -> str:
+def _tag_at(data: str, index: int) -> tuple[str, bool] | None:
+    """Return ``(name, is_end)`` when ``data[index]`` starts a tag."""
     cursor = index + 1
     length = len(data)
-    if cursor < length and data[cursor] == "/":
+    if cursor >= length:
+        return None
+    is_end = False
+    if data[cursor] == "/":
+        is_end = True
         cursor += 1
-    while cursor < length and data[cursor] in " \t\n\r\f":
-        cursor += 1
+        while cursor < length and data[cursor] in " \t\n\r\f":
+            cursor += 1
+    elif data[cursor] in "!?":
+        return ("", False)
+    if cursor >= length or not (data[cursor].isalnum() or data[cursor] in "-:"):
+        return None
     start = cursor
     while cursor < length and (data[cursor].isalnum() or data[cursor] in "-:"):
         cursor += 1
-    return data[start:cursor].lower()
+    return data[start:cursor].lower(), is_end
 
 
 class _ScriptStyleStrippingTextExtractor(HTMLParser):
@@ -93,6 +115,10 @@ class _ScriptStyleStrippingTextExtractor(HTMLParser):
         self._rawtext_depth = 0
         self._rawtext_tag: str | None = None
         self._reextract_depth = 0
+        # True when the parent re-escaped ``&`` so one decoding pass restores
+        # the spelling. A nested rawtext container does not decode, so its
+        # body still has that extra escape.
+        self._entities_were_reescaped = False
 
     def _set_cdata_mode(self, tag: str) -> None:
         # title/textarea must stay escapable. set_cdata_mode defaults escapable
@@ -125,6 +151,7 @@ class _ScriptStyleStrippingTextExtractor(HTMLParser):
             data = data.replace("&", "&amp;")
         nested = _ScriptStyleStrippingTextExtractor()
         nested._reextract_depth = self._reextract_depth + 1
+        nested._entities_were_reescaped = preserve_entities
         nested.feed(data)
         nested.close()
         return nested.text()
@@ -209,6 +236,16 @@ class _ScriptStyleStrippingTextExtractor(HTMLParser):
         # Only re-extract inside rawtext/RCDATA containers. Ordinary page text
         # can contain decoded ``&lt;script&gt;`` (convert_charrefs=True); that
         # must stay visible and must not be re-parsed as real markup.
+        if (
+            self._rawtext_depth
+            and self._entities_were_reescaped
+            and self._rawtext_tag not in _ESCAPABLE_CONTAINERS
+            and not self._parser_delivered_unescaped()
+        ):
+            # The parent already re-escaped this source. This container will
+            # not decode it, so drop that one extra ``amp;`` before looking
+            # for nested tags. Otherwise each iframe adds another ``amp;``.
+            data = data.replace("&amp;", "&")
         if (
             self._rawtext_depth
             and self._rawtext_tag in _ESCAPABLE_CONTAINERS

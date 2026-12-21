@@ -211,6 +211,14 @@ def test_iframe_entities_stay_literal_when_script_is_stripped() -> None:
     assert _text(html) == "a &amp;lt;b&amp;gt; &amp;copy; after"
 
 
+def test_nested_iframe_entities_are_not_escaped_again() -> None:
+    html = "<iframe><iframe>Tom &amp; Jerry &lt;b&gt;</iframe></iframe><p>after</p>"
+    assert _text(html) == "Tom &amp; Jerry &lt;b&gt; after"
+    assert _text("<iframe><iframe>a &amp; b</iframe></iframe>") == "a &amp; b"
+    assert _text("<xmp><iframe>a &amp; b</iframe></xmp>") == "a &amp; b"
+    assert _text("<iframe>" * 3 + "a &amp; b" + "</iframe>" * 3) == "a &amp; b"
+
+
 def test_self_closed_title_decodes_entities_like_a_start_tag() -> None:
     closed = "<title/>Hello &amp;copy;</title><p>after</p>"
     opened = "<title>Hello &amp;copy;</title><p>after</p>"
@@ -297,6 +305,18 @@ def test_deeply_nested_iframes_do_not_raise() -> None:
         + "<p>after</p>"
     )
     assert _text(html) == "hello after"
+
+
+def test_bounded_fallback_does_not_leak_script_after_bare_lt() -> None:
+    # Past the re-extract cap, a bare "<" must not swallow the next script tag.
+    depth = 40
+    html = (
+        "<iframe>" * depth
+        + "a < b <script>LEAK</script> z </script> tail"
+        + "</iframe>" * depth
+        + "<p>after</p>"
+    )
+    assert _text(html) == "a < b z tail after"
 
 
 def test_legacy_parser_keeps_iframe_and_xmp_entity_spelling(monkeypatch) -> None:

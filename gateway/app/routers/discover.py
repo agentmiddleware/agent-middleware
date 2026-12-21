@@ -570,14 +570,15 @@ async def get_discovery_manifest(request: Request):
 @router.get(
     "/discover/tools",
     summary="List Available MCP Tools",
-    description="Returns all available MCP tools with their schemas and pricing.",
+    description=(
+        "Returns tool summaries and pricing. Follow mcp_tools_json to "
+        "GET /mcp/tools.json for each tool's inputSchema. Send X-API-Key "
+        "on both requests in production."
+    ),
 )
 async def list_mcp_tools(api_key: str = Depends(verify_api_key)):
     """
-    List all MCP tools available for this API key.
-
-    Tools are returned with full schema definitions suitable for
-    direct use with MCP clients.
+    List tool summaries and link to the manifest containing argument schemas.
     """
     # Ensure local tools are registered (lazy registration, respects flags)
     from ..routers.mcp import _ensure_local_mcp_tools_registered

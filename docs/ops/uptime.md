@@ -21,6 +21,8 @@ The uptime check performs the following validations:
    - Body is exactly one JSON object
    - JSON `status` field equals `"healthy"`
    - JSON `runtime_degradation.degraded` field is `false`
+   - The primary upstream is enabled and up, with a positive whole tool count
+   - When present, the demo echo registration reports `registered`
 
 3. **Readiness** (`https://api.agentmiddleware.dev/health/ready`)
    - HTTP 200 with one JSON object and status `ready`
@@ -101,7 +103,18 @@ Each host has a separate result. Normal TLS validation applies. GitHub still
 checks advance certificate expiry. The probe rejects redirects, incomplete
 responses, bodies over 64 KiB, duplicate JSON keys and nonstandard constants.
 After the first round it waits 20 seconds and retries failed URLs once.
-The socket timeout is 10 seconds. The service caps the entire run at 180 seconds.
+For these hosted APIs, a healthy dependency summary alone is insufficient.
+The primary upstream must report `enabled: true`, status `up` and a positive
+whole tool count. A failed check returns `primary_upstream_unavailable`.
+When the API reports `demo_echo`, its status must be `registered` or the
+probe reports `demo_echo_unavailable`. Older releases omit the field.
+Passing this check does not prove that a demo call will succeed.
+
+The socket timeout is 10 seconds. A healthy API response that takes 10
+seconds or longer counts as a timeout and follows the same retry rule.
+Slow failures retain their specific reason in the log. DNS resolution and
+slow transfers can exceed the socket timeout. The service caps the entire
+run at 180 seconds.
 
 ### Optional site checks
 
@@ -151,6 +164,43 @@ systemctl list-timers amw-uptime.timer
 sudo journalctl -u amw-uptime.service -n 20 --no-pager
 sudo /usr/bin/python3 -I /opt/amw-uptime/uptime_probe.py --check-heartbeat /var/lib/private/amw-uptime/last
 ```
+
+### Observe scheduled coverage
+
+Use a systemd version that supplies `TRIGGER_UNIT` to timer-activated services.
+The service passes `--timer`. An API run counts only when systemd also sets
+`TRIGGER_UNIT=amw-uptime.timer`. The manual service start above can test the
+heartbeat and network, but its result is `unconfirmed`. A direct CLI probe
+is `manual`. Check for a scheduled `complete` event with `source` equal to
+`timer` before relying on the feed. Manual results, site diagnostics and
+older records without all three API paths cannot fill gaps.
+
+Read a single monitor's trusted journal feed. The observer needs a full
+window on each invocation. Include a little extra for the current partial
+slot. Keep the state file in a private directory, serialize observations
+and use a different file per monitor. Run this diagnostic from a checkout
+with permission to read the service journal.
+
+```bash
+set -o pipefail
+umask 077
+mkdir -p "$HOME/.local/state/amw-uptime"
+journalctl -u amw-uptime.service --since "25 hours ago" --no-pager -o cat |
+  python3 -I scripts/ops/uptime_probe.py --observe "$HOME/.local/state/amw-uptime/observer.json"
+```
+
+Each `coverage` record counts the last 288 completed five-minute UTC slots
+for one API host. Start is inclusive and end is exclusive. Samples use
+completion time. An observed slot counts once and remains failed if any
+final result in that slot failed after retries. Unobserved slots remain
+missing. The latest valid sample, including the current unfinished slot,
+sets the live status. Failures take precedence at equal timestamps.
+
+A transition to failed or missing emits `alert`. A return to healthy emits
+`recovery`. The observer exits 0 when both hosts are currently healthy,
+1 for a recent failure or 2 for stale or absent data or state errors.
+Inspect missing and failed counts even on exit 0. The state file records
+transitions for deduplication. It does not establish notification delivery.
 
 ### Alerts and gaps
 

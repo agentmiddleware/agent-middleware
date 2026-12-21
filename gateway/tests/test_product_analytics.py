@@ -18,6 +18,21 @@ from app.services.api_key_service import get_api_key_service
 FAKE_KEY = "phc_test_not_a_real_key"
 
 
+@pytest.fixture(autouse=True)
+def isolated_posthog_settings(monkeypatch):
+    # A previous test can leave the settings cache cold. Prime it before
+    # enabled sets its overrides, or the next test can inherit a fake key.
+    # Blank values also keep a local .env out of the default-off cases.
+    monkeypatch.setenv("POSTHOG_API_KEY", "")
+    monkeypatch.setenv("POSTHOG_HOST", "")
+    get_settings.cache_clear()
+    try:
+        get_settings()
+        yield
+    finally:
+        get_settings.cache_clear()
+
+
 @pytest.fixture
 def sent(monkeypatch):
     calls: list[tuple[str, dict]] = []

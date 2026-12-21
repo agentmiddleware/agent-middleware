@@ -1,0 +1,104 @@
+# Self-Improving Loop — Dataset v1 (Seed)
+
+**Dataset:** v1, seed batch (2 cases) · **Status:** APPROVED and materialized 2026-12-21
+**Approval record:** Christopher, 2026-12-21 ~00:26 PT — per-batch approval per PRD §10.1 (approval covers the listed items only: S1 + S2, nothing else in this file is approved by it).
+**Source cycle:** Phase 1, Cycle 1 mining report — `~/workspace/your_files/amw-self-improving-loop-cycle1-mining-2026-12-21.md`. Supporting evidence: PR #593 close-out — `~/workspace/your_files/amw-pr593-closeout-2026-12-20.md`.
+**Field verification:** at build time (2026-12-21), every id, outcome, credit figure, and build string below was re-read live from the Langfuse v2 observations API (project "AMW Staging") and the staging gateway `GET /v1/receipts`, and cross-checked against the two reports above. Keys were read from the key desk and never printed.
+**Emitter scope:** the **deployed staging gateway only** (trace metadata service `amw-gateway`, scope `amw.langfuse_tracing`), per mining anomaly A1 and standing rule E1 below. Foreign-emitter traces in the same Langfuse project are out of scope for this dataset.
+**Build under test (both cases):** `04131628cb63e39bb0621e7167ed8bab98a5489b` — PR #593 squash-merge commit; the staging deployment build at case creation.
+**Environment:** staging gateway `api-service-staging-staging-fb2e.up.railway.app`, Langfuse project "AMW Staging".
+
+**Honest provenance:** both cases are Ruby's own PR #593 close-out smoke invokes (2026-12-21 ~07:47Z), not organic traffic. They are in the dataset because they are the only two **traced + joined** cases in existence — one per emit path (success / failure) — and they pin the case format end-to-end before organic volume arrives. The mining report's caveat stands: the emit-path behavior they pin is already covered by the port's 49-test suite; their marginal value is the joined trace+receipt shape, which the offline suite cannot see.
+
+**Case format (pinned by this seed):** each case carries trace id, receipt id, tool, invoke envelope + inputs as recorded, outcome class, the stored receipt's money/build facts, and a numbered evaluator-assertion list. Every assertion is labeled **EVALUABLE** (the stored data decides it today) or **NOT-YET-EVALUABLE** (with the reason). No assertion in this dataset depends on a value that was not in a record Ruby read.
+
+**Common invoke envelope (both cases):** JSON-RPC `tools/call`, POST `/mcp/messages`, `X-API-Key` auth (key id `key_841e054b4e01`, finance-echo staging key), permit `permit-525710f52a3f4130`, subject wallet `agt-7e3de4c6b0be`, governed tool `finance.e89d6b4a4f741ee8774ad05cddea15bbc9b730aac58cff0a161955d0b14faa01` (upstream `partner.echo`, counterparty `amw-financial-tools-staging.up.railway.app`). Both traces have the same two-span shape: root span named for the tool, child span `governed_invoke`.
+
+---
+
+## Case S1 — success
+
+| Field | Value |
+|---|---|
+| Trace id | `2014ce715e204c8d89e4b126a5b67ce7` |
+| Receipt id | `rcpt-74960764ac924374` |
+| Outcome class | `success` |
+| Tool | `finance.e89d6b4a4f741ee8774ad05cddea15bbc9b730aac58cff0a161955d0b14faa01` |
+| Invoke window | 2026-12-21T07:47:19.37Z → 07:47:21.69Z (HTTP 200; echo returned the message) |
+| Invoke inputs (as recorded) | arguments `{"message": "pr593-closeout-smoke-2026-12-20"}` (close-out report, Step 3, attempt 2) |
+| Trace | start 2026-12-21T07:47:21.614Z, end 07:47:22.339Z; root-span metadata: `receipt_id` = `rcpt-74960764ac924374`, `permit_id` = `permit-525710f52a3f4130`, `outcome` = `success`, `latency_ms` = 724 |
+| Receipt (stored) | created 2026-12-21T07:47:22.256778Z; `outcome` = `success`, `reason_code` = null; `credits_authorized` = 1.00000000, `credits_charged` = 1.00000000; `gateway_build` = `04131628cb63e39bb0621e7167ed8bab98a5489b`; idempotency record `idm-0a1e81b8d2b34140`; dispatch `dsp-4f8f47a0312241a2`; `request_hash` = `e9c89c251fdc4d88cf48578670dab5915b4b8cea5ff33cfd2b16147ecd6251e2`; signed, `signature_key_id` = `amw-staging-ed25519-2026-10` |
+
+**Evaluator assertions — S1**
+
+| # | Assertion | Status |
+|---|---|---|
+| S1-A | **Join exact:** a trace exists for the invoke, and its root-span metadata `receipt_id` equals the stored receipt's `receipt_id` (`rcpt-74960764ac924374`). | EVALUABLE — holds on current data |
+| S1-B | **Outcome agreement:** trace metadata `outcome` equals the receipt's stored `outcome` (`success` = `success`). | EVALUABLE — holds |
+| S1-C | **Build pin:** the receipt's `gateway_build` equals the build under test (`04131628cb63e39bb0621e7167ed8bab98a5489b`). | EVALUABLE — holds |
+| S1-D | **Success-class money consistency:** `credits_charged` equals `credits_authorized` (1.0 = 1.0) on a success outcome. | EVALUABLE — holds |
+| S1-E | **Scope-minted trace id:** the trace's id equals the trace id minted in the invoke scope at invoke time. | **NOT-YET-EVALUABLE** — no independent record of the minted id exists in stored data: receipts carry no `trace_id` field (PRD R2 deliberately keeps the receipt-row column out of scope; the receipt schema re-read at build time confirms no such field), and no archived invoke response records the minted id separately from the emitted trace itself. Comparing the trace to itself would be tautological. Becomes evaluable only if a future cycle captures the minted id at invoke time (invoke response or gateway log) as a second source. |
+
+---
+
+## Case S2 — failed_refunded
+
+| Field | Value |
+|---|---|
+| Trace id | `f63823078e374398a4baa53ddb915aa0` |
+| Receipt id | `rcpt-6585e5efcef8425c` |
+| Outcome class | `failed_refunded` — `reason_code` = `upstream_returned_error`, trace `error_type` = `GovernedToolError` |
+| Tool | `finance.e89d6b4a4f741ee8774ad05cddea15bbc9b730aac58cff0a161955d0b14faa01` |
+| Invoke window | 2026-12-21T07:47:05.99Z → 07:47:08.18Z (HTTP 200 with JSON-RPC error `-32006 upstream_returned_error` — the upstream echo tool requires a `message` argument; the harness default sent `reference`) |
+| Invoke inputs (as recorded) | harness-default argument shape: a `reference` argument instead of the required `message` (close-out report, Step 3, attempt 1). The literal argument value was not retained in any record; the stored receipt binds the request by `request_hash` = `564dd83aa08a3c5da5593cc00e6ec017ce4d7353117f69ca53fdfaf950cb161d`. No value is invented here to fill that gap. |
+| Trace | start 2026-12-21T07:47:07.670Z, end 07:47:08.895Z; root-span metadata: `receipt_id` = `rcpt-6585e5efcef8425c`, `permit_id` = `permit-525710f52a3f4130`, `outcome` = `failed_refunded`, `error_type` = `GovernedToolError`, `latency_ms` = 1224 |
+| Receipt (stored) | created 2026-12-21T07:47:08.712333Z; `outcome` = `failed_refunded`, `reason_code` = `upstream_returned_error`; `credits_authorized` = 1.00000000, `credits_charged` = 0 (stored as `0E-8`); `gateway_build` = `04131628cb63e39bb0621e7167ed8bab98a5489b`; idempotency record `idm-bd9d7b37851d424c`; dispatch `dsp-ff5ac41ac00a40fa`; signed, `signature_key_id` = `amw-staging-ed25519-2026-10` |
+
+**Evaluator assertions — S2**
+
+| # | Assertion | Status |
+|---|---|---|
+| S2-A | **Join exact:** a trace exists for the invoke, and its root-span metadata `receipt_id` equals the stored receipt's `receipt_id` (`rcpt-6585e5efcef8425c`). | EVALUABLE — holds on current data |
+| S2-B | **Outcome agreement:** trace metadata `outcome` equals the receipt's stored `outcome` (`failed_refunded` = `failed_refunded`), and the failure descriptors are consistent across the join (receipt `reason_code` = `upstream_returned_error`; trace `error_type` = `GovernedToolError`). | EVALUABLE — holds |
+| S2-C | **Refund invariant (money):** on a `failed_refunded` outcome the receipt carries no net charge — `credits_charged` = 0 against `credits_authorized` = 1.0. | EVALUABLE — holds (charged stored as `0E-8`) |
+| S2-D | **Build pin:** the receipt's `gateway_build` equals the build under test (`04131628cb63e39bb0621e7167ed8bab98a5489b`). | EVALUABLE — holds |
+| S2-E | **Scope-minted trace id:** the trace's id equals the trace id minted in the invoke scope at invoke time. | **NOT-YET-EVALUABLE** — same reason as S1-E: no independent stored record of the minted id exists (no `trace_id` on the receipt; no archived invoke response), so there is nothing to compare the emitted trace id against. |
+
+---
+
+## Standing dataset-construction rule — E1 (emitter filter before joining)
+
+From mining anomaly A1 / evaluator candidate E1. This is a **dataset-construction rule for the mining procedure**, adopted for all future cycles; it is not a gateway check and has not gone through rule graduation.
+
+> Before any trace may enter a proposed batch, the mining procedure verifies the trace's emitter: the trace's service/build identity must match the target deployment (for staging cycles: service `amw-gateway`, and the receipt's `gateway_build` must be a build of the deployed staging gateway), **and** the trace metadata's `receipt_id` must resolve in the target environment's receipt store. A trace failing either test is flagged in the cycle report — never silently dropped, never joined.
+
+*Why:* the Langfuse "AMW Staging" project also contains traces from a local-run gateway instance using the same keys (mining §3, A1: traces `a48359481953445ba129214a63c671f7` and `110af037d88c46809318976045ce409a`, the latter carrying receipt `rcpt-3f3f245838844e09`, which does not exist in staging's receipt store). A legitimately traced invoke always carries a resolvable receipt id (proven 2/2 in the cycle-1 window, and pinned by S1-A/S2-A), so a non-resolving trace is foreign or a genuine tracing defect — either way it is flagged, not absorbed. Both seed cases pass E1.
+
+---
+
+## Held candidates — not in v1; each enters only via a future approved batch
+
+Entry condition for all: **a traced instance exists** (a staging-gateway trace, E1-clean, joined to its receipt). Expected first eligibility: the cycle-2 re-run — **2026-12-28** backstop, or earlier on ≥20 traced joined non-smoke invokes, or immediately after the next staging battery/deploy (per the cycle-1 re-run trigger).
+
+| # | Candidate | Source pattern | Entry condition | Evaluator shape (proposed, unapproved) |
+|---|---|---|---|---|
+| H1 | First traced `permit_tool_not_allowed` denial | Mining P1 (6 untraced instances) | First traced denial of this class | Join checks + `credits_charged` = 0 + denial reason preserved in trace metadata |
+| H2 | First traced `permit_budget_exceeded` denial | Mining P3 (2 untraced instances) | First traced denial of this class | Same shape as H1 |
+| H3 | First traced `duplicate_request_new_key` outcome | Mining P4 (1 untraced instance — the corpus's only idempotency-boundary outcome) | First traced instance | Exactly one receipt minted for the idempotency record; outcome class as recorded |
+| H4 | First traced `insufficient_funds` failed_refunded | Mining P5 (1 untraced instance) | First traced instance | Money-invariant check as in S2-C |
+| H5 | First traced `delivery_uncertain` or cancellation | Mining A2 (zero instances anywhere yet) | First occurrence of either class, whenever it happens — highest priority when it appears; closes the dataset's biggest coverage hole | To be specified with the instance, in that cycle's batch |
+
+---
+
+## How cycle 2 grows this dataset
+
+- **Append, never silently edit.** New cases are added as new entries with their source cycle cited. An existing case's expected values are never changed in place; if gateway behavior legitimately changes, the case is re-triaged in the cycle report (PRD §9, dataset rot) and its disposition recorded.
+- **Every change is a per-batch approval.** Additions, edits, retirements, and any change to an evaluator assertion are boundary changes: they arrive in the cycle's batch summary and take effect only with Christopher's explicit approval (PRD R10). Rejected candidates stay on record with their reason (R11) so the loop does not re-propose them.
+- **This file is the human-readable record.** Landing the approved cases in the deployed repo (`gateway/tests/fixtures/loop-dataset/`, PRD R7) and wiring evaluator execution are Phase 1-exit / Phase 2 work, done through the ordinary PR path — not by this artifact, and no backtest or evaluator run has been performed against these cases yet.
+- **Cycle-2 inputs already fixed:** same staging key union for receipt comparability (mining A4), E1 emitter filter before joining, and the re-run trigger above with the 2026-12-28 hard stop.
+
+---
+
+## Retention note (added 2026-12-21, export-on-approval)
+
+Raw trace JSON for both seed cases was exported from Langfuse at approval time to `~/workspace/self-improving-loop/exports/` (`trace-2014ce715e204c8d89e4b126a5b67ce7.json`, `trace-f63823078e374398a4baa53ddb915aa0.json`; v2 observations API, verified: each parses and contains its trace id + receipt metadata). **Re-decision trigger:** revisit the Langfuse retention plan when traced volume approaches ~5,000 traced invokes/month, or when any approved-but-unexported trace nears the free-tier retention expiry — whichever comes first. Every future approved case is exported the same way at batch approval, so the dataset's source material never depends solely on the free-tier window.

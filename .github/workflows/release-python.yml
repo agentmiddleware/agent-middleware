@@ -133,3 +133,8 @@ jobs:
           done
           "$python_bin" -I .github/scripts/verify_installed_sdk.py
           "$python_bin" -I verifier/check_vectors.py
+      - name: Check the published wheel against the examples
+        run: |
+          python_bin="$RUNNER_TEMP/sdk-pypi/bin/python"
+          "$python_bin" -m pip install -r gateway/requirements.txt pytest==9.2.0
+          bash .github/scripts/verify_installed_examples.sh "$python_bin"

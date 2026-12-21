@@ -57,6 +57,9 @@ async def test_admin_gate_and_disabled_status(client, clean_database, monkeypatc
             settings, name, {uuid4().hex: {}} if name == "MCP_INTENT_POLICIES" else True
         )
         report = await _admin_status(client)
+        dispatches = report["dispatches"]
+        assert dispatches.pop("active_idle_seconds") == 11_430
+        assert dispatches.pop("terminal_idle_seconds") == 300
         assert all(v in (0, None) for group in report.values() for v in group.values())
         assert (
             await client.get(STATUS, headers=tenant["agent_headers"])
@@ -351,3 +354,46 @@ async def test_damaged_confirmation_cannot_hide_uncertainty(
             async with get_session_factory()() as session, session.begin():
                 key = await session.get(SigningKeyModel, signed["kid"])
                 key.status = original_status
+
+
+@pytest.mark.parametrize(
+    ("age", "terminal", "active"),
+    [(60, 0, 0), (600, 1, 0), (11_490, 1, 1)],
+)
+async def test_health_and_pilot_agree_on_overdue_dispatches(
+    client, clean_database, monkeypatch, age, terminal, active
+):
+    from types import SimpleNamespace
+    from app.core.health import _check_upstream_mcp
+    from tests.test_budget_release_sweep import _set_updated_at
+
+    for state in ("dispatched", "succeeded"):
+        seed = await _seed_attempt(
+            client,
+            suffix=uuid4().hex,
+            state=state,
+            result_payload={"content": []} if state == "succeeded" else None,
+        )
+        await _set_updated_at(seed.attempt_id, age=timedelta(seconds=age))
+    settings = get_settings()
+    monkeypatch.setattr(settings, "MCP_UPSTREAM_ENABLED", True)
+    monkeypatch.setattr(settings, "MCP_UPSTREAM_MULTI_TOOL_ENABLED", False)
+    registry = SimpleNamespace(
+        get_local=lambda name: {
+            "service_id": name,
+            "execution_backend": "upstream_mcp",
+        },
+        get_executor=lambda _: object(),
+    )
+    monkeypatch.setattr(
+        "app.services.service_registry.get_service_registry", lambda: registry
+    )
+    health = (await _check_upstream_mcp())["dispatch_metrics"]
+    pilot = (await pilot_metrics.pilot_status())["dispatches"]
+    assert health["reconciliation_backlog"] == pilot["overdue"] == active + terminal
+    for report in (health, pilot):
+        assert report["unfinalized_terminal"] == terminal
+        assert report["stale_active"] == active
+        assert report["active_idle_seconds"] == 11_430
+        assert report["terminal_idle_seconds"] == 300
+        assert report["releasable_budget"] == report["budget_only"] == 0

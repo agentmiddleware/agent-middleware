@@ -405,6 +405,16 @@ class RouterImportTests(TreeCase):
 
 
 class SuppressionCommentTests(TreeCase):
+    def test_an_issue_reference_does_not_exempt_a_comment(self) -> None:
+        self.write(
+            "gateway/app/a.py",
+            "# TODO(#123): handle the retry\nimport os  # noqa: F401  # issue #99\n",
+        )
+        self.assertEqual(
+            [(f.line, f.detail) for f in self.scan("AMW003")],
+            [(1, "excuses a workaround or defers work"), (2, "silences a checker")],
+        )
+
     def test_flags_comments_that_silence_a_checker(self) -> None:
         self.write(
             "gateway/app/a.py",
@@ -908,6 +918,22 @@ class PullRequestEvidenceTests(unittest.TestCase):
     def test_a_claim_in_prose_is_not_evidence(self) -> None:
         body = "## Validation\n\n- Tests: 22 passed\n- Other checks: ruff clean\n"
         self.assertEqual(self.details(body), ["Validation has no evidence block"])
+
+    def test_only_evidence_in_the_template_validation_section_counts(self) -> None:
+        path = checks.REPO_ROOT / ".github" / "PULL_REQUEST_TEMPLATE.md"
+        template = path.read_text(encoding="utf-8")
+        before, heading, after = template.partition("## Risk and compatibility")
+        self.assertTrue(heading)
+        marker = self.block(self.HEAD)
+        missing = ["Validation has no evidence block"]
+        self.assertEqual(self.details(template), missing)
+        for insert in ("", "``` text\n\n```\n", "~~~text\n", "```\n9 passed\n```\n"):
+            body = f"{before}{insert}{heading}\n{marker}\n{after}"
+            self.assertEqual(self.details(body), missing, insert)
+        related = f"{before}## Related issues\n{marker}\n\n{heading}{after}"
+        self.assertEqual(self.details(related), missing)
+        filled = f"{before}### Commands\n\n{marker}\n\n{heading}{after}"
+        self.assertEqual(self.details(filled), [])
 
     def test_evidence_for_a_commit_of_the_pull_request_passes(self) -> None:
         body = f"## Validation\n\n{self.block(self.HEAD)}\n- Exit code: 0\n\n## Risk\n\nNone.\n"

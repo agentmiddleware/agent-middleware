@@ -22,28 +22,36 @@ function makePage(fetchResponse, options = {}) {
     "try-wallet-id",
     "try-email",
     "try-email-error",
+    "reveal-try-key",
+    "reveal-try-wallet",
     "copy-try-key",
     "copy-try-wallet",
   ];
   const elements = new Map(ids.map((id) => [id, {
     disabled: false,
     hidden: id === "try-key-result" || id === "try-email-error",
+    type: id === "try-api-key" || id === "try-wallet-id" ? "password" : "",
     textContent: "",
     value: "",
     listeners: {},
     addEventListener(event, listener) { this.listeners[event] = listener; },
-    focus() {},
-    select() {},
+    setAttribute(name, value) { this[name] = value; },
+    focus() { this.focused = true; },
+    select() { this.selected = true; },
     set innerHTML(_) { throw new Error("API data must not be inserted as HTML"); },
   }]));
   const requests = [];
   const copies = [];
+  const visibility = [];
   const session = new Map(Object.entries(options.session || {}));
   const forbidden = () => { throw new Error("key must not be persisted, logged, or sent to analytics"); };
   const context = createContext({
     AbortController, setTimeout, clearTimeout,
     document: {
       referrer: options.referrer || "",
+      addEventListener(name, listener) {
+        if (name === "visibilitychange") visibility.push(listener);
+      },
       getElementById(id) { return elements.get(id); },
       set cookie(_) { forbidden(); },
     },
@@ -62,7 +70,10 @@ function makePage(fetchResponse, options = {}) {
       throw new Error(`unexpected fetch URL: ${url}`);
     },
     navigator: {
-      clipboard: { async writeText(value) { copies.push(value); } },
+      clipboard: { async writeText(value) {
+        if (options.copyFails) throw new Error("clipboard blocked");
+        copies.push(value);
+      } },
       sendBeacon: forbidden,
     },
     localStorage: { setItem: forbidden, getItem: forbidden },
@@ -86,6 +97,10 @@ function makePage(fetchResponse, options = {}) {
     requests,
     copies,
     session,
+    hide() {
+      context.document.hidden = true;
+      for (const listener of visibility) listener();
+    },
     async click(id) {
       const element = elements.get(id);
       assert.equal(typeof element?.listeners.click, "function", `${id} has a click handler`);
@@ -212,6 +227,43 @@ test("one demo POST shows key and wallet once, copies both, and sends one creden
   assert.equal(page.session.size, 0);
 });
 
+test("test credentials can be revealed separately and are hidden on copy and tab switch", async () => {
+  const page = makePage(async () => issued());
+  await page.click("get-try-key");
+  assert.match(html, /id="try-api-key" type="password" readonly/);
+  assert.match(html, /id="try-wallet-id" type="password" readonly/);
+  const key = page.elements.get("try-api-key");
+  const wallet = page.elements.get("try-wallet-id");
+  await page.click("reveal-try-key");
+  assert.equal(key.type, "text");
+  assert.equal(wallet.type, "password");
+  await page.click("copy-try-key");
+  assert.equal(key.type, "password");
+  await page.click("reveal-try-wallet");
+  assert.equal(wallet.type, "text");
+  await page.click("reveal-try-key");
+  page.hide();
+  assert.equal(key.type, "password");
+  assert.equal(wallet.type, "password");
+  assert.equal(page.elements.get("reveal-try-wallet")["aria-label"], "Reveal wallet ID");
+  assert.deepEqual(page.copies, ["test_key"]);
+  assert.equal(page.requests.length, 2);
+});
+
+test("blocked clipboard requires explicit reveal before selecting a credential", async () => {
+  const page = makePage(async () => issued(), { copyFails: true });
+  await page.click("get-try-key");
+  const wallet = page.elements.get("try-wallet-id");
+  await page.click("copy-try-wallet");
+  assert.equal(wallet.type, "password");
+  assert.equal(page.elements.get("reveal-try-wallet").focused, true);
+  await page.click("reveal-try-wallet");
+  await page.click("copy-try-wallet");
+  assert.equal(wallet.selected, true);
+  assert.equal(wallet.focused, true);
+  assert.deepEqual(page.copies, []);
+});
+
 test("stored UTM is overridden by URL values and first external referrer is retained", async () => {
   const page = makePage(async () => issued(), {
     search: "?utm_source=newsletter&utm_medium=%20&utm_term=receipts",
@@ -277,7 +329,7 @@ test("invalid optional email is omitted while wallet signup and key display cont
   }
 });
 
-test("signup failure is silent and leaves the issued key visible", async () => {
+test("signup failure is silent and leaves the issued key available", async () => {
   const page = makePage(async () => issued("secret_key", "wallet_failure"), {
     signupResponse: async () => { throw new Error("signup unavailable"); },
   });

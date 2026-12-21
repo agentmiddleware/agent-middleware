@@ -597,6 +597,10 @@ async def lifespan(app: FastAPI):
 
     await product_analytics.shutdown()
 
+    from .core import langfuse_tracing
+
+    await langfuse_tracing.shutdown()
+
     if cleanup_task:
         cleanup_task.cancel()
         try:

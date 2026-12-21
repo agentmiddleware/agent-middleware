@@ -278,8 +278,14 @@ def _sidebar(
             title = html.escape(page["title"])
             href = page.get("href")
             if href:
+                description = page.get("description")
+                if not isinstance(description, str) or not description.strip():
+                    raise DocsBuildError(
+                        f"nav href entry {page.get('title')!r} needs a description for docs search"
+                    )
+                desc = html.escape(description.strip(), quote=True)
                 markup.append(
-                    f'<li><a href="{_safe_href(href)}">{title}</a></li>'
+                    f'<li><a href="{_safe_href(href)}" data-description="{desc}">{title}</a></li>'
                 )
                 continue
             slug = page["slug"]

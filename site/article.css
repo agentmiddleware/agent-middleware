@@ -5,8 +5,38 @@
   padding: clamp(2.5rem, 5vw, 4rem) var(--gutter) clamp(4rem, 8vw, 6rem);
 }
 
+/* Masthead rules live here so article pages do not need home.css or compare.css. */
 .article-page .ledger-masthead {
-  margin-bottom: 2rem;
+  border-top: 3px solid var(--ledger-ink);
+  border-bottom: 1px solid var(--ledger-ink);
+  margin: 0 0 2rem;
+  padding: 10px 0 12px;
+  box-shadow: 0 4px 0 -3px var(--ledger-ink);
+}
+
+.article-page .ledger-masthead-row {
+  max-width: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 24px;
+  justify-content: space-between;
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+
+.article-page .ledger-masthead-center {
+  font-weight: 500;
+  color: var(--ledger-muted);
+}
+
+@media (max-width: 720px) {
+  .article-page .ledger-masthead-center {
+    display: none;
+  }
 }
 
 .article-page h1 {

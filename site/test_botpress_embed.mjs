@@ -89,7 +89,7 @@ test("homepage CSP widens only the approved Botpress directives", () => {
   assert.equal(csp.match(/unsafe-inline/g).length, 1, "unsafe-inline appears exactly once");
 });
 
-const INJECT = '<script src="https://cdn.botpress.cloud/webchat/v3.7/inject.js"></script>';
+const INJECT = '<script src="https://cdn.botpress.cloud/webchat/v3.7/inject.js" defer></script>';
 const CONFIG =
   '<script src="https://files.bpcontent.cloud/2025/08/20/22/20250820224742-U4AVK59V.js" defer></script>';
 

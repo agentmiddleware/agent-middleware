@@ -307,32 +307,22 @@ def declared_engines(text: str) -> list[str]:
 def agent_of(pr: dict) -> str:
     """Name the engine or engines that wrote the pull request.
 
-    Every engine posts from one account, so this reads the signals Engine Review Pass
-    reads, in its order. A branch prefix the gate accepts as an engine decides. Any
-    other branch is read from what it declares: its commits that are not merges first,
-    then the pull request body, then an `author-engine:` label. Two engines that share
-    a pull request are both kept.
-
-    The log names an author where the gate would stop, so it differs from the gate
-    in these ways. The gate lets a `ci/` prefix stand as the author; that names no
-    engine, so here such a branch is read from what it declares. The gate rejects a
-    branch name with no prefix at all; here what such a branch declares is read. The
-    gate trims white space from a prefix; here it is taken as it is. The gate fails when its sources disagree or name an engine it does not know; here the
-    first source that declares anything is used as written. And a branch that declares
-    nothing is named after its prefix when that is an engine the gate does not list.
+    The review gate excludes both an engine prefix and declared contributors.
+    Keep all those names in the audit log, including when sources disagree.
+    The log also records declared authors on an unprefixed branch. Without
+    declarations, an unrecognized engine prefix is a last resort.
     """
     prefix = (
         pr["headRefName"].split("/", 1)[0].lower() if "/" in pr["headRefName"] else ""
     )
-    if prefix in AUTHOR_PREFIXES:
-        return prefix
     commits = [node["commit"] for node in pr.get("declared", {}).get("nodes", [])]
     sources = (
         [
             engine
             for commit in commits
-            if commit["parents"]["totalCount"] <= 1
-            for engine in declared_engines(commit["message"])
+            # Older audit snapshots stored only the commit id.
+            if "parents" in commit and commit["parents"]["totalCount"] <= 1
+            for engine in declared_engines(commit.get("message", ""))
         ],
         declared_engines(pr.get("body") or ""),
         [
@@ -341,9 +331,11 @@ def agent_of(pr: dict) -> str:
             if (named := AUTHOR_LABEL.fullmatch(label["name"].strip(JS_SPACES)))
         ],
     )
-    for engines in sources:
-        if engines:
-            return "+".join(sorted(set(engines)))
+    authors = {engine for engines in sources for engine in engines}
+    if prefix in AUTHOR_PREFIXES:
+        authors.add(prefix)
+    if authors:
+        return "+".join(sorted(authors))
     if prefix in OTHER_ENGINES:
         return prefix
     return f"unknown ({prefix}/)" if prefix else "unknown"

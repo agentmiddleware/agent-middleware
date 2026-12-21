@@ -387,7 +387,9 @@ async def _check_upstream_mcp() -> dict[str, Any]:
             "status": (
                 "not_configured"
                 if not enabled
-                else "registered" if issue is None else "unavailable"
+                else "registered"
+                if issue is None
+                else "unavailable"
             ),
         }
         if enabled and issue is not None:

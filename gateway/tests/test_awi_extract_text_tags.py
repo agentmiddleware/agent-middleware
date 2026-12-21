@@ -132,6 +132,26 @@ def test_script_inside_noframes_does_not_leak() -> None:
     assert _text(html) == "after"
 
 
+def test_script_inside_xmp_does_not_leak() -> None:
+    html = "<xmp><script>LEAK</script></xmp><p>after</p>"
+    assert _text(html) == "after"
+
+
+def test_script_inside_textarea_does_not_leak() -> None:
+    html = "<textarea><script>LEAK</script></textarea><p>after</p>"
+    assert _text(html) == "after"
+
+
+def test_script_inside_title_does_not_leak() -> None:
+    html = "<title><script>LEAK</script></title><p>after</p>"
+    assert _text(html) == "after"
+
+
+def test_style_inside_xmp_does_not_leak() -> None:
+    html = "<xmp><style>LEAK</style></xmp><p>after</p>"
+    assert _text(html) == "after"
+
+
 def test_iframe_plain_text_still_extracted() -> None:
     html = "<iframe>hello</iframe><p>after</p>"
     assert _text(html) == "hello after"
@@ -154,6 +174,6 @@ def test_escaped_script_phrase_in_ordinary_text_is_kept() -> None:
 
 def test_escaped_style_in_ordinary_text_is_kept() -> None:
     assert (
-        _text("before &lt;style&gt;x&lt;/style&gt; after")
-        == "before <style>x</style> after"
+        _text("before &lt;style&gt;body{color:red}&lt;/style&gt; after")
+        == "before <style>body{color:red}</style> after"
     )

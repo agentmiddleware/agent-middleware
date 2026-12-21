@@ -283,6 +283,22 @@ def test_legacy_set_cdata_mode_without_escapable_decodes_title_and_textarea(
     assert _text(closed_area) == _text(opened_area) == "see &amp; x"
 
 
+def test_style_end_inside_script_does_not_hide_attributed_script_end() -> None:
+    html = "<script>LEAK</style> y</script\t foo><p>after</p>"
+    assert _text(html) == "after"
+
+
+def test_deeply_nested_iframes_do_not_raise() -> None:
+    depth = 300
+    html = (
+        "<iframe>" * depth
+        + "hello <script>LEAK</script>"
+        + "</iframe>" * depth
+        + "<p>after</p>"
+    )
+    assert _text(html) == "hello after"
+
+
 def test_legacy_parser_keeps_iframe_and_xmp_entity_spelling(monkeypatch) -> None:
     _install_legacy_html_parser(monkeypatch)
     iframe = "<iframe>a &amp;lt;b&amp;gt; <script>LEAK</script> &amp;copy;</iframe><p>after</p>"

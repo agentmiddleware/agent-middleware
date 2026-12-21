@@ -29,13 +29,52 @@ _RAWTEXT_OR_RCDATA_CONTAINERS = frozenset(
 )
 # title/textarea are escapable RCDATA. The rest are rawtext (entities stay literal).
 _ESCAPABLE_CONTAINERS = frozenset({"textarea", "title"})
-# Older HTMLParser builds only treat an exact ``</script>`` / ``</style>`` as the
-# end of CDATA, so an attributed end tag is delivered as character data and skip
-# never clears. Recognize the HTML5 end-tag shape ourselves when that happens.
-_CDATA_END_IN_DATA = re.compile(
-    r"</(script|style)(?=[\t\n\r\f />])[^>]*>",
-    re.IGNORECASE,
-)
+# Each rawtext re-extract parses another container. A few hundred nested
+# iframes would otherwise hit the recursion limit and fail the whole extract.
+_MAX_RAWTEXT_REEXTRACT_DEPTH = 32
+
+
+def _strip_markup_bounded(data: str) -> str:
+    """Drop script/style and other tags without starting another parser."""
+    parts: list[str] = []
+    index = 0
+    length = len(data)
+    while index < length:
+        if data[index] != "<":
+            parts.append(data[index])
+            index += 1
+            continue
+        end = data.find(">", index + 1)
+        if end < 0:
+            parts.append(data[index:])
+            break
+        tag_name = _tag_name_at(data, index)
+        if tag_name in ("script", "style"):
+            match = re.compile(
+                rf"</{tag_name}(?=[\t\n\r\f />])[^>]*>",
+                re.IGNORECASE,
+            ).search(data, end + 1)
+            if match is None:
+                break
+            parts.append(" ")
+            index = match.end()
+            continue
+        parts.append(" ")
+        index = end + 1
+    return "".join(parts)
+
+
+def _tag_name_at(data: str, index: int) -> str:
+    cursor = index + 1
+    length = len(data)
+    if cursor < length and data[cursor] == "/":
+        cursor += 1
+    while cursor < length and data[cursor] in " \t\n\r\f":
+        cursor += 1
+    start = cursor
+    while cursor < length and (data[cursor].isalnum() or data[cursor] in "-:"):
+        cursor += 1
+    return data[start:cursor].lower()
 
 
 class _ScriptStyleStrippingTextExtractor(HTMLParser):
@@ -53,6 +92,7 @@ class _ScriptStyleStrippingTextExtractor(HTMLParser):
         self._skip_tag: str | None = None
         self._rawtext_depth = 0
         self._rawtext_tag: str | None = None
+        self._reextract_depth = 0
 
     def _set_cdata_mode(self, tag: str) -> None:
         # title/textarea must stay escapable. set_cdata_mode defaults escapable
@@ -76,12 +116,15 @@ class _ScriptStyleStrippingTextExtractor(HTMLParser):
         return bool(self._escapable) or self.cdata_elem is None
 
     def _reextract(self, data: str, *, preserve_entities: bool) -> str:
+        if self._reextract_depth >= _MAX_RAWTEXT_REEXTRACT_DEPTH:
+            return _strip_markup_bounded(data)
         # A second pass with convert_charrefs=True would decode surviving
         # references. Re-escape ampersands so one unescape restores the
         # spelling we already have, whether that is source text or one decode.
         if preserve_entities:
             data = data.replace("&", "&amp;")
         nested = _ScriptStyleStrippingTextExtractor()
+        nested._reextract_depth = self._reextract_depth + 1
         nested.feed(data)
         nested.close()
         return nested.text()
@@ -142,8 +185,15 @@ class _ScriptStyleStrippingTextExtractor(HTMLParser):
         if self._skip_depth:
             # Parsers before the HTML5 end-tag backport leave ``</script\t foo>``
             # inside the skipped data, so the matching handle_endtag never runs.
-            match = _CDATA_END_IN_DATA.search(data)
-            if match is None or match.group(1).lower() != self._skip_tag:
+            # Match the open element only. An earlier ``</style>`` inside a
+            # script (or the reverse) must not hide the real end tag in the
+            # same chunk, which is how 3.13.5 delivers attributed end tags.
+            match = re.search(
+                rf"</{re.escape(self._skip_tag or '')}(?=[\t\n\r\f />])[^>]*>",
+                data,
+                re.IGNORECASE,
+            )
+            if match is None:
                 return
             self._skip_depth = 0
             self._skip_tag = None

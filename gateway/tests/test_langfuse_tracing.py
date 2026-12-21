@@ -2027,3 +2027,331 @@ async def test_disabled_scope_stays_disabled_until_return(
         await adapter.invoke(request)
     await langfuse_tracing.drain_pending()
     assert local_collector == []
+
+
+# --- instance identity ---------------------------------------------------------
+#
+# Rule E1 (Self-Improving Loop dataset) attests a trace's emitter. The
+# gateway resolves an instance identity once per process and carries it
+# on the root span's trace metadata: deployment_id anchors the identity
+# to a Railway deployment mining can check against deployment history,
+# instance_id groups traces by emitting process, and instance_source
+# labels how the identity was obtained, so a local or configured
+# emitter can never present as a platform one. The fields are
+# attestation against accidental foreign emitters (a local run sharing
+# the Langfuse project), not authentication of origin.
+
+
+@pytest.fixture
+def fresh_instance_identity(monkeypatch):
+    """Reset the identity resolver's per-process cache for one test."""
+    monkeypatch.setattr(langfuse_tracing, "_instance_identity", None, raising=False)
+    monkeypatch.setattr(
+        langfuse_tracing, "_instance_identity_resolved", False, raising=False
+    )
+
+
+def test_payload_carries_instance_metadata():
+    identity = langfuse_tracing.InstanceIdentity(
+        instance_id="boot-uuid-1",
+        deployment_id="deployment-123",
+        instance_source="railway",
+    )
+    payload = build_invoke_payload(
+        **_payload_kwargs(receipt_id=None, identity=identity)
+    )
+    root_attributes = _attributes(_spans(payload)[0])
+    assert root_attributes["langfuse.trace.metadata.instance_id"] == "boot-uuid-1"
+    assert root_attributes["langfuse.trace.metadata.deployment_id"] == "deployment-123"
+    assert root_attributes["langfuse.trace.metadata.instance_source"] == "railway"
+    # The existing linkage metadata is unchanged alongside the identity.
+    assert root_attributes["langfuse.trace.metadata.permit_id"] == "permit-1"
+    assert root_attributes["langfuse.trace.metadata.outcome"] == "succeeded"
+
+    # A local identity has no deployment to anchor to: the deployment
+    # key is omitted, not emitted empty.
+    local = langfuse_tracing.InstanceIdentity(
+        instance_id="boot-uuid-2",
+        deployment_id=None,
+        instance_source="local",
+    )
+    payload = build_invoke_payload(**_payload_kwargs(receipt_id=None, identity=local))
+    root_attributes = _attributes(_spans(payload)[0])
+    assert root_attributes["langfuse.trace.metadata.instance_id"] == "boot-uuid-2"
+    assert root_attributes["langfuse.trace.metadata.instance_source"] == "local"
+    assert "langfuse.trace.metadata.deployment_id" not in root_attributes
+
+
+def test_payload_omits_instance_metadata_when_identity_absent():
+    # Byte-compat pin: with no identity supplied, the root span's
+    # metadata attribute set is exactly the pre-identity set.
+    payload = build_invoke_payload(**_payload_kwargs(receipt_id=None))
+    root_attributes = _attributes(_spans(payload)[0])
+    metadata_attributes = {
+        key: value
+        for key, value in root_attributes.items()
+        if key.startswith("langfuse.trace.metadata.")
+    }
+    assert metadata_attributes == {
+        "langfuse.trace.metadata.permit_id": "permit-1",
+        "langfuse.trace.metadata.outcome": "succeeded",
+        "langfuse.trace.metadata.latency_ms": "1250",
+    }
+
+
+def test_instance_identity_prefers_railway_deployment(
+    monkeypatch, fresh_instance_identity
+):
+    monkeypatch.setenv("RAILWAY_DEPLOYMENT_ID", "deployment-abc")
+    monkeypatch.setenv("RAILWAY_REPLICA_ID", "replica-7")
+    # A configured id never wins over a platform identity.
+    monkeypatch.setenv("AMW_INSTANCE_ID", "configured-must-not-win")
+    identity = langfuse_tracing.gateway_instance_identity()
+    assert identity is not None
+    assert identity.deployment_id == "deployment-abc"
+    assert identity.instance_source == "railway"
+    assert identity.replica_id == "replica-7"
+    # The per-process component is a boot UUID in canonical hex form.
+    assert uuid.UUID(identity.instance_id).hex == identity.instance_id
+    # Resolved once per process: a second call returns the same identity.
+    assert langfuse_tracing.gateway_instance_identity() is identity
+
+
+def test_instance_identity_local_fallback(monkeypatch, fresh_instance_identity):
+    monkeypatch.delenv("RAILWAY_DEPLOYMENT_ID", raising=False)
+    monkeypatch.delenv("RAILWAY_REPLICA_ID", raising=False)
+    monkeypatch.delenv("AMW_INSTANCE_ID", raising=False)
+    identity = langfuse_tracing.gateway_instance_identity()
+    assert identity is not None
+    assert identity.instance_source == "local"
+    assert identity.deployment_id is None
+    assert uuid.UUID(identity.instance_id).hex == identity.instance_id
+    # Two simulated process starts (fresh resolutions) mint distinct
+    # boot ids: the id separates processes, it does not name a host.
+    first = langfuse_tracing._resolve_instance_identity({})
+    second = langfuse_tracing._resolve_instance_identity({})
+    assert first.instance_source == second.instance_source == "local"
+    assert first.instance_id != second.instance_id
+
+
+def test_instance_identity_configured_override_is_labeled():
+    identity = langfuse_tracing._resolve_instance_identity(
+        {"AMW_INSTANCE_ID": "staging-gateway-1"}
+    )
+    assert identity.instance_source == "configured"
+    assert identity.instance_id == "staging-gateway-1"
+    assert identity.deployment_id is None
+
+
+def test_instance_identity_resolver_never_raises(monkeypatch, fresh_instance_identity):
+    # Blank or whitespace platform values count as absent and degrade
+    # to the labeled local fallback rather than failing.
+    identity = langfuse_tracing._resolve_instance_identity(
+        {
+            "RAILWAY_DEPLOYMENT_ID": "   ",
+            "RAILWAY_REPLICA_ID": "",
+            "AMW_INSTANCE_ID": " ",
+        }
+    )
+    assert identity.instance_source == "local"
+    assert identity.deployment_id is None
+    assert identity.replica_id is None
+
+    # A resolver failure degrades to no identity at all; it must never
+    # raise into the invoke path.
+    def broken(env):
+        raise RuntimeError("resolver boom")
+
+    monkeypatch.setattr(langfuse_tracing, "_resolve_instance_identity", broken)
+    assert langfuse_tracing.gateway_instance_identity() is None
+
+
+@pytest.mark.anyio
+async def test_emit_carries_instance_metadata():
+    captured: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(200, json={"successes": [], "errors": []})
+
+    identity = langfuse_tracing.InstanceIdentity(
+        instance_id="boot-uuid-3",
+        deployment_id="deployment-456",
+        instance_source="railway",
+    )
+    await emit_invoke_trace(
+        _CONFIG,
+        tool_name="finance.abc123",
+        permit_id="permit-1",
+        receipt_id=None,
+        outcome="succeeded",
+        latency_ms=1250,
+        started_at=_STARTED,
+        ended_at=_ENDED,
+        identity=identity,
+        transport=httpx.MockTransport(handler),
+    )
+    root_attributes = _attributes(_spans(captured["body"])[0])
+    assert root_attributes["langfuse.trace.metadata.instance_id"] == "boot-uuid-3"
+    assert root_attributes["langfuse.trace.metadata.deployment_id"] == "deployment-456"
+    assert root_attributes["langfuse.trace.metadata.instance_source"] == "railway"
+
+
+@pytest.mark.anyio
+async def test_adapter_emits_instance_identity_on_all_outcome_paths(
+    client, clean_database, monkeypatch, fresh_instance_identity, local_collector
+):
+    # A Railway-shaped environment: the resolver anchors to the
+    # deployment id, and every outcome path's trace must carry the
+    # identity the resolver resolved for this process.
+    monkeypatch.setenv("RAILWAY_DEPLOYMENT_ID", "deployment-adapter-test")
+    monkeypatch.delenv("AMW_INSTANCE_ID", raising=False)
+    expected = langfuse_tracing.gateway_instance_identity()
+    assert expected is not None
+    assert expected.instance_source == "railway"
+
+    provisioned = await provision_agent_wallet(client)
+    wallet_id = provisioned["agent_wallet_id"]
+    auth = await get_auth_context(provisioned["agent_headers"]["X-API-Key"])
+    money = get_agent_money()
+    adapter = McpGovernedAdapter()
+    registry = get_service_registry()
+
+    entered = asyncio.Event()
+    never = asyncio.Event()
+
+    async def hung_tool(message="ok"):
+        entered.set()
+        await never.wait()
+        return {"message": message}
+
+    registry.register_local(
+        service_id="langfuse-identity-echo",
+        name="Langfuse Identity Echo",
+        description="Governed tool for instance identity tests",
+        category=ServiceCategory.AGENT_COMMS,
+        func=lambda message="ok": {"message": message},
+        credits_per_unit=2.0,
+        unit_name="call",
+    )
+    registry.register_local(
+        service_id="langfuse-identity-other",
+        name="Langfuse Identity Other",
+        description="Second governed tool, outside the echo permit's scope",
+        category=ServiceCategory.AGENT_COMMS,
+        func=lambda message="ok": {"message": message},
+        credits_per_unit=2.0,
+        unit_name="call",
+    )
+    registry.register_local(
+        service_id="langfuse-identity-hung",
+        name="Langfuse Identity Hung",
+        description="Hung governed tool for the cancellation path",
+        category=ServiceCategory.AGENT_COMMS,
+        func=hung_tool,
+        credits_per_unit=2.0,
+        unit_name="call",
+    )
+    try:
+        permit = await create_tool_permit(
+            client,
+            wallet_id=wallet_id,
+            key_id=provisioned["key_id"],
+            tool_name="langfuse-identity-echo",
+        )
+
+        def raw_for(tool_name, permit_id, key):
+            return {
+                "params": {
+                    "name": tool_name,
+                    "arguments": {"message": "hi"},
+                    "mcpContext": {
+                        "wallet_id": wallet_id,
+                        "permit_id": permit_id,
+                        "idempotency_key": key,
+                    },
+                }
+            }
+
+        # Success: the returned-result path through _trace_attempt.
+        request = await adapter.normalize_request(
+            raw_for("langfuse-identity-echo", permit["permit_id"], "identity-ok-1"),
+            auth=auth,
+            money=money,
+        )
+        result = await adapter.invoke(request)
+        assert result.receipt is not None
+
+        # Denial: the governance-exception path through _trace_attempt.
+        denied_request = await adapter.normalize_request(
+            raw_for("langfuse-identity-other", permit["permit_id"], "identity-deny-1"),
+            auth=auth,
+            money=money,
+        )
+        with pytest.raises(ToolPermissionDenied):
+            await adapter.invoke(denied_request)
+
+        # Cancellation: the CancelledError path through _trace_attempt —
+        # the receipt-less shape whose attestation needs the identity
+        # most, because no receipt exists to attest from. A second
+        # wallet is provisioned for this leg, mirroring _cancel_scenario:
+        # one permit per wallet in these fixtures.
+        hung_provisioned = await provision_agent_wallet(client)
+        hung_wallet_id = hung_provisioned["agent_wallet_id"]
+        hung_auth = await get_auth_context(
+            hung_provisioned["agent_headers"]["X-API-Key"]
+        )
+        hung_permit = await create_tool_permit(
+            client,
+            wallet_id=hung_wallet_id,
+            key_id=hung_provisioned["key_id"],
+            tool_name="langfuse-identity-hung",
+        )
+        hung_raw = {
+            "params": {
+                "name": "langfuse-identity-hung",
+                "arguments": {"message": "hi"},
+                "mcpContext": {
+                    "wallet_id": hung_wallet_id,
+                    "permit_id": hung_permit["permit_id"],
+                    "idempotency_key": "identity-cancel-1",
+                },
+            }
+        }
+        hung_request = await adapter.normalize_request(
+            hung_raw,
+            auth=hung_auth,
+            money=money,
+        )
+        task = asyncio.create_task(adapter.invoke(hung_request))
+        await asyncio.wait_for(entered.wait(), timeout=10)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        await langfuse_tracing.drain_pending()
+    finally:
+        registry.unregister_local("langfuse-identity-echo")
+        registry.unregister_local("langfuse-identity-other")
+        registry.unregister_local("langfuse-identity-hung")
+        # Leave the resolver cache unresolved so later tests in the
+        # process resolve against their own environment.
+        langfuse_tracing._instance_identity = None
+        langfuse_tracing._instance_identity_resolved = False
+
+    assert len(local_collector) == 3
+    by_outcome = {}
+    for payload in local_collector:
+        root_attributes = _attributes(_spans(payload)[0])
+        by_outcome[root_attributes["langfuse.trace.metadata.outcome"]] = root_attributes
+    assert set(by_outcome) == {"success", "denied", "cancelled"}
+    for root_attributes in by_outcome.values():
+        assert (
+            root_attributes["langfuse.trace.metadata.instance_id"]
+            == expected.instance_id
+        )
+        assert (
+            root_attributes["langfuse.trace.metadata.deployment_id"]
+            == "deployment-adapter-test"
+        )
+        assert root_attributes["langfuse.trace.metadata.instance_source"] == "railway"

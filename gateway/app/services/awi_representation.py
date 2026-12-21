@@ -13,6 +13,7 @@ import json
 import re
 import uuid
 from datetime import datetime, timezone
+from html import unescape
 from html.parser import HTMLParser
 from typing import Any
 
@@ -64,9 +65,20 @@ class _ScriptStyleStrippingTextExtractor(HTMLParser):
             return
         self.set_cdata_mode(tag)
 
+    def _parser_delivered_unescaped(self) -> bool:
+        # convert_charrefs unescapes a chunk only in some modes, and the
+        # gate differs by patch: ``_escapable`` on the HTML5 parser, and
+        # "anything outside cdata" on 3.13.5.
+        if not self.convert_charrefs:
+            return False
+        if not hasattr(self, "_escapable"):
+            return self.cdata_elem is None
+        return bool(self._escapable) or self.cdata_elem is None
+
     def _reextract(self, data: str, *, preserve_entities: bool) -> str:
         # A second pass with convert_charrefs=True would decode surviving
-        # references. Re-escape ampersands so one unescape restores them.
+        # references. Re-escape ampersands so one unescape restores the
+        # spelling we already have, whether that is source text or one decode.
         if preserve_entities:
             data = data.replace("&", "&amp;")
         nested = _ScriptStyleStrippingTextExtractor()
@@ -84,11 +96,14 @@ class _ScriptStyleStrippingTextExtractor(HTMLParser):
             self._skip_depth = 1
             return
         if tag in _RAWTEXT_OR_RCDATA_CONTAINERS and self._rawtext_depth == 0:
-            # HTMLParser already emits inner markup as data for these tags; we
-            # only need the outer container for re-extract. Nested starts while
-            # inside CDATA are not delivered as start tags.
+            # HTMLParser already emits inner markup as data for these tags on
+            # current patch releases. Older 3.11/3.12/3.13 builds only do that
+            # for script/style, and otherwise decode entities in the body.
+            # Enter raw text here so the body stays source text on every
+            # supported patch, then re-extract script/style from that source.
             self._rawtext_tag = tag
             self._rawtext_depth = 1
+            self._set_cdata_mode(tag)
         self._parts.append(" ")
 
     def handle_endtag(self, tag: str) -> None:
@@ -144,6 +159,14 @@ class _ScriptStyleStrippingTextExtractor(HTMLParser):
         # Only re-extract inside rawtext/RCDATA containers. Ordinary page text
         # can contain decoded ``&lt;script&gt;`` (convert_charrefs=True); that
         # must stay visible and must not be re-parsed as real markup.
+        if (
+            self._rawtext_depth
+            and self._rawtext_tag in _ESCAPABLE_CONTAINERS
+            and not self._parser_delivered_unescaped()
+        ):
+            # Self-closed title/textarea on parsers whose set_cdata_mode has
+            # no escapable flag leave the body encoded. Decode once here.
+            data = unescape(data)
         if self._rawtext_depth and re.search(r"<[A-Za-z!?/]", data):
             data = self._reextract(data, preserve_entities=True)
             if not data:

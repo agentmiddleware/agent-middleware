@@ -26,6 +26,15 @@ from ..schemas.awi import AWIRepresentationType
 _RAWTEXT_OR_RCDATA_CONTAINERS = frozenset(
     {"iframe", "noembed", "noframes", "plaintext", "textarea", "title", "xmp"}
 )
+# title/textarea are escapable RCDATA. The rest are rawtext (entities stay literal).
+_ESCAPABLE_CONTAINERS = frozenset({"textarea", "title"})
+# Older HTMLParser builds only treat an exact ``</script>`` / ``</style>`` as the
+# end of CDATA, so an attributed end tag is delivered as character data and skip
+# never clears. Recognize the HTML5 end-tag shape ourselves when that happens.
+_CDATA_END_IN_DATA = re.compile(
+    r"</(script|style)(?=[\t\n\r\f />])[^>]*>",
+    re.IGNORECASE,
+)
 
 
 class _ScriptStyleStrippingTextExtractor(HTMLParser):
@@ -43,6 +52,27 @@ class _ScriptStyleStrippingTextExtractor(HTMLParser):
         self._skip_tag: str | None = None
         self._rawtext_depth = 0
         self._rawtext_tag: str | None = None
+
+    def _set_cdata_mode(self, tag: str) -> None:
+        # title/textarea must stay escapable. set_cdata_mode defaults escapable
+        # to false, and older patch releases do not accept the keyword at all.
+        if tag in _ESCAPABLE_CONTAINERS:
+            try:
+                self.set_cdata_mode(tag, escapable=True)
+            except TypeError:
+                self.set_cdata_mode(tag)
+            return
+        self.set_cdata_mode(tag)
+
+    def _reextract(self, data: str, *, preserve_entities: bool) -> str:
+        # A second pass with convert_charrefs=True would decode surviving
+        # references. Re-escape ampersands so one unescape restores them.
+        if preserve_entities:
+            data = data.replace("&", "&amp;")
+        nested = _ScriptStyleStrippingTextExtractor()
+        nested.feed(data)
+        nested.close()
+        return nested.text()
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if self._skip_depth:
@@ -84,26 +114,38 @@ class _ScriptStyleStrippingTextExtractor(HTMLParser):
         if tag in ("script", "style"):
             self._skip_tag = tag
             self._skip_depth = 1
-            self.set_cdata_mode(tag)
+            self._set_cdata_mode(tag)
             return
         if tag in _RAWTEXT_OR_RCDATA_CONTAINERS and self._rawtext_depth == 0:
             self._rawtext_tag = tag
             self._rawtext_depth = 1
-            self.set_cdata_mode(tag)
+            self._set_cdata_mode(tag)
             return
         self._parts.append(" ")
 
     def handle_data(self, data: str) -> None:
         if self._skip_depth:
+            # Parsers before the HTML5 end-tag backport leave ``</script\t foo>``
+            # inside the skipped data, so the matching handle_endtag never runs.
+            match = _CDATA_END_IN_DATA.search(data)
+            if match is None or match.group(1).lower() != self._skip_tag:
+                return
+            self._skip_depth = 0
+            self._skip_tag = None
+            self.clear_cdata_mode()
+            tail = data[match.end() :]
+            if tail:
+                # This tail was held inside non-escapable script/style data, so
+                # it has not been unescaped yet.
+                text = self._reextract(tail, preserve_entities=False)
+                if text:
+                    self._parts.append(text)
             return
         # Only re-extract inside rawtext/RCDATA containers. Ordinary page text
         # can contain decoded ``&lt;script&gt;`` (convert_charrefs=True); that
         # must stay visible and must not be re-parsed as real markup.
         if self._rawtext_depth and re.search(r"<[A-Za-z!?/]", data):
-            nested = _ScriptStyleStrippingTextExtractor()
-            nested.feed(data)
-            nested.close()
-            data = nested.text()
+            data = self._reextract(data, preserve_entities=True)
             if not data:
                 return
         self._parts.append(data)

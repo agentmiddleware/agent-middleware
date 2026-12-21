@@ -8,7 +8,10 @@ so script/style content can leak into extracted text. Self-closing
 
 from __future__ import annotations
 
-from app.services.awi_representation import ProgressiveRepresentationEngine
+from app.services.awi_representation import (
+    ProgressiveRepresentationEngine,
+    _ScriptStyleStrippingTextExtractor,
+)
 
 
 def _text(html: str) -> str:
@@ -183,3 +186,53 @@ def test_escaped_style_in_ordinary_text_is_kept() -> None:
         _text("before &lt;style&gt;body{color:red}&lt;/style&gt; after")
         == "before <style>body{color:red}</style> after"
     )
+
+
+def test_title_entities_are_not_decoded_twice() -> None:
+    # Outer unescape turns &amp;copy; into &copy;. Re-extract must not decode again.
+    html = "<title>&lt;b&gt; &amp;copy;</title><p>after</p>"
+    assert _text(html) == "&copy; after"
+
+
+def test_textarea_double_encoded_ampersand_is_not_decoded_twice() -> None:
+    html = "<textarea>see &amp;amp; &lt;b&gt;</textarea><p>x</p>"
+    assert _text(html) == "see &amp; x"
+
+
+def test_script_in_title_keeps_following_entity() -> None:
+    html = "<title><script>LEAK</script>keep &amp;copy;</title><p>after</p>"
+    assert _text(html) == "keep &copy; after"
+
+
+def test_iframe_entities_stay_literal_when_script_is_stripped() -> None:
+    html = "<iframe>a &amp;lt;b&amp;gt; <script>LEAK</script> &amp;copy;</iframe><p>after</p>"
+    assert _text(html) == "a &amp;lt;b&amp;gt; &amp;copy; after"
+
+
+def test_self_closed_title_decodes_entities_like_a_start_tag() -> None:
+    closed = "<title/>Hello &amp;copy;</title><p>after</p>"
+    opened = "<title>Hello &amp;copy;</title><p>after</p>"
+    assert _text(closed) == _text(opened) == "Hello &copy; after"
+
+
+def test_self_closed_textarea_decodes_entities_like_a_start_tag() -> None:
+    closed = "<textarea/>see &amp;amp;</textarea><p>x</p>"
+    opened = "<textarea>see &amp;amp;</textarea><p>x</p>"
+    assert _text(closed) == _text(opened) == "see &amp; x"
+
+
+def test_skipped_data_attributed_script_end_keeps_following_text() -> None:
+    # Older parsers emit ``</script\\t foo>`` as data and never call handle_endtag.
+    extractor = _ScriptStyleStrippingTextExtractor()
+    extractor._skip_depth = 1
+    extractor._skip_tag = "script"
+    extractor.handle_data("LEAK</script\t foo><b>bold</b> &amp; more")
+    assert extractor.text() == "bold & more"
+
+
+def test_skipped_data_attributed_style_end_keeps_following_text() -> None:
+    extractor = _ScriptStyleStrippingTextExtractor()
+    extractor._skip_depth = 1
+    extractor._skip_tag = "style"
+    extractor.handle_data("LEAK</STYLE\n bar><p>tail</p>")
+    assert extractor.text() == "tail"

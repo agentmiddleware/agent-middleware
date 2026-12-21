@@ -10,11 +10,18 @@ Use Agent Middleware API tools directly in LangGraph agents.
 API with no permit, no idempotency key, and no signed receipt, and it emits a
 `DeprecationWarning`.
 
+## Action identity
+
+For portable retries, pass an explicit `idempotency_key` to `wrap` or `as_tool`.
+Reuse the key for retries and choose a new one for each distinct action.
+If you omit the key, both wrappers derive it from the permit, tool, arguments
+and optional `action_id`. Supply a stable `action_id` to distinguish different
+actions with identical arguments. An explicit key takes precedence. Neither
+field reaches the underlying tool arguments.
+
 ## Installation
 
-No PyPI package is published. The SDK distribution will be published as
-`amw-sdk` (`pip install amw-sdk`). For now, work from a checkout of this
-repository:
+Use the framework wrappers from this checkout with the matching SDK:
 
 ```bash
 git clone https://github.com/agentmiddleware/agent-middleware.git

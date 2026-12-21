@@ -33,8 +33,21 @@ sys.modules[_retry_spec.name] = call_with_retry
 _retry_spec.loader.exec_module(call_with_retry)
 
 
-def test_scripts_insert_the_repo_sdk_source() -> None:
-    """A clean clone must import b2a_sdk from sdk/python/src, not a missing directory."""
+def test_scripts_import_the_expected_sdk() -> None:
+    """Source runs need the checkout. Distribution runs must import the installed wheel."""
+    from importlib.metadata import distribution
+
+    import b2a_sdk
+
+    expected = os.environ.get("AMW_EXAMPLE_WHEEL_VERSION")
+    if expected is not None:
+        dist = distribution("amw-sdk")
+        installed = Path(b2a_sdk.__file__).resolve()
+        assert not _SDK_SRC.exists()
+        assert dist.version == expected == b2a_sdk.__version__
+        assert installed.is_relative_to(Path(sys.prefix).resolve())
+        assert installed.samefile(dist.locate_file("b2a_sdk/__init__.py"))
+        return
     assert (_SDK_SRC / "b2a_sdk" / "__init__.py").is_file()
     assert str(_SDK_SRC) in sys.path
     missing = _REPO_ROOT / "b2a_sdk" / "src"

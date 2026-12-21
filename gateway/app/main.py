@@ -67,7 +67,10 @@ from .core.trust_mode import (
     warn_if_trust_mode_permissive,
 )
 from .db.database import SchemaInitError, init_db, close_db
-from .services.mcp_dispatch_attempts import get_duplicate_guard_metrics
+from .services.mcp_dispatch_attempts import (
+    DISPATCH_TERMINAL_IDLE_SECONDS,
+    get_duplicate_guard_metrics,
+)
 from .services.dogfood_tool import sync_dogfood_tool_registration
 from .services.mcp_phase9_tools import sync_proof_surface_mcp_registration
 from .services.demo_tenant_boundary import DemoRequestContextMiddleware
@@ -281,7 +284,7 @@ async def _cleanup_pass(last_success_utc: dict[str, str | None]) -> None:
 
             dispatch_result = await get_mcp_dispatch_reconciliation_service().reconcile(
                 idle_seconds=_dispatch_idle_seconds(),
-                terminal_idle_seconds=300,
+                terminal_idle_seconds=DISPATCH_TERMINAL_IDLE_SECONDS,
             )
             if dispatch_result.repaired:
                 logger.info(
@@ -290,6 +293,7 @@ async def _cleanup_pass(last_success_utc: dict[str, str | None]) -> None:
                     dispatch_marked_uncertain=dispatch_result.dispatched_uncertain,
                     dispatch_status_resolved=dispatch_result.status_resolved,
                     dispatch_terminal_recovered=dispatch_result.terminal_recovered,
+                    dispatch_budget_released=dispatch_result.budget_released,
                     dispatch_idempotency_recovered=(
                         dispatch_result.idempotency_recovered
                     ),
@@ -307,7 +311,7 @@ async def _cleanup_pass(last_success_utc: dict[str, str | None]) -> None:
 
             dispatch_metrics = await get_mcp_dispatch_attempt_service().summarize(
                 idle_seconds=_dispatch_idle_seconds(),
-                terminal_idle_seconds=300,
+                terminal_idle_seconds=DISPATCH_TERMINAL_IDLE_SECONDS,
             )
             uncertainty_count = dispatch_metrics.unresolved_delivery_count
             if uncertainty_count or dispatch_metrics.reconciliation_backlog:
@@ -315,6 +319,10 @@ async def _cleanup_pass(last_success_utc: dict[str, str | None]) -> None:
                     "mcp_dispatch_operator_alert",
                     delivery_uncertain=uncertainty_count,
                     stale_active=dispatch_metrics.stale_active,
+                    releasable_budget=dispatch_metrics.releasable_budget,
+                    budget_only=dispatch_metrics.budget_only,
+                    active_idle_seconds=dispatch_metrics.active_idle_seconds,
+                    terminal_idle_seconds=dispatch_metrics.terminal_idle_seconds,
                     unfinalized_terminal=dispatch_metrics.unfinalized_terminal,
                     terminal_idempotency_incomplete=(
                         dispatch_metrics.terminal_idempotency_incomplete
@@ -588,6 +596,10 @@ async def lifespan(app: FastAPI):
     from .core import product_analytics
 
     await product_analytics.shutdown()
+
+    from .core import langfuse_tracing
+
+    await langfuse_tracing.shutdown()
 
     if cleanup_task:
         cleanup_task.cancel()

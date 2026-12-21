@@ -8,6 +8,8 @@ so script/style content can leak into extracted text. Self-closing
 
 from __future__ import annotations
 
+from html.parser import HTMLParser
+
 from app.services.awi_representation import (
     ProgressiveRepresentationEngine,
     _ScriptStyleStrippingTextExtractor,
@@ -236,3 +238,54 @@ def test_skipped_data_attributed_style_end_keeps_following_text() -> None:
     extractor._skip_tag = "style"
     extractor.handle_data("LEAK</STYLE\n bar><p>tail</p>")
     assert extractor.text() == "tail"
+
+
+def _install_legacy_html_parser(monkeypatch) -> None:
+    """Stand in for CPython patches before the HTML5 rawtext backport.
+
+    ``set_cdata_mode`` on 3.13.5 takes no ``escapable`` argument, and
+    ``<=3.12.11`` / ``3.13.5`` / ``3.13.7`` only treat script and style as
+    raw text. iframe and xmp are ordinary elements there, so their entities
+    are decoded unless the extractor enters CDATA itself. title and textarea
+    stay non-escapable, so the extractor decodes that chunk once.
+    """
+    original = HTMLParser.set_cdata_mode
+
+    def set_cdata_mode(self, elem, *, escapable=False):
+        if escapable:
+            raise TypeError(
+                "set_cdata_mode() got an unexpected keyword argument 'escapable'"
+            )
+        try:
+            original(self, elem, escapable=False)
+        except TypeError:
+            original(self, elem)
+
+    monkeypatch.setattr(HTMLParser, "set_cdata_mode", set_cdata_mode)
+    monkeypatch.setattr(
+        HTMLParser,
+        "CDATA_CONTENT_ELEMENTS",
+        ("script", "style"),
+        raising=False,
+    )
+    monkeypatch.setattr(HTMLParser, "RCDATA_CONTENT_ELEMENTS", (), raising=False)
+
+
+def test_legacy_set_cdata_mode_without_escapable_decodes_title_and_textarea(
+    monkeypatch,
+) -> None:
+    _install_legacy_html_parser(monkeypatch)
+    closed_title = "<title/>Hello &amp;copy;</title><p>after</p>"
+    opened_title = "<title>Hello &amp;copy;</title><p>after</p>"
+    assert _text(closed_title) == _text(opened_title) == "Hello &copy; after"
+    closed_area = "<textarea/>see &amp;amp;</textarea><p>x</p>"
+    opened_area = "<textarea>see &amp;amp;</textarea><p>x</p>"
+    assert _text(closed_area) == _text(opened_area) == "see &amp; x"
+
+
+def test_legacy_parser_keeps_iframe_and_xmp_entity_spelling(monkeypatch) -> None:
+    _install_legacy_html_parser(monkeypatch)
+    iframe = "<iframe>a &amp;lt;b&amp;gt; <script>LEAK</script> &amp;copy;</iframe><p>after</p>"
+    xmp = "<xmp>a &amp;lt;b&amp;gt; <script>LEAK</script> &amp;copy;</xmp><p>after</p>"
+    assert _text(iframe) == "a &amp;lt;b&amp;gt; &amp;copy; after"
+    assert _text(xmp) == "a &amp;lt;b&amp;gt; &amp;copy; after"

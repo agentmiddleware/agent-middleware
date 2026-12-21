@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import random
+import re
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, cast
@@ -9,6 +12,7 @@ from typing import Any, cast
 from sqlalchemy import and_, asc, desc, literal, or_, select, true, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.orm import aliased
 
@@ -494,6 +498,28 @@ async def append_chained_audit_event(
                     if result.rowcount == 0:
                         raise _HeadConflict()
                 session.add(target)
+                if not target.ok and get_settings().TRANSPARENCY_ENABLED:
+                    from app.services.transparency import append_leaf
+
+                    metadata = json.loads(target.metadata_json or "{}")
+                    action = (
+                        metadata.get("request_hash")
+                        if isinstance(metadata, dict)
+                        else None
+                    )
+                    if not isinstance(action, str) or not re.fullmatch(
+                        "[0-9a-f]{64}", action
+                    ):
+                        action = None
+                    assert target.chain_hash is not None
+                    await append_leaf(
+                        session,
+                        wallet_id=wallet_key,
+                        kind="denial",
+                        record_id=target.event_id,
+                        digest=target.chain_hash,
+                        action_hash=action,
+                    )
             return target
         except (_HeadConflict, IntegrityError, OperationalError) as exc:
             # Classify before spending any of the budget. A fault no retry could
@@ -621,6 +647,25 @@ _VERIFY_PAGE_SIZE = 250
 
 
 @dataclass(frozen=True)
+class AuditChainAnchor:
+    """A nonempty audit head supplied by an independently verified witness."""
+
+    wallet_id: str
+    seq: int
+    chain_hash: str
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.wallet_id, str)
+            or type(self.seq) is not int
+            or self.seq < 0
+            or not isinstance(self.chain_hash, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", self.chain_hash)
+        ):
+            raise ValueError("invalid_audit_anchor")
+
+
+@dataclass(frozen=True)
 class AuditChainVerification:
     """Verdict over the span of a chain that one call actually walked.
 
@@ -659,6 +704,7 @@ async def verify_audit_chain(
     after_seq: int | None = None,
     after_event_id: str | None = None,
     limit: int | None = None,
+    trusted_anchor: AuditChainAnchor | None = None,
 ) -> AuditChainVerification:
     """Verify at most ``AUDIT_VERIFY_MAX_EVENTS`` events of each wallet chain.
 
@@ -667,7 +713,17 @@ async def verify_audit_chain(
     verdict. ``after_event_id`` is required when ``after_seq`` is 0, because
     every pre-sequence row stores ``seq=0``. ``limit`` lowers the cap for
     this call and is clamped to it.
+
+    For an unfiltered single wallet, pass the same independently authenticated
+    ``trusted_anchor`` on every call, starting at genesis. The present event
+    must match the witnessed sequence and chain hash even on a capped page.
+    Only the walk itself checks signatures, so finish every page.
     """
+    if trusted_anchor is not None:
+        if wallet_id is None or wallet_id != trusted_anchor.wallet_id:
+            raise ValueError("audit_anchor_wallet_mismatch")
+        if created_after is not None or created_before is not None:
+            raise ValueError("audit_anchor_requires_unfiltered_chain")
     max_events = effective_verify_limit(limit)
     if wallet_id is None:
         if after_seq is not None or after_event_id is not None:
@@ -746,6 +802,7 @@ async def verify_audit_chain(
         after_seq=after_seq,
         after_event_id=after_event_id,
         max_events=max_events,
+        trusted_anchor=trusted_anchor,
     )
 
 
@@ -754,6 +811,7 @@ async def _event_defect(
     *,
     expected_previous_hash: str | None,
     check_signature: bool,
+    session: AsyncSession | None = None,
 ) -> tuple[str | None, dict[str, Any] | None]:
     """``(reason, payload)``: the first defect's reason, or None if sound.
 
@@ -778,6 +836,7 @@ async def _event_defect(
             signed_payload,
             signature=event.signature,
             key_id=event.signature_key_id,
+            session=session,
         )
         if not ok:
             return "audit_signature_invalid", payload
@@ -817,6 +876,8 @@ def _after_cursor(cursor: tuple[int, datetime, str]) -> ColumnElement[bool]:
 
 async def verify_audit_event_link(
     event: ControlPlaneAuditEventModel,
+    *,
+    session: AsyncSession | None = None,
 ) -> AuditChainVerification:
     """Verify one event and its link to its immediate predecessor.
 
@@ -838,10 +899,12 @@ async def verify_audit_event_link(
             complete=False,
         )
     chain_filter = _chain_wallet_filter(event.wallet_id)
-    factory = get_session_factory()
-    async with factory() as session:
+    # The idempotency repair sweep already holds an owner lock. Reuse its
+    # session for the predecessor and signing key even on a one-slot pool.
+    context = nullcontext(session) if session is not None else get_session_factory()()
+    async with context as db:
         if event.seq > 0:
-            result = await session.execute(
+            result = await db.execute(
                 select(cast(Any, ControlPlaneAuditEventModel.chain_hash))
                 .where(
                     chain_filter,
@@ -862,7 +925,7 @@ async def verify_audit_event_link(
             # Rows signed before sequence numbers all store seq=0, so order
             # cannot name the predecessor. Find the row whose chain hash this
             # event claims as its previous hash; none means the link is broken.
-            result = await session.execute(
+            result = await db.execute(
                 select(cast(Any, ControlPlaneAuditEventModel.chain_hash))
                 .where(
                     chain_filter,
@@ -876,10 +939,13 @@ async def verify_audit_event_link(
         else:
             result = None
         predecessor = result.first() if result is not None else None
-    expected_previous = predecessor[0] if predecessor else None
-    reason, _ = await _event_defect(
-        event, expected_previous_hash=expected_previous, check_signature=True
-    )
+        expected_previous = predecessor[0] if predecessor else None
+        reason, _ = await _event_defect(
+            event,
+            expected_previous_hash=expected_previous,
+            check_signature=True,
+            session=db,
+        )
     return AuditChainVerification(
         reason is None,
         1,
@@ -899,6 +965,7 @@ async def _verify_single_chain(
     after_seq: int | None = None,
     after_event_id: str | None = None,
     max_events: int | None = None,
+    trusted_anchor: AuditChainAnchor | None = None,
 ) -> AuditChainVerification:
     """Verify one wallet's audit chain, walking at most ``max_events`` events.
 
@@ -976,6 +1043,22 @@ async def _verify_single_chain(
     head: AuditChainHeadModel | None = None
     reached_end = False
 
+    # Keep the external checkpoint comparison in the same snapshot as each
+    # page and its head. A separate query could see a different database
+    # state. A later append is fine if the witnessed link still exists.
+    anchor_match: ColumnElement[bool] = true()
+    if trusted_anchor is not None:
+        hash_col = cast(ColumnElement[str], ControlPlaneAuditEventModel.chain_hash)
+        anchor_match = (
+            select(literal(1))
+            .where(
+                chain_filter,
+                seq_col == trusted_anchor.seq,
+                hash_col == trusted_anchor.chain_hash,
+            )
+            .exists()
+        )
+
     while True:
         page_size = min(_VERIFY_PAGE_SIZE, max_events - walked)
         page_stmt = select(ControlPlaneAuditEventModel).where(chain_filter)
@@ -993,7 +1076,7 @@ async def _verify_single_chain(
             # append and label the earlier event snapshot as a truncated chain.
             # Anchor the outer joins to one row so an empty or deleted event
             # set still loads its head and truncation remains detectable.
-            anchor = select(literal(1).label("anchor")).subquery()
+            anchor = select(anchor_match.label("present")).subquery()
             event_rows = aliased(ControlPlaneAuditEventModel, page_stmt.subquery())
             head_rows = aliased(
                 AuditChainHeadModel,
@@ -1007,7 +1090,7 @@ async def _verify_single_chain(
                 .subquery(),
             )
             snapshot = await session.execute(
-                select(event_rows, head_rows)
+                select(event_rows, head_rows, anchor.c.present)
                 .select_from(anchor)
                 .outerjoin(event_rows, true())
                 .outerjoin(head_rows, true())
@@ -1018,6 +1101,15 @@ async def _verify_single_chain(
                 )
             )
             rows = snapshot.all()
+        if trusted_anchor is not None and (not rows or not rows[0][2]):
+            return AuditChainVerification(
+                False,
+                checked,
+                first_event_id,
+                last_event_id,
+                reason="audit_anchor_missing",
+                complete=False,
+            )
         page = [row[0] for row in rows if row[0] is not None]
         head = rows[0][1] if rows else None
 

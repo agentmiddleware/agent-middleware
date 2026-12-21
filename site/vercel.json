@@ -16,12 +16,12 @@
         },
         {
           "key": "Content-Security-Policy",
-          "value": "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'self'; form-action 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self' https://us.i.posthog.com https://api.agentmiddleware.dev https://api.thisisatest.tech https://cqtlzicxmaklslvxderm.supabase.co; manifest-src 'self'; upgrade-insecure-requests"
+          "value": "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'self'; form-action 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self' https://us.i.posthog.com https://api.agentmiddleware.dev https://cqtlzicxmaklslvxderm.supabase.co; manifest-src 'self'; upgrade-insecure-requests"
         }
       ]
     },
     {
-      "source": "/:asset(styles.css|fonts.css|a11y.js|a11y-preload.js|analytics.js|posthog.js|utm-capture.js|home-key.js|wave.js|arcade-boot.js|arcade.js|arcade.css|favicon.svg|social-card.png)",
+      "source": "/:asset(styles.css|fonts.css|home.css|a11y.js|a11y-preload.js|analytics.js|posthog.js|utm-capture.js|home-key.js|retry-demo.js|experience.css|demo-client.js|wave.js|arcade-boot.js|arcade.js|arcade.css|favicon.svg|e2b-startups-badge-black.svg|gateway.svg|social-card.png)",
       "headers": [
         {
           "key": "Cache-Control",
@@ -59,6 +59,15 @@
     },
     {
       "source": "/concept/:asset(concept.css)",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=604800, stale-while-revalidate=86400"
+        }
+      ]
+    },
+    {
+      "source": "/compare/:asset(compare.css|compare.js)",
       "headers": [
         {
           "key": "Cache-Control",
@@ -344,22 +353,22 @@
     },
     {
       "source": "/mcp/tools.json",
-      "destination": "https://api.thisisatest.tech/mcp/tools.json",
+      "destination": "https://api.agentmiddleware.dev/mcp/tools.json",
       "permanent": false
     },
     {
       "source": "/v1/discover",
-      "destination": "https://api.thisisatest.tech/v1/discover",
+      "destination": "https://api.agentmiddleware.dev/v1/discover",
       "permanent": false
     },
     {
       "source": "/openapi.json",
-      "destination": "https://api.thisisatest.tech/openapi.json",
+      "destination": "https://api.agentmiddleware.dev/openapi.json",
       "permanent": false
     },
     {
       "source": "/health/dependencies",
-      "destination": "https://api.thisisatest.tech/health/dependencies",
+      "destination": "https://api.agentmiddleware.dev/health/dependencies",
       "permanent": false
     }
   ]

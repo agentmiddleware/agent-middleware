@@ -17,7 +17,12 @@ from app.core.config import DuplicateGuardMode, get_settings
 from app.core.resilience import run_with_write_conflict_retry
 from app.core.time import utc_now
 from app.db.database import get_session_factory
-from app.db.models import IdempotencyRecordModel, PermitModel, ReceiptModel
+from app.db.models import (
+    IdempotencyRecordModel,
+    McpDispatchAttemptModel,
+    PermitModel,
+    ReceiptModel,
+)
 from app.schemas.trust import ActionPermitFields, ReceiptResponse
 from app.services.jev_guard_metadata import load_jev_guard_metadata
 from app.services.pricing import credit_amount_fits_storage
@@ -43,6 +48,8 @@ _ADDITIVE_PROVENANCE_FIELDS = frozenset(
         "counterparty",
         "sequence",
         "prev_receipt_digest",
+        "upstream_honors_idempotency_key",
+        "upstream_status_check_supported",
     }
 )
 _RECEIPT_OUTCOMES = frozenset(
@@ -131,6 +138,23 @@ async def permit_digest_for_permit_id(
         return await _compute(owned)
 
 
+async def _permit_evidence(
+    permit_id: str, session: AsyncSession | None
+) -> tuple[dict[str, Any], str | None]:
+    """Read one permit snapshot for the receipt's action binding and digest."""
+    if session is None:
+        async with get_session_factory()() as owned:
+            return await _permit_evidence(permit_id, owned)
+    permit = await session.get(PermitModel, permit_id)
+    if permit is None:
+        return {}, None
+    # Keep the model in this session's identity map so the digest helper's
+    # get() resolves the same row without a second database round trip.
+    binding = _action_binding(permit)
+    digest = await permit_digest_for_permit_id(permit_id, session=session)
+    return binding, digest
+
+
 async def receipt_digest_for_model(
     model: ReceiptModel,
     *,
@@ -184,11 +208,31 @@ def receipt_model_to_response(model: ReceiptModel) -> ReceiptResponse:
         counterparty=model.counterparty,
         sequence=model.sequence,
         prev_receipt_digest=model.prev_receipt_digest,
+        upstream_honors_idempotency_key=model.upstream_honors_idempotency_key,
+        upstream_status_check_supported=model.upstream_status_check_supported,
         constraints_evaluated=_loads_dict(model.constraints_evaluated_json),
         created_at=model.created_at,
         signature=model.signature,
         signature_key_id=model.signature_key_id,
     )
+
+
+def capability_fields_from_attempt(
+    *,
+    honors_idempotency_key: bool | None,
+    status_endpoint: str | None,
+) -> tuple[bool | None, bool | None]:
+    """Map an attempt contract snapshot to additive receipt capability fields.
+
+    ``upstream_honors_idempotency_key`` is the declared bool, or None when
+    unknown (never invent True). ``upstream_status_check_supported`` is True
+    only when a non-empty status_endpoint was declared; otherwise None.
+    """
+    honors = (
+        honors_idempotency_key if isinstance(honors_idempotency_key, bool) else None
+    )
+    status_supported = True if status_endpoint else None
+    return honors, status_supported
 
 
 class ReceiptService:
@@ -242,6 +286,15 @@ class ReceiptService:
             payload["sequence"] = model.sequence
         if model.prev_receipt_digest is not None:
             payload["prev_receipt_digest"] = model.prev_receipt_digest
+        # Upstream capability (063 / SEL-863): signed only when known.
+        if model.upstream_honors_idempotency_key is not None:
+            payload["upstream_honors_idempotency_key"] = (
+                model.upstream_honors_idempotency_key
+            )
+        if model.upstream_status_check_supported is not None:
+            payload["upstream_status_check_supported"] = (
+                model.upstream_status_check_supported
+            )
         # Permit schema v2: constraints_evaluated signed when present
         if model.constraints_evaluated_json is not None:
             try:
@@ -333,6 +386,8 @@ class ReceiptService:
         counterparty: str | None = None,
         sequence: int | None = None,
         prev_receipt_digest: str | None = None,
+        upstream_honors_idempotency_key: bool | None = None,
+        upstream_status_check_supported: bool | None = None,
         constraints_evaluated: dict[str, Any] | None = None,
         action_binding: dict[str, Any] | None = None,
     ) -> None:
@@ -358,6 +413,8 @@ class ReceiptService:
             "counterparty": counterparty,
             "sequence": sequence,
             "prev_receipt_digest": prev_receipt_digest,
+            "upstream_honors_idempotency_key": upstream_honors_idempotency_key,
+            "upstream_status_check_supported": upstream_status_check_supported,
         }
         if _action_binding(model) != (action_binding or {}):
             raise ReceiptError("receipt_action_binding_conflict")
@@ -371,6 +428,13 @@ class ReceiptService:
             raise ReceiptError("receipt_idempotency_conflict")
         for name, value in expected.items():
             stored = getattr(model, name)
+            if name in (
+                "upstream_honors_idempotency_key",
+                "upstream_status_check_supported",
+            ):
+                # Sticky signed capability: prefer the stored receipt over a
+                # live registry recompute that may have changed after prepare.
+                continue
             if name in _ADDITIVE_PROVENANCE_FIELDS and stored is None:
                 # Pre-056 omission: adopt the existing receipt even when this
                 # retry would freshly compute or omit the additive field.
@@ -393,6 +457,28 @@ class ReceiptService:
                 )
             )
         ).scalar_one_or_none()
+
+    @staticmethod
+    async def _attempt_capability_snapshot(
+        dispatch_attempt_id: str,
+        *,
+        session: AsyncSession | None = None,
+    ) -> tuple[bool | None, bool | None] | None:
+        """Load additive receipt capability fields from a prepare-time snapshot."""
+
+        async def _load(target: AsyncSession) -> tuple[bool | None, bool | None] | None:
+            attempt = await target.get(McpDispatchAttemptModel, dispatch_attempt_id)
+            if attempt is None:
+                return None
+            return capability_fields_from_attempt(
+                honors_idempotency_key=attempt.honors_idempotency_key,
+                status_endpoint=attempt.status_endpoint,
+            )
+
+        if session is not None:
+            return await _load(session)
+        async with get_session_factory()() as owned:
+            return await _load(owned)
 
     async def action_binding_for_permit(
         self, permit_id: str, *, session: AsyncSession | None = None
@@ -531,6 +617,8 @@ class ReceiptService:
         counterparty: str | None = None,
         sequence: int | None = None,
         prev_receipt_digest: str | None = None,
+        upstream_honors_idempotency_key: bool | None = None,
+        upstream_status_check_supported: bool | None = None,
         constraints_evaluated: dict[str, Any] | None = None,
         prepared_signing_key_id: str | None = None,
     ) -> ReceiptResponse:
@@ -543,12 +631,6 @@ class ReceiptService:
             raise ReceiptError("receipt_outcome_invalid")
         if outcome in _UNCHARGED_OUTCOMES and credits_charged != Decimal("0"):
             raise ReceiptError("receipt_denied_charge_invalid")
-        # Reuse the existing signed JSON field; no receipt schema/migration.
-        # The audit link also covers denial/refund/reconciliation helpers.
-        requested_constraints = constraints_evaluated
-        constraints_evaluated = await self.effective_constraints(
-            constraints_evaluated, audit_event_id, wallet_id, session=session
-        )
         if reason_code is not None:
             if outcome == "success" or not _REASON_CODE_PATTERN.fullmatch(reason_code):
                 raise ReceiptError("receipt_reason_code_invalid")
@@ -600,8 +682,64 @@ class ReceiptService:
                 # Response payloads for new receipts must be JCS-canonicalizable.
                 raise ReceiptError("receipt_canonicalization_invalid") from exc
 
-        action_binding = await self.action_binding_for_permit(
-            permit_id, session=session
+        # Reuse the existing signed JSON field; no receipt schema/migration.
+        # The audit link also covers denial/refund/reconciliation helpers.
+        if dispatch_attempt_id is not None:
+            from app.services.operation_binding import receipt_commitments
+
+            commitments = await receipt_commitments(dispatch_attempt_id, session)
+            if commitments:
+                constraints_evaluated = {**(constraints_evaluated or {}), **commitments}
+            # Prefer the durable prepare-time snapshot over a caller guess.
+            # When the attempt row exists, the snapshot is authoritative
+            # (including unknown). Explicit create_receipt arguments win only
+            # when the attempt row is missing (orphan id).
+            attempt_snapshot = await self._attempt_capability_snapshot(
+                dispatch_attempt_id, session=session
+            )
+            if attempt_snapshot is not None:
+                snap_honors, snap_status = attempt_snapshot
+                upstream_honors_idempotency_key = snap_honors
+                upstream_status_check_supported = snap_status
+        # Live contract only for pre-attempt upstream denials (no attempt row).
+        # Never replace a prepare-time unknown snapshot, and never sign
+        # upstream_* fields on local receipts that never prepared an attempt.
+        if (
+            dispatch_attempt_id is None
+            and upstream_honors_idempotency_key is None
+            and upstream_status_check_supported is None
+        ):
+            # Late import avoids service_registry <-> receipts init cycles.
+            from app.services.service_registry import get_service_registry
+
+            registry = get_service_registry()
+            service = registry.get_local(tool) if tool else None
+            if (
+                service is not None
+                and service.get("execution_backend") == "upstream_mcp"
+            ):
+                contract = registry.get_tool_contract(tool)
+                if contract is not None:
+                    (
+                        upstream_honors_idempotency_key,
+                        upstream_status_check_supported,
+                    ) = capability_fields_from_attempt(
+                        honors_idempotency_key=contract.honors_idempotency_key,
+                        status_endpoint=contract.status_endpoint,
+                    )
+        # Only a declared bool is signed. Unknown stays omitted; never invent True.
+        effective_upstream_honors = (
+            upstream_honors_idempotency_key
+            if isinstance(upstream_honors_idempotency_key, bool)
+            else None
+        )
+        # status_check_supported is True only when a status_endpoint was declared.
+        effective_upstream_status = (
+            True if upstream_status_check_supported is True else None
+        )
+        requested_constraints = constraints_evaluated
+        constraints_evaluated = await self.effective_constraints(
+            constraints_evaluated, audit_event_id, wallet_id, session=session
         )
 
         # Resolve digest/chain fields before signing. permit_digest is computed
@@ -611,9 +749,7 @@ class ReceiptService:
         # sequence=0); when sequence is 0, prev is omitted. Opted-in sequence
         # values are uniqueness-checked and (for sequence > 0) bound to the
         # predecessor under the same permit.
-        live_permit_digest = await permit_digest_for_permit_id(
-            permit_id, session=session
-        )
+        action_binding, live_permit_digest = await _permit_evidence(permit_id, session)
         effective_permit_digest: str | None = live_permit_digest
         if permit_digest is not None:
             if _SHA256_HEX_PATTERN.fullmatch(permit_digest) is None:
@@ -687,6 +823,8 @@ class ReceiptService:
                 counterparty=counterparty,
                 sequence=effective_sequence,
                 prev_receipt_digest=effective_prev_receipt_digest,
+                upstream_honors_idempotency_key=effective_upstream_honors,
+                upstream_status_check_supported=effective_upstream_status,
                 constraints_evaluated=replay_constraints,
                 action_binding=action_binding,
             )
@@ -776,15 +914,21 @@ class ReceiptService:
             payload["sequence"] = effective_sequence
         if effective_prev_receipt_digest is not None:
             payload["prev_receipt_digest"] = effective_prev_receipt_digest
+        if effective_upstream_honors is not None:
+            payload["upstream_honors_idempotency_key"] = effective_upstream_honors
+        if effective_upstream_status is not None:
+            payload["upstream_status_check_supported"] = effective_upstream_status
         if constraints_evaluated:
             payload["constraints_evaluated"] = constraints_evaluated
         payload.update(action_binding)
         signing_keys = get_signing_key_service()
         try:
             if prepared_signing_key_id is None:
-                signature, signature_key_id, _ = await signing_keys.sign_payload(
-                    payload
-                )
+                (
+                    signature,
+                    signature_key_id,
+                    payload_hash,
+                ) = await signing_keys.sign_payload(payload)
             else:
                 if target_session is None:
                     raise ReceiptError("receipt_prepared_signing_key_requires_session")
@@ -792,13 +936,35 @@ class ReceiptService:
                     prepared_signing_key_id,
                     session=target_session,
                 )
-                signature, signature_key_id, _ = signing_keys.sign_payload_with_key_id(
-                    payload,
-                    prepared_signing_key_id,
+                signature, signature_key_id, payload_hash = (
+                    signing_keys.sign_payload_with_key_id(
+                        payload,
+                        prepared_signing_key_id,
+                    )
                 )
         except (CanonicalizationError, TypeError, ValueError) as exc:
             # New signatures are JCS-only; non-I-JSON values must not 500.
             raise ReceiptError("receipt_canonicalization_invalid") from exc
+
+        async def commit_leaf(writer: AsyncSession) -> None:
+            if not get_settings().TRANSPARENCY_ENABLED:
+                return
+            from app.services.transparency import append_leaf
+
+            signed = {
+                **payload,
+                "alg": "Ed25519",
+                "kid": signature_key_id,
+                "payload_hash": payload_hash,
+            }
+            await append_leaf(
+                writer,
+                wallet_id=wallet_id,
+                kind="receipt",
+                record_id=receipt_id,
+                digest=sha256_hex(signed),
+                action_hash=effective_request_hash,
+            )
 
         def build_model() -> ReceiptModel:
             """A fresh ORM instance for this receipt's already-fixed identity.
@@ -835,6 +1001,8 @@ class ReceiptService:
                 counterparty=counterparty,
                 sequence=effective_sequence,
                 prev_receipt_digest=effective_prev_receipt_digest,
+                upstream_honors_idempotency_key=effective_upstream_honors,
+                upstream_status_check_supported=effective_upstream_status,
                 constraints_evaluated_json=json.dumps(constraints_evaluated)
                 if constraints_evaluated
                 else None,
@@ -878,6 +1046,7 @@ class ReceiptService:
                 target_session.add(model)
                 try:
                     await target_session.flush()
+                    await commit_leaf(target_session)
                 except IntegrityError as exc:
                     if _is_receipt_sequence_conflict(exc):
                         raise ReceiptError("receipt_sequence_conflict") from exc
@@ -899,6 +1068,7 @@ class ReceiptService:
                 target_session.add(model)
                 try:
                     await target_session.flush()
+                    await commit_leaf(target_session)
                 except IntegrityError as exc:
                     try:
                         factory = get_session_factory()
@@ -914,6 +1084,7 @@ class ReceiptService:
                 async with target_session.begin_nested():
                     target_session.add(model)
                     await target_session.flush()
+                    await commit_leaf(target_session)
             except IntegrityError as exc:
                 return await _recover_integrity(target_session, exc)
             return receipt_model_to_response(model)
@@ -948,6 +1119,7 @@ class ReceiptService:
                 attempt_model = build_model()
                 owned_session.add(attempt_model)
                 try:
+                    await commit_leaf(owned_session)
                     await owned_session.commit()
                     await owned_session.refresh(attempt_model)
                 except Exception as exc:

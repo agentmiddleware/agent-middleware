@@ -35,6 +35,7 @@ from app.services.audit_log import AuditEvent, record_audit_event
 from app.services.jev_guard_metadata import jev_audit_id, load_jev_guard_metadata
 from app.services.idempotency import (
     ACTION_MCP_IDEMPOTENCY_ENDPOINT,
+    DENIAL_HISTORY_ENDPOINT,
     IdempotencyService,
     get_idempotency_service,
 )
@@ -57,6 +58,7 @@ from app.services.permits import (
     permit_constraints_snapshot,
 )
 from app.services.receipts import ReceiptError, ReceiptService, get_receipt_service
+from app.services.refund_ownership import OperatorRefundOwned
 from app.services.service_registry import get_service_registry
 from app.services.jcs import CanonicalizationError
 from app.services.signing_keys import canonical_json, sha256_hex
@@ -101,6 +103,10 @@ class UpstreamDispatchStatusQuery:
     upstream_tool_name: str
     request_hash: str
     dispatched_at: datetime | None
+    # Prepare-time ToolContract.status_endpoint when declared (SEL-863).
+    # Declaration alone never triggers a network call; a registered lookup
+    # for the origin is still required.
+    status_endpoint: str | None = None
 
 
 @dataclass(frozen=True)
@@ -238,6 +244,9 @@ class McpDispatchReconciliationService:
         )
         self._status_lookup_timeout = status_lookup_timeout_seconds
         self._dispatch = dispatch_service or get_mcp_dispatch_attempt_service()
+        # A scan hint only. The durable release gate owns correctness even
+        # when another worker starts at the beginning or a process restarts.
+        self._budget_cursor: tuple[datetime, str] | None = None
         self._money = money or get_agent_money()
         self._permits = permit_service or get_permit_service()
         self._receipts = receipt_service or get_receipt_service()
@@ -268,7 +277,6 @@ class McpDispatchReconciliationService:
         dispatched_uncertain = 0
         terminal_recovered = 0
         idempotency_recovered = 0
-        budget_released = 0
         status_resolved = 0
         failed: list[str] = []
         processed: set[str] = set()
@@ -290,6 +298,8 @@ class McpDispatchReconciliationService:
                     terminal_recovered += 1
                 elif outcome == "status_resolved":
                     status_resolved += 1
+            except OperatorRefundOwned:
+                continue
             except Exception as exc:
                 failed.append(attempt_id)
                 logger.warning(
@@ -310,6 +320,8 @@ class McpDispatchReconciliationService:
             try:
                 await self._finalize_terminal(context)
                 idempotency_recovered += 1
+            except OperatorRefundOwned:
+                continue
             except Exception as exc:
                 failed.append(attempt_id)
                 logger.warning(
@@ -331,6 +343,8 @@ class McpDispatchReconciliationService:
             try:
                 await self._finalize_terminal(context)
                 terminal_recovered += 1
+            except OperatorRefundOwned:
+                continue
             except Exception as exc:
                 failed.append(attempt_id)
                 logger.warning(
@@ -340,56 +354,12 @@ class McpDispatchReconciliationService:
                     type(exc).__name__,
                 )
 
-        # Reservations the live path could not give back. A contended
-        # release on the upstream failure path is absorbed there rather than
-        # propagated -- propagating would skip the audit event and the receipt
-        # for a call that really was dispatched -- so finishing it is this
-        # sweep's job. Nothing else picks these up: the attempt is terminal,
-        # so it is not stale-active, and the live path completed its
-        # idempotency record, so the two queries above both skip it.
-        #
-        # release_dispatch_budget_once is the once-only gate on every engine,
-        # so re-running it against an attempt that raced to release in the
-        # meantime returns False without touching the permit.
-        unreleased = await self._dispatch.list_unreleased_budget_attempts(
+        budget_released = await self._release_held_budgets(
             idle_seconds=terminal_idle,
             limit=limit,
+            processed=processed,
+            failed=failed,
         )
-        for attempt in unreleased:
-            if attempt.attempt_id in processed:
-                continue
-            # Release only against durable proof that the money came back, or
-            # that it never left. The query cannot express this: a
-            # returned_error attempt whose refund failed earlier in this very
-            # sweep still matches `budget_released_at IS NULL`, and handing
-            # its reservation back while the debit stands would cut
-            # spent_credits below what the wallet actually paid -- letting the
-            # next call spend past max_credits. That over-spend is the
-            # opposite failure from the stranded reservation this sweep exists
-            # to repair, and the worse of the two.
-            #
-            # A missing operation debit means the call was refused before it
-            # was ever charged (the pre-dispatch insufficient-funds path),
-            # which still holds a reservation and is safe to give back.
-            # Anything with a live, unrefunded debit belongs to the
-            # compensation path, not here.
-            if attempt.debit_refunded_at is None:
-                if await self._find_operation_debit(attempt) is not None:
-                    continue
-            try:
-                if await self._permits.release_dispatch_budget_once(
-                    attempt.attempt_id,
-                    caller=CallerIdentity.for_wallet(attempt.wallet_id),
-                ):
-                    budget_released += 1
-            except Exception as exc:
-                failed.append(attempt.attempt_id)
-                logger.warning(
-                    "mcp_dispatch_budget_release_recovery_failed "
-                    "attempt_id=%s error=%s",
-                    attempt.attempt_id,
-                    type(exc).__name__,
-                )
 
         return DispatchReconciliationResult(
             prepared_finalized=prepared_finalized,
@@ -400,6 +370,66 @@ class McpDispatchReconciliationService:
             failed_attempt_ids=tuple(dict.fromkeys(failed)),
             status_resolved=status_resolved,
         )
+
+    async def _release_held_budgets(
+        self,
+        *,
+        idle_seconds: int,
+        limit: int,
+        processed: set[str],
+        failed: list[str],
+    ) -> int:
+        """Recover reservations left behind by a contended release.
+
+        Cap successful releases at limit. Read at most two pages, including
+        failed lookups and contended writes, then resume past the last row
+        next pass. Wrap at exhaustion so older failures are retried.
+        """
+        released = 0
+        after = self._budget_cursor
+        for page in range(2):
+            rows = await self._dispatch.list_unreleased_budget_attempts(
+                idle_seconds=idle_seconds,
+                limit=limit,
+                after=after,
+            )
+            if not rows and after is not None and page == 0:
+                # An exactly full previous page may have ended the scan.
+                after = None
+                continue
+            for attempt in rows:
+                if attempt.attempt_id in processed:
+                    continue
+                try:
+                    # The query is a snapshot. Never free a reservation when
+                    # a debit landed later or debit inspection failed.
+                    if attempt.debit_refunded_at is None:
+                        if await self._find_operation_debit(attempt) is not None:
+                            continue
+                    if await self._permits.release_dispatch_budget_once(
+                        attempt.attempt_id,
+                        caller=CallerIdentity.for_wallet(attempt.wallet_id),
+                    ):
+                        released += 1
+                        if released == limit:
+                            self._budget_cursor = None
+                            return released
+                except OperatorRefundOwned:
+                    continue
+                except Exception as exc:
+                    failed.append(attempt.attempt_id)
+                    logger.warning(
+                        "mcp_dispatch_budget_release_recovery_failed "
+                        "attempt_id=%s error=%s",
+                        attempt.attempt_id,
+                        type(exc).__name__,
+                    )
+            if len(rows) < limit:
+                after = None
+                break
+            after = rows[-1].updated_at, rows[-1].attempt_id
+        self._budget_cursor = after
+        return released
 
     async def reconcile_attempt(
         self,
@@ -445,7 +475,10 @@ class McpDispatchReconciliationService:
             return
         elif attempt.state not in DISPATCH_TERMINAL_STATES:
             raise DispatchAttemptError("dispatch_reconciliation_state_invalid")
-        await self._finalize_terminal(context)
+        try:
+            await self._finalize_terminal(context)
+        except OperatorRefundOwned:
+            return
 
     async def _reconcile_active(
         self,
@@ -541,7 +574,18 @@ class McpDispatchReconciliationService:
         )
         lookup = lookups.get(attempt.upstream_origin)
         if lookup is None or attempt.state != DISPATCH_CLAIMED:
+            # A declared status_endpoint without a registered lookup stays
+            # non-magical: no invented HTTP call (SEL-863).
             return None
+        # When the prepare snapshot declared a status_endpoint, prefer this
+        # registered lookup path before falling back to delivery_uncertain.
+        if attempt.status_endpoint:
+            # Log declaration only; never echo the URL (may carry a token).
+            logger.info(
+                "mcp_dispatch_status_lookup_preferred attempt_id=%s "
+                "status_endpoint_declared=true",
+                attempt.attempt_id,
+            )
         # Non-action calls forward the stored key unchanged. Action calls
         # forward a derived native key that is not persisted on the attempt.
         forwarded_key = (
@@ -558,6 +602,7 @@ class McpDispatchReconciliationService:
             upstream_tool_name=attempt.upstream_tool_name,
             request_hash=attempt.request_hash,
             dispatched_at=attempt.dispatched_at,
+            status_endpoint=attempt.status_endpoint,
         )
 
         async def _call_lookup() -> object:
@@ -697,6 +742,10 @@ class McpDispatchReconciliationService:
         attempt = context.attempt
         if attempt.state not in DISPATCH_TERMINAL_STATES:
             raise DispatchAttemptError("dispatch_reconciliation_state_invalid")
+        if context.endpoint == DENIAL_HISTORY_ENDPOINT:
+            # Archived only after compensation, signed receipt and response
+            # are durable. Leave the historical audit and replay bytes intact.
+            return
 
         if attempt.state == "returned_error":
             await self._compensate_returned_error(attempt)
@@ -724,6 +773,7 @@ class McpDispatchReconciliationService:
             receipt=receipt,
         )
         await self._idempotency.complete(
+            expected_record_id=attempt.idempotency_record_id,
             wallet_id=attempt.wallet_id,
             endpoint=context.endpoint,
             idempotency_key=context.idempotency_key,
@@ -766,6 +816,7 @@ class McpDispatchReconciliationService:
             if attempt.debit_refunded_at is None:
                 await self._money.refund_charge(
                     wallet_id=attempt.wallet_id,
+                    dispatch_record_id=attempt.idempotency_record_id,
                     charge_entry_id=debit.entry_id,
                     description=(
                         f"Reconcile refunded upstream MCP dispatch {attempt.attempt_id}"
@@ -803,6 +854,7 @@ class McpDispatchReconciliationService:
                 return
         await self._permits.release_dispatch_budget_once(
             attempt.attempt_id,
+            compensating=True,
             caller=CallerIdentity.for_wallet(attempt.wallet_id),
         )
 
@@ -908,7 +960,10 @@ class McpDispatchReconciliationService:
         if get_settings().JEV_RISK_GUARD != DuplicateGuardMode.OFF:
             jev = await load_jev_guard_metadata(
                 jev_audit_id(
-                    attempt.wallet_id, context.endpoint, context.idempotency_key
+                    attempt.wallet_id,
+                    context.endpoint,
+                    context.idempotency_key,
+                    request_hash=attempt.request_hash,
                 ),
                 attempt.wallet_id,
             )
@@ -1148,7 +1203,12 @@ class McpDispatchReconciliationService:
         if any(getattr(receipt, key) != value for key, value in expected.items()):
             raise DispatchAttemptError("dispatch_receipt_linkage_conflict")
         signed_constraints = receipt.constraints_evaluated
-        expected_constraints = constraints_evaluated or {}
+        from app.services.operation_binding import operation_commitments
+
+        expected_constraints = {
+            **(constraints_evaluated or {}),
+            **operation_commitments(attempt),
+        }
         try:
             constraints_equal = canonical_json(signed_constraints) == canonical_json(
                 expected_constraints

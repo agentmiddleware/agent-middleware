@@ -53,6 +53,7 @@ PERMIT_REASON_CODES: frozenset[str] = frozenset(
         "permit_tool_not_allowed",
         "permit_wallet_mismatch",
         "duplicate_request_new_key",
+        "intent_id_reused",
     }
 )
 
@@ -119,7 +120,15 @@ ADMISSION_REASON_CODES: frozenset[str] = frozenset(
         "idempotency_key_required_for_human_approval",
         "idempotency_key_reused",
         "idempotency_key_too_long",
+        "intent_id_blank",
+        "intent_id_conflict",
+        "intent_id_control_characters",
+        "intent_id_not_a_string",
+        "intent_id_too_long",
+        "intent_id_unsupported_for_backend",
+        "invalid_arguments",
         "key_tool_not_allowed",
+        "self_issued_permit_auto_mint_disabled",
         "wallet_access_denied",
         "wallet_scoped_key_required",
     }
@@ -171,8 +180,24 @@ DISPATCH_REASON_CODES: frozenset[str] = frozenset(
     }
 )
 
+#: Signed intent, origin and outcome binding.
+BINDING_REASON_CODES: frozenset[str] = frozenset(
+    {
+        "agent_origin_unverified",
+        "intent_required",
+        "intent_invalid",
+        "intent_expired",
+        "intent_policy_invalid",
+        "intent_binding_mismatch",
+        "intent_already_used",
+        "outcome_contract_invalid",
+        "operation_binding_invalid",
+    }
+)
+
 REFUSAL_REASON_CODES: frozenset[str] = (
-    PERMIT_STATUS_REASON_CODES
+    BINDING_REASON_CODES
+    | PERMIT_STATUS_REASON_CODES
     | PERMIT_ISSUANCE_REASON_CODES
     | PERMIT_REASON_CODES
     | ACTION_REASON_CODES

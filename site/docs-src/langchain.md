@@ -7,10 +7,10 @@ description: Call a governed MCP tool through the LangChain source wrapper.
 
 # LangChain
 
-From the root of a checkout of the [AMW repository](https://github.com/agentmiddleware/agent-middleware), install the LangChain wrapper and its Python SDK dependency. They are source packages and are not published to PyPI.
+Use Python 3.11 or later for the LangChain wrapper. From the root of the [AMW repository](https://github.com/agentmiddleware/agent-middleware), install the [Python SDK](/docs/python-sdk/) from PyPI and the wrapper from source.
 
 ```bash
-python3 -m pip install -e ./sdk/python
+python3 -m pip install amw-sdk
 python3 -m pip install -e ./integrations/langchain-agent-middleware
 ```
 
@@ -40,4 +40,4 @@ async def main():
 asyncio.run(main())
 ```
 
-Both keys are caller supplied. Keep each key and the arguments unchanged for a retry: a retry with the same key returns the original receipt instead of dispatching again. A new key is a new request. The wrapper keeps its Permit request snapshot in process memory, so this example does not establish crash recovery across a process restart. See the [wrapper source](https://github.com/agentmiddleware/agent-middleware/tree/main/integrations/langchain-agent-middleware).
+Both keys are caller supplied. Keep each key and the arguments unchanged for a retry. After the Call is finalized, a matching retry returns the original Receipt without another gateway dispatch. By default, a new key starts a separate request. The wrapper keeps its Permit request snapshot in process memory, so this example does not establish crash recovery across a process restart. See the [wrapper source](https://github.com/agentmiddleware/agent-middleware/tree/main/integrations/langchain-agent-middleware).

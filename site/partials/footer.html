@@ -1,16 +1,30 @@
     <footer class="site-footer">
       <div class="footer-branding">
-        <div class="footer-brand">Agent Middleware</div>
+        <div class="footer-brand"><img src="/favicon.svg" width="28" height="28" alt="" /> Agent Middleware</div>
         <p>Let agents retry safely.</p>
+        <a
+          class="footer-sponsor"
+          href="https://e2b.dev/startups"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          <img
+            class="footer-sponsor-badge"
+            src="/e2b-startups-badge-black.svg"
+            width="151"
+            height="32"
+            alt="Sponsored by E2B for Startups"
+          />
+        </a>
       </div>
       <div class="footer-directory">
-        <p>Human contact</p>
+        <p>Contact</p>
         <a
           class="button button-primary"
           href="@@PILOT_EMAIL_HREF@@"
           data-analytics-event="email_click" data-cta-id="footer-pilot-email"
-          aria-label="Pilot by email (opens your mail app)"
-          >Pilot</a
+          aria-label="Email about a pilot (opens your mail app)"
+          >Email about a pilot</a
         >
         <a
           href="mailto:@@PUBLIC_CONTACT_EMAIL@@"
@@ -29,10 +43,11 @@
         >
         <span class="booking-context">@@BOOKING_CONTEXT@@</span>
         <!-- booking:end -->
-        <span>Accountable contact: @@PUBLIC_DISPLAY_NAME@@</span>
+        <span>@@PUBLIC_DISPLAY_NAME@@</span>
       </div>
       <div class="footer-directory">
-        <p>Evidence and discovery</p>
+        <p>Developers</p>
+        <a href="/demo-key/"@@NAV_DEMO_KEY_CURRENT@@>Demo key</a>
         <a href="/proof/" data-analytics-event="proof_click" data-cta-id="footer-proof">Receipt proof</a>
         <a href="https://api.agentmiddleware.dev/.well-known/agent.json" target="_blank" rel="noopener noreferrer">Agent manifest</a>
         <a href="https://api.agentmiddleware.dev/openapi.json" target="_blank" rel="noopener noreferrer">OpenAPI</a>

@@ -61,156 +61,302 @@
     @@FONT_PRELOADS@@
     <link rel="stylesheet" href="/fonts.css?v=@@FONTS_CSS_VERSION@@" />
     <link rel="stylesheet" href="/styles.css?v=@@STYLES_CSS_VERSION@@" />
+    <link rel="stylesheet" href="/pilot/pilot.css?v=intake-1" />
     <script src="/a11y-preload.js?v=gateway-19"></script>
     @@POSTHOG_CONFIG@@
     <script defer src="/analytics.js?v=posthog-2"></script>
     <script defer src="/utm-capture.js?v=utm-2"></script>
-    <script defer src="/pilot-fit.js?v=pilot-3"></script>
+    <script defer src="/pilot-fit.js?v=pilot-5"></script>
+    <script defer src="/pilot/staging-check.js?v=outcomes-1"></script>
+    <script defer src="/pilot/staging-ui.js?v=outcomes-2"></script>
     <script defer src="/a11y.js?v=gateway-19"></script>
   </head>
   <body class="site-light">
     <a class="skip-link" href="#main">Skip to content</a>
     @@SITE_NAV@@
 
-    <main id="main">
-      <section class="section pilot-section" id="pilot" aria-labelledby="pilot-title" data-wave="quiet">
-        <div>
-          <p class="section-kicker">Preview / Pilot / One tool</p>
-          <h1 id="pilot-title">Start with one tool, not a platform migration.</h1>
-        </div>
-        <div class="pilot-copy">
-          <p>The paid pilot is a Preview offer.</p>
-          <p>
-            Bring one internal MCP tool, such as a refund tool, a deploy
-            trigger, or a payout call, with a retry or audit concern. Send
-            the scenario by email for a written answer on fit; if it
-            fits, I walk the action through the full loop.
-          </p>
-          <h3>What the pilot includes</h3>
-          <ul class="intake-list">
-            <li>One partner owned agent, one staging MCP tool, one consequential action, one named partner engineer.</li>
-            <li>A staging environment on synthetic or redacted data, with a written scope and end date.</li>
-            <li>
-              An acceptance flow: a retry with the same key returns the original
-              receipt instead of dispatching again. Verify the receipt offline.
-            </li>
-          </ul>
-          <h3>Five things for your email</h3>
-          <ol class="intake-list">
-            <li>
-              <strong>The tool or action.</strong> What the agent calls and
-              what changes, for example a refund tool, a deploy
-              trigger, or a payout call.
-            </li>
-            <li>
-              <strong>What goes wrong on retry.</strong>
-            </li>
-            <li>
-              <strong>How you check it happened.</strong> How you check
-              whether the action ran, and ran once.
-            </li>
-            <li>
-              <strong>What one duplicate or unproven call costs.</strong>
-              Lost money, recovery hours, or a concrete customer
-              consequence. Unknown is an acceptable answer.
-            </li>
-            <li>
-              <strong>Who owns the budget and when they decide.</strong>
-            </li>
-          </ol>
-          <p>
-            Use synthetic or redacted examples only. Never send production
-            secrets, credentials, or customer data.
-          </p>
-          <p class="constraint-line">
-            One tool, one operator, one action. Clone the public source
-            repository to run
-            <code>make prove-trust-plane</code> locally without live API
-            credentials.
-          </p>
+    <main id="main" class="pilot-page">
+      <section id="pilot" class="pilot-lead" aria-labelledby="pilot-title">
+        <div class="pilot-overview">
+          <p class="section-kicker">Paid pilot / Preview</p>
+          <h1 id="pilot-title">Start with one MCP tool<span>.</span></h1>
+          <p class="pilot-intro">Test a refund, payout, or deployment in staging. We’ll interrupt the reply after the gateway saves the result, then recover and verify the receipt.</p>
+          <p class="pilot-quote"><strong>First, a written assessment.</strong> If the pilot fits, we’ll quote setup and recurring service separately in writing before you decide.</p>
           <div class="pilot-links">
             <a
               class="button button-primary"
               href="@@PILOT_EMAIL_HREF@@"
               data-analytics-event="email_click" data-cta-id="pilot-intake-email"
-              aria-label="Start a pilot by email (opens your mail app)"
-              >Start a pilot by email</a
-            >
-            <a
-              href="mailto:@@PUBLIC_CONTACT_EMAIL@@"
-              data-analytics-event="email_click" data-cta-id="pilot-contact-email"
-              >Email @@PUBLIC_CONTACT_EMAIL@@</a
-            >
-            <!-- booking:start -->
-            <a
-              href="@@PUBLIC_BOOKING_URL@@"
-              target="_blank"
-              rel="noopener noreferrer"
-              data-analytics-event="booking_click" data-cta-id="pilot-booking"
-              aria-label="Book a call if your scenario needs one (opens in a new tab)"
-              >Book a call if your scenario needs one <span aria-hidden="true">↗</span></a
-            >
-            <span class="booking-context">@@BOOKING_CONTEXT@@</span>
-            <!-- booking:end -->
+              aria-label="Email your scenario (opens a draft in your mail app)"
+              >Email your scenario <span aria-hidden="true">↗</span></a>
+            <a class="text-link" href="#economic-fit">Check break-even <span aria-hidden="true">↓</span></a>
           </div>
+          <p class="email-note">The draft starts with <a href="#brief">two questions</a>. Use synthetic or redacted examples only.</p>
         </div>
-
-        <div class="pilot-fit" id="economic-fit" aria-labelledby="economic-fit-title">
-          <h3 id="economic-fit-title">Does avoiding duplicates justify the cost?</h3>
-          <p>
-            Take the refund example: each duplicate is one refund paid twice,
-            plus recovery hours.
-            Monthly actions × duplicate rate × loss per duplicate ×
-            expected reduction = estimated monthly avoided loss.
-            Use the loss you bear, not
-            the full transaction value.
-          </p>
-          <p id="fit-assumptions">
-            Expected reduction is an assumption about your whole adopted
-            workflow to validate in a pilot,
-            not a gateway guarantee. The calculator runs in your browser.
-          </p>
-          <fieldset class="fit-fields" aria-describedby="fit-assumptions" data-fit-inputs hidden>
-            <legend>Your workflow assumptions</legend>
-            <label for="fit-actions">Consequential actions / month
-              <input id="fit-actions" type="number" min="0" step="1" required inputmode="numeric" />
-            </label>
-            <label for="fit-rate">Baseline duplicate rate (%)
-              <input id="fit-rate" type="number" min="0" max="100" step="any" required inputmode="decimal" aria-describedby="fit-rate-help" />
-              <span id="fit-rate-help">Enter 0.1 for 0.1%, or one duplicate in 1,000 actions.</span>
-            </label>
-            <label for="fit-loss">Loss per duplicate (USD)
-              <input id="fit-loss" type="number" min="0" step="any" required inputmode="decimal" />
-            </label>
-            <label for="fit-reduction">Expected reduction (%)
-              <input id="fit-reduction" type="number" min="0" max="100" step="any" required inputmode="decimal" />
-            </label>
-            <label for="fit-cost">Total monthly cost (USD, optional)
-              <input id="fit-cost" type="number" min="0" step="any" inputmode="decimal" aria-describedby="fit-cost-help" />
-              <span id="fit-cost-help">Include the service quote, your operations, and setup costs. Leave blank if unknown.</span>
-            </label>
-          </fieldset>
-          <div class="fit-result" role="status" aria-live="polite" aria-atomic="true" data-fit-result hidden>
-            <p data-fit-summary>Enter the four workflow assumptions to estimate avoided loss.</p>
-            <p data-fit-guidance></p>
+        <fieldset class="test-rig">
+          <legend>What happens in the staging test?</legend>
+          <input id="path-first" type="radio" name="path" checked aria-describedby="first-call-note" />
+          <label for="path-first">First call</label>
+          <input id="path-repeat" type="radio" name="path" aria-describedby="repeat-call-note" />
+          <label for="path-repeat">Same-key retry</label>
+          <div class="test-diagram">
+            @@PILOT_PATH@@
+            <div aria-hidden="true"><span>Agent</span><span>Gateway</span><span>MCP tool</span></div>
           </div>
-          <p data-fit-next hidden><a href="#pilot">Include these assumptions in your pilot email</a></p>
-          <p data-fit-alternative hidden><a href="/compare/">Compare simpler reliability options</a></p>
-          <details class="fit-example">
-            <summary>Illustrative example: how a $35 threshold is calculated</summary>
-            <p>
-              Illustrative example, not a real customer:
-              100,000 actions/month × 0.1% duplicates × $50 actual loss × 80%
-              reduction = $4,000/month avoided. At $2,800 monthly cost,
-              break even is $35 per duplicate. At 0.01% duplication, the
-              threshold rises to $350. Illustrative assumptions, not my
-              pricing or measured results.
-            </p>
+          <div class="test-caption">
+            <p id="first-call-note">The gateway sends the request to your tool and saves the result. We interrupt the reply to the agent.</p>
+            <p id="repeat-call-note">The agent retries with the original key and payload. The gateway returns the saved receipt without contacting the tool again.</p>
+          </div>
+        </fieldset>
+      </section>
+
+      <section class="pilot-scope" aria-labelledby="scope-title">
+        <div>
+          <p class="section-kicker">What the pilot includes</p>
+          <h2 id="scope-title">A staging test you can repeat.</h2>
+          <a class="text-link" href="/#retry-demo">Try the payout demo <span aria-hidden="true">↗</span></a>
+        </div>
+        <ol>
+          <li>
+            <h3>Choose the action</h3>
+            <p>Your engineer brings one agent and one remote MCP tool. We agree on the scope and end date in writing, using synthetic or redacted data in a dedicated environment.</p>
+          </li>
+          <li>
+            <h3>Reproduce the timeout</h3>
+            <p>After the call is finalized, we retry with the same key and payload. The gateway check requires matching receipt IDs, one gateway dispatch and one wallet debit across both attempts.</p>
+          </li>
+          <li>
+            <h3>Check the evidence</h3>
+            <p>Verify the signed gateway receipt offline. Separately, look up the action in the provider’s records to confirm what happened downstream.</p>
+            <div><a class="text-link" href="/proof/?sample=replay#inspector">Inspect a receipt <span aria-hidden="true">↗</span></a>
+            <a class="text-link" href="#staging-check">Review a staging run <span aria-hidden="true">↓</span></a></div>
+          </li>
+        </ol>
+      </section>
+
+      <section id="staging-check" class="staging-check" aria-labelledby="staging-title" tabindex="-1">
+        <div class="staging-intro">
+          <p class="section-kicker">Staging checklist</p>
+          <h2 id="staging-title">Did the action happen once?</h2>
+          <p>Compare one call and its same-key retry with the provider’s records. Use the same remote tool and payload. The payout simulator has no provider records.</p>
+          <details id="stripe-evidence">
+            <summary>
+              <span class="case-label">Stripe sandbox · 20 Dec 2026</span>
+              <span>Why a $1 refund looked uncertain</span>
+            </summary>
+            <div class="case-body">
+              <p>Stripe refunded $1 in each of two tests. The signed outcome depended on whether the tool’s reply reached AMW.</p>
+              <dl>
+                <div><dt>Reply received</dt><dd><code>success</code></dd></div>
+                <div><dt>Reply lost</dt><dd><code>delivery_uncertain</code></dd></div>
+              </dl>
+              <p>In both tests, a separate Stripe lookup confirmed one refund. AMW debited the wallet once per key. Each retry returned the original receipt without requesting another refund.</p>
+              <p>Keep the original receipt. Record the provider’s confirmation separately.</p>
+              <div class="case-links">
+                <a class="text-link" href="https://github.com/agentmiddleware/agent-middleware/pull/579">Test report #579 <span aria-hidden="true">↗</span></a>
+                <a class="text-link" href="/docs/put-a-refund-tool-behind-amw/#test-a-stripe-refund">Reproduce the tests <span aria-hidden="true">↗</span></a>
+              </div>
+            </div>
           </details>
-          <noscript><p>Use the formula and example above to estimate fit, then include your assumptions in your email.</p></noscript>
+          <a class="text-link" href="/docs/pilot-operations/#3-6-acceptance-evidence-entry">Open the pilot handbook <span aria-hidden="true">↗</span></a>
+        </div>
+        <div id="staging-manual">
+          <h3>Check both systems</h3>
+          <p>Match the receipt IDs. Check for one gateway dispatch and one wallet debit across both attempts. Verify the original signature with an independently trusted key, then read the signed outcome. Check for one matching effect in the provider’s records.</p>
+          <p>For <code>delivery_uncertain</code>, preserve the original receipt even if the provider confirms success. If any check fails or the evidence is incomplete, pause retries and <a href="/docs/pilot-operations/#5-2-response-procedure">reconcile the records</a>.</p>
+        </div>
+        <div id="staging-questions" hidden>
+          <fieldset>
+            <legend>Do the original and retry receipt IDs match?</legend>
+            <div class="check-options">
+              <label><input type="radio" name="replay" value="yes" />Yes</label>
+              <label><input type="radio" name="replay" value="no" />No</label>
+              <label><input type="radio" name="replay" value="" checked />Not checked</label>
+            </div>
+          </fieldset>
+          <fieldset>
+            <legend>Across both attempts, was there one gateway dispatch and one AMW wallet debit?</legend>
+            <div class="check-options">
+              <label><input type="radio" name="counts" value="yes" />Yes</label>
+              <label><input type="radio" name="counts" value="no" />No</label>
+              <label><input type="radio" name="counts" value="" checked />Not checked</label>
+            </div>
+          </fieldset>
+          <fieldset>
+            <legend>Did the original receipt verify offline with a key you independently trust?</legend>
+            <div class="check-options">
+              <label><input type="radio" name="signature" value="yes" />Yes</label>
+              <label><input type="radio" name="signature" value="no" />No</label>
+              <label><input type="radio" name="signature" value="" checked />Not checked</label>
+            </div>
+          </fieldset>
+          <fieldset>
+            <legend>What outcome does the original AMW receipt show?</legend>
+            <div class="check-options outcome-answers">
+              <label><input type="radio" name="outcome" value="success" />Success</label>
+              <label><input type="radio" name="outcome" value="uncertain" />Delivery uncertain</label>
+              <label><input type="radio" name="outcome" value="other" />Other outcome</label>
+              <label><input type="radio" name="outcome" value="" checked />Not checked</label>
+            </div>
+          </fieldset>
+          <fieldset>
+            <legend>What do the provider’s records show?</legend>
+            <div class="check-options provider-answers">
+              <label><input type="radio" name="provider" value="one" />One matching effect</label>
+              <label><input type="radio" name="provider" value="none" />Confirmed no effect</label>
+              <label><input type="radio" name="provider" value="duplicate" />Duplicate effects</label>
+              <label><input type="radio" name="provider" value="conflict" />Mismatched record</label>
+              <label><input type="radio" name="provider" value="missing" />No conclusive record</label>
+              <label><input type="radio" name="provider" value="" checked />Not checked</label>
+            </div>
+          </fieldset>
+          <button type="button" class="staging-jump" id="staging-view" aria-controls="staging-result">View assessment <span aria-hidden="true">↓</span></button>
+        </div>
+        <div id="staging-result" tabindex="-1" role="region" aria-labelledby="staging-verdict" hidden>
+          <div id="staging-progress"></div>
+          <div role="status" aria-atomic="true">
+            <h3 id="staging-verdict"></h3>
+            <p id="staging-guidance"></p>
+          </div>
+          <p class="staging-limit">Based on your answers only. This check cannot authorize a replacement action or production use.</p>
+          <a id="staging-next" href="/docs/pilot-operations/#5-2-response-procedure" hidden>Review reconciliation steps&nbsp;<span aria-hidden="true">↗</span></a>
+          <a id="staging-brief" href="#brief" hidden>Review the pilot questions&nbsp;<span aria-hidden="true">↓</span></a>
+          <div class="staging-actions">
+            <button type="button" id="staging-copy">Copy summary</button>
+            <button type="button" id="staging-reset">Clear answers</button>
+          </div>
+          <p id="staging-message" role="status"></p>
+          <textarea id="staging-text" aria-label="Staging summary for manual copying" rows="7" readonly hidden></textarea>
+          <button type="button" class="staging-jump" id="staging-return" aria-controls="staging-questions">Review answers</button>
         </div>
       </section>
 
+      <section class="pilot-fit" id="economic-fit" aria-labelledby="economic-fit-title">
+        <div class="fit-heading">
+          <div>
+            <p class="section-kicker">Break-even calculator</p>
+            <h2 id="economic-fit-title">What reduction would cover your costs?</h2>
+            <p>Estimate your monthly loss from duplicates. Add your total cost to see the reduction needed to break even.</p>
+          </div>
+          <div class="fit-actions" hidden>
+            <button type="button" id="fit-example-load">Load example</button>
+            <button type="button" id="fit-clear">Clear</button>
+            <a id="fit-view" class="fit-jump text-link" href="#fit-estimate" hidden>View estimate <span aria-hidden="true">↓</span></a>
+          </div>
+        </div>
+        <div class="fit-workspace">
+          <fieldset class="fit-fields" aria-describedby="fit-assumptions" data-fit-inputs hidden>
+            <legend>Your workflow assumptions</legend>
+            <div class="fit-field">
+              <label for="fit-actions">Actions per month</label>
+              <input id="fit-actions" type="number" min="0" step="1" required inputmode="numeric" aria-describedby="fit-actions-error" autocomplete="off" />
+              <span id="fit-actions-error" class="fit-error" hidden></span>
+            </div>
+            <div class="fit-field">
+              <label for="fit-rate">Duplicate rate (%)</label>
+              <input id="fit-rate" type="number" min="0" max="100" step="any" required inputmode="decimal" aria-describedby="fit-rate-error fit-rate-help" autocomplete="off" />
+              <span id="fit-rate-error" class="fit-error" hidden></span>
+            </div>
+            <p id="fit-rate-help">One duplicate in 1,000 actions is a rate of 0.1%.</p>
+            <div class="fit-field fit-wide">
+              <label for="fit-loss">Net loss per duplicate (USD)</label>
+              <input id="fit-loss" type="number" min="0" step="any" required inputmode="decimal" aria-describedby="fit-loss-error fit-loss-help" autocomplete="off" />
+              <span id="fit-loss-error" class="fit-error" hidden></span>
+            </div>
+            <p id="fit-loss-help">Count the loss you absorb plus recovery work. Exclude any amount you recover.</p>
+            <div class="fit-field">
+              <label for="fit-cost">Total monthly cost (USD, optional)</label>
+              <input id="fit-cost" type="number" min="0" step="any" inputmode="decimal" aria-describedby="fit-cost-error fit-cost-help" autocomplete="off" />
+              <span id="fit-cost-error" class="fit-error" hidden></span>
+            </div>
+            <div class="fit-field">
+              <label for="fit-reduction">Expected reduction (%, optional)</label>
+              <input id="fit-reduction" type="number" min="0" max="100" step="any" inputmode="decimal" aria-describedby="fit-reduction-error" autocomplete="off" />
+              <span id="fit-reduction-error" class="fit-error" hidden></span>
+            </div>
+            <p id="fit-cost-help">Include the service quote, operations, and setup costs spread over time. Leave unknown values blank.</p>
+          </fieldset>
+          <div id="fit-estimate" class="fit-result" tabindex="0" role="region" aria-label="Monthly estimate" aria-describedby="fit-announcement" data-fit-result hidden>
+            <div class="fit-caption"><span>Monthly estimate</span><span id="fit-source">Your inputs</span></div>
+            <div class="fit-dashboard" hidden>
+              <div id="fit-break-even" hidden>
+                <span>Reduction needed to break even</span>
+                <span id="fit-required"></span>
+              </div>
+              <div class="fit-chart">
+                <div class="bar-title">Duplicate losses today <span id="fit-current"></span></div>
+                <div class="fit-bar" aria-hidden="true"><div id="fit-current-bar"></div></div>
+                <div id="fit-scenario" hidden>
+                  <div class="bar-title">After estimated reduction <span id="fit-remaining"></span></div>
+                  <div class="fit-bar" aria-hidden="true"><div id="fit-remaining-bar"></div></div>
+                  <div class="bar-title">Estimated avoided loss <span id="fit-avoided"></span></div>
+                </div>
+              </div>
+            </div>
+            <p data-fit-summary>Estimate monthly duplicate losses.</p>
+            <p data-fit-guidance></p>
+            <a id="fit-edit" class="fit-jump text-link" href="#fit-actions">Edit inputs <span aria-hidden="true">↑</span></a>
+            <p data-fit-next hidden><a href="#brief">Review the pilot questions <span aria-hidden="true">↓</span></a></p>
+            <p data-fit-alternative hidden><a href="/compare/#provider-fit">Check if your provider is enough <span aria-hidden="true">↗</span></a></p>
+          </div>
+        </div>
+        <p id="fit-announcement" role="status" aria-atomic="true"></p>
+        <div class="fit-notes">
+          <p id="fit-assumptions">This estimate covers duplicate losses only. Monthly amounts are rounded to cents. Validate any expected reduction in staging. Inputs stay in this tab and won’t be added to your email.</p>
+          <details class="fit-example">
+            <summary>Formula and worked example</summary>
+            <p>Monthly duplicate loss equals monthly actions × duplicate rate × net loss per duplicate. Divide total monthly cost by this loss to find the reduction needed to break even.</p>
+            <p>For illustration, 100,000 monthly actions × 0.1% duplicates × $50 net loss gives $5,000 in monthly losses. A hypothetical $2,800 cost requires a 56% reduction. Preventing 80% of duplicates avoids $4,000 in losses. At that reduction, the break-even loss is $35 per duplicate.</p>
+            <p>At a 0.01% duplicate rate, the same cost would require a 560% reduction. Even preventing every duplicate would leave a shortfall. These figures are illustrative. They do not represent AMW pricing or measured results.</p>
+          </details>
+          <noscript><p>Use the formula and example above to estimate fit, then include any relevant assumptions in your email.</p></noscript>
+        </div>
+      </section>
+      <section id="brief" class="pilot-brief" tabindex="-1" aria-labelledby="brief-title">
+        <div>
+          <p class="section-kicker">Pilot intake</p>
+          <h2 id="brief-title">Start with two questions.</h2>
+          <p>Send two short answers. We’ll reply by email about whether a staging test fits.</p>
+        </div>
+        <div class="pilot-questions">
+          <ol>
+            <li>Which tool does your agent call, and what does it change?</li>
+            <li>What’s uncertain when the agent retries?</li>
+          </ol>
+          <details class="pilot-optional">
+            <summary>Optional details for scoping the pilot</summary>
+            <ul>
+              <li>How you check whether the action ran once.</li>
+              <li>What a duplicate or unconfirmed action costs in money, time, or customer impact.</li>
+              <li>Who owns the budget and when they expect to decide.</li>
+            </ul>
+          </details>
+        </div>
+        <div class="pilot-send">
+          <p>Use synthetic or redacted examples only. Leave out credentials, production secrets, and customer data.</p>
+          <div class="pilot-contact">
+            <a class="button button-primary" href="@@PILOT_EMAIL_HREF@@" data-analytics-event="email_click" data-cta-id="pilot-brief-email">Open email draft <span aria-hidden="true">↗</span></a>
+            <button id="pilot-copy" type="button" hidden>
+              <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2"/></svg>
+              Copy draft
+            </button>
+            <a class="pilot-recipient" href="mailto:@@PUBLIC_CONTACT_EMAIL@@" data-analytics-event="email_click" data-cta-id="pilot-contact-email">@@PUBLIC_CONTACT_EMAIL@@</a>
+            <!-- booking:start -->
+            <a href="@@PUBLIC_BOOKING_URL@@" target="_blank" rel="noopener noreferrer"
+              data-analytics-event="booking_click" data-cta-id="pilot-booking"
+              aria-label="Book a call if your scenario needs one (opens in a new tab)"
+              >Book a call if your scenario needs one <span aria-hidden="true">↗</span></a>
+            <span class="booking-context">@@BOOKING_CONTEXT@@</span>
+            <!-- booking:end -->
+          </div>
+          <p id="pilot-copy-message" role="status"></p>
+          <textarea id="pilot-copy-text" aria-label="Email draft for manual copying" rows="9" readonly hidden></textarea>
+        </div>
+      </section>
+      <aside class="local-proof">
+        <p>Prefer to check the gateway locally? Clone the <a href="https://github.com/agentmiddleware/agent-middleware">public repository</a> and run this command without live API credentials.</p>
+        <code>make -C gateway prove-trust-plane</code>
+      </aside>
     </main>
 
     @@SITE_FOOTER@@

@@ -22,6 +22,7 @@ import shutil
 import sys
 import tempfile
 from datetime import UTC, datetime, timedelta
+from functools import cache
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import quote, urlparse
@@ -40,17 +41,18 @@ CONTACT_FIELDS = {
 BOOKING_TOKEN = "@@PUBLIC_BOOKING_URL@@"
 BOOKING_CONTEXT_TOKEN = "@@BOOKING_CONTEXT@@"
 PILOT_EMAIL_TOKEN = "@@PILOT_EMAIL_HREF@@"
-PILOT_EMAIL_BODY = """One tool paid pilot enquiry
+PILOT_EMAIL_BODY = """One-tool staging pilot
 
-1. Tool or action (synthetic or redacted only):
-2. What goes wrong on retry:
-3. How we check whether the action ran:
-4. Cost of one duplicate or unproven call (money, recovery hours, or customer consequence; measured or estimated):
-5. Budget owner and target decision date:
+Use a synthetic or redacted example. Do not include production secrets, credentials, or customer data.
 
-Optional workflow assumptions: monthly actions, baseline duplicate rate, expected reduction, and total monthly cost.
+1. Which tool does your agent call, and what does it change?
 
-Do not include production secrets, credentials, or customer data.
+2. What’s uncertain when the agent retries?
+
+Optional details for scoping the pilot
+3. How do you check whether the action ran once?
+4. What does a duplicate or unconfirmed action cost in money, time, or customer impact?
+5. Who owns the budget and when do they expect to decide?
 """
 BOOKING_FIELD = "PUBLIC_BOOKING_URL"
 # Markup that only makes sense with a booking link sits between these two
@@ -126,7 +128,12 @@ COPY_ASSETS = (
     "fonts.css",
     "analytics.js",
     "posthog.js",
+    "demo-client.js",
     "home-key.js",
+    "experience.css",
+    "retry-demo.js",
+    "docs-ui.css",
+    "docs-ui.js",
     "pilot-fit.js",
     "pilot",
     "compare",
@@ -134,22 +141,29 @@ COPY_ASSETS = (
     "demo-key",
     "try",
     "favicon.svg",
+    "e2b-startups-badge-black.svg",
+    "gateway.svg",
     "social-card.png",
     "proof",
     "robots.txt",
     "sitemap.xml",
     "styles.css",
+    "home.css",
     "utm-capture.js",
     "wave.js",
 )
 REQUIRED_PUBLIC_ASSETS = (
     *SITE_PARTIALS.values(),
+    "partials/request-keys.txt",
     *TEXT_ASSETS,
     *COPY_ASSETS,
     "demo-key/demo-key.js",
     "try/try.css",
     "try/try.js",
     "proof/receipt.json",
+    "proof/retry-trace.json",
+    "proof/replay/receipt.json",
+    "proof/replay/trust-keys.json",
     "proof/trust-keys.json",
     # The standalone offline verifier ships with the page that documents it.
     # COPY_ASSETS already copies the whole proof/ directory; listing the file
@@ -347,19 +361,26 @@ def _copy_asset(relative_path: str, output: Path) -> None:
     source = SITE_ROOT / relative_path
     destination = output / relative_path
     if source.is_dir():
-        # Withhold the operator note only. A blanket "*.md" would also silently
-        # drop Markdown from .well-known or proof if either ever gained one, and
-        # it would strip fonts/OFL.txt's neighbours; the license itself is
-        # plain text precisely so it stays published.
+        # Exclude operator notes and local Python caches. Keep the verifier
+        # source, public Markdown files and font licenses in the download.
         shutil.copytree(
             source,
             destination,
             dirs_exist_ok=True,
-            ignore=shutil.ignore_patterns("README.md"),
+            ignore=shutil.ignore_patterns("README.md", "__pycache__", "*.pyc", "*.pyo"),
         )
         return
     destination.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(source, destination)
+
+
+# HTML asset attributes and the dynamic loader.src assignment in analytics.js.
+# Accept bare URLs and old hand-written versions. The stylesheet tokens that
+# start with @@ are filled separately below.
+_ASSET_REFERENCE = re.compile(
+    r"""(\b(?:src|href|data-arcade-(?:script|style))\s*=\s*)(["'])"""
+    r"""(/(?:[\w-]+/)*[\w.-]+\.(?:js|css))(?:\?v=[\w.-]+)?\2"""
+)
 
 
 FONT_MANIFEST = SITE_ROOT / "fonts.manifest.json"
@@ -679,23 +700,35 @@ def render_latency_line(transcript: dict) -> str:
     return f'<p class="console-latency">{html.escape(text)}</p>'
 
 
-def published_receipt_issued_date() -> str:
-    """Return the ISO date the published sample receipt was issued.
+def published_receipt_fields() -> tuple[str, dict[str, str]]:
+    """Render the sample from signing_input even if the proof script never runs.
 
-    Read from ``created_at`` inside the receipt's signed ``signing_input``, so
-    the "historical sample" sentence on the pages names the date the bundle
-    itself attests to. A receipt without a parseable issue date is a launch
-    error: the page would otherwise have to guess.
+    Building the sample does not itself establish a signature verdict.
     """
     try:
         bundle = json.loads(LIVE_RECEIPT.read_text(encoding="utf-8"))
-        created_at = json.loads(bundle["signing_input"])["created_at"]
-        issued = datetime.fromisoformat(str(created_at))
+        claims = json.loads(bundle["signing_input"])
+        issued = datetime.fromisoformat(str(claims["created_at"]))
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise LaunchConfigurationError(
             f"site/proof/receipt.json has no readable created_at: {exc}"
         ) from exc
-    return issued.date().isoformat()
+    fields = {}
+    for name in (
+        "receipt_id",
+        "tool",
+        "outcome",
+        "credits_charged",
+        "permit_id",
+        "idempotency_record_id",
+        "created_at",
+        "kid",
+    ):
+        value = claims.get(name)
+        fields[f"@@PROOF_CLAIM_{name.upper()}@@"] = (
+            html.escape(str(value)) if value is not None else "not signed"
+        )
+    return issued.date().isoformat(), fields
 
 
 def _console_output(text: str) -> str:
@@ -913,6 +946,20 @@ def render_site(output: Path, environment: dict[str, str]) -> None:
         raise LaunchConfigurationError(
             "missing required public assets: " + ", ".join(sorted(missing_assets))
         )
+    issued_date, proof_fields = published_receipt_fields()
+    markup_replacements[PROOF_RECEIPT_ISSUED_TOKEN] = issued_date
+    text_replacements[PROOF_RECEIPT_ISSUED_TOKEN] = issued_date
+    text_replacements["@@REQUEST_KEYS@@"] = (
+        (SITE_ROOT / "partials/request-keys.txt").read_text(encoding="utf-8").strip()
+    )
+    markup_replacements.update(proof_fields)
+    # Inline the local drawing so layer motion honors saved accessibility settings.
+    markup_replacements["@@GATEWAY_DIAGRAM@@"] = (SITE_ROOT / "gateway.svg").read_text(
+        encoding="utf-8"
+    )
+    markup_replacements["@@PILOT_PATH@@"] = (
+        SITE_ROOT / "pilot/test-path.svg"
+    ).read_text(encoding="utf-8")
     _require_declared_fonts()
     partials = {
         token: (SITE_ROOT / path).read_text(encoding="utf-8").strip()
@@ -935,6 +982,26 @@ def render_site(output: Path, environment: dict[str, str]) -> None:
     for relative_path in COPY_ASSETS:
         _copy_asset(relative_path, output)
 
+    @cache
+    def asset_url(path: str) -> str:
+        asset = output / path[1:]
+        if not asset.is_file():
+            raise LaunchConfigurationError(f"missing referenced asset: {path}")
+        digest = hashlib.sha256(asset.read_bytes()).hexdigest()[:8]
+        return f"{path}?v={digest}"
+
+    def version_reference(match: re.Match[str]) -> str:
+        attribute, delimiter, path = match.groups()
+        return f"{attribute}{delimiter}{asset_url(path)}{delimiter}"
+
+    # Resolve the child URL first. A change to posthog.js must also change
+    # the digest of the analytics.js bytes referenced by every page.
+    loader = output / "analytics.js"
+    loader.write_text(
+        _ASSET_REFERENCE.sub(version_reference, loader.read_text(encoding="utf-8")),
+        encoding="utf-8",
+    )
+
     for relative_path in (*TEXT_ASSETS, *generated_docs):
         rendered = (
             generated_docs[relative_path]
@@ -944,6 +1011,7 @@ def render_site(output: Path, environment: dict[str, str]) -> None:
         if relative_path.endswith(".html"):
             for token, partial in partials.items():
                 rendered = rendered.replace(token, partial)
+            rendered = _ASSET_REFERENCE.sub(version_reference, rendered)
             # Dedicated markers survive formatting and added link attributes.
             for token, current_page in {
                 "@@NAV_PILOT_CURRENT@@": "pilot/index.html",
@@ -976,10 +1044,6 @@ def render_site(output: Path, environment: dict[str, str]) -> None:
                 "",
                 rendered,
                 flags=re.MULTILINE,
-            )
-        if PROOF_RECEIPT_ISSUED_TOKEN in rendered:
-            rendered = rendered.replace(
-                PROOF_RECEIPT_ISSUED_TOKEN, published_receipt_issued_date()
             )
         if relative_path.endswith(".html"):
             rendered = render_booking_blocks(rendered, configured=with_booking)

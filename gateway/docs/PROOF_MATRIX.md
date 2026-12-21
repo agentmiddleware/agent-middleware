@@ -16,6 +16,7 @@ the claims the project deliberately does not make, see
 
 | Command | Proves | Backend |
 |---|---|---|
+| `make test-innovation-pilot` | [Staged pilots](innovation-pilot.md) covering refusal retries, independent read-back, signed revisions, log verification and cross-wallet duplicate prevention | Throwaway SQLite, simulated providers, local witness and TSA |
 | `make prove-trust-plane` | The full trust loop plus replay and tamper detection — see the breakdown below | Throwaway SQLite |
 | `make prove-trust-plane-postgres` | Alias for the guarded process/crash proof below | Dedicated, migrated PostgreSQL |
 | `make red-team-trust-plane` | Ten distinct attacks are each denied with a specific reason code and none produces a debit | Throwaway SQLite |
@@ -36,6 +37,11 @@ runs the checks the default SQLite suite skips: `TestPostgresTrustLoop`
 with `TEST_POSTGRES_URL` (asyncpg driver proof) and
 `test_rapid_fire_invokes_all_accounted` with `DATABASE_URL` and
 `RUN_POSTGRES_CONCURRENCY_TESTS=1` (concurrent-invoke accounting proof).
+It also runs `test_refund_reconciliation_unsigned.py` and
+`test_unsigned_pending_refund_followups.py` against a separate migrated
+database. Those suites exercise signing failures, ownership races and
+refund recovery with PostgreSQL row locks. Both pytest-asyncio loop scopes
+use the session so asyncpg connections stay on the loop that opened them.
 The job sets `CI_STRICT=1` and its final step fails if any proof logged a
 skip. `postgres-concurrency` is the row-lock job
 (`RUN_POSTGRES_CONCURRENCY_TESTS=1`). Neither job is the multi-process
@@ -205,10 +211,9 @@ rate limiting.
 | `make trust-release-gate` | The in-repo Railway deploy contract first (`Dockerfile`, `requirements.txt`, and an executable `scripts/docker_entrypoint.sh`; the hosted `.railway/railway.ts` graph is not in this repository), followed by the 20-file trust suite including the focused claim/migration/debit, schema-boot, Standard MCP, and `tests/test_adversarial_five_claims.py` regressions, coverage, demo, discovery-drift, committed-OpenAPI, and simulation-inventory gates |
 
 From `gateway/`, run `make trust-release-gate` for the full local release gate.
-CI runs `scripts/trust_release_gate.sh` in a separate, non-required
-`trust_release_gate` job. It is outside `CI result` until trust coverage and
-committed OpenAPI parity pass in CI and the required-check decision is made
-explicitly. The [active main ruleset](https://github.com/agentmiddleware/agent-middleware/rules/24444399)
+CI runs `scripts/trust_release_gate.sh` as part of `CI result`.
+On pull requests, gateway or shared changes trigger the gate. An unrelated
+pull request can skip it. A gate failure or cancellation fails `CI result`. The [active main ruleset](https://github.com/agentmiddleware/agent-middleware/rules/24444399)
 requires `CI result` and `gitleaks` with strict status checks, linear history,
 and resolved review threads.
 The [stranger test](stranger-test.md) is the human milestone that checks the
@@ -265,9 +270,8 @@ Being explicit about the boundary is what makes the proofs worth anything.
   occurred, or that the upstream applied the effect only once.
 - **Audit chains are tamper-evident, not immutable.** An administrator who can
   alter both the database and its chain metadata is inside the trust boundary.
-  Append-only storage and external anchoring are not implemented.
-- **Receipt signatures are independently verifiable; the rest of verification
-  is still first-party.** A receipt exported via
+  External verification requires a separate witnessed checkpoint.
+- **Receipt signatures are independently verifiable.** A receipt exported via
   `GET /v1/receipts/{receipt_id}/portable` can be checked by anyone against the
   unauthenticated `/.well-known/trust-keys.json`, using
   the Agent Middleware (AMW) `amw` verifier, which imports none of this
@@ -277,12 +281,12 @@ Being explicit about the boundary is what makes the proofs worth anything.
     issuing origin, so an attacker controlling that origin can serve a key set
     that validates forged receipts. Out-of-band key pinning is not
     implemented.
-  - **No transparency log.** Receipts prove what happened, never what did not.
-    A plane can issue a receipt to one party and omit it from another's
-    listing, and no verifier can detect that.
+  - **Listings can omit receipts.** The [wallet log](TRANSPARENCY.md) is
+    disabled by default. Its local tests cover independent signatures, RFC
+    3161 timestamps and tampering with a batch. They establish no live
+    witness deployment or guarantee of external non-delivery.
   - **`/v1/audit/verify-chain` and the evidence bundle remain first-party.**
-    Those are computed by the operator over the operator's database; only the
-    receipt signature travels.
+    The operator computes these checks over its own database.
 
   See [agent-accountability.md](agent-accountability.md) for the full list of
   what a receipt does and does not prove.

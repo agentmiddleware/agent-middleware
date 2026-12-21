@@ -1,6 +1,6 @@
 # Agent Middleware: machine discovery
 
-This origin is the human site. Its homepage offers free sandbox demo keys inline
+This origin is the human site. Request a sandbox demo key
 at https://www.agentmiddleware.dev/ with no account needed. The /demo-key/ page
 is the fallback without JavaScript. Production keys are issued to design
 partners. The site does not execute protected tools.
@@ -53,7 +53,7 @@ authentication or permit checks.
 
 ## Authority
 
-Protected routes use the X-API-Key header. Free sandbox demo keys are available
+Protected routes use the X-API-Key header. Request a free sandbox demo key
 at https://www.agentmiddleware.dev/ with no account needed. Production keys
 are issued to design partners (Preview).
 
@@ -65,7 +65,14 @@ create a Python 3.10+ virtual environment, install it with `pip install -e .`,
 export AMW_API_KEY and AMW_WALLET_ID, and run
 `python examples/permit_echo_retry.py`. The script issues a permit for
 partner.echo, calls it, retries with the same request key, and checks the
-receipt offline. The curl invoke path is not published yet.
+receipt offline. The curl walkthrough at /demo-key/ uses POST /mcp.
+
+The hosted demo requires partner.echo. If the tool is missing or key issuance
+returns HTTP 503, stop and do not request a replacement key. Verify the
+historical sample offline at https://www.agentmiddleware.dev/proof/ or run
+a separate local demo at https://www.agentmiddleware.dev/docs/run-locally/.
+For an interrupted call, check https://www.agentmiddleware.dev/demo-key/#check-call
+with the original wallet, permit and request key before retrying.
 
 ## Published receipt proof
 
@@ -92,13 +99,13 @@ Verify the published receipt offline, as on /proof/:
 
 The gateway signed this receipt while it answered at api.thisisatest.tech, so
 the receipt and the key snapshot name that earlier hostname as the issuer. Keep
-it in --expect-issuer for this sample. Live calls use api.agentmiddleware.dev.
+it in --expect-issuer for this sample. Send live requests to api.agentmiddleware.dev.
+Pin the expected issuer separately from the HTTP address for live verification.
 
 Keyless live calls: curl -sS https://api.agentmiddleware.dev/health and
 https://api.agentmiddleware.dev/.well-known/trust-keys.json. Public API contract:
 https://api.agentmiddleware.dev/openapi.json and https://api.agentmiddleware.dev/docs.
-The free sandbox demo key can run the demo tool. Production tool calls need a
-design partner key (Preview).
+Production tool calls need a design partner key (Preview).
 
 ## Try the complete loop locally (public source)
 
@@ -118,7 +125,9 @@ Watch it prove itself (no server, one command):
 
 1. Run `cd gateway`, then `make prove-trust-plane`.
 
-Both use a throwaway local SQLite database and real FastAPI routes. They
+The quickstart keeps its databases and signing seed under gateway/data/quickstart
+by default. Treat this directory as private. The proof command resets its
+own disposable SQLite database. Both paths exercise real FastAPI routes and
 demonstrate permit → invoke → charge → signed receipt → replay. For a finalized
 request, a retry with the same key returns the original receipt instead of
 dispatching again. An action outside the permit scope is denied. These are
@@ -142,3 +151,5 @@ https://www.agentmiddleware.dev/llms-full.txt
 ## Security contact
 
 https://www.agentmiddleware.dev/.well-known/security.txt
+
+@@REQUEST_KEYS@@

@@ -1,185 +1,97 @@
-// Classic scripts share one global lexical scope. This page loads
-// /utm-capture.js first, and that file declares the same const names, so
-// this copy stays inside a function. A direct visit that never loaded
-// utm-capture.js still attributes from this copy.
 (function () {
-const issueButton = document.getElementById("get-demo-key");
-const copyButton = document.getElementById("copy-demo-key");
-const status = document.getElementById("demo-key-status");
-const result = document.getElementById("demo-key-result");
-const keyInput = document.getElementById("demo-api-key");
-const walletId = document.getElementById("demo-wallet-id");
-const budgetCredits = document.getElementById("demo-budget-credits");
-const commands = document.getElementById("demo-commands");
-const commandTemplate = commands.textContent;
+  if (typeof demoClient === "undefined" || demoClient.preview) return;
+  const byId = (id) => document.getElementById(id);
+  const issueButton = byId("get-demo-key");
+  const status = byId("demo-key-status");
+  const result = byId("demo-key-result");
+  const keyInput = byId("demo-api-key");
+  const walletId = byId("demo-wallet-id");
+  const budgetCredits = byId("demo-budget-credits");
+  const commands = byId("demo-commands");
+  const copyCommands = byId("copy-demo-commands");
+  const copyStatus = byId("demo-commands-status");
 
-const UTM_PARAMS = ["utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term"];
-const UTM_STORAGE_KEY = "amwDemoKeyUtm";
-const UTM_MAX_LENGTH = 128;
-const REFERRER_MAX_LENGTH = 512;
+  // Multi-tool gateways expose <namespace>.<sha256(upstream tool name)>.
+  // Only substitute this known echo route. Never put an API-provided tool
+  // name or host into a shell command.
+  const echoAlias = "finance.e89d6b4a4f741ee8774ad05cddea15bbc9b730aac58cff0a161955d0b14faa01";
+  const template = commands.textContent;
 
-function shellQuote(value) {
-  return "'" + value.replace(/'/g, "'\"'\"'") + "'";
-}
-
-// Same record as /utm-capture.js. Repeated here so a direct visit still
-// attributes when that script never ran (standalone copy of this page).
-function capped(value, max) {
-  if (typeof value !== "string") return "";
-  const trimmed = value.trim();
-  if (!trimmed) return "";
-  return trimmed.length > max ? trimmed.slice(0, max) : trimmed;
-}
-
-function isExternalReferrer(referrer) {
-  if (!referrer) return false;
-  try {
-    return new URL(referrer).origin !== location.origin;
-  } catch {
-    return false;
-  }
-}
-
-function readStoredAttribution() {
-  try {
-    const raw = sessionStorage.getItem(UTM_STORAGE_KEY);
-    if (!raw) return { utm: {}, referrer: "" };
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object") return { utm: {}, referrer: "" };
-    const utm = {};
-    for (const key of UTM_PARAMS) {
-      const value = capped(parsed[key], UTM_MAX_LENGTH);
-      if (value) utm[key] = value;
+  issueButton.addEventListener("click", async () => {
+    issueButton.disabled = true;
+    status.textContent = "Requesting a demo key…";
+    const issued = await demoClient.issue();
+    if (!issued.data) {
+      demoClient.showFailure(issued, status, issueButton);
+      if (issued.code === 403) status.textContent += " Try the curl fallback below.";
+      return;
     }
-    const referrer = capped(parsed.referrer, REFERRER_MAX_LENGTH);
-    return { utm, referrer: isExternalReferrer(referrer) ? referrer : "" };
-  } catch {
-    return { utm: {}, referrer: "" };
+
+    const data = issued.data;
+    keyInput.value = data.api_key;
+    walletId.value = data.wallet_id;
+    budgetCredits.textContent = String(data.budget_credits);
+    const tools = data.allowed_tools;
+    const direct = tools == null || (Array.isArray(tools) && tools.includes("partner.echo"));
+    const aliased = !direct && Array.isArray(tools) && tools.length === 1 && tools[0] === echoAlias;
+    commands.textContent = aliased ? template.replaceAll("partner.echo", echoAlias) : template;
+    copyCommands.disabled = !(direct || aliased);
+    if (copyCommands.disabled) {
+      copyStatus.textContent = "This key does not include the echo tool. The example commands cannot run with it.";
+    } else if (aliased) {
+      copyStatus.textContent = "These commands use the gateway’s registered name for partner.echo.";
+    }
+    result.hidden = false;
+    status.textContent = "Demo key ready. Save your API key and wallet ID.";
+  });
+
+  function bindCredential(input, reveal, copy, name) {
+    function show(visible) {
+      input.type = visible ? "text" : "password";
+      reveal.textContent = visible ? "Hide" : "Reveal";
+      reveal.setAttribute("aria-label", reveal.textContent + " " + name);
+    }
+    reveal.addEventListener("click", () => show(input.type === "password"));
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) show(false);
+    });
+    copy.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(input.value);
+        show(false);
+        status.textContent = name === "API key" ? "API key copied." : "Wallet ID copied.";
+      } catch {
+        if (input.type === "password") {
+          reveal.focus();
+          status.textContent = "Copy was unavailable. Reveal your " + name + " to copy it manually.";
+        } else {
+          input.focus();
+          input.select();
+          status.textContent = "Copy was unavailable. Your " + name + " is selected for manual copying.";
+        }
+      }
+    });
   }
-}
+  bindCredential(keyInput, byId("reveal-demo-key"), byId("copy-demo-key"), "API key");
+  bindCredential(walletId, byId("reveal-demo-wallet"), byId("copy-demo-wallet"), "wallet ID");
 
-function utmFromLocation() {
-  const params = new URLSearchParams(location.search || "");
-  const found = {};
-  for (const key of UTM_PARAMS) {
-    const value = capped(params.get(key), UTM_MAX_LENGTH);
-    if (value) found[key] = value;
-  }
-  return found;
-}
+  copyCommands.addEventListener("click", async () => {
+    if (copyCommands.disabled) return;
+    try {
+      const text = demoClient.fillCommands(commands.textContent, keyInput.value, walletId.value);
+      await navigator.clipboard.writeText(text);
+      copyStatus.textContent = "Commands copied with your demo key and wallet ID.";
+      copyStatus.scrollIntoView?.({ block: "nearest" });
+    } catch {
+      // Keep the instructions visible even when the command block spans several screens.
+      byId("demo-command-block").focus({ preventScroll: true });
+      copyStatus.textContent = "Copy was unavailable. Copy the commands manually and replace the placeholders with your key and wallet ID.";
+      copyStatus.scrollIntoView?.({ block: "center" });
+    }
+  });
 
-function pageReferrer() {
-  return capped(typeof document.referrer === "string" ? document.referrer : "", REFERRER_MAX_LENGTH);
-}
-
-function captureAttribution() {
-  const stored = readStoredAttribution();
-  // URL values override the same key already stored; absent URL params do not clear it.
-  const utm = { ...stored.utm, ...utmFromLocation() };
-  const current = pageReferrer();
-  const referrer = stored.referrer || (isExternalReferrer(current) ? current : "");
-  const record = { ...utm };
-  if (referrer) record.referrer = referrer;
-  return record;
-}
-
-function persistAttribution(record) {
-  if (Object.keys(record).length === 0) return;
-  try {
-    sessionStorage.setItem(UTM_STORAGE_KEY, JSON.stringify(record));
-  } catch {
-    // Storage can be blocked; the request still sends this page's values.
-  }
-}
-
-function attributionPayload() {
-  const record = captureAttribution();
-  persistAttribution(record);
-  const payload = {};
-  for (const key of UTM_PARAMS) {
-    if (record[key]) payload[key] = record[key];
-  }
-  // A same-origin referrer is not stored (it would hide the first external
-  // one), but a direct visit with only that referrer still reports it.
-  const referrer = record.referrer || pageReferrer();
-  if (referrer) payload.referrer = referrer;
-  return payload;
-}
-
-persistAttribution(captureAttribution());
-
-issueButton.addEventListener("click", async () => {
-  issueButton.disabled = true;
-  status.textContent = "Requesting a demo key…";
-
-  const attribution = attributionPayload();
-  const request = {
-    method: "POST",
-    credentials: "omit",
-  };
-  if (Object.keys(attribution).length > 0) {
-    request.headers = { "Content-Type": "application/json" };
-    request.body = JSON.stringify(attribution);
-  }
-
-  let response;
-  try {
-    response = await fetch("https://api.agentmiddleware.dev/v1/demo/keys", request);
-  } catch {
-    status.textContent = "Could not reach the demo API. Check your connection and try again.";
-    issueButton.disabled = false;
-    return;
-  }
-
-  if (response.status !== 201) {
-    const messages = {
-      403: "This page is not allowed to issue demo keys right now. Try the curl fallback below.",
-      404: "The demo is off right now. Please try again later.",
-      429: "Demo key requests are rate limited. Please try again later.",
-      503: "Demo key issuance is temporarily unavailable. Please try again later.",
-    };
-    status.textContent = messages[response.status] || "Could not issue a demo key. Please try again later.";
-    issueButton.disabled = false;
-    return;
-  }
-
-  let data;
-  try {
-    data = await response.json();
-  } catch {
-    status.textContent = "The demo API returned an unreadable response. Please try again later.";
-    issueButton.disabled = false;
-    return;
-  }
-  if (
-    !data ||
-    typeof data.api_key !== "string" || !data.api_key ||
-    typeof data.wallet_id !== "string" || !data.wallet_id ||
-    !["number", "string"].includes(typeof data.budget_credits)
-  ) {
-    status.textContent = "The demo API did not return a usable key. Please try again later.";
-    issueButton.disabled = false;
-    return;
-  }
-
-  keyInput.value = data.api_key;
-  walletId.textContent = data.wallet_id;
-  budgetCredits.textContent = String(data.budget_credits);
-  commands.textContent = commandTemplate
-    .replace("KEY='YOUR_DEMO_KEY'", () => `KEY=${shellQuote(data.api_key)}`)
-    .replace("WALLET='YOUR_WALLET_ID'", () => `WALLET=${shellQuote(data.wallet_id)}`);
-  result.hidden = false;
-  status.textContent = "Demo key ready. Copy and store it now.";
-});
-
-copyButton.addEventListener("click", async () => {
-  try {
-    await navigator.clipboard.writeText(keyInput.value);
-    status.textContent = "Demo key copied.";
-  } catch {
-    keyInput.focus();
-    keyInput.select();
-    status.textContent = "Copy was unavailable. The key is selected so you can copy it manually.";
-  }
-});
+  byId("demo-key-fallback").hidden = true;
+  byId("demo-key-panel").hidden = false;
+  byId("demo-copy-help").hidden = false;
+  copyCommands.hidden = false;
 })();

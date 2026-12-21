@@ -62,6 +62,7 @@ def live_server(tmp_path_factory):
             secrets.token_bytes(32)
         ).decode(),
         "ENABLE_STANDARD_MCP_ENDPOINT": "true",
+        "MCP_AUTO_MINT_SELF_ISSUED_PERMIT": "true",
         "ENABLE_DOGFOOD_TOOL": "true",
         "ENABLE_PROOF_SURFACES": "false",
     }

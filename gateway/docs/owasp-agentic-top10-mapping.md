@@ -132,8 +132,9 @@ have independent verification endpoints.
 - Proof: `scripts/invariant_attacks/attack4_forgery.py` (HELD); the tamper
   legs of `make prove-trust-plane` (`receipt_signature_invalid`,
   `audit_payload_hash_mismatch`).
-- Gap: chains are tamper-*evident*, not immutable — a database administrator
-  can delete rows; no external anchoring or transparency log yet.
+- A database administrator can delete rows. External verification of sealed
+  intervals requires the opt-in [wallet log](TRANSPARENCY.md), a separate
+  witness and a timestamp authority.
 
 ## ASI07 — Insecure Inter-Agent Communication
 

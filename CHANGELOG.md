@@ -4,6 +4,104 @@ This repository starts with a fresh history. Releases are listed here once tagge
 
 ## [Unreleased]
 
+- MCP: optional caller `intent_id` binds at most one dispatch for
+  `(wallet, permit, intent_id)` across request keys on upstream MCP tools.
+  Pass it as `mcpContext.intent_id` or
+  `params._meta["io.agentmiddleware/intent_id"]`. Same intent and same request
+  under a new key returns the prior receipt (or `idempotency_in_progress`
+  while flying), including after the first call exhausted permit budget or
+  call slots. Same intent with a different request is refused with
+  `intent_id_reused`. A same-key retry that changes or newly supplies
+  `intent_id` is refused (`intent_id_conflict` or `idempotency_key_reused`)
+  so a silent key replay cannot leave a second key free to dispatch that
+  intent. Local tools refuse a supplied `intent_id` with
+  `intent_id_unsupported_for_backend`. Omitting `intent_id` leaves today's
+  per-key behavior unchanged. Distinct from the signed intent pilot
+  (`intent_ref` / `intent_bindings`). Migration `064_caller_intent_id`.
+- Audit: `wallet_access_denied` events are appended to the authenticated
+  caller's audit chain, or to the gateway stream when the caller has no
+  wallet. The wallet named in the request is stored only as
+  `requested_wallet_id`. `permit_required` stores `idempotency_key_hmac`
+  (HMAC-SHA256 with the API-key pepper, domain label
+  `amw-audit-idempotency-key-v1`; SHA-256 of that same message only when no
+  pepper is available) instead of the raw idempotency key. Existing rows are
+  not rewritten.
+- Gateway: arguments to a local tool are checked against its advertised
+  `inputSchema` before any reservation or debit. Arguments that do not match
+  now answer JSON-RPC `-32602` (REST `400`) with `invalid_arguments` and a
+  `violations` list, with no ledger entry and no receipt. They used to reach
+  the tool and answer `tool_execution_failed` (REST `500`) with a debit, a
+  refund and a `failed_refunded` receipt. An explicit `null` for a parameter
+  whose schema type is not nullable is now refused. Action-permit calls and
+  upstream tools are unchanged. Two advertised schemas are corrected so they
+  match their handlers: a handler that takes `**kwargs` no longer advertises
+  `additionalProperties: false`, and `awi_dom_state` now declares the
+  `session_id` its handler requires. A derived schema now declares an
+  unannotated parameter as an unconstrained property, so a handler with no
+  annotations advertises a closed object that lists its parameters where it
+  used to advertise an open one. A parameter that defaults to `None` now
+  advertises that it accepts `null`, and a union with a member that has no
+  schema (a `Literal`, a `datetime`, an `Enum`) is advertised as unconstrained
+  where it used to narrow to its other members. Arguments nested deeper than
+  64 levels are refused with the keyword `maxDepth`, and, only for a schema
+  that mentions `uniqueItems: true`, oversized arguments are refused with
+  `maxSize`. No regular expression from a schema is run, because a
+  backtracking pattern cannot be interrupted: when validation would reach one
+  it stops, violations found before that point are still reported, and
+  otherwise the check for that call is skipped. `partner.notes.write` now declares its 2,000
+  character limit as `maxLength`, so an oversized note is refused before the
+  debit and without a receipt; `gateway/scripts/stress_test_live.py` accepts
+  that refusal as well as the older zero-credit receipt. `jsonschema` is now
+  a declared dependency (it was already installed through `mcp`).
+- Rate limiting: requests whose credentials the app does not accept are now
+  also counted against a deployment-wide ceiling, `RATE_LIMIT_REJECTED_GLOBAL_MULTIPLIER`
+  (default 10) times the per-client pre-auth ceiling. Before, a flood of
+  invalid keys spread over many addresses was bounded per address only. The
+  ceiling never refuses a request before authentication: over it, a valid key
+  is still served, a route that never authenticates and a scope denial are
+  answered as before, and only a refused credential is answered `429` instead
+  of `401` or `403`, with `X-RateLimit-Limit` set to the ceiling. A client that
+  treats `403 invalid_api_key` as final can see `429` for the same bad key
+  during a flood. The ceiling caps refusals, not the work of checking a key,
+  and it is deployment-wide only with `REDIS_URL` set. Discovery publishes
+  `rejected_credentials_global_multiplier`. Part (c) of issue 276.
+- Upstream duplicate guard (breaking for callers that repeat an identical
+  action under a new idempotency key): `MCP_UPSTREAM_DUPLICATE_GUARD` now
+  defaults to `auto`. A tool the operator registry marks `read_only` is
+  still only logged. Every other tool, including a tool with no registry
+  record or no `read_only` flag, is enforced: the duplicate is refused with
+  `duplicate_request_new_key`, no credit is charged, and the upstream is not
+  called. The refusal still writes the denial receipt and audit event.
+  Same-key replay is unchanged. Set the global mode to `log` or `off` to
+  restore the old blanket behavior, or set
+  `MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES` to a JSON object of public tool
+  id to `log` or `enforce` for one tool. The classification does not use an
+  upstream `readOnlyHint`. A permit with `allow_identical_repeats` still
+  opts out.
+- Upstream MCP: optional reference status lookup (`register_reference_status_lookup`)
+  performs a read-only `GET {origin}/amw/dispatch-status/{invocation_id}`. It is
+  opt-in and registers nothing on import. The request sends `Accept-Encoding:
+  identity` and refuses any other `Content-Encoding`. The byte cap applies to
+  the raw body. A completed result whose serialized JSON contains the status
+  bearer token is refused. The lookup is asked only about a stale
+  `dispatch_claimed` attempt, before `delivery_uncertain` is written, so a
+  signed `delivery_uncertain` receipt that already exists is never rewritten.
+  `completed` supplies the MCP result; HTTP 404 or `not_found` stays
+  `delivery_uncertain` with no refund. The partner must honor the forwarded
+  idempotency key.
+- Breaking: `POST /mcp` no longer mints a self-issued single-tool permit for
+  non-demo tenants unless the caller opts in. The default
+  `MCP_AUTO_MINT_SELF_ISSUED_PERMIT` is false. Opt in for the whole gateway
+  with `MCP_AUTO_MINT_SELF_ISSUED_PERMIT=true`, for specific tenants with
+  `MCP_AUTO_MINT_SELF_ISSUED_PERMIT_TENANTS` (comma-separated tenant labels),
+  or for specific keys with `MCP_AUTO_MINT_SELF_ISSUED_PERMIT_KEY_IDS`
+  (comma-separated key ids). The demo tenant still auto-mints. A call that
+  used to auto-mint and now has no permit fails before any permit, dispatch,
+  or charge with JSON-RPC `-32003` and reason
+  `self_issued_permit_auto_mint_disabled`. Migration: send `permit_id` from
+  `POST /v1/permits`, or set one of the flags above and restart. The key
+  `allowed_tools` list is now enforced for every tenant before that mint,
+  not only for the demo tenant. An explicit `permit_id` is unchanged.
 - Audit chain: a wallet chain with stored events and no head row now reports
   `audit_chain_head_missing`, and the writer refuses to append to it. Before,
   a chain made only of pre-seq (`seq = 0`) events was excused, so deleting every
@@ -17,11 +115,17 @@ This repository starts with a fresh history. Releases are listed here once tagge
   read its audit events. The upstream refund failure is logged too. Docs now
   state that `error.data.upstream_result` is sent by `POST /mcp` and
   `POST /mcp/messages` and omitted by the REST invoke route.
-- Tool registry (Preview): operators can declare `honors_idempotency_key` and
-  `status_endpoint` via `register_local` / `register_upstream`.
-  `honors_idempotency_key` is metadata only for now and does not change
-  dispatch, keying, or receipt ID behavior. A declared `status_endpoint`
-  with no registered lookup is inert.
+- Tool registry / receipts (Preview, SEL-863): operators can declare
+  `honors_idempotency_key` and `status_endpoint` via `register_local` /
+  `register_upstream`. The gateway snapshots the declaration onto each
+  upstream dispatch attempt at prepare time and, when known, signs additive
+  receipt fields `upstream_honors_idempotency_key` and
+  `upstream_status_check_supported` (omitted when unknown; never invents
+  True). When `honors_idempotency_key` is `False`, soft global duplicate-guard
+  modes (`off` / `log`) escalate to `enforce` for that tool only. When
+  `status_endpoint` is declared and a status lookup is registered for the
+  origin, reconciliation prefers that lookup; the declaration alone stays
+  non-magical. Migration 063 adds the columns.
 - Receipts: additive signed fields `permit_digest`, `approval_digest`,
   `counterparty`, `sequence` (per-permit, from 0 when a caller opts in; left
   unset otherwise), and `prev_receipt_digest` (omitted at sequence 0). Digests

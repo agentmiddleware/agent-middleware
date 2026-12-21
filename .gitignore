@@ -51,3 +51,6 @@ docker-compose.prod.yml
 railway.json
 railway.toml
 .railway/
+
+# Muse Code untrusted capture buffer
+.muse-state/

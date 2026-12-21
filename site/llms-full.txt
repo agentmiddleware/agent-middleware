@@ -7,7 +7,7 @@ vocabulary, and the claims that are deliberately NOT made.
 Origin roles:
 
 - https://www.agentmiddleware.dev: human site and published proof. Its homepage
-  issues free sandbox demo keys inline with no account needed. It executes no
+  accepts sandbox demo key requests without an account. It executes no
   tools and holds no customer data.
 - https://api.agentmiddleware.dev: the gateway itself. All protected actions live
   here.
@@ -25,15 +25,21 @@ for required external reconciliation.
 It is not an agent runtime, an LLM provider, an IAM replacement, a marketplace,
 one distributed ACID transaction, or proof of the downstream effect.
 
-Protected calls use `X-API-Key`. Free sandbox demo keys are available inline at
+Protected calls use `X-API-Key`. Request a free sandbox demo key at
 https://www.agentmiddleware.dev/ with no account needed. The /demo-key/ page is
 the fallback without JavaScript. Production keys are issued to design partners (Preview).
 
 The homepage's three-minute hosted demo uses https://github.com/agentmiddleware/amw-demo
 and Python 3.10+. It needs both api_key and wallet_id from the demo key
 response. The script issues a permit, calls partner.echo, retries with the
-same request key, and verifies the receipt offline. The curl invoke path is
-not published yet.
+same request key, and verifies the receipt offline. The curl walkthrough at /demo-key/ uses POST /mcp.
+
+The hosted demo requires partner.echo. If the tool is missing or key issuance
+returns HTTP 503, stop and do not request a replacement key. Verify the
+historical sample offline at https://www.agentmiddleware.dev/proof/ or run
+a separate local demo at https://www.agentmiddleware.dev/docs/run-locally/.
+For an interrupted call, check https://www.agentmiddleware.dev/demo-key/#check-call
+with the original wallet, permit and request key before retrying.
 
 ## Transaction loop
 
@@ -58,8 +64,8 @@ logical action -> authorize -> reserve allowance -> debit -> claim dispatch
 - wallet: the budget an action is charged against. Sponsor and agent wallets
   are distinct.
 - receipt: the signed record of a terminal gateway outcome.
-- b2a_sdk: the repository's client SDK package, short for business-to-agent.
-  It ships the offline verifier, `b2a-verify-receipt`.
+- amw-sdk: the Python SDK published on PyPI. Import `amw` in new applications.
+  Install `amw-sdk[verify]` to use the offline verifier.
 - transaction-integrity boundary: the product category. Legacy identifiers that
   contain "trust plane" remain compatibility aliases, not current positioning.
 
@@ -67,15 +73,16 @@ logical action -> authorize -> reserve allowance -> debit -> claim dispatch
 
 https://www.agentmiddleware.dev/proof/
 
-Two files are published there: the portable receipt and the exact public-key
-snapshot that matches it. `b2a-verify-receipt --bundle receipt.json --keys
+Download the portable receipt and the matching public-key snapshot from the
+proof page. With `amw-sdk[verify]` installed, `amw verify --bundle receipt.json --keys
 trust-keys.json --expect-issuer https://api.thisisatest.tech` checks the
 signature with no API credential and no callback to the issuer. Exit 0 verified,
 1 invalid, 2 undetermined.
 
 The gateway signed this receipt while it answered at api.thisisatest.tech, so
 the receipt and the key snapshot name that earlier hostname as the issuer. Keep
-it in --expect-issuer for this sample. Live calls use api.agentmiddleware.dev.
+it in --expect-issuer for this sample. Send live requests to api.agentmiddleware.dev.
+Pin the expected issuer separately from the HTTP address for live verification.
 
 Exit 0 proves the receipt matches the supplied key snapshot. It does not
 independently authenticate who supplied that snapshot; pin the key through a
@@ -91,8 +98,7 @@ trust-keys.json --expect-issuer https://api.thisisatest.tech`. Keyless live
 calls: https://api.agentmiddleware.dev/health and
 https://api.agentmiddleware.dev/.well-known/trust-keys.json. Public API contract:
 https://api.agentmiddleware.dev/openapi.json and https://api.agentmiddleware.dev/docs.
-The free sandbox demo key can run the demo tool. Production tool calls need a
-design partner key (Preview).
+Production tool calls need a design partner key (Preview).
 
 ## Run the whole loop yourself (public source)
 
@@ -109,7 +115,9 @@ from the repository root. Then run `cd gateway`:
   wrong wallet, wrong key, expired, revoked, tampered signature), asserting each
   is denied with a concrete reason code and produces no ledger debit.
 
-Both use a throwaway local SQLite database and the real FastAPI routes. These
+The quickstart keeps its databases and signing seed under gateway/data/quickstart
+by default. Treat this directory as private. Each proof command resets its own
+disposable SQLite database. All paths exercise real FastAPI routes. These
 are reproducible local proofs, not a partner-owned consequential action,
 customer validation, production settlement, or compliance evidence.
 
@@ -132,8 +140,9 @@ State these limits rather than inferring past them:
   that requires the partner's authoritative lookup or receiver-side evidence.
 - The gateway cannot prove whether the upstream tool repeated its own side
   effect. For a finalized request, a retry with the same accepted key and
-  payload returns the original receipt instead of dispatching again. A new key
-  is a new request.
+  payload returns the original receipt instead of dispatching again. By default,
+  a new key starts a separate request. For upstream tools, a matching intent_id
+  can link the same request across keys within the same wallet and permit.
   The gateway cannot control what an upstream tool does with a request it
   already received.
 - No universal governance across every agent framework.
@@ -156,11 +165,4 @@ https://www.agentmiddleware.dev/compare/
 Source repository: https://github.com/agentmiddleware/agent-middleware (public)
 Security contact: https://www.agentmiddleware.dev/.well-known/security.txt
 
-Request keys and errors at gateway commit 75278a8 (also deployed b039e0bf):
-Consequential calls need a persistent caller-owned Request key. Unkeyed
-mutating POST /mcp calls use a derived key for min(retry window 300 s,
-auto Permit TTL 120 s) = 120 s by default, or are refused. After the window,
-an identical retry runs and bills again. Explicit-permit calls require a key.
-Route-specific conflicts and charged, refunded, or uncertain outcomes:
-https://www.agentmiddleware.dev/docs/errors/
-https://www.agentmiddleware.dev/docs/calls-and-request-keys/
+@@REQUEST_KEYS@@

@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from . import __version__
 from .actions import ActionToolBinding, action_payload_hash
 from .errors import (
     APIError,
@@ -46,6 +47,7 @@ from .models import (
 from .request_key import request_key
 
 logger = logging.getLogger("b2a_sdk")
+_USER_AGENT = f"amw-sdk/{__version__}"
 
 _UNSAFE_PATH_SEGMENT = re.compile(r"[\x00-\x20\x7f\\/?#%]")
 
@@ -79,6 +81,15 @@ def _top_up_url(value: Any) -> str | None:
     except ValueError:
         return None
     return None
+
+
+def _idempotency_headers(key: str, extra: dict[str, str] | None = None) -> httpx.Headers:
+    """Encode only the key as UTF-8, preserving the HTTPX defaults for other headers."""
+    headers = httpx.Headers(extra)
+    # HTTPX encodes str headers as ASCII. The gateway reads the raw key bytes
+    # as UTF-8 and compares that text verbatim with the JSON-RPC context.
+    headers.update({b"Idempotency-Key": key.encode("utf-8")})
+    return headers
 
 
 def new_idempotency_key() -> str:
@@ -223,7 +234,7 @@ class AgentMiddlewareClient:
         headers = {
             "X-API-Key": api_key,
             "Content-Type": "application/json",
-            "User-Agent": "amw-sdk/0.5.1",
+            "User-Agent": _USER_AGENT,
         }
         if bearer_token is not None:
             token = bearer_token.strip()
@@ -257,15 +268,23 @@ class AgentMiddlewareClient:
             raise ValueError(f"{field} must not contain control characters")
 
     @staticmethod
-    def _validate_idempotency_key(idempotency_key: str) -> str:
+    def _validate_idempotency_key(idempotency_key: str, *, reject_padding: bool = False) -> str:
         if not isinstance(idempotency_key, str):
             raise ValueError("idempotency_key must be a string")
         key = idempotency_key.strip()
         if not key:
             raise ValueError("idempotency_key must not be blank")
+        # The gateway treats distinct tool keys as separate operations. HTTP
+        # can strip padding on the wire, so reject it before preflight or dispatch.
+        if reject_padding and key != idempotency_key:
+            raise ValueError("idempotency_key must not have leading or trailing whitespace")
         if len(key) > 128:
             raise ValueError("idempotency_key must be at most 128 characters")
         AgentMiddlewareClient._reject_header_controls(key, "idempotency_key")
+        try:
+            key.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError("idempotency_key must be valid UTF-8") from exc
         return key
 
     @staticmethod
@@ -411,7 +430,7 @@ class AgentMiddlewareClient:
             "POST",
             "/v1/permits",
             wallet_id=request.issuer_wallet_id,
-            headers={"Idempotency-Key": key},
+            headers=_idempotency_headers(key),
             json=request.to_payload(),
         )
         try:
@@ -434,7 +453,7 @@ class AgentMiddlewareClient:
             "POST",
             "/v1/action-permits",
             wallet_id=request.issuer_wallet_id,
-            headers={"Idempotency-Key": key},
+            headers=_idempotency_headers(key),
             json=request.to_payload(),
         )
         try:
@@ -542,6 +561,66 @@ class AgentMiddlewareClient:
             raise AuthorizationError(reason, status_code=403, payload=envelope)
         raise APIError(reason, payload=envelope)
 
+    async def preflight_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        *,
+        wallet_id: str,
+        permit_id: str,
+        idempotency_key: str,
+        intent: str | None = None,
+        business_id: str | None = None,
+        include: list[str] | tuple[str, ...] | None = None,
+        exclude: list[str] | tuple[str, ...] | None = None,
+    ) -> dict[str, Any]:
+        """Preview admission using the invocation key, without holding budget or dispatching."""
+        for label, value in (("tool", name), ("wallet_id", wallet_id), ("permit_id", permit_id)):
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{label} must not be blank")
+        key = self._validate_idempotency_key(
+            request_key(name, arguments, business_id=business_id, include=include, exclude=exclude)
+            if idempotency_key == "auto"
+            else idempotency_key,
+            reject_padding=True,
+        )
+        payload = await self._request_json(
+            "POST",
+            "/v1/tools/preflight",
+            wallet_id=wallet_id,
+            headers=_idempotency_headers(
+                key, {"X-AMW-Intent": intent} if intent is not None else None
+            ),
+            json={
+                "tool": name,
+                "arguments": arguments,
+                "wallet_id": wallet_id,
+                "permit_id": permit_id,
+            },
+        )
+        if (
+            payload.get("advisory") is not True
+            or payload.get("wallet_id") != wallet_id
+            or payload.get("permit_id") != permit_id
+            or payload.get("tool") != name
+            or payload.get("decision")
+            not in ("would_dispatch", "deny", "in_progress", "approval_required", "replay")
+        ):
+            raise APIError("invalid_tool_preflight", payload=payload)
+        return payload
+
+    async def get_invocation_audit(self, receipt_id: str) -> dict[str, Any]:
+        """Read this credential's receipt, ledger and dispatch linkage checks."""
+        safe_id = require_path_segment(receipt_id, "receipt_id")
+        payload = await self._request_json("GET", f"/v1/audit/invocations/{safe_id}")
+        if (
+            payload.get("receipt_id") != receipt_id
+            or not isinstance(payload.get("valid"), bool)
+            or not isinstance(payload.get("verification"), dict)
+        ):
+            raise APIError("invalid_invocation_audit", payload=payload)
+        return payload
+
     @overload
     async def invoke_tool(
         self,
@@ -551,6 +630,7 @@ class AgentMiddlewareClient:
         wallet_id: str,
         permit_id: str,
         idempotency_key: str,
+        intent: str | None = None,
     ) -> InvocationResult: ...
 
     @overload
@@ -562,6 +642,7 @@ class AgentMiddlewareClient:
         wallet_id: str,
         permit_id: str,
         idempotency_key: str,
+        intent: str | None = None,
         business_id: str | None = None,
         include: list[str] | tuple[str, ...] | None = None,
         exclude: list[str] | tuple[str, ...] | None = None,
@@ -575,6 +656,7 @@ class AgentMiddlewareClient:
         wallet_id: str,
         permit_id: str,
         idempotency_key: str,
+        intent: str | None = None,
         business_id: str | None = None,
         include: list[str] | tuple[str, ...] | None = None,
         exclude: list[str] | tuple[str, ...] | None = None,
@@ -592,7 +674,8 @@ class AgentMiddlewareClient:
                 exclude=exclude,
             )
             if idempotency_key == "auto"
-            else idempotency_key
+            else idempotency_key,
+            reject_padding=True,
         )
         request_payload = {
             "jsonrpc": "2.0",
@@ -612,7 +695,13 @@ class AgentMiddlewareClient:
             "POST",
             "/mcp/messages",
             wallet_id=wallet_id,
-            headers={"Idempotency-Key": key},
+            headers=_idempotency_headers(
+                key,
+                {
+                    "X-AMW-Diagnostics": "1",
+                    **({"X-AMW-Intent": intent} if intent is not None else {}),
+                },
+            ),
             json=request_payload,
         )
         error = envelope.get("error")
@@ -695,6 +784,42 @@ class AgentMiddlewareClient:
             receipt=receipt,
             raw=payload,
         )
+
+    @staticmethod
+    def _check_outcome(
+        receipt_id: str, payload: dict[str, Any], sequence: int | None = None
+    ) -> dict[str, Any]:
+        if (
+            payload.get("receipt_id") != receipt_id
+            or payload.get("version") != "outcome-v1"
+            or (sequence is not None and payload.get("sequence") != sequence)
+            or not all(
+                isinstance(payload.get(k), str) and payload[k]
+                for k in ("signing_input", "signature", "outcome", "observation_trust", "kid")
+            )
+        ):
+            raise APIError("invalid_outcome_response", payload=payload)
+        return payload
+
+    async def get_outcome(self, receipt_id: str, *, sequence: int | None = None) -> dict[str, Any]:
+        """Read a signed outcome revision. Use verify_outcome to check it offline."""
+        safe_id = require_path_segment(receipt_id, "receipt_id")
+        if sequence is not None and (type(sequence) is not int or sequence < 1):
+            raise ValueError("sequence must be a positive integer")
+        payload = await self._request_json(
+            "GET",
+            f"/v1/receipts/{safe_id}/outcome",
+            params={} if sequence is None else {"sequence": sequence},
+        )
+        return self._check_outcome(receipt_id, payload, sequence)
+
+    async def submit_evidence(self, receipt_id: str, evidence: dict[str, Any]) -> dict[str, Any]:
+        """Submit an observation without invoking the provider again."""
+        safe_id = require_path_segment(receipt_id, "receipt_id")
+        payload = await self._request_json(
+            "POST", f"/v1/receipts/{safe_id}/evidence", json=evidence
+        )
+        return self._check_outcome(receipt_id, payload)
 
     async def get_evidence(self, receipt_id: str) -> EvidenceBundle:
         """Fetch the buyer-facing verification bundle for a receipt."""
@@ -795,7 +920,7 @@ class AgentMiddlewareClient:
             if idempotency_key is not None
             else new_idempotency_key()
         )
-        headers = {"Idempotency-Key": key}
+        headers = _idempotency_headers(key)
         if idempotency_key is None:
             warnings.warn(
                 "charge() without idempotency_key is not replay-safe across calls: "
@@ -1199,7 +1324,7 @@ class AgentMiddlewareClient:
         payload = await self._request_json(
             "POST",
             "/v1/billing/acp/checkout",
-            headers={"Idempotency-Key": key},
+            headers=_idempotency_headers(key),
             params={
                 "sponsor_wallet_id": sponsor_wallet_id,
                 "agent_wallet_id": agent_wallet_id,

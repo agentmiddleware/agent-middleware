@@ -3,10 +3,9 @@
 
 The Open Graph image is served as a PNG because link crawlers do not rasterize
 SVG. A hand-exported PNG drifts: it silently keeps whatever palette and font
-substitutions the exporting machine had. This script pins the pipeline —
-Chromium rasterizes the committed SVG with the vendored woff2 faces from
-``fonts/``, so the card's Press Start 2P headline and IBM Plex Mono labels
-are literally the site's typography, not a viewer's fallbacks.
+substitutions the exporting machine had. Chromium rasterizes the committed
+SVG with the site's logo, gateway diagram, and vendored Public Sans and IBM
+Plex Mono fonts.
 
 Stdlib only, like ``vendor_fonts.py``. Needs a Chromium binary:
 
@@ -14,10 +13,9 @@ Stdlib only, like ``vendor_fonts.py``. Needs a Chromium binary:
     python3 render_social_card.py            # writes social-card.png
 
 The binary is found from ``$CHROMIUM``, then ``$PLAYWRIGHT_BROWSERS_PATH``
-(the layout Playwright installs in CI containers — its ``headless_shell``
-build is preferred because its viewport matches ``--window-size``), then
-common executable names on ``PATH``. Rerun this whenever ``social-card.svg``
-or the vendored fonts change, and commit the PNG alongside the SVG.
+(the Playwright layout in CI containers), then common executable names on
+``PATH``. Rerun this whenever the card, logo, gateway diagram, or vendored
+fonts change, and commit the PNG alongside the SVG.
 """
 
 from __future__ import annotations
@@ -38,17 +36,9 @@ SVG_SOURCE = SITE_ROOT / "social-card.svg"
 PNG_TARGET = SITE_ROOT / "social-card.png"
 FONT_STYLESHEET = SITE_ROOT / "fonts.css"
 CARD_SIZE = (1200, 630)
-# --ink from styles.css. The card's ground is opaque ink, so a rendered
-# bottom row that never touches this color means the viewport fell short of
-# the card (full-UI Chromium reserves toolbar height inside --window-size)
-# and the screenshot was padded — the exact bug the probe exists to catch.
-#
-# The card's scanline overlay darkens every third row, starting at y=0. The
-# card is 630 tall, so the bottom row is y=629 and 629 % 3 == 2: it falls
-# between bands and stays pure ink. Keep that in mind if the card height or
-# the 3px scanline period ever changes — the probe would start reading a
-# dimmed ground and fail for the wrong reason.
-INK_RGB = (0x0B, 0x10, 0x20)
+# A short Chromium viewport pads the bottom with white. The card's bottom
+# margin must reach the final row in the same off-white as the background.
+BACKGROUND_RGB = (0xFC, 0xFC, 0xFA)
 
 
 class RenderError(RuntimeError):
@@ -125,6 +115,12 @@ def shim_document() -> str:
         markup = SVG_SOURCE.read_text(encoding="utf-8")
     except OSError as error:
         raise RenderError(f"social-card.svg is missing ({error})") from error
+    # Resolve artwork from the source directory because the renderer runs elsewhere.
+    for name in ("favicon.svg", "gateway.svg"):
+        source = SITE_ROOT / name
+        if not source.is_file():
+            raise RenderError(f"missing social card artwork: {name}")
+        markup = markup.replace(f'href="{name}"', f'href="{source.as_uri()}"')
     width, height = CARD_SIZE
     return (
         "<!doctype html>\n"
@@ -216,9 +212,9 @@ def validate_card(payload: bytes) -> None:
             f"rendered {width}x{height}, expected {CARD_SIZE[0]}x{CARD_SIZE[1]}"
         )
     bottom = _png_bottom_row(payload)
-    if bottom and INK_RGB not in bottom:
+    if bottom and BACKGROUND_RGB not in bottom:
         raise RenderError(
-            "the bottom row never shows the ink ground — the viewport fell "
+            "the bottom row lacks the card background. The viewport fell "
             "short of the card. Use a headless_shell build (preferred "
             "automatically under $PLAYWRIGHT_BROWSERS_PATH) instead of a "
             "full-UI Chromium."
@@ -247,7 +243,7 @@ def render(chromium: str, output: Path) -> None:
             "--virtual-time-budget=10000",
             shim.as_uri(),
         ]
-        if Path(chromium).name != "headless_shell":
+        if Path(chromium).name not in {"headless_shell", "chrome-headless-shell"}:
             # headless_shell builds are headless by construction; a full
             # build needs the flag.
             command.insert(1, "--headless=new")
@@ -257,7 +253,7 @@ def render(chromium: str, output: Path) -> None:
             command.insert(1, "--no-sandbox")
         try:
             completed = subprocess.run(
-                command, capture_output=True, text=True, timeout=120
+                command, check=False, capture_output=True, text=True, timeout=120
             )
         except OSError as error:
             raise RenderError(f"Chromium could not start: {error}") from error

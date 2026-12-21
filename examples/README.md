@@ -20,7 +20,21 @@ not the supported design-partner deployment path.
 
 - Python 3.11+
 - The API running locally (see [docs/quickstart.md](../gateway/docs/quickstart.md))
-- `b2a_sdk` installed: `python -m pip install -e './sdk/python[dev]'`
+- Install this checkout's SDK with `python -m pip install -e './sdk/python[dev,mcp]'`.
+
+### SDK version for these examples
+
+Use the matching checkout, including its gateway, for the typed-action fixture,
+the refund outcome proof and `one_tool_call.py`. These examples require the
+0.6.0 SDK features or fixes. The 0.5.0 package lacks `ActionPermitRequest` and
+`verify_outcome` and can reject a valid receipt whose UTC timestamp has no
+offset. Keep verification enabled. Check the [published version](https://pypi.org/project/amw-sdk/)
+before relying on a registry install.
+
+CI runs the examples from source and against an installed wheel in a separate
+directory without SDK sources. To repeat the second check, install the wheel
+with its `verify` extra and `gateway/requirements.txt` into a fresh virtual
+environment. From a clean checkout, run `bash .github/scripts/verify_installed_examples.sh /absolute/path/to/venv/bin/python`.
 
 ## Available Examples
 
@@ -53,34 +67,27 @@ Verification: valid
 The example runs the gateway in-process (SQLite, memory state), uses one tool
 (`partner.notes.write`), and verifies the receipt offline with no server call.
 
-### `mcp-client/call_with_retry.py` — Golden-path idempotent retry demo
+### `mcp-client/call_with_retry.py` (golden path for retries)
 
-This is the one demo to show a buyer next to `make quickstart`: call a
-governed tool through the standard MCP endpoint, then retry with the same
-idempotency key. The gateway returns the original signed receipt instead of
-dispatching or charging again.
-
-**Run:**
+Follow [QUICKSTART.md](../QUICKSTART.md) to set `AGENT_API_KEY` and issue a
+local permit. Run the client from `gateway/` with those variables exported.
 
 ```bash
-# From gateway/, after `make quickstart` and the key mint in QUICKSTART.md:
-AGENT_API_KEY=<wallet-scoped-local-key> uv run --with "mcp>=1.29,<2" python ../examples/mcp-client/call_with_retry.py
+uv run --with "mcp>=1.29,<2" python ../examples/mcp-client/call_with_retry.py
 ```
 
-Optional overrides: `AMW_MCP_URL` (default `http://127.0.0.1:8000/mcp`) and
-`AMW_TOOL` (default `partner.notes.write`).
+The client calls `partner.notes.write` at `http://127.0.0.1:8000/mcp` by
+default. For the hosted demo, set `AMW_MCP_URL` to the hosted endpoint and
+`AMW_TOOL=partner.echo`. The client sends `text` for notes and `message` for
+echo.
 
-**Output shape** (both receipt ids match; a real id is `rcpt-` plus 16 hex characters):
+The client passes `AMW_PERMIT_ID` in `params._meta["io.agentmiddleware/permit_id"]`.
+Only omit it for an eligible demo or a caller opted in to automatic issuance.
+Within a run, the client retries the same successful call with the same permit
+and request key. Starting the script again requests a new operation.
 
-```text
-first receipt: rcpt-9f2c41a7b6e04d21 outcome: success
-retry receipt: rcpt-9f2c41a7b6e04d21 outcome: success
-```
-
-An illustrative copy of that shape lives in
-[`mcp-client/expected_output.txt`](mcp-client/expected_output.txt).
-`uv run --with "mcp>=1.29,<2"` supplies the MCP SDK for that one command.
-`outcome: success` is the receipt field the gateway writes on a successful call.
+Both lines should report the same receipt ID and `outcome: success`.
+See [the expected output format](mcp-client/expected_output.txt).
 
 ### `mcp-client/mcp.json` — local client config template
 
@@ -88,8 +95,9 @@ Copy-paste starting point for connecting a standard MCP client to a local
 gateway. It is a template, not a working buyer config: replace
 `${AGENT_API_KEY}` with a real wallet-scoped key (and set a fresh
 `${AMW_IDEMPOTENCY_KEY}` per call), or export both variables if your client
-expands environment placeholders. The URL points at a local gateway
-(`http://127.0.0.1:8000/mcp`); point it at your deploy for anything else.
+expands environment placeholders. This header-only template relies on
+the automatic permit creation enabled by `make quickstart`. For a deployment
+that requires an explicit permit, use a client that can send request metadata.
 
 ### `dry_run_example.py` — Legacy Billing Simulation
 
@@ -160,6 +168,23 @@ python examples/mcp_tool_example.py --serve
 ```
 
 ---
+
+### `verifiable-intent-demo/`: Verifiable Intent + AMW checkout (Preview)
+
+Self contained demo of Agent Middleware in front of a simulated merchant
+checkout authorized with a compact Verifiable Intent (VI) mandate. Shows allow,
+block (over amount and wrong merchant), and retry with the same request key
+dispatching at most once. Keys are generated at runtime. No real payments.
+
+**Run:**
+
+```bash
+bash examples/verifiable-intent-demo/run.sh
+```
+
+See [`verifiable-intent-demo/README.md`](verifiable-intent-demo/README.md) for
+expected output and Limitations. Covered by
+`examples/tests/test_verifiable_intent_demo.py`.
 
 ### `acta_receipt_interop.py` — Research experiment (not a product path)
 

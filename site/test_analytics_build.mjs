@@ -186,8 +186,9 @@ test("full configured build adds only validated US PostHog metadata to every pag
         const markup = readFileSync(path, "utf8");
         assert.equal(markup.match(/name="amw-posthog-key"/g)?.length, 1);
         assert.equal(markup.match(/name="amw-posthog-host"/g)?.length, 1);
-        assert.ok(markup.includes(`content="
-        assert.doesNotMatch(markup, /@@POSTHOG_CONFIG@@|va-init\.js|\/_vercel\/insights
+        assert.ok(markup.includes(`content="${key}"`));
+                assert.ok(markup.includes(`content="${host}"`));
+        assert.doesNotMatch(markup, /@@POSTHOG_CONFIG@@|va-init\.js|\/_vercel\/insights/);
                 // The homepage alone carries the approved Botpress webchat embed; every
                         // other page must stay free of external scripts, and the homepage may
                                 // load exactly those two Botpress scripts and no others.

@@ -43,6 +43,7 @@ from .receipt_verifier import (
     VerificationResult,
     VerificationStatus,
     key_set_from_document,
+    verify_archived_receipt,
     verify_bundle,
 )
 from .request_key import RequestKeyExplanation, request_key
@@ -53,7 +54,7 @@ from .resolution_verifier import (
 )
 from .transparency import IncompleteProofError, prepare_witness_message, verify_transparency
 
-__version__ = "0.6.0"
+__version__ = "0.6.1"
 
 # The HTTP client surface (client, edge_client, and the decorators that wrap it)
 # pulls in httpx. Load those names lazily via PEP 562 so importing the package —
@@ -152,6 +153,7 @@ __all__ = [
     "key_set_from_document",
     "parse_402_response",
     "request_key",
+    "verify_archived_receipt",
     "verify_bundle",
     "verify_outcome",
     "verify_resolution",

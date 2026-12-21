@@ -19,6 +19,9 @@ REQUIRED = {
     "test_discovery_cli_sends_wallet_key_only_to_configured_gateway",
     "test_call_mcp_tool_rejects_bad_key_before_sending",
     "test_sync_call_rejects_padded_key_before_io",
+    "test_preflight_and_invoke_send_identical_utf8_key_bytes",
+    "test_call_mcp_tool_forwards_caller_key",
+    "test_serve_async_rejects_non_ascii_idempotency_key_before_send",
 }
 
 
@@ -33,6 +36,11 @@ class ReleaseChecks:
         if report.when == "call" and report.passed:
             name = report.nodeid.split("[", 1)[0].split("::")[-1]
             self.missing.discard(name)
+
+    def pytest_deselected(self, items) -> None:
+        # A passing parameter clears the function name from missing, even
+        # when pytest filtered out another case for the same function.
+        self.skipped.extend(item.nodeid for item in items)
 
     def pytest_collectreport(self, report) -> None:
         if report.skipped:

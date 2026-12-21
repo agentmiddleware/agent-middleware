@@ -1,0 +1,29 @@
+{
+  "schema_version": "1.0",
+  "issuer": "http://sandbox",
+  "alg": "Ed25519",
+  "canonicalization": "awi-canonical-json/1",
+  "keys": [
+    {
+      "kid": "sandbox-payout-ed25519",
+      "alg": "Ed25519",
+      "status": "active",
+      "public_key_b64": "bNE/cpRea3lsksaNXrGGhy+gI3cmFdu3UMn+jw9NYQU=",
+      "created_at": "2026-12-14T06:22:37.193337",
+      "activated_at": "2026-12-14T06:22:37.193287",
+      "retired_at": null,
+      "jwk": {
+        "kty": "OKP",
+        "crv": "Ed25519",
+        "x": "bNE_cpRea3lsksaNXrGGhy-gI3cmFdu3UMn-jw9NYQU",
+        "kid": "sandbox-payout-ed25519",
+        "alg": "EdDSA",
+        "use": "sig"
+      }
+    }
+  ],
+  "verification": {
+    "portable_receipt": "/v1/receipts/{receipt_id}/portable",
+    "note": "Verify signature over the bundle's `signing_input` bytes with the key whose `kid` matches. Reading a receipt requires authorization; verifying one you were given does not."
+  }
+}

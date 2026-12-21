@@ -381,9 +381,7 @@ async def _assert_not_delivered_settlement_supported(
                 if not abandon_in_flight_send:
                     raise ReceiptResolutionError("resolution_dispatch_in_flight")
                 if attempt.state != "delivery_uncertain":
-                    raise ReceiptResolutionError(
-                        "resolution_abandon_send_not_parked"
-                    )
+                    raise ReceiptResolutionError("resolution_abandon_send_not_parked")
             return
         if receipt.ledger_entry_id is not None:
             raise ReceiptResolutionError("resolution_settlement_unsupported")

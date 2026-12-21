@@ -19,6 +19,16 @@ from typing import Any
 from ..schemas.awi import AWIRepresentationType
 
 
+# HTMLParser emits nested markup as character data inside these containers
+# (CDATA_CONTENT_ELEMENTS / RCDATA_CONTENT_ELEMENTS minus script/style, which
+# we skip entirely). Only re-extract data while inside one of them.
+_RAWTEXT_OR_RCDATA_CONTAINERS = frozenset(
+    tag
+    for tag in HTMLParser.CDATA_CONTENT_ELEMENTS + HTMLParser.RCDATA_CONTENT_ELEMENTS
+    if tag not in ("script", "style")
+)
+
+
 class _ScriptStyleStrippingTextExtractor(HTMLParser):
     """Collect readable text while dropping script/style element content.
 
@@ -32,6 +42,8 @@ class _ScriptStyleStrippingTextExtractor(HTMLParser):
         self._parts: list[str] = []
         self._skip_depth = 0
         self._skip_tag: str | None = None
+        self._rawtext_depth = 0
+        self._rawtext_tag: str | None = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if self._skip_depth:
@@ -42,6 +54,12 @@ class _ScriptStyleStrippingTextExtractor(HTMLParser):
             self._skip_tag = tag
             self._skip_depth = 1
             return
+        if tag in _RAWTEXT_OR_RCDATA_CONTAINERS and self._rawtext_depth == 0:
+            # HTMLParser already emits inner markup as data for these tags; we
+            # only need the outer container for re-extract. Nested starts while
+            # inside CDATA are not delivered as start tags.
+            self._rawtext_tag = tag
+            self._rawtext_depth = 1
         self._parts.append(" ")
 
     def handle_endtag(self, tag: str) -> None:
@@ -50,6 +68,9 @@ class _ScriptStyleStrippingTextExtractor(HTMLParser):
                 self._skip_depth = 0
                 self._skip_tag = None
             return
+        if self._rawtext_depth and tag == self._rawtext_tag:
+            self._rawtext_depth = 0
+            self._rawtext_tag = None
         self._parts.append(" ")
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
@@ -66,16 +87,20 @@ class _ScriptStyleStrippingTextExtractor(HTMLParser):
             self._skip_depth = 1
             self.set_cdata_mode(tag)
             return
+        if tag in _RAWTEXT_OR_RCDATA_CONTAINERS and self._rawtext_depth == 0:
+            self._rawtext_tag = tag
+            self._rawtext_depth = 1
+            self.set_cdata_mode(tag)
+            return
         self._parts.append(" ")
 
     def handle_data(self, data: str) -> None:
         if self._skip_depth:
             return
-        # Rawtext/RCDATA containers (iframe, xmp, noembed, noframes, title,
-        # textarea, …) emit nested markup as character data. Re-extract so
-        # embedded ``<script>`` / ``<style>`` are stripped like main's regex.
-        # Require a tag-like ``<`` (not a bare ``<``) to avoid recurse-on-close.
-        if re.search(r"<[A-Za-z!?/]", data):
+        # Only re-extract inside rawtext/RCDATA containers. Ordinary page text
+        # can contain decoded ``&lt;script&gt;`` (convert_charrefs=True); that
+        # must stay visible and must not be re-parsed as real markup.
+        if self._rawtext_depth and re.search(r"<[A-Za-z!?/]", data):
             nested = _ScriptStyleStrippingTextExtractor()
             nested.feed(data)
             nested.close()

@@ -139,3 +139,21 @@ def test_iframe_plain_text_still_extracted() -> None:
 
 def test_bare_less_than_does_not_recurse() -> None:
     assert _text("a < b") == "a < b"
+
+
+def test_escaped_script_in_ordinary_text_is_kept() -> None:
+    # convert_charrefs turns &lt;script&gt; into literal <script>; re-extract
+    # must not run on ordinary text or the sample is deleted.
+    assert _text("<p>&lt;script&gt;text&lt;/script&gt;</p>") == "<script>text</script>"
+
+
+def test_escaped_script_phrase_in_ordinary_text_is_kept() -> None:
+    html = "<p>Use &lt;script&gt; tags carefully &lt;/script&gt; here</p>"
+    assert _text(html) == "Use <script> tags carefully </script> here"
+
+
+def test_escaped_style_in_ordinary_text_is_kept() -> None:
+    assert (
+        _text("before &lt;style&gt;x&lt;/style&gt; after")
+        == "before <style>x</style> after"
+    )

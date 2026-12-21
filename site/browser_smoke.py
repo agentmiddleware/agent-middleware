@@ -96,13 +96,13 @@ def page(browser, output, request):
 
     def serve(route):
         request = route.request
-                if request.url in BOTPRESS_SCRIPTS:
-                                frame = request.frame
-                                if frame is not None and urlsplit(frame.url).path in ("", "/"):
-                                                    route.fulfill(
-                                                                            status=200, content_type="application/javascript", body=""
-                                                    )
-                                                    return
+        if request.url in BOTPRESS_SCRIPTS:
+            frame = request.frame
+            if frame is not None and urlsplit(frame.url).path in ("", "/"):
+                route.fulfill(
+                    status=200, content_type="application/javascript", body=""
+                )
+                return
         if request.url.startswith(ORIGIN + "/") and request.method == "GET":
             path = urlsplit(request.url).path.lstrip("/")
             file = output / path

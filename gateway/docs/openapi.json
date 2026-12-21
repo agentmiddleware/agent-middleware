@@ -5590,7 +5590,7 @@
           "Agent Discovery"
         ],
         "summary": "List Available MCP Tools",
-        "description": "Returns all available MCP tools with their schemas and pricing.",
+        "description": "Returns tool summaries and pricing. Follow mcp_tools_json to GET /mcp/tools.json for each tool's inputSchema. Send X-API-Key on both requests in production.",
         "operationId": "list_mcp_tools_v1_discover_tools_get",
         "responses": {
           "200": {

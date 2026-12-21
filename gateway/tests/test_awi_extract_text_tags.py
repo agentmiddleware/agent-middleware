@@ -109,3 +109,33 @@ def test_self_closing_style_with_script_markup_keeps_following_text() -> None:
 def test_self_closing_style_with_broken_markup_keeps_following_text() -> None:
     html = "before<style/>a<b</style><p>after</p>"
     assert _text(html) == "before after"
+
+
+def test_script_inside_iframe_does_not_leak() -> None:
+    # Rawtext: HTMLParser emits ``<script>…</script>`` as data inside iframe.
+    html = "<iframe><script>LEAK</script></iframe><p>after</p>"
+    assert _text(html) == "after"
+
+
+def test_style_inside_iframe_does_not_leak() -> None:
+    html = "<iframe><style>LEAK</style></iframe><p>after</p>"
+    assert _text(html) == "after"
+
+
+def test_script_inside_noembed_does_not_leak() -> None:
+    html = "<noembed><script>LEAK</script></noembed><p>after</p>"
+    assert _text(html) == "after"
+
+
+def test_script_inside_noframes_does_not_leak() -> None:
+    html = "<noframes><script>LEAK</script></noframes><p>after</p>"
+    assert _text(html) == "after"
+
+
+def test_iframe_plain_text_still_extracted() -> None:
+    html = "<iframe>hello</iframe><p>after</p>"
+    assert _text(html) == "hello after"
+
+
+def test_bare_less_than_does_not_recurse() -> None:
+    assert _text("a < b") == "a < b"

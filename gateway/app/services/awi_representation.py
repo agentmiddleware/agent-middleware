@@ -71,6 +71,17 @@ class _ScriptStyleStrippingTextExtractor(HTMLParser):
     def handle_data(self, data: str) -> None:
         if self._skip_depth:
             return
+        # Rawtext/RCDATA containers (iframe, xmp, noembed, noframes, title,
+        # textarea, …) emit nested markup as character data. Re-extract so
+        # embedded ``<script>`` / ``<style>`` are stripped like main's regex.
+        # Require a tag-like ``<`` (not a bare ``<``) to avoid recurse-on-close.
+        if re.search(r"<[A-Za-z!?/]", data):
+            nested = _ScriptStyleStrippingTextExtractor()
+            nested.feed(data)
+            nested.close()
+            data = nested.text()
+            if not data:
+                return
         self._parts.append(data)
 
     def text(self) -> str:

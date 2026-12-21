@@ -26,6 +26,7 @@ from decimal import Decimal
 
 import httpx
 import pytest
+from fastapi import Request, Response
 from httpx import ASGITransport, AsyncClient
 
 from app.core import langfuse_tracing
@@ -42,10 +43,13 @@ from app.core.langfuse_tracing import (
 from app.main import app
 from app.routers.mcp import (
     HumanApprovalPendingSignal,
+    McpContext,
     OriginDenied,
+    ToolCallRequest,
     ToolCallResponse,
     ToolPermissionDenied,
     _handle_tools_call,
+    _invoke_tool_response,
 )
 from app.schemas.billing import ServiceCategory
 from app.services.agent_money import get_agent_money
@@ -2155,6 +2159,40 @@ async def test_trace_id_absent_when_tracing_unconfigured(
         assert "trace_id" not in response
     finally:
         get_service_registry().unregister_local("langfuse-trace-id-off")
+
+
+@pytest.mark.anyio
+async def test_legacy_http_invoke_surfaces_trace_id(
+    client, clean_database, local_collector
+):
+    _adapter, _request, params, auth, money = await _trace_id_scenario(
+        client, service_id="langfuse-trace-id-legacy", idempotency_key="trace-id-5"
+    )
+    try:
+        context = params["mcpContext"]
+        response = await _invoke_tool_response(
+            "langfuse-trace-id-legacy",
+            ToolCallRequest(
+                name="langfuse-trace-id-legacy",
+                arguments=params["arguments"],
+                mcp_context=McpContext(
+                    wallet_id=context["wallet_id"],
+                    permit_id=context["permit_id"],
+                    idempotency_key=context["idempotency_key"],
+                ),
+            ),
+            Request({"type": "http", "headers": []}),
+            Response(),
+            auth,
+            money,
+        )
+        await langfuse_tracing.drain_pending()
+        assert len(local_collector) == 1
+        root_span, _child_span = _spans(local_collector[0])
+        assert response.trace_id == root_span["traceId"]
+        assert response.model_dump()["trace_id"] == root_span["traceId"]
+    finally:
+        get_service_registry().unregister_local("langfuse-trace-id-legacy")
 
 
 def test_tool_call_response_omits_trace_id_when_none():

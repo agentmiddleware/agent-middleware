@@ -3,7 +3,8 @@
     {
       "title": "Start",
       "pages": [
-        {"title": "What is AMW", "slug": "what-is-amw"},
+        {"title": "What is AMW (Agent Middleware)?", "slug": "what-is-amw"},
+        {"title": "What is Agent Middleware", "href": "/what-is-agent-middleware/"},
         {"title": "Three minute quickstart", "slug": "three-minute-quickstart"},
         {"title": "Run locally", "slug": "run-locally"}
       ]
@@ -20,6 +21,8 @@
     {
       "title": "Guides",
       "pages": [
+        {"title": "Idempotent agent tool calls", "href": "/guides/idempotent-agent-tool-calls/"},
+        {"title": "Prevent a double refund after timeout", "href": "/guides/agent-refunded-twice-after-timeout/"},
         {"title": "Put a refund tool behind AMW", "slug": "put-a-refund-tool-behind-amw"},
         {"title": "MCP client setup", "slug": "mcp-client-setup"},
         {"title": "LangChain", "slug": "langchain"},

@@ -205,7 +205,7 @@ def _page_template(
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>{html.escape(title)} | Agent Middleware docs</title>
+    <title>{html.escape(title)} | AMW docs</title>
     <meta name="description" content="{html.escape(description, quote=True)}" />
     <meta name="robots" content="index, follow" />
     <meta name="theme-color" content="#ffffff" />
@@ -219,7 +219,7 @@ def _page_template(
     <meta property="og:type" content="website" />
     <meta property="og:locale" content="en_US" />
     <meta property="og:site_name" content="Agent Middleware API" />
-    <meta property="og:title" content="{html.escape(title, quote=True)} | Agent Middleware docs" />
+    <meta property="og:title" content="{html.escape(title, quote=True)} | AMW docs" />
     <meta property="og:description" content="{html.escape(description, quote=True)}" />
     <meta property="og:url" content="{page_url}" />
     <meta property="og:image" content="{SITE_URL}/social-card.png" />
@@ -276,6 +276,12 @@ def _sidebar(
         markup.append(f"<section><h2>{html.escape(section['title'])}</h2><ul>")
         for page in section["pages"]:
             title = html.escape(page["title"])
+            href = page.get("href")
+            if href:
+                markup.append(
+                    f'<li><a href="{_safe_href(href)}">{title}</a></li>'
+                )
+                continue
             slug = page["slug"]
             if slug in descriptions:
                 active = ' aria-current="page"' if slug == current else ""
@@ -316,8 +322,12 @@ def _overview(sections: list[dict], descriptions: dict[str, str]) -> str:
             landing.append(f"<p>{intros[name]}</p>")
         landing.append("</div><ul>")
         for entry in section["pages"]:
-            slug = entry["slug"]
             title = html.escape(entry["title"])
+            href = entry.get("href")
+            if href:
+                landing.append(f'<li><a href="{_safe_href(href)}">{title}</a></li>')
+                continue
+            slug = entry["slug"]
             if slug in descriptions:
                 landing.append(f'<li><a href="/docs/{slug}/">{title}</a></li>')
             else:
@@ -335,7 +345,20 @@ def build_docs() -> dict[str, str]:
     pages: list[tuple[str, dict[str, str], str]] = []
     slugs: set[str] = set()
     for section in sections:
-        for order, entry in enumerate(section["pages"], 1):
+        doc_order = 0
+        for entry in section["pages"]:
+            href = entry.get("href")
+            if href:
+                if "slug" in entry:
+                    raise DocsBuildError(
+                        f"nav entry {entry.get('title')!r} cannot set both href and slug"
+                    )
+                if not isinstance(href, str) or not href.startswith("/"):
+                    raise DocsBuildError(
+                        f"nav href must be an absolute site path: {href!r}"
+                    )
+                continue
+            doc_order += 1
             slug = entry["slug"]
             if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", slug) or slug in slugs:
                 raise DocsBuildError(f"invalid or duplicate docs slug: {slug}")
@@ -349,7 +372,7 @@ def build_docs() -> dict[str, str]:
             if (
                 fields["title"] != entry["title"]
                 or fields["section"] != section["title"]
-                or fields["order"] != str(order)
+                or fields["order"] != str(doc_order)
             ):
                 raise DocsBuildError(f"{slug}.md does not match nav.json")
             pages.append((slug, fields, markdown))

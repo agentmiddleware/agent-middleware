@@ -102,3 +102,36 @@ Entry condition for all: **a traced instance exists** (a staging-gateway trace, 
 ## Retention note (added 2026-12-21, export-on-approval)
 
 Raw trace JSON for both seed cases was exported from Langfuse at approval time to `~/workspace/self-improving-loop/exports/` (`trace-2014ce715e204c8d89e4b126a5b67ce7.json`, `trace-f63823078e374398a4baa53ddb915aa0.json`; v2 observations API, verified: each parses and contains its trace id + receipt metadata). **Re-decision trigger:** revisit the Langfuse retention plan when traced volume approaches ~5,000 traced invokes/month, or when any approved-but-unexported trace nears the free-tier retention expiry — whichever comes first. Every future approved case is exported the same way at batch approval, so the dataset's source material never depends solely on the free-tier window.
+
+---
+
+## Approved addition — Case L1 — success (live-capture)
+
+**Approval record:** Christopher, 2026-12-21 01:30 PT — per-batch approval per PRD §10.1, covering this case (L1) only. This section is an append-only addition; nothing above it was edited.
+**Source:** Phase 2 evaluator harness, Run 2 (Mode L live-capture), 2026-12-21 — `~/workspace/your_files/amw-phase2-harness-run-2026-12-21.md`; machine record `~/workspace/self-improving-loop/harness/runs/run-20261221T084923Z.json`. L1 entered the harness as a candidate in that run and enters the dataset now, on this approval.
+**Field verification:** at entry time (2026-12-21), every id, outcome, credit figure, and build string below was re-read live from the Langfuse v2 observations API (project "AMW Staging") and the staging gateway `GET /v1/receipts`, and cross-checked against the harness run report. Keys were read from the key desk and never printed.
+**Provenance:** L1 is Ruby's own Phase 2 harness live-capture invoke (2026-12-21 08:49Z), not organic traffic — the same honest caveat as the seed cases. It is the dataset's first **live-capture** case: the harness issued the invoke itself and attempted to capture the scope-minted trace id from the invoke response at invoke time (see L1-E).
+**Invoke envelope:** same as the seed cases — JSON-RPC `tools/call`, POST `/mcp/messages`, `X-API-Key` auth (key id `key_841e054b4e01`, finance-echo staging key), permit `permit-525710f52a3f4130` (re-verified **active**, expires 2026-12-28, immediately before the invoke), subject wallet `agt-7e3de4c6b0be`, governed tool `finance.e89d6b4a4f741ee8774ad05cddea15bbc9b730aac58cff0a161955d0b14faa01` (upstream `partner.echo`). The harness supplied a freshly generated idempotency key for this invoke (value not retained in the run record; the stored receipt binds it as idempotency record `idm-eae79a81f9224cc8`). Same two-span trace shape as the seed cases.
+**Build under test:** `04131628cb63e39bb0621e7167ed8bab98a5489b` — the same staging build as the seed cases.
+**Export-on-approval:** raw trace JSON exported 2026-12-21 to `~/workspace/self-improving-loop/exports/trace-99e2204d19414b1f826b432db7e969a6.json` (v2 observations API, `fields=core,io,metadata,metrics`; verified at export: parses, 2 observations, contains the trace id and root-span `receipt_id` metadata = `rcpt-23b690859f3d4d4e`), per the retention note above.
+
+| Field | Value |
+|---|---|
+| Trace id | `99e2204d19414b1f826b432db7e969a6` |
+| Receipt id | `rcpt-23b690859f3d4d4e` |
+| Outcome class | `success` |
+| Tool | `finance.e89d6b4a4f741ee8774ad05cddea15bbc9b730aac58cff0a161955d0b14faa01` |
+| Invoke window | 2026-12-21T08:49:06.17Z → 08:49:08.79Z (HTTP 200; echo returned the message) |
+| Invoke inputs (as recorded) | arguments `{"message": "phase2-harness-mode-l-2026-12-21"}` (harness run report, Run 2) |
+| Trace | start 2026-12-21T08:49:08.225Z, end 08:49:08.791Z; root-span metadata: `receipt_id` = `rcpt-23b690859f3d4d4e`, `permit_id` = `permit-525710f52a3f4130`, `outcome` = `success`, `latency_ms` = 566 |
+| Receipt (stored) | created 2026-12-21T08:49:08.736479Z; `outcome` = `success`, `reason_code` = null; `credits_authorized` = 1.00000000, `credits_charged` = 1.00000000; `gateway_build` = `04131628cb63e39bb0621e7167ed8bab98a5489b`; idempotency record `idm-eae79a81f9224cc8`; dispatch `dsp-6cc36f2448dd4a2e`; `request_hash` = `0775ed44469ccfc39024ee624ae92151c80246795cc3017d8987e6fe9d4eb03b`; signed, `signature_key_id` = `amw-staging-ed25519-2026-10` |
+
+**Evaluator assertions — L1**
+
+| # | Assertion | Status |
+|---|---|---|
+| L1-A | **Join exact:** a trace exists for the invoke, and its root-span metadata `receipt_id` equals the stored receipt's `receipt_id` (`rcpt-23b690859f3d4d4e`). | EVALUABLE — holds (harness Run 2; re-confirmed in Mode S on dataset entry) |
+| L1-B | **Outcome agreement:** trace metadata `outcome` equals the receipt's stored `outcome` (`success` = `success`). | EVALUABLE — holds |
+| L1-C | **Build pin:** the receipt's `gateway_build` equals the build under test (`04131628cb63e39bb0621e7167ed8bab98a5489b`). | EVALUABLE — holds |
+| L1-D | **Success-class money consistency:** `credits_charged` equals `credits_authorized` (1.0 = 1.0) on a success outcome. | EVALUABLE — holds |
+| L1-E | **Scope-minted trace id:** the trace's id equals the trace id minted in the invoke scope at invoke time. | **NOT-YET-EVALUABLE** — unlike S1/S2, capture **was** attempted at invoke time: the harness searched the invoke response body and every response header exhaustively, before any Langfuse read, and build `04131628` exposes **no trace id in either place** (proven live in Run 2, not assumed). There is therefore no captured minted id to compare the emitted trace id against, and per the Phase 2 design the value is reported as not-exposed, never worked around (no log scraping as a capture source). The unblocking change — expose the scope-minted trace id in the invoke response — is **PR #621** (agentmiddleware/agent-middleware, branch `ruby/trace-id-invoke-response`); L1-E becomes evaluable on the first live-capture case run against a build that carries it. |

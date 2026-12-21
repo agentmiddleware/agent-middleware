@@ -356,6 +356,11 @@ class ReceiptResponse(ActionPermitFields):
     sequence: int | None = None
     # Prior receipt signing_input digest under the same permit; omitted at 0.
     prev_receipt_digest: str | None = None
+    # Upstream tool capability from the prepare-time contract snapshot (SEL-863).
+    # Present only when declared; never invent True for an unknown honors value.
+    upstream_honors_idempotency_key: bool | None = None
+    # True when a non-empty status_endpoint was declared; omitted when unknown.
+    upstream_status_check_supported: bool | None = None
     # Permit schema v2: snapshot of constraints evaluated at invoke time
     constraints_evaluated: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime

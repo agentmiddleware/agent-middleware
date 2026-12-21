@@ -19,27 +19,21 @@ _MAX_IDEMPOTENCY_KEY_LENGTH = 128
 _CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f]")
 
 
-def _normalize_idempotency_key(value: object, label: str) -> str:
-    """Return the key the SDK will send, or reject it before any permit is pinned.
-
-    ``b2a_sdk`` strips surrounding whitespace and then refuses a blank or
-    oversized key. The trust plane stores that text as sent and refuses
-    control characters. The permit cache has to use the same text: a padded
-    key and its stripped form are one server key, and a second permit body
-    under that key is a conflict, not a replay.
-    """
+def _require_idempotency_key(value: object, label: str) -> str:
+    """Validate the caller's exact key before saving or requesting a permit."""
     if not isinstance(value, str):
         raise TypeError(f"{label} is required and must be a string")
-    key = value.strip()
-    if not key:
+    if not value.strip():
         raise ValueError(f"{label} is required and must not be blank")
-    if len(key) > _MAX_IDEMPOTENCY_KEY_LENGTH:
+    if value != value.strip():
+        raise ValueError(f"{label} must not have leading or trailing whitespace")
+    if len(value) > _MAX_IDEMPOTENCY_KEY_LENGTH:
         raise ValueError(
             f"{label} must be at most {_MAX_IDEMPOTENCY_KEY_LENGTH} characters"
         )
-    if _CONTROL_CHARACTERS.search(key):
+    if _CONTROL_CHARACTERS.search(value):
         raise ValueError(f"{label} must not contain control characters")
-    return key
+    return value
 
 
 def _require_tool_name(value: object) -> str:
@@ -106,7 +100,6 @@ class B2AFunctionTool:
         self.permit_budget = permit_budget
         self.permit_ttl_minutes = permit_ttl_minutes
         # Cache permits to avoid 409 on replay (server hashes full permit body including expires_at).
-        # Keys here are the stripped text the SDK sends, not the raw caller string.
         self._permit_cache: dict[str, str] = {}  # permit_idempotency_key → permit_id
         self._permit_requests: dict[str, PermitRequest] = {}
         self.permit_store = permit_store
@@ -157,8 +150,8 @@ class B2AFunctionTool:
             raise ValueError("arguments must be JSON-serializable") from exc
 
         tool_name = _require_tool_name(tool_name)
-        invoke_key = _normalize_idempotency_key(idempotency_key, "idempotency_key")
-        permit_key = _normalize_idempotency_key(
+        invoke_key = _require_idempotency_key(idempotency_key, "idempotency_key")
+        permit_key = _require_idempotency_key(
             permit_idempotency_key, "permit_idempotency_key"
         )
         # Read wallet, budget, and lifetime once. A later change to those

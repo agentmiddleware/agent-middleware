@@ -126,6 +126,11 @@ gets `429`. A burst of a few dozen requests will not `429`: that is the
   credential. Behind a shared address, a valid key can still receive this
   `429` while other callers send invalid keys; setting `FORWARDED_ALLOW_IPS`
   (above) so real client addresses are visible removes the shared address.
+  A second, deployment-wide ceiling on the same traffic
+  (`RATE_LIMIT_REJECTED_GLOBAL_MULTIPLIER`, default 10 times the per-client
+  one) bounds a flood spread over many addresses. Over it, a valid key is
+  still served; only a refused key is answered `429` instead of `401` or
+  `403`.
 - **Window accounting:** the shared Redis limiter counts fixed 60-second
   buckets; the in-memory limiter counts a rolling 60 seconds. The in-memory
   limiter counts whenever the deployment has no `REDIS_URL`, in any

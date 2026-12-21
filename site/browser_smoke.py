@@ -14,6 +14,13 @@ from playwright.sync_api import expect, sync_playwright
 SITE = Path(__file__).resolve().parent
 ORIGIN = "https://www.agentmiddleware.dev"
 ISSUE = "https://api.agentmiddleware.dev/v1/demo/keys"
+# The homepage's approved Botpress embed: the only external scripts any page
+# may load. The smoke test serves local stubs for them, like every other
+# asset, so a run never contacts Botpress.
+BOTPRESS_SCRIPTS = {
+        "https://cdn.botpress.cloud/webchat/v3.7/inject.js",
+        "https://files.bpcontent.cloud/2025/08/20/22/20250820224742-U4AVK59V.js",
+}
 
 
 @pytest.fixture(scope="module")
@@ -89,6 +96,13 @@ def page(browser, output, request):
 
     def serve(route):
         request = route.request
+                if request.url in BOTPRESS_SCRIPTS:
+                                frame = request.frame
+                                if frame is not None and urlsplit(frame.url).path in ("", "/"):
+                                                    route.fulfill(
+                                                                            status=200, content_type="application/javascript", body=""
+                                                    )
+                                                    return
         if request.url.startswith(ORIGIN + "/") and request.method == "GET":
             path = urlsplit(request.url).path.lstrip("/")
             file = output / path

@@ -364,20 +364,34 @@ async def _check_upstream_mcp() -> dict[str, Any]:
     """Report the fail-closed startup registration without exposing secrets."""
     from ..services.demo_tenant import DEMO_TOOL
     from ..services.service_registry import get_service_registry
+    from ..services.upstream_mcp import demo_echo_registration_issue
 
     settings = get_settings()
     registry = get_service_registry()
-    optional = {}
-    if settings.MCP_DEMO_ECHO_ENABLED or (
-        settings.ENABLE_DEMO_TENANT and DEMO_TOOL in settings.demo_allowed_tools_list
-    ):
-        from ..services.upstream_mcp import is_demo_echo_registered
 
-        optional["demo_echo"] = {
-            "status": "registered"
-            if is_demo_echo_registered(registry, settings=settings)
-            else "unavailable"
+    demo_enabled = (
+        settings.ENABLE_DEMO_TENANT and DEMO_TOOL in settings.demo_allowed_tools_list
+    )
+    issue = (
+        demo_echo_registration_issue(registry, settings=settings)
+        if settings.MCP_DEMO_ECHO_ENABLED or demo_enabled
+        else None
+    )
+    optional: dict[str, Any] = {}
+    for name, enabled in (
+        ("demo_echo", settings.MCP_DEMO_ECHO_ENABLED),
+        ("demo_availability", demo_enabled),
+    ):
+        optional[name] = {
+            "enabled": enabled,
+            "status": (
+                "not_configured"
+                if not enabled
+                else "registered" if issue is None else "unavailable"
+            ),
         }
+        if enabled and issue is not None:
+            optional[name]["reason"] = issue.value
     if not settings.MCP_UPSTREAM_ENABLED:
         return {"status": "not_configured", "enabled": False, **optional}
 

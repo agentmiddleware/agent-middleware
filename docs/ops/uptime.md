@@ -22,7 +22,8 @@ The uptime check performs the following validations:
    - JSON `status` field equals `"healthy"`
    - JSON `runtime_degradation.degraded` field is `false`
    - The primary upstream is enabled and up, with a positive whole tool count
-   - When present, the demo echo registration reports `registered`
+   - Enabled dedicated echo and advertised demo capability report `registered`
+   - Disabled registrations report `not_configured` with boolean `enabled: false`
 
 3. **Readiness** (`https://api.agentmiddleware.dev/health/ready`)
    - HTTP 200 with one JSON object and status `ready`
@@ -106,8 +107,14 @@ After the first round it waits 20 seconds and retries failed URLs once.
 For these hosted APIs, a healthy dependency summary alone is insufficient.
 The primary upstream must report `enabled: true`, status `up` and a positive
 whole tool count. A failed check returns `primary_upstream_unavailable`.
-When the API reports `demo_echo`, its status must be `registered` or the
-probe reports `demo_echo_unavailable`. Older releases omit the field.
+The API reports dedicated configuration in `demo_echo` and advertised demo
+capability in `demo_availability`. Each field must contain a boolean `enabled`.
+Enabled fields require status `registered`; disabled fields require
+`not_configured`. Both fields must be present for this contract. The probe
+reports `demo_echo_unavailable` or `demo_availability_unavailable` for a
+failed or malformed field. Older releases omit both fields or publish only
+the legacy `demo_echo.status`, which must be `registered` when present.
+Disabling dedicated echo does not hide an unavailable advertised demo.
 Passing this check does not prove that a demo call will succeed.
 
 The socket timeout is 10 seconds. A healthy API response that takes 10

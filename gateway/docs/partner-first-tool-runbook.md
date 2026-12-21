@@ -139,10 +139,16 @@ service, use the following settings on a staging gateway first.
   this tool.
 
 Check `dependencies.upstream_mcp.demo_echo.status` in
-`GET /health/dependencies` on each worker. A value of `registered`
-confirms startup discovery. It cannot guarantee that the next call will
-succeed. Check the primary ID and count separately. An unavailable demo can
-coexist with a healthy primary.
+`GET /health/dependencies` on each worker. Dedicated registration reports
+`enabled: false` and `status: not_configured` when `MCP_DEMO_ECHO_ENABLED`
+is false. When enabled, `registered` confirms startup discovery.
+`demo_availability` separately reports whether an advertised demo has a valid
+echo registration, including an echo supplied by the primary integration.
+Neither field guarantees that the next call will succeed. An enabled but
+unavailable registration includes a fixed `reason` code. Optional startup
+warnings include a sanitized `reason_code`, without endpoints or credentials.
+Check the primary ID and count separately. An unavailable demo can coexist
+with a healthy primary.
 
 For the staging release, run this check from `gateway/` against each
 worker. Take the full lowercase commit SHA from the release record and

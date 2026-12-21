@@ -321,6 +321,54 @@ def test_demo_credentials_start_masked_and_support_keyboard_copy(
     assert requests == ["POST"]
 
 
+@pytest.mark.parametrize("width", [320, 1440])
+def test_optional_pilot_links_follow_demo_progress(page, width):
+    page.set_viewport_size({"width": width, "height": 820})
+    signups = []
+    cors = {"Access-Control-Allow-Origin": ORIGIN}
+    page.route(
+        ISSUE,
+        lambda route: route.fulfill(
+            status=201, headers=cors,
+            json={"api_key": "test-key", "wallet_id": "test-wallet", "budget_credits": 1},
+        ),
+    )
+
+    def signup(route):
+        signups.append(route.request.post_data_json)
+        route.fulfill(status=201, headers=cors, json={})
+
+    page.route("**/functions/v1/amw-test-signup", signup)
+    label = "Bring one tool to the Preview"
+    page.goto(ORIGIN + "/try/")
+    panel = page.locator("#try-key-result")
+    expect(panel.get_by_role("link", name=label, include_hidden=True)).to_be_hidden()
+    expect(page.get_by_label("Email (optional)")).to_have_value("")
+    with page.expect_response("**/functions/v1/amw-test-signup"):
+        page.get_by_role("button", name="Get a free test key").click()
+    assert len(signups) == 1 and signups[0]["wallet_id"] == "test-wallet"
+    assert "email" not in signups[0]
+    primary = panel.get_by_role("link", name="Continue with the quickstart")
+    secondary = panel.get_by_role("link", name=label)
+    expect(primary).to_be_visible()
+    expect(secondary).to_have_attribute("href", "/pilot/#brief")
+    assert primary.bounding_box()["y"] < secondary.bounding_box()["y"]
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    secondary.click()
+    expect(page).to_have_url(ORIGIN + "/pilot/#brief")
+    expect(page.locator("#brief-title")).to_be_visible()
+
+    page.goto(ORIGIN + "/docs/three-minute-quickstart/")
+    docs_cta = page.locator("main").get_by_role("link", name=label)
+    success = page.get_by_role("heading", name="What success looks like")
+    assert success.bounding_box()["y"] < docs_cta.bounding_box()["y"]
+    expect(docs_cta).to_have_attribute("href", "/pilot/#brief")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    docs_cta.click()
+    expect(page).to_have_url(ORIGIN + "/pilot/#brief")
+    expect(page.locator("#brief-title")).to_be_visible()
+
+
 def test_demo_copy_controls_use_the_high_contrast_palette(page):
     page.add_init_script(
         'localStorage.setItem("amw-a11y", JSON.stringify({contrast: true}))'

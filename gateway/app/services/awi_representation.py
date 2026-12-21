@@ -20,12 +20,11 @@ from ..schemas.awi import AWIRepresentationType
 
 
 # HTMLParser emits nested markup as character data inside these containers
-# (CDATA_CONTENT_ELEMENTS / RCDATA_CONTENT_ELEMENTS minus script/style, which
-# we skip entirely). Only re-extract data while inside one of them.
+# (rawtext/RCDATA, plus plaintext). script/style are skipped separately.
+# Hardcoded so import does not touch HTMLParser.CDATA_CONTENT_ELEMENTS or
+# RCDATA_CONTENT_ELEMENTS, which older 3.11/3.12/3.13 patch releases lack.
 _RAWTEXT_OR_RCDATA_CONTAINERS = frozenset(
-    tag
-    for tag in HTMLParser.CDATA_CONTENT_ELEMENTS + HTMLParser.RCDATA_CONTENT_ELEMENTS
-    if tag not in ("script", "style")
+    {"iframe", "noembed", "noframes", "plaintext", "textarea", "title", "xmp"}
 )
 
 

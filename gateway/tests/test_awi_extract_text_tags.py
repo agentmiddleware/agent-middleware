@@ -152,6 +152,12 @@ def test_style_inside_xmp_does_not_leak() -> None:
     assert _text(html) == "after"
 
 
+def test_script_inside_plaintext_does_not_leak() -> None:
+    # plaintext has no end tag; the rest of the document is raw text.
+    html = "<plaintext><script>LEAK</script>after"
+    assert _text(html) == "after"
+
+
 def test_iframe_plain_text_still_extracted() -> None:
     html = "<iframe>hello</iframe><p>after</p>"
     assert _text(html) == "hello after"

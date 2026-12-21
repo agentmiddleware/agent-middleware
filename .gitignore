@@ -54,3 +54,6 @@ railway.toml
 .vercel
 .env*
 !/gateway/.env.example
+
+# Muse Code untrusted capture buffer
+.muse-state/

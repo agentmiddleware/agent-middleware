@@ -108,3 +108,20 @@
   overflow-x: auto;
   margin: 1rem 0 1.5rem;
 }
+
+.article-page pre {
+  overflow-x: auto;
+  max-width: 100%;
+  padding: 1rem;
+  border: 1px solid var(--edge);
+  border-radius: var(--radius-sm, 4px);
+  background: var(--home-soft, var(--panel));
+  margin: 1rem 0 1.5rem;
+}
+
+.article-page pre code {
+  padding: 0;
+  border: 0;
+  white-space: pre;
+  background: transparent;
+}

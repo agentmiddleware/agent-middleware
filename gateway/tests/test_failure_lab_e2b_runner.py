@@ -572,3 +572,64 @@ def test_payload_filters_committed_git_path_before_rename(tmp_path, monkeypatch)
     assert not any(name.endswith("leak.txt") for name in names), names
     assert not any("credentials" in name for name in names), names
     assert "gateway/failure_lab/scenarios/t01.py" in names
+
+
+@pytest.mark.parametrize("flat", [True, False])
+def test_payload_reads_committed_blobs_and_trees(tmp_path, flat):
+    runner = runpy.run_path(str(RUNNER))
+    root = tmp_path / "lab checkout"
+    work = root if flat else root / "gateway"
+    scenarios = work / "failure_lab" / "scenarios"
+    scenarios.mkdir(parents=True)
+
+    def git(*arguments):
+        subprocess.run(
+            ["git", "-C", str(root), *arguments],
+            capture_output=True,
+            check=True,
+            timeout=10,
+        )
+
+    git("init")
+    requirements = work / "requirements.txt"
+    requirements.write_text("pytest\n")
+    source = scenarios / "scenario.py"
+    source.write_text("# committed\n")
+    (scenarios / ".env.example").write_text("# must stay local\n")
+    paths = [requirements, source]
+    if not flat:
+        sdk = root / "sdk" / "python" / "pyproject.toml"
+        sdk.parent.mkdir(parents=True)
+        sdk.write_text("[project]\n")
+        paths.append(sdk)
+    expected = {path.relative_to(root).as_posix(): path.read_bytes() for path in paths}
+    git("add", "-f", ".")
+    git(
+        "-c",
+        "user.name=Offline test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-m",
+        "Fixture",
+    )
+    requirements.write_text("# staged\n")
+    git("add", str(requirements))
+    source.write_text("# unstaged\n")
+    (scenarios / "scratch.py").write_text("# untracked\n")
+
+    payload = runner["build_payload_tarball"](runner["resolve_layout"](root))
+    with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as archive:
+        assert len(archive.getmembers()) == len(expected)
+        assert {
+            item.name: archive.extractfile(item).read() for item in archive
+        } == expected
+
+
+def test_missing_git_metadata_refuses_upload(tmp_path, monkeypatch):
+    runner = runpy.run_path(str(RUNNER))
+    (tmp_path / "failure_lab" / "scenarios").mkdir(parents=True)
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
+    with pytest.raises(SystemExit) as exc:
+        runner["build_payload_tarball"](runner["resolve_layout"](tmp_path))
+    assert exc.value.code == 2

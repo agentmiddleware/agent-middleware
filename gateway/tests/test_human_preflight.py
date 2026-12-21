@@ -375,7 +375,7 @@ def test_release_requires_production_like_and_full_revision(stand_in):
     assert _run(local, AMW_EXPECTED_COMMIT=RELEASE_SHA).returncode == 1
 
 
-def _demo_target(stand_in, *, manifest=None, **changes):
+def _demo_target(stand_in, *, manifest=None, key_help=None, **changes):
     upstream = {
         "enabled": True,
         "status": "up",
@@ -400,6 +400,11 @@ def _demo_target(stand_in, *, manifest=None, **changes):
             "/.well-known/agent.json": (
                 (200, {"endpoints": {"mcp": "/mcp"}}) if manifest is None else manifest
             ),
+            "/v1/demo/keys": (
+                (200, {"post": {"method": "POST", "path": "/v1/demo/keys"}})
+                if key_help is None
+                else key_help
+            ),
         },
     )
 
@@ -419,7 +424,34 @@ def test_demo_release_uses_same_public_report(stand_in, mode, count):
     assert "private-diagnostic" not in result.stdout + result.stderr
     assert requests.count(("/health/dependencies", None)) == 1
     assert requests.count(("/.well-known/agent.json", None)) == 1
+    assert requests.count(("/v1/demo/keys", None)) == 1
     assert all(key is None for _, key in requests)
+
+
+@pytest.mark.parametrize(
+    "key_help",
+    [
+        (404, {}),
+        (302, {"post": {"method": "POST", "path": "/v1/demo/keys"}}),
+        (503, {}),
+        (200, b"private-diagnostic"),
+        (200, {}),
+        (200, {"post": {"method": "GET", "path": "/v1/demo/keys"}}),
+        (200, {"post": {"method": "POST", "path": "/v1/demo"}}),
+    ],
+)
+def test_demo_release_requires_key_help_only_when_requested(stand_in, key_help):
+    url, requests = _demo_target(stand_in, key_help=key_help)
+    result = _run(url, **DEMO_RELEASE)
+    assert result.returncode == 1
+    assert "/v1/demo/keys" in result.stdout
+    assert "private-diagnostic" not in result.stdout + result.stderr
+    assert requests.count(("/v1/demo/keys", None)) == 1
+    assert all(key is None for _, key in requests)
+
+    # A primary-only rollback must not depend on demo issuance routes.
+    assert _run(url, AMW_EXPECTED_COMMIT=RELEASE_SHA).returncode == 0
+    assert requests.count(("/v1/demo/keys", None)) == 1
 
 
 @pytest.mark.parametrize(

@@ -11,7 +11,7 @@ Check the supported boundary before putting a consequential tool behind AMW. The
 
 ## Understand the receipt boundary
 
-A timeout after the dispatch checkpoint can leave a charged `delivery_uncertain` Receipt. The Receipt does not prove whether the remote tool executed. The upstream tool must honor the forwarded Request key to prevent duplicate downstream effects. At most one dispatch per Request key: for a finalized Call, a retry with the same key returns the original Receipt instead of dispatching again; a new key is a new request. An optional caller `intent_id` can bind one intent across Request keys on the same wallet and Permit for upstream MCP tools; local tools refuse a supplied `intent_id`. Omitting it leaves per-key behavior unchanged. Neither replaces upstream exactly-once semantics.
+A timeout after the dispatch checkpoint can leave a charged `delivery_uncertain` Receipt. The Receipt does not prove whether the remote tool executed. The upstream tool must honor the forwarded Request key to prevent duplicate downstream effects. AMW makes at most one gateway dispatch per Request key. For a finalized Call, a retry with the same key and payload returns the original Receipt without another gateway dispatch. By default, a new key starts a separate request. For upstream MCP tools, an optional [intent ID](/docs/calls-and-request-keys/#optional-intent-id) can link matching requests across keys within the same wallet and Permit. Local tools reject a supplied `intent_id`. Omitting it leaves per key behavior unchanged. Neither replaces upstream idempotency.
 
 Offline verification checks the signature against a trusted key set. The issuing origin serves its public key document without an API key:
 

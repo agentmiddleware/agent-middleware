@@ -1,0 +1,35 @@
+{
+  "benchmark": "slack-hub-micro-v1",
+  "iterations": 200,
+  "machine": {
+    "implementation": "CPython",
+    "machine": "arm64",
+    "platform": "macOS-27.2.1-arm64-arm-64bit",
+    "python": "3.12.16"
+  },
+  "paths": {
+    "idempotency_key_derivation": {
+      "mean_ms": 0.013929705019108951,
+      "n": 200.0,
+      "p50_ms": 0.013749995559919626,
+      "p95_ms": 0.014666999049950391,
+      "p99_ms": 0.01579283038154244
+    },
+    "limiter_check": {
+      "mean_ms": 0.9188301398535259,
+      "n": 200.0,
+      "p50_ms": 0.8295000006910414,
+      "p95_ms": 1.3376961513131391,
+      "p99_ms": 1.848580922669482
+    },
+    "upstream_status_lookup": {
+      "mean_ms": 0.00014519991964334622,
+      "n": 200.0,
+      "p50_ms": 0.00012500095181167126,
+      "p95_ms": 0.00016700505511835217,
+      "p99_ms": 0.00016700505511835217
+    }
+  },
+  "trials": 3,
+  "warmup": 20
+}

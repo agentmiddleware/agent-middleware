@@ -64,6 +64,11 @@ jobs:
           # Pull request checkout is the merge commit; its first parent is the base.
           fetch-depth: 2
           persist-credentials: false
+      - name: Test uptime probes offline
+        run: |
+          python3 -m unittest discover -s scripts/ops -p test_uptime_probe.py
+          bash scripts/ci/uptime-api-json-acceptance.sh
+          node --test scripts/ci/uptime-cadence.test.mjs
       - id: d
         run: python3 .github/scripts/detect_projects.py
       - id: filter
@@ -303,19 +308,53 @@ jobs:
           # exit code 5 = no tests collected; don't fail packages that have none yet
           if [ "$rc" -eq 5 ]; then echo "::notice::no tests in $PROJECT"; exit 0; fi
           exit $rc
-      - name: Runnable Python examples
+      - name: Runnable Python examples from source
         if: matrix.project == 'gateway' && matrix.python-version == '3.12'
         run: uv run --no-sync python -m pytest ../examples/tests -q -rs
       - name: Offline verifier vectors
         if: matrix.project == 'sdk/python' && matrix.python-version == '3.12'
         run: uv run --no-sync python ../../verifier/check_vectors.py
-      - name: Collect SDK source distribution tests
+      - name: Run SDK source distribution tests
         if: matrix.project == 'sdk/python' && matrix.python-version == '3.12'
         run: |
           uv build --sdist --out-dir "$RUNNER_TEMP/amw-sdist"
-          tar -xzf "$RUNNER_TEMP"/amw-sdist/amw_sdk-*.tar.gz -C "$RUNNER_TEMP/amw-sdist"
-          test ! -e "$RUNNER_TEMP"/amw-sdist/amw_sdk-*/tests/test_receipt_vectors.py
-          uv run --no-sync pytest --collect-only -qq "$RUNNER_TEMP"/amw-sdist/amw_sdk-*/tests
+          cd "$RUNNER_TEMP/amw-sdist"
+          tar -xzf amw_sdk-*.tar.gz
+          cd amw_sdk-*/
+          test ! -e tests/test_receipt_vectors.py
+          test ! -e tests/test_spec_vectors.py
+          # Keep the editable checkout out of the installed package's tests.
+          uv run --no-project --isolated --with ".[dev,mcp]" \
+            --with "pytest==${PYTEST_VERSION}" python -I -m pytest -q tests
+
+  installed-examples:
+    name: Python examples / installed SDK wheel
+    needs: detect
+    if: >-
+      ${{ always() && needs.detect.result == 'success' &&
+          (github.event_name != 'pull_request' ||
+           needs.detect.outputs.gateway == 'true' || needs.detect.outputs.shared == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+          enable-cache: false
+      - name: Install the wheel without editable sources
+        run: |
+          uv build --wheel --out-dir "$RUNNER_TEMP/wheels" sdk/python
+          wheel=("$RUNNER_TEMP"/wheels/amw_sdk-*.whl)
+          uv venv --python 3.12 "$RUNNER_TEMP/sdk-examples"
+          uv pip install --python "$RUNNER_TEMP/sdk-examples/bin/python" \
+            -r gateway/requirements.txt "${wheel[0]}[verify]" "pytest==${PYTEST_VERSION}"
+      - name: Exercise the installed SDK in a clean tree
+        run: bash .github/scripts/verify_installed_examples.sh "$RUNNER_TEMP/sdk-examples/bin/python"
 
   judge-e2e:
     name: M1 external judge / gateway
@@ -358,7 +397,7 @@ jobs:
           python-version: "3.12"
           enable-cache: false
       - name: Test framework integrations
-        run: uv run --no-project --isolated --python 3.12 --with "pytest==${PYTEST_VERSION}" --with-editable './sdk/python[verify]' python -m pytest integrations/framework_integrations/tests -q -rs
+        run: uv run --no-project --isolated --python 3.12 --with "pytest==${PYTEST_VERSION}" --with 'langchain-core>=1,<2' --with-editable './sdk/python[verify]' python -m pytest integrations/framework_integrations/tests -q -rs
 
   postgres-concurrency:
     # Proves the PostgreSQL row-lock behavior the default SQLite run cannot:
@@ -496,6 +535,7 @@ jobs:
               "amw_action_pgproofs",
               "amw_pg_pgloop",
               "amw_pg_accounting",
+              "amw_pg_unsigned_refunds",
               "amw_action_migration",
               "amw_action_dispatch",
               "amw_pg_stress",
@@ -528,7 +568,7 @@ jobs:
           EOF
       - name: Migrate proof databases
         run: |
-          for db in amw_pg_concurrency amw_action_pgproofs amw_pg_pgloop amw_pg_accounting amw_pg_stress amw_action_multiprocess; do
+          for db in amw_pg_concurrency amw_action_pgproofs amw_pg_pgloop amw_pg_accounting amw_pg_unsigned_refunds amw_pg_stress amw_action_multiprocess; do
             DATABASE_URL="postgresql+asyncpg://sellers@127.0.0.1:55439/$db" \
               uv run --no-sync python -m alembic upgrade head
           done
@@ -579,6 +619,17 @@ jobs:
           uv run --no-sync pytest -q -rs --timeout 300 \
             tests/test_security_fuzz_battery.py::test_rapid_fire_invokes_all_accounted 2>&1 | tee "$GITHUB_WORKSPACE/proof-logs-accounting.txt"
           test "${PIPESTATUS[0]}" -eq 0
+      - name: Run unsigned refund recovery proofs
+        env:
+          DATABASE_URL: postgresql+asyncpg://sellers@127.0.0.1:55439/amw_pg_unsigned_refunds
+        run: |
+          # Reuse the setup loop for every pooled asyncpg connection.
+          uv run --no-sync pytest -q -rs --timeout 300 \
+            -o asyncio_default_fixture_loop_scope=session \
+            -o asyncio_default_test_loop_scope=session \
+            tests/test_refund_reconciliation_unsigned.py \
+            tests/test_unsigned_pending_refund_followups.py 2>&1 | tee "$GITHUB_WORKSPACE/proof-logs-refunds.txt"
+          test "${PIPESTATUS[0]}" -eq 0
       - name: Run multiprocess crash proofs
         env:
           STATE_BACKEND: postgres
@@ -597,7 +648,7 @@ jobs:
         working-directory: .
         run: |
           python3 gateway/tests/support/proof_log_gate.py \
-            "$GITHUB_WORKSPACE"/proof-logs-{concurrency,action,migration,driver,accounting,stress,action-mp}.txt
+            "$GITHUB_WORKSPACE"/proof-logs-{concurrency,action,migration,driver,accounting,refunds,stress,action-mp}.txt
 
   gateway-image-smoke:
     name: Gateway image import smoke
@@ -717,7 +768,38 @@ jobs:
           source .venv/bin/activate
           uv pip install "pytest==${PYTEST_VERSION}" "cryptography>=50.0.0" playwright
           python -m playwright install --with-deps chromium
-          python -m pytest site/test_verify_receipt.py site/browser_smoke.py -q -rs
+          python -m pytest site/test_verify_receipt.py site/test_preview_sandbox.py site/browser_smoke.py -q -rs
+
+  spec-vectors:
+    # The vector directory has no project manifest. Its inputs include
+    # gateway fixtures as well as SDK and spec code, so run outside the matrix.
+    name: Spec vector contracts and reproducibility
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+          enable-cache: false
+      - name: Test the published vectors and generator
+        run: |
+          uv venv --python 3.12
+          uv pip install -e "./sdk/python[verify]" "pytest==${PYTEST_VERSION}"
+          .venv/bin/python -m pytest -q spec/test-vectors
+      - name: Check regenerated JSON against the published bytes
+        run: |
+          .venv/bin/python spec/test-vectors/generate.py
+          changes=$(git status --porcelain --untracked-files=all -- 'spec/test-vectors/*.json')
+          if [ -n "$changes" ]; then
+            echo "::error::Regenerate the vectors with python spec/test-vectors/generate.py and review the changes."
+            printf '%s\n' "$changes"
+            exit 1
+          fi
 
   engine-review-pass-tests:
     # Guards the Engine Review Pass inline script. Always run: cheap, and the
@@ -737,12 +819,11 @@ jobs:
           package-manager-cache: false
       - name: Test Engine Review Pass gate
         run: node --test scripts/ci/engine-review-pass.test.mjs
+      - name: Test MCP registry publish gates
+        run: bash scripts/ci/publish-mcp-registry-gates.test.sh
 
   trust_release_gate:
-    # Non-required while trust coverage and committed OpenAPI parity fail.
-    # Keep it out of CI result until both checks are green in CI and the
-    # required-check decision is made explicitly.
-    name: Trust release gate (non-required)
+    name: Trust release gate
     needs: detect
     if: >-
       ${{ always() && needs.detect.result == 'success' &&
@@ -780,7 +861,7 @@ jobs:
   ci-result:
     # Single stable check name for branch protection, regardless of how the matrices expand.
     name: CI result
-    needs: [lint, detect, python, judge-e2e, framework-integrations, site, typescript, postgres-concurrency, postgres-proofs, gateway-image-smoke, engine-review-pass-tests]
+    needs: [lint, detect, python, installed-examples, judge-e2e, framework-integrations, site, typescript, postgres-concurrency, postgres-proofs, gateway-image-smoke, engine-review-pass-tests, spec-vectors, trust_release_gate]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 2

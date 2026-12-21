@@ -1,0 +1,250 @@
+/* The two sandbox entry points share credentials, recovery and fallback layouts. */
+.access-page {
+  max-width: none;
+  overflow-wrap: anywhere;
+  --sheet: #fff;
+}
+html[data-a11y-contrast="high"] .access-page { --sheet: var(--home-bg); }
+.access-page [hidden] { display: none; }
+.access-grid {
+  display: grid;
+  grid-template-columns: minmax(0, .92fr) minmax(0, 1.08fr);
+  align-items: start;
+  gap: clamp(2.5rem, 6vw, 6rem);
+  padding: clamp(3rem, 5vw, 5rem) var(--gutter);
+}
+.access-hero > :first-child { padding-top: clamp(.25rem, 2.65vw, 2.5rem); }
+body.site-light #main.access-page h1 {
+  margin: 0 0 1.5rem -.04em;
+  font-size: clamp(3rem, 5.4vw, 5rem);
+  letter-spacing: -.055em;
+  line-height: 1.015;
+}
+.access-page h1 span { color: var(--orange); }
+.access-page p:not(.section-kicker) {
+  font-size: 1rem;
+  line-height: 1.6;
+  color: var(--home-muted);
+}
+.access-page p:last-child { margin-bottom: 0; }
+.access-hero p.access-lead {
+  max-width: 24em;
+  font-size: clamp(1.075rem, 1.43vw, 1.25rem);
+  line-height: 1.5;
+  letter-spacing: -.02em;
+  text-wrap: pretty;
+}
+.access-replay {
+  display: flex;
+  width: fit-content;
+  flex-wrap: wrap;
+  gap: .25rem .55rem;
+  margin-top: 1.8rem;
+  padding-block: .55rem;
+}
+.access-replay svg { flex: none; }
+.access-replay span {
+  color: var(--home-muted);
+  font-size: .89rem;
+  font-weight: 400;
+}
+.access-mat {
+  background-image: radial-gradient(var(--edge) .7px, transparent .9px);
+  background-size: 14px 14px;
+  padding: 1.8rem clamp(1rem, 2.7vw, 2.8rem);
+}
+.access-sheet {
+  padding: clamp(1.15rem, 2.2vw, 2rem);
+  background: var(--sheet);
+  border: 1px solid var(--home-line);
+  border-radius: .65rem;
+  box-shadow: 0 22px 28px -15px #25282226, 0 2px 8px #25282208;
+}
+body.site-light #main.access-page .access-title {
+  display: flex;
+  align-items: center;
+  gap: .75rem;
+  font-size: 1.33rem;
+  letter-spacing: -.035em;
+  margin-bottom: 1rem;
+  border-bottom: 1px dashed var(--edge);
+  padding-bottom: 1.05rem;
+}
+.access-title svg { flex: none; }
+.access-sheet p:not(.section-kicker) { font-size: .94rem; }
+.access-sheet :is(.demo-key-panel, .key-panel) {
+  background: none;
+  color: inherit;
+  margin: 0;
+  border: none;
+  box-shadow: none;
+  padding: 0;
+}
+.access-sheet .button,
+#main.access-page .access-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 46px;
+  text-align: center;
+  font: 600 .97rem/1.35 var(--font-body);
+  letter-spacing: -.02em;
+  border-radius: .43rem;
+  padding: .65rem 1.1rem;
+  box-shadow: none;
+  transform: none;
+  cursor: pointer;
+}
+.access-page .access-sheet .button-primary,
+#main.access-page .access-action {
+  background: var(--orange);
+  color: var(--on-orange);
+  width: 100%;
+  text-decoration: none;
+}
+.access-sheet .button-primary:enabled:hover,
+#main.access-page .access-action:hover { background: var(--orange-hover); }
+.access-page .button:disabled { cursor: not-allowed; opacity: .65; }
+.access-sheet .button-secondary { background: var(--home-bg); color: var(--home-text); }
+.access-sheet .button-secondary:hover { background: var(--home-soft); border-color: var(--home-text); }
+.access-sheet :is(#demo-key-status, #try-key-status, .access-action + p) {
+  font-size: .875rem;
+  text-align: center;
+  margin: .85rem auto 0;
+}
+.access-sheet :is(#demo-key-result, #try-key-result) {
+  border-top: 1px solid var(--home-line);
+  margin-top: 1.2rem;
+  padding-top: 1.25rem;
+}
+.access-sheet label, .access-sheet .demo-key-details { font-size: .95rem; }
+.access-sheet .copy-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .6rem; }
+#demo-key-result { container-type: inline-size; }
+.access-sheet .demo-key-copy-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: .5rem;
+  margin-bottom: 1rem;
+}
+.demo-key-copy-row .button { padding-inline: .75rem; }
+@container (max-width: 23rem) {
+  .demo-key-copy-row input { grid-column: 1 / -1; }
+  .access-sheet .demo-key-copy-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container (max-width: 13rem) {
+  .access-sheet .demo-key-copy-row { grid-template-columns: minmax(0, 1fr); }
+}
+.access-sheet :is(.email-input, .copy-row input, .demo-key-copy-row input) {
+  background: var(--home-bg);
+  color: var(--home-text);
+  border: 1px solid var(--home-control-line);
+  border-radius: .4rem;
+  min-height: 44px;
+  padding: .62rem;
+}
+.access-sheet .demo-key-details { margin-block: 1rem; }
+.access-sheet .demo-key-details dt { font-size: .85rem; }
+.access-sheet .demo-key-details dd { margin-top: .3rem; }
+.access-sheet p.result-heading { font: 600 1.1rem var(--font-body); color: inherit; }
+.access-sheet p.email-help { font-size: .875rem; }
+.access-sheet p.email-error { color: var(--home-error); }
+.access-sheet .quickstart-link { font-size: 1rem; }
+.access-terminal {
+  border-top: 1px dashed var(--edge);
+  margin-top: 1.1rem;
+  padding-top: 1rem;
+}
+.terminal-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: .5rem;
+  color: var(--home-muted);
+  font: 500 .75rem/1.5 var(--font-mono);
+}
+.terminal-head span:first-child { text-transform: uppercase; letter-spacing: .08em; }
+#demo-key-panel[hidden] + .access-terminal .alternate-method { display: none; }
+#demo-key-terminal {
+  margin: .5rem 0 0;
+  padding: .9rem;
+  background: var(--home-soft);
+  border-radius: .35rem;
+  white-space: pre-wrap;
+  font-size: .92rem;
+}
+#demo-key-terminal code { white-space: pre-wrap; }
+.access-page .demo-key-next { margin: 0; }
+.access-run, .try-page .access-recovery {
+  border-top: 1px solid var(--home-line);
+  background: var(--home-soft);
+}
+.access-run { border-bottom: 1px solid var(--home-line); }
+.access-recovery h2 { margin-bottom: 0; }
+.access-recovery h2 + p { margin-top: 1.25rem; }
+.access-grid p.access-warning {
+  border-left: 3px solid var(--orange);
+  padding-left: 1rem;
+  color: var(--home-text);
+}
+.access-script { border-radius: .65rem; background: #1c1d1c; color: #fcfcfa; border: 1px solid var(--home-line); }
+.access-script .terminal-head {
+  color: #dfdfdc;
+  padding: .8rem 1.3rem;
+  border-bottom: 1px solid #474845;
+  min-height: 3.75rem;
+}
+.access-script button.button-secondary {
+  background: #30312e;
+  color: #fff;
+  border-color: #888983;
+  min-height: 39px;
+  font-size: .85rem;
+  padding: .5rem .8rem;
+  border-radius: .35rem;
+  cursor: pointer;
+}
+.access-script button.button-secondary:enabled:hover { background: #494b48; transform: none; }
+#demo-commands-status { margin: 0; color: inherit; font-size: .915rem; }
+#demo-commands-status:not(:empty) { padding: .85rem 1.35rem; border-bottom: 1px solid #474845; }
+#demo-command-block {
+  color: inherit;
+  background: transparent;
+  border: none;
+  border-radius: 0 0 .65rem .65rem;
+  margin: 0;
+  overflow: auto;
+  max-height: clamp(13rem, 43vh, 23rem);
+  scrollbar-color: #8f918c #222421;
+}
+body.site-light #main .access-script :focus-visible { outline-color: white; }
+body.site-light #main #demo-command-block:focus-visible { outline-offset: -4px; }
+html[data-a11y-contrast="high"] .access-page :is(.access-script, .button-secondary) {
+  background: var(--home-bg);
+  color: var(--home-text);
+}
+html[data-a11y-contrast="high"] .access-page .button-secondary:enabled:hover {
+  background: var(--home-bg);
+  color: var(--home-blue-hover);
+}
+html[data-a11y-contrast="high"] #main.access-page #try-key-panel {
+  --paper-ink: var(--home-text);
+}
+@media (max-width: 1050px) {
+  .access-grid { gap: 1.7rem; }
+  .access-mat { padding-inline: .85rem; }
+}
+@media (max-width: 800px) {
+  .access-grid { grid-template-columns: minmax(0, 1fr); gap: 1.5rem; padding-block: 2.5rem; }
+  .access-hero > :first-child { padding: 0; }
+  .access-mat { padding: 0; max-width: 37rem; width: 100%; }
+  body.site-light #main.access-page h1 { font-size: clamp(2.45rem, 10vw, 3.75rem); margin-bottom: 1rem; }
+  .access-replay { margin-top: .75rem; }
+}
+@media (max-width: 480px) {
+  .access-hero { padding-block-start: 1.8rem; gap: 1rem; }
+  .access-replay { display: grid; grid-template-columns: auto 1fr; }
+  .access-replay span { grid-column: 2; }
+  .access-sheet { padding: 1rem; }
+  .access-sheet .copy-row { grid-template-columns: minmax(0, 1fr); }
+}

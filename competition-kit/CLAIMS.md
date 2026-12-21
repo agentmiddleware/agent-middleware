@@ -69,12 +69,14 @@ Each claim points at where it is stated or implemented in this repository.
   ([gateway/app/core/config.py](../gateway/app/core/config.py)) and must stay
   false in production-like environments. Do not treat them as part of the
   default product.
-- **Not on PyPI.** The Python SDK package `amw-sdk` 0.5.0
-  (`sdk/python/pyproject.toml`) is not published yet:
-  TODO(T-01). Install from source.
+- **SDK distribution.** [amw-sdk 0.5.1](https://pypi.org/project/amw-sdk/0.5.1/)
+  is published on PyPI. Use the repository checkout for this demo so the SDK,
+  gateway and examples come from the same revision.
 - **Demo key permit fields not shipped.** `permit_id`, a permit level
   `expires_at`, and `demo_tool` in the demo key response: TODO(T-00).
-- **Stripe test mode demo not built.** No results exist: TODO(T-03). See
+- **Stripe test mode demo built.** It lives at
+  `examples/permit_stripe_refund_retry.py` with its own tests. This kit
+  quotes no results from it; run it and read the output. See
   [DUPLICATE-COST.md](DUPLICATE-COST.md).
 
 ## Phrasing guide

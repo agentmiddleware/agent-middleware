@@ -3,13 +3,13 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>How this compares | Agent Middleware API</title>
+    <title>Compare retry protection | Agent Middleware</title>
     <meta
       name="description"
-      content="An honest comparison of Agent Middleware API's transaction-integrity boundary against MCP governance gateways, audit tools, and reliability libraries."
+      content="Compare how Agent Middleware, MCP policy gateways, audit layers and reliability libraries handle retries, charges and signed receipts. Based on public documentation from August 2026."
     />
     <meta name="robots" content="index, follow" />
-    <meta name="theme-color" content="#ffffff" />
+    <meta name="theme-color" content="#fcfcfa" />
     <link rel="canonical" href="https://www.agentmiddleware.dev/compare/" />
     <link
       rel="alternate"
@@ -46,7 +46,7 @@
     <meta property="og:title" content="How agent transaction integrity compares" />
     <meta
       property="og:description"
-      content="On the configured upstream-MCP path, one logical action is bound to at most one gateway dispatch and debit, with explicit delivery uncertainty."
+      content="For a configured upstream MCP tool, each accepted request key allows at most one gateway dispatch and one AMW debit. Delivery can still be uncertain."
     />
     <meta property="og:url" content="https://www.agentmiddleware.dev/compare/" />
     <meta
@@ -63,7 +63,7 @@
     <meta name="twitter:title" content="How agent transaction integrity compares" />
     <meta
       name="twitter:description"
-      content="On the configured upstream-MCP path, one logical action is bound to at most one gateway dispatch and debit, with explicit delivery uncertainty."
+      content="For a configured upstream MCP tool, each accepted request key allows at most one gateway dispatch and one AMW debit. Delivery can still be uncertain."
     />
     <meta
       name="twitter:image"
@@ -81,7 +81,7 @@
             "@id": "https://www.agentmiddleware.dev/compare/#webpage",
             "name": "How agent transaction integrity compares",
             "url": "https://www.agentmiddleware.dev/compare/",
-            "description": "An honest comparison of Agent Middleware API's transaction-integrity boundary against MCP governance gateways, audit tools, and reliability libraries.",
+            "description": "Compare how Agent Middleware, MCP policy gateways, audit layers and reliability libraries handle retries, charges and signed receipts. Based on public documentation from August 2026.",
             "inLanguage": "en",
             "isPartOf": { "@id": "https://www.agentmiddleware.dev/#website" },
             "about": { "@id": "https://www.agentmiddleware.dev/#software" },
@@ -115,6 +115,8 @@
     @@FONT_PRELOADS@@
     <link rel="stylesheet" href="/fonts.css?v=@@FONTS_CSS_VERSION@@" />
     <link rel="stylesheet" href="/styles.css?v=@@STYLES_CSS_VERSION@@" />
+    <link rel="stylesheet" href="/compare/compare.css" />
+    <script defer src="/compare/compare.js"></script>
     <!-- Blocking on purpose: saved accessibility preferences must apply before
          first paint. Kept in a file rather than inline so the Content-Security-
          Policy can be script-src 'self' with no 'unsafe-inline'. -->
@@ -128,220 +130,223 @@
     <a class="skip-link" href="#main">Skip to content</a>
     @@SITE_NAV@@
 
-    <main id="main">
-      <header class="section proof-page-header">
-        <p class="section-kicker">Comparison / Build vs buy</p>
-        <h1>Several tools sign receipts. One debit is the difference.</h1>
-        <p class="proof-page-lead">
-          This page names competitors and says where they match us. If one
-          fits better, use it.
-        </p>
-      </header>
-
-      <section class="section" aria-labelledby="honest-title">
-        <p class="section-kicker">01 / What is not unique</p>
-        <h2 id="honest-title">Signed, offline-verifiable receipts are no longer rare in this field.</h2>
-        <div class="thesis-copy">
-          <p>
-            The receipt is not the argument. The argument is what the
-            receipt is bound to: a ledger debit that cannot happen twice
-            under the same accepted idempotency key.
+    <main id="main" class="compare-page">
+      <header class="compare-hero">
+        <div class="ledger-masthead">
+          <p class="ledger-masthead-row">
+            <span>Agent Middleware</span>
+            <span class="ledger-masthead-center">Annex: retry protection, compared</span>
+            <span>Vol. 1 · Dec 2026 · Preview</span>
           </p>
         </div>
+        <div>
+          <p class="section-kicker">Compare retry protection</p>
+          <h1>Can a retry cost you twice<span>?</span></h1>
+          <p class="compare-lead">A receipt shows what the gateway recorded. Retry protection limits repeat dispatches and charges.</p>
+          <div class="compare-actions">
+            <a class="button button-primary" href="/#retry-demo">See a retry <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M3 13 13 3M3 3h10v10"/></svg></a>
+            <a class="text-link" href="/proof/" data-analytics-event="proof_click" data-cta-id="compare-proof-hero">Verify a receipt <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M3 13 13 3M3 3h10v10"/></svg></a>
+          </div>
+        </div>
+        <figure class="retry-figure">
+          <figcaption><img src="/favicon.svg" alt="" width="20" height="20" /> Agent Middleware <span>/</span> Finalized request</figcaption>
+          <div class="retry-drawing">
+            <div class="retry-labels">
+              <strong>Original call</strong>
+              <strong>Matching retry</strong>
+            </div>
+            <svg class="retry-lines" viewBox="0 0 120 112" preserveAspectRatio="none" aria-hidden="true">
+              <path d="M5 27h26c27 0 17 29 44 29h41" />
+              <path class="repeat-line" d="M5 85h26c27 0 17-29 44-29" />
+              <circle cx="5" cy="27" r="4" />
+              <circle class="repeat-dot" cx="5" cy="85" r="4" />
+              <path d="m109 50 7 6-7 6" />
+            </svg>
+            <div class="shared-receipt">
+              <svg viewBox="0 0 32 32" aria-hidden="true">
+                <path d="M5 3h22v26l-5.5-3-5.5 3-5.5-3L5 29z" />
+                <path d="m11 14 3.5 3.5L21 11" />
+              </svg>
+              Same receipt
+            </div>
+          </div>
+          <p>After the first call is finalized, retry with the same key and payload. The gateway returns the saved receipt without a second dispatch or debit.</p>
+        </figure>
+      </header>
+
+      <section id="provider-fit" aria-labelledby="provider-title">
+        <h2 id="provider-title">Is provider idempotency enough?</h2>
+        <div class="provider-options">
+          <div>
+            <h3>Use the provider alone</h3>
+            <p>Check that the provider prevents duplicates for the same key throughout your retry window and lets you check the result after a lost reply. That may be enough if you already have the approvals, spending limits and audit records you need.</p>
+          </div>
+          <div>
+            <h3>Add Agent Middleware (AMW)</h3>
+            <p>AMW checks a scoped permit and budget before the call. For a configured upstream MCP tool, each accepted request key allows at most one gateway dispatch and one AMW debit. A signed receipt records the gateway’s decision and outcome.</p>
+          </div>
+        </div>
+        <p id="provider-boundary"><strong>Keep provider protections in place.</strong> AMW can enforce its checks only if agents must route calls through the gateway and lack direct tool credentials. If delivery is uncertain, check the result with the provider.</p>
       </section>
 
-      <section class="section" aria-labelledby="matrix-title">
-        <p class="section-kicker">02 / Where each tool sits</p>
-        <h2 id="matrix-title">The comparison, including rows we lose.</h2>
-        <div class="compare-scroll" tabindex="0" role="region" aria-labelledby="matrix-title">
-          <table class="compare-table">
-            <caption>
-              Assessed August 2026 from each project's public source and
-              documentation. &ldquo;Not documented&rdquo; means we did not find
-              the capability described, not that we proved it absent.
-              Retry protection is
-              scoped to this gateway: one accepted idempotency key permits
-              <em>at most one</em> dispatch. A call denied or failed
-              before dispatch produces a terminal receipt and no debit.
-            </caption>
-            <thead>
-              <tr>
-                <th scope="col">Capability</th>
-                <th scope="col">Agent Middleware API</th>
-                <th scope="col">Policy gateways</th>
-                <th scope="col">Audit layers</th>
-                <th scope="col">Reliability libraries</th>
+      <section class="matrix-section" aria-labelledby="matrix-date">
+        <div class="matrix-heading">
+          <div>
+            <p class="section-kicker" id="matrix-date">August 2026 assessment</p>
+            <h2 id="matrix-title">Compare capabilities</h2>
+          </div>
+          <div id="matrix-tools" hidden>
+            <label>Compare with
+              <select id="compare-against" aria-controls="compare-matrix">
+                <option value="all">All alternatives</option>
+                <option value="policy">Policy gateways</option>
+                <option value="audit">Audit layers</option>
+                <option value="library">Reliability libraries</option>
+              </select>
+            </label>
+            <label>Focus on
+              <select id="compare-focus" aria-controls="compare-matrix">
+                <option value="all">All capabilities</option>
+                <option value="retry">Retries and debits</option>
+                <option value="access">Access and policy</option>
+                <option value="evidence">Audit evidence</option>
+                <option value="fit">Fit and availability</option>
+              </select>
+            </label>
+          </div>
+        </div>
+        <p class="matrix-guide" id="matrix-guide">Assessed August 2026 from each project&rsquo;s public source and documentation. “Not documented” means we found no public description. The feature may still exist.</p>
+        <p class="compare-sr" id="compare-summary" role="status" aria-atomic="true"></p>
+        <div class="matrix-scroll" tabindex="0" role="region" aria-labelledby="matrix-title" aria-describedby="matrix-guide">
+          <table id="compare-matrix" role="table" aria-labelledby="matrix-title">
+            <caption>For a configured upstream MCP tool, each accepted request key allows at most one AMW dispatch and debit. Reuse the same key and payload on retry. By default, a new key starts a separate request.</caption>
+            <thead role="rowgroup">
+              <tr role="row">
+                <th scope="col" role="columnheader">Capability</th>
+                <th scope="col" role="columnheader"><img src="/favicon.svg" width="20" height="20" alt="" />Agent Middleware</th>
+                <th scope="col" role="columnheader" data-option="policy">Policy gateways</th>
+                <th scope="col" role="columnheader" data-option="audit">Audit layers</th>
+                <th scope="col" role="columnheader" data-option="library">Reliability libraries</th>
               </tr>
             </thead>
-            <tbody>
-              <tr>
-                <th scope="row">Enforces at a boundary the agent cannot bypass</th>
-                <td>Yes</td>
-                <td>Yes</td>
-                <td>Not documented</td>
-                <td>No, in-process</td>
+            <tbody role="rowgroup">
+              <tr role="row" data-focus="retry">
+                <th scope="row" role="rowheader">Prevents a second gateway dispatch on retry</th>
+                <td role="cell"><span class="answer-yes">Yes</span></td>
+                <td role="cell">Varies</td>
+                <td role="cell">No</td>
+                <td role="cell">N/A, runs inside your app</td>
               </tr>
-              <tr>
-                <th scope="row">Per-tool scope and policy</th>
-                <td>Signed permits</td>
-                <td>Yes</td>
-                <td>No</td>
-                <td>No</td>
+              <tr role="row" data-focus="retry">
+                <th scope="row" role="rowheader">Ties the debit to the idempotency record</th>
+                <td role="cell"><span class="answer-yes">Yes</span></td>
+                <td role="cell">Not documented</td>
+                <td role="cell">Not documented</td>
+                <td role="cell">Not documented</td>
               </tr>
-              <tr>
-                <th scope="row">Signed receipts, verifiable without the vendor</th>
-                <td>Yes</td>
-                <td>Yes</td>
-                <td>Chained, signature unverified</td>
-                <td>No</td>
+              <tr role="row" data-focus="retry">
+                <th scope="row" role="rowheader">Records an uncertain outcome as a distinct receipt state</th>
+                <td role="cell"><span class="answer-yes">Yes</span></td>
+                <td role="cell">Not documented</td>
+                <td role="cell">Not documented</td>
+                <td role="cell">Not documented</td>
               </tr>
-              <tr>
-                <th scope="row">Tamper-evident chained audit</th>
-                <td>Per-account hash chain</td>
-                <td>Varies</td>
-                <td>Yes</td>
-                <td>No</td>
+              <tr role="row" data-focus="access">
+                <th scope="row" role="rowheader">Enforces checks when the gateway is the agent’s only route to the tool</th>
+                <td role="cell"><span class="answer-yes">Yes</span></td>
+                <td role="cell"><span class="answer-yes">Yes</span></td>
+                <td role="cell">Not documented</td>
+                <td role="cell">No, runs inside your app</td>
               </tr>
-              <tr>
-                <th scope="row">Budget enforced before execution</th>
-                <td>Budget ledger</td>
-                <td>Varies</td>
-                <td>No</td>
-                <td>Call and cost caps</td>
+              <tr role="row" data-focus="access">
+                <th scope="row" role="rowheader">Sets scope and policy for each tool</th>
+                <td role="cell">Signed permits</td>
+                <td role="cell"><span class="answer-yes">Yes</span></td>
+                <td role="cell">No</td>
+                <td role="cell">No</td>
               </tr>
-              <tr>
-                <th scope="row">Duplicate gateway dispatch prevented on retry</th>
-                <td>Yes</td>
-                <td>Varies</td>
-                <td>No</td>
-                <td>N/A, in-process only</td>
+              <tr role="row" data-focus="access">
+                <th scope="row" role="rowheader">Checks the budget before execution</th>
+                <td role="cell">Budget ledger</td>
+                <td role="cell">Varies</td>
+                <td role="cell">No</td>
+                <td role="cell">Call and cost caps</td>
               </tr>
-              <tr>
-                <th scope="row">Debit bound to the idempotency record</th>
-                <td>Yes</td>
-                <td>Not documented</td>
-                <td>Not documented</td>
-                <td>Not documented</td>
+              <tr role="row" data-focus="evidence">
+                <th scope="row" role="rowheader">Signs receipts you can verify without the vendor</th>
+                <td role="cell"><span class="answer-yes">Yes</span></td>
+                <td role="cell"><span class="answer-yes">Yes</span></td>
+                <td role="cell">Chained, signature unverified</td>
+                <td role="cell">No</td>
               </tr>
-              <tr>
-                <th scope="row">Ambiguous outcome is a distinct receipted state</th>
-                <td>Yes</td>
-                <td>Not documented</td>
-                <td>Not documented</td>
-                <td>Not documented</td>
+              <tr role="row" data-focus="evidence">
+                <th scope="row" role="rowheader">Chains audit records to expose tampering</th>
+                <td role="cell">Hash chain per account</td>
+                <td role="cell">Varies</td>
+                <td role="cell"><span class="answer-yes">Yes</span></td>
+                <td role="cell">No</td>
               </tr>
-              <tr>
-                <th scope="row">Human approval before an action</th>
-                <td>Permit requests</td>
-                <td>Varies</td>
-                <td>Authority trails</td>
-                <td>No</td>
+              <tr role="row" data-focus="evidence">
+                <th scope="row" role="rowheader">Supports human approval before an action</th>
+                <td role="cell">Permit requests</td>
+                <td role="cell">Varies</td>
+                <td role="cell">Authority trails</td>
+                <td role="cell">No</td>
               </tr>
-              <tr>
-                <th scope="row">Compliance framework mapping</th>
-                <td><strong>No</strong></td>
-                <td>No</td>
-                <td><strong>Yes</strong></td>
-                <td>No</td>
+              <tr role="row" data-focus="fit">
+                <th scope="row" role="rowheader">Maps evidence to compliance frameworks</th>
+                <td role="cell">No</td>
+                <td role="cell">No</td>
+                <td role="cell"><span class="answer-yes">Yes</span></td>
+                <td role="cell">No</td>
               </tr>
-              <tr>
-                <th scope="row">Free way to try it</th>
-                <td><strong>Sandbox demo key, no account</strong></td>
-                <td>Often</td>
-                <td>Varies</td>
-                <td><strong>Yes</strong></td>
+              <tr role="row" data-focus="fit">
+                <th scope="row" role="rowheader">Offers a free way to try it</th>
+                <td role="cell">Sandbox demo key, no account</td>
+                <td role="cell">Often</td>
+                <td role="cell">Varies</td>
+                <td role="cell"><span class="answer-yes">Yes</span></td>
               </tr>
             </tbody>
           </table>
         </div>
-        <p class="machine-note">
-          Representative projects:
-          <a
-            href="https://github.com/tomjwxf/scopeblind-gateway"
-            target="_blank"
-            rel="noopener noreferrer"
-            >protect-mcp</a
-          >
-          and
-          <a
-            href="https://github.com/jamjet-labs/jamjet"
-            target="_blank"
-            rel="noopener noreferrer"
-            >jamjet</a
-          >
-          (policy gateways),
-          <a
-            href="https://www.traceagent.dev/"
-            target="_blank"
-            rel="noopener noreferrer"
-            >TraceAgent</a
-          >
-          (audit layers),
-          <a
-            href="https://github.com/sangaraju1988/latch"
-            target="_blank"
-            rel="noopener noreferrer"
-            >latch</a
-          >
-          (reliability libraries).
-        </p>
-      </section>
-
-      <section class="section" aria-labelledby="latch-title">
-        <p class="section-kicker">03 / Build vs buy</p>
-        <h2 id="latch-title">Versus a decorator library you can install today.</h2>
-        <div class="thesis-copy">
-          <p>
-            The most common alternative is not a competing gateway. It is an
-            afternoon with an open-source Python library: idempotency, circuit
-            breaker, timeout, and budget guardrails on your tool
-            functions. For many teams that is the correct answer.
+        <div class="compare-sources">
+          <h3>Projects reviewed</h3>
+          <p>Policy gateways<br />
+            <a href="https://github.com/tomjwxf/scopeblind-gateway" target="_blank" rel="noopener noreferrer">protect-mcp</a> and
+            <a href="https://github.com/jamjet-labs/jamjet" target="_blank" rel="noopener noreferrer">jamjet</a>
           </p>
-        </div>
-        <ol class="thesis-signals">
-          <li>
-            <span>Choose the library</span>
-            <strong>Your problem is reliability</strong>
-            <p>
-              You control every call site and need retries to stop
-              costing money.
-            </p>
-          </li>
-          <li>
-            <span>Choose a boundary</span>
-            <strong>Your problem is evidence</strong>
-            <p>
-              A finance owner, an auditor, or the tool's operator must be
-              able to check what ran and what it cost.
-            </p>
-          </li>
-          <li>
-            <span>Choose a boundary</span>
-            <strong>The agent must not be able to opt out</strong>
-            <p>
-              A call constructed another way is not covered. A gateway is
-              a boundary: once the tool is reachable
-              only through it, there is no way around.
-            </p>
-          </li>
-        </ol>
-        <div class="thesis-copy">
-          <p>
-            An in-process cache is not evidence, and a library
-            the agent can route around is not a boundary. If neither
-            matters, install the library.
-          </p>
+          <p>Audit layers<br /><a href="https://www.traceagent.dev/" target="_blank" rel="noopener noreferrer">TraceAgent</a></p>
+          <p>Reliability libraries<br /><a href="https://github.com/sangaraju1988/latch" target="_blank" rel="noopener noreferrer">latch</a></p>
         </div>
       </section>
 
-      <section class="section" aria-labelledby="who-title">
-        <p class="section-kicker">04 / Fit</p>
-        <h2 id="who-title">Who this is for.</h2>
+      <section class="compare-split" aria-labelledby="latch-title">
+        <div>
+          <p class="ledger-marker" aria-hidden="true">§1</p>
+          <p class="section-kicker">Build vs buy</p>
+          <h2 id="latch-title">When is a library enough?</h2>
+          <p>With a Python decorator you can add idempotency, circuit breakers, timeouts and budget limits to your own tool functions.</p>
+        </div>
+        <dl class="choice-list">
+          <dt>You control every call site</dt>
+          <dd>Choose a library if you need to limit the cost of retries and can apply it to every call.</dd>
+          <dt>Someone else needs to check the bill</dt>
+          <dd>Use signed receipts when a reviewer needs to check what the gateway recorded and charged. Confirm downstream effects with the tool operator.</dd>
+          <dt>The agent could skip a check</dt>
+          <dd>A decorator only covers calls that use it. A gateway enforces the rule when the tool can be reached only through the gateway.</dd>
+        </dl>
+      </section>
+
+      <section aria-labelledby="who-title">
+        <p class="ledger-marker" aria-hidden="true">§2</p>
+        <p class="section-kicker">Fit</p>
+        <h2 id="who-title">Is a gateway worth it?</h2>
         <div class="proof-grid artifact-grid">
           <article class="proof-col">
             <div class="proof-label">
               <span>A good fit</span>
-              <span class="badge">worth a call</span>
+              <span class="badge">Pilot</span>
             </div>
             <ul class="fit-list">
               <li>You run one internal MCP tool where a duplicate call costs real money.</li>
@@ -353,139 +358,104 @@
           <article class="proof-col replay">
             <div class="proof-label">
               <span>A poor fit</span>
-              <span class="badge">use something else</span>
+              <span class="badge">Alternatives</span>
             </div>
             <ul class="fit-list">
-              <li>You want governance across every tool and framework at once. This is one boundary.</li>
-              <li>Your tool calls are cheap and idempotent already. Nothing here pays for itself.</li>
-              <li>You need a certified compliance product. See the audit layers above.</li>
-              <li>You need identity and SSO for agents. Keep your IAM.</li>
+              <li>You want governance across every tool and framework at once. This gateway covers one path.</li>
+              <li>Your calls are inexpensive and already idempotent. A gateway may add little value.</li>
+              <li>You need a certified compliance product. Evaluate dedicated audit tools.</li>
+              <li>You need identity or SSO for agents. Keep your existing IAM system.</li>
             </ul>
           </article>
         </div>
       </section>
 
-      <section class="section" aria-labelledby="faq-title">
-        <p class="section-kicker">05 / Questions we get asked</p>
-        <h2 id="faq-title">Compliance, pricing, and honest answers.</h2>
+      <section class="compare-split" aria-labelledby="faq-title">
+        <div>
+          <p class="ledger-marker" aria-hidden="true">§3</p>
+          <p class="section-kicker">Questions we get asked</p>
+          <h2 id="faq-title">What the evidence covers</h2>
+          <p>Read the <a href="https://api.agentmiddleware.dev/SECURITY_LIMITATIONS.md" target="_blank" rel="noopener noreferrer">security limitations</a> for the full scope.</p>
+        </div>
         <dl class="faq-list">
           <dt>Can these receipts satisfy a SOC 2 or EU AI Act audit?</dt>
-          <dd>
-            Not on their own, and we will not claim otherwise. A signed receipt
-            records the <em>authorization decision</em> and the call's
-            <em>terminal outcome</em>, and shows the record has not been altered
-            since. Only a success receipt evidences execution and charge.
-            A receipt is not a success certificate: refusals and failures
-            are signed too. Whether that evidence satisfies a given
-            control is for your auditor, not for us. We publish no regulatory
-            mappings and hold no certifications. If a mapped compliance report
-            is what you need, buy an audit-layer product.
-          </dd>
+          <dd>A receipt alone is insufficient. A signed receipt records the authorization decision and terminal outcome. Verifying it against a trusted key can reveal later edits. The gateway signs successes, refusals and failures. A charged call can still have an uncertain delivery outcome. Confirm execution with the downstream system. Your auditor decides whether the evidence meets each control. We publish no regulatory mappings and hold no certifications. Consider an audit product if you need a mapped compliance report.</dd>
           <dt>Can I try it for free?</dt>
-          <dd>
-            Yes. Get a free sandbox demo key at <a href="/demo-key/">/demo-key/</a>
-            with no account needed. It runs the demo tool with synthetic credits.
-            Production keys are issued during the Preview pilot, which is
-            scoped and priced after fit.
-          </dd>
-          <dt>Is this production-ready?</dt>
-          <dd>
-            Preview. Each pilot runs on its own dedicated gateway: separate API,
-            PostgreSQL, Redis, signing material, and administrator
-            resources. It is not a shared multi tenant SaaS, and optional
-            proof-surface routers are outside the supported production posture.
-            There are no replicas or consensus.
-          </dd>
+          <dd>Yes. <a href="/proof/">Verify a published receipt offline</a> without a key. When <code>partner.echo</code> is available, <a href="/demo-key/">try the sandbox</a> with synthetic credits and no account. The paid Preview pilot covers one tool in staging. If the pilot fits, we quote setup and recurring service separately in writing.</dd>
+          <dt>Is this ready for production?</dt>
+          <dd>The product is in Preview. Each pilot has a dedicated gateway with separate API, PostgreSQL, Redis, signing material and administrator resources. There is no shared tenancy, replication or consensus. The supported production configuration excludes optional proof routers.</dd>
           <dt>What happens when an agent retries?</dt>
-          <dd>
-            For a finalized gateway request, a retry with the same accepted
-            key and payload returns the original receipt instead of dispatching
-            again. A new key is a new request. A local governed tool that
-            crashes after its side effect can leave one debit with no receipt,
-            pending manual review.
-            The gateway cannot prove whether your <em>upstream</em> tool repeated
-            its own side effect. An unknown outcome after dispatch is marked
-            uncertain for manual review.
-          </dd>
+          <dd>After a request is finalized, retrying the same accepted key and payload returns the original receipt without another gateway dispatch. By default, a new key starts a separate request. For upstream tools, an optional <a href="/docs/calls-and-request-keys/">intent ID</a> can link matching calls across keys. An uncertain outcome after dispatch requires manual review. If a local governed tool crashes after its side effect, one debit can remain without a receipt pending review. The gateway cannot prove whether an upstream tool repeated its own side effect.</dd>
         </dl>
-        <p class="machine-note">
-          Full detail:
-          <a
-            href="https://api.agentmiddleware.dev/SECURITY_LIMITATIONS.md"
-            target="_blank"
-            rel="noopener noreferrer"
-            >security limitations</a
-          >. The dated competitive sweep behind this page is
-          <code>docs/market-research-2026-08.md</code> in the public source
-          repository.
-        </p>
       </section>
 
-      <section class="provenance-section" aria-labelledby="compare-cta-title">
-        <div class="section provenance-layout">
-          <div class="provenance-copy">
-            <p class="section-kicker">06 / Check it yourself</p>
-            <h2 id="compare-cta-title">Do not take the table on faith.</h2>
-            <p>
-              The left-column claims are executable; the rest are product facts
-              you take on our word. Clone the public source repository and run
-              <code>make -C gateway prove-trust-plane</code> without live API credentials.
-              Verify a published receipt offline, without us, on the
-              <a href="/proof/" data-analytics-event="proof_click" data-cta-id="compare-proof-inline">proof page</a>.
-            </p>
-            <p>
-              <a
-                href="https://github.com/agentmiddleware/agent-middleware"
-                target="_blank"
-                rel="noopener noreferrer"
-                >Source repository</a
-              >
-              ·
-              <a
-                href="https://api.agentmiddleware.dev/DESIGN_PARTNER_GUIDE.md"
-                target="_blank"
-                rel="noopener noreferrer"
-                >Design partner guide (Preview)</a
-              >
-            </p>
-          </div>
-          <div class="closing-cta">
-            <h2>Still think it fits?</h2>
-            <p>
-              The pilot is a paid Preview offer, bounded to one tool, and priced after fit is
-              established. Email the action, retry failure, evidence,
-              cost of one duplicate, budget owner, and decision date. You get a
-              written answer on fit. <a href="/pilot/#economic-fit">Estimate economic fit</a> and
-              <a href="/pilot/">read the pilot scope</a> before writing.
-            </p>
-            <div class="pilot-links">
-              <a
-                class="button button-primary"
-                href="@@PILOT_EMAIL_HREF@@"
-                data-analytics-event="email_click" data-cta-id="compare-intake-email"
-                aria-label="Start a pilot by email (opens your mail app)"
-                >Start a pilot by email</a
-              >
-              <a
-                class="button button-secondary"
-                href="/proof/"
-                data-analytics-event="proof_click" data-cta-id="compare-proof-cta"
-                >Run the local proof</a
-              >
-              <!-- booking:start -->
-              <a
-                href="@@PUBLIC_BOOKING_URL@@"
-                target="_blank"
-                rel="noopener noreferrer"
-                data-analytics-event="booking_click" data-cta-id="compare-booking"
-                aria-label="Book a call if your scenario needs one (opens in a new tab)"
-                >Book a call if your scenario needs one <span aria-hidden="true">↗</span></a
-              >
-              <span class="booking-context">@@BOOKING_CONTEXT@@</span>
-              <!-- booking:end -->
-            </div>
+      <section class="compare-split compare-closing" aria-labelledby="compare-cta-title">
+        <div class="provenance-copy">
+          <p class="ledger-marker" aria-hidden="true">§4</p>
+          <p class="section-kicker">Check it yourself</p>
+          <h2 id="compare-cta-title">Run the proof.</h2>
+          <p>Clone the public source and run the gateway checks without live API credentials. These tests cover Agent Middleware only. The other columns summarize our August 2026 review of public source code and documentation.</p>
+          <pre tabindex="0"><code>make -C gateway prove-trust-plane</code></pre>
+          <p>Use the <a href="/proof/" data-analytics-event="proof_click" data-cta-id="compare-proof-inline">receipt inspector</a> to check the signature in your browser or verify the downloaded files offline.</p>
+          <p>
+            <a
+              href="https://github.com/agentmiddleware/agent-middleware"
+              target="_blank"
+              rel="noopener noreferrer"
+              >Source repository</a
+            >
+            ·
+            <a
+              href="https://api.agentmiddleware.dev/DESIGN_PARTNER_GUIDE.md"
+              target="_blank"
+              rel="noopener noreferrer"
+              >Design partner guide (Preview)</a
+            >
+          </p>
+        </div>
+        <div class="closing-cta">
+          <h2>Try one tool in staging.</h2>
+          <p>
+            Email the action and what’s uncertain when you retry. Evidence, the cost of one duplicate,
+            a budget owner and a decision date are optional in the first email. We’ll reply in writing
+            about whether the paid Preview pilot fits. <a href="/pilot/#economic-fit">Estimate economic fit</a>
+            or <a href="/pilot/">read the pilot scope</a>.
+          </p>
+          <div class="pilot-links">
+            <a
+              class="button button-primary"
+              href="@@PILOT_EMAIL_HREF@@"
+              data-analytics-event="email_click" data-cta-id="compare-intake-email"
+              aria-label="Start a pilot by email (opens your mail app)"
+              >Start a pilot by email</a
+            >
+            <a
+              class="button button-secondary"
+              href="/proof/"
+              data-analytics-event="proof_click" data-cta-id="compare-proof-cta"
+              >Verify a receipt</a
+            >
+            <!-- booking:start -->
+            <a
+              href="@@PUBLIC_BOOKING_URL@@"
+              target="_blank"
+              rel="noopener noreferrer"
+              data-analytics-event="booking_click" data-cta-id="compare-booking"
+              aria-label="Book a call if your scenario needs one (opens in a new tab)"
+              >Book a call if your scenario needs one <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M3 13 13 3M3 3h10v10"/></svg></a
+            >
+            <span class="booking-context">@@BOOKING_CONTEXT@@</span>
+            <!-- booking:end -->
           </div>
         </div>
+      </section>
+
+      <section class="ledger-colophon" aria-label="Colophon">
+        <p class="ledger-colophon-row">
+          <span>Annex to the statement of guaranteed outcomes</span>
+          <a href="mailto:@@PUBLIC_CONTACT_EMAIL@@">@@PUBLIC_CONTACT_EMAIL@@</a>
+        </p>
+        <p class="ledger-colophon-note">Set in Instrument Serif, Public Sans &amp; IBM Plex Mono · Assessed August 2026 from public source and documentation · © 2026 Agent Middleware</p>
       </section>
     </main>
 

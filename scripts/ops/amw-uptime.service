@@ -1,0 +1,15 @@
+[Unit]
+Description=Probe public AMW API health
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+StateDirectory=amw-uptime
+ExecStart=/usr/bin/python3 -I /opt/amw-uptime/uptime_probe.py --timer --heartbeat /var/lib/amw-uptime/last
+TimeoutStartSec=180s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes

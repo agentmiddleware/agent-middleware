@@ -5,7 +5,11 @@ import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
 
-from app.core.config import DuplicateGuardMode, Settings
+from app.core.config import (
+    DuplicateGuardMode,
+    Settings,
+    effective_duplicate_guard_mode,
+)
 from app.main import app
 
 
@@ -38,10 +42,19 @@ def test_duplicate_guard_mode_invalid_value_rejected():
     assert "MCP_UPSTREAM_DUPLICATE_GUARD" in error
 
 
-def test_duplicate_guard_mode_default_is_log():
-    """Default duplicate guard mode is log (observe-only)."""
-    settings = Settings(VALID_API_KEYS="test-key")
-    assert settings.MCP_UPSTREAM_DUPLICATE_GUARD == DuplicateGuardMode.LOG
+def test_duplicate_guard_mode_default_is_auto():
+    """Unset mode is auto: enforce non-read-only tools, log read-only tools."""
+    settings = Settings(_env_file=None, VALID_API_KEYS="test-key")
+    assert settings.MCP_UPSTREAM_DUPLICATE_GUARD == DuplicateGuardMode.AUTO
+    assert settings.MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES == ""
+
+
+def test_auto_mode_is_specific_to_duplicate_guard(monkeypatch):
+    monkeypatch.delenv("JEV_RISK_GUARD", raising=False)
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, JEV_RISK_GUARD="auto")
+    settings = Settings(_env_file=None, MCP_UPSTREAM_DUPLICATE_GUARD="auto")
+    assert settings.MCP_UPSTREAM_DUPLICATE_GUARD is DuplicateGuardMode.AUTO
 
 
 def test_duplicate_guard_mode_off_accepted():
@@ -60,6 +73,115 @@ def test_duplicate_guard_mode_enforce_accepted():
         MCP_UPSTREAM_DUPLICATE_GUARD="enforce",
     )
     assert settings.MCP_UPSTREAM_DUPLICATE_GUARD == DuplicateGuardMode.ENFORCE
+
+
+def test_duplicate_guard_mode_auto_accepted():
+    """AUTO is the split default, not a typo for enforce."""
+    settings = Settings(
+        _env_file=None,
+        VALID_API_KEYS="test-key",
+        MCP_UPSTREAM_DUPLICATE_GUARD="auto",
+    )
+    assert settings.MCP_UPSTREAM_DUPLICATE_GUARD == DuplicateGuardMode.AUTO
+
+
+def test_duplicate_guard_overrides_reject_invalid_values():
+    """Per-tool overrides are log or enforce only, and must be a JSON object."""
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            VALID_API_KEYS="test-key",
+            MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES="[]",
+        )
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            VALID_API_KEYS="test-key",
+            MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES='{"tool": "off"}',
+        )
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            VALID_API_KEYS="test-key",
+            MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES="not-json",
+        )
+
+
+def test_effective_mode_follows_read_only_and_overrides():
+    """auto enforces unknown and write tools, logs read-only, overrides win."""
+    assert (
+        effective_duplicate_guard_mode(
+            DuplicateGuardMode.AUTO,
+            read_only=False,
+            overrides_raw="",
+            tool_name="writes.thing",
+        )
+        is DuplicateGuardMode.ENFORCE
+    )
+    assert (
+        effective_duplicate_guard_mode(
+            DuplicateGuardMode.AUTO,
+            read_only=True,
+            overrides_raw="",
+            tool_name="reads.thing",
+        )
+        is DuplicateGuardMode.LOG
+    )
+    assert (
+        effective_duplicate_guard_mode(
+            DuplicateGuardMode.AUTO,
+            read_only=True,
+            overrides_raw='{"reads.thing": "enforce"}',
+            tool_name="reads.thing",
+        )
+        is DuplicateGuardMode.ENFORCE
+    )
+    assert (
+        effective_duplicate_guard_mode(
+            DuplicateGuardMode.ENFORCE,
+            read_only=False,
+            overrides_raw='{"writes.thing": "log"}',
+            tool_name="writes.thing",
+        )
+        is DuplicateGuardMode.LOG
+    )
+    assert (
+        effective_duplicate_guard_mode(
+            DuplicateGuardMode.OFF,
+            read_only=False,
+            overrides_raw="",
+            tool_name="writes.thing",
+        )
+        is DuplicateGuardMode.OFF
+    )
+
+
+def test_protect_pending_only_applies_to_upstream_dispatch():
+    settings = Settings(
+        VALID_API_KEYS="test-key", MCP_UPSTREAM_DUPLICATE_GUARD="protect_pending"
+    )
+    assert settings.MCP_UPSTREAM_DUPLICATE_GUARD == DuplicateGuardMode.PROTECT_PENDING
+    with pytest.raises(ValidationError, match="JEV_RISK_GUARD"):
+        Settings(VALID_API_KEYS="test-key", JEV_RISK_GUARD="protect_pending")
+
+
+@pytest.mark.parametrize("window", [0, -1, 31536001])
+def test_invalid_global_guard_window_is_rejected(window):
+    with pytest.raises(ValidationError, match="MCP_UPSTREAM_DUPLICATE_WINDOW_SECONDS"):
+        Settings(
+            VALID_API_KEYS="test-key", MCP_UPSTREAM_DUPLICATE_WINDOW_SECONDS=window
+        )
+
+
+@pytest.mark.parametrize("mode", ["off", "log", "enforce"])
+def test_risk_guard_retains_original_modes(mode):
+    assert Settings(_env_file=None, JEV_RISK_GUARD=mode).JEV_RISK_GUARD.value == mode
+
+
+@pytest.mark.parametrize("window", [1, 31536000])
+def test_global_guard_window_accepts_bounds(window):
+    settings = Settings(_env_file=None, MCP_UPSTREAM_DUPLICATE_WINDOW_SECONDS=window)
+    assert settings.MCP_UPSTREAM_DUPLICATE_WINDOW_SECONDS == window
 
 
 def test_duplicate_guard_window_default():

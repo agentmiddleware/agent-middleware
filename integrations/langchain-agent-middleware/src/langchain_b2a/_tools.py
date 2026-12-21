@@ -1,5 +1,6 @@
 """Internal tool implementations."""
 
+import json
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -44,26 +45,31 @@ def _require_permit_ttl(permit_ttl_minutes: object) -> None:
 
 
 def _caller_idempotency_key(value: object, field: str) -> str:
-    """Return the key text the shared client will send.
-
-    The client strips surrounding whitespace, then refuses a blank or over-long
-    key. The permit cache has to use that same text. Caching the raw caller
-    string treats a padded key and its stripped form as two permits, so the
-    second call builds a new expiry and the server rejects the key as reused.
-
-    Control characters are refused before a permit is requested. The server
-    refuses them, and a newline does not belong in a request header.
-    """
+    """Validate the caller's exact key before saving or requesting a permit."""
     if not isinstance(value, str):
         raise ValueError(f"{field} is required and must not be blank")  # noqa: TRY004 - caller contract
-    key = value.strip()
-    if not key:
+    if not value.strip():
         raise ValueError(f"{field} is required and must not be blank")
-    if len(key) > _MAX_IDEMPOTENCY_KEY_LENGTH:
+    if value != value.strip():
+        raise ValueError(f"{field} must not have leading or trailing whitespace")
+    if len(value) > _MAX_IDEMPOTENCY_KEY_LENGTH:
         raise ValueError(f"{field} must be at most {_MAX_IDEMPOTENCY_KEY_LENGTH} characters")
-    if any(ord(char) < 32 or ord(char) == 127 for char in key):
+    if any(ord(char) < 32 or ord(char) == 127 for char in value):
         raise ValueError(f"{field} must not contain control characters")
-    return key
+    return value
+
+
+def _snapshot_arguments(value: dict[str, Any]) -> dict[str, Any]:
+    # Freeze the JSON payload before an await or handoff to another loop.
+    # Reject conversions that change keys or values (for example integer keys).
+    try:
+        encoded = json.dumps(value, allow_nan=False, ensure_ascii=False).encode("utf-8")
+        snapshot = json.loads(encoded)
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise ValueError("arguments must be valid JSON") from exc
+    if snapshot != value:
+        raise ValueError("arguments must round-trip as JSON")
+    return snapshot
 
 
 def _require_tool_name(tool_name: object) -> str:
@@ -133,6 +139,7 @@ def create_mcp_tool(
             arguments = {}
         elif not isinstance(arguments, dict):
             raise ValueError("arguments must be an object")
+        arguments = _snapshot_arguments(arguments)
 
         # Snapshot before awaiting creation, including a response lost after
         # acceptance. Concurrent coroutines also see this same request body.

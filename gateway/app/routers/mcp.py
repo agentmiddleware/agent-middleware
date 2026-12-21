@@ -762,6 +762,7 @@ class ToolCallResponse(BaseModel):
     structuredContent: dict[str, Any] | None = None  # noqa: N815
     receipt: dict[str, Any] | None = None
     permit_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    trace_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     diagnostics: dict[str, Any] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -6430,6 +6431,8 @@ async def _handle_tools_call(
     response = await _mcp_adapter.normalize_response(result)
     if auto_permit_id:
         response["permit_id"] = auto_permit_id
+    if result.trace_id is not None:
+        response["trace_id"] = result.trace_id
     return response
 
 

@@ -6715,6 +6715,8 @@ async def _invoke_tool_response(
         response = await _mcp_adapter.normalize_response(result)
         if auto_permit_id:
             response["permit_id"] = auto_permit_id
+        if result.trace_id is not None:
+            response["trace_id"] = result.trace_id
         return ToolCallResponse(**response)
     except HumanApprovalPendingSignal as exc:
         rid = _mcp_request_id(http_request)

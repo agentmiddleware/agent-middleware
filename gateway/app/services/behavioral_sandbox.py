@@ -20,6 +20,7 @@ import logging
 import resource
 import sys
 import tempfile
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -44,26 +45,63 @@ from ..schemas.sandbox_behavioral import (
 logger = logging.getLogger(__name__)
 
 
+def _connect_budget_timeout(
+    original: httpx.Timeout | dict[str, float | None] | None, remaining: float
+) -> dict[str, float | None]:
+    """Cap only the connect phase to the shared pin-fallback budget.
+
+    httpx stores request timeouts as a dict in ``request.extensions``.
+    Read/write/pool stay as the client configured them so a slow response
+    after a successful connect is not misreported as ConnectTimeout.
+    """
+    if isinstance(original, httpx.Timeout):
+        read, write, pool, connect = (
+            original.read,
+            original.write,
+            original.pool,
+            original.connect,
+        )
+    elif isinstance(original, dict):
+        read = original.get("read")
+        write = original.get("write")
+        pool = original.get("pool")
+        connect = original.get("connect")
+    else:
+        read = write = pool = connect = None
+    if connect is None or connect > remaining:
+        connect = remaining
+    return {"connect": connect, "read": read, "write": write, "pool": pool}
+
+
 class _PinnedOutboundTransport(httpx.AsyncBaseTransport):
-    """Connect to one validated address while keeping Host header and TLS SNI.
+    """Connect to validated addresses while keeping Host header and TLS SNI.
 
     Mirrors the upstream MCP ``_PinnedAsyncTransport`` approach, but for
     agent-supplied sandbox URLs that vary per request: the caller validates
-    once via ``pin_outbound_url`` and hands the pinned address here, so the
-    connection can only reach the IP that passed validation. Resolving the
+    once via ``pin_outbound_url`` and hands every pinned address here, so
+    the connection can only reach IPs that passed validation. Resolving the
     hostname again at connect time would reopen DNS rebinding (a second
     lookup can return a private address after validation saw a public one).
+    When several pins are supplied (for example ``localhost`` resolving to
+    ``::1`` then ``127.0.0.1``), connect failures fall through to the next
+    pin without a fresh DNS lookup. Connect attempts share one deadline so a
+    multi-address host cannot stack a full connect timeout per pin; read
+    time after a successful connect still uses the client timeout.
     """
 
     def __init__(
         self,
         *,
         server_name: str,
-        pinned_address: str,
+        pinned_addresses: tuple[str, ...],
+        deadline: float,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
+        if not pinned_addresses:
+            raise ValueError("pinned_addresses must be non-empty")
         self._server_name = server_name
-        self._pinned_address = pinned_address
+        self._pinned_addresses = pinned_addresses
+        self._deadline = deadline
         self._transport = transport or httpx.AsyncHTTPTransport(
             verify=True,
             retries=0,
@@ -71,16 +109,55 @@ class _PinnedOutboundTransport(httpx.AsyncBaseTransport):
         )
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        extensions = dict(request.extensions)
-        extensions["sni_hostname"] = self._server_name
-        pinned_request = httpx.Request(
-            request.method,
-            request.url.copy_with(host=self._pinned_address),
-            headers=request.headers,
-            stream=request.stream,
-            extensions=extensions,
+        base_extensions = dict(request.extensions)
+        base_extensions["sni_hostname"] = self._server_name
+        original_timeout = request.extensions.get("timeout")
+        original_trace = request.extensions.get("trace")
+
+        async def trace(name: str, info: dict[str, Any]) -> None:
+            if original_trace is not None:
+                await original_trace(name, info)
+            # httpcore 1.0.9 passes the actual backend kwargs to these
+            # trace events. It otherwise reuses the TCP timeout for TLS.
+            # Recompute at each phase so the backend enforces the deadline
+            # and closes on timeout, without cancelling later reads/writes.
+            if name in {
+                "connection.connect_tcp.started",
+                "connection.start_tls.started",
+            }:
+                remaining = max(0.0, self._deadline - time.monotonic())
+                timeout = info.get("timeout")
+                if timeout is None or timeout > remaining:
+                    info["timeout"] = remaining
+
+        base_extensions["trace"] = trace
+        last_error: Exception | None = None
+        for pinned_address in self._pinned_addresses:
+            remaining = self._deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            attempt_extensions = dict(base_extensions)
+            attempt_extensions["timeout"] = _connect_budget_timeout(
+                original_timeout, remaining
+            )
+            pinned_request = httpx.Request(
+                request.method,
+                request.url.copy_with(host=pinned_address),
+                headers=request.headers,
+                stream=request.stream,
+                extensions=attempt_extensions,
+            )
+            try:
+                return await self._transport.handle_async_request(pinned_request)
+            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                last_error = exc
+                continue
+        if last_error is not None:
+            raise last_error
+        raise httpx.ConnectTimeout(
+            "Pinned connect budget exhausted",
+            request=request,
         )
-        return await self._transport.handle_async_request(pinned_request)
 
     async def aclose(self) -> None:
         await self._transport.aclose()
@@ -675,26 +752,35 @@ print(json.dumps(result))
                 "success": False,
                 "error": "network_access is disabled for this environment",
             }
-        block_reason, pinned_address = await pin_outbound_url(url)
+        block_reason, pinned_addresses = await pin_outbound_url(url)
         if block_reason:
             return {
                 "success": False,
                 "error": f"request blocked ({block_reason}): {url}",
             }
+        # Fail closed: never dial the original URL without a validated pin.
+        # An unpinned AsyncClient would resolve the hostname again (DNS
+        # rebinding) and is the path CodeQL flags as py/full-ssrf.
+        if not pinned_addresses:
+            return {
+                "success": False,
+                "error": f"request blocked (missing_pinned_address): {url}",
+            }
 
         try:
             server_name = (urlsplit(url).hostname or "").strip("[]").rstrip(".").lower()
-            pinned_transport: httpx.AsyncBaseTransport | None = None
-            if pinned_address is not None:
-                # Connect to the IP that passed validation instead of
-                # resolving the hostname a second time: a fresh lookup here
-                # could return a private address after validation saw a
-                # public one (DNS rebinding).
-                pinned_transport = _PinnedOutboundTransport(
-                    server_name=server_name,
-                    pinned_address=pinned_address,
-                    transport=transport,
-                )
+            # Connect only to IPs that passed validation instead of resolving
+            # the hostname a second time: a fresh lookup here could return a
+            # private address after validation saw a public one (DNS rebinding).
+            pinned_transport = _PinnedOutboundTransport(
+                server_name=server_name,
+                pinned_addresses=pinned_addresses,
+                # One budget for every pin attempt: without this, each
+                # address would get a fresh client timeout and a dual-stack
+                # miss could run for roughly timeout × address count.
+                deadline=time.monotonic() + timeout_seconds,
+                transport=transport,
+            )
             async with httpx.AsyncClient(
                 transport=pinned_transport,
                 # Don't follow redirects: the URL guard only vetted the

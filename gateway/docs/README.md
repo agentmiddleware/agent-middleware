@@ -68,3 +68,8 @@ use them as product onboarding or a public capability list:
   `serverInfo`. An unauthenticated 401 does not prove the endpoint is enabled:
   authentication runs before the enable check, so a disabled host also returns
   401. Run `mcp-publisher publish` only after owner approval.
+  Maintainers can also run the manual workflow
+  `.github/workflows/publish-mcp-registry.yml` (`workflow_dispatch` from the
+  default branch only), which authenticates with GitHub OIDC and publishes
+  `io.github.agentmiddleware/agent-middleware` to
+  `registry.modelcontextprotocol.io`. The registry remains in preview.

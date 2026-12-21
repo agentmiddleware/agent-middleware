@@ -21,6 +21,16 @@ The gateway checks the Permit before charging. On the configured upstream MCP pa
 
 Unkeyed mutating Calls on `POST /mcp` receive a derived key for a bounded suppression window. The effective window is the minimum of `MCP_UNKEYED_RETRY_WINDOW_SECONDS` (300 seconds by default) and the auto Permit TTL (120 seconds by default), so it is 120 seconds by default. After that window, an identical retry runs and bills again. Refunded pre-dispatch failures may run again within the window. If a derived key cannot be supplied, the mutating Call is refused. Explicit-permit Calls always require a key. Consequential Calls must send a persistent caller-owned [Request key](/docs/calls-and-request-keys/).
 
-Remember that a new key is a new request. The upstream tool must honor the forwarded key to avoid duplicate downstream effects.
+By default, a new key starts a separate request. The upstream tool must honor the forwarded key to avoid duplicate downstream effects.
+
+## Optional intent ID
+
+For upstream MCP tools, send the same optional `intent_id` on the original Call and all retries. Keep the Request key stable too. Local tools reject intent IDs.
+
+- Standard `POST /mcp` uses `params._meta["io.agentmiddleware/intent_id"]`.
+- Legacy `POST /mcp/messages` uses `params.mcpContext.intent_id`.
+- REST `POST /mcp/tools/{id}/invoke` accepts `mcp_context.intent_id` or `mcpContext.intent_id`.
+
+For the same wallet, Permit and request, that ID lets the gateway recognize the action even under a different Request key. It returns the prior Receipt when finalized or `idempotency_in_progress` while the Call is running. A different request with that intent ID in the same scope is refused.
 
 Read [Permits](/docs/permits/), [Receipts](/docs/receipts/), and [Limits](/docs/limits/) before relying on a Call for a consequential tool.

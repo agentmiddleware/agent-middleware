@@ -370,10 +370,23 @@ def _committed_files(
     rel = _lexical_repo_relative(repo_root, path)
     if rel is None:
         return None
-    spec = "HEAD" if rel in ("", ".") else f"HEAD:{rel}"
+    if ".." in Path(rel).parts:
+        return None
+    # A literal pathspec selects tracked files and directories alike.
+    # HEAD:path accepts only directory trees as archive roots.
+    spec = ["--", rel] if rel not in ("", ".") else []
     try:
         archived = subprocess.run(
-            ["git", "-C", str(repo_root), "archive", "--format=tar", spec],
+            [
+                "git",
+                "-C",
+                str(repo_root),
+                "--literal-pathspecs",
+                "archive",
+                "--format=tar",
+                "HEAD",
+                *spec,
+            ],
             capture_output=True,
             check=False,
             timeout=120,
@@ -391,9 +404,7 @@ def _committed_files(
             handle = archive.extractfile(member)
             if handle is None:
                 continue
-            name = member.name
-            repo_rel = name if rel in ("", ".") else f"{rel}/{name}"
-            files.append((repo_rel, member.mode, handle.read()))
+            files.append((member.name, member.mode, handle.read()))
     return files
 
 

@@ -184,6 +184,19 @@ if json.load(sys.stdin)["endpoints"]["mcp"] != "/mcp":
     echo -e "${RED}BAD${NC} /.well-known/agent.json must advertise /mcp at endpoints.mcp for the demo"
     fail=1
   fi
+  # A proxy can serve discovery while omitting the demo issuance route.
+  # GET returns instructions without creating a key or consuming quota.
+  if fetch_json /v1/demo/keys | python3 -c '
+import json, sys
+post = json.load(sys.stdin)["post"]
+if post["method"] != "POST" or post["path"] != "/v1/demo/keys":
+    sys.exit(1)
+' 2>/dev/null; then
+    echo -e "${GREEN}OK${NC}  200  Demo key instructions  /v1/demo/keys"
+  else
+    echo -e "${RED}BAD${NC} GET /v1/demo/keys must advertise POST /v1/demo/keys"
+    fail=1
+  fi
 else
   check_http "Agent manifest" "/.well-known/agent.json" "200"
 fi

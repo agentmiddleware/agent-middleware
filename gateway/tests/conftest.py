@@ -130,6 +130,32 @@ def iter_routes(routes):
             yield from iter_routes(original.routes)
 
 
+# Override inherited credentials before any app import. Empty environment
+# values take precedence over a developer's .env, including in child processes.
+_LANGFUSE_FIELDS = ("LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY", "LANGFUSE_HOST")
+for _name in _LANGFUSE_FIELDS:
+    os.environ[_name] = ""
+
+
+@pytest.fixture(autouse=True)
+def disable_external_langfuse():
+    """Isolate cached settings too. Tracing tests opt in with mock transports."""
+    from pydantic import SecretStr
+
+    from app.core.config import get_settings
+
+    # Keep a separate patch lifetime. Depending on pytest's monkeypatch
+    # fixture here would keep per-test database faults active during cleanup.
+    with pytest.MonkeyPatch.context() as patch:
+        settings = get_settings()
+        for name in _LANGFUSE_FIELDS:
+            patch.setenv(name, "")
+            patch.setattr(
+                settings, name, "" if name == "LANGFUSE_HOST" else SecretStr("")
+            )
+        yield
+
+
 # Set up SQLite for testing before any imports
 # One SQLite file per pytest-xdist worker so parallel runs do not share a
 # lock. Workers inherit the controller's environment, so the default the
@@ -437,6 +463,11 @@ async def setup_database():
 #: new trust-plane table cannot silently escape per-test cleanup.
 CLEAN_DATABASE_TABLES = (
     "approval_gate_approvals",
+    "receipt_outcomes",
+    "intent_bindings",
+    "transparency_leaves",
+    "transparency_checkpoints",
+    "transparency_heads",
     "receipt_resolutions",
     "resolution_chain_heads",
     "receipts",

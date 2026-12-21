@@ -20,6 +20,12 @@ without treating the richer diagnostic context as a signed claim.
 Legacy receipts may omit `reason_code` and still verify. Successful receipts
 omit it. Consumers must therefore treat the field as optional.
 
+The retry advice below assumes the default signed-denial replay policy. With
+[`MCP_RELEASE_EFFECT_FREE_DENIALS`](failure-semantics.md#opt-in-retries-after-an-effect-free-refusal)
+enabled, callers can correct a proven effect-free refusal and resubmit the
+same key. A zero net charge alone is insufficient. A refunded debit,
+consumed approval or dispatch claim still protects the original key.
+
 ## Where it appears
 
 | Surface | Shape |
@@ -34,6 +40,63 @@ omit it. Consumers must therefore treat the field as optional.
 The portable receipt signature authenticates `reason_code`, not the adjacent
 `details` object. Details remain API and audit context beside the receipt,
 never instead of it.
+
+### Per-call diagnostics
+
+Send `X-AMW-Diagnostics: 1` on a governed call to request a current snapshot.
+The existing response shape is unchanged without this header.
+On success read `result._meta["io.agentmiddleware/diagnostics"]` for standard
+MCP, `result.diagnostics` for legacy JSON-RPC, or `diagnostics` for REST.
+On refusal read `error.data.diagnostics` for JSON-RPC or `detail.diagnostics`
+for REST. Standard MCP can report uncertain delivery as an error **result**
+with diagnostics under `_meta`.
+
+The snapshot separates the gateway's `reason_code` from an observed
+`upstream_http_status`. An upstream HTTP 404 after a dispatch claim can
+still mean `delivery_uncertain`. Reconcile the original receipt before
+deciding what to do. The wallet balance, freeze reason, permit budget
+and duplicate guard reflect current state, including on replay. Inaccessible
+fields are null. If the read fails, `snapshot` is `unavailable` and the
+original response still stands.
+
+`dispatch_count` counts AMW dispatch claims for this invocation or a recorded
+local execution. A replay can therefore report one again. Match the
+`acknowledgement` by attempt ID or local receipt ID before counting.
+A null count means unknown. A claim alone cannot establish provider delivery.
+
+Use `GET /v1/audit/invocations/{receipt_id}` with the original key for
+receipt, ledger and dispatch checks. A different credential, even in the
+same wallet, receives the same 404 as a missing receipt. This view excludes
+raw arguments, request keys, provider addresses and audit metadata.
+
+### Preview an explicit call
+
+`POST /v1/tools/preflight` accepts `tool`, `arguments`, `permit_id` and an
+optional `wallet_id`. Authenticate with the invoking wallet key. Supply
+the same `Idempotency-Key` and, if configured for the tool, `X-AMW-Intent`
+as the planned call. Read `decision` for `would_dispatch`, `replay`,
+`in_progress`, `approval_required` or `deny`. A replay can return a prior
+refusal. This advisory check spends no permit budget, claims no request
+key, creates no approval and contacts no tool. It cannot reserve capacity
+or predict a provider effect. Authentication and request rate limits still
+apply. The gateway repeats admission at invocation time.
+
+For permits requiring human approval or calls with a stored JEV escalation
+in enforce mode, `approval_required` means no request exists yet or the
+reviewer has not decided. Preflight reads an existing risk decision without
+starting a new evaluation. The first invocation can still require review.
+Invoke once to create the request.
+On subsequent previews, AMW reads the approval for this wallet, permit, tool
+and idempotency key. It checks the arguments and price before polling
+Sentinel for a pending decision. Preflight never saves a decision or spends
+an approval. A matching, unexpired approval lets the remaining checks run.
+A rejected, expired, consumed or mismatched approval returns `deny`. If the
+approval service is unavailable, retry preflight with the same key.
+
+Governed tools advertise their retry and charge behavior in
+`/mcp/tools.json` under `annotations.replay`. A null
+`upstreamHonorsKey` means unknown. A fresh key may be refused by a permit,
+a duplicate guard or a signed intent binding.
 
 ### `verify` needs the action, not just the permit
 
@@ -58,6 +121,20 @@ signed `outcome` and credit fields to determine whether a debit was
 retained, refunded, or never made. API details and audit metadata remain
 adjacent context, not receipt-signed claims.
 
+### Intent, origin and outcome binding
+
+| Reason code | Remediation |
+| --- | --- |
+| `agent_origin_unverified` | Supply a verified origin accepted by the tool policy. |
+| `intent_required` | Supply the required signed intent. |
+| `intent_invalid` | Check signed intent format and signature. |
+| `intent_expired` | Obtain authority valid at the time of the request. |
+| `intent_policy_invalid` | The operator must repair this tool’s intent policy. |
+| `intent_binding_mismatch` | Verify the caller, permit, operation and action match the signed intent. |
+| `intent_already_used` | Reconcile the existing action. Do not create another authorization to retry. |
+| `outcome_contract_invalid` | Use an enabled outcome contract with a supported tool. |
+| `operation_binding_invalid` | Bind a valid business operation when authorizing the permit. |
+
 ### Permit and recipient binding
 
 A non-active permit uses `permit_<status>`; `permit_revoked` is the normal
@@ -69,7 +146,8 @@ revocation case.
 | `permit_aggregate_value_cap_exceeded` | `required_credits`, `reserved_credits`, `aggregate_value_cap`; `charged_to_date` when the denial came from the read-time check | Request a higher aggregate cap or a replacement permit. `reserved_credits` includes in-flight reservations that have not yet produced a receipt, floored to the permit's receipt total so it is never below `charged_to_date`. |
 | `permit_max_calls_exceeded` | `tool`, `limit`, `calls_made` | Request a replacement permit with a higher per-tool call limit, then retry with a new idempotency key. Replaying the denied key returns the stored denial receipt. |
 | `permit_constraint_unsupported_for_upstream` | `execution_backend`, `unsupported_constraints` | Returned only for `aggregate_value_cap` on remote tools. Request a replacement permit that omits the aggregate cap constraint and uses `max_credits` as the atomic ceiling, then invoke with a new idempotency key. Replaying the denied key returns the stored denial. |
-| `duplicate_request_new_key` | `prior_attempt_id`, `prior_state`, `request_hash` | A new idempotency key carried arguments identical to a prior effectful call on the same permit and tool within the duplicate window (global `MCP_UPSTREAM_DUPLICATE_WINDOW_SECONDS` or permit-specific `repeat_window_seconds`). Returned only when `MCP_UPSTREAM_DUPLICATE_GUARD=enforce` and the permit does not set `allow_identical_repeats`; in the default `log` mode the call is logged and dispatched. Repeating the identical request under another new key is denied again while the prior attempt is in the window, and replaying this denied key returns the stored denial. To get the prior call's result, replay the prior call's own idempotency key; to run the call again on purpose, change the arguments or use a permit with `allow_identical_repeats`. |
+| `duplicate_request_new_key` | `prior_attempt_id`, `prior_state`, `request_hash` | A new key repeated the arguments, permit and tool within the global or signed repeat window. The effective `enforce` mode refuses duplicates. The `protect_pending` mode refuses only active, delivery-uncertain or response-rejected attempts. The default `auto` mode enforces writes and unknown tools and logs operator-declared read-only tools. A per-tool `log` or `enforce` override takes precedence. A permit with `allow_identical_repeats` bypasses the check. The denial records an audit event and receipt without spending credits or calling the upstream. Reusing the denied key replays that denial. Use the original call's key to retrieve its result and reconcile uncertain outcomes before retrying. |
+| `intent_id_reused` | `prior_attempt_id`, `prior_state`, `prior_request_hash`, `request_hash` | The caller supplied an `intent_id` that is already bound on this wallet and permit to a different request hash. At most one dispatch per intent binding. Use a new `intent_id` for a different action, or keep the same arguments and request key to replay. Same `intent_id` with the same request hash under a different key returns the prior receipt (no second debit) when that prior call is terminal, or `idempotency_in_progress` while it is still running. Omitting `intent_id` leaves today's behavior unchanged. |
 | `permit_tool_not_allowed` | `requested_tool`, `allowed_tools` | Use an allowed tool or request a permit that names the requested tool. |
 | `permit_scope_missing` | `required_scopes`, `missing_scopes` | Request a permit containing every listed missing scope. |
 | `permit_expired` | `expired_at`, `checked_at` | Request a new, unexpired permit; do not retry the expired one. |
@@ -131,6 +209,13 @@ marked API-only occur before a signed denial receipt can be created.
 | `idempotency_key_control_characters` | API-only: the key contains a control character. | Remove control characters and resend. |
 | `idempotency_key_not_utf8` | API-only: an HTTP header key is not valid UTF-8. | Send a UTF-8 string key. |
 | `idempotency_key_conflict` | API-only: header and body supply different keys. | Send the same key in both places or use one source. |
+| `intent_id_not_a_string` | API-only: a supplied `intent_id` is not a string. | Send a string `intent_id`, or omit the field. |
+| `intent_id_blank` | API-only: the `intent_id` is empty or only whitespace. | Send a non-blank `intent_id`, or omit the field. |
+| `intent_id_too_long` | API-only: the `intent_id` exceeds the allowed length. | Send a shorter `intent_id`, or omit the field. |
+| `intent_id_control_characters` | API-only: the `intent_id` contains a control character. | Remove control characters and resend, or omit the field. |
+| `intent_id_conflict` | API-only: header and body supply different `intent_id` values, or a same-key retry supplies an `intent_id` that differs from the stored binding (including absent versus present). | Send the same `intent_id` in both places, reuse the original binding on the same key, use a new key for a new intent, or omit the field. |
+| `intent_id_unsupported_for_backend` | API-only: the caller supplied an `intent_id` for a local tool. Caller intent binding is upstream-only. | Omit `intent_id` for local tools, or call an upstream MCP tool. |
+| `invalid_arguments` | API-only: the arguments to a local tool do not match its advertised `inputSchema`. Refused before any reservation or debit. `violations` lists each failing path and JSON Schema keyword, never a value. | Send arguments that match the `inputSchema` from `tools/list`. The same request key can be reused. |
 | `idempotency_key_reused` | API-only: the idempotency key was already used for a different request; no signed receipt is created. | Use a new idempotency key. |
 | `action_permit_required` | The tool has an action binding and needs an explicit action permit. | Mint an action permit for the tool and pass its ID. |
 | `action_tool_binding_required` | The permit is an action permit but the tool has no action binding. | Use a tool with an action binding or a standard permit. |
@@ -225,7 +310,7 @@ or Sentinel recovers.
 | `upstream_returned_error` | The upstream MCP server returned a tool error and the debit was refunded. | Inspect the adjacent upstream result (`error.data.upstream_result` on the JSON-RPC routes; the REST invoke route does not return it), fix the request or server, then retry with a new key. |
 | `response_rejected` | The upstream response was invalid or too large to retain; the dispatch occurred and the charge is retained. | Inspect dispatch/audit context and fix the response contract or size limit; do not retry automatically. |
 | `delivery_uncertain` | Dispatch may have occurred, but the terminal result is unknown; the charge is retained. | Reconcile with the upstream invocation ID before considering any retry. |
-| `tool_execution_failed` | A local registered tool raised and the debit was refunded. | Fix the tool or arguments, then retry with a new idempotency key. |
+| `tool_execution_failed` | A local registered tool raised and the debit was refunded. Arguments that do not match the tool's `inputSchema` are refused earlier as `invalid_arguments`. | Fix the tool or arguments, then retry with a new idempotency key. |
 | `refund_failed` | The tool/dispatch failed and its debit could not be refunded; an operator work item is pending. | Do not retry the action; complete and verify refund reconciliation first. |
 | `failed_refunded` | Reconciliation finalized a stale prepared or otherwise confirmed failure and compensated any debit. | Inspect adjacent dispatch error/audit context for the underlying cause; use a new key only for an intentional retry. |
 
@@ -263,8 +348,10 @@ new-key retry is a separate call: it can dispatch in addition to a retry of the
 original key, bounded only by the per-tool call cap when the permit sets
 `max_calls_per_tool` (otherwise by the permit's budget and expiry). The cap
 bounds the number of calls; it does not deduplicate across keys. The cross-key
-duplicate guard (`MCP_UPSTREAM_DUPLICATE_GUARD`, validated at startup to be `off`, `log`, or `enforce`) runs in log-only mode by default
-and does not prevent new-key retries. On Postgres, the permit row lock serializes
+duplicate guard defaults to `auto`. It enforces tools unless the operator
+marks them read-only. Other global modes are `off`, `log`, `protect_pending`
+and `enforce`. Per-tool `log` or `enforce` entries in
+`MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES` take precedence. On Postgres, the permit row lock serializes
 concurrent reservations, making this contention path practically unreachable; it
 remains reachable on SQLite under high concurrency.
 

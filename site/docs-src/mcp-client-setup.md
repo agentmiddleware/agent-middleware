@@ -23,6 +23,8 @@ claude mcp add --transport http agent-middleware \
   --header 'X-API-Key: YOUR_WALLET_KEY'
 ```
 
-The standard endpoint creates a bounded Permit for a wallet scoped caller. It rejects a bootstrap admin key because that key has no wallet.
+The local quickstart and the demo tenant create a bounded Permit automatically for eligible callers. A bootstrap admin key has no wallet and cannot invoke a tool.
 
-`POST /mcp` is disabled by default outside the local quickstart. Check that an operator has enabled it on the deployment before adding a remote client. A client must keep its own `Idempotency-Key` header or `_meta["io.agentmiddleware/idempotency_key"]` value stable across a retry. For a finalized Call, a retry with the same key returns the original receipt instead of dispatching again. A new key is a new request. See [Calls and request keys](/docs/calls-and-request-keys/).
+`POST /mcp` is enabled by default. Operators can disable it with `ENABLE_STANDARD_MCP_ENDPOINT=false`. Check for `mcp_endpoint` in `GET /v1/discover/tools` on a remote gateway. In the current source checkout, automatic Permit creation defaults to off outside the demo tenant and quickstart. Older hosted revisions can use different defaults. Confirm the setting with the operator. Unless the operator has enabled it for your caller, supply the Permit ID as shown in the [HTTP API example](/docs/http-api/).
+
+Keep the `Idempotency-Key` header or `params._meta["io.agentmiddleware/idempotency_key"]` value stable across a retry. For a finalized Call, a retry with the same key and payload returns the original receipt instead of dispatching again. By default, a new key starts a separate request. See [Calls and request keys](/docs/calls-and-request-keys/).

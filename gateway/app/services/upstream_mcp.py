@@ -1,4 +1,4 @@
-"""Single-server Streamable HTTP MCP adapter for the design-partner pilot.
+"""Streamable HTTP MCP adapter for the design-partner pilot.
 
 The adapter deliberately owns only remote transport concerns. Permit checks,
 metering, dispatch-attempt persistence, compensation, receipts, and audit stay
@@ -20,6 +20,7 @@ import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
@@ -37,10 +38,12 @@ from ..core.config import Settings, get_settings
 from ..core.trust_mode import is_production_like_environment
 from ..core.url_guard import address_is_blocked, is_ambiguous_ipv4_literal
 from ..schemas.billing import ServiceCategory
+from .demo_tenant import DEMO_TOOL
 from .mcp_dispatch_attempts import (
     MAX_UPSTREAM_CALL_TIMEOUT_SECONDS,
     MAX_UPSTREAM_CONNECT_TIMEOUT_SECONDS,
 )
+from .pricing import tool_price
 from .service_registry import ServiceRegistry, get_service_registry
 from .signing_keys import canonical_json
 
@@ -55,6 +58,9 @@ _BLOCKED_HOSTNAMES = frozenset(
     }
 )
 _BLOCKED_HOST_SUFFIXES = (".internal", ".local")
+_DEMO_STARTUP_TIMEOUT_SECONDS = 10.0
+_DEMO_PROBE_TIMEOUT_SECONDS = 2.0
+_DEMO_PROBE_TTL_SECONDS = 5.0
 _MAX_DISCOVERY_PAGES = 100
 _MAX_DISCOVERY_TOOLS = 1024
 _CREDITS_QUANTUM = Decimal("0.00000001")
@@ -111,8 +117,14 @@ class UpstreamMcpError(RuntimeError):
 class UpstreamMcpPreDispatchError(UpstreamMcpError):
     """Connection, initialization, or dispatch-checkpoint failure."""
 
-    def __init__(self, code: str = "upstream_pre_dispatch_failed") -> None:
+    def __init__(
+        self,
+        code: str = "upstream_pre_dispatch_failed",
+        *,
+        http_error_code: str | None = None,
+    ) -> None:
         super().__init__(code, dispatch_started=False)
+        self.http_error_code = http_error_code
 
 
 class UpstreamMcpDispatchClaimUnavailableError(UpstreamMcpError):
@@ -133,8 +145,9 @@ class UpstreamMcpConfigurationError(UpstreamMcpPreDispatchError):
 class UpstreamMcpDeliveryUncertainError(UpstreamMcpError):
     """The call began but no trustworthy terminal response was obtained."""
 
-    def __init__(self) -> None:
+    def __init__(self, http_error_code: str | None = None) -> None:
         super().__init__("upstream_delivery_uncertain", dispatch_started=True)
+        self.http_error_code = http_error_code
 
 
 class UpstreamMcpResponseRejectedError(UpstreamMcpError):
@@ -185,6 +198,7 @@ class UpstreamMcpConfiguration:
     environment: str
     multi_tool_enabled: bool = False
     tool_allowlist: tuple[str, ...] = ()
+    dedicated_demo_echo: bool = False
 
     @classmethod
     def from_settings(cls, settings: Settings) -> UpstreamMcpConfiguration:
@@ -468,6 +482,7 @@ async def validate_upstream_url(
 @dataclass
 class _ResponseGuardState:
     rejection_code: str | None = None
+    http_error_code: str | None = None
     rejected: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
 
     def reject(self, code: str) -> None:
@@ -575,6 +590,14 @@ class _PinnedAsyncTransport(httpx.AsyncBaseTransport):
                 "upstream MCP HTTP client attempted an unconfigured endpoint"
             )
 
+        # The MCP SDK starts a best-effort DELETE in its finally block.
+        # Once discovery has been cancelled, asyncio's timeout has already
+        # fired and a new request could outlive the entire startup or probe budget.
+        if request.method == "DELETE" and _ECHO_SESSION.get():
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                raise httpx.RequestError("cancelled demo echo session", request=request)
+
         extensions = dict(request.extensions)
         extensions["sni_hostname"] = self._server_name
         pinned_request = httpx.Request(
@@ -585,6 +608,12 @@ class _PinnedAsyncTransport(httpx.AsyncBaseTransport):
             extensions=extensions,
         )
         response = await self._transport.handle_async_request(pinned_request)
+        # Keep only a bounded status, never a URL, headers or error body.
+        # A teardown DELETE must not overwrite the invocation's result.
+        if request.method == "POST" and 400 <= response.status_code < 600:
+            self._response_guard.http_error_code = (
+                f"upstream_http_{response.status_code}"
+            )
 
         content_encoding = response.headers.get("content-encoding", "identity")
         if content_encoding.strip().lower() not in {"", "identity"}:
@@ -713,6 +742,40 @@ def get_upstream_mcp_metrics_snapshot() -> dict[str, Any]:
         }
 
 
+def _echo_tool_identity(tool: DiscoveredUpstreamTool) -> str:
+    # Python dict equality treats False as 0, unlike JSON Schema.
+    return json.dumps(
+        [tool.name, tool.input_schema, tool.output_schema],
+        sort_keys=True,
+        allow_nan=False,
+    )
+
+
+@dataclass
+class _DemoEchoProbe:
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    expires_at: float = 0.0
+    available: bool = False
+
+
+_ECHO_SESSION = ContextVar("dedicated_demo_echo_session", default=False)
+_SDK_HTTP_LOGGER = "mcp.client.streamable_http"
+
+
+def _protect_echo_diagnostics(record: logging.LogRecord) -> bool:
+    # The SDK includes raw messages in transport exceptions and logs
+    # invalid notifications directly to the root logger from shared/session.py.
+    # Keep severity and source, but never relay reflected response data.
+    if _ECHO_SESSION.get() and (
+        record.name == _SDK_HTTP_LOGGER
+        or record.pathname.replace("\\", "/").endswith("/mcp/shared/session.py")
+    ):
+        record.msg = "Dedicated demo MCP diagnostic redacted"
+        record.args = ()
+        record.exc_info = record.exc_text = record.stack_info = None
+    return True
+
+
 class UpstreamMcpAdapter:
     """Discover remote tools and invoke one tool bound to this adapter."""
 
@@ -727,6 +790,51 @@ class UpstreamMcpAdapter:
         self._injected_http_client = http_client
         self._resolver = resolver
         self._discovered_tool: DiscoveredUpstreamTool | None = None
+        self._echo_probe = (
+            _DemoEchoProbe() if configuration.dedicated_demo_echo else None
+        )
+        if configuration.dedicated_demo_echo:
+            # addFilter deduplicates by identity. Context-local activation
+            # keeps other requests and primary sessions unaffected.
+            logging.getLogger(_SDK_HTTP_LOGGER).addFilter(_protect_echo_diagnostics)
+            logging.getLogger().addFilter(_protect_echo_diagnostics)
+
+    async def check_demo_echo(self) -> bool:
+        """Coalesce anonymous issuance probes without changing dispatch state."""
+        probe = self._echo_probe
+        if probe is None or self._discovered_tool is None:
+            return False
+        async with probe.lock:
+            if time.monotonic() < probe.expires_at:
+                return probe.available
+            # Discovery updates an adapter's schema. Use a separate adapter
+            # for the exact registered destination and transport policy.
+            verifier = UpstreamMcpAdapter(
+                self.configuration,
+                http_client=self._injected_http_client,
+                resolver=self._resolver,
+            )
+            available = False
+            try:
+                async with asyncio.timeout(_DEMO_PROBE_TIMEOUT_SECONDS):
+                    discovered = await verifier.discover_tool()
+                    available = _echo_tool_identity(discovered) == _echo_tool_identity(
+                        self._discovered_tool
+                    )
+            except (
+                UpstreamMcpConfigurationError,
+                TypeError,
+                ValueError,
+                httpx.HTTPError,
+                OSError,
+            ):
+                return False
+            finally:
+                # Cache failure even when a caller disconnects. Cancellation
+                # still propagates without triggering a new probe per waiter.
+                probe.available = available
+                probe.expires_at = time.monotonic() + _DEMO_PROBE_TTL_SECONDS
+            return available
 
     @property
     def discovered_tool(self) -> DiscoveredUpstreamTool | None:
@@ -798,14 +906,18 @@ class UpstreamMcpAdapter:
         *,
         response_guard: _ResponseGuardState | None = None,
     ) -> AsyncIterator[McpSession]:
-        async with self._http_client(response_guard=response_guard) as client:
-            async with streamable_http_client(
-                self.configuration.url,
-                http_client=client,
-                terminate_on_close=True,
-            ) as (read_stream, write_stream, _get_session_id):
-                async with ClientSession(read_stream, write_stream) as session:
-                    yield cast(McpSession, session)
+        token = _ECHO_SESSION.set(self.configuration.dedicated_demo_echo)
+        try:
+            async with self._http_client(response_guard=response_guard) as client:
+                async with streamable_http_client(
+                    self.configuration.url,
+                    http_client=client,
+                    terminate_on_close=True,
+                ) as (read_stream, write_stream, _get_session_id):
+                    async with ClientSession(read_stream, write_stream) as session:
+                        yield cast(McpSession, session)
+        finally:
+            _ECHO_SESSION.reset(token)
 
     async def _initialize_session(
         self,
@@ -955,7 +1067,9 @@ class UpstreamMcpAdapter:
         """Preserve the single-tool discovery contract."""
         return (await self.discover_tools())[0]
 
-    def _canonicalize_result(self, result: Any) -> UpstreamMcpResult:
+    def _canonicalize_result(
+        self, result: Any, *, include_reference: bool = False
+    ) -> UpstreamMcpResult:
         if not isinstance(result, CallToolResult):
             raise UpstreamMcpResponseRejectedError("upstream_response_invalid")
         try:
@@ -969,6 +1083,14 @@ class UpstreamMcpAdapter:
                 "content": dumped.get("content", []),
                 "isError": bool(dumped.get("isError", False)),
             }
+            if include_reference:
+                from app.services.intents import execution_reference
+
+                execution_ref = execution_reference(dumped)
+                if execution_ref is not None:
+                    payload["_meta"] = {
+                        "io.agentmiddleware/execution_ref": execution_ref
+                    }
             if "structuredContent" in dumped:
                 payload["structuredContent"] = dumped["structuredContent"]
             canonical_result_json = canonical_json(
@@ -998,6 +1120,8 @@ class UpstreamMcpAdapter:
         invocation_id: str,
         idempotency_key: str,
         before_dispatch: BeforeDispatch,
+        business_operation_id: str | None = None,
+        intent_ref: str | None = None,
     ) -> UpstreamMcpResult:
         """Call the cached tool once, with an explicit durable dispatch boundary.
 
@@ -1059,12 +1183,26 @@ class UpstreamMcpAdapter:
                                 ),
                                 meta={
                                     "io.agentmiddleware/invocation_id": invocation_id,
+                                    **(
+                                        {
+                                            "io.agentmiddleware/business_operation_id": business_operation_id
+                                        }
+                                        if business_operation_id
+                                        else {}
+                                    ),
+                                    **(
+                                        {"io.agentmiddleware/intent_ref": intent_ref}
+                                        if intent_ref
+                                        else {}
+                                    ),
                                     "io.agentmiddleware/idempotency_key": idempotency_key,
                                 },
                             ),
                             response_guard=response_guard,
                         )
-                    canonical_result = self._canonicalize_result(result)
+                    canonical_result = self._canonicalize_result(
+                        result, include_reference=business_operation_id is not None
+                    )
                 except UpstreamMcpResponseRejectedError as exc:
                     response_rejected = exc
         except UpstreamMcpError:
@@ -1109,7 +1247,9 @@ class UpstreamMcpAdapter:
                 raise UpstreamMcpResponseRejectedError(
                     "upstream_response_invalid"
                 ) from None
-            raise UpstreamMcpPreDispatchError() from None
+            raise UpstreamMcpPreDispatchError(
+                http_error_code=response_guard.http_error_code
+            ) from None
         except Exception:
             if dispatch_claim_unavailable is not None:
                 # Session cleanup must never erase expected claim contention:
@@ -1143,16 +1283,22 @@ class UpstreamMcpAdapter:
                     },
                 )
             elif dispatch_started:
-                raise UpstreamMcpDeliveryUncertainError() from None
+                raise UpstreamMcpDeliveryUncertainError(
+                    response_guard.http_error_code
+                ) from None
             else:
-                raise UpstreamMcpPreDispatchError() from None
+                raise UpstreamMcpPreDispatchError(
+                    http_error_code=response_guard.http_error_code
+                ) from None
 
         if response_rejected is not None:
             raise response_rejected
         if canonical_result is None:
             if dispatch_started:
-                raise UpstreamMcpDeliveryUncertainError()
-            raise UpstreamMcpPreDispatchError()
+                raise UpstreamMcpDeliveryUncertainError(response_guard.http_error_code)
+            raise UpstreamMcpPreDispatchError(
+                http_error_code=response_guard.http_error_code
+            )
         if canonical_result.is_error:
             raise UpstreamMcpReturnedError(canonical_result)
         return canonical_result
@@ -1164,6 +1310,8 @@ class UpstreamMcpAdapter:
         invocation_id: str,
         idempotency_key: str,
         before_dispatch: BeforeDispatch,
+        business_operation_id: str | None = None,
+        intent_ref: str | None = None,
     ) -> UpstreamMcpResult:
         """Invoke once and record bounded transport outcome/latency metrics."""
         started_at = time.perf_counter()
@@ -1174,6 +1322,12 @@ class UpstreamMcpAdapter:
                 invocation_id=invocation_id,
                 idempotency_key=idempotency_key,
                 before_dispatch=before_dispatch,
+                **({"intent_ref": intent_ref} if intent_ref else {}),
+                **(
+                    {"business_operation_id": business_operation_id}
+                    if business_operation_id
+                    else {}
+                ),
             )
         except UpstreamMcpReturnedError:
             outcome = "returned_error"
@@ -1199,11 +1353,150 @@ class UpstreamMcpAdapter:
             )
 
 
+def _fits_demo_budget(settings: Settings, credits: Decimal) -> bool:
+    caps = (
+        settings.DEMO_WALLET_CREDITS,
+        settings.DEMO_AUTO_PERMIT_MAX_CREDITS,
+        settings.DEMO_MAX_PERMIT_CREDITS,
+        settings.DEMO_WALLET_DAILY_LIMIT,
+    )
+    return all(credits <= cap for cap in caps if cap is not None)
+
+
+def _local_demo_price_fits_budget(settings: Settings, record: dict[str, Any]) -> bool:
+    # Use the same exact price and validation as governed dispatch.
+    try:
+        credits = tool_price(record, ServiceCategory(record["category"]))
+    except (KeyError, ValueError):
+        return False
+    return _fits_demo_budget(settings, credits)
+
+
+def is_demo_echo_registered(
+    registry: ServiceRegistry | None = None, *, settings: Settings | None = None
+) -> bool:
+    """Check the actual registration without contacting either server."""
+    active = registry or get_service_registry()
+    settings = settings or get_settings()
+    record = active.get_local(DEMO_TOOL)
+    if not record or not record.get("is_active") or not record.get("is_executable"):
+        return False
+    allow_local = (
+        not settings.MCP_DEMO_ECHO_ENABLED
+        and not is_production_like_environment(settings.ENVIRONMENT)
+    )
+    if record.get("execution_backend") == "local":
+        return (
+            allow_local
+            and callable(active.get_local_func(DEMO_TOOL))
+            and _local_demo_price_fits_budget(settings, record)
+        )
+    if record.get("execution_backend") != "upstream_mcp" or record.get(
+        "upstream_tool_name"
+    ) not in (DEMO_TOOL, "echo"):
+        return False
+    executor = active.get_executor(DEMO_TOOL)
+    if not isinstance(executor, UpstreamMcpAdapter):
+        # The offline judge registers an in-process executor with no credentials.
+        return (
+            allow_local
+            and callable(getattr(executor, "call_tool", None))
+            and _local_demo_price_fits_budget(settings, record)
+        )
+    config = executor.configuration
+    return bool(
+        config.dedicated_demo_echo == settings.MCP_DEMO_ECHO_ENABLED
+        and config.public_tool_id == DEMO_TOOL
+        and record.get("upstream_tool_name") == config.tool_name
+        and record.get("upstream_origin") == config.origin
+        and _fits_demo_budget(settings, config.credits_per_call)
+    )
+
+
+def _demo_echo_configuration(
+    settings: Settings, primary: UpstreamMcpConfiguration
+) -> UpstreamMcpConfiguration:
+    if not settings.ENABLE_DEMO_TENANT or settings.demo_allowed_tools_list != [
+        DEMO_TOOL
+    ]:
+        raise UpstreamMcpConfigurationError("the demo requires an echo-only allowlist")
+    # Use the same transport, URL and NUMERIC(20,8) guards as every remote tool.
+    dedicated = settings.model_copy(
+        update={
+            "MCP_UPSTREAM_URL": settings.MCP_DEMO_ECHO_URL,
+            "MCP_UPSTREAM_BEARER_TOKEN": settings.MCP_DEMO_ECHO_BEARER_TOKEN,
+            "MCP_UPSTREAM_CREDITS_PER_CALL": Decimal(
+                settings.MCP_DEMO_ECHO_CREDITS_PER_CALL
+            ),
+            "MCP_UPSTREAM_PUBLIC_TOOL_ID": DEMO_TOOL,
+            "MCP_UPSTREAM_TOOL_NAME": DEMO_TOOL,
+            "MCP_UPSTREAM_MULTI_TOOL_ENABLED": False,
+            "MCP_UPSTREAM_TOOL_ALLOWLIST": "",
+        }
+    )
+    echo = UpstreamMcpConfiguration.from_settings(dedicated)
+    if (
+        echo.origin == primary.origin
+        or echo.bearer_token == primary.bearer_token
+        or not _fits_demo_budget(settings, echo.credits_per_call)
+    ):
+        raise UpstreamMcpConfigurationError("invalid dedicated demo binding")
+    return replace(echo, dedicated_demo_echo=True)
+
+
+async def is_demo_echo_available(*, settings: Settings) -> bool:
+    """Verify dedicated echo before issuance. Health uses registration only."""
+    registry = get_service_registry()
+    if not is_demo_echo_registered(registry, settings=settings):
+        return False
+    if not settings.MCP_DEMO_ECHO_ENABLED:
+        return True
+    executor = registry.get_executor(DEMO_TOOL)
+    if not settings.MCP_UPSTREAM_ENABLED or not isinstance(
+        executor, UpstreamMcpAdapter
+    ):
+        return False
+    try:
+        # A warm cache must not authorize a changed destination, a rotated
+        # credential, or reuse of the primary secret. Never contact the primary.
+        primary = UpstreamMcpConfiguration.from_settings(settings)
+        if _demo_echo_configuration(settings, primary) != executor.configuration:
+            return False
+        # Bound queueing as well as the inner discovery deadline.
+        async with asyncio.timeout(_DEMO_PROBE_TIMEOUT_SECONDS + 0.25):
+            ready = await executor.check_demo_echo()
+    except (UpstreamMcpConfigurationError, InvalidOperation, ValueError, TimeoutError):
+        return False
+    return ready and registry.get_executor(DEMO_TOOL) is executor
+
+
+def _register_tool(
+    registry: ServiceRegistry,
+    adapter: UpstreamMcpAdapter,
+    discovered: DiscoveredUpstreamTool,
+) -> dict[str, Any]:
+    config = adapter.configuration
+    return registry.register_upstream(
+        service_id=config.public_tool_id,
+        name=discovered.name,
+        description=discovered.description,
+        category=ServiceCategory.PLATFORM_FEE,
+        executor=adapter,
+        input_schema=discovered.input_schema,
+        output_schema=discovered.output_schema,
+        credits_per_unit=float(config.credits_per_call),
+        upstream_tool_name=discovered.name,
+        upstream_origin=config.origin,
+        credits_per_unit_exact=format(config.credits_per_call, "f"),
+    )
+
+
 async def register_configured_upstream_mcp(
     *,
     settings: Settings | None = None,
     registry: ServiceRegistry | None = None,
     http_client: httpx.AsyncClient | None = None,
+    echo_http_client: httpx.AsyncClient | None = None,
     resolver: Resolver | None = None,
 ) -> dict[str, Any] | list[dict[str, Any]] | None:
     """Discover and register configured executable upstream tools."""
@@ -1255,21 +1548,33 @@ async def register_configured_upstream_mcp(
             else adapter
         )
         tool_adapter._discovered_tool = discovered
-        bindings.append((public_tool_id, discovered, tool_adapter))
+        bindings.append((tool_adapter, discovered))
     registered = [
-        active_registry.register_upstream(
-            service_id=public_tool_id,
-            name=discovered.name,
-            description=discovered.description,
-            category=ServiceCategory.PLATFORM_FEE,
-            executor=tool_adapter,
-            input_schema=discovered.input_schema,
-            output_schema=discovered.output_schema,
-            credits_per_unit=float(configuration.credits_per_call),
-            upstream_tool_name=discovered.name,
-            upstream_origin=configuration.origin,
-            credits_per_unit_exact=format(configuration.credits_per_call, "f"),
-        )
-        for public_tool_id, discovered, tool_adapter in bindings
+        _register_tool(active_registry, executor, tool) for executor, tool in bindings
     ]
+
+    # A demo outage must not remove the primary integration or delay startup
+    # indefinitely. Preserve the primary return shape and startup diagnostics.
+    if active_settings.MCP_DEMO_ECHO_ENABLED:
+        try:
+            if active_registry.get_local(DEMO_TOOL) is not None:
+                raise UpstreamMcpConfigurationError(
+                    "demo tool ID is already registered"
+                )
+            echo = UpstreamMcpAdapter(
+                _demo_echo_configuration(active_settings, configuration),
+                http_client=echo_http_client,
+                resolver=resolver,
+            )
+            async with asyncio.timeout(_DEMO_STARTUP_TIMEOUT_SECONDS):
+                tool = await echo.discover_tool()
+            _register_tool(active_registry, echo, tool)
+        except (
+            UpstreamMcpConfigurationError,
+            InvalidOperation,
+            ValueError,
+            httpx.HTTPError,
+            OSError,  # Includes TimeoutError from the startup deadline.
+        ):
+            logger.warning("optional demo echo registration unavailable")
     return registered if configuration.multi_tool_enabled else registered[0]

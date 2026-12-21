@@ -1,0 +1,16 @@
+{
+  "agent": "claude",
+  "correction": "Count such an annotation only inside a function, where it makes the name local, and compare the scanner with Python in the test suite",
+  "date": "2026-12-15",
+  "id": "manual-2026-12-15-1feaa7a8",
+  "path": "scripts/correction_loop/checks.py",
+  "pattern": null,
+  "pr": 530,
+  "repo": "agentmiddleware/agent-middleware",
+  "resolved": false,
+  "reviewer": "cursor",
+  "severity": "blocking",
+  "source": "manual",
+  "url": "https://github.com/agentmiddleware/agent-middleware/pull/530",
+  "wrong": "AMW006 took an annotation with no value for a binding, so it missed a router import after __import__: object"
+}

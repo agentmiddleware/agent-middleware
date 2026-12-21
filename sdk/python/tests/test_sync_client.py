@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -11,6 +12,7 @@ import httpx
 import pytest
 
 from b2a_sdk import PermitRequest, SyncAgentMiddlewareClient
+from b2a_sdk.errors import APIError
 
 
 def _permit_payload() -> dict:
@@ -141,13 +143,25 @@ def test_sync_permit_and_invoke_round_trip() -> None:
     assert client.api_key == "test-key"
 
 
-def test_sync_calls_reuse_pooled_connections_across_calls() -> None:
+def test_sync_calls_reuse_pooled_connections_across_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Sequential calls over a real keep-alive socket must all succeed.
 
     ``asyncio.run`` per call closed the loop that owned the pooled
     connection, so the second call raised ``Event loop is closed``.
     ``MockTransport`` has no pool and cannot show this; a real server can.
     """
+    # The client trusts proxy environment variables (httpx default). A
+    # sandbox proxy would intercept this loopback server and return a
+    # non-JSON error page, so pin loopback bypass for this test only.
+    for name in ("NO_PROXY", "no_proxy"):
+        existing = os.environ.get(name, "")
+        entries = [entry.strip() for entry in existing.split(",") if entry.strip()]
+        for host in ("127.0.0.1", "localhost"):
+            if host not in entries:
+                entries.append(host)
+        monkeypatch.setenv(name, ",".join(entries))
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -227,3 +241,34 @@ def test_sync_client_close_inside_event_loop_can_be_retried() -> None:
         client.close()  # idempotent even inside a running event loop
 
     asyncio.run(inside_closed())
+
+
+def test_sync_preflight_and_audit_reject_unbound_responses() -> None:
+    """Transport fault injection must not turn an empty response into a grant."""
+    paths = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        if request.url.path == "/v1/tools/preflight":
+            assert request.headers["idempotency-key"] == "client-request"
+            assert request.headers["X-AMW-Intent"] == "invalid"
+            assert "intent" not in json.loads(request.content)
+        return httpx.Response(200, json={})
+
+    with SyncAgentMiddlewareClient(
+        api_key="test-key",
+        base_url="http://test",
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        with pytest.raises(APIError, match="invalid_tool_preflight"):
+            client.preflight_tool(
+                "partner.search",
+                {},
+                wallet_id="missing",
+                permit_id="missing",
+                idempotency_key="client-request",
+                intent="invalid",
+            )
+        with pytest.raises(APIError, match="invalid_invocation_audit"):
+            client.get_invocation_audit("missing")
+    assert paths == ["/v1/tools/preflight", "/v1/audit/invocations/missing"]

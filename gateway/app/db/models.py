@@ -73,6 +73,8 @@ class WalletModel(SQLModel, table=True):
     auto_refill_threshold: Decimal = Field(default=Decimal("100"), decimal_places=8)
     auto_refill_amount: Decimal = Field(default=Decimal("1000"), decimal_places=8)
 
+    freeze_reason: str | None = Field(default=None, max_length=64)
+
     # Status and metadata
     status: str = Field(default="active", max_length=20)
     tenant: Optional[str] = Field(default=None, max_length=32, index=True)
@@ -859,6 +861,8 @@ class PermitModel(SQLModel, table=True):
     action_schema_version: Optional[str] = Field(default=None)
     action_public_tool_id: Optional[str] = Field(default=None)
     action_upstream_binding_hash: Optional[str] = Field(default=None)
+    business_operation_id: str | None = Field(default=None, max_length=128)
+    outcome_contract: str | None = Field(default=None, max_length=128)
     # Atomic call-count tracking for local max_calls_per_tool enforcement.
     # Maps tool name -> reserved local call count (e.g., {"partner.echo": 2}).
     tool_call_counts_json: Optional[str] = Field(default=None)
@@ -951,6 +955,10 @@ class ReceiptModel(SQLModel, table=True):
     prev_receipt_digest: Optional[str] = Field(default=None, max_length=64)
     # Permit schema v2: snapshot of constraints that were evaluated at invoke time
     constraints_evaluated_json: Optional[str] = Field(default=None)
+    # Upstream capability (063 / SEL-863): signed only when known so older
+    # receipts keep verifying. Never invent True when the contract was unknown.
+    upstream_honors_idempotency_key: Optional[bool] = Field(default=None)
+    upstream_status_check_supported: Optional[bool] = Field(default=None)
     created_at: datetime = Field(
         sa_type=NaiveUTCDateTime, default_factory=utc_now, index=True
     )
@@ -1258,6 +1266,18 @@ class McpDispatchAttemptModel(SQLModel, table=True):
     credits_authorized: Decimal = Field(decimal_places=8)
     credits_charged: Decimal = Field(default=Decimal("0"), decimal_places=8)
     state: str = Field(default="prepared", max_length=32, index=True)
+    # Persist the original pilot binding with the durable attempt. Only the
+    # provider-specific projection is retained, never arbitrary request bodies.
+    business_operation_id: str | None = Field(default=None, max_length=128)
+    outcome_contract: str | None = Field(default=None, max_length=128)
+    intended_effect_json: str | None = Field(default=None, sa_column=Column(Text))
+    intent_ref: str | None = Field(default=None, max_length=64)
+    # Opt-in caller binding for cross-key at-most-once (Gap 2). Distinct from
+    # intent_ref (signed intent pilot). Partial unique index installed by
+    # migration 064: (wallet_id, permit_id, intent_id) WHERE intent_id IS NOT NULL.
+    # No plain index=True: only the partial unique index exists.
+    intent_id: str | None = Field(default=None, max_length=128)
+    execution_ref: str | None = Field(default=None, max_length=256)
     # Hash of the process-local dispatch claim. The raw claim is never stored.
     # NULL preserves attempts created before claim fencing was introduced.
     dispatch_claim_hash: Optional[str] = Field(default=None, max_length=64)
@@ -1294,6 +1314,10 @@ class McpDispatchAttemptModel(SQLModel, table=True):
     completed_at: Optional[datetime] = Field(
         sa_type=NaiveUTCDateTime, default=None, index=True
     )
+    # Operator-declared ToolContract snapshot at prepare (063). None means
+    # unknown; never invent True for honors_idempotency_key.
+    honors_idempotency_key: Optional[bool] = Field(default=None)
+    status_endpoint: Optional[str] = Field(default=None, max_length=512)
     # Provider-status reconciliation (047_dispatch_reconcile_lease, ported from
     # the agent-middleware-api chain). Nothing in this service writes them yet;
     # they are mapped so the model matches databases migrated by either chain.

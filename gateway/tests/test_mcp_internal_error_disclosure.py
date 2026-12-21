@@ -146,6 +146,50 @@ async def test_legacy_jsonrpc_route_hides_unclassified_failure(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("exc", "code", "message"),
+    [
+        (PermissionError(SECRET), -32003, "Permission denied"),
+        (ValueError(f"Tool not found: {SECRET}"), -32001, "Tool not found"),
+        (PermissionError("permit_required"), -32003, "permit_required"),
+        (ValueError("idempotency_key_reused"), -32603, "idempotency_key_reused"),
+    ],
+)
+async def test_standard_route_keeps_public_codes_without_backend_details(
+    client,
+    standard_mcp_enabled,
+    clean_database,
+    registered_tool,
+    monkeypatch,
+    exc,
+    code,
+    message,
+):
+    provisioned = await provision_agent_wallet(client)
+    _break_invoke(monkeypatch, exc)
+    resp = await client.post(
+        "/mcp",
+        json={
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {"name": TOOL, "arguments": {}},
+        },
+        headers={
+            **provisioned["agent_headers"],
+            **MCP_HEADERS,
+            "Idempotency-Key": "standard-public-errors",
+        },
+    )
+
+    assert resp.status_code == 200
+    error = resp.json()["error"]
+    assert error["code"] == code
+    assert error["message"] == message
+    assert SECRET not in resp.text
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("exc_type", UNCLASSIFIED)
 async def test_standard_route_hides_unclassified_failure(
     client,

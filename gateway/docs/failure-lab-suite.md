@@ -186,6 +186,32 @@ Same effect count, very different load on a downstream you may not control,
 and it costs roughly four seconds of p50 latency to the ninety-nine callers
 who wait for the winner. Both halves are in the report.
 
+**Checking for delayed receipts.** Run this from `gateway/` with the same
+CPU allocation, concurrency and deadlines when comparing runs.
+
+```bash
+python -m failure_lab run --test T01 --test T04 --no-telemetry --json
+```
+
+Inspect `notes` for
+caller p95, timeouts and counts at measurement. After all selected scenarios,
+the lab makes one read per T01 gateway configuration, with a two-second
+limit. It reports elapsed time from key creation and dispatch completion
+to receipt creation when the linked records exist. T04 can run a
+reconciliation sweep on the shared lab database. A receipt first seen
+after T01 leaves its original counts and verdict unchanged.
+
+When identical requests wait for an operation in progress, the gateway
+reads its stored result after 50 ms, then after another 50 ms by default.
+If the operation is still pending, the next delay is 100 ms, followed by
+200 ms between checks. The final sleep is limited to the remaining wait
+budget. This reduces database reads during a burst. A waiting caller may
+observe a completed result up to 150 ms later between polls than with a
+fixed 50 ms interval. Completed replays still return on the first read.
+
+On a timeout, keep the original operation key across retries and restarts.
+Check the recorded outcome before issuing a new operation.
+
 **Budgets and revocation have no baseline at all.** A downstream idempotency
 key cannot stop two *distinct* business operations from racing for one
 authorisation. `T07` sizes a permit one credit below two calls and races two
@@ -342,11 +368,10 @@ the [Agent Middleware (AMW) `amw` verifier](../../sdk/python/README.md).
 Neither imports the application.
 
 **An exported bundle does not carry enough to find the key.** `keys_url` is a
-relative path and `issuer` is whatever `PUBLIC_URL` was set to, which in a
-sandbox is empty. Neither is signed. An offline holder therefore has to know
-the issuing origin from somewhere else before the signature means anything —
-which is the first-party key distribution limitation, arriving from a
-different direction.
+relative path. The `issuer` field uses `RECEIPT_ISSUER` when set and falls back
+to `PUBLIC_URL`. Both can be empty in a sandbox. Neither field is signed.
+An offline holder needs an independently trusted public key and expected
+issuer to establish who signed the receipt.
 
 ### T06 is expected to fail, and it stays
 

@@ -16,7 +16,8 @@ import sys
 import time
 import traceback
 import uuid
-from contextlib import asynccontextmanager
+from collections.abc import Iterator
+from contextlib import asynccontextmanager, contextmanager
 from typing import Any
 
 from fastapi import Depends, FastAPI, Request
@@ -53,7 +54,9 @@ from .core.product_positioning import (
 from .core.rate_limiter import RateLimitMiddleware, rate_limit_discovery
 from .core.runtime_degradation import warn_if_rate_limiter_memory_only
 from .core.runtime_mode import get_simulation_modes
+from .core.time import utc_now
 from .middleware.head_method import HeadMethodMiddleware
+from .middleware.refusal_audit import RefusalAuditMiddleware
 from .middleware.error_envelope import ErrorEnvelopeMiddleware, error_envelope
 from .middleware.demo_key_cors import DemoKeyCORSMiddleware
 from .middleware.request_body_limit import RequestBodyLimitMiddleware
@@ -64,7 +67,10 @@ from .core.trust_mode import (
     warn_if_trust_mode_permissive,
 )
 from .db.database import SchemaInitError, init_db, close_db
-from .services.mcp_dispatch_attempts import get_duplicate_guard_metrics
+from .services.mcp_dispatch_attempts import (
+    DISPATCH_TERMINAL_IDLE_SECONDS,
+    get_duplicate_guard_metrics,
+)
 from .services.dogfood_tool import sync_dogfood_tool_registration
 from .services.mcp_phase9_tools import sync_proof_surface_mcp_registration
 from .services.demo_tenant_boundary import DemoRequestContextMiddleware
@@ -104,6 +110,10 @@ from .routers import (
     mcp,
     mcp_public,
     mcp_standard,
+    outcomes,
+    pilot,
+    tool_diagnostics,
+    transparency,
     kyc,
     api_keys,
     dev_keys,
@@ -195,6 +205,179 @@ def telemetry_analysis_enabled(cfg=settings) -> bool:
     )
 
 
+def _dispatch_idle_seconds() -> int:
+    # Use the rollout-wide maximum even on workers with no upstream configured.
+    from .services.mcp_dispatch_attempts import (
+        MAX_UPSTREAM_CALL_TIMEOUT_SECONDS,
+        MAX_UPSTREAM_CONNECT_TIMEOUT_SECONDS,
+        dispatch_reconciliation_idle_seconds,
+    )
+
+    return dispatch_reconciliation_idle_seconds(
+        connect_timeout_seconds=MAX_UPSTREAM_CONNECT_TIMEOUT_SECONDS,
+        call_timeout_seconds=MAX_UPSTREAM_CALL_TIMEOUT_SECONDS,
+    )
+
+
+async def _cleanup_pass(last_success_utc: dict[str, str | None]) -> None:
+    """Run maintenance serially. Each stage owns its service and error boundary."""
+
+    @contextmanager
+    def stage(name: str) -> Iterator[None]:
+        last_success_utc.setdefault(name, None)
+        try:
+            yield
+        except Exception as exc:
+            # Let cancellation propagate. Database exceptions may carry payloads.
+            logger.warning(
+                "cleanup_error",
+                stage=name,
+                error_type=type(exc).__name__,
+                last_success_utc=last_success_utc[name],
+            )
+        else:
+            last_success_utc[name] = utc_now().isoformat() + "Z"
+
+    # Frozen proof surfaces do not import or mutate demo-only state.
+    if settings.ENABLE_PROOF_SURFACES:
+        with stage("webauthn"):
+            from .services.webauthn_provider import get_webauthn_provider
+
+            webauthn = get_webauthn_provider()
+            result = webauthn.cleanup_expired()
+            if result["challenges_removed"] > 0 or result["verifications_removed"] > 0:
+                logger.info(
+                    "cleanup_completed",
+                    challenges_removed=result["challenges_removed"],
+                    verifications_removed=result["verifications_removed"],
+                )
+
+        with stage("awi_sessions"):
+            from .services.awi_session import get_awi_session_manager
+
+            session_mgr = get_awi_session_manager()
+            result = await session_mgr.cleanup_expired_async()
+            if result["sessions_removed"] > 0:
+                logger.info(
+                    "cleanup_completed",
+                    sessions_removed=result["sessions_removed"],
+                )
+
+        if settings.DATABASE_URL:
+            with stage("telemetry_retention"):
+                from .services.telemetry_pm import EventStore
+
+                removed = await EventStore(
+                    retention_hours=settings.TELEMETRY_RETENTION_HOURS
+                )._evict_expired()
+                if removed:
+                    logger.info(
+                        "cleanup_completed",
+                        telemetry_events_removed=removed,
+                    )
+
+    if settings.DATABASE_URL:
+        with stage("dispatch"):
+            from .services.mcp_dispatch_reconciliation import (
+                get_mcp_dispatch_reconciliation_service,
+            )
+
+            dispatch_result = await get_mcp_dispatch_reconciliation_service().reconcile(
+                idle_seconds=_dispatch_idle_seconds(),
+                terminal_idle_seconds=DISPATCH_TERMINAL_IDLE_SECONDS,
+            )
+            if dispatch_result.repaired:
+                logger.info(
+                    "cleanup_completed",
+                    dispatch_prepared_finalized=dispatch_result.prepared_finalized,
+                    dispatch_marked_uncertain=dispatch_result.dispatched_uncertain,
+                    dispatch_status_resolved=dispatch_result.status_resolved,
+                    dispatch_terminal_recovered=dispatch_result.terminal_recovered,
+                    dispatch_budget_released=dispatch_result.budget_released,
+                    dispatch_idempotency_recovered=(
+                        dispatch_result.idempotency_recovered
+                    ),
+                )
+            if dispatch_result.failed_attempt_ids:
+                logger.warning(
+                    "mcp_dispatch_reconciliation_failures",
+                    failed_count=len(dispatch_result.failed_attempt_ids),
+                )
+
+        with stage("dispatch_metrics"):
+            from .services.mcp_dispatch_attempts import (
+                get_mcp_dispatch_attempt_service,
+            )
+
+            dispatch_metrics = await get_mcp_dispatch_attempt_service().summarize(
+                idle_seconds=_dispatch_idle_seconds(),
+                terminal_idle_seconds=DISPATCH_TERMINAL_IDLE_SECONDS,
+            )
+            uncertainty_count = dispatch_metrics.unresolved_delivery_count
+            if uncertainty_count or dispatch_metrics.reconciliation_backlog:
+                logger.warning(
+                    "mcp_dispatch_operator_alert",
+                    delivery_uncertain=uncertainty_count,
+                    stale_active=dispatch_metrics.stale_active,
+                    releasable_budget=dispatch_metrics.releasable_budget,
+                    budget_only=dispatch_metrics.budget_only,
+                    active_idle_seconds=dispatch_metrics.active_idle_seconds,
+                    terminal_idle_seconds=dispatch_metrics.terminal_idle_seconds,
+                    unfinalized_terminal=dispatch_metrics.unfinalized_terminal,
+                    terminal_idempotency_incomplete=(
+                        dispatch_metrics.terminal_idempotency_incomplete
+                    ),
+                    reconciliation_backlog=dispatch_metrics.reconciliation_backlog,
+                )
+
+        with stage("permit_budgets"):
+            from .services.permits import get_permit_service
+
+            corrected = await get_permit_service().reconcile_budgets()
+            if corrected:
+                logger.info(
+                    "cleanup_completed",
+                    permit_budgets_reconciled=corrected,
+                )
+
+        with stage("idempotency"):
+            from .services.idempotency import get_idempotency_service
+
+            (
+                repaired,
+                needs_review,
+            ) = await get_idempotency_service().reconcile_stuck_records(
+                idle_seconds=300
+            )
+            if repaired or needs_review:
+                logger.info(
+                    "cleanup_completed",
+                    idempotency_records_repaired=repaired,
+                    idempotency_records_needing_review=needs_review,
+                )
+
+        with stage("refund_signing"):
+            from .services.refund_reconciliation import (
+                get_refund_reconciliation_service,
+            )
+
+            # Pending refunds recorded while this or another replica
+            # could not sign get their receipt from a replica that can.
+            (
+                refund_receipts_signed,
+                refund_receipts_unsigned,
+            ) = await get_refund_reconciliation_service().sign_unsigned_pending()
+            if refund_receipts_signed or refund_receipts_unsigned:
+                logger.info(
+                    "cleanup_completed",
+                    refund_receipts_signed=refund_receipts_signed,
+                    refund_receipts_still_unsigned=refund_receipts_unsigned,
+                )
+
+    if last_success_utc:
+        logger.info("cleanup_heartbeat", last_success_utc=last_success_utc.copy())
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     validate_trust_mode_guardrails(settings)
@@ -265,173 +448,19 @@ async def lifespan(app: FastAPI):
     cleanup_task: asyncio.Task | None = None
     startup_time = time.monotonic()
 
-    async def periodic_cleanup():
-        """Background task to cleanup expired entries from services."""
+    async def periodic_cleanup() -> None:
+        last_success_utc: dict[str, str | None] = {}
         while True:
             try:
-                await asyncio.sleep(300)  # Run every 5 minutes
-
-                # Frozen proof surfaces do not run background work when they are
-                # not mounted. This keeps production-like trust deployments from
-                # importing or mutating demo-only state behind a disabled flag.
-                if settings.ENABLE_PROOF_SURFACES:
-                    from .services.webauthn_provider import get_webauthn_provider
-
-                    webauthn = get_webauthn_provider()
-                    result = webauthn.cleanup_expired()
-                    if (
-                        result["challenges_removed"] > 0
-                        or result["verifications_removed"] > 0
-                    ):
-                        logger.info(
-                            "cleanup_completed",
-                            challenges_removed=result["challenges_removed"],
-                            verifications_removed=result["verifications_removed"],
-                        )
-
-                    from .services.awi_session import get_awi_session_manager
-
-                    session_mgr = get_awi_session_manager()
-                    result = await session_mgr.cleanup_expired_async()
-                    if result["sessions_removed"] > 0:
-                        logger.info(
-                            "cleanup_completed",
-                            sessions_removed=result["sessions_removed"],
-                        )
-
-                    # Telemetry retention sweep (per
-                    # TELEMETRY_RETENTION_HOURS). Ingests do a lazy eviction too;
-                    # this handles idle proof-surface systems.
-                    if settings.DATABASE_URL:
-                        from .services.telemetry_pm import EventStore
-
-                        removed = await EventStore(
-                            retention_hours=settings.TELEMETRY_RETENTION_HOURS
-                        )._evict_expired()
-                        if removed:
-                            logger.info(
-                                "cleanup_completed",
-                                telemetry_events_removed=removed,
-                            )
-
-                # Repair permit budget reservations orphaned by a crash between
-                # reserve and the receipt write (only touches idle permits).
-                if settings.DATABASE_URL:
-                    from .services.idempotency import get_idempotency_service
-                    from .services.refund_reconciliation import (
-                        get_refund_reconciliation_service,
-                    )
-                    from .services.mcp_dispatch_attempts import (
-                        MAX_UPSTREAM_CALL_TIMEOUT_SECONDS,
-                        MAX_UPSTREAM_CONNECT_TIMEOUT_SECONDS,
-                        dispatch_reconciliation_idle_seconds,
-                        get_mcp_dispatch_attempt_service,
-                    )
-                    from .services.mcp_dispatch_reconciliation import (
-                        get_mcp_dispatch_reconciliation_service,
-                    )
-                    from .services.permits import get_permit_service
-
-                    # Reconciliation uses the rollout-wide supported maximum,
-                    # not this worker's optional upstream settings. Dormant or
-                    # locally smaller timeout values cannot disable unrelated
-                    # permit/idempotency maintenance.
-                    dispatch_idle_seconds = dispatch_reconciliation_idle_seconds(
-                        connect_timeout_seconds=MAX_UPSTREAM_CONNECT_TIMEOUT_SECONDS,
-                        call_timeout_seconds=MAX_UPSTREAM_CALL_TIMEOUT_SECONDS,
-                    )
-                    dispatch_result = (
-                        await get_mcp_dispatch_reconciliation_service().reconcile(
-                            idle_seconds=dispatch_idle_seconds,
-                            terminal_idle_seconds=300,
-                        )
-                    )
-                    if dispatch_result.repaired:
-                        logger.info(
-                            "cleanup_completed",
-                            dispatch_prepared_finalized=(
-                                dispatch_result.prepared_finalized
-                            ),
-                            dispatch_marked_uncertain=(
-                                dispatch_result.dispatched_uncertain
-                            ),
-                            dispatch_status_resolved=dispatch_result.status_resolved,
-                            dispatch_terminal_recovered=(
-                                dispatch_result.terminal_recovered
-                            ),
-                            dispatch_idempotency_recovered=(
-                                dispatch_result.idempotency_recovered
-                            ),
-                        )
-                    if dispatch_result.failed_attempt_ids:
-                        logger.warning(
-                            "mcp_dispatch_reconciliation_failures",
-                            failed_count=len(dispatch_result.failed_attempt_ids),
-                        )
-
-                    dispatch_metrics = (
-                        await get_mcp_dispatch_attempt_service().summarize(
-                            idle_seconds=dispatch_idle_seconds,
-                            terminal_idle_seconds=300,
-                        )
-                    )
-                    uncertainty_count = dispatch_metrics.state_counts.get(
-                        "delivery_uncertain", 0
-                    )
-                    if uncertainty_count or dispatch_metrics.reconciliation_backlog:
-                        logger.warning(
-                            "mcp_dispatch_operator_alert",
-                            delivery_uncertain=uncertainty_count,
-                            stale_active=dispatch_metrics.stale_active,
-                            unfinalized_terminal=(
-                                dispatch_metrics.unfinalized_terminal
-                            ),
-                            terminal_idempotency_incomplete=(
-                                dispatch_metrics.terminal_idempotency_incomplete
-                            ),
-                            reconciliation_backlog=(
-                                dispatch_metrics.reconciliation_backlog
-                            ),
-                        )
-
-                    corrected = await get_permit_service().reconcile_budgets()
-                    if corrected:
-                        logger.info(
-                            "cleanup_completed",
-                            permit_budgets_reconciled=corrected,
-                        )
-
-                    (
-                        repaired,
-                        needs_review,
-                    ) = await get_idempotency_service().reconcile_stuck_records(
-                        idle_seconds=300
-                    )
-                    if repaired or needs_review:
-                        logger.info(
-                            "cleanup_completed",
-                            idempotency_records_repaired=repaired,
-                            idempotency_records_needing_review=needs_review,
-                        )
-
-                    # Pending refunds recorded while this or another replica
-                    # could not sign get their receipt from a replica that can.
-                    (
-                        refund_receipts_signed,
-                        refund_receipts_unsigned,
-                    ) = await get_refund_reconciliation_service().sign_unsigned_pending()
-                    if refund_receipts_signed or refund_receipts_unsigned:
-                        logger.info(
-                            "cleanup_completed",
-                            refund_receipts_signed=refund_receipts_signed,
-                            refund_receipts_still_unsigned=refund_receipts_unsigned,
-                        )
-
+                await asyncio.sleep(300)
+                await _cleanup_pass(last_success_utc)
             except asyncio.CancelledError:
                 logger.info("cleanup_task_stopped")
                 break
-            except Exception as e:
-                logger.warning("cleanup_error", error=str(e))
+            except Exception as exc:
+                logger.warning(
+                    "cleanup_error", stage="worker", error_type=type(exc).__name__
+                )
 
     cleanup_task = asyncio.create_task(periodic_cleanup())
     logger.info(
@@ -555,9 +584,11 @@ async def lifespan(app: FastAPI):
             interval_s=TELEMETRY_ANALYSIS_INTERVAL_SECONDS,
         )
 
-    logger.info("app_ready", version=settings.APP_VERSION)
+    from .services.pilot_runtime import pilot_workers
 
-    yield
+    async with pilot_workers(settings):
+        logger.info("app_ready", version=settings.APP_VERSION)
+        yield
 
     logger.info("app_shutdown", phase="starting")
     shutdown_start = time.monotonic()
@@ -565,6 +596,10 @@ async def lifespan(app: FastAPI):
     from .core import product_analytics
 
     await product_analytics.shutdown()
+
+    from .core import langfuse_tracing
+
+    await langfuse_tracing.shutdown()
 
     if cleanup_task:
         cleanup_task.cancel()
@@ -672,6 +707,7 @@ app = FastAPI(
 
 # Run inside the rate limiter so its accepted-credential holder is shared
 # with auth; this records at most one event after the routed call completes.
+app.add_middleware(RefusalAuditMiddleware)
 app.add_middleware(APIKeyUsageMiddleware)
 
 # Rate limiting (enforces documented 120 req/min per API key)
@@ -800,6 +836,7 @@ CORE_TRUST_ROUTERS = (
     quotes,
     receipts,
     evidence,
+    tool_diagnostics,
     preflight,
     mcp,
     mcp_standard,
@@ -893,6 +930,9 @@ for router_module in CORE_TRUST_ROUTERS:
         ),
     )
 app.include_router(api_keys.admin_router)
+app.include_router(outcomes.router, include_in_schema=settings.OUTCOMES_ENABLED)
+app.include_router(pilot.router, include_in_schema=pilot.enabled(settings))
+app.include_router(transparency.router, include_in_schema=settings.TRANSPARENCY_ENABLED)
 
 # Self-serve dev keys: the route is triple-gated at runtime (while its
 # ENABLE_DEV_KEY_SELF_PROVISION flag is off it does not match, so it answers

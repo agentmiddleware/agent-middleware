@@ -7,141 +7,76 @@
   const title = byId("home-key-title");
   const result = byId("home-key-result");
   const error = byId("home-key-error");
-  const errorMessage = byId("home-key-error-message");
   const key = byId("home-key-value");
   const wallet = byId("home-wallet-value");
   const budget = byId("home-key-budget");
   const retry = byId("home-key-retry");
+  const demo = byId("home-key-demo");
   const email = byId("home-key-email");
   const heroQuickstart = byId("home-hero-python");
-  const heroQuickstartTemplate = heroQuickstart.textContent;
   const copyHeroQuickstart = byId("home-hero-python-copy");
+  const setupTrigger = byId("home-setup-key");
   const triggerLabel = trigger.textContent;
+  let opener = trigger;
+
+  const copyStatus = byId("home-hero-copy-status");
+  const curl = byId("home-hero-curl");
+  const curlCopy = byId("home-hero-curl-copy");
+  curlCopy.addEventListener("click", () =>
+    copy(curl.textContent, "Commands copied.", curl, copyStatus));
+  curlCopy.hidden = false;
+
+  // The local previews cannot issue hosted keys. Keep the commands open here
+  // while the visitor gets credentials on the hosted page in another tab.
+  if (typeof demoClient !== "undefined" && demoClient.preview) {
+    for (const link of [byId("home-key-fallback"), byId("home-setup-key-curl")]) {
+      link.href = "https://www.agentmiddleware.dev/demo-key/";
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.textContent = "Get a demo key ↗";
+      link.setAttribute("aria-label", "Get a demo key on the live site (opens in a new tab)");
+    }
+    return;
+  }
+
+  if (typeof demoClient === "undefined" || typeof panel.showModal !== "function") return;
+  const { shellQuote } = demoClient;
   let pending = false;
   let issued = false;
-  let paused = false;
-
-  function shellQuote(value) {
-    return "'" + value.replace(/'/g, "'\"'\"'") + "'";
-  }
-
-  function fillQuickstart(template, data) {
-    return template
-      .replace("export AMW_API_KEY='YOUR_DEMO_KEY'", () =>
-        `export AMW_API_KEY=${shellQuote(data.api_key)}`)
-      .replace("export AMW_WALLET_ID='YOUR_WALLET_ID'", () =>
-        `export AMW_WALLET_ID=${shellQuote(data.wallet_id)}`);
-  }
-
-  function showPanel() {
-    panel.hidden = false;
-  }
-
-  function finishRequest() {
-    pending = false;
-    trigger.disabled = false;
-    trigger.textContent = triggerLabel;
-  }
-
-  function showFailure(isPaused) {
-    paused = isPaused;
-    title.textContent = isPaused ? "Demo keys are paused" : "Could not create a demo key";
-    const message = isPaused
-      ? "Demo keys are paused right now. Email us and we will send one."
-      : "We could not create a key right now. Try again in a minute.";
-    status.textContent = message;
-    errorMessage.textContent = message;
-    result.hidden = true;
-    error.hidden = false;
-    retry.hidden = isPaused;
-    email.hidden = !isPaused;
-    finishRequest();
-    if (panel.hidden) trigger.focus();
-    else (isPaused ? email : retry).focus();
-  }
-
-  function usableIssue(data) {
-    const credits = data && data.budget_credits;
-    return data &&
-      typeof data.api_key === "string" && data.api_key.length > 0 &&
-      data.api_key === data.api_key.trim() && !/[\x00-\x1f\x7f]/.test(data.api_key) &&
-      typeof data.wallet_id === "string" && data.wallet_id.length > 0 &&
-      data.wallet_id === data.wallet_id.trim() && !/[\x00-\x1f\x7f]/.test(data.wallet_id) &&
-      ((typeof credits === "number" && Number.isFinite(credits) && credits >= 0) ||
-        (typeof credits === "string" && /^\d+(?:\.\d+)?$/.test(credits)));
-  }
-
-  function showSuccess(data) {
-    issued = true;
-    key.value = data.api_key;
-    wallet.value = data.wallet_id;
-    key.type = "password";
-    wallet.type = "password";
-    budget.textContent = String(data.budget_credits);
-    heroQuickstart.textContent = fillQuickstart(heroQuickstartTemplate, data);
-    copyHeroQuickstart.disabled = false;
-    title.textContent = "Your demo key is ready";
-    status.textContent = "Your demo key is ready";
-    result.hidden = false;
-    error.hidden = true;
-    finishRequest();
-    if (panel.hidden) trigger.focus();
-    else panel.focus();
-  }
 
   async function requestKey() {
-    if (pending) return;
-    showPanel();
-    if (issued || paused) {
-      panel.focus();
-      return;
-    }
+    if (!panel.open) panel.showModal();
+    // A user can close and reopen while waiting. Do not issue a second key.
+    if (pending || issued || retry.disabled) return;
     pending = true;
-    trigger.disabled = true;
     trigger.textContent = "Getting your key";
     title.textContent = "Getting your key";
     status.textContent = "Getting your key";
     result.hidden = true;
     error.hidden = true;
+    close.focus();
 
-    const attribution = typeof captureAttribution === "function" ? captureAttribution() : {};
-    if (typeof persistAttribution === "function") persistAttribution(attribution);
-    const referrer = attribution.referrer ||
-      (typeof pageReferrer === "function" ? pageReferrer() : "");
-    if (referrer) attribution.referrer = referrer;
-    const request = { method: "POST", credentials: "omit" };
-    if (Object.keys(attribution).length > 0) {
-      request.headers = { "Content-Type": "application/json" };
-      request.body = JSON.stringify(attribution);
+    const outcome = await demoClient.issue();
+    pending = false;
+    trigger.textContent = triggerLabel;
+    if (!outcome.data) {
+      title.textContent = outcome.code === 429 ? "Demo key limit reached" : "Could not create a demo key";
+      error.hidden = false;
+      email.hidden = outcome.code !== 403 && outcome.code !== 404;
+      demoClient.showFailure(outcome, status, retry);
+      if (panel.open) (retry.disabled ? demo : retry).focus();
+      return;
     }
 
-    let response;
-    try {
-      response = await fetch("https://api.agentmiddleware.dev/v1/demo/keys", request);
-    } catch {
-      showFailure(false);
-      return;
-    }
-    if (response.status === 404 || response.status === 429 || response.status === 403) {
-      showFailure(true);
-      return;
-    }
-    if (response.status !== 201) {
-      showFailure(false);
-      return;
-    }
-    let data;
-    try {
-      data = await response.json();
-    } catch {
-      showFailure(false);
-      return;
-    }
-    if (!usableIssue(data)) {
-      showFailure(false);
-      return;
-    }
-    showSuccess(data);
+    issued = true;
+    trigger.textContent = setupTrigger.textContent = "View demo key";
+    key.value = outcome.data.api_key;
+    wallet.value = outcome.data.wallet_id;
+    budget.textContent = String(outcome.data.budget_credits);
+    copyHeroQuickstart.disabled = false;
+    title.textContent = "Your demo key is ready";
+    status.textContent = "Your demo key is ready";
+    result.hidden = false;
   }
 
   async function copy(value, notice, fallback, target = status, unavailable = "Copy was unavailable. Select the text and copy it manually.") {
@@ -149,48 +84,78 @@
       await navigator.clipboard.writeText(value);
       target.textContent = notice;
     } catch {
-      fallback.focus();
+      fallback.focus({ preventScroll: true });
       if (typeof fallback.select === "function") fallback.select();
       target.textContent = unavailable;
     }
+    target.scrollIntoView?.({ block: "nearest" });
   }
 
-  function toggleReveal(input, button, label) {
-    const revealed = input.type === "password";
+  function setRevealed(input, button, label, revealed) {
     input.type = revealed ? "text" : "password";
     button.textContent = revealed ? "Hide" : "Reveal";
     button.setAttribute("aria-label", `${revealed ? "Hide" : "Reveal"} ${label}`);
     button.setAttribute("aria-pressed", String(revealed));
   }
 
-  trigger.hidden = false;
-  trigger.addEventListener("click", requestKey);
+  const revealKey = byId("home-key-reveal");
+  const revealWallet = byId("home-wallet-reveal");
+  function closePanel() {
+    setRevealed(key, revealKey, "key", false);
+    setRevealed(wallet, revealWallet, "wallet", false);
+    panel.close();
+    opener.focus();
+  }
+
+  for (const button of [trigger, setupTrigger]) {
+    button.addEventListener("click", () => {
+      opener = button;
+      return requestKey();
+    });
+  }
   retry.addEventListener("click", requestKey);
-  close.addEventListener("click", () => {
-    panel.hidden = true;
-    trigger.focus();
+  close.addEventListener("click", closePanel);
+  demo.addEventListener("click", closePanel);
+  byId("home-key-next").addEventListener("click", closePanel);
+  panel.addEventListener("cancel", (event) => {
+    event.preventDefault();
+    closePanel();
   });
-  byId("home-key-reveal").addEventListener("click", (event) =>
-    toggleReveal(key, event.currentTarget, "key"));
-  byId("home-wallet-reveal").addEventListener("click", (event) =>
-    toggleReveal(wallet, event.currentTarget, "wallet"));
+  // showModal makes the background inert. Wrap at the visible controls so
+  // Tab also stays in the drawer when only the close button is available.
+  panel.addEventListener("keydown", (event) => {
+    if (event.key !== "Tab") return;
+    const controls = [...panel.querySelectorAll("button, input, a[href]")]
+      .filter((control) => !control.disabled && !control.closest("[hidden]"));
+    const first = controls[0];
+    const last = controls[controls.length - 1];
+    if (event.target === (event.shiftKey ? first : last)) {
+      event.preventDefault();
+      (event.shiftKey ? last : first).focus();
+    }
+  });
+  revealKey.addEventListener("click", () =>
+    setRevealed(key, revealKey, "key", key.type === "password"));
+  revealWallet.addEventListener("click", () =>
+    setRevealed(wallet, revealWallet, "wallet", wallet.type === "password"));
   byId("home-key-copy").addEventListener("click", () =>
-    copy(key.value, "Key copied.", key));
+    copy(key.value, "Key copied.", key, status, "Copy was unavailable. Reveal the key and copy it manually."));
   byId("home-wallet-copy").addEventListener("click", () =>
-    copy(wallet.value, "Wallet copied.", wallet));
+    copy(wallet.value, "Wallet copied.", wallet, status, "Copy was unavailable. Reveal the wallet ID and copy it manually."));
   byId("home-key-copy-both").addEventListener("click", () =>
     copy(`export AMW_API_KEY=${shellQuote(key.value)}\nexport AMW_WALLET_ID=${shellQuote(wallet.value)}`,
       "Key and wallet commands copied.", key, status,
       "Copy was unavailable. Copy Key and Wallet separately."));
-  for (const [buttonId, codeId] of [
-    ["home-hero-python-copy", "home-hero-python"],
-    ["home-hero-curl-copy", "home-hero-curl"],
-  ]) {
-    const button = byId(buttonId);
-    const code = byId(codeId);
-    if (button && code) {
-      button.addEventListener("click", () =>
-        copy(code.textContent, "Commands copied.", code, byId("home-hero-copy-status")));
-    }
-  }
+  copyHeroQuickstart.addEventListener("click", () =>
+    copy(demoClient.fillCommands(heroQuickstart.textContent, key.value, wallet.value),
+      "Commands copied.", heroQuickstart, copyStatus,
+      "Copy was unavailable. Copy the commands manually and replace the placeholders with your key and wallet ID."));
+
+  // Keep the terminal path usable until the client and all handlers are ready.
+  byId("home-key-fallback").hidden = true;
+  trigger.hidden = false;
+  byId("home-setup-key-curl").hidden = true;
+  setupTrigger.hidden = false;
+  copyHeroQuickstart.hidden = false;
+  byId("home-copy-help").hidden = false;
 })();

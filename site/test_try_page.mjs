@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { checkIssuance } from "./demo-key-test-cases.mjs";
 import { createContext, runInContext } from "node:vm";
 
 const script = readFileSync(new URL("./try/try.js", import.meta.url), "utf8");
+const clientScript = readFileSync(new URL("./demo-client.js", import.meta.url), "utf8");
 const captureScript = readFileSync(new URL("./utm-capture.js", import.meta.url), "utf8");
 const html = readFileSync(new URL("./try/index.html", import.meta.url), "utf8");
 const DEMO_KEY_URL = "https://api.agentmiddleware.dev/v1/demo/keys";
@@ -11,6 +13,8 @@ const SIGNUP_URL = "https://cqtlzicxmaklslvxderm.supabase.co/functions/v1/amw-te
 
 function makePage(fetchResponse, options = {}) {
   const ids = [
+    "try-key-fallback",
+    "try-key-panel",
     "get-try-key",
     "try-key-status",
     "try-key-result",
@@ -18,27 +22,36 @@ function makePage(fetchResponse, options = {}) {
     "try-wallet-id",
     "try-email",
     "try-email-error",
+    "reveal-try-key",
+    "reveal-try-wallet",
     "copy-try-key",
     "copy-try-wallet",
   ];
   const elements = new Map(ids.map((id) => [id, {
     disabled: false,
     hidden: id === "try-key-result" || id === "try-email-error",
+    type: id === "try-api-key" || id === "try-wallet-id" ? "password" : "",
     textContent: "",
     value: "",
     listeners: {},
     addEventListener(event, listener) { this.listeners[event] = listener; },
-    focus() {},
-    select() {},
+    setAttribute(name, value) { this[name] = value; },
+    focus() { this.focused = true; },
+    select() { this.selected = true; },
     set innerHTML(_) { throw new Error("API data must not be inserted as HTML"); },
   }]));
   const requests = [];
   const copies = [];
+  const visibility = [];
   const session = new Map(Object.entries(options.session || {}));
   const forbidden = () => { throw new Error("key must not be persisted, logged, or sent to analytics"); };
   const context = createContext({
+    AbortController, setTimeout, clearTimeout,
     document: {
       referrer: options.referrer || "",
+      addEventListener(name, listener) {
+        if (name === "visibilitychange") visibility.push(listener);
+      },
       getElementById(id) { return elements.get(id); },
       set cookie(_) { forbidden(); },
     },
@@ -50,14 +63,17 @@ function makePage(fetchResponse, options = {}) {
     URL,
     async fetch(url, request) {
       requests.push([url, request]);
-      if (url === DEMO_KEY_URL) return fetchResponse();
+      if (url === DEMO_KEY_URL) return fetchResponse(request);
       if (url === SIGNUP_URL) {
         return options.signupResponse ? options.signupResponse() : { status: 201 };
       }
       throw new Error(`unexpected fetch URL: ${url}`);
     },
     navigator: {
-      clipboard: { async writeText(value) { copies.push(value); } },
+      clipboard: { async writeText(value) {
+        if (options.copyFails) throw new Error("clipboard blocked");
+        copies.push(value);
+      } },
       sendBeacon: forbidden,
     },
     localStorage: { setItem: forbidden, getItem: forbidden },
@@ -74,12 +90,17 @@ function makePage(fetchResponse, options = {}) {
   if (options.loadCapture !== false) {
     runInContext(captureScript, context, { filename: "utm-capture.js" });
   }
+  runInContext(clientScript, context, { filename: "demo-client.js" });
   runInContext(script, context, { filename: "try.js" });
   return {
     elements,
     requests,
     copies,
     session,
+    hide() {
+      context.document.hidden = true;
+      for (const listener of visibility) listener();
+    },
     async click(id) {
       const element = elements.get(id);
       assert.equal(typeof element?.listeners.click, "function", `${id} has a click handler`);
@@ -168,6 +189,10 @@ function pageTokens(markup) {
   return { tags, visibleMainText };
 }
 
+checkIssuance(makePage, {
+  trigger: "get-try-key", status: "try-key-status", result: "try-key-result",
+});
+
 test("one demo POST shows key and wallet once, copies both, and sends one credential free signup", async () => {
   const key = "demo_<img src=x onerror=alert(1)>";
   const wallet = "wallet_<script>bad()</script>";
@@ -179,7 +204,7 @@ test("one demo POST shows key and wallet once, copies both, and sends one creden
   assert.equal(url, DEMO_KEY_URL);
   assert.equal(request.method, "POST");
   assert.equal(request.credentials, "omit");
-  assert.deepEqual(Object.keys(request).sort(), ["credentials", "method"]);
+  assert.deepEqual(Object.keys(request).sort(), ["credentials", "method", "signal"]);
   assert.equal(page.elements.get("get-try-key").disabled, true);
   assert.equal(page.elements.get("try-key-result").hidden, false);
   assert.equal(shownValue(page.elements.get("try-api-key")), key);
@@ -200,6 +225,43 @@ test("one demo POST shows key and wallet once, copies both, and sends one creden
   assert.equal(page.requests.length, 2);
   assert.equal(signupRequests(page).length, 1);
   assert.equal(page.session.size, 0);
+});
+
+test("test credentials can be revealed separately and are hidden on copy and tab switch", async () => {
+  const page = makePage(async () => issued());
+  await page.click("get-try-key");
+  assert.match(html, /id="try-api-key" type="password" readonly/);
+  assert.match(html, /id="try-wallet-id" type="password" readonly/);
+  const key = page.elements.get("try-api-key");
+  const wallet = page.elements.get("try-wallet-id");
+  await page.click("reveal-try-key");
+  assert.equal(key.type, "text");
+  assert.equal(wallet.type, "password");
+  await page.click("copy-try-key");
+  assert.equal(key.type, "password");
+  await page.click("reveal-try-wallet");
+  assert.equal(wallet.type, "text");
+  await page.click("reveal-try-key");
+  page.hide();
+  assert.equal(key.type, "password");
+  assert.equal(wallet.type, "password");
+  assert.equal(page.elements.get("reveal-try-wallet")["aria-label"], "Reveal wallet ID");
+  assert.deepEqual(page.copies, ["test_key"]);
+  assert.equal(page.requests.length, 2);
+});
+
+test("blocked clipboard requires explicit reveal before selecting a credential", async () => {
+  const page = makePage(async () => issued(), { copyFails: true });
+  await page.click("get-try-key");
+  const wallet = page.elements.get("try-wallet-id");
+  await page.click("copy-try-wallet");
+  assert.equal(wallet.type, "password");
+  assert.equal(page.elements.get("reveal-try-wallet").focused, true);
+  await page.click("reveal-try-wallet");
+  await page.click("copy-try-wallet");
+  assert.equal(wallet.selected, true);
+  assert.equal(wallet.focused, true);
+  assert.deepEqual(page.copies, []);
 });
 
 test("stored UTM is overridden by URL values and first external referrer is retained", async () => {
@@ -267,7 +329,7 @@ test("invalid optional email is omitted while wallet signup and key display cont
   }
 });
 
-test("signup failure is silent and leaves the issued key visible", async () => {
+test("signup failure is silent and leaves the issued key available", async () => {
   const page = makePage(async () => issued("secret_key", "wallet_failure"), {
     signupResponse: async () => { throw new Error("signup unavailable"); },
   });
@@ -348,8 +410,8 @@ test("failed requests leave the key hidden and allow retry", async () => {
 test("page uses external assets and visible copy contains no dashes", () => {
   const { tags, visibleMainText } = pageTokens(html);
   const openingTags = tags.filter((tag) => !tag.closing);
-  assert.ok(openingTags.some((tag) => tag.name === "script" && tag.raw.includes('src="/utm-capture.js?v=')));
-  assert.ok(openingTags.some((tag) => tag.name === "script" && tag.raw.includes('src="/try/try.js?v=')));
+  assert.ok(openingTags.some((tag) => tag.name === "script" && tag.raw.includes('src="/utm-capture.js')));
+  assert.ok(openingTags.some((tag) => tag.name === "script" && tag.raw.includes('src="/try/try.js')));
   assert.ok(html.indexOf("/utm-capture.js") < html.indexOf("/try/try.js"));
   assert.ok(openingTags.some((tag) => tag.name === "link" && tag.raw.includes('href="/try/try.css?v=')));
   for (const tag of openingTags) {

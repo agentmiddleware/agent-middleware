@@ -22,7 +22,7 @@ Practical examples for building autonomous agents with the Agent Middleware (AMW
 - [Billing & Payments](#billing--payments)
 - [Agent-to-Agent Communication](#agent-to-agent-communication)
 - [AI-Powered Decision Making](#ai-powered-decision-making)
-- [Self-Healing Agents](#self-healing-agents)
+- [Self-Healing Diagnostics](#self-healing-diagnostics)
 - [Telemetry & Monitoring](#telemetry--monitoring)
 - [MCP Tool Integration](#mcp-tool-integration)
 - [AWI Session Management](#awi-session-management)

@@ -117,7 +117,31 @@ class FakeTrustPlane:
             return httpx.Response(
                 200, json={**rpc, "error": {"code": -32602, "message": "bad text"}}
             )
+        if len(text) > MAX_NOTE_CHARS and self.fault not in (
+            "oversized-charged",
+            "oversized-refused-by-tool",
+        ):
+            # The gateway checks the arguments against the tool's inputSchema
+            # and refuses before any debit: no receipt at all.
+            return httpx.Response(
+                200,
+                json={
+                    **rpc,
+                    "error": {
+                        "code": -32602,
+                        "message": "Invalid params",
+                        "data": {
+                            "error": "invalid_arguments",
+                            "reason_code": "invalid_arguments",
+                            "violations": [
+                                {"path": "arguments.text", "keyword": "maxLength"}
+                            ],
+                        },
+                    },
+                },
+            )
         if len(text) > MAX_NOTE_CHARS:
+            # An older gateway: the tool itself refuses the note.
             charged = NOTE_COST if self.fault == "oversized-charged" else Decimal(0)
             permit["spent"] += charged
             return httpx.Response(
@@ -210,6 +234,20 @@ def test_healthy_server_passes_all_verdict_sub_tests_together(
 ) -> None:
     assert _run_stress(monkeypatch, keep=VERDICT_SUB_TESTS) == 0
     assert "ALL STRESS TESTS PASSED" in capsys.readouterr().out
+
+
+def test_a_tool_side_refusal_with_a_zero_credit_receipt_still_passes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A gateway without the argument check answers with an uncharged receipt."""
+    assert (
+        _run_stress(
+            monkeypatch,
+            keep=("test_unicode_payload",),
+            fault="oversized-refused-by-tool",
+        )
+        == 0
+    )
 
 
 @pytest.mark.parametrize(

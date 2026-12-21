@@ -37,6 +37,7 @@ test("homepage high contrast palette has readable text, accents, and boundaries"
   assert.ok(contrast(color("--home-text"), background) >= 7);
   assert.ok(contrast(color("--home-muted"), panel) >= 7);
   assert.ok(contrast(color("--home-primary-text"), color("--home-blue")) >= 7);
+  assert.ok(contrast(color("--on-orange"), color("--orange")) >= 7);
   assert.ok(contrast(color("--home-error"), background) >= 4.5);
 
   assert.equal(home["--home-line"], "var(--line-strong)");
@@ -54,23 +55,32 @@ test("homepage surfaces and controls use the contrast aware palette", () => {
     ["body.site-light .site-nav", "background", "var(--home-bg)"],
     ["body.site-light .site-nav", "border-bottom", "1px solid var(--home-line)"],
     ["body.site-light .nav-links a", "color", "var(--home-muted)"],
-    ["body.site-light .nav-links .nav-agent", "border", "1px solid var(--home-line)"],
-    ["body.home-light .hero-v2-action-primary,\nbody.home-light #main .hero-v2-action-primary", "color", "var(--home-primary-text)"],
-    ["body.home-light .hero-v2-code", "background", "var(--home-soft)"],
+    ["body.site-light .nav-links .nav-agent[aria-current=\"page\"]", "border", "1px solid var(--home-line)"],
+    ["body.home-light .hero-v2-action-primary,\nbody.home-light #main .hero-v2-action-primary", "color", "var(--on-orange)"],
+    ["body.home-light .hero-v2-code", "background", "var(--home-bg)"],
     ["body.home-light .hero-v2-command-row button", "border", "1px solid var(--home-line)"],
     ["body.home-light .hero-v2-step", "background", "var(--home-bg)"],
     ["body.home-light .hero-v2-intro > p", "color", "var(--home-muted)"],
-    ["body.home-light .hero-v2-intro > .hero-v2-boundary", "font-size", "0.875rem"],
+    [".retry-cases details", "border-top", "1px solid var(--home-line)"],
     ["body.home-light .home-key-drawer", "background", "var(--home-bg)"],
     ["body.home-light .home-key-field-row", "border", "1px solid var(--home-control-line)"],
     ["body.home-light .home-key-field-row button + button", "border-left", "1px solid var(--home-control-line)"],
     ["body.home-light .home-key-field-row button", "color", "var(--home-muted)"],
-    ["body.home-light .home-v2-glossary", "background", "var(--home-soft)"],
+    [".home-setup", "background", "var(--home-soft)"],
+    [".footer-arcade-note", "color", "var(--home-muted)"],
   ]) {
     assert.equal(rule(selector)[property], value, `${selector} ${property}`);
   }
   assert.equal(rule('html[data-a11y-contrast="high"] body.home-light .home-key-drawer')["border-left"], "1px solid var(--home-line)");
   assert.equal(rule('html[data-a11y-contrast="high"] body.home-light .home-key-field-row button')["border-left"], "1px solid var(--home-control-line)");
+});
+
+test("only the concept study loads the particle renderer", () => {
+  const home = readFileSync(new URL("./index.html", import.meta.url), "utf8");
+  const concept = readFileSync(new URL("./concept/index.html", import.meta.url), "utf8");
+  assert.doesNotMatch(home, /wave\.js|wave-canvas|wave-fallback|data-wave=/);
+  assert.match(concept, /src="\/wave\.js/);
+  assert.match(concept, /<canvas[^>]*id="wave-canvas"/);
 });
 
 test("site light text, controls, and status colors meet AA on light surfaces", () => {
@@ -81,6 +91,8 @@ test("site light text, controls, and status colors meet AA on light surfaces", (
   assert.ok(contrast(color("--home-text"), background) >= 7);
   assert.ok(contrast(color("--home-muted"), background) >= 4.5);
   assert.ok(contrast(color("--home-muted"), panel) >= 4.5);
+  assert.ok(contrast(color("--on-orange"), color("--orange")) >= 4.5);
+  assert.ok(contrast(color("--on-orange"), color("--orange-hover")) >= 4.5);
   assert.ok(contrast(color("--home-blue"), background) >= 4.5);
   assert.ok(contrast(color("--home-primary-text"), color("--home-blue")) >= 4.5);
   assert.ok(contrast(color("--home-blue-hover"), background) >= 4.5);

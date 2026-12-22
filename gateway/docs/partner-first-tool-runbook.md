@@ -122,6 +122,10 @@ exactly-once side effects.
 
 ### Keep the demo alongside the primary tool
 
+First choose a coherent [demo configuration mode](deployment-configuration.md#demo-echo-configuration).
+For an advertised demo with a non-echo primary, validate the separate binding in
+staging. Disabling dedicated registration alone does not disable the public demo.
+
 Leave the primary `MCP_UPSTREAM_*` settings intact. For a separate echo
 service, use the following settings on a staging gateway first.
 

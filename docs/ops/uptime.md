@@ -123,6 +123,41 @@ Slow failures retain their specific reason in the log. DNS resolution and
 slow transfers can exceed the socket timeout. The service caps the entire
 run at 180 seconds.
 
+### Roll out the demo echo health contract
+
+The VM runs an independently installed copy of `scripts/ops/uptime_probe.py`.
+Merging gateway changes does not update that copy. An older probe requires
+every present `demo_echo` to report `registered`, so it rejects the new valid
+disabled state.
+
+1. Select the reviewed gateway and monitoring release. Confirm the updated
+   probe accepts legacy responses before changing the gateway schema.
+2. Run the offline probe tests and shared contract tests from that checkout.
+   The shared test also needs `jq` and `.github/workflows/uptime-api.yml`.
+
+   ```sh
+   python3 -m unittest discover -s scripts/ops -v
+   ```
+
+3. With monitoring-host approval, [install the updated probe](#test-and-install)
+   before deploying the gateway. Keep the previous files for rollback.
+   Do not discard the journal, heartbeat, or observer history.
+4. On an approved probe host, check the updated probe against the current
+   gateway. Record genuine failures rather than requiring an existing broken
+   demo to appear healthy. Manual checks do not establish scheduled coverage.
+5. After staging and separate production approval, apply the chosen
+   [demo configuration mode](../../gateway/docs/deployment-configuration.md#demo-echo-configuration)
+   and deploy the approved gateway release. Confirm the expected SHA on each
+   worker. Require registered enabled capabilities and `not_configured`
+   disabled capabilities, alongside the normal primary and readiness checks.
+6. Verify scheduled probe samples and heartbeat coverage before declaring
+   monitoring healthy. Registration checks do not prove that an invocation
+   succeeds; retain the separate staging invocation and replay evidence.
+
+If the gateway is rolled back, keep the updated probe while verifying its
+legacy-response compatibility. Do not restore the old probe first while a
+gateway still serves the split schema.
+
 ### Optional site checks
 
 Run `python3 -I scripts/ops/uptime_probe.py --site` from an approved probe

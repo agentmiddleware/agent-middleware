@@ -2,6 +2,88 @@
 
 This document covers configuration for production and production-like deployments of the Agent Middleware gateway, including reverse proxy integration and database migration settings.
 
+## Demo echo configuration
+
+Choose whether the deployment serves the public demo before changing its flags.
+Keep the primary `MCP_UPSTREAM_*` binding unchanged. A healthy primary does not
+prove that the demo can serve echo.
+
+Production configuration edits, service restarts, deployments, and monitoring
+host changes require separate approval. This procedure does not authorize them.
+Use approved staging resources before any production rollout.
+
+### Restore an advertised demo
+
+Use this mode when the demo should remain available alongside a non-echo
+primary tool.
+
+1. Confirm the project, service, environment, and running commit. Read only the
+   relevant nonsecret settings. Do not dump environment variables or log tokens.
+2. Keep `MCP_UPSTREAM_ENABLED=true` and preserve the existing primary URL,
+   public tool ID, remote tool name, and credential.
+3. Set `ENABLE_DEMO_TENANT=true` and `DEMO_ALLOWED_TOOLS=partner.echo` in the
+   approved staging configuration.
+4. Configure `MCP_DEMO_ECHO_URL` for a separate HTTPS Streamable HTTP endpoint.
+   Store its dedicated credential in the host secret store through
+   `MCP_DEMO_ECHO_BEARER_TOKEN`. Both the origin and credential must differ
+   from the primary binding. A different path on the same origin is not enough.
+5. Set a positive `MCP_DEMO_ECHO_CREDITS_PER_CALL` within
+   `DEMO_WALLET_CREDITS`, `DEMO_AUTO_PERMIT_MAX_CREDITS`,
+   `DEMO_MAX_PERMIT_CREDITS`, and `DEMO_WALLET_DAILY_LIMIT` where configured.
+   Check actual wallet funding and the client's requested permit separately.
+   A blank endpoint, missing dedicated credential, or zero price blocks
+   activation. Obtain approval for the selected echo service and its per-call
+   price rather than guessing either value. Keep dedicated echo disabled until
+   the application accepts the complete binding.
+6. After validating those inputs, set `MCP_DEMO_ECHO_ENABLED=true` and restart
+   the approved staging worker. The flag defaults to false. Setting only the
+   demo-tenant flag does not start dedicated echo discovery.
+7. Verify the release SHA on every worker and require `production_like: true`.
+   Require the expected primary ID and count. On the split health schema,
+   require both `demo_echo` and `demo_availability` to report `enabled: true`
+   and `status: registered`. Legacy releases expose only `demo_echo.status`,
+   which must be `registered`. An overall `healthy` or `ready` verdict alone
+   is insufficient.
+8. Complete the [staging preflight and governed echo and replay checks](partner-first-tool-runbook.md#keep-the-demo-alongside-the-primary-tool).
+   Registration is not a live connectivity guarantee. Record the tested SHA,
+   actual results, and any skipped checks before requesting production approval.
+
+Upgrade independently installed probes before the gateway health-schema change.
+Follow the [probe-first rollout order](../../docs/ops/uptime.md#roll-out-the-demo-echo-health-contract).
+After staging succeeds, obtain approval for the exact production configuration
+and release. Then repeat the worker identity, registration, readiness, and
+monitoring checks on the approved production target.
+
+Do not repoint the primary tool to echo, reuse its bearer secret, raise budgets
+without approval, or relax the monitor to hide an unavailable demo.
+
+### Intentionally disable the public demo
+
+Use this mode only when the product owner intends the demo to be unavailable.
+Set `ENABLE_DEMO_TENANT=false` and `MCP_DEMO_ECHO_ENABLED=false` together in
+the approved target configuration before its controlled restart. Preserve the
+primary binding. Remove or disable public demo entry points as part of the
+approved product change; do not assume a flag removes static marketing links.
+
+On the split schema, both demo entries must report `enabled: false` and
+`status: not_configured`. Legacy health omits `demo_echo` when neither demo
+condition is enabled. Verify that new demo-key issuance is unavailable and the
+primary remains usable. Keep existing receipts, request keys, and operation
+records. This procedure does not revoke credentials or delete data.
+
+### Diagnose an advertised but unregistered echo
+
+`ENABLE_DEMO_TENANT=true` with `partner.echo` in `DEMO_ALLOWED_TOOLS` advertises
+the demo even when `MCP_DEMO_ECHO_ENABLED=false`. If the primary is not an echo
+binding, normal startup supplies no production-valid echo registration.
+Production-like workers reject local echo fallback.
+
+Dedicated registration is skipped in this state, not attempted and timed out.
+The dependency endpoint can return HTTP 200 and overall `healthy` while its
+demo registration remains unavailable. The uptime assertion then fails.
+Deploying the split health-reporting code does not create a missing binding.
+Choose one of the two modes above rather than disabling the assertion.
+
 ## Reverse Proxy and Client IP
 
 The gateway uses the client IP address for per-client rate limiting (`gateway/app/core/rate_limiter.py`, the `_client_id` function). Behind a reverse proxy, load balancer, or Kubernetes ingress, every client shares the proxy's address unless you configure the gateway to read the real client IP from forwarding headers.

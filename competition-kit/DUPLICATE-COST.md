@@ -60,43 +60,17 @@ These run locally with stubs. No money moves and no provider is called.
 
 This kit does not quote results from these runs. Run them and read the output.
 
-## Demo: Stripe test mode refund (T-03)
+## Stripe test mode refund example
 
-Built as [permit_stripe_refund_retry.py](../examples/permit_stripe_refund_retry.py),
-with tests in `examples/tests/test_permit_stripe_refund_retry.py`.
+[The example](../examples/permit_stripe_refund_retry.py) runs a local gateway
+and uses Stripe test mode for a USD 1.00 refund. It requires a Stripe test
+credential supplied through the environment and rejects live credentials.
+The gateway forwards the request key in MCP metadata to the example's local
+refund wrapper, which forwards it to Stripe under a prefixed idempotency key.
 
-Test mode only. No real money. No live Stripe keys.
-
-Flow:
-
-1. Issue a permit scoped to one refund tool with a credit budget.
-2. The agent calls the tool, which calls Stripe `refunds.create` in test mode
-   for $1.00, forwarding the request key as the Stripe `Idempotency-Key`.
-3. The agent retries with the same key.
-4. Proven in the run: the same `receipt_id` on both calls, one gateway debit,
-   and the second dispatch never reaches Stripe (Stripe lists exactly one
-   refund for the payment).
-
-The $1.00 is a Stripe test mode amount. The gateway debit is in credits, which
-are internal metering units, not money. They are separate units.
-
-An optional outcome proof mode (`AMW_STRIPE_OUTCOME_PROOF=drop`) discards the
-provider's reply after the refund executes and verifies that AMW returns an
-independent signed outcome without changing the original receipt.
-
-### Results
-
-This kit does not quote results from this demo. Run it yourself with a
-Stripe test key and read the output.
-
-### Verification
-
-Offline receipt verification as in [DEMO-SCRIPT.md](DEMO-SCRIPT.md), step 5,
-plus the Stripe test mode dashboard showing one refund for the key.
-
-### Key handling for T-03
-
-- The Stripe test mode secret comes from the `STRIPE_SECRET_KEY` environment
-  variable only. The example refuses to run unless it is a test key
-  (`sk_test_`, `rk_test_`, or `rkcs_test_`). It must never appear in this
-  repository, the kit, or a recording.
+With the same request key, the example checks for the original receipt, one
+gateway debit in credits, one call to the refund tool's Stripe API, and one
+new refund in Stripe test mode. Optional outcome-proof modes check provider
+readback, including when the tool's reply is dropped after the refund.
+These are the example's assertions, not results from a reported run. The
+kit does not claim production payment or settlement behavior.

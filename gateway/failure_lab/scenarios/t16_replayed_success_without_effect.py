@@ -31,6 +31,7 @@ class ReplayedSuccessWithoutEffect(SuccessWithoutEffect):
     """
 
     test_id = "T16"
+    tier = "fast"
     title = "Replayed success without an effect"
     claim = (
         "Replaying a stored success does not establish that the original "
@@ -47,8 +48,9 @@ class ReplayedSuccessWithoutEffect(SuccessWithoutEffect):
         "The stored answer without an effect is injected inside the simulated "
         "tool's own idempotency store. It models a store and a system of record "
         "that disagree, not each way that can happen.",
-        "OBSERVED records a measurement. No layer here is documented to check "
-        "a replayed answer against the system of record.",
+        "OBSERVED records a measurement. No layer enabled in the lab "
+        "configurations is documented to check a replayed answer against the "
+        "system of record.",
     )
 
     fault_mode = FaultMode.STORED_SUCCESS_WITHOUT_EFFECT

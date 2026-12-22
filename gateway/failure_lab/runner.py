@@ -590,6 +590,7 @@ def _reproduction_command(
     tier: str | None,
     seed: int,
     source: TrafficSource,
+    readback: bool = False,
 ) -> str:
     parts = ["python -m failure_lab run"]
     if tier:
@@ -598,6 +599,8 @@ def _reproduction_command(
         parts.append(f"--test {test_id}")
     parts.append(f"--seed {seed}")
     parts.append(f"--source {source.value}")
+    if readback:
+        parts.append("--readback")
     return " ".join(parts)
 
 
@@ -668,7 +671,11 @@ async def run_lab(
     )
     selected_ids = [scenario.test_id for scenario in scenarios]
     command = reproduction_command or _reproduction_command(
-        test_ids=selected_ids, tier=tier, seed=seed, source=source
+        test_ids=selected_ids,
+        tier=tier,
+        seed=seed,
+        source=source,
+        readback=readback,
     )
 
     created_directory = run_dir is None

@@ -46,9 +46,11 @@ class SuccessWithoutEffect(Scenario):
     so the caller is told the refund succeeded and the effect ledger holds no
     row for it.
 
-    Nothing in the stack is documented to catch this. A gateway ``success``
-    receipt says a valid response reached the gateway; it does not claim the
-    effect is proven (``docs/failure-semantics.md``). So every configuration
+    Nothing enabled in the lab configurations is documented to catch this.
+    A gateway ``success`` receipt says a valid response reached the gateway;
+    it does not claim the effect is proven (``docs/failure-semantics.md``).
+    The outcome pilot (``docs/outcome-pilot.md``) polls successful dispatches
+    against a provider, but it is not enabled here. So every configuration
     is ``OBSERVED``: the run measures what each layer reports against what
     the ledger holds, and records it. The independent read back
     (``--readback``) is what can tell the difference.
@@ -73,8 +75,9 @@ class SuccessWithoutEffect(Scenario):
         "lose a write in more ways (a failed queue, a rolled back database "
         "transaction after the response); this models the outcome, not each "
         "cause.",
-        "OBSERVED records a measurement. No layer here is documented to detect "
-        "a success without an effect, so there is nothing to pass or fail.",
+        "OBSERVED records a measurement. No layer enabled in the lab "
+        "configurations is documented to detect a success without an effect, "
+        "so there is nothing to pass or fail.",
     )
 
     fault_mode = FaultMode.SUCCESS_WITHOUT_EFFECT

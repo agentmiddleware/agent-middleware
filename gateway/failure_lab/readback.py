@@ -24,7 +24,7 @@ What it uses, and what it deliberately does not:
   the control token are never used here; :func:`grade` uses the ledger only
   after every verdict is decided.
 
-Verdicts, per receipt, from two lookups taken ``settle_seconds`` apart:
+Verdicts, one per receipt but about the receipt's operation, from two lookups taken ``settle_seconds`` apart:
 
 * ``effect_confirmed``: exactly one refund for the operation, and amount,
   currency, customer and payment all match the signed arguments.
@@ -56,10 +56,9 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
-import json
-
 import httpx
 from amw import key_set_from_document, verify_resolution
+from b2a_sdk.jcs import dumps_text as canonical_json
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
@@ -112,35 +111,6 @@ _RESOLUTION_OUTCOMES = {
 DEFAULT_SETTLE_SECONDS = 0.25
 
 
-def _canonical_json(value: Any) -> str:
-    """Canonical JSON for the values this module signs and hashes.
-
-    Every value here is a string, an integer, ``null`` or an object or list
-    of those, and for that subset sorted keys, compact separators and raw
-    UTF-8 are exactly RFC 8785 (JCS), the ``awi-canonical-json/1`` the
-    gateway uses. Anything outside the subset is refused rather than
-    serialized in a way that could differ.
-    """
-
-    def check(item: Any) -> None:
-        if isinstance(item, bool) or item is None or isinstance(item, (str, int)):
-            return
-        if isinstance(item, dict):
-            for key, inner in item.items():
-                if not isinstance(key, str):
-                    raise TypeError("canonical JSON keys must be strings")
-                check(inner)
-            return
-        if isinstance(item, list):
-            for inner in item:
-                check(inner)
-            return
-        raise TypeError(f"{type(item).__name__} is outside the canonical subset")
-
-    check(value)
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-
-
 def _sha256_hex(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
@@ -158,7 +128,7 @@ def journal_request_hash(entry: dict[str, Any]) -> str:
     what ties the agent's own record of a call to one signed receipt.
     """
     return _sha256_hex(
-        _canonical_json(
+        canonical_json(
             {
                 "tool_name": entry["tool"],
                 "arguments": entry["arguments"],
@@ -236,8 +206,8 @@ def build_resolution(
         "alg": "Ed25519",
         "kid": key.kid,
     }
-    signed["payload_hash"] = _sha256_hex(_canonical_json(signed))
-    signing_input = _canonical_json(signed)
+    signed["payload_hash"] = _sha256_hex(canonical_json(signed))
+    signing_input = canonical_json(signed)
     resolution_hash = _sha256_hex(signing_input)
     chain.sequence += 1
     chain.head_hash = resolution_hash
@@ -360,10 +330,15 @@ async def check_target(
     for entry in journal:
         by_hash.setdefault(journal_request_hash(entry), entry)
     receipt_ids: list[str] = []
+    per_operation: dict[str, set[str]] = {}
     for entry in journal:
         rid = entry.get("receipt_id")
         if rid and rid not in receipt_ids:
             receipt_ids.append(rid)
+        operation_id = entry.get("arguments", {}).get("operation_id")
+        if rid and isinstance(operation_id, str):
+            per_operation.setdefault(operation_id, set()).add(rid)
+    receipts_per_operation = {op: len(ids) for op, ids in per_operation.items()}
 
     chain = _Chain()
     entries: list[dict[str, Any]] = []
@@ -382,6 +357,7 @@ async def check_target(
                     gateway_keys=gateway_keys,
                     merged_keys=merged_keys,
                     by_hash=by_hash,
+                    receipts_per_operation=receipts_per_operation,
                     key=key,
                     chain=chain,
                     settle_seconds=settle_seconds,
@@ -407,6 +383,7 @@ async def _check_receipt(
     gateway_keys: dict[str, Any],
     merged_keys: dict[str, Any],
     by_hash: dict[str, dict[str, Any]],
+    receipts_per_operation: dict[str, int],
     key: CheckerKey,
     chain: _Chain,
     settle_seconds: float,
@@ -475,6 +452,21 @@ async def _check_receipt(
         },
     )
     entry["lab_verifier"] = observed.as_dict()
+    # The lookup is keyed by operation, and a refund row names no dispatch.
+    # When several receipts share the operation (a failed attempt and its
+    # retry, say), the verdict describes the operation and cannot be pinned
+    # on any one of those receipts.
+    shared = receipts_per_operation.get(operation_id, 1)
+    entry["receipts_for_operation"] = shared
+    if shared > 1:
+        entry["agrees_with_receipt"] = None
+        entry["resolution"] = None
+        entry["resolution_note"] = (
+            f"{shared} receipts share operation {operation_id!r} and a refund row "
+            "names no dispatch, so the verdict describes the operation and is "
+            "neither compared with this receipt nor signed"
+        )
+        return entry
     implied = _RECEIPT_IMPLIES.get(str(outcome))
     entry["agrees_with_receipt"] = None if implied is None else verdict == implied
 

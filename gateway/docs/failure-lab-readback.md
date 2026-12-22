@@ -37,7 +37,8 @@ decided.
 
 Two lookups are taken `settle_seconds` apart (0.25 by default). Disagreeing
 lookups are `unverified`. Otherwise, for the refunds recorded for the receipt's
-`operation_id`:
+`operation_id`, the verdict is one of these. It is about the operation: a
+refund row names no dispatch.
 
 | Verdict | Rule |
 |---|---|
@@ -49,7 +50,10 @@ lookups are `unverified`. Otherwise, for the refunds recorded for the receipt's
 
 Each entry also carries the lab verifier's `DOWNSTREAM_EXECUTION_ESTABLISHED`
 claim, fed with this read as its independent observation, and
-`agrees_with_receipt` for `success` and `failed_refunded` receipts.
+`agrees_with_receipt` for `success` and `failed_refunded` receipts. When more
+than one receipt shares an operation, such as a failed attempt and its retry
+in T04, the verdict cannot be pinned on one of them: `receipts_for_operation`
+says how many, `agrees_with_receipt` is `null` and nothing is signed.
 
 `grade` then applies the same rule to the effect ledger. `correct` is true or
 false per decided verdict; `unverified` is counted separately and never
@@ -57,14 +61,15 @@ scored.
 
 ## Signed resolutions
 
-For a `delivery_uncertain` receipt whose verdict is `effect_confirmed` or
-`effect_absent`, the checker signs a
+For a `delivery_uncertain` receipt that is the only receipt for its operation
+and whose verdict is `effect_confirmed` or `effect_absent`, the checker signs a
 [resolution-v0.1](../../spec/resolution-v0.1.md) record, `confirmed_success` or
 `confirmed_not_delivered`, with its own Ed25519 key. The key is generated per
 run and never written out; its public half is in the report as a key set. The
 records form a chain per wallet from sequence 1, and each one is checked with
-the SDK's `verify_resolution`: it verifies against the gateway keys plus the
-checker key, and reports `UNKNOWN_KEY` against the gateway keys alone.
+the SDK's `verify_resolution` against the gateway keys plus the checker key;
+that result is in `resolution_verification`. The tests also confirm a record
+is `UNKNOWN_KEY` against the gateway keys alone.
 
 No record is signed when resolution-v0.1 cannot express the result:
 
@@ -80,14 +85,25 @@ as an RFC.
 
 1. `spec/resolution-v0.1.md` says the gateway signs a resolution. A record
    signed by a separate party is accepted by `verify_resolution` when its key
-   is in the key set, but nothing in the signed bytes says who resolved, and
-   `issuer` is outside the signature. With a merged key set a verifier cannot
-   tell a checker's record from the gateway's.
+   is in the key set. The signed `kid` names the key, but no signed field says
+   what role the resolver had, `issuer` is outside the signature, and the key
+   set format has no field that ties a key to the gateway or to a checker.
+   Telling the two apart depends on knowing which `kid` belongs to whom.
 2. There is no signed way to say that a `success` receipt has no effect behind
    it. T15 and T16 produce exactly that, and the read back finds it, but the
    only signed format for a resolution excludes `success` receipts.
-3. Two outcomes cannot carry a mismatch or a duplicate. outcome-v1 has
-   `confirmed_effect_mismatch` but no absence, and it is signed by the gateway.
+3. resolution-v0.1 cannot carry a mismatch or a duplicate. outcome-v1, from
+   the [outcome pilot](outcome-pilot.md), has `confirmed_effect_mismatch` and
+   no absence, and is signed by the gateway. That is a stated choice: the pilot
+   says missing evidence never proves non-delivery. The read back reports
+   `effect_absent` only for a terminal receipt read twice in a lab where every
+   effect commits before a fault fires (see Limitations), which is why it can
+   sign absence here and why that does not carry over to a live provider.
+
+The outcome pilot already polls successful and uncertain gateway dispatches
+against a provider, inside the gateway. It is not enabled in the lab
+configurations. The read back differs in who runs it: a separate party with
+its own key and its own read access, outside the gateway.
 
 ## Limitations
 
@@ -95,6 +111,13 @@ as an RFC.
   is a separate, credential scoped API over the system of record, not a
   separate store. The read back's independence is in what it does not use,
   not in different data.
+* The gateway's verification keys are read from the gateway under test
+  (`/.well-known/trust-keys.json`) at check time and copied into the report.
+  A real checker would pin them through a channel it trusts, as
+  resolution-v0.1 requires.
+* Only calls made through `GatewayAgent.submit` are journaled, so only their
+  receipts are read back. T14's calls through a standard MCP client session
+  are not; for T14 the report covers only its one compatibility call.
 * The lookup uses the tool's bearer credential, which in the lab is the same
   one the gateway holds. A real deployment would give the checker its own
   read only credential.

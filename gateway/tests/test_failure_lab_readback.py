@@ -220,6 +220,39 @@ async def test_success_without_effect_is_caught_only_by_the_read_back(
 
 
 @pytest.mark.anyio
+async def test_a_retried_operation_is_not_pinned_on_one_receipt(
+    tmp_path, clean_database, strict_trust_mode
+):
+    """T04: a failed attempt and its successful retry share one refund.
+
+    The refund row names no dispatch, so the read back must not call the
+    accurate failed_refunded receipt contradicted, and must not sign.
+    """
+    from app.main import app
+
+    scenario = get_scenario("T04")
+    env = LabEnvironment(
+        run_dir=tmp_path, app=app, admin_api_key="test-key", readback=True
+    )
+    result = await scenario.run(env)
+
+    assert result.verdict is not Verdict.ERROR
+    shared_seen = 0
+    for configuration in GATEWAY_CONFIGURATIONS:
+        report = _readback(result, configuration)
+        assert "error" not in report, report
+        assert report["grading"]["wrong"] == 0
+        for entry in report["entries"]:
+            if entry.get("receipts_for_operation", 1) > 1:
+                shared_seen += 1
+                assert entry["agrees_with_receipt"] is None
+                assert entry["resolution"] is None
+            elif entry.get("receipt_outcome") == "failed_refunded":
+                assert entry["agrees_with_receipt"] is True
+    assert shared_seen > 0
+
+
+@pytest.mark.anyio
 async def test_lost_response_resolution_is_signed_by_the_checker_key(
     tmp_path, clean_database, strict_trust_mode
 ):

@@ -193,13 +193,13 @@ async def _readback(env: LabEnvironment, target: Target) -> dict[str, Any]:
     is still live. It only reads, and a failure of the check is recorded in
     the report instead of turning the configuration into a harness error.
     """
-    if env.readback_key is None:
-        env.readback_key = CheckerKey.generate()
     try:
+        if env.readback_key is None:
+            env.readback_key = CheckerKey.generate()
         report = await check_target(target, key=env.readback_key)
+        return grade(report, target.ledger)
     except Exception as exc:
         return {"error": f"{type(exc).__name__}: {exc}"}
-    return grade(report, target.ledger)
 
 
 @dataclass
@@ -346,7 +346,15 @@ class Scenario:
     # -- orchestration ---------------------------------------------------
 
     def definition(self) -> dict[str, Any]:
-        source = inspect.getsource(type(self))
+        # A scenario that subclasses another runs its parent's procedure, so
+        # the parent's body is part of its definition.
+        source = "".join(
+            inspect.getsource(cls)
+            for cls in type(self).__mro__
+            if isinstance(cls, type)
+            and issubclass(cls, Scenario)
+            and cls is not Scenario
+        )
         return {
             "test_id": self.test_id,
             "title": self.title,

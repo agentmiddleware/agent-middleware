@@ -38,7 +38,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BASELINE_PATH = "docs/correction-loop/baseline.json"
@@ -687,8 +687,10 @@ def scan_commit_sign_off(commits: list[Commit]) -> list[Finding]:
     return findings
 
 
-def markdown_lines(text: str, start: int = 0) -> Iterable[tuple[str, bool, bool]]:
-    """Yield each original line, whether fenced, and whether it starts in a comment.
+def markdown_parts(
+    text: str, start: int = 0
+) -> Iterable[tuple[str, Literal["text", "open", "content", "close"], bool]]:
+    """Yield each line, its role in a fence, and whether it starts in a comment.
 
     A template can quote an unmatched fence. Captured output can quote an
     unclosed comment. Whichever opens first owns the text until it closes.
@@ -699,12 +701,14 @@ def markdown_lines(text: str, start: int = 0) -> Iterable[tuple[str, bool, bool]
         line = found.group()
         marker = FENCE_LINE.match(line)
         if fence:
-            yield line, True, False
             if marker:
                 run, rest = marker.groups()
                 closes = run[0] == fence[0] and len(run) >= len(fence)
                 if closes and not rest.strip(" \t\r\n"):
                     fence = ""
+                    yield line, "close", False
+                    continue
+            yield line, "content", False
             continue
         # Backticks after an opening run of backticks make the line inline code.
         if (
@@ -713,14 +717,20 @@ def markdown_lines(text: str, start: int = 0) -> Iterable[tuple[str, bool, bool]
             and not (marker.group(1)[0] == "`" and "`" in marker.group(2))
         ):
             fence = marker.group(1)
-            yield line, True, False
+            yield line, "open", False
             continue
-        yield line, False, comment
+        yield line, "text", comment
         pos = 0
         while token := (COMMENT_END if comment else MARKUP).search(line, pos):
             pos = token.end()
             if comment or token.group() == "<!--":
                 comment = not comment
+
+
+def markdown_lines(text: str, start: int = 0) -> Iterable[tuple[str, bool, bool]]:
+    """Yield each original line, whether fenced, and whether it starts in a comment."""
+    for line, part, comment in markdown_parts(text, start):
+        yield line, part != "text", comment
 
 
 def fenced(text: str, start: int = 0) -> Iterable[tuple[str, bool]]:

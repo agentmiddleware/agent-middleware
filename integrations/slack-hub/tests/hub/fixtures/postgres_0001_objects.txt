@@ -1,0 +1,20 @@
+installations
+api_tokens
+tasks
+turns
+dispatches
+approvals
+inbound_events
+transcript_posts
+audit_events
+fallback_nonces
+fallback_idempotency
+ix_tasks_state
+ix_tasks_org_created
+ix_tasks_tenancy
+uq_tasks_channel_thread
+ix_dispatches_status_available
+uq_approvals_one_pending
+ix_audit_task
+thread_ts IS NOT NULL
+status = 'pending'

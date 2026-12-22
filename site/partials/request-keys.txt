@@ -1,0 +1,14 @@
+## Request keys and errors
+
+Explicit permits require a request key. Save a persistent caller-owned key
+before a consequential call and reuse it only with the original arguments,
+wallet, tool and permit. Reconcile uncertain delivery before trying again.
+
+With automatic permits enabled, the gateway can derive a key for eligible
+unkeyed writes to POST /mcp. Duplicate suppression lasts at most the shorter
+of the retry window (300 seconds) and the automatic permit lifetime (120
+seconds), or 120 seconds by default. A refunded pre-dispatch failure can run
+again sooner. After the window, another call can run and charge again.
+
+https://www.agentmiddleware.dev/docs/errors/
+https://www.agentmiddleware.dev/docs/calls-and-request-keys/

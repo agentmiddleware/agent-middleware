@@ -340,6 +340,13 @@ class Settings(BaseSettings):
     MCP_UPSTREAM_CALL_TIMEOUT_SECONDS: float = 30.0
     MCP_UPSTREAM_MAX_RESPONSE_BYTES: int = 1_048_576
 
+    # Independent demo endpoint. Validate its price only when requested so
+    # a malformed optional price cannot prevent the primary service starting.
+    MCP_DEMO_ECHO_ENABLED: bool = False
+    MCP_DEMO_ECHO_URL: str = ""
+    MCP_DEMO_ECHO_BEARER_TOKEN: SecretStr = SecretStr("")
+    MCP_DEMO_ECHO_CREDITS_PER_CALL: Decimal | str = "0"
+
     # Cross-key duplicate detection for upstream tools. Modes:
     # - "auto": default. Enforce for tools that are not operator-declared
     #   read-only; log for tools whose registry record has read_only true.
@@ -397,6 +404,12 @@ class Settings(BaseSettings):
     # key = tracking off. Declared here so .env entries load.
     POSTHOG_API_KEY: SecretStr = SecretStr("")
     POSTHOG_HOST: str = ""
+    # Optional Langfuse OTLP tracing for governed invokes
+    # (app.core.langfuse_tracing). Blank keys = tracing off. Declared here
+    # so .env entries load the same way as PostHog.
+    LANGFUSE_PUBLIC_KEY: SecretStr = SecretStr("")
+    LANGFUSE_SECRET_KEY: SecretStr = SecretStr("")
+    LANGFUSE_HOST: str = ""
     # Server pepper for HMAC-SHA256 API-key digests. Required in
     # production-like environments (startup refuses to boot without it).
     # See docs/api-key-hashing.md. Never log it.

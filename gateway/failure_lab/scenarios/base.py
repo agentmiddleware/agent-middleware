@@ -45,6 +45,7 @@ from failure_lab.configurations import (
     configured_target,
 )
 from failure_lab.identity import OperationIdentity, new_business_operation_id
+from failure_lab.readback import READBACK_KEY, CheckerKey, check_target, grade
 from failure_lab.refund_tool import RefundRequest
 
 
@@ -183,6 +184,22 @@ class Measurements:
 
     def receipt_outcomes(self) -> list[str]:
         return [r["outcome"] for r in self.receipts]
+
+
+async def _readback(env: LabEnvironment, target: Target) -> dict[str, Any]:
+    """Run the independent read back on a finished gateway configuration.
+
+    Runs after the scenario has decided its own verdict and while the target
+    is still live. It only reads, and a failure of the check is recorded in
+    the report instead of turning the configuration into a harness error.
+    """
+    if env.readback_key is None:
+        env.readback_key = CheckerKey.generate()
+    try:
+        report = await check_target(target, key=env.readback_key)
+    except Exception as exc:
+        return {"error": f"{type(exc).__name__}: {exc}"}
+    return grade(report, target.ledger)
 
 
 @dataclass
@@ -381,6 +398,8 @@ class Scenario:
                 ) as target:
                     admitted_fuse = target.safety_fuse
                     result = await self.run_configuration(target, log)
+                    if env.readback and target.uses_gateway:
+                        result.extra[READBACK_KEY] = await _readback(env, target)
             except Exception as exc:  # noqa: BLE001 - a harness error is itself a result
                 result = ConfigurationResult(
                     configuration=configuration.value,

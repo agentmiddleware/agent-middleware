@@ -1,0 +1,108 @@
+# Failure lab: independent read back
+
+A receipt says what the gateway saw. `success` means a valid response reached
+the gateway; `delivery_uncertain` means it cannot know. Neither proves the
+downstream effect ([failure semantics](failure-semantics.md)). The read back
+checks the effect from outside the gateway, the way a separate party with read
+access to the system of record would, and records what it found next to each
+receipt.
+
+```bash
+uv run --with-requirements requirements.txt python -m failure_lab run \
+  --test T03 --test T05 --test T15 --test T16 --readback --output data/readback
+```
+
+`--readback` runs after every gateway configuration of every selected
+scenario. It never changes a scenario verdict, a charge, a receipt or a
+ledger row. Its report is in each gateway configuration's `extra.readback`
+in `results.json`. The code is [`failure_lab/readback.py`](../failure_lab/readback.py).
+
+## What it reads, and what it does not
+
+| Input | Source | Not from |
+|---|---|---|
+| What was asked for | The calling agent's own journal of each governed call (`Tenant.call_journal`) | The gateway |
+| Which receipts | The same journal: the receipt id each call returned | The gateway's receipt tables |
+| Each receipt | `GET /v1/receipts/{id}/portable`, signature checked by the lab's own verifier ([`failure_lab/verifier.py`](../failure_lab/verifier.py)) | The gateway's or the SDK's verification code |
+| Binding | The receipt's signed `request_hash`, recomputed from the journal entry | Trust in the journal alone |
+| What landed | `GET /refunds?operation_id=...` on the tool, behind the tool's own bearer credential | `/__lab/effects` or the control token |
+
+`GET /refunds` is read only. It never calls the tool body, it answers 503 while
+the simulated downstream is down, and it leaves out the lab's grading fields
+(`execution_ordinal`, `worker_pid`, `configuration`). `/__lab/effects` stays
+ground truth for grading only: the ledger is read after every verdict is
+decided.
+
+## Verdicts
+
+Two lookups are taken `settle_seconds` apart (0.25 by default). Disagreeing
+lookups are `unverified`. Otherwise, for the refunds recorded for the receipt's
+`operation_id`:
+
+| Verdict | Rule |
+|---|---|
+| `effect_confirmed` | Exactly one refund, and amount, currency, customer and payment all match the signed arguments |
+| `effect_absent` | No refund |
+| `effect_mismatch` | Exactly one refund, and a compared field differs |
+| `effect_duplicated` | More than one refund |
+| `unverified` | The receipt signature, the `request_hash` binding or the lookup could not be established |
+
+Each entry also carries the lab verifier's `DOWNSTREAM_EXECUTION_ESTABLISHED`
+claim, fed with this read as its independent observation, and
+`agrees_with_receipt` for `success` and `failed_refunded` receipts.
+
+`grade` then applies the same rule to the effect ledger. `correct` is true or
+false per decided verdict; `unverified` is counted separately and never
+scored.
+
+## Signed resolutions
+
+For a `delivery_uncertain` receipt whose verdict is `effect_confirmed` or
+`effect_absent`, the checker signs a
+[resolution-v0.1](../../spec/resolution-v0.1.md) record, `confirmed_success` or
+`confirmed_not_delivered`, with its own Ed25519 key. The key is generated per
+run and never written out; its public half is in the report as a key set. The
+records form a chain per wallet from sequence 1, and each one is checked with
+the SDK's `verify_resolution`: it verifies against the gateway keys plus the
+checker key, and reports `UNKNOWN_KEY` against the gateway keys alone.
+
+No record is signed when resolution-v0.1 cannot express the result:
+
+* `effect_mismatch`, `effect_duplicated` and `unverified` have no outcome in
+  the format;
+* the format applies only to `delivery_uncertain` receipts, so a verdict about
+  a `success` receipt (T15, T16) is reported but cannot be signed.
+
+## What the spec does not cover yet
+
+These are findings, not changes. The spec is normative, so any change starts
+as an RFC.
+
+1. `spec/resolution-v0.1.md` says the gateway signs a resolution. A record
+   signed by a separate party is accepted by `verify_resolution` when its key
+   is in the key set, but nothing in the signed bytes says who resolved, and
+   `issuer` is outside the signature. With a merged key set a verifier cannot
+   tell a checker's record from the gateway's.
+2. There is no signed way to say that a `success` receipt has no effect behind
+   it. T15 and T16 produce exactly that, and the read back finds it, but the
+   only signed format for a resolution excludes `success` receipts.
+3. Two outcomes cannot carry a mismatch or a duplicate. outcome-v1 has
+   `confirmed_effect_mismatch` but no absence, and it is signed by the gateway.
+
+## Limitations
+
+* In the lab, `GET /refunds` reads the same SQLite file as `/__lab/effects`. It
+  is a separate, credential scoped API over the system of record, not a
+  separate store. The read back's independence is in what it does not use,
+  not in different data.
+* The lookup uses the tool's bearer credential, which in the lab is the same
+  one the gateway holds. A real deployment would give the checker its own
+  read only credential.
+* `effect_absent` rests on a signed terminal receipt, the gateway's documented
+  rule that it never redispatches, and two agreeing lookups. A request still
+  on the wire that lands later would turn it wrong; the lab commits every
+  effect before any injected fault fires, so it cannot produce that case.
+* Arguments are bound to a receipt only through `request_hash`. A call whose
+  hashed request includes fields the journal does not record (an `intent_id`,
+  for example) is `unverified`, not guessed.
+* Only the simulated refund tool is covered.

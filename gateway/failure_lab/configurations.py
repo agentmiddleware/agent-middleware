@@ -48,6 +48,7 @@ from failure_lab.faults import FaultInjector
 from failure_lab.gateway import (
     CLIENT_TERMINAL_OUTCOMES,
     DOWNSTREAM_BASE_URL,
+    GATEWAY_TOOL_ID,
     GatewayOutcome,
     GatewayUnderTest,
     Tenant,
@@ -358,6 +359,14 @@ class GatewayAgent(Agent):
         timeout_seconds: float = 5.0,
     ) -> AttemptOutcome:
         arguments = _refund_arguments(refund)
+        journal_entry: dict[str, Any] = {
+            "tool": GATEWAY_TOOL_ID,
+            "arguments": dict(arguments),
+            "wallet_id": self.tenant.wallet_id,
+            "permit_id": self.permit_id,
+            "receipt_id": None,
+        }
+        self.tenant.call_journal.append(journal_entry)
         invoke = (
             self.gateway.invoke_rest
             if self.transport == "rest"
@@ -382,6 +391,8 @@ class GatewayAgent(Agent):
                 latency_ms=(time.perf_counter() - started) * 1000,
                 reason="client timed out waiting for the gateway response",
             )
+        if outcome.receipt:
+            journal_entry["receipt_id"] = outcome.receipt.get("receipt_id")
         refund_result: dict[str, Any] | None = None
         if outcome.structured and "refund_id" in outcome.structured:
             refund_result = dict(outcome.structured)
@@ -457,6 +468,12 @@ class LabEnvironment:
     credits_per_call: str = "5"
     call_timeout_seconds: float = 2.0
     permit_max_credits: str = "1000"
+    #: Run the independent read back check (:mod:`failure_lab.readback`)
+    #: after every gateway configuration. It never changes a verdict.
+    readback: bool = False
+    #: The checker's signing key, made on first use and kept for the run so
+    #: every configuration's records verify against one published key.
+    readback_key: Any = None
 
 
 @contextlib.asynccontextmanager

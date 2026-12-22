@@ -641,6 +641,7 @@ async def run_lab(
     scenario_options: Mapping[str, Any] | None = None,
     reproduction_command: str | None = None,
     telemetry: bool = True,
+    readback: bool = False,
 ) -> LabRun:
     """Run the selected scenarios once and write everything they produced.
 
@@ -692,6 +693,7 @@ async def run_lab(
             telemetry_enabled=telemetry,
             created_directory=created_directory,
             keep=keep,
+            readback=readback,
         )
     finally:
         if created_directory and not keep:
@@ -740,6 +742,7 @@ async def _execute(
     telemetry_enabled: bool,
     created_directory: bool,
     keep: bool,
+    readback: bool = False,
 ) -> LabRun:
     # Order matters: the sandbox posture has to be in os.environ before
     # anything under app/ is imported, because the application caches its
@@ -795,7 +798,7 @@ async def _execute(
     await init_db()
     try:
         environment = LabEnvironment(
-            run_dir=sandbox, app=app, admin_api_key=admin_api_key
+            run_dir=sandbox, app=app, admin_api_key=admin_api_key, readback=readback
         )
         for scenario in scenarios:
             scenario_started = _now()

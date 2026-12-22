@@ -1,4 +1,4 @@
-# Manual E2B run of the AMW Preview failure_lab suite (T01 through T14).
+# Manual E2B run of the AMW Preview failure_lab suite (T01 through T16).
 # One isolated sandbox per scenario, concurrency capped at 10.
 # Not a required check. Does not run on push or pull_request, to save credits.
 name: E2B failure lab
@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tier:
-        description: "Scenario tier (all = fourteen scenarios)"
+        description: "Scenario tier (all = sixteen scenarios)"
         required: false
         type: choice
         options:

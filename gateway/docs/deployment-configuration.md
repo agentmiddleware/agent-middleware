@@ -77,3 +77,26 @@ Startup migrations require an explicit `DATABASE_URL` with a database name. Prod
 - Use a separate migration job or database provisioning step.
 
 The shipped `.env.example` has this commented out with a note: "Required for production schema (create_all is disabled in production-like environments)."
+
+## Optional Langfuse Tracing
+
+Langfuse tracing is disabled by default. To enable it, inject all three variables into the gateway process environment:
+
+* `LANGFUSE_PUBLIC_KEY`
+* `LANGFUSE_SECRET_KEY`
+* `LANGFUSE_HOST` (use HTTPS; HTTP is allowed only for local loopback)
+
+Invocation attempts are recorded as `governed_invoke` spans. When no receipt exists, spans use `mcp.invoke` and omit caller supplied tool and permit fields. Replays may share a receipt with an earlier attempt, so use the gateway receipt and ledger to confirm actual effects.
+
+Rollback note: remove any active Langfuse entries from `.env` before rolling back to an older gateway release, because older releases reject even blank entries.
+
+## Optional Demo Echo Upstream
+
+Operators running the anonymous demo alongside a primary MCP upstream can register `partner.echo` on a separate Streamable HTTP origin so the primary tool and normal discovery stay available. Requires `MCP_UPSTREAM_ENABLED`, `ENABLE_DEMO_TENANT`, and `DEMO_ALLOWED_TOOLS=partner.echo`.
+
+* `MCP_DEMO_ECHO_ENABLED` (default `false`)
+* `MCP_DEMO_ECHO_URL` (separate HTTPS origin)
+* `MCP_DEMO_ECHO_BEARER_TOKEN` (dedicated bearer secret)
+* `MCP_DEMO_ECHO_CREDITS_PER_CALL` (positive integer within demo caps)
+
+Anonymous demo key issuance checks executable `partner.echo` registration before consuming issuance quota. Discovery failure leaves the primary upstream running; check `upstream_mcp.demo_echo` in `/health/dependencies` for startup registration status.

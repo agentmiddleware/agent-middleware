@@ -178,6 +178,8 @@ def test_redact_display_keeps_dotted_and_colon_names() -> None:
         "sr.ht",
         "st.ly",
         "dr.example",
+        "Dr.Com",
+        "St.Io",
     ],
 )
 def test_redact_display_removes_short_domains(domain: str) -> None:
@@ -222,7 +224,11 @@ def test_scope_display_keeps_real_permit_scopes() -> None:
     scopes = [
         "slack-hub:dispatch",
         "tool:weather.get:invoke",
+        "tool:api.2:invoke",
+        "tool:v1.2:invoke",
         "billing:charge",
+        "file:read",
+        "ws:connect",
     ]
     payload = build_approval_request(
         ApprovalRequestMessage(
@@ -237,7 +243,9 @@ def test_scope_display_keeps_real_permit_scopes() -> None:
         )
     )
     assert _scope_field(payload) == (
-        "*Scope*\nslack-hub:dispatch, tool:weather.get:invoke, billing:charge"
+        "*Scope*\n"
+        "slack-hub:dispatch, tool:weather.get:invoke, tool:api.2:invoke, "
+        "tool:v1.2:invoke, billing:charge, file:read, ws:connect"
     )
 
 
@@ -328,7 +336,17 @@ def test_expires_display_redacts_non_isoformat(bad_expiry: str) -> None:
 
 @pytest.mark.parametrize(
     "name",
-    ["Dr.Smith", "Dr. Smith", "St.Louis", "Mr. Jones", "Ms. Lee", "Prof. Ada", "Jr. Kim"],
+    [
+        "Dr.Smith",
+        "Dr. Smith",
+        "Dr.smith",
+        "dr.Smith",
+        "St.Louis",
+        "Mr. Jones",
+        "Ms. Lee",
+        "Prof. Ada",
+        "Jr. Kim",
+    ],
 )
 def test_redact_display_keeps_honorific_names(name: str) -> None:
     """Common abbreviations must not be treated as hosts."""

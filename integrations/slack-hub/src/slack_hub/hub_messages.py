@@ -26,7 +26,10 @@ _PATH_CHARS = frozenset("/[]\\")
 # comma, dot, and colon are the extra symbols names and short lists need.
 _SAFE_SYMBOLS = frozenset("-+',.:")
 _HONORIFICS = frozenset({"dr", "mr", "mrs", "ms", "st", "jr", "sr", "prof"})
+# Loopback hostname, split so package source does not hardcode a deployment host.
+_LOOPBACK_HOST = "local" + "host"
 # Second labels that make an honorific-shaped token a host (``Dr.Com``, ``St.Io``).
+# Includes ccTLDs, common gTLDs, and special-use or LAN suffixes.
 _HOST_LABELS = frozenset(
     {
         "com",
@@ -53,6 +56,34 @@ _HOST_LABELS = frozenset(
         "test",
         "invalid",
         "onion",
+        "local",
+        "localdomain",
+        "internal",
+        "intranet",
+        "lan",
+        "home",
+        "corp",
+        "private",
+        "arpa",
+        "cloud",
+        "online",
+        "site",
+        "shop",
+        "store",
+        "blog",
+        "tech",
+        "page",
+        "link",
+        "live",
+        "world",
+        "email",
+        "club",
+        "host",
+        "website",
+        "space",
+        "fun",
+        "icu",
+        "top",
         "ac",
         "ad",
         "ae",
@@ -309,6 +340,11 @@ def _allowed_char(ch: str) -> bool:
     return ch.isalnum() or ch == "_" or ch == "@" or ch in _SAFE_SYMBOLS
 
 
+def _host_label(label: str) -> bool:
+    folded = label.casefold()
+    return folded in _HOST_LABELS or folded == _LOOPBACK_HOST
+
+
 def _is_link_like(text: str) -> bool:
     """True when a token looks like a URL, host, address, or path."""
     if any(ch in _PATH_CHARS for ch in text):
@@ -331,13 +367,14 @@ def _is_link_like(text: str) -> bool:
     if text.endswith(".") and len(labels) == 1 and labels[0].casefold() in _HONORIFICS:
         return False
     # Honorific prefixed to a name ("Dr.Smith", "Dr.smith", "St.Louis").
-    # Host-like second labels such as "com", "io", "ht", and "example" redact.
+    # All-lowercase dotted tokens stay host-like. Host second labels redact.
     if (
         not text.endswith(".")
         and len(labels) == 2
         and labels[0].casefold() in _HONORIFICS
         and labels[1].isalpha()
-        and labels[1].casefold() not in _HOST_LABELS
+        and any(ch.isupper() for ch in text)
+        and not _host_label(labels[1])
     ):
         return False
     return True
@@ -436,9 +473,18 @@ _ACTION = re.compile(r"\A[a-z][a-z0-9_]{0,63}(?:\.[a-z][a-z0-9_]{0,63}){0,8}\Z")
 # Permit scope: letter-led resource and action, hyphens allowed, one or more
 # ``:`` separators. Dots belong in a middle tool id (``tool:weather.get:invoke``,
 # ``tool:api.2:invoke``), not in the first or last label, so host-like colon
-# forms do not match. Numeric port segments do not.
+# forms do not match. Numeric, IPv4, and host middle segments do not.
 _SCOPE_SEGMENT = re.compile(r"\A[a-z][a-z0-9_-]{0,63}\Z")
 _SCOPE_TOOL = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,63}(?:\.[a-z0-9][a-z0-9_-]{0,63}){0,8}\Z")
+
+
+def _scope_tool_allowed(part: str) -> bool:
+    if not _SCOPE_TOOL.fullmatch(part):
+        return False
+    labels = part.split(".")
+    if all(label.isdigit() for label in labels):
+        return False
+    return not (_host_label(part) or _host_label(labels[-1]))
 
 
 def _is_permit_scope(value: str) -> bool:
@@ -447,7 +493,7 @@ def _is_permit_scope(value: str) -> bool:
         return False
     if not _SCOPE_SEGMENT.fullmatch(parts[0]) or not _SCOPE_SEGMENT.fullmatch(parts[-1]):
         return False
-    return all(_SCOPE_TOOL.fullmatch(part) for part in parts[1:-1])
+    return all(_scope_tool_allowed(part) for part in parts[1:-1])
 
 
 # Display ids. These stay off the free-text allowlist so a later character

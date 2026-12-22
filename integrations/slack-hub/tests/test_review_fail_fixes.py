@@ -180,6 +180,14 @@ def test_redact_display_keeps_dotted_and_colon_names() -> None:
         "dr.example",
         "Dr.Com",
         "St.Io",
+        "dr.cloud",
+        "Dr.cloud",
+        "Dr.Cloud",
+        "st.localhost",
+        "dr.localhost",
+        "Dr.Localhost",
+        "st.local",
+        "dr.internal",
     ],
 )
 def test_redact_display_removes_short_domains(domain: str) -> None:
@@ -261,6 +269,16 @@ def test_scope_display_keeps_real_permit_scopes() -> None:
         "https:example.com",
         "http:x.com",
         "example.com:read",
+        "https:example.com:read",
+        "http:x.com:get",
+        "file:example.org:read",
+        "ws:example.com:connect",
+        "https:localhost:read",
+        "http:192.0.2.1:get",
+        "tool:127.0.0.1:invoke",
+        "tool:192.0.2.1:invoke",
+        "tool:123:invoke",
+        "host:8080:invoke",
     ],
 )
 def test_scope_display_redacts_urls_paths_and_host_ports(bad_scope: str) -> None:

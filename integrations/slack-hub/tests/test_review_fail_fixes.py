@@ -188,6 +188,11 @@ def test_redact_display_keeps_dotted_and_colon_names() -> None:
         "Dr.Localhost",
         "st.local",
         "dr.internal",
+        "Dr.Zip",
+        "Dr.Mov",
+        "St.Google",
+        "Dr.Ninja",
+        "dr.zip",
     ],
 )
 def test_redact_display_removes_short_domains(domain: str) -> None:
@@ -284,6 +289,9 @@ def test_scope_display_keeps_real_permit_scopes() -> None:
         "tool:192.0.2.1:invoke",
         "tool:123:invoke",
         "host:8080:invoke",
+        "https:evil.zip:read",
+        "https:a.mov:read",
+        "zip:evil.zip:read",
     ],
 )
 def test_scope_display_redacts_urls_paths_and_host_ports(bad_scope: str) -> None:

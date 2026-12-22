@@ -4,7 +4,7 @@ description: >
   Fix red CI on a pull request branch by reading failing job logs and repairing
   the root cause. Does not skip, xfail, or weaken tests, and does not edit CI
   gate workflows.
-tools: ["read", "edit", "search", "bash", "github"]
+tools: ["read", "edit", "search", "bash", "github/*"]
 ---
 
 # CI fix agent

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 from slack_hub.block_limits import (
@@ -18,12 +19,36 @@ from slack_hub.ids import is_task_id
 _LINK_REMOVED = "[link removed]"
 # Path and bracket characters always mark a URL, host, address, or path.
 # Dot and colon are handled in _is_link_like so trailing-dot initials ("j.",
-# "j.r.") and role labels ("Lead:Ops") stay visible while domains and
-# host:port redact. A single-letter label before a TLD ("x.com") is a domain.
+# "j.r."), honorifics ("Dr.", "Dr.Smith"), and role labels ("Lead:Ops") stay
+# visible while domains and host:port redact.
 _PATH_CHARS = frozenset("/[]\\")
 # Letters, digits, spaces, underscore, and @ stay. Hyphen, apostrophe, plus,
 # comma, dot, and colon are the extra symbols names and short lists need.
 _SAFE_SYMBOLS = frozenset("-+',.:")
+_HONORIFICS = frozenset({"dr", "mr", "mrs", "ms", "st", "jr", "sr", "prof"})
+# Second label after an honorific that is a common TLD stays a host ("dr.com").
+_HOST_TLDS = frozenset(
+    {
+        "com",
+        "org",
+        "net",
+        "edu",
+        "gov",
+        "io",
+        "co",
+        "uk",
+        "us",
+        "info",
+        "biz",
+        "app",
+        "dev",
+        "ai",
+        "xyz",
+        "me",
+        "tv",
+        "cc",
+    }
+)
 
 
 def _allowed_char(ch: str) -> bool:
@@ -47,6 +72,19 @@ def _is_link_like(text: str) -> bool:
         return True
     # Trailing-dot initials only ("j.", "j.r."). "x.com" and "j.smith" redact.
     if text.endswith(".") and all(len(part) == 1 and part.isalpha() for part in labels):
+        return False
+    # Trailing-dot honorific alone ("Dr.", "Prof.") before a spaced surname.
+    if text.endswith(".") and len(labels) == 1 and labels[0].casefold() in _HONORIFICS:
+        return False
+    # Honorific prefixed to a name ("Dr.Smith", "St.Louis"). TLD second labels
+    # such as "dr.com" / "st.io" stay link-like.
+    if (
+        not text.endswith(".")
+        and len(labels) == 2
+        and labels[0].casefold() in _HONORIFICS
+        and labels[1].isalpha()
+        and labels[1].casefold() not in _HOST_TLDS
+    ):
         return False
     return True
 
@@ -141,10 +179,12 @@ def _receipts_within_block_limit(
 # name, a colon scope, and an ISO timestamp are not links.
 # Tool id: letter-led labels, dots allowed, no scheme, colon, or slash.
 _ACTION = re.compile(r"\A[a-z][a-z0-9_]{0,63}(?:\.[a-z][a-z0-9_]{0,63}){0,8}\Z")
-# Permit scope, one resource and one action. ``read:weather`` matches. A host
-# or a URL does not.
-_SCOPE = re.compile(r"\A[a-z][a-z0-9_]{0,63}:[a-z][a-z0-9_]{0,63}\Z")
-_EXPIRES_AT = re.compile(r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\Z")
+# Permit scope labels: letter-led, then letters/digits/underscore/dot/hyphen.
+# One or more ``:`` separators so ``slack-hub:dispatch``,
+# ``tool:weather.get:invoke``, and ``billing:charge`` match. Numeric port
+# segments (``printer:8080``) and paths/schemes do not.
+_SCOPE_LABEL = r"[a-z][a-z0-9_.-]{0,63}"
+_SCOPE = re.compile(rf"\A{_SCOPE_LABEL}(?::{_SCOPE_LABEL})+\Z")
 # Display ids. These stay off the free-text allowlist so a later character
 # filter cannot rewrite a matching id into a different one.
 _RECEIPT_ID = re.compile(r"\A(?:rcpt-[0-9a-f]{16}|rcpt_[0-9a-z]{4,64})\Z")
@@ -169,7 +209,18 @@ def _scope_display(scopes: list[str]) -> str:
 
 
 def _expires_display(value: str) -> str:
-    return value if _EXPIRES_AT.fullmatch(value) else _LINK_REMOVED
+    """Keep ``datetime.isoformat()`` values; redact links and malformed strings."""
+    if not value or "T" not in value:
+        return _LINK_REMOVED
+    # Paths and brackets mark a URL. Do not reuse _is_link_like: ISO times use ``:``.
+    if any(ch in _PATH_CHARS for ch in value):
+        return _LINK_REMOVED
+    candidate = value[:-1] + "+00:00" if value.endswith("Z") else value
+    try:
+        datetime.fromisoformat(candidate)
+    except ValueError:
+        return _LINK_REMOVED
+    return value
 
 
 def _task_display(task_id: str) -> str:

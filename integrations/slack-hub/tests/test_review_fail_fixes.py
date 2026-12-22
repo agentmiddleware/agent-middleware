@@ -165,7 +165,10 @@ def test_redact_display_keeps_dotted_and_colon_names() -> None:
     assert _approver_field(colon) == "*Approver*\nLead:Ops"
 
 
-@pytest.mark.parametrize("domain", ["x.com", "t.co", "g.co", "a.b.com"])
+@pytest.mark.parametrize(
+    "domain",
+    ["x.com", "t.co", "g.co", "a.b.com", "dr.com", "st.io", "example.org"],
+)
 def test_redact_display_removes_short_domains(domain: str) -> None:
     """Short domains must stay redacted; single-letter labels are not initials."""
     payload = build_task_thread_update(
@@ -179,3 +182,149 @@ def test_redact_display_removes_short_domains(domain: str) -> None:
     )
     assert _approver_field(payload) == "*Approver*\n[link removed]"
     assert domain not in _approver_field(payload)
+
+
+def _scope_field(payload: dict) -> str:
+    for block in payload["blocks"]:
+        if block["type"] != "section":
+            continue
+        for field in block.get("fields", []):
+            text = field["text"]
+            if text.startswith("*Scope*\n"):
+                return text
+    raise AssertionError("Scope field missing")
+
+
+def _expires_field(payload: dict) -> str:
+    for block in payload["blocks"]:
+        if block["type"] != "section":
+            continue
+        for field in block.get("fields", []):
+            text = field["text"]
+            if text.startswith("*Expires at*\n"):
+                return text
+    raise AssertionError("Expires at field missing")
+
+
+def test_scope_display_keeps_real_permit_scopes() -> None:
+    """Hub and gateway scopes (hyphen, multi-colon, dotted tool id) must show."""
+    scopes = [
+        "slack-hub:dispatch",
+        "tool:weather.get:invoke",
+        "billing:charge",
+    ]
+    payload = build_approval_request(
+        ApprovalRequestMessage(
+            requester="agent-principal-1",
+            action="read_weather",
+            scopes=scopes,
+            permit_id=None,
+            request_id=None,
+            nonce=None,
+            expires_at=_FIXTURE_EXPIRES_AT,
+            task_id=new_task_id(),
+        )
+    )
+    assert _scope_field(payload) == (
+        "*Scope*\nslack-hub:dispatch, tool:weather.get:invoke, billing:charge"
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_scope",
+    [
+        "https://example.com/scope",
+        "http://192.0.2.1",
+        "/absolute/path",
+        "example.com:8080",
+        "localhost:8000",
+        "printer:8080",
+    ],
+)
+def test_scope_display_redacts_urls_paths_and_host_ports(bad_scope: str) -> None:
+    payload = build_approval_request(
+        ApprovalRequestMessage(
+            requester="agent-principal-1",
+            action="read_weather",
+            scopes=[bad_scope],
+            permit_id=None,
+            request_id=None,
+            nonce=None,
+            expires_at=_FIXTURE_EXPIRES_AT,
+            task_id=new_task_id(),
+        )
+    )
+    assert _scope_field(payload) == "*Scope*\n[link removed]"
+    assert bad_scope not in _scope_field(payload)
+
+
+@pytest.mark.parametrize(
+    "expires_at",
+    [
+        "2026-12-03T20:00:00Z",
+        "2026-12-03T20:00:00+00:00",
+        "2026-12-03T12:00:00-08:00",
+        "2026-12-03T20:00:00",
+        "2026-12-03T20:00:00.123456",
+        "2026-12-03T20:00:00.123456+00:00",
+    ],
+)
+def test_expires_display_keeps_isoformat_timestamps(expires_at: str) -> None:
+    """Hub deadline_at.isoformat() shapes must stay visible to approvers."""
+    payload = build_approval_request(
+        ApprovalRequestMessage(
+            requester="agent-principal-1",
+            action="read_weather",
+            scopes=["billing:charge"],
+            permit_id=None,
+            request_id=None,
+            nonce=None,
+            expires_at=expires_at,
+            task_id=new_task_id(),
+        )
+    )
+    assert _expires_field(payload) == f"*Expires at*\n{expires_at}"
+
+
+@pytest.mark.parametrize(
+    "bad_expiry",
+    [
+        "tomorrow at 8",
+        "https://example.com/expiry",
+        "2026-13-01T20:00:00Z",
+        "not-a-timestamp",
+    ],
+)
+def test_expires_display_redacts_non_isoformat(bad_expiry: str) -> None:
+    payload = build_approval_request(
+        ApprovalRequestMessage(
+            requester="agent-principal-1",
+            action="read_weather",
+            scopes=["billing:charge"],
+            permit_id=None,
+            request_id=None,
+            nonce=None,
+            expires_at=bad_expiry,
+            task_id=new_task_id(),
+        )
+    )
+    assert _expires_field(payload) == "*Expires at*\n[link removed]"
+    assert bad_expiry not in _expires_field(payload)
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["Dr.Smith", "Dr. Smith", "St.Louis", "Mr. Jones", "Ms. Lee", "Prof. Ada", "Jr. Kim"],
+)
+def test_redact_display_keeps_honorific_names(name: str) -> None:
+    """Common abbreviations must not be treated as hosts."""
+    payload = build_task_thread_update(
+        TaskThreadUpdate(
+            task_id=new_task_id(),
+            status="running",
+            turn=2,
+            approver=name,
+            receipt_ids=[_FIXTURE_RECEIPT_ID],
+        )
+    )
+    assert _approver_field(payload) == f"*Approver*\n{name}"

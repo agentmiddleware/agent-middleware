@@ -237,6 +237,10 @@ def test_scope_display_keeps_real_permit_scopes() -> None:
         "billing:charge",
         "file:read",
         "ws:connect",
+        "tool:app:invoke",
+        "tool:dev:invoke",
+        "tool:ai:invoke",
+        "tool:notes.app:invoke",
     ]
     payload = build_approval_request(
         ApprovalRequestMessage(
@@ -253,7 +257,8 @@ def test_scope_display_keeps_real_permit_scopes() -> None:
     assert _scope_field(payload) == (
         "*Scope*\n"
         "slack-hub:dispatch, tool:weather.get:invoke, tool:api.2:invoke, "
-        "tool:v1.2:invoke, billing:charge, file:read, ws:connect"
+        "tool:v1.2:invoke, billing:charge, file:read, ws:connect, "
+        "tool:app:invoke, tool:dev:invoke, tool:ai:invoke, tool:notes.app:invoke"
     )
 
 

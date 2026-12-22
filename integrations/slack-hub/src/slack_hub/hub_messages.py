@@ -472,10 +472,12 @@ def _receipts_within_block_limit(
 _ACTION = re.compile(r"\A[a-z][a-z0-9_]{0,63}(?:\.[a-z][a-z0-9_]{0,63}){0,8}\Z")
 # Permit scope: letter-led resource and action, hyphens allowed, one or more
 # ``:`` separators. Dots belong in a middle tool id (``tool:weather.get:invoke``,
-# ``tool:api.2:invoke``), not in the first or last label, so host-like colon
-# forms do not match. Numeric, IPv4, and host middle segments do not.
+# ``tool:api.2:invoke``, ``tool:notes.app:invoke``), not in the first or last
+# label. Numeric and IPv4 middles do not. A URL scheme plus a middle segment
+# is a host form, while two-part scopes such as ``file:read`` stay visible.
 _SCOPE_SEGMENT = re.compile(r"\A[a-z][a-z0-9_-]{0,63}\Z")
 _SCOPE_TOOL = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,63}(?:\.[a-z0-9][a-z0-9_-]{0,63}){0,8}\Z")
+_URL_SCHEMES = frozenset({"http", "https", "ftp", "file", "ws", "wss"})
 
 
 def _scope_tool_allowed(part: str) -> bool:
@@ -484,7 +486,7 @@ def _scope_tool_allowed(part: str) -> bool:
     labels = part.split(".")
     if all(label.isdigit() for label in labels):
         return False
-    return not (_host_label(part) or _host_label(labels[-1]))
+    return part.casefold() != _LOOPBACK_HOST
 
 
 def _is_permit_scope(value: str) -> bool:
@@ -492,6 +494,8 @@ def _is_permit_scope(value: str) -> bool:
     if len(parts) < 2:
         return False
     if not _SCOPE_SEGMENT.fullmatch(parts[0]) or not _SCOPE_SEGMENT.fullmatch(parts[-1]):
+        return False
+    if parts[0] in _URL_SCHEMES and len(parts) > 2:
         return False
     return all(_scope_tool_allowed(part) for part in parts[1:-1])
 

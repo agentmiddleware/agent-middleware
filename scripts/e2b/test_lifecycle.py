@@ -142,6 +142,13 @@ class Lifecycle(unittest.TestCase):
             self.run_job()
         self.box.kill.assert_called_once()
 
+    def test_interrupted_kill_reports_status(self):
+        self.box.commands.run.side_effect = [self.success, self.success]
+        self.box.kill.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_job()
+        self.assertIn("kill interrupted", self.out.getvalue())
+
     def test_no_success_if_cleanup_unconfirmed(self):
         self.box.commands.run.return_value = self.success
         self.box.kill.return_value = False

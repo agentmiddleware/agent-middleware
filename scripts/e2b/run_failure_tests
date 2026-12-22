@@ -375,6 +375,12 @@ def _committed_files(
     # A literal pathspec selects tracked files and directories alike.
     # HEAD:path accepts only directory trees as archive roots.
     spec = ["--", rel] if rel not in ("", ".") else []
+    # Drop GIT_DIR and related overrides so -C targets repo_root, not the caller.
+    git_env = {
+        key: os.environ[key]
+        for key in ("PATH", "HOME", "TMPDIR", "LANG")
+        if key in os.environ
+    }
     try:
         archived = subprocess.run(
             [
@@ -390,6 +396,7 @@ def _committed_files(
             capture_output=True,
             check=False,
             timeout=120,
+            env=git_env,
         )
     except (OSError, subprocess.SubprocessError):
         return None

@@ -2,7 +2,6 @@
 
 import io
 import os
-import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -48,19 +47,11 @@ class JobInputs(unittest.TestCase):
             self.assertEqual(contents(current), {site, *vectors, *archive})
 
     def test_only_selected_files_from_the_requested_commit_leave_the_host(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, HOME=tmp):
             root = Path(tmp)
-
-            def git(*args):
-                return subprocess.check_output(
-                    ["git", "-C", str(root), *args],
-                    env={"PATH": os.environ["PATH"], "HOME": tmp},
-                    text=True,
-                ).strip()
-
-            git("init", "-q")
-            git("config", "--local", "user.name", "Test")
-            git("config", "--local", "user.email", "test@example.invalid")
+            jobs.git(root, "init", "-q")
+            jobs.git(root, "config", "--local", "user.name", "Test")
+            jobs.git(root, "config", "--local", "user.email", "test@example.invalid")
             sdk = root / "sdk/python"
             sdk.mkdir(parents=True)
             script = sdk / "main.py"
@@ -71,13 +62,13 @@ class JobInputs(unittest.TestCase):
                 path.parent.mkdir(exist_ok=True)
                 path.write_bytes(b"excluded")
             (root / "outside.txt").write_bytes(b"outside")
-            git("add", "-f", ".")
-            git("commit", "-qm", "selected")
-            sha = git("rev-parse", "HEAD")
+            jobs.git(root, "add", "-f", ".")
+            jobs.git(root, "commit", "-qm", "selected")
+            sha = jobs.git(root, "rev-parse", "HEAD").decode().strip()
             script.write_bytes(b"new head")
-            git("commit", "-qam", "later")
+            jobs.git(root, "commit", "-qam", "later")
             script.write_bytes(b"staged")
-            git("add", "sdk/python/main.py")
+            jobs.git(root, "add", "sdk/python/main.py")
             script.write_bytes(b"unstaged")
             (sdk / "scratch.py").write_bytes(b"untracked")
 
@@ -89,9 +80,9 @@ class JobInputs(unittest.TestCase):
                 self.assertEqual(archive.extractfile(member).read(), b"original")
 
     def test_env_file_must_be_private_ignored_regular_and_untracked(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, HOME=tmp):
             root = Path(tmp)
-            subprocess.run(["git", "-C", tmp, "init", "-q"], check=True)
+            jobs.git(root, "init", "-q")
             path = root / ".env"
             path.touch(mode=0o600)
             (root / ".gitignore").write_text(".env\n.env.link\n")
@@ -104,9 +95,107 @@ class JobInputs(unittest.TestCase):
             with self.assertRaises(jobs.InputError):
                 jobs.verify_env_file(path)
             path.chmod(0o600)
-            subprocess.run(["git", "-C", tmp, "add", "-f", ".env"], check=True)
+            jobs.git(root, "add", "-f", ".env")
             with self.assertRaises(jobs.InputError):
                 jobs.verify_env_file(path)
+
+    def _fixture_repo(self, root: Path, marker: bytes) -> str:
+        root.mkdir(parents=True, exist_ok=True)
+        jobs.git(root, "init", "-q")
+        jobs.git(root, "config", "--local", "user.name", "Test")
+        jobs.git(root, "config", "--local", "user.email", "test@example.invalid")
+        scenarios = root / "gateway/failure_lab/scenarios"
+        scenarios.mkdir(parents=True)
+        (scenarios / "keep.txt").write_text("scenario\n")
+        sdk = root / "sdk/python"
+        sdk.mkdir(parents=True)
+        (sdk / "pyproject.toml").write_text("[project]\nname='fixture'\n")
+        (sdk / "marker.txt").write_bytes(marker)
+        jobs.git(root, "add", ".")
+        jobs.git(root, "commit", "-qm", "fixture")
+        return jobs.git(root, "rev-parse", "HEAD").decode().strip()
+
+    def test_lab_payload_ignores_caller_git_dir(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, HOME=tmp):
+            selected = Path(tmp) / "selected"
+            other = Path(tmp) / "other"
+            sha = self._fixture_repo(selected, b"selected-commit")
+            self._fixture_repo(other, b"wrong-repo")
+            snap = Path(tmp) / "snap"
+            jobs.git(
+                selected,
+                "clone",
+                "--shared",
+                "--no-checkout",
+                "--quiet",
+                str(selected),
+                str(snap),
+            )
+            jobs.git(snap, "update-ref", "--no-deref", "HEAD", sha)
+            jobs.git(
+                snap,
+                "restore",
+                "--source=HEAD",
+                "--worktree",
+                "--",
+                "gateway/failure_lab/scenarios",
+                "sdk/python",
+            )
+            leaked = {
+                name: str(other / ".git")
+                for name in (
+                    "GIT_DIR",
+                    "GIT_COMMON_DIR",
+                    "GIT_OBJECT_DIRECTORY",
+                )
+            }
+            leaked["GIT_WORK_TREE"] = str(other)
+            with patch.dict(os.environ, leaked):
+                seen: dict[str, str | None] = {}
+
+                def fake_main(argv: list[str]) -> int:
+                    for name in jobs.GIT_REPO_LOCATION:
+                        seen[name] = os.environ.get(name)
+                    layout = jobs.LAB["resolve_layout"](
+                        Path(argv[argv.index("--repo-root") + 1])
+                    )
+                    payload = jobs.LAB["build_payload_tarball"](layout)
+                    with tarfile.open(
+                        fileobj=io.BytesIO(payload), mode="r:gz"
+                    ) as archive:
+                        member = next(
+                            info
+                            for info in archive.getmembers()
+                            if info.name.endswith("marker.txt")
+                        )
+                        self.assertEqual(
+                            archive.extractfile(member).read(), b"selected-commit"
+                        )
+                    return 0
+
+                with patch.dict(jobs.LAB, main=fake_main):
+                    self.assertEqual(jobs.lab(selected, sha, [], "e2b_testkey12"), 0)
+            for name in (
+                "GIT_DIR",
+                "GIT_WORK_TREE",
+                "GIT_COMMON_DIR",
+                "GIT_OBJECT_DIRECTORY",
+            ):
+                self.assertIsNone(seen.get(name), name)
+
+    def test_missing_checkout_raises_input_error(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, HOME=tmp):
+            previous = os.getcwd()
+            try:
+                os.chdir(tmp)
+                with (
+                    patch("sys.argv", ["jobs.py", "gateway"]),
+                    self.assertRaises(jobs.InputError) as raised,
+                ):
+                    jobs.main()
+            finally:
+                os.chdir(previous)
+            self.assertIn("checkout", str(raised.exception).lower())
 
     def test_preserves_utf8_and_accepts_exact_byte_limit(self):
         for source in ("print('café')\n".encode(), ("é" * 32768).encode()):

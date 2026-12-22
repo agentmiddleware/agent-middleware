@@ -67,6 +67,17 @@ class InputError(ValueError):
     """Safe to show the operator."""
 
 
+# Absolute GIT_* location vars redirect `git -C` away from the selected tree.
+GIT_REPO_LOCATION = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+)
+
+
 def gateway_tests(items: list[str]) -> str:
     if not all(TARGET.fullmatch(item) for item in items):
         raise InputError("Use gateway-relative tests/test_name.py or ::test_function.")
@@ -86,17 +97,22 @@ def read_code(stream: BinaryIO) -> bytes:
     return code
 
 
+def git_env() -> dict[str, str]:
+    """Minimal env for Git. Drop repository-location overrides from the caller."""
+    return {
+        key: os.environ[key]
+        for key in ("PATH", "HOME", "TMPDIR", "LANG")
+        if key in os.environ
+    }
+
+
 def git(root: Path, *args: str) -> bytes:
     return subprocess.run(
         ["git", "-C", str(root), *args],
         check=True,
         capture_output=True,
         timeout=90,
-        env={
-            k: os.environ[k]
-            for k in ("PATH", "HOME", "TMPDIR", "LANG")
-            if k in os.environ
-        },
+        env=git_env(),
     ).stdout
 
 
@@ -233,8 +249,17 @@ def lab(root: Path, sha: str, cases: list[str], key: str) -> int:
             "gateway/failure_lab/scenarios",
             "sdk/python/pyproject.toml",
         )
-        os.environ["E2B_API_KEY"] = key
-        return LAB["main"](["--repo-root", folder, *flags])
+        # LAB["main"] inherits os.environ and archives via unscoped Git helpers.
+        cleared = {
+            name: os.environ.pop(name)
+            for name in GIT_REPO_LOCATION
+            if name in os.environ
+        }
+        try:
+            os.environ["E2B_API_KEY"] = key
+            return LAB["main"](["--repo-root", folder, *flags])
+        finally:
+            os.environ.update(cleared)
 
 
 def resolve_image(pin: str, digest: str, key: str) -> tuple[str, str, str]:
@@ -316,7 +341,15 @@ def run_box(
         print("Internet disabled for execution", flush=True)
         return command(sandbox, key, check, 45 if agent else 330)
     finally:
-        stopped = sandbox.kill()
+        try:
+            stopped = sandbox.kill()
+        except KeyboardInterrupt:
+            print(
+                f"Sandbox {sandbox.sandbox_id} kill interrupted. Check sandbox status.",
+                file=sys.stderr,
+                flush=True,
+            )
+            raise
         print(
             f"Sandbox {sandbox.sandbox_id} stopped={stopped} duration={time.monotonic() - start:.1f}s",
             flush=True,
@@ -411,7 +444,10 @@ def main() -> int:
         parser.error("Only gateway and lab take test names.")
     if job == "lab" and not all(re.fullmatch("T(0[1-9]|1[0-4])", i) for i in items):
         parser.error("Use lab IDs T01 through T14.")
-    root = Path(git(Path.cwd(), "rev-parse", "--show-toplevel").decode().strip())
+    try:
+        root = Path(git(Path.cwd(), "rev-parse", "--show-toplevel").decode().strip())
+    except subprocess.CalledProcessError as error:
+        raise InputError("Run inside a Git checkout of the AMW monorepo.") from error
     sha = (
         git(
             root,

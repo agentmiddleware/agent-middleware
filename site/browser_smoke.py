@@ -14,6 +14,13 @@ from playwright.sync_api import expect, sync_playwright
 SITE = Path(__file__).resolve().parent
 ORIGIN = "https://www.agentmiddleware.dev"
 ISSUE = "https://api.agentmiddleware.dev/v1/demo/keys"
+# The homepage's approved Botpress embed: the only external scripts any page
+# may load. The smoke test serves local stubs for them, like every other
+# asset, so a run never contacts Botpress.
+BOTPRESS_SCRIPTS = {
+        "https://cdn.botpress.cloud/webchat/v3.7/inject.js",
+        "https://files.bpcontent.cloud/2025/08/20/22/20250820224742-U4AVK59V.js",
+}
 
 
 @pytest.fixture(scope="module")
@@ -74,12 +81,15 @@ def browser():
 @pytest.fixture
 def page(browser, output, request):
     headers = json.loads((SITE / "vercel.json").read_text())["headers"]
-    policy = {
-        entry["key"]: entry["value"]
+    rules = {
+        rule["source"]: {entry["key"]: entry["value"] for entry in rule["headers"]}
         for rule in headers
-        if rule["source"] == "/(.*)"
-        for entry in rule["headers"]
     }
+    # The homepage document is served under its own rule; every other path
+    # takes the global rule. Fail loudly if a rule disappears, so the smoke
+    # pages can never silently lose their security headers again.
+    policies = {"/": rules["/"], "global": rules["/(.+)"]}
+    assert all(policies.values())
     errors = []
     context = browser.new_context(
         viewport={"width": 390, "height": 844},
@@ -89,12 +99,20 @@ def page(browser, output, request):
 
     def serve(route):
         request = route.request
+        if request.url in BOTPRESS_SCRIPTS:
+            frame = request.frame
+            if frame is not None and urlsplit(frame.url).path in ("", "/"):
+                route.fulfill(
+                    status=200, content_type="application/javascript", body=""
+                )
+                return
         if request.url.startswith(ORIGIN + "/") and request.method == "GET":
             path = urlsplit(request.url).path.lstrip("/")
             file = output / path
             if file.is_dir():
                 file /= "index.html"
             if file.is_file() and file.resolve().is_relative_to(output):
+                policy = policies["/"] if path == "" else policies["global"]
                 route.fulfill(path=file, headers=policy)
                 return
         errors.append(request.url)

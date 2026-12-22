@@ -167,7 +167,18 @@ def test_redact_display_keeps_dotted_and_colon_names() -> None:
 
 @pytest.mark.parametrize(
     "domain",
-    ["x.com", "t.co", "g.co", "a.b.com", "dr.com", "st.io", "example.org"],
+    [
+        "x.com",
+        "t.co",
+        "g.co",
+        "a.b.com",
+        "dr.com",
+        "st.io",
+        "example.org",
+        "sr.ht",
+        "st.ly",
+        "dr.example",
+    ],
 )
 def test_redact_display_removes_short_domains(domain: str) -> None:
     """Short domains must stay redacted; single-letter labels are not initials."""
@@ -239,6 +250,9 @@ def test_scope_display_keeps_real_permit_scopes() -> None:
         "example.com:8080",
         "localhost:8000",
         "printer:8080",
+        "https:example.com",
+        "http:x.com",
+        "example.com:read",
     ],
 )
 def test_scope_display_redacts_urls_paths_and_host_ports(bad_scope: str) -> None:

@@ -26,29 +26,6 @@ _PATH_CHARS = frozenset("/[]\\")
 # comma, dot, and colon are the extra symbols names and short lists need.
 _SAFE_SYMBOLS = frozenset("-+',.:")
 _HONORIFICS = frozenset({"dr", "mr", "mrs", "ms", "st", "jr", "sr", "prof"})
-# Second label after an honorific that is a common TLD stays a host ("dr.com").
-_HOST_TLDS = frozenset(
-    {
-        "com",
-        "org",
-        "net",
-        "edu",
-        "gov",
-        "io",
-        "co",
-        "uk",
-        "us",
-        "info",
-        "biz",
-        "app",
-        "dev",
-        "ai",
-        "xyz",
-        "me",
-        "tv",
-        "cc",
-    }
-)
 
 
 def _allowed_char(ch: str) -> bool:
@@ -76,14 +53,15 @@ def _is_link_like(text: str) -> bool:
     # Trailing-dot honorific alone ("Dr.", "Prof.") before a spaced surname.
     if text.endswith(".") and len(labels) == 1 and labels[0].casefold() in _HONORIFICS:
         return False
-    # Honorific prefixed to a name ("Dr.Smith", "St.Louis"). TLD second labels
-    # such as "dr.com" / "st.io" stay link-like.
+    # Honorific prefixed to a name ("Dr.Smith", "St.Louis"). Lowercase hosts
+    # such as "sr.ht", "st.ly", and "dr.example" stay link-like.
     if (
         not text.endswith(".")
         and len(labels) == 2
         and labels[0].casefold() in _HONORIFICS
         and labels[1].isalpha()
-        and labels[1].casefold() not in _HOST_TLDS
+        and labels[0][:1].isupper()
+        and labels[1][:1].isupper()
     ):
         return False
     return True
@@ -179,12 +157,24 @@ def _receipts_within_block_limit(
 # name, a colon scope, and an ISO timestamp are not links.
 # Tool id: letter-led labels, dots allowed, no scheme, colon, or slash.
 _ACTION = re.compile(r"\A[a-z][a-z0-9_]{0,63}(?:\.[a-z][a-z0-9_]{0,63}){0,8}\Z")
-# Permit scope labels: letter-led, then letters/digits/underscore/dot/hyphen.
-# One or more ``:`` separators so ``slack-hub:dispatch``,
-# ``tool:weather.get:invoke``, and ``billing:charge`` match. Numeric port
-# segments (``printer:8080``) and paths/schemes do not.
-_SCOPE_LABEL = r"[a-z][a-z0-9_.-]{0,63}"
-_SCOPE = re.compile(rf"\A{_SCOPE_LABEL}(?::{_SCOPE_LABEL})+\Z")
+# Permit scope: letter-led resource and action, hyphens allowed, one or more
+# ``:`` separators. Dots belong in a middle tool id (``tool:weather.get:invoke``),
+# not in the first or last label, so scheme-like and host-like colon forms
+# do not match. Numeric port segments do not.
+_SCOPE_SEGMENT = re.compile(r"\A[a-z][a-z0-9_-]{0,63}\Z")
+_SCOPE_TOOL = re.compile(r"\A[a-z][a-z0-9_-]{0,63}(?:\.[a-z][a-z0-9_-]{0,63}){0,8}\Z")
+_SCOPE_SCHEMES = frozenset({"http", "https", "ftp", "file", "ws", "wss"})
+
+
+def _is_permit_scope(value: str) -> bool:
+    parts = value.split(":")
+    if len(parts) < 2 or parts[0] in _SCOPE_SCHEMES:
+        return False
+    if not _SCOPE_SEGMENT.fullmatch(parts[0]) or not _SCOPE_SEGMENT.fullmatch(parts[-1]):
+        return False
+    return all(_SCOPE_TOOL.fullmatch(part) for part in parts[1:-1])
+
+
 # Display ids. These stay off the free-text allowlist so a later character
 # filter cannot rewrite a matching id into a different one.
 _RECEIPT_ID = re.compile(r"\A(?:rcpt-[0-9a-f]{16}|rcpt_[0-9a-z]{4,64})\Z")
@@ -204,7 +194,7 @@ def _action_display(value: str) -> str:
 def _scope_display(scopes: list[str]) -> str:
     if not scopes:
         return "none"
-    shown = [scope if _SCOPE.fullmatch(scope) else _LINK_REMOVED for scope in scopes]
+    shown = [scope if _is_permit_scope(scope) else _LINK_REMOVED for scope in scopes]
     return ", ".join(shown)
 
 

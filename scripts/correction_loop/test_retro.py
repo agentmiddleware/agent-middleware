@@ -200,8 +200,10 @@ class HistoryTests(HistoryCase):
             ("## Validation\nAMW005-SKIP: \n```\noutput\n```\n", True),
             ("## Validation\nno output\n", True),
             (
-                f"## Validation\n<!-- amw-evidence commit={head} exit=1 tree=clean -->\n"
-                "```\noutput\n```\n",
+                (
+                    f"## Validation\n<!-- amw-evidence commit={head} exit=1 tree=clean -->\n"
+                    "```\noutput\n```\n"
+                ),
                 True,
             ),
         )

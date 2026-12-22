@@ -172,7 +172,9 @@ def retrospective_evidence_problems(
 ) -> int:
     findings = checks.scan_pr_evidence(body, shas, changed)
     if evidence == "fenced-output":
-        findings = [f for f in findings if f.detail != "Validation has no evidence block"]
+        findings = [
+            f for f in findings if f.detail != "Validation has no evidence block"
+        ]
     return len(findings)
 
 
@@ -199,9 +201,7 @@ def merged_entry(root: Path, commit: dict, prs: dict[int, dict]) -> dict:
             for node in pr.get(source, {}).get("nodes", [])
             if node["commit"].get("oid")
         ]
-        changed = checks.paths_changed_in_range(
-            root, commit["parent"], commit["sha"]
-        )
+        changed = checks.paths_changed_in_range(root, commit["parent"], commit["sha"])
         entry["evidence_problems"] = retrospective_evidence_problems(
             body, shas, changed, entry["evidence"]
         )

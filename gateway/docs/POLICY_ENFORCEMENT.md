@@ -215,13 +215,25 @@ identity constraints still apply**: wallet and key must still match. Tool scope
 is intentionally not re-checked either, so that a signed *denial* for an
 out-of-scope tool itself remains replayable.
 
-### Cross-key duplicate detection (remote tools only)
+### Cross-key duplicate detection (remote and local tools)
 
 For upstream (`upstream_mcp`) tools, an optional duplicate guard detects when a
 **new** idempotency key carries the same request hash as a prior call on the
 same permit and tool. Same-key replay is unchanged. The check runs inside the
 permit reservation transaction before the new call can spend or dispatch.
 Preflight uses the same filter and is advisory.
+
+For local tools the same guard runs inside
+`PermitService.authorize_and_reserve`, with the same modes, opt-out, window,
+and denial. Local calls write no dispatch attempts, so the prior-execution
+lookup reads receipts, which persist (permit_id, tool, request_hash) for
+every governed call: a prior receipt blocks when its outcome proves the tool
+ran (success, a refunded or unrefunded failure, delivery_uncertain,
+response_rejected), and a denied or unfunded receipt never blocks. Under
+`protect_pending` only unresolved outcomes (delivery_uncertain,
+response_rejected) block, because a local call has no in-flight record for
+the lookup to see; two identical local calls racing in flight are therefore
+not detected, while a repeat that arrives after the first call settles is.
 
 | `MCP_UPSTREAM_DUPLICATE_GUARD` | Behavior within the repeat window |
 | --- | --- |
@@ -319,7 +331,7 @@ authorization guarantee.
 | `permit_aggregate_value_cap_exceeded` | B | Cumulative value cap hit |
 | `permit_constraint_unsupported_for_upstream` | B | Configured upstream call carries a usage constraint without an atomic remote enforcement lifecycle |
 | `intent_id_reused` | B | Caller `intent_id` already bound on this wallet and permit to a different request hash (opt-in cross-key binding) |
-| `duplicate_request_new_key` | B | A matching remote call used a new key. The effective `enforce` mode refuses duplicates. The `protect_pending` mode refuses only active, delivery-uncertain or response-rejected attempts. See [cross-key duplicate detection](#cross-key-duplicate-detection-remote-tools-only). |
+| `duplicate_request_new_key` | B | A matching call used a new key. The effective `enforce` mode refuses duplicates. The `protect_pending` mode refuses only active, delivery-uncertain or response-rejected attempts. See [cross-key duplicate detection](#cross-key-duplicate-detection-remote-and-local-tools). |
 | `permit_forbidden_field:{field}` | B | Banned argument key present |
 | `permit_signature_invalid` | B | Permit signature failed verification |
 | `human_approval_required` | C | Wallet policy demands approval |

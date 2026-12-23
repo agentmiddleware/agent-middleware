@@ -732,6 +732,18 @@ def test_a_passing_run_keeps_its_notes_and_limitations_unlabelled(
     claim, recorded = _scenario(lab_run, "native.key_conflict")["notes"]
     assert claim.startswith("The lab's in-process rail refuses changed parameters")
     assert recorded.startswith("This arm sends a payload the operator never")
+    assert _scenario(lab_run, "native.key_conflict")["final_known_outcome"].endswith(
+        "reuse of the key was refused by the downstream "
+        "(downstream_idempotency_conflict)"
+    )
+    assert _scenario(lab_run, "gateway.key_conflict")["final_known_outcome"].endswith(
+        "reuse of the key was refused before dispatch (idempotency_key_reused)"
+    )
+    report = Path(lab_run["artifacts"]["report"]).read_text()
+    assert (
+        "Agent restart, new key for the same invoice (gateway refuses the "
+        "duplicate):\n  Native baseline effects: 2\n  Gateway effects:         1\n"
+    ) in report
 
 
 # --------------------------------------------------------------------------- #
@@ -818,6 +830,13 @@ def test_a_failed_arm_still_reports_the_fuse_that_let_it_run(
         "This arm sends a payload the operator never authorized and has no "
         "gateway in the path to refuse it. It ran only because the target safety "
         "fuse confirmed the call terminates in the lab's own in-process rail."
+    )
+    # The rail paid the reuse, so the outcome reports that, not a refusal.
+    outcome = conflict["final_known_outcome"]
+    assert "was refused" not in outcome
+    assert outcome.endswith(
+        "reuse of the key returned success, where a refusal "
+        "(downstream_idempotency_conflict) was expected"
     )
 
 
@@ -936,6 +955,15 @@ def test_a_fallback_names_only_the_scenarios_that_failed(
         "debit, 0 refunds, 1 downstream effect, 1 unresolved outcome. Closing the "
         "ambiguity is the caller's and the downstream's job."
     )
+    # The report's restart heading makes no claim this run did not show, and a
+    # scenario that did not run reads "not run", not None.
+    report = Path(summary["artifacts"]["report"]).read_text()
+    assert (
+        "Agent restart, new key for the same invoice:\n"
+        "  Native baseline effects: 2\n"
+        "  Gateway effects:         not run\n"
+    ) in report
+    assert "gateway refuses the duplicate" not in report
 
 
 @pytest.fixture(scope="module")

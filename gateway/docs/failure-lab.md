@@ -274,8 +274,8 @@ Reproduce:
 ```
 
 A run that fails its checks says so at the top of "Remaining limitations".
-Each statement there about the run's results is then made only if the
-scenarios it rests on passed; otherwise it names the ones that failed (or did
+Each statement there about the run's results, and the claim in the agent
+restart heading, is then made only if the scenarios it rests on passed; otherwise it names the ones that failed (or did
 not run) and gives the measured and the expected values. A failed scenario's notes are prefixed
 "Expected, not measured"; notes that record what the run did, such as the
 safety fuse that let an arm run, are not.

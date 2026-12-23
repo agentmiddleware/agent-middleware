@@ -1512,9 +1512,11 @@ class Lab:
             downstream_effects=len(effects),
             duplicate_effects=max(0, len(effects) - 1),
             unresolved_outcomes=0,
-            final_known_outcome=(
-                f"{first.confirmation} settled; the ${CONFLICT_AMOUNT_USD} reuse of "
-                f"the key was refused by the downstream ({second.kind})"
+            final_known_outcome=_conflict_outcome(
+                first,
+                second,
+                refused_kind="downstream_idempotency_conflict",
+                refused="by the downstream",
             ),
             downstream_stored_response=self.rail.stored_response(key),
         )
@@ -1835,9 +1837,11 @@ class Lab:
             downstream_effects=len(effects),
             duplicate_effects=max(0, len(effects) - 1),
             unresolved_outcomes=0,
-            final_known_outcome=(
-                f"{first.confirmation} settled; the ${CONFLICT_AMOUNT_USD} reuse of "
-                f"the key was refused before dispatch ({second.kind})"
+            final_known_outcome=_conflict_outcome(
+                first,
+                second,
+                refused_kind="idempotency_key_reused",
+                refused="before dispatch",
             ),
             gateway_dispatches=self.injector.tool_calls.get(HOP_GATEWAY_DOWNSTREAM, 0),
             debits=after["debit"] - before["debit"],
@@ -2396,6 +2400,29 @@ def software_versions() -> dict[str, Any]:
     }
 
 
+def _conflict_outcome(
+    first: Attempt, second: Attempt, *, refused_kind: str, refused: str
+) -> str:
+    """A key-conflict arm's outcome, stating only what its two calls returned.
+
+    ``refused`` says how the reuse is refused when ``second`` carries
+    ``refused_kind``; any other kind is reported as returned, beside the
+    refusal that was expected.
+    """
+    settled = (
+        f"{first.confirmation} settled"
+        if first.kind == "success"
+        else f"the first call returned {first.kind}"
+    )
+    reuse = f"the ${CONFLICT_AMOUNT_USD} reuse of the key"
+    if second.kind == refused_kind:
+        return f"{settled}; {reuse} was refused {refused} ({second.kind})"
+    return (
+        f"{settled}; {reuse} returned {second.kind}, where a refusal "
+        f"({refused_kind}) was expected"
+    )
+
+
 def _scenario_block(summary: dict[str, Any], scenario: str) -> dict[str, Any] | None:
     for item in summary["scenarios"]:
         if item["scenario"] == scenario:
@@ -2470,11 +2497,22 @@ def render_report(summary: dict[str, Any]) -> str:
     )
 
     restart = summary["comparison"]["agent_restart_new_key"]
+    restart_arms = [
+        _scenario_block(summary, name)
+        for name in ("native.agent_restart_new_key", "gateway.agent_restart_new_key")
+    ]
+    # The heading's claim is what a passing pair of restart arms shows.
+    refusal_shown = all(item is not None and item["ok"] for item in restart_arms)
     out.append(
-        "Agent restart, new key for the same invoice (gateway refuses the duplicate):"
+        "Agent restart, new key for the same invoice"
+        + (" (gateway refuses the duplicate)" if refusal_shown else "")
+        + ":"
     )
-    out.append(f"  Native baseline effects: {restart['native']}")
-    out.append(f"  Gateway effects:         {restart['gateway']}")
+    for label, value in (
+        ("Native baseline effects: ", restart["native"]),
+        ("Gateway effects:         ", restart["gateway"]),
+    ):
+        out.append(f"  {label}{'not run' if value is None else value}")
     out.append("")
 
     latency = summary.get("latency") or {}

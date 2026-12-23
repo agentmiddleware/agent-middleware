@@ -228,8 +228,8 @@ Read across the lost-response rows:
   store, and mints a new key for the same invoice pays twice natively. The
   gateway refuses the second payout as a duplicate (`duplicate_request_new_key`):
   one dispatch, one debit. This covers a duplicate the gateway can recognize; it
-  does not recover an identity the caller lost in general. This is printed under
-  "Remaining limitations" on every run.
+  does not recover an identity the caller lost in general. A passing run prints
+  this under "Remaining limitations".
 - **Added latency** in this run was about 90 ms per call at the median
   (in-process, no sockets, throwaway SQLite). That bounds the gateway's own
   compute and durable-write overhead; it is not a network measurement.
@@ -272,6 +272,13 @@ Reproduce:
   make failure-lab
   saved run: data/failure-lab/<run>/
 ```
+
+A run that fails its checks says so at the top of "Remaining limitations".
+Each statement there about the run's results is then made only if the
+scenarios it rests on passed; otherwise it names the ones that failed (or did
+not run) and gives the measured and the expected values. A failed scenario's notes are prefixed
+"Expected, not measured"; notes that record what the run did, such as the
+safety fuse that let an arm run, are not.
 
 `report.json` carries the same content for machines, plus per-scenario
 checks with observed and expected values, `verdicts`, and `comparison`

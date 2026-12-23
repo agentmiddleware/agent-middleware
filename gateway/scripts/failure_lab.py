@@ -50,6 +50,7 @@ import sys
 import time
 import tomllib
 import uuid
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -1281,14 +1282,21 @@ class Lab:
         self.events.emit("scenario_started")
         section(scenario)
 
-    def _finish(self, measurement: Measurement) -> Measurement:
+    def _finish(
+        self, measurement: Measurement, *, observations: Sequence[str] = ()
+    ) -> Measurement:
+        """Record ``measurement``.
+
+        ``measurement.notes`` describe what a passing scenario shows; a failed
+        one did not show it, so they are labelled. ``observations`` report what
+        this run recorded and are true either way, so they are never labelled.
+        """
         if not measurement.ok:
-            # The notes describe what a passing scenario shows. A failed one
-            # did not show it, so the report must not state it as measured.
             measurement.notes = [
                 f"Expected, not measured (this scenario's checks failed): {note}"
                 for note in measurement.notes
             ]
+        measurement.notes.extend(observations)
         self.events.emit("scenario_finished", measurement=measurement.to_dict())
         self.measurements.append(measurement)
         _print_measurement(measurement)
@@ -1518,12 +1526,18 @@ class Lab:
         )
         m.check("downstream effects", m.downstream_effects, 1)
         m.notes.append(
-            "This arm sends a payload the operator never authorized and has no "
-            "gateway in the path to refuse it. It ran only because the target "
-            "safety fuse confirmed the call terminates in the lab's own "
-            "in-process rail, which implements that refusal."
+            "The lab's in-process rail refuses changed parameters under a key it "
+            "has already used, so the unauthorized payload is not paid."
         )
-        return self._finish(m)
+        return self._finish(
+            m,
+            observations=[
+                "This arm sends a payload the operator never authorized and has "
+                "no gateway in the path to refuse it. It ran only because the "
+                "target safety fuse confirmed the call terminates in the lab's "
+                "own in-process rail."
+            ],
+        )
 
     # -- gateway configurations ---------------------------------------------- #
 
@@ -1734,13 +1748,15 @@ class Lab:
             "It also did not resolve the ambiguity: that is the caller's and the "
             "downstream's job, using the receipt and the forwarded key."
         )
+        observations = []
         if native_key and m.downstream_stored_response:
-            m.notes.append(
-                "Because the key was forwarded, the downstream holds the stored "
-                f"response ({m.downstream_stored_response.get('confirmation')}) an "
-                "operator could look up to close the uncertainty out of band."
+            observations.append(
+                "The key was forwarded, so the downstream holds its stored "
+                f"response ({m.downstream_stored_response.get('confirmation')}) "
+                "under it; an operator can look that up to close a "
+                "delivery_uncertain outcome out of band."
             )
-        return self._finish(m)
+        return self._finish(m, observations=observations)
 
     async def gateway_agent_restart(self) -> Measurement:
         m = await self._gateway(
@@ -1767,11 +1783,12 @@ class Lab:
         m.check("gateway dispatches", m.gateway_dispatches, 1)
         m.check("debits", m.debits, 1)
         m.check("distinct receipts", len(m.receipt_ids), 2)
+        # What the native baseline did is native.agent_restart_new_key's result,
+        # so it is reported there and in the restart limitation, not here.
         m.notes.append(
             "The gateway refused the second payout as a duplicate of the first "
             "even though the caller minted a new key: one dispatch, one debit, "
-            "one downstream effect. The native baseline keys identity on the "
-            "caller's key alone and paid twice."
+            "one downstream effect."
         )
         return self._finish(m)
 
@@ -1996,6 +2013,20 @@ class Lab:
             m = by.get(name)
             return None if m is None else m.unresolved_outcomes
 
+        def shown(value: Any) -> str:
+            return "not measured" if value is None else str(value)
+
+        def downstream_hop_counts(name: str) -> str:
+            m = by.get(name)
+            if m is None:
+                return "not run"
+            return (
+                f"{shown(m.gateway_dispatches)} dispatch(es), {shown(m.debits)} "
+                f"debit(s), {shown(m.refunds)} refund(s), "
+                f"{m.downstream_effects} downstream effect(s), "
+                f"{m.unresolved_outcomes} unresolved outcome(s)"
+            )
+
         existing_effects = effects("existing.lost_response")
         native_effects = effects("native.lost_response")
         gateway_agent_hop_effects = effects("gateway.lost_response.agent_hop")
@@ -2041,6 +2072,37 @@ class Lab:
             ),
         }
 
+        # A statement about this run's results is made only when every scenario
+        # it rests on passed its checks; their effect counts alone are not
+        # enough. Otherwise the report names the scenarios that failed and gives
+        # the measured and the expected values, without asserting that the
+        # fault, the restart or the new key happened in this run. The guard and
+        # the names come from the same list, so they cannot disagree.
+        def failed(*names: str) -> list[str]:
+            return [name for name in names if not (name in by and by[name].ok)]
+
+        def listed(names: list[str]) -> str:
+            if len(names) == 1:
+                return names[0]
+            return ", ".join(names[:-1]) + " and " + names[-1]
+
+        def not_shown(names: list[str], what: str) -> str:
+            if not names:
+                return f"This run does not show {what}."
+            # A scenario with no measurement did not run; it has no checks.
+            ran = [name for name in names if name in by]
+            missing = [name for name in names if name not in by]
+            reasons = []
+            if ran:
+                their = "its" if len(ran) == 1 else "their"
+                reasons.append(f"{listed(ran)} failed {their} checks (see report.json)")
+            if missing:
+                reasons.append(f"{listed(missing)} did not run")
+            return f"{' and '.join(reasons)}, so this run does not show {what}."
+
+        restart_failed = failed(
+            "native.agent_restart_new_key", "gateway.agent_restart_new_key"
+        )
         restart_limitation = (
             "A new business-operation key after an agent restart is a new action in "
             "the native baseline, which paid twice. The gateway refused the "
@@ -2048,23 +2110,74 @@ class Lab:
             "recognize; it does not recover an identity the caller lost in "
             "general."
             if verdicts["gateway_refuses_a_new_key_duplicate_after_restart"]
-            else "A new business-operation key after an agent restart caused "
-            f"{effects('native.agent_restart_new_key')} downstream effect(s) in the "
-            f"native baseline and {effects('gateway.agent_restart_new_key')} "
-            "through the gateway in this run; the expected result is 2 and 1."
+            and not restart_failed
+            else not_shown(
+                restart_failed,
+                "the comparison between the native baseline and the gateway after "
+                "an agent restart with a new key",
+            )
+            + " Measured downstream effects: "
+            f"{shown(effects('native.agent_restart_new_key'))} in the native "
+            f"baseline and {shown(effects('gateway.agent_restart_new_key'))} through "
+            "the gateway; expected 2 and 1."
         )
-        limitations = [
-            restart_limitation,
+        # "What it adds there" is about the gateway in front of a downstream
+        # that honors the key, which is the gateway_native arm.
+        native_failed = failed(
+            "native.lost_response",
+            "gateway.lost_response.agent_hop",
+            "gateway_native.lost_response.agent_hop",
+        )
+        native_lost = by.get("native.lost_response")
+        native_limitation = (
             "When the downstream honors idempotency keys and the client persists "
             "them, the gateway does not reduce downstream effects for this fault "
-            f"(native {effects('native.lost_response')} vs gateway "
-            f"{effects('gateway.lost_response.agent_hop')}). What it adds there is "
-            "an independent signed record, a debit that cannot be taken twice, and "
-            "protection that does not depend on the downstream's own controls.",
+            f"(native {native_effects} vs gateway {gateway_agent_hop_effects}). "
+            "What it adds there is an independent signed record, a debit that "
+            "cannot be taken twice, and protection that does not depend on the "
+            "downstream's own controls."
+            if verdicts["native_baseline_already_handles_this_fault"]
+            and gateway_agent_hop_effects == native_effects
+            and not native_failed
+            else not_shown(
+                native_failed,
+                "the comparison between a correct native baseline and the gateway "
+                "for this fault",
+            )
+            + f" Measured downstream effects: {shown(native_effects)} natively, "
+            f"{shown(gateway_agent_hop_effects)} through the gateway, and "
+            f"{shown(effects('gateway_native.lost_response.agent_hop'))} through the "
+            "gateway in front of the native control; the downstream replayed the "
+            "native retry: "
+            f"{shown(native_lost and native_lost.attempt(2, 'replayed_by_downstream'))}"
+            ". Expected 1, 1, 1 and True."
+        )
+        downstream_hop_arms = (
+            "gateway.lost_response.downstream_hop",
+            "gateway_native.lost_response.downstream_hop",
+        )
+        ambiguity_failed = failed(*downstream_hop_arms)
+        ambiguity_limitation = (
             "delivery_uncertain is preserved, not resolved. The gateway retains the "
             "charge, signs the ambiguity, and never redispatches; the harness's "
             "independent record shows the effect landed once, and the gateway does "
-            "not know that. Closing it is the caller's and the downstream's job.",
+            "not know that. Closing it is the caller's and the downstream's job."
+            if not ambiguity_failed
+            else "delivery_uncertain is meant to be preserved, not resolved: the "
+            "gateway is designed to retain the charge, sign the ambiguity, and not "
+            "redispatch. "
+            + not_shown(ambiguity_failed, "that")
+            + " Measured without a native key: "
+            f"{downstream_hop_counts(downstream_hop_arms[0])}; with a native key: "
+            f"{downstream_hop_counts(downstream_hop_arms[1])}. Expected for each: 1 "
+            "dispatch, 1 debit, 0 refunds, 1 downstream effect, 1 unresolved "
+            "outcome. Closing the ambiguity is the caller's and the downstream's "
+            "job."
+        )
+        limitations = [
+            restart_limitation,
+            native_limitation,
+            ambiguity_limitation,
             "The fault is injected at the HTTP transport of in-process servers, "
             "immediately after the downstream returned. It exercises the same "
             "adapter code a socket timeout would, but it is not a TCP-level fault, "
@@ -2090,11 +2203,19 @@ class Lab:
         if verdicts["gateway_reduces_effects_vs_native_baseline"]:
             # The lab must not be able to "win" against a correct baseline.
             ok = False
+        if any(
+            name not in by
+            for name in (*restart_failed, *native_failed, *ambiguity_failed)
+        ):
+            # A scenario the report relies on did not run, so the run cannot
+            # pass, whichever verdicts happen not to read that scenario.
+            ok = False
         if not ok:
             limitations.insert(
                 0,
-                "This run failed its checks, so the statements below describe the "
-                "expected behaviour, not what this run measured.",
+                "This run failed its checks. Each statement below about this run's "
+                "results either held in this run or gives the measured and the "
+                "expected values.",
             )
 
         return {

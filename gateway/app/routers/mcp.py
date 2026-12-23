@@ -4093,6 +4093,7 @@ async def _reserve_governed_invocation(
                 estimated_credits=call.registered_cost,
                 key_id=call.key_id,
                 arguments=call.arguments,
+                request_hash=effective_request_hash,
             )
         )
         try:

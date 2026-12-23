@@ -43,13 +43,21 @@ async function evaluate({
   allowWarnings = false,
   allowErrors = false,
   expectStatuses = 1,
+  headRepo,
 } = {}) {
   const statuses = [];
   const failures = [];
   const calls = [];
   const warnings = [];
   const errors = [];
-  const pr = { number: 1, head: { ref: branch, sha: HEAD }, body, labels, commits: commitCount };
+  const pr = {
+    number: 1,
+    head: { ref: branch, sha: HEAD, ...(headRepo ? { repo: { full_name: headRepo } } : {}) },
+    base: { repo: { full_name: 'example/example' } },
+    body,
+    labels,
+    commits: commitCount,
+  };
   const context = {
     repo: { owner: 'example', repo: 'example' },
     payload: { pull_request: pr },
@@ -315,6 +323,55 @@ test('a failed success status publication fails the job', async () => {
   assert.deepEqual(result.failures, ['status API down']);
   assert.ok(result.warnings.some((message) => message.includes('Failed to create commit status') && message.includes('status API down')));
   assert.deepEqual(result.errors, ['Unexpected error: status API down']);
+});
+
+function refusedStatus(status = 403) {
+  return async () => {
+    throw Object.assign(new Error('Resource not accessible by integration'), { status });
+  };
+}
+
+test('a fork pull request passes when the read-only token cannot post the status', async () => {
+  const result = await evaluate({
+    reviews: [review()],
+    headRepo: 'contributor/example',
+    createCommitStatus: refusedStatus(),
+    expectStatuses: 0,
+  });
+  assert.deepEqual(result.failures, []);
+});
+
+test('a fork pull request without a PASS still fails with the gate verdict', async () => {
+  const result = await evaluate({
+    headRepo: 'contributor/example',
+    createCommitStatus: refusedStatus(),
+    expectStatuses: 0,
+  });
+  assert.deepEqual(result.failures, [NO_PASS]);
+});
+
+test('a refused status on a same-repository pull request still fails the job', async () => {
+  const result = await evaluate({
+    reviews: [review()],
+    headRepo: 'example/example',
+    createCommitStatus: refusedStatus(),
+    allowWarnings: true,
+    allowErrors: true,
+    expectStatuses: 0,
+  });
+  assert.deepEqual(result.failures, ['Resource not accessible by integration']);
+});
+
+test('a fork pull request still fails the job when the status API fails for another reason', async () => {
+  const result = await evaluate({
+    reviews: [review()],
+    headRepo: 'contributor/example',
+    createCommitStatus: refusedStatus(500),
+    allowWarnings: true,
+    allowErrors: true,
+    expectStatuses: 0,
+  });
+  assert.deepEqual(result.failures, ['Resource not accessible by integration']);
 });
 
 test('concurrency group includes the pull request head SHA', () => {

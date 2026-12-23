@@ -87,6 +87,13 @@ jobs:
 
             const ALLOWED_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 
+            // A pull request from a fork runs with a read-only token, so GitHub refuses
+            // the commit status with 403. The verdict is then carried by this job's own
+            // result, which lands on the PR head under the same name.
+            const headRepo = pr.head?.repo?.full_name;
+            const baseRepo = pr.base?.repo?.full_name;
+            const fromFork = Boolean(headRepo && baseRepo && headRepo !== baseRepo);
+
             let statusPosted = false;
             async function setCommitStatus(state, description) {
               if (statusPosted) {
@@ -106,6 +113,10 @@ jobs:
                 });
                 core.info(`Created commit status '${state}' on ${headSha}: ${description}`);
               } catch (err) {
+                if (fromFork && err.status === 403) {
+                  core.info(`Commit status '${state}' not posted on ${headSha}: the token for a fork pull request is read-only. This job's result carries the verdict.`);
+                  return;
+                }
                 core.warning(`Failed to create commit status on ${headSha}: ${err.message}`);
                 throw err;
               }

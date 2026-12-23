@@ -67,6 +67,7 @@ jobs:
       - name: Test uptime probes offline
         run: |
           python3 -m unittest discover -s scripts/ops -p test_uptime_probe.py
+          python3 -m unittest discover -s scripts/ops -p test_demo_echo_contract.py
           bash scripts/ci/uptime-api-json-acceptance.sh
           node --test scripts/ci/uptime-cadence.test.mjs
       - id: d

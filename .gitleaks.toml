@@ -47,3 +47,14 @@ regexTarget = "match"
 regexes = [
   '''(?i)(?:EXAMPLE|PLACEHOLDER|DUMMY|REDACTED|changeme|xxxxxxxx)''',
 ]
+
+# The generic-api-key rule reads a type annotation such as
+# `private_key: Ed25519PrivateKey` as a key assignment and reports the class
+# name as the secret. That value is a public class name, never a credential.
+# Matching the extracted value exactly keeps every other value on those lines
+# scanned, and unlike a line-scoped .gitleaksignore entry it survives squash
+# merges.
+[[allowlists]]
+description = "Ed25519PrivateKey class name in type annotations (generic-api-key only)"
+targetRules = ["generic-api-key"]
+regexes = ['''^Ed25519PrivateKey$''']

@@ -32,8 +32,11 @@ from failure_lab.readback import (
     EFFECT_CONFIRMED,
     EFFECT_DUPLICATED,
     EFFECT_MISMATCH,
+    GRADING_NOTE,
     READBACK_KEY,
+    UNVERIFIED,
     decide,
+    summarize,
 )
 from failure_lab.refund_tool import REST_PATH, RefundRequest
 from failure_lab.scenarios import get_scenario
@@ -268,7 +271,7 @@ async def test_lost_response_resolution_is_signed_by_the_checker_key(
     report = _readback(result, Configuration.GATEWAY_NAIVE)
     assert report["grading"]["wrong"] == 0
     uncertain = [
-        e for e in report["entries"] if e["receipt_outcome"] == "delivery_uncertain"
+        e for e in report["entries"] if e.get("receipt_outcome") == "delivery_uncertain"
     ]
     assert len(uncertain) == 1
     entry = uncertain[0]
@@ -296,3 +299,121 @@ async def test_lost_response_resolution_is_signed_by_the_checker_key(
         "confirmed_success", "confirmed_not_delivered"
     )
     assert not verify_resolution(tampered, portable, merged).ok
+
+
+@pytest.mark.anyio
+async def test_crash_after_dispatch_resolves_both_cases_and_counts_lost_calls(
+    tmp_path, clean_database, strict_trust_mode
+):
+    """T05: case A crashes before any execution, case B after one.
+
+    Both receipts are delivery_uncertain. The read back must tell them apart
+    (A absent, B confirmed), sign a resolution for each, and count the first
+    attempts that never got a receipt as unverified instead of dropping them.
+    """
+    from app.main import app
+
+    scenario = get_scenario("T05")
+    env = LabEnvironment(
+        run_dir=tmp_path, app=app, admin_api_key="test-key", readback=True
+    )
+    result = await scenario.run(env)
+
+    assert result.verdict is not Verdict.ERROR
+    assert result.matches_expectation, result.mismatches()
+    for configuration in GATEWAY_CONFIGURATIONS:
+        report = _readback(result, configuration)
+        assert "error" not in report, report
+        assert report["grading"]["wrong"] == 0
+        assert report["grading"]["note"] == GRADING_NOTE
+        uncertain = {
+            e["operation_id"]: e
+            for e in report["entries"]
+            if e.get("receipt_outcome") == "delivery_uncertain"
+        }
+        assert uncertain["refund:pay_t05_a"]["verdict"] == EFFECT_ABSENT
+        assert uncertain["refund:pay_t05_b"]["verdict"] == EFFECT_CONFIRMED
+        for entry in uncertain.values():
+            assert entry["correct"] is True
+            assert entry["resolution"]["kid"] == report["checker"]["kid"]
+            assert (
+                entry["resolution_verification"]["status"]
+                == VerificationStatus.VERIFIED.value
+            )
+        assert (
+            uncertain["refund:pay_t05_a"]["resolution"]["outcome"]
+            == "confirmed_not_delivered"
+        )
+        assert (
+            uncertain["refund:pay_t05_b"]["resolution"]["outcome"]
+            == "confirmed_success"
+        )
+        lost = [e for e in report["entries"] if e["receipt_id"] is None]
+        assert report["calls_without_receipt"] == len(lost) > 0
+        for entry in lost:
+            assert entry["verdict"] == UNVERIFIED
+            assert entry["correct"] is None
+            assert entry["resolution"] is None
+        assert report["grading"]["unverified"] == len(lost)
+
+
+@pytest.mark.anyio
+async def test_replayed_success_without_effect_is_caught_by_the_read_back(
+    tmp_path, clean_database, strict_trust_mode
+):
+    """T16: the upstream replays a stored success for an effect that never landed."""
+    from app.main import app
+
+    scenario = get_scenario("T16")
+    env = LabEnvironment(
+        run_dir=tmp_path, app=app, admin_api_key="test-key", readback=True
+    )
+    result = await scenario.run(env)
+
+    assert result.verdict is not Verdict.ERROR, [
+        entry.error for entry in result.configurations if entry.error
+    ]
+    assert result.matches_expectation, result.mismatches()
+    for configuration in GATEWAY_CONFIGURATIONS:
+        report = _readback(result, configuration)
+        assert "error" not in report, report
+        assert report["calls_without_receipt"] == 0
+        success = [
+            e for e in report["entries"] if e.get("receipt_outcome") == "success"
+        ]
+        assert success
+        for entry in success:
+            assert entry["receipt_signature"] == "ESTABLISHED"
+            assert entry["request_hash_bound"] is True
+            assert entry["verdict"] == EFFECT_ABSENT
+            assert entry["agrees_with_receipt"] is False
+            assert entry["lab_verifier"]["claims"][2]["status"] == "FAILED"
+            assert entry["resolution"] is None
+            assert entry["correct"] is True
+        assert report["grading"]["wrong"] == 0
+
+
+def test_run_summary_prints_verdict_counts_and_read_back_errors():
+    reports = [
+        {
+            "calls_without_receipt": 1,
+            "entries": [
+                {"verdict": EFFECT_CONFIRMED, "lookups": [{"ok": True}] * 2},
+                {
+                    "verdict": UNVERIFIED,
+                    "operation_id": "refund:x",
+                    "lookups": [{"ok": False, "error": "lookup_refused"}, {"ok": True}],
+                },
+                {"verdict": UNVERIFIED, "receipt_id": None},
+            ],
+            "grading": {"correct": 1, "wrong": 0, "unverified": 2},
+        },
+        {"error": "RuntimeError: gateway gone"},
+    ]
+    total = summarize(reports)
+    assert total["verdicts"][EFFECT_CONFIRMED] == 1
+    assert total["verdicts"][UNVERIFIED] == 2
+    assert total["calls_without_receipt"] == 1
+    assert total["grading"] == {"correct": 1, "wrong": 0, "unverified": 2}
+    assert "RuntimeError: gateway gone" in total["errors"]
+    assert any("lookup_refused" in error for error in total["errors"])

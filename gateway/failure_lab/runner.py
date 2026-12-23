@@ -1139,6 +1139,7 @@ def summary_lines(run: LabRun) -> list[str]:
         lines.append(f"  {error['test_id']} raised: {error['error']}")
     if run.errors or any(row["mismatches"] for row in rows):
         lines.append("")
+    lines.extend(_readback_lines(run))
     if run.bundle is not None:
         lines.append(f"evidence bundle:  {run.bundle.directory}")
         lines.append(f"manifest sha256:  {run.bundle.manifest_sha256}")
@@ -1162,6 +1163,37 @@ def summary_lines(run: LabRun) -> list[str]:
         "unannounced improvement fails this run for the same reason a "
         "regression does. No risk score is computed anywhere."
     )
+    return lines
+
+
+def _readback_lines(run: LabRun) -> list[str]:
+    """Verdict counts and any error from ``--readback``, totalled over the run."""
+    from failure_lab.readback import GRADING_NOTE, READBACK_KEY, summarize
+
+    reports = [
+        configuration.extra[READBACK_KEY]
+        for result in run.results
+        for configuration in result.configurations
+        if READBACK_KEY in configuration.extra
+    ]
+    if not reports:
+        return []
+    total = summarize(reports)
+    counts = "  ".join(f"{name} {n}" for name, n in total["verdicts"].items())
+    grading = total["grading"]
+    lines = [
+        f"read back ({len(reports)} gateway configurations): {counts}",
+        f"  calls with no receipt (counted as unverified): {total['calls_without_receipt']}",
+        f"  graded against the effect ledger: {grading['correct']} correct, "
+        f"{grading['wrong']} wrong, {grading['unverified']} unverified",
+        f"  {GRADING_NOTE}",
+    ]
+    if total["errors"]:
+        lines.append(f"  read back errors ({len(total['errors'])}):")
+        lines.extend(f"    {error}" for error in total["errors"])
+    else:
+        lines.append("  read back errors: none")
+    lines.append("")
     return lines
 
 

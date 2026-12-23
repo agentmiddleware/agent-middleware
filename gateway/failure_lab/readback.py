@@ -32,7 +32,10 @@ Verdicts, one per receipt but about the receipt's operation, from two lookups ta
 * ``effect_mismatch``: exactly one refund, but a field differs.
 * ``effect_duplicated``: more than one refund for the operation.
 * ``unverified``: the receipt, its binding or the lookup could not be
-  established, or the two lookups disagreed.
+  established, or the two lookups disagreed. A journaled call that got no
+  receipt back (a client timeout, or a first attempt whose response never
+  arrived) is also reported, as ``unverified``, so it is counted rather than
+  left out.
 
 For a ``delivery_uncertain`` receipt whose verdict is ``effect_confirmed`` or
 ``effect_absent``, the checker also signs a resolution-v0.1 record
@@ -330,11 +333,14 @@ async def check_target(
     for entry in journal:
         by_hash.setdefault(journal_request_hash(entry), entry)
     receipt_ids: list[str] = []
+    no_receipt: list[tuple[int, dict[str, Any]]] = []
     per_operation: dict[str, set[str]] = {}
-    for entry in journal:
+    for index, entry in enumerate(journal):
         rid = entry.get("receipt_id")
         if rid and rid not in receipt_ids:
             receipt_ids.append(rid)
+        elif not rid:
+            no_receipt.append((index, entry))
         operation_id = entry.get("arguments", {}).get("operation_id")
         if rid and isinstance(operation_id, str):
             per_operation.setdefault(operation_id, set()).add(rid)
@@ -363,14 +369,43 @@ async def check_target(
                     settle_seconds=settle_seconds,
                 )
             )
+    receipts_checked = len(entries)
+    entries.extend(_no_receipt_entry(index, call) for index, call in no_receipt)
     return {
         "version": READBACK_VERSION,
         "checker": {"kid": key.kid, "key_set": {"keys": [key.key_set_entry()]}},
         "gateway_trust_keys": trust_keys,
         "settle_seconds": settle_seconds,
         "journal_calls": len(journal),
-        "receipts_checked": len(entries),
+        "receipts_checked": receipts_checked,
+        "calls_without_receipt": len(no_receipt),
         "entries": entries,
+    }
+
+
+def _no_receipt_entry(index: int, call: dict[str, Any]) -> dict[str, Any]:
+    """A journaled call that never got a receipt back is unverified, not skipped.
+
+    With no receipt there is no signed ``request_hash`` to bind the call to,
+    so nothing about its effect can be pinned on it. Leaving it out would
+    make the decided verdicts look like the whole run.
+    """
+    arguments = call.get("arguments") or {}
+    operation_id = arguments.get("operation_id")
+    return {
+        "receipt_id": None,
+        "journal_index": index,
+        "operation_id": operation_id if isinstance(operation_id, str) else None,
+        "journal_arguments": dict(arguments),
+        "request_hash_bound": False,
+        "verdict": UNVERIFIED,
+        "reason": (
+            "no receipt came back for this call (a client timeout or a first "
+            "attempt whose response never arrived), so there is nothing signed "
+            "to bind it to"
+        ),
+        "resolution": None,
+        "resolution_note": "no receipt, nothing to resolve",
     }
 
 
@@ -522,7 +557,10 @@ def grade(report: dict[str, Any], ledger: EffectLedger) -> dict[str, Any]:
             {name: getattr(effect, name) for name in (*MATCH_FIELDS, "operation_id")}
             for effect in ledger.effects(operation_id)
         ]
-        truth, _ = decide(rows, entry["signed_arguments"])
+        arguments = (
+            entry.get("signed_arguments") or entry.get("journal_arguments") or {}
+        )
+        truth, _ = decide(rows, arguments)
         entry["ground_truth"] = {"verdict": truth, "ledger_rows": len(rows)}
         if verdict == UNVERIFIED:
             entry["correct"] = None
@@ -532,9 +570,57 @@ def grade(report: dict[str, Any], ledger: EffectLedger) -> dict[str, Any]:
         counts["correct" if entry["correct"] else "wrong"] += 1
     report["grading"] = {
         "source": "independent-effect-ledger, read after every verdict was decided",
+        "note": GRADING_NOTE,
         **counts,
     }
     return report
+
+
+#: What ``correct`` does and does not mean. The lookup and the ledger read the
+#: same SQLite file and are judged by the same :func:`decide`, so agreement
+#: shows the check reads and binds the right rows, not that it is accurate
+#: against an independent source.
+GRADING_NOTE = (
+    "the lookup and the grading read the same ledger with the same rule, so "
+    "correct means the read back is consistent with that ledger; it is not an "
+    "accuracy figure"
+)
+
+
+def summarize(reports: list[dict[str, Any]]) -> dict[str, Any]:
+    """Total verdict counts and read back errors across configuration reports."""
+    verdicts = dict.fromkeys(VERDICTS, 0)
+    grading = {"correct": 0, "wrong": 0, "unverified": 0}
+    errors: list[str] = []
+    calls_without_receipt = 0
+    for report in reports:
+        if "error" in report:
+            errors.append(str(report["error"]))
+            continue
+        calls_without_receipt += int(report.get("calls_without_receipt", 0))
+        for entry in report.get("entries", []):
+            verdict = entry.get("verdict")
+            if verdict in verdicts:
+                verdicts[verdict] += 1
+            if entry.get("lookups") and any(
+                not lookup.get("ok") for lookup in entry["lookups"]
+            ):
+                errors.append(
+                    f"lookup failed for {entry.get('operation_id')}: "
+                    + "; ".join(
+                        str(lookup.get("error"))
+                        for lookup in entry["lookups"]
+                        if not lookup.get("ok")
+                    )
+                )
+        for name in grading:
+            grading[name] += int(report.get("grading", {}).get(name, 0))
+    return {
+        "verdicts": verdicts,
+        "grading": grading,
+        "calls_without_receipt": calls_without_receipt,
+        "errors": errors,
+    }
 
 
 __all__ = [
@@ -544,6 +630,7 @@ __all__ = [
     "EFFECT_CONFIRMED",
     "EFFECT_DUPLICATED",
     "EFFECT_MISMATCH",
+    "GRADING_NOTE",
     "READBACK_KEY",
     "READBACK_VERSION",
     "UNVERIFIED",
@@ -556,4 +643,5 @@ __all__ = [
     "grade",
     "journal_request_hash",
     "lookup_refunds",
+    "summarize",
 ]

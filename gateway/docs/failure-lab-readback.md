@@ -27,7 +27,9 @@ in `results.json`. The code is [`failure_lab/readback.py`](../failure_lab/readba
 | Binding | The receipt's signed `request_hash`, recomputed from the journal entry | Trust in the journal alone |
 | What landed | `GET /refunds?operation_id=...` on the tool, behind the tool's own bearer credential | `/__lab/effects` or the control token |
 
-`GET /refunds` is read only. It never calls the tool body, it answers 503 while
+`GET /refunds` is a route on the simulated tool itself
+([`failure_lab/refund_tool.py`](../failure_lab/refund_tool.py)), not only in the
+lab harness. It is read only. It never calls the tool body, it answers 503 while
 the simulated downstream is down, and it leaves out the lab's grading fields
 (`execution_ordinal`, `worker_pid`, `configuration`). `/__lab/effects` stays
 ground truth for grading only: the ledger is read after every verdict is
@@ -46,7 +48,12 @@ refund row names no dispatch.
 | `effect_absent` | No refund |
 | `effect_mismatch` | Exactly one refund, and a compared field differs |
 | `effect_duplicated` | More than one refund |
-| `unverified` | The receipt signature, the `request_hash` binding or the lookup could not be established |
+| `unverified` | The receipt signature, the `request_hash` binding or the lookup could not be established, or the call got no receipt back |
+
+A journaled call that got no receipt back (a client timeout, or a first
+attempt whose response never arrived, as in T05) has nothing signed to bind it
+to. It is reported as its own `unverified` entry with `receipt_id: null`, and
+`calls_without_receipt` counts them, so they are not left out of the totals.
 
 Each entry also carries the lab verifier's `DOWNSTREAM_EXECUTION_ESTABLISHED`
 claim, fed with this read as its independent observation, and
@@ -58,6 +65,15 @@ says how many, `agrees_with_receipt` is `null` and nothing is signed.
 `grade` then applies the same rule to the effect ledger. `correct` is true or
 false per decided verdict; `unverified` is counted separately and never
 scored.
+
+`correct` is not an accuracy figure. The lookup and the grading read the same
+ledger with the same rule (`decide`), so a correct verdict shows the read back
+found and bound the right rows, not that it would be right against an
+independent source. The report says so in `grading.note`.
+
+At the end of a run the terminal summary totals the verdicts over every
+gateway configuration, the calls with no receipt, the grading counts and any
+read back error (a failed lookup, or a check that raised).
 
 ## Signed resolutions
 

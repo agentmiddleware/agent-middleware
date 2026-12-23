@@ -15,7 +15,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import col
 
-from app.core.config import DuplicateGuardMode, get_settings
+from app.core.config import (
+    DuplicateGuardMode,
+    effective_duplicate_guard_mode,
+    get_settings,
+)
 from app.core.credits import credit_amount_fits_storage
 from app.core.resilience import (
     WRITE_CONFLICT_MAX_ATTEMPTS,
@@ -335,6 +339,66 @@ def permit_model_to_response(model: PermitModel) -> PermitResponse:
         allow_identical_repeats=model.allow_identical_repeats,
         repeat_window_seconds=model.repeat_window_seconds,
     )
+
+
+# Receipt outcomes that prove a local call actually ran its tool. A denied or
+# unfunded call never dispatched, so its receipt must not block a later call
+# under a fresh key. This is the receipt-side mirror of the dispatch-attempt
+# rule in find_blocking_duplicate: an attempt that returned an error before
+# dispatch cannot block.
+_LOCAL_DISPATCHED_RECEIPT_OUTCOMES = frozenset(
+    {
+        "success",
+        "failed_refunded",
+        "failed_unrefunded",
+        "delivery_uncertain",
+        "response_rejected",
+    }
+)
+# Outcomes whose delivery is still unresolved. Under protect_pending only
+# these block, mirroring the pending-only attempt states.
+_LOCAL_UNRESOLVED_RECEIPT_OUTCOMES = frozenset(
+    {"delivery_uncertain", "response_rejected"}
+)
+
+
+async def find_blocking_duplicate_receipt(
+    session: AsyncSession,
+    permit: PermitModel,
+    tool_name: str,
+    request_hash: str,
+    *,
+    pending_only: bool = False,
+) -> ReceiptModel | None:
+    """Latest prior local receipt that a fresh-key repeat would duplicate.
+
+    Local calls write no dispatch-attempt rows, so the cross-key duplicate
+    lookup for the local backend reads receipts, which already persist
+    (permit_id, tool, request_hash) for every governed call. The window
+    resolution matches find_blocking_duplicate: the permit's own
+    repeat_window_seconds when set, else the configured default.
+    """
+    window = permit.repeat_window_seconds
+    if window is None:
+        window = get_settings().MCP_UPSTREAM_DUPLICATE_WINDOW_SECONDS
+    outcomes = (
+        _LOCAL_UNRESOLVED_RECEIPT_OUTCOMES
+        if pending_only
+        else _LOCAL_DISPATCHED_RECEIPT_OUTCOMES
+    )
+    stmt = (
+        select(ReceiptModel)
+        .where(
+            col(ReceiptModel.permit_id) == permit.permit_id,
+            col(ReceiptModel.tool) == tool_name,
+            col(ReceiptModel.request_hash) == request_hash,
+            col(ReceiptModel.created_at) >= utc_now() - timedelta(seconds=window),
+            col(ReceiptModel.outcome).in_(outcomes),
+        )
+        .order_by(col(ReceiptModel.created_at).desc())
+        .limit(1)
+    )
+    return (await session.execute(stmt)).scalar_one_or_none()
 
 
 class PermitService:
@@ -741,6 +805,7 @@ class PermitService:
         estimated_credits: Decimal,
         key_id: str | None = None,
         arguments: dict[str, Any] | None = None,
+        request_hash: str | None = None,
     ) -> PermitValidation:
         """Atomically authorize an action and reserve its permit budget.
 
@@ -770,6 +835,24 @@ class PermitService:
                     )
                     if not validation.allowed:
                         return validation
+                    # Cross-key duplicate detection for the local backend,
+                    # mirroring the upstream guard in
+                    # McpDispatchAttemptService.authorize_reserve_and_prepare.
+                    # The caller passes the invocation's request hash (the
+                    # idempotency key is not an input to it), and prior local
+                    # executions are read back from their receipts, the only
+                    # durable record a local call writes. Callers that cannot
+                    # supply the hash (ACP bridge, x402) skip the guard, as
+                    # they do not write receipts keyed by it.
+                    if request_hash is not None:
+                        duplicate_denial = await self._duplicate_guard_denial(
+                            session=session,
+                            model=model,
+                            tool_name=tool_name,
+                            request_hash=request_hash,
+                        )
+                        if duplicate_denial is not None:
+                            return duplicate_denial
                     # Reserve atomically: a single guarded UPDATE enforces the
                     # cap at the row level, so two concurrent reservations cannot
                     # both pass even on SQLite, where the FOR UPDATE above is a
@@ -1016,6 +1099,78 @@ class PermitService:
                 return validation
 
         return await self._run_with_write_retry(_once)
+
+    async def _duplicate_guard_denial(
+        self,
+        *,
+        session: AsyncSession,
+        model: PermitModel,
+        tool_name: str,
+        request_hash: str,
+    ) -> PermitValidation | None:
+        """Apply the cross-key duplicate guard to one local authorization.
+
+        Returns the zero-debit denial when an enforcing mode blocks the
+        call, and None when the call may proceed (including log mode, which
+        records the detection and allows). Mode resolution, the read-only
+        classification, the permit opt-out, and the denial reason are shared
+        with the upstream guard; only the prior-execution lookup differs,
+        because local calls write receipts rather than dispatch attempts.
+        """
+        # Late import: mcp_dispatch_attempts imports this module at module
+        # level, so the shared guard helpers can only be imported here.
+        from app.services.mcp_dispatch_attempts import (
+            DUPLICATE_DENIAL_REASON_CODE,
+            governed_tool_is_read_only,
+            record_duplicate_guard_block,
+            snapshot_tool_contract,
+        )
+
+        settings = get_settings()
+        honors_key, _status_endpoint = snapshot_tool_contract(tool_name)
+        duplicate_mode = effective_duplicate_guard_mode(
+            settings.MCP_UPSTREAM_DUPLICATE_GUARD,
+            honors_key,
+            read_only=governed_tool_is_read_only(tool_name),
+            overrides_raw=settings.MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES,
+            tool_name=tool_name,
+        )
+        if duplicate_mode == DuplicateGuardMode.OFF or model.allow_identical_repeats:
+            return None
+        blocking_prior = await find_blocking_duplicate_receipt(
+            session,
+            model,
+            tool_name,
+            request_hash,
+            pending_only=duplicate_mode == DuplicateGuardMode.PROTECT_PENDING,
+        )
+        if blocking_prior is None:
+            return None
+        msg = (
+            f"Duplicate request detected: new idempotency key with "
+            f"identical request hash (permit={model.permit_id}, "
+            f"tool={tool_name}, request_hash={request_hash[:16]}..., "
+            f"prior_receipt={blocking_prior.receipt_id}, "
+            f"prior_outcome={blocking_prior.outcome}, "
+            f"effective_mode={duplicate_mode.value})"
+        )
+        if duplicate_mode == DuplicateGuardMode.LOG:
+            logger.warning(f"{msg} - allowing in observe mode")
+            record_duplicate_guard_block(duplicate_mode)
+            return None
+        # Both enforcement modes use the same zero-debit denial.
+        logger.info(msg)
+        record_duplicate_guard_block(duplicate_mode)
+        return PermitValidation(
+            False,
+            DUPLICATE_DENIAL_REASON_CODE,
+            model,
+            {
+                "prior_receipt_id": blocking_prior.receipt_id,
+                "prior_outcome": blocking_prior.outcome,
+                "request_hash": request_hash,
+            },
+        )
 
     async def _run_with_write_retry(self, operation):
         """Run one full-transaction DB operation, restarting it on transient

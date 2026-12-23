@@ -230,6 +230,20 @@ _duplicate_guard_metrics = {
 
 DUPLICATE_DENIAL_REASON_CODE = "duplicate_request_new_key"
 
+
+def record_duplicate_guard_block(mode: DuplicateGuardMode) -> None:
+    """Count one duplicate-guard detection in the process-local metrics.
+
+    Shared by the upstream guard below and the local-backend guard in
+    PermitService.authorize_and_reserve, so both backends report through
+    the same counters.
+    """
+    if mode == DuplicateGuardMode.LOG:
+        _duplicate_guard_metrics["log_mode_blocks"] += 1
+    else:
+        _duplicate_guard_metrics["enforce_mode_blocks"] += 1
+
+
 DUPLICATE_GUARD_METRIC_SCOPES: dict[str, dict[str, Any]] = {
     "log_mode_blocks": {
         "scope": "process_local",
@@ -1258,10 +1272,10 @@ class McpDispatchAttemptService:
                             )
                             if duplicate_mode == DuplicateGuardMode.LOG:
                                 logger.warning(f"{msg} - allowing in observe mode")
-                                _duplicate_guard_metrics["log_mode_blocks"] += 1
+                                record_duplicate_guard_block(duplicate_mode)
                             else:  # Both enforcement modes use the same zero-debit denial.
                                 logger.info(msg)
-                                _duplicate_guard_metrics["enforce_mode_blocks"] += 1
+                                record_duplicate_guard_block(duplicate_mode)
                                 return (
                                     PermitValidation(
                                         False,

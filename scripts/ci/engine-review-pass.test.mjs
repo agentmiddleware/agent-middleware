@@ -41,6 +41,13 @@ async function evaluate({
   labels = [],
   createCommitStatus,
   headRepo = { full_name: 'example/example' },
+  openPulls = [],
+  openPullsLater = openPulls,
+  failingEndpoint = null,
+  eventName = 'pull_request',
+  action = 'opened',
+  payloadExtras = {},
+  number = 1,
   allowWarnings = false,
   allowErrors = false,
   expectStatuses = 1,
@@ -48,13 +55,15 @@ async function evaluate({
   const statuses = [];
   const failures = [];
   const calls = [];
+  const params = {};
   const warnings = [];
   const errors = [];
   const infos = [];
-  const pr = { number: 1, head: { ref: branch, sha: HEAD, repo: headRepo }, body, labels, commits: commitCount };
+  const pr = { number, head: { ref: branch, sha: HEAD, repo: headRepo }, body, labels, commits: commitCount };
   const context = {
     repo: { owner: 'example', repo: 'example' },
-    payload: { pull_request: pr },
+    eventName,
+    payload: { ...payloadExtras, action, pull_request: pr },
     runId: 1,
     workflow: 'PR Guards',
   };
@@ -69,15 +78,21 @@ async function evaluate({
         listReviews: 'reviews',
         listReviewComments: 'reviewComments',
         listCommits: 'commits',
+        list: 'openPulls',
       },
       issues: { listComments: 'issueComments' },
       actions: { listWorkflowRunsForRepo: 'runs' },
     },
-    paginate: async (endpoint) => {
+    paginate: async (endpoint, args) => {
       calls.push(endpoint);
+      params[endpoint] = args;
+      if (endpoint === failingEndpoint) throw new Error('API down');
       if (endpoint === 'reviews') return reviews;
       if (endpoint === 'issueComments' || endpoint === 'reviewComments') return comments;
       if (endpoint === 'commits') return commits;
+      if (endpoint === 'openPulls') {
+        return calls.filter((call) => call === 'openPulls').length === 1 ? openPulls : openPullsLater;
+      }
       assert.equal(endpoint, 'runs', 'Unexpected GitHub endpoint');
       return [];
     },
@@ -96,8 +111,12 @@ async function evaluate({
     assert.equal(statuses[0].sha, HEAD);
     assert.equal(statuses[0].context, 'Engine Review Pass');
   }
-  return { status: statuses[0], statuses, failures, calls, warnings, errors, infos };
+  return { status: statuses[0], statuses, failures, calls, params, warnings, errors, infos };
 }
+
+// Every run lists open pull requests first (the shared head SHA check); tests
+// about which reviews, comments or commits a run reads leave that call out.
+const withoutListing = (calls) => calls.filter((call) => call !== 'openPulls');
 
 function expectVerdict(result, failure = null) {
   assert.equal(result.status.state, failure ? 'failure' : 'success');
@@ -144,14 +163,14 @@ for (const branch of ['cursor', '/cursor', '']) {
   test(`invalid author branch ${JSON.stringify(branch)} fails before reading reviews`, async () => {
     const result = await evaluate({ branch, reviews: [review()] });
     expectVerdict(result, INVALID_AUTHOR);
-    assert.deepEqual(result.calls, []);
+    assert.deepEqual(withoutListing(result.calls), []);
   });
 }
 
 test('unknown/fix without an Author-Engine declaration fails before reading reviews', async () => {
   const result = await evaluate({ branch: 'unknown/fix', reviews: [review()] });
   expectVerdict(result, MISSING_AUTHOR_DECLARATION);
-  assert.deepEqual(result.calls, ['commits']);
+  assert.deepEqual(withoutListing(result.calls), ['commits']);
   assert.ok(!result.calls.includes('reviews'));
 });
 
@@ -214,7 +233,7 @@ test('dismissed and unsubmitted reviews cannot supply a PASS', async () => {
 test('PASS markers in comments are not read or counted', async () => {
   const result = await evaluate({ comments: [review()] });
   expectVerdict(result, NO_PASS);
-  assert.deepEqual(result.calls, ['reviews']);
+  assert.deepEqual(withoutListing(result.calls), ['reviews']);
 });
 
 // Per-engine latest marker on the current head wins; earlier markers do not stick.
@@ -363,7 +382,7 @@ test('a fork PR still ignores a stale-SHA PASS', async () => {
   assert.deepEqual(result.failures, [NO_PASS]);
 });
 
-test('a PR whose head repo cannot be read is treated as a fork', async () => {
+test('a PR whose head repository is missing from the event is treated as a fork', async () => {
   const result = await evaluate({
     headRepo: null,
     reviews: [review()],
@@ -378,15 +397,180 @@ test('fork detection ignores letter case in the repository name', async () => {
   expectVerdict(await evaluate({ headRepo: { full_name: 'Example/EXAMPLE' }, reviews: [review()] }));
 });
 
+const SHARED_HEAD = (numbers) => `Engine Review Pass failed: Pull requests ${numbers} have the same head SHA. `
+  + 'A pull request cannot pass while another open pull request has its head SHA, unless both come from this repository. '
+  + 'See "Pull requests from forks" in CONTRIBUTING.md.';
+const SAME_REPO = { full_name: 'example/example' };
+const openPull = (number, { sha = HEAD, repo = SAME_REPO, ...rest } = {}) => ({ number, head: { sha, repo }, ...rest });
+const otherOpenPulls = (count) => Array.from({ length: count }, (_, i) => openPull(1000 + i, { sha: '1'.repeat(40) }));
+
+test('a fork PR with a valid PASS fails while another open PR has its head SHA', async () => {
+  const result = await evaluate({
+    headRepo: FORK,
+    reviews: [review()],
+    openPulls: [
+      openPull(12),
+      openPull(1, { repo: FORK }),
+      openPull(9, { sha: '1'.repeat(40) }),
+      openPull(7, { repo: FORK, draft: true, base: { ref: 'dev' } }),
+      openPull(12),
+    ],
+    createCommitStatus: forbidden,
+    expectStatuses: 0,
+  });
+  assert.deepEqual(result.failures, [SHARED_HEAD('#1, #7, #12')]);
+  assert.ok(!result.infos.some((message) => message.startsWith('Engine Review Pass succeeded')));
+});
+
+test('a fork PR passes when no other open PR has its head SHA', async () => {
+  const result = await evaluate({
+    headRepo: FORK,
+    reviews: [review()],
+    openPulls: [openPull(1, { repo: FORK }), openPull(9, { sha: '1'.repeat(40), repo: FORK })],
+    createCommitStatus: forbidden,
+    expectStatuses: 0,
+  });
+  assert.deepEqual(result.failures, []);
+  // Drafts and pull requests into other base branches must stay in the listing.
+  assert.deepEqual(result.params.openPulls, { owner: 'example', repo: 'example', state: 'open', per_page: 100 });
+  assert.equal(result.calls.filter((call) => call === 'openPulls').length, 1);
+});
+
+test('a same-repo PR fails while an open PR from a fork has its head SHA', async () => {
+  for (const repo of [FORK, null]) {
+    const result = await evaluate({ reviews: [review()], openPulls: [openPull(1), openPull(7, { repo })] });
+    expectVerdict(result, SHARED_HEAD('#1, #7'));
+    assert.equal(result.status.description, 'Pull requests #1, #7 have the same head SHA');
+  }
+});
+
+test('the shared head SHA check runs first, so any run names the pull requests', async () => {
+  for (const branch of ['cursor', 'unknown/fix']) {
+    const result = await evaluate({
+      branch,
+      headRepo: FORK,
+      openPulls: [openPull(1, { repo: FORK }), openPull(7, { repo: FORK })],
+      createCommitStatus: forbidden,
+      expectStatuses: 0,
+    });
+    assert.deepEqual(result.calls, ['openPulls']);
+    assert.deepEqual(result.failures, [SHARED_HEAD('#1, #7')]);
+  }
+});
+
+test('the shared head SHA message names this pull request first', async () => {
+  const result = await evaluate({
+    number: 20,
+    headRepo: FORK,
+    reviews: [review()],
+    openPulls: [openPull(20, { repo: FORK }), openPull(3, { repo: FORK })],
+    createCommitStatus: forbidden,
+    expectStatuses: 0,
+  });
+  assert.deepEqual(result.failures, [SHARED_HEAD('#20, #3')]);
+});
+
+test('a same-repo PR still passes when only same-repo PRs share its head SHA', async () => {
+  const result = await evaluate({
+    reviews: [review()],
+    openPulls: [openPull(1), openPull(7), openPull(8, { repo: { full_name: 'Example/Example' } })],
+  });
+  expectVerdict(result);
+  assert.equal(result.params.openPulls?.state, 'open');
+});
+
+test('with 100 or more open PRs the listing is read twice and must match', async () => {
+  const pulls = [...otherOpenPulls(100), openPull(7, { repo: FORK })];
+  const result = await evaluate({ headRepo: FORK, reviews: [review()], openPulls: pulls, createCommitStatus: forbidden, expectStatuses: 0 });
+  assert.deepEqual(result.failures, [SHARED_HEAD('#1, #7')]);
+  assert.equal(result.calls.filter((call) => call === 'openPulls').length, 2);
+});
+
+test('a fork PR fails when the open PRs change between two listings', async () => {
+  const pulls = otherOpenPulls(100);
+  const result = await evaluate({
+    headRepo: FORK,
+    reviews: [review()],
+    openPulls: pulls,
+    openPullsLater: [...pulls.slice(1), openPull(7, { repo: FORK })],
+    createCommitStatus: forbidden,
+    allowErrors: true,
+    expectStatuses: 0,
+  });
+  assert.deepEqual(result.failures, ['Open pull requests changed while they were listed. Re-run this job.']);
+});
+
+// The script must reach a verdict for every event and action the workflow
+// listens to; an early return would leave a passing job with no verdict.
+const LISTENED = ['pull_request', 'pull_request_review'].flatMap((eventName) => {
+  const section = workflow.split(new RegExp(`^  ${eventName}:\\s*$`, 'm'))[1]?.split(/^  \S/m)[0];
+  const types = section?.match(/^    types: \[([^\]]+)\]/m)?.[1].split(',').map((type) => type.trim());
+  assert.ok(types?.length, `${eventName} must list its types`);
+  return types.map((action) => [eventName, action]);
+});
+assert.equal(LISTENED.length, 9);
+// Realistic event payloads, so an early return keyed on a review state, a label,
+// a title or body edit, or a push also fails this test. Fields left out of these
+// payloads are not covered.
+const reviewPayload = (state) => ({ review: { state, user: { login: 'someone' }, body: '', author_association: 'NONE' } });
+const PAYLOADS = {
+  'pull_request synchronize': [{ before: '0'.repeat(40), after: HEAD }],
+  'pull_request edited': [{ changes: { title: { from: 'old title' } } }, { changes: { body: { from: 'old body' } } }],
+  'pull_request labeled': [{ label: { name: 'docs' } }],
+  'pull_request unlabeled': [{ label: { name: 'docs' } }],
+  'pull_request_review submitted': ['approved', 'commented', 'changes_requested'].map(reviewPayload),
+  'pull_request_review edited': ['approved', 'commented'].map((state) => ({ ...reviewPayload(state), changes: { body: { from: '' } } })),
+  'pull_request_review dismissed': [reviewPayload('dismissed')],
+};
+for (const [eventName, action] of LISTENED) {
+  (PAYLOADS[`${eventName} ${action}`] ?? [{}]).forEach((payloadExtras, index) => {
+    test(`${eventName} ${action} (payload ${index + 1}) reaches a verdict on a fork PR`, async () => {
+      const common = { eventName, action, payloadExtras, headRepo: FORK, createCommitStatus: forbidden, expectStatuses: 0 };
+      const passing = await evaluate({ ...common, reviews: [review()] });
+      assert.ok(passing.infos.some((message) => message.startsWith('Engine Review Pass succeeded')));
+      const failing = await evaluate(common);
+      assert.deepEqual(failing.failures, [NO_PASS]);
+      // A PASS review starts a pull_request_review run, so the shared head SHA
+      // check must hold on every event, not only on opened.
+      const shared = await evaluate({ ...common, reviews: [review()], openPulls: [openPull(1, { repo: FORK }), openPull(7, { repo: FORK })] });
+      assert.deepEqual(shared.failures, [SHARED_HEAD('#1, #7')]);
+    });
+  });
+}
+
+for (const endpoint of ['reviews', 'openPulls']) {
+  test(`a fork PR fails when reading ${endpoint} fails`, async () => {
+    const result = await evaluate({
+      headRepo: FORK,
+      reviews: [review()],
+      failingEndpoint: endpoint,
+      createCommitStatus: forbidden,
+      allowErrors: true,
+      expectStatuses: 0,
+    });
+    assert.deepEqual(result.failures, ['API down']);
+    assert.deepEqual(result.errors, ['Unexpected error: API down']);
+  });
+}
+
 // GitHub counts only the newest run of a workflow on a commit toward a required
 // check, and a job skipped by its if: reports success. A fork PR has no commit
-// status to hold the check red, so an event that skips the job would pass it.
+// status to keep the check failing, so an event that skips the job, a skipped
+// step, or a step allowed to fail would pass it without a review.
 test('every event and action the workflow listens to runs the job', () => {
-  const on = workflow.split(/^on:\s*$/m)[1]?.split(/^\S/m)[0];
-  const events = [...(on ?? '').matchAll(/^  ([a-z_]+):\s*$/gm)].map((m) => m[1]);
+  // Keys may be quoted and may have a space before the colon.
+  const key = (name) => `["']?${name}["']?\\s*:`;
+  const on = workflow.split(new RegExp(`^${key('on')}\\s*$`, 'm'))[1]?.split(/^[^\s#]/m)[0];
+  const events = [...(on ?? '').matchAll(/^  ["']?([A-Za-z_]+)["']?\s*:/gm)].map((m) => m[1]);
   assert.deepEqual(events, ['pull_request', 'pull_request_review']);
+  const jobs = workflow.split(new RegExp(`^${key('jobs')}\\s*$`, 'm'))[1] ?? '';
+  const jobNames = [...jobs.matchAll(/^  ["']?([\w-]+)["']?\s*:/gm)].map((m) => m[1]);
+  assert.deepEqual(jobNames, ['engine-review-pass'], 'Another job could depend on or shadow this one');
   const jobIf = job.match(/^    if: (.*)$/m)?.[1];
   assert.equal(jobIf, events.map((event) => `github.event_name == '${event}'`).join(' || '));
+  assert.equal(job.match(new RegExp(`^[\\s-]*${key('if')}`, 'gm'))?.length, 1, 'Only the job-level if: may appear in the job');
+  assert.doesNotMatch(job, new RegExp(`^[\\s-]*${key('needs')}`, 'm'));
+  assert.doesNotMatch(job, /continue-on-error/);
 });
 
 test('concurrency group includes the pull request head SHA', () => {
@@ -499,7 +683,7 @@ test('Oz non-author review still must be a submitted review, not a comment', asy
     comments: [review('claude')],
   });
   expectVerdict(result, NO_PASS);
-  assert.deepEqual(result.calls, ['reviews']);
+  assert.deepEqual(withoutListing(result.calls), ['reviews']);
 });
 
 test('fix/ fails closed when the PR commit list is truncated', async () => {
@@ -703,7 +887,7 @@ test('amw/ without an Author-Engine declaration fails before reading reviews', a
     reviews: [review('grok')],
   });
   expectVerdict(result, MISSING_AUTHOR_DECLARATION);
-  assert.deepEqual(result.calls, ['commits']);
+  assert.deepEqual(withoutListing(result.calls), ['commits']);
   assert.ok(!result.calls.includes('reviews'));
 });
 

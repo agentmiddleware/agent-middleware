@@ -59,6 +59,15 @@ _SOURCES = {
     adapters.CALENDAR_CONTRACT: adapters.CALENDAR_SOURCE,
     adapters.STRIPE_CONTRACT: adapters.STRIPE_SOURCE,
 }
+# Labels an external submitter may claim, per contract. Wider than _SOURCES
+# where the contract's observation procedure has more than one honest label;
+# the gateway's own read-back still emits and is matched on the canonical
+# _SOURCES label. Membership here never confers trust on its own: the scoped
+# signer allowlist and signature check below still decide.
+_SUBMITTER_SOURCES = {
+    adapters.CALENDAR_CONTRACT: adapters.CALENDAR_SUBMITTER_SOURCES,
+    adapters.STRIPE_CONTRACT: adapters.STRIPE_SUBMITTER_SOURCES,
+}
 
 
 class OutcomeError(RuntimeError):
@@ -186,7 +195,7 @@ def _signature(value: str) -> bytes:
 def _submitter_trust(binding: _Binding, evidence: EvidenceSubmission) -> Trust:
     if evidence.observation_source == "agent_self_report":
         return "agent_self_report"
-    if evidence.observation_source != _SOURCES[binding.contract]:
+    if evidence.observation_source not in _SUBMITTER_SOURCES[binding.contract]:
         raise OutcomeError("evidence_source_untrusted", 403)
     scope = {
         "wallet_id": binding.receipt.wallet_id,

@@ -1028,7 +1028,7 @@ class UpstreamMcpAdapter:
                     )
         except UpstreamMcpConfigurationError:
             raise
-        except Exception:
+        except Exception as exc:
             if response_guard.rejection_code == "upstream_response_too_large":
                 raise UpstreamMcpConfigurationError(
                     "upstream MCP response exceeds the configured size limit"
@@ -1036,6 +1036,17 @@ class UpstreamMcpAdapter:
             if response_guard.rejection_code is not None:
                 raise UpstreamMcpConfigurationError(
                     "upstream MCP response is invalid"
+                ) from None
+            timeout_errors = (TimeoutError, httpx.TimeoutException)
+            if self.configuration.dedicated_demo_echo and (
+                isinstance(exc, timeout_errors)
+                or (
+                    isinstance(exc, ExceptionGroup)
+                    and exc.subgroup(timeout_errors) is not None
+                )
+            ):
+                raise _DemoEchoConfigurationError(
+                    DemoEchoFailureReason.DISCOVERY_TIMEOUT
                 ) from None
             raise UpstreamMcpConfigurationError(
                 "upstream MCP discovery or initialization failed"

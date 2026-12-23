@@ -2,6 +2,7 @@
 
 import json
 
+import httpx
 import pytest
 
 from app.core import health
@@ -181,3 +182,50 @@ async def test_disabled_demo_does_not_inspect_unused_registration(monkeypatch):
     report = await health._check_upstream_mcp()
     assert report["demo_echo"] == {"enabled": False, "status": "not_configured"}
     assert report["demo_availability"] == {"enabled": False, "status": "not_configured"}
+
+
+@pytest.mark.parametrize(
+    ("failure", "reason"),
+    [
+        (httpx.ReadTimeout("private response details"), "discovery_timeout"),
+        (TimeoutError("private response details"), "discovery_timeout"),
+        (
+            ExceptionGroup(
+                "private group details",
+                [httpx.ReadTimeout("private response details")],
+            ),
+            "discovery_timeout",
+        ),
+        (RuntimeError("private response details"), "discovery_failed"),
+    ],
+)
+async def test_discovery_exception_conversion_preserves_safe_timeout_reason(
+    servers, caplog, monkeypatch, failure, reason
+):
+    registry, register, _, _, calls = servers
+    original = upstream_mcp.UpstreamMcpAdapter._initialize_session
+
+    async def initialize(adapter, session, *, response_guard):
+        if adapter.configuration.dedicated_demo_echo:
+            raise failure
+        return await original(adapter, session, response_guard=response_guard)
+
+    monkeypatch.setattr(
+        upstream_mcp.UpstreamMcpAdapter, "_initialize_session", initialize
+    )
+    await register(helpers.settings())
+    assert registry.get_executor("finance.lookup") is not None
+    assert registry.get_executor(helpers.TOOL) is None
+    assert calls == []
+    records = [
+        record
+        for record in caplog.records
+        if record.getMessage().startswith("optional demo echo registration unavailable")
+    ]
+    assert len(records) == 1
+    assert records[0].reason_code == reason
+    assert reason in records[0].getMessage()
+    assert "private response details" not in caplog.text
+    assert "private group details" not in caplog.text
+    assert "credential" not in caplog.text
+    assert helpers.ECHO not in caplog.text

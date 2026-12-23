@@ -134,6 +134,7 @@ disabled state.
    probe accepts legacy responses before changing the gateway schema.
 2. Run the offline probe tests and shared contract tests from that checkout.
    The shared test also needs `jq` and `.github/workflows/uptime-api.yml`.
+   Install the [test prerequisites](#test-and-install) before this command.
 
    ```sh
    python3 -m unittest discover -s scripts/ops -v
@@ -181,8 +182,18 @@ timeout to a component. Keep site samples separate from the API SLO.
 
 ### Test and install
 
-Use a Linux VM outside the API hosting environment. From the repository root
-run these checks first. Only the second command contacts the public API.
+Use a Linux VM outside the API hosting environment. The probe runtime needs
+only Python 3.11 or newer, but the checkout's shared offline tests also need
+the `jq` executable. With monitoring-host approval, install `jq` using the
+host's package manager before running those tests. On Debian or Ubuntu:
+
+```sh
+sudo apt-get update
+sudo apt-get install --no-install-recommends jq
+```
+
+From the repository root run these checks first. Only the second command
+contacts the public API.
 
 ```sh
 python3 -m unittest discover -s scripts/ops -v

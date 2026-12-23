@@ -309,6 +309,12 @@ jobs:
           # exit code 5 = no tests collected; don't fail packages that have none yet
           if [ "$rc" -eq 5 ]; then echo "::notice::no tests in $PROJECT"; exit 0; fi
           exit $rc
+      - name: Demo echo registration and health regressions
+        if: matrix.project == 'gateway' && matrix.python-version == '3.12'
+        run: |
+          uv run --no-sync python -m pytest \
+            tests/test_demo_echo_health_contract.py tests/test_demo_echo_upstream.py \
+            -v -rs --tb=short --timeout 60
       - name: Runnable Python examples from source
         if: matrix.project == 'gateway' && matrix.python-version == '3.12'
         run: uv run --no-sync python -m pytest ../examples/tests -q -rs

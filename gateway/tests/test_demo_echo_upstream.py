@@ -228,7 +228,8 @@ async def test_isolated_dispatch_and_registration_health(
     report = await health._check_upstream_mcp()
     assert report["status"] == "up"
     assert report["upstream_tool_count"] == 1
-    assert report["demo_echo"] == {"status": "registered"}
+    assert report["demo_echo"] == {"enabled": True, "status": "registered"}
+    assert report["demo_availability"] == {"enabled": True, "status": "registered"}
     assert "credential" not in json.dumps(report)
     assert ECHO not in json.dumps(report)
     claims = []
@@ -254,7 +255,11 @@ async def test_isolated_dispatch_and_registration_health(
     assert registry.get_executor(primary) is not None
     report = await health._check_upstream_mcp()
     assert report["status"] == "up"
-    assert report["demo_echo"] == {"status": "unavailable"}
+    assert report["demo_echo"] == {
+        "enabled": True,
+        "status": "unavailable",
+        "reason": "registration_missing",
+    }
 
 
 @pytest.mark.parametrize(
@@ -332,9 +337,16 @@ async def test_advertised_demo_without_optional_binding_reports_unavailable(
     await register(config)
     report = await health._check_upstream_mcp()
     assert report["status"] == "up"
-    assert report["demo_echo"] == {"status": "unavailable"}
+    assert report["demo_echo"] == {"enabled": False, "status": "not_configured"}
+    assert report["demo_availability"] == {
+        "enabled": True,
+        "status": "unavailable",
+        "reason": "registration_missing",
+    }
     config.ENABLE_DEMO_TENANT = False
-    assert "demo_echo" not in await health._check_upstream_mcp()
+    report = await health._check_upstream_mcp()
+    assert report["demo_echo"] == {"enabled": False, "status": "not_configured"}
+    assert report["demo_availability"] == {"enabled": False, "status": "not_configured"}
 
 
 async def test_optional_connection_error_does_not_disable_primary(caplog):
@@ -373,7 +385,10 @@ async def test_local_callable_only_qualifies_for_legacy_local_demo(monkeypatch):
     config = settings(MCP_UPSTREAM_ENABLED=False, MCP_DEMO_ECHO_ENABLED=False)
     monkeypatch.setattr(health, "get_settings", lambda: config)
     monkeypatch.setattr(service_registry, "get_service_registry", lambda: registry)
-    assert (await health._check_upstream_mcp())["demo_echo"]["status"] == "registered"
+    assert (await health._check_upstream_mcp())["demo_availability"] == {
+        "enabled": True,
+        "status": "registered",
+    }
     config.MCP_DEMO_ECHO_ENABLED = True
     assert not is_demo_echo_registered(registry, settings=config)
     config.MCP_DEMO_ECHO_ENABLED = False

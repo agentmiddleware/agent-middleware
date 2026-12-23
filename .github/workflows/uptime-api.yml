@@ -157,13 +157,20 @@ jobs:
             fi
 
             # The hosted API requires its primary upstream even when overall
-            # health accepts not_configured. Older releases omit demo_echo.
+            # health accepts not_configured. Legacy echo reports omit enabled.
             UPSTREAM_OK=0
             if [ "$PARSE_OK" -eq 1 ] && jq -e '
+              def registration_ready:
+                type == "object" and
+                ((.enabled == true and .status == "registered") or
+                 (.enabled == false and .status == "not_configured"));
               .dependencies.upstream_mcp |
               type == "object" and .enabled == true and .status == "up" and
               (.upstream_tool_count | type == "number" and . >= 1 and . <= 9007199254740991 and . == floor) and
-              ((has("demo_echo") | not) or (.demo_echo | type == "object" and .status == "registered"))
+              (if has("demo_availability") or (.demo_echo | type == "object" and has("enabled"))
+               then (.demo_echo | registration_ready) and (.demo_availability | registration_ready)
+               else (has("demo_echo") | not) or (.demo_echo | type == "object" and .status == "registered")
+               end)
             ' "$BODY_FILE" >/dev/null; then
               UPSTREAM_OK=1
             fi
@@ -228,7 +235,7 @@ jobs:
             fi
 
             if [ "$UPSTREAM_OK" -ne 1 ]; then
-              echo "::error::Expected an enabled, healthy primary upstream with a positive tool count and registered demo_echo when present"
+              echo "::error::Expected a healthy primary upstream and registered enabled demo capabilities; disabled registrations must be not_configured"
               exit 1
             fi
 

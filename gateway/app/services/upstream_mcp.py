@@ -25,6 +25,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from decimal import Decimal, InvalidOperation, localcontext
+from enum import StrEnum
 from typing import Any, Protocol, cast
 from urllib.parse import SplitResult, urlsplit
 
@@ -140,6 +141,33 @@ class UpstreamMcpConfigurationError(UpstreamMcpPreDispatchError):
     def __init__(self, detail: str) -> None:
         super().__init__("upstream_mcp_configuration_invalid")
         self.detail = detail
+
+
+class DemoEchoFailureReason(StrEnum):
+    REGISTRATION_MISSING = "registration_missing"
+    REGISTRATION_INACTIVE = "registration_inactive"
+    NOT_EXECUTABLE = "not_executable"
+    LOCAL_EXECUTOR_NOT_ALLOWED = "local_executor_not_allowed"
+    EXECUTOR_MISSING = "executor_missing"
+    INVALID_EXECUTOR = "invalid_executor"
+    INVALID_BINDING = "invalid_binding"
+    PRICE_OR_BUDGET_INVALID = "price_or_budget_invalid"
+    INVALID_DEDICATED_BINDING = "invalid_dedicated_binding"
+    BUDGET_EXCEEDED = "budget_exceeded"
+    ECHO_ONLY_ALLOWLIST_REQUIRED = "echo_only_allowlist_required"
+    INVALID_CONFIGURATION = "invalid_configuration"
+    TOOL_ID_CONFLICT = "tool_id_conflict"
+    PRIMARY_UPSTREAM_DISABLED = "primary_upstream_disabled"
+    DISCOVERY_FAILED = "discovery_failed"
+    DISCOVERY_TIMEOUT = "discovery_timeout"
+    STARTUP_TIMEOUT = "startup_timeout"
+    REGISTRATION_FAILED = "registration_failed"
+
+
+class _DemoEchoConfigurationError(UpstreamMcpConfigurationError):
+    def __init__(self, reason: DemoEchoFailureReason) -> None:
+        super().__init__(reason.value)
+        self.reason = reason
 
 
 class UpstreamMcpDeliveryUncertainError(UpstreamMcpError):
@@ -1000,7 +1028,7 @@ class UpstreamMcpAdapter:
                     )
         except UpstreamMcpConfigurationError:
             raise
-        except Exception:
+        except Exception as exc:
             if response_guard.rejection_code == "upstream_response_too_large":
                 raise UpstreamMcpConfigurationError(
                     "upstream MCP response exceeds the configured size limit"
@@ -1008,6 +1036,17 @@ class UpstreamMcpAdapter:
             if response_guard.rejection_code is not None:
                 raise UpstreamMcpConfigurationError(
                     "upstream MCP response is invalid"
+                ) from None
+            timeout_errors = (TimeoutError, httpx.TimeoutException)
+            if self.configuration.dedicated_demo_echo and (
+                isinstance(exc, timeout_errors)
+                or (
+                    isinstance(exc, ExceptionGroup)
+                    and exc.subgroup(timeout_errors) is not None
+                )
+            ):
+                raise _DemoEchoConfigurationError(
+                    DemoEchoFailureReason.DISCOVERY_TIMEOUT
                 ) from None
             raise UpstreamMcpConfigurationError(
                 "upstream MCP discovery or initialization failed"
@@ -1372,45 +1411,63 @@ def _local_demo_price_fits_budget(settings: Settings, record: dict[str, Any]) ->
     return _fits_demo_budget(settings, credits)
 
 
-def is_demo_echo_registered(
+def demo_echo_registration_issue(
     registry: ServiceRegistry | None = None, *, settings: Settings | None = None
-) -> bool:
-    """Check the actual registration without contacting either server."""
+) -> DemoEchoFailureReason | None:
+    """Describe current registration only, without probing or retaining errors."""
     active = registry or get_service_registry()
     settings = settings or get_settings()
     record = active.get_local(DEMO_TOOL)
-    if not record or not record.get("is_active") or not record.get("is_executable"):
-        return False
+    if not record:
+        return DemoEchoFailureReason.REGISTRATION_MISSING
+    if not record.get("is_active"):
+        return DemoEchoFailureReason.REGISTRATION_INACTIVE
+    if not record.get("is_executable"):
+        return DemoEchoFailureReason.NOT_EXECUTABLE
     allow_local = (
         not settings.MCP_DEMO_ECHO_ENABLED
         and not is_production_like_environment(settings.ENVIRONMENT)
     )
     if record.get("execution_backend") == "local":
-        return (
-            allow_local
-            and callable(active.get_local_func(DEMO_TOOL))
-            and _local_demo_price_fits_budget(settings, record)
-        )
+        if not allow_local:
+            return DemoEchoFailureReason.LOCAL_EXECUTOR_NOT_ALLOWED
+        if not callable(active.get_local_func(DEMO_TOOL)):
+            return DemoEchoFailureReason.EXECUTOR_MISSING
+        if not _local_demo_price_fits_budget(settings, record):
+            return DemoEchoFailureReason.PRICE_OR_BUDGET_INVALID
+        return None
     if record.get("execution_backend") != "upstream_mcp" or record.get(
         "upstream_tool_name"
     ) not in (DEMO_TOOL, "echo"):
-        return False
+        return DemoEchoFailureReason.INVALID_BINDING
     executor = active.get_executor(DEMO_TOOL)
     if not isinstance(executor, UpstreamMcpAdapter):
         # The offline judge registers an in-process executor with no credentials.
-        return (
-            allow_local
-            and callable(getattr(executor, "call_tool", None))
-            and _local_demo_price_fits_budget(settings, record)
-        )
+        if not allow_local:
+            return DemoEchoFailureReason.INVALID_EXECUTOR
+        if not callable(getattr(executor, "call_tool", None)):
+            return DemoEchoFailureReason.EXECUTOR_MISSING
+        if not _local_demo_price_fits_budget(settings, record):
+            return DemoEchoFailureReason.PRICE_OR_BUDGET_INVALID
+        return None
     config = executor.configuration
-    return bool(
+    if not (
         config.dedicated_demo_echo == settings.MCP_DEMO_ECHO_ENABLED
         and config.public_tool_id == DEMO_TOOL
         and record.get("upstream_tool_name") == config.tool_name
         and record.get("upstream_origin") == config.origin
-        and _fits_demo_budget(settings, config.credits_per_call)
-    )
+    ):
+        return DemoEchoFailureReason.INVALID_DEDICATED_BINDING
+    if not _fits_demo_budget(settings, config.credits_per_call):
+        return DemoEchoFailureReason.BUDGET_EXCEEDED
+    return None
+
+
+def is_demo_echo_registered(
+    registry: ServiceRegistry | None = None, *, settings: Settings | None = None
+) -> bool:
+    """Check the actual registration without contacting either server."""
+    return demo_echo_registration_issue(registry, settings=settings) is None
 
 
 def _demo_echo_configuration(
@@ -1419,7 +1476,9 @@ def _demo_echo_configuration(
     if not settings.ENABLE_DEMO_TENANT or settings.demo_allowed_tools_list != [
         DEMO_TOOL
     ]:
-        raise UpstreamMcpConfigurationError("the demo requires an echo-only allowlist")
+        raise _DemoEchoConfigurationError(
+            DemoEchoFailureReason.ECHO_ONLY_ALLOWLIST_REQUIRED
+        )
     # Use the same transport, URL and NUMERIC(20,8) guards as every remote tool.
     dedicated = settings.model_copy(
         update={
@@ -1435,12 +1494,12 @@ def _demo_echo_configuration(
         }
     )
     echo = UpstreamMcpConfiguration.from_settings(dedicated)
-    if (
-        echo.origin == primary.origin
-        or echo.bearer_token == primary.bearer_token
-        or not _fits_demo_budget(settings, echo.credits_per_call)
-    ):
-        raise UpstreamMcpConfigurationError("invalid dedicated demo binding")
+    if echo.origin == primary.origin or echo.bearer_token == primary.bearer_token:
+        raise _DemoEchoConfigurationError(
+            DemoEchoFailureReason.INVALID_DEDICATED_BINDING
+        )
+    if not _fits_demo_budget(settings, echo.credits_per_call):
+        raise _DemoEchoConfigurationError(DemoEchoFailureReason.BUDGET_EXCEEDED)
     return replace(echo, dedicated_demo_echo=True)
 
 
@@ -1504,6 +1563,14 @@ async def register_configured_upstream_mcp(
     active_registry = registry or get_service_registry()
     active_registry.unregister_execution_backend("upstream_mcp")
     if not active_settings.MCP_UPSTREAM_ENABLED:
+        if active_settings.MCP_DEMO_ECHO_ENABLED:
+            logger.warning(
+                "optional demo echo registration unavailable: %s",
+                DemoEchoFailureReason.PRIMARY_UPSTREAM_DISABLED.value,
+                extra={
+                    "reason_code": DemoEchoFailureReason.PRIMARY_UPSTREAM_DISABLED.value
+                },
+            )
         return None
 
     configuration = UpstreamMcpConfiguration.from_settings(active_settings)
@@ -1556,18 +1623,21 @@ async def register_configured_upstream_mcp(
     # A demo outage must not remove the primary integration or delay startup
     # indefinitely. Preserve the primary return shape and startup diagnostics.
     if active_settings.MCP_DEMO_ECHO_ENABLED:
+        failure_reason = DemoEchoFailureReason.INVALID_CONFIGURATION
         try:
             if active_registry.get_local(DEMO_TOOL) is not None:
-                raise UpstreamMcpConfigurationError(
-                    "demo tool ID is already registered"
+                raise _DemoEchoConfigurationError(
+                    DemoEchoFailureReason.TOOL_ID_CONFLICT
                 )
             echo = UpstreamMcpAdapter(
                 _demo_echo_configuration(active_settings, configuration),
                 http_client=echo_http_client,
                 resolver=resolver,
             )
+            failure_reason = DemoEchoFailureReason.DISCOVERY_FAILED
             async with asyncio.timeout(_DEMO_STARTUP_TIMEOUT_SECONDS):
                 tool = await echo.discover_tool()
+            failure_reason = DemoEchoFailureReason.REGISTRATION_FAILED
             _register_tool(active_registry, echo, tool)
         except (
             UpstreamMcpConfigurationError,
@@ -1575,6 +1645,16 @@ async def register_configured_upstream_mcp(
             ValueError,
             httpx.HTTPError,
             OSError,  # Includes TimeoutError from the startup deadline.
-        ):
-            logger.warning("optional demo echo registration unavailable")
+        ) as exc:
+            if isinstance(exc, _DemoEchoConfigurationError):
+                failure_reason = exc.reason
+            elif isinstance(exc, TimeoutError):
+                failure_reason = DemoEchoFailureReason.STARTUP_TIMEOUT
+            elif isinstance(exc, httpx.TimeoutException):
+                failure_reason = DemoEchoFailureReason.DISCOVERY_TIMEOUT
+            logger.warning(
+                "optional demo echo registration unavailable: %s",
+                failure_reason.value,
+                extra={"reason_code": failure_reason.value},
+            )
     return registered if configuration.multi_tool_enabled else registered[0]

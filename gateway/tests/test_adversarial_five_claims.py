@@ -426,7 +426,9 @@ async def test_claim2_cumulative_spend_cannot_exceed_the_permit_cap(
     This is the case the live HTTP battery cannot reach: it needs a seeded
     permit with a known cap and a tool with a known per-call cost. Cap = 5,
     cost = 2: two calls land (spent 2, then 4); the third would reach 6 and is
-    denied. Distinct idempotency keys make each call a genuine new charge.
+    denied. Each call carries a distinct payload under its own idempotency
+    key, so each is a genuine new charge rather than a cross-key duplicate
+    of the previous one.
     """
     provisioned = await provision_agent_wallet(client)
     tool_name = "adv-claim2-cumulative"
@@ -455,6 +457,7 @@ async def test_claim2_cumulative_spend_cannot_exceed_the_permit_cap(
                     wallet_id=provisioned["agent_wallet_id"],
                     permit_id=permit["permit_id"],
                     idempotency_key=idem,
+                    message=f"charge-{idem}",
                 ),
                 headers=provisioned["agent_headers"],
             )

@@ -306,6 +306,12 @@ async def test_governed_tool_sends_declared_defaults_and_owns_key_handling(
             key_id=provisioned["key_id"],
             tool_name="inproc-default-tool",
             idem_key="inproc-permit-defaults",
+            # This test exercises the wrapper's own key derivation, under
+            # which distinct keys (including action_id keys) are distinct
+            # actions that bill separately. The permit therefore declares
+            # identical repeats allowed, opting out of the gateway's
+            # cross-key duplicate guard, which is not under test here.
+            allow_identical_repeats=True,
         )
         sdk = AgentMiddlewareClient(
             api_key=provisioned["agent_headers"]["X-API-Key"],

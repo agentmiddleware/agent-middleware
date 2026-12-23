@@ -139,9 +139,13 @@ async def test_example_rejects_unsuccessful_or_mismatched_results(
 
     async def call_once(api_key, key, permit_id):
         assert permit_id == requested
-        # For the mismatched receipt case, force a second real operation.
+        # For the mismatched receipt case, force a second real operation:
+        # a fresh key and a distinct payload, so the gateway treats it as
+        # the new operation it is rather than a cross-key duplicate.
+        text = "retry"
         if fault == "receipt" and calls:
             key = uuid4().hex
+            text = "retry-again"
         response = await client.post(
             "/mcp",
             headers={**MCP_HEADERS, "X-API-Key": api_key, "Idempotency-Key": key},
@@ -149,7 +153,7 @@ async def test_example_rejects_unsuccessful_or_mismatched_results(
                 "tools/call",
                 params={
                     "name": NOTES,
-                    "arguments": {"text": "retry"},
+                    "arguments": {"text": text},
                     "_meta": {PERMIT: actual},
                 },
             ),

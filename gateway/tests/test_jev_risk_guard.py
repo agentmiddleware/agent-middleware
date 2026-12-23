@@ -484,6 +484,12 @@ async def test_different_idempotency_key_gets_new_advice(
     client, clean_database, registered_tool, mock_jev, monkeypatch
 ):
     monkeypatch.setattr(get_settings(), "JEV_RISK_GUARD", DuplicateGuardMode.LOG)
+    # This test isolates JEV advice keying (a new idempotency key gets fresh
+    # advice for the same action). The cross-key duplicate guard, which is
+    # not under test here, would refuse the second invoke as a duplicate.
+    monkeypatch.setattr(
+        get_settings(), "MCP_UPSTREAM_DUPLICATE_GUARD", DuplicateGuardMode.OFF
+    )
     agent, permit = await _setup(client)
     first = await _invoke(client, agent, permit, key="jev-first")
     assert first.status_code == 200, first.text

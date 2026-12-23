@@ -21,13 +21,20 @@ primary tool.
    relevant nonsecret settings. Do not dump environment variables or log tokens.
 2. Keep `MCP_UPSTREAM_ENABLED=true` and preserve the existing primary URL,
    public tool ID, remote tool name, and credential.
-3. Set `ENABLE_DEMO_TENANT=true` and `DEMO_ALLOWED_TOOLS=partner.echo` in the
-   approved staging configuration.
+3. Require an approved, nonempty `REDIS_URL` before enabling the demo.
+   Verify Redis reachability independently for each approved staging and
+   production target, without printing credential-bearing URLs. A
+   production-like worker with the demo enabled and no `REDIS_URL` fails its
+   startup guard before primary tool registration; do not bypass shared
+   issuance limits with an in-memory fallback. After confirming this
+   prerequisite, set `ENABLE_DEMO_TENANT=true` and
+   `DEMO_ALLOWED_TOOLS=partner.echo` in the approved staging configuration.
 4. Configure `MCP_DEMO_ECHO_URL` for a separate HTTPS Streamable HTTP endpoint.
    Store its dedicated credential in the host secret store through
    `MCP_DEMO_ECHO_BEARER_TOKEN`. Both the origin and credential must differ
    from the primary binding. A different path on the same origin is not enough.
-5. Set a positive `MCP_DEMO_ECHO_CREDITS_PER_CALL` within
+5. Set a finite, positive `MCP_DEMO_ECHO_CREDITS_PER_CALL` that fits
+   `NUMERIC(20,8)`, with at most eight decimal places, within
    `DEMO_WALLET_CREDITS`, `DEMO_AUTO_PERMIT_MAX_CREDITS`,
    `DEMO_MAX_PERMIT_CREDITS`, and `DEMO_WALLET_DAILY_LIMIT` where configured.
    Check actual wallet funding and the client's requested permit separately.
@@ -174,11 +181,11 @@ Rollback note: remove any active Langfuse entries from `.env` before rolling bac
 
 ## Optional Demo Echo Upstream
 
-Operators running the anonymous demo alongside a primary MCP upstream can register `partner.echo` on a separate Streamable HTTP origin so the primary tool and normal discovery stay available. Requires `MCP_UPSTREAM_ENABLED`, `ENABLE_DEMO_TENANT`, and `DEMO_ALLOWED_TOOLS=partner.echo`.
+Operators running the anonymous demo alongside a primary MCP upstream can register `partner.echo` on a separate Streamable HTTP origin so the primary tool and normal discovery stay available. Requires `MCP_UPSTREAM_ENABLED`, `ENABLE_DEMO_TENANT`, and `DEMO_ALLOWED_TOOLS=partner.echo`. Follow the [complete setup](#restore-an-advertised-demo), including the Redis prerequisite for each production-like target.
 
 * `MCP_DEMO_ECHO_ENABLED` (default `false`)
 * `MCP_DEMO_ECHO_URL` (separate HTTPS origin)
 * `MCP_DEMO_ECHO_BEARER_TOKEN` (dedicated bearer secret)
-* `MCP_DEMO_ECHO_CREDITS_PER_CALL` (positive integer within demo caps)
+* `MCP_DEMO_ECHO_CREDITS_PER_CALL` (finite, positive amount fitting `NUMERIC(20,8)`, at most eight decimal places, and within demo caps)
 
 Anonymous demo key issuance checks executable `partner.echo` registration before consuming issuance quota. Discovery failure leaves the primary upstream running; check `upstream_mcp.demo_echo` in `/health/dependencies` for startup registration status.

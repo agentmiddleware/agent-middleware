@@ -50,6 +50,7 @@ async function evaluate({
   const calls = [];
   const warnings = [];
   const errors = [];
+  const infos = [];
   const pr = { number: 1, head: { ref: branch, sha: HEAD, repo: headRepo }, body, labels, commits: commitCount };
   const context = {
     repo: { owner: 'example', repo: 'example' },
@@ -82,7 +83,7 @@ async function evaluate({
     },
   };
   const core = {
-    info: () => {},
+    info: (message) => infos.push(message),
     warning: (message) => warnings.push(message),
     error: (message) => errors.push(message),
     setFailed: (message) => failures.push(message),
@@ -95,7 +96,7 @@ async function evaluate({
     assert.equal(statuses[0].sha, HEAD);
     assert.equal(statuses[0].context, 'Engine Review Pass');
   }
-  return { status: statuses[0], statuses, failures, calls, warnings, errors };
+  return { status: statuses[0], statuses, failures, calls, warnings, errors, infos };
 }
 
 function expectVerdict(result, failure = null) {
@@ -323,19 +324,17 @@ const forbidden = async () => {
   throw new Error('Resource not accessible by integration');
 };
 const FORK = { full_name: 'contributor/example' };
-const RERUN_WARNING = 'Fork pull request: if an earlier Engine Review Pass run on '
-  + `${HEAD} failed, it still blocks the merge. Re-run its failed jobs so it reads this review.`;
+const FORK_NO_RERUN = `Fork pull request: earlier runs on ${HEAD} are not re-run, because this run's token is read-only.`;
 
 test('a fork PR passes on a valid PASS without writing a status or re-running', async () => {
   const result = await evaluate({
     headRepo: FORK,
     reviews: [review()],
     createCommitStatus: forbidden,
-    allowWarnings: true,
     expectStatuses: 0,
   });
   assert.deepEqual(result.failures, []);
-  assert.deepEqual(result.warnings, [RERUN_WARNING]);
+  assert.ok(result.infos.includes(FORK_NO_RERUN));
   assert.ok(!result.calls.includes('runs'), 'A fork run must not look for runs it cannot re-run');
 });
 
@@ -369,14 +368,25 @@ test('a PR whose head repo cannot be read is treated as a fork', async () => {
     headRepo: null,
     reviews: [review()],
     createCommitStatus: forbidden,
-    allowWarnings: true,
     expectStatuses: 0,
   });
   assert.deepEqual(result.failures, []);
+  assert.ok(result.infos.includes(FORK_NO_RERUN));
 });
 
 test('fork detection ignores letter case in the repository name', async () => {
   expectVerdict(await evaluate({ headRepo: { full_name: 'Example/EXAMPLE' }, reviews: [review()] }));
+});
+
+// GitHub counts only the newest run of a workflow on a commit toward a required
+// check, and a job skipped by its if: reports success. A fork PR has no commit
+// status to hold the check red, so an event that skips the job would pass it.
+test('every event and action the workflow listens to runs the job', () => {
+  const on = workflow.split(/^on:\s*$/m)[1]?.split(/^\S/m)[0];
+  const events = [...(on ?? '').matchAll(/^  ([a-z_]+):\s*$/gm)].map((m) => m[1]);
+  assert.deepEqual(events, ['pull_request', 'pull_request_review']);
+  const jobIf = job.match(/^    if: (.*)$/m)?.[1];
+  assert.equal(jobIf, events.map((event) => `github.event_name == '${event}'`).join(' || '));
 });
 
 test('concurrency group includes the pull request head SHA', () => {

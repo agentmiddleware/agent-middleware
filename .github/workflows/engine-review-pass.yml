@@ -13,7 +13,12 @@ on:
     # edited, labeled, and unlabeled are required because fix/ branches may
     # declare the author engine in the PR body or a label. A later body or
     # label change must re-run the gate so a stale pass or fail cannot stick.
-    types: [opened, synchronize, reopened, ready_for_review, edited, labeled, unlabeled]
+    # Every listed type must run the job. A job skipped by its if: reports
+    # success, and GitHub counts only the newest run of this workflow on the
+    # head. A fork PR has no commit status to hold the check red, so a skipped
+    # run would pass it without a review. ready_for_review is not listed: the
+    # opened run already evaluated the head.
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
   pull_request_review:
     types: [submitted, edited, dismissed]
 
@@ -26,7 +31,7 @@ jobs:
   # could show a blocking verdict that failed to post.
   engine-review-pass:
     name: "Engine Review Pass"
-    if: (github.event_name == 'pull_request' && github.event.action != 'ready_for_review') || github.event_name == 'pull_request_review'
+    if: github.event_name == 'pull_request' || github.event_name == 'pull_request_review'
     # Review bursts must not cancel in-progress runs.
     concurrency:
       group: ${{ github.workflow }}-engine-review-pass-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
@@ -130,9 +135,9 @@ jobs:
             // this fails, the old result stands and the PR stays blocked until a rerun.
             async function rerunStaleEvaluation() {
               if (isForkPr) {
-                // A fork run's token cannot start a re-run, and GitHub lists no pull
-                // request on a fork's runs, so a maintainer finds and re-runs them.
-                core.warning(`Fork pull request: if an earlier Engine Review Pass run on ${headSha} failed, it still blocks the merge. Re-run its failed jobs so it reads this review.`);
+                // A fork run's token cannot start a re-run, so earlier runs are
+                // left as they are. CONTRIBUTING.md says what a maintainer does.
+                core.info(`Fork pull request: earlier runs on ${headSha} are not re-run, because this run's token is read-only.`);
                 return;
               }
               const stale = (conclusion) => ['failure', 'cancelled', 'timed_out'].includes(conclusion);

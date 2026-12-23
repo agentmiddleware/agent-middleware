@@ -133,11 +133,11 @@ REVIEW: PASS grok abcdef0123456789abcdef0123456789abcdef01
 
 ### Pull requests from forks
 
-A pull request from a fork runs `PR Guards` with a read-only token, so the check cannot post a commit status or re-run itself: its own job result is the verdict. Its workflow files come from the pull request, so that result is only as trustworthy as the pull request's changes under `.github/`. For a pull request from a fork, a maintainer:
+A pull request from a fork runs `PR Guards` with a read-only token, so the check cannot post a commit status or re-run other runs: its job result is the verdict. GitHub counts only the newest run of a workflow on a commit toward a required check ([troubleshooting required status checks](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks)), so the newest `PR Guards` run on the head decides. Its workflow files come from the pull request, so that result is only as trustworthy as the pull request's changes under `.github/`. For a pull request from a fork, a maintainer:
 
-1. Reviews the code, and every change under `.github/`, at the head SHA before approving its workflow runs.
-2. Posts the `REVIEW: PASS` review for that head SHA. Posted before the runs are approved, every run reads it.
-3. Re-runs any earlier `Engine Review Pass` job on that head that failed before the review, with Re-run failed jobs on the run or `gh api -X POST repos/<owner>/<repo>/actions/runs/<run_id>/rerun-failed-jobs`. A re-run reads the reviews again.
+1. Reviews the code, and every change under `.github/`, at the head SHA: before approving its workflow runs when GitHub asks for approval, and always before merging.
+2. Posts the `REVIEW: PASS` review for that head SHA. The review starts a new `PR Guards` run that reads it. Approve that run if GitHub asks.
+3. If the pull request still shows `Engine Review Pass` failing, opens the run that the failing check links to and re-runs it with Re-run failed jobs, or with `gh api -X POST repos/<owner>/<repo>/actions/runs/<run_id>/rerun-failed-jobs`. A re-run reads the reviews again, but it runs the workflow files of its original merge commit. To pick up workflow changes from the base branch, update the pull request's branch instead.
 
 ## Commit style
 

@@ -131,6 +131,14 @@ Example review body:
 REVIEW: PASS grok abcdef0123456789abcdef0123456789abcdef01
 ```
 
+### Pull requests from forks
+
+A pull request from a fork runs `PR Guards` with a read-only token, so the check cannot post a commit status or re-run itself: its own job result is the verdict. Its workflow files come from the pull request, so that result is only as trustworthy as the pull request's changes under `.github/`. For a pull request from a fork, a maintainer:
+
+1. Reviews the code, and every change under `.github/`, at the head SHA before approving its workflow runs.
+2. Posts the `REVIEW: PASS` review for that head SHA. Posted before the runs are approved, every run reads it.
+3. Re-runs any earlier `Engine Review Pass` job on that head that failed before the review, with Re-run failed jobs on the run or `gh api -X POST repos/<owner>/<repo>/actions/runs/<run_id>/rerun-failed-jobs`. A re-run reads the reviews again.
+
 ## Commit style
 
 Use a short, imperative subject line, preferably no longer than 72 characters. Add a blank line and a concise body when context is useful. Keep commits focused and use conventional prefixes when they improve clarity, for example:

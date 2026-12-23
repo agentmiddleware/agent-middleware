@@ -40,6 +40,7 @@ async function evaluate({
   body = '',
   labels = [],
   createCommitStatus,
+  headRepo = { full_name: 'example/example' },
   allowWarnings = false,
   allowErrors = false,
   expectStatuses = 1,
@@ -49,7 +50,7 @@ async function evaluate({
   const calls = [];
   const warnings = [];
   const errors = [];
-  const pr = { number: 1, head: { ref: branch, sha: HEAD }, body, labels, commits: commitCount };
+  const pr = { number: 1, head: { ref: branch, sha: HEAD, repo: headRepo }, body, labels, commits: commitCount };
   const context = {
     repo: { owner: 'example', repo: 'example' },
     payload: { pull_request: pr },
@@ -315,6 +316,67 @@ test('a failed success status publication fails the job', async () => {
   assert.deepEqual(result.failures, ['status API down']);
   assert.ok(result.warnings.some((message) => message.includes('Failed to create commit status') && message.includes('status API down')));
   assert.deepEqual(result.errors, ['Unexpected error: status API down']);
+});
+
+// A fork pull request's token is read-only: a status write or a re-run returns 403.
+const forbidden = async () => {
+  throw new Error('Resource not accessible by integration');
+};
+const FORK = { full_name: 'contributor/example' };
+const RERUN_WARNING = 'Fork pull request: if an earlier Engine Review Pass run on '
+  + `${HEAD} failed, it still blocks the merge. Re-run its failed jobs so it reads this review.`;
+
+test('a fork PR passes on a valid PASS without writing a status or re-running', async () => {
+  const result = await evaluate({
+    headRepo: FORK,
+    reviews: [review()],
+    createCommitStatus: forbidden,
+    allowWarnings: true,
+    expectStatuses: 0,
+  });
+  assert.deepEqual(result.failures, []);
+  assert.deepEqual(result.warnings, [RERUN_WARNING]);
+  assert.ok(!result.calls.includes('runs'), 'A fork run must not look for runs it cannot re-run');
+});
+
+test('a fork PR still fails without a PASS for its head', async () => {
+  const result = await evaluate({ headRepo: FORK, createCommitStatus: forbidden, expectStatuses: 0 });
+  assert.deepEqual(result.failures, [NO_PASS]);
+});
+
+test('a fork PR still fails on a BLOCKED marker', async () => {
+  const result = await evaluate({
+    headRepo: FORK,
+    reviews: [review(), review('kimi', { id: 2, body: `REVIEW: BLOCKED kimi ${HEAD}` })],
+    createCommitStatus: forbidden,
+    expectStatuses: 0,
+  });
+  assert.deepEqual(result.failures, [blockedBy('kimi')]);
+});
+
+test('a fork PR still ignores a stale-SHA PASS', async () => {
+  const result = await evaluate({
+    headRepo: FORK,
+    reviews: [review('qwen', { body: `REVIEW: PASS qwen ${'0'.repeat(40)}` })],
+    createCommitStatus: forbidden,
+    expectStatuses: 0,
+  });
+  assert.deepEqual(result.failures, [NO_PASS]);
+});
+
+test('a PR whose head repo cannot be read is treated as a fork', async () => {
+  const result = await evaluate({
+    headRepo: null,
+    reviews: [review()],
+    createCommitStatus: forbidden,
+    allowWarnings: true,
+    expectStatuses: 0,
+  });
+  assert.deepEqual(result.failures, []);
+});
+
+test('fork detection ignores letter case in the repository name', async () => {
+  expectVerdict(await evaluate({ headRepo: { full_name: 'Example/EXAMPLE' }, reviews: [review()] }));
 });
 
 test('concurrency group includes the pull request head SHA', () => {

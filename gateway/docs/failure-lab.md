@@ -21,7 +21,10 @@ the dependencies do not support yet, pin one:
 UV_PYTHON=3.12 make failure-lab
 ```
 
-Without `uv`, a virtual environment runs the same script:
+Without `uv`, a virtual environment runs the same script. It needs Python
+3.11 or newer: `python3 --version` shows what `python3` is, and if it is
+older, create the environment with a newer one by name, for example
+`python3.12 -m venv .venv`:
 
 ```bash
 python3 -m venv .venv

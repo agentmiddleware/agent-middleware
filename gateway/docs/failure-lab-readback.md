@@ -8,7 +8,7 @@ access to the system of record would, and records what it found next to each
 receipt.
 
 ```bash
-uv run --with-requirements requirements.txt python -m failure_lab run \
+uv run --with-requirements requirements.txt --with-editable "../sdk/python[verify]" python -m failure_lab run \
   --test T03 --test T05 --test T15 --test T16 --readback --output data/readback
 ```
 

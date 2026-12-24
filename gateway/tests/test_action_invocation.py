@@ -1,8 +1,11 @@
+import hashlib
 from dataclasses import replace
 
 import pytest
 
 from app.services import action_permits
+from app.services.mcp_dispatch_attempts import get_mcp_dispatch_attempt_service
+from app.services.mcp_dispatch_reconciliation import McpDispatchReconciliationService
 from tests.test_action_permits import BINDING
 from tests.test_permit_signing_input_snapshot import _base_model
 
@@ -511,9 +514,17 @@ async def test_action_native_key_and_accounting_chain(action_runtime):
     assert len(attempts) == len(debits) == len(receipts) == 1
     assert attempts[0].idempotency_record_id == owner.record_id
     assert owner.ledger_entry_id == debits[0].entry_id
-    assert (
-        action_runtime[3].calls[0]["idempotency_key"] == identity.native_idempotency_key
+    forwarded = action_runtime[3].calls[0]["idempotency_key"]
+    assert forwarded == identity.native_idempotency_key
+    assert forwarded.startswith("act1-")
+    expected_hash = hashlib.sha256(forwarded.encode("utf-8")).hexdigest()
+    assert attempts[0].forwarded_idempotency_key == forwarded
+    assert receipts[0].forwarded_idempotency_key_hash == expected_hash
+    context = await get_mcp_dispatch_attempt_service().get_context(
+        attempts[0].attempt_id
     )
+    assert context is not None
+    assert McpDispatchReconciliationService._status_forwarded_key(context) == forwarded
     assert action_runtime[3].calls[0]["arguments"]["currency"] == "USD"
 
 

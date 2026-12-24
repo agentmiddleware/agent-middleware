@@ -20,9 +20,10 @@ receipt hash. Recovery after the send boundary was crossed keeps the hash even
 when the terminal state is manufactured `delivery_uncertain`. Recovery of a
 NULL attempt key (a send from before this column existed) also omits the hash.
 
-New receipts for calls that actually placed a key in that meta field store the
-lowercase hex SHA-256 of that exact forwarded string. The raw caller key and
-the forwarded key itself are never stored on the receipt.
+New receipts for calls that crossed the send boundary store the lowercase hex
+SHA-256 of that exact forwarded string. The raw caller key and the forwarded
+key itself are never stored on the receipt. A crash after the send-started
+marker commit and before `session.call_tool` can still sign the hash.
 
 ## Compatibility release
 

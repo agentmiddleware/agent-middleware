@@ -955,7 +955,7 @@ class ReceiptModel(SQLModel, table=True):
     prev_receipt_digest: Optional[str] = Field(default=None, max_length=64)
     # SHA-256 of the UTF-8 bytes of the exact string placed in
     # _meta["io.agentmiddleware/idempotency_key"] for a dispatched call.
-    # Signed only when set so pre-066 receipts keep verifying. The raw caller
+    # Signed only when set so pre-065 receipts keep verifying. The raw caller
     # key and the forwarded key itself are never stored here.
     forwarded_idempotency_key_hash: Optional[str] = Field(default=None, max_length=64)
     # Permit schema v2: snapshot of constraints that were evaluated at invoke time
@@ -1287,7 +1287,7 @@ class McpDispatchAttemptModel(SQLModel, table=True):
     # NULL preserves attempts created before claim fencing was introduced.
     dispatch_claim_hash: Optional[str] = Field(default=None, max_length=64)
     # Exact fwd1- or act1- digest placed in upstream _meta for this claim.
-    # NULL is a pre-066 attempt: reconciliation must not invent a key for it.
+    # NULL is a pre-065 attempt: reconciliation must not invent a key for it.
     # The raw caller key is never stored here.
     forwarded_idempotency_key: Optional[str] = Field(default=None, max_length=69)
     # Set after claim_dispatch succeeds and immediately before session.call_tool.

@@ -288,7 +288,7 @@ class ReceiptService:
             payload["sequence"] = model.sequence
         if model.prev_receipt_digest is not None:
             payload["prev_receipt_digest"] = model.prev_receipt_digest
-        # Forwarded-key hash (066): signed only when set so pre-066 receipts
+        # Forwarded-key hash (065): signed only when set so pre-065 receipts
         # keep verifying. Independent of include_linkage (like 056 digests).
         if model.forwarded_idempotency_key_hash is not None:
             payload["forwarded_idempotency_key_hash"] = (

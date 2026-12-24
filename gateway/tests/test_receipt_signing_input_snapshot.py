@@ -160,12 +160,40 @@ CASES = {
         True,
     ),
     # Migration 065: forwarded upstream key hash signed only when set.
+    # Fields below are a snapshot of a receipt issued by a governed call.
+    # kid is the published test key so spec/test-vectors can verify the pin.
     "success_forwarded_key": (
-        _base_model(
-            receipt_id="rcpt_golden_0007",
+        ReceiptModel(
+            receipt_id="rcpt-0595acbb2cf04726",
+            idempotency_record_id="idm-7a4d4cbf4c0c4309",
+            dispatch_attempt_id="dsp-d7ed175c7ee745e0",
+            permit_id="permit-5ac10606248b47fd",
+            wallet_id="agt-2552f0379bae",
+            key_id="key_cd054acc5c9b",
+            tool="partner-fwd-key-vectors",
+            request_hash="1811614c9a05eae88285780f86c85efacab1f8521d27fccdab1d71527ca60312",
+            response_hash="b396f807c73d2bf62c04c209435b9498bcd27ce4095a46b779a410613019c841",
+            ledger_entry_id="8232758f-15ff-4aaf-b3bc-1871e6474b9d",
+            credits_authorized=Decimal("2.00000000"),
+            credits_charged=Decimal("2.00000000"),
+            outcome="success",
+            reason_code=None,
+            enforcement_mode="permissive",
+            gateway_build=None,
+            audit_event_id="audit-dsp-462c8cd1fc1e1631dd300fb41a40d9dc",
+            approval_id=None,
+            permit_digest="cf309b9cc6aef3b3808e804027b6ec06d8cee43eff0bd7b153718b8345bdb829",
+            approval_digest=None,
+            counterparty="partner.example",
+            sequence=None,
+            prev_receipt_digest=None,
             forwarded_idempotency_key_hash=(
-                "0b8aa25c183cf2082c57a02174966c93425392e6f1ecc784b7b90618e1aeacc7"
+                "deab0fd7fddd8cefe40ee996a8a4ac5d6d310e7d5ea32c88fdc5fdb4af8d2f77"
             ),
+            constraints_evaluated_json=None,
+            created_at=datetime(2026, 12, 24, 8, 56, 34, 999979, tzinfo=timezone.utc),
+            signature="",
+            signature_key_id="sk_golden_0001",
         ),
         True,
     ),

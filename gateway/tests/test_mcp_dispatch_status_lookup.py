@@ -472,7 +472,7 @@ async def test_done_without_a_live_executor_to_validate_stays_uncertain(
 
 
 @pytest.mark.anyio
-async def test_action_call_does_not_claim_a_forwarded_key(
+async def test_lookup_uses_persisted_forwarded_key_even_for_action_endpoint(
     client: AsyncClient,
     clean_database,
 ) -> None:

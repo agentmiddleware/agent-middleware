@@ -38,7 +38,33 @@ paths = [
 description = "Fake keys in test files and generated test vectors (generic-api-key only)"
 targetRules = ["generic-api-key"]
 paths = [
-  '''(?:^|/)(?:gateway/tests/|spec/test-vectors/|sdk/python/tests/|sdk/typescript/test/|integrations/[^/]+/tests/|spec/forwarded-key-v1/)''',
+  '''(?:^|/)(?:gateway/tests/|spec/test-vectors/|sdk/python/tests/|sdk/typescript/test/|integrations/[^/]+/tests/)''',
+]
+
+# Forwarded-key vectors trip generic-api-key on the pinned fwd1- values and
+# their SHA-256 hashes. Keep the directory constraint and require an exact
+# fixture-value match so an unrelated secret in that directory still fails.
+[[allowlists]]
+description = "Exact forwarded-key vector values (generic-api-key only)"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = [
+  '''(?:^|/)spec/forwarded-key-v1/vectors\.json$''',
+]
+regexTarget = "match"
+regexes = [
+  '''fwd1-200ce9f6758234163c11e3104b66092e5cb8f60d8a43927e5480118933c82dae''',
+  '''fwd1-702fbc9c820e9f0402f1a86e2913fca1234c2cd20ef1c3f53ce74a49fa3e3eb7''',
+  '''fwd1-778e670fe735e3ec50e62befa6a57c032c97555f10797a75ea15f193ba0ecd29''',
+  '''fwd1-87ce59ad78c268fea898f3b7d5770dc133845250f4a1645a3bff58589d26177e''',
+  '''fwd1-ebf6e108139651f38cfa0bdaa731bbd91f205efadedbc7c292b7536f1e34f703''',
+  '''fwd1-f1d8e623e498666369ffbee673a6fa1b99fb9e84226fde1a3f69e56b5717c355''',
+  '''deab0fd7fddd8cefe40ee996a8a4ac5d6d310e7d5ea32c88fdc5fdb4af8d2f77''',
+  '''5ea9119ec58edf26d9a91ca8923829b96ae8892079111ad7d9f3d41a4b24bf72''',
+  '''e0be28c810c553da38899906cee2803d11693019b417c232c7825b0f04b7e2de''',
+  '''585696fcd941b7e7caa3919b0640384f9a3eb2bb99258fd416c8230aea3d1411''',
+  '''6f145aac79c89c71a183e8a85f92d40758403b937ee5b133a355e6a58952f62e''',
+  '''90e800728ed7bfa38928d6782952d0417a91e5e067d8c0181ce83107b679d05c''',
 ]
 
 [[allowlists]]

@@ -8,11 +8,14 @@ services:
       context: ..
       dockerfile: gateway/Dockerfile.dev
     ports:
-      - "8000:8000"
+      # Publish on loopback only so the host is not reachable from other interfaces.
+      # Keep --host 0.0.0.0 inside the container so Docker's loopback publish can reach uvicorn.
+      - "127.0.0.1:8000:8000"
     env_file:
       - .env
     environment:
-      - DEBUG=true
+      # Fail closed by default; opt in with `DEBUG=true docker compose up`.
+      - DEBUG=${DEBUG:-false}
     volumes:
       - ./app:/app/app  # Hot reload in dev
     command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload

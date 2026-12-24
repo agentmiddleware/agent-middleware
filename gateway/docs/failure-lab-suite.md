@@ -12,8 +12,9 @@ make failure-lab-all        # every scenario, including the crash and concurrenc
 > same thing.** [`failure-lab.md`](failure-lab.md) documents
 > `scripts/failure_lab.py`, which measures one workflow under one injected
 > fault and is what `make failure-lab` runs. This document describes the
-> `failure_lab/` package: fourteen scenarios, an evidence bundle, a claims
-> manifest, an independent verifier and a self-serve diagnostic. The two
+> `failure_lab/` package: sixteen scenarios, an evidence bundle, a claims
+> manifest, an independent verifier, an independent read back and a
+> self-serve diagnostic. The two
 > overlap on the lost-response scenario and reach the same conclusion
 > there, which is the only cross-check either of them gets. Consolidating
 > them is an open decision, not an oversight.
@@ -267,8 +268,13 @@ every report and every evidence bundle rather than living only here.
 
 ## 5. The scenario suite
 
-Fourteen P0 scenarios. `fast` runs on every pull request; `slow` runs on main,
-nightly, and release candidates.
+Fourteen P0 scenarios, plus two effect faults (T15, T16) that exist for the
+[independent read back](failure-lab-readback.md). Both tiers run in the
+Python 3.12 gateway job of `.github/workflows/ci.yml`, and a tier fails that
+job when any observed verdict differs from its expectation. `fast` runs
+whenever the job does: on every push to main, and on pull requests that change
+the gateway (other than documentation alone) or a project it depends on.
+`slow` runs on pushes to main, merge groups and manual runs.
 
 | | Scenario | Tier | What it establishes |
 |---|---|---|---|
@@ -277,7 +283,7 @@ nightly, and release candidates.
 | T03 | Execute then lose response | fast | The ambiguous outcome becomes a distinct receipted state, never a claim of success |
 | T04 | Crash before dispatch | slow | A death before the one-shot claim provably sent nothing, so recovery refunds |
 | T05 | Crash after dispatch | slow | A death after the claim is receipted uncertain and never redispatched |
-| T06 | Agent restart with a new key | fast | **Expected to fail.** See below. |
+| T06 | Agent restart with a new key | fast | The duplicate guard refuses a new key for the same permit, tool and arguments. See below. |
 | T07 | Concurrent budget race | slow | Concurrent consumption never exceeds the authorised limit |
 | T08 | Permit revocation race | slow | Authorisation is evaluated at one well-defined point |
 | T09 | Forbidden parameter | slow | Out-of-permit operations are refused before anything is dispatched |
@@ -286,6 +292,8 @@ nightly, and release candidates.
 | T12 | Cache failure | fast | Correctness does not depend on the cache, and degradation is loud |
 | T13 | Retention expiration | slow | What guarantee remains once the idempotency record ages out |
 | T14 | Standard MCP client | fast | The full lifecycle against an independent, standards-compliant client |
+| T15 | Success without an effect | fast | OBSERVED: a success answer, and a success receipt, with no effect behind them |
+| T16 | Replayed success without an effect | fast | OBSERVED: a replay repeats a stored success whose original never landed |
 
 ### Where authorization is actually decided
 
@@ -373,21 +381,49 @@ to `PUBLIC_URL`. Both can be empty in a sandbox. Neither field is signed.
 An offline holder needs an independently trusted public key and expected
 issuer to establish who signed the receipt.
 
-### T06 is expected to fail, and it stays
+### T06 and the duplicate guard
 
 An agent that restarts and replans may mint a **new** idempotency key for the
-**same** business operation. The gateway's guarantee is keyed on the
-idempotency key, so two distinct keys are two distinct operations by design —
-and the duplicate business effect is not prevented.
+**same** business operation. The gateway's replay guarantee is keyed on the
+idempotency key, so on its own it treats two distinct keys as two distinct
+operations.
+
+T06 was expected to fail in the gateway configurations until #563 turned the
+upstream duplicate guard on by default (`MCP_UPSTREAM_DUPLICATE_GUARD=auto`).
+The guard refuses a new key when the permit, the tool and the request hash,
+which covers every argument, match an earlier attempt inside the guard window.
+In T06 the restarted agent keeps its permit and sends the same arguments, so
+the gateway refuses the replan with `duplicate_request_new_key`: one execution,
+one debit, and the scenario passes in configurations C and D.
+
+The gap is narrower, not gone. Unless the caller sends the opt-in `intent_id`
+(#567), the gateway has no notion of the business operation. A restarted agent
+that comes back under a new permit, or with any argument changed (for example
+a new key of its own carried in the arguments; see
+[request keys](concepts/request-keys.md#when-your-own-key-travels-in-the-arguments)),
+is a new operation to it. So
+is a retry outside the guard window, on a permit that allows identical
+repeats, for a tool the registry declares read-only, under a per-tool override
+set to `log`, or with the guard set to `log` or `off` for a tool that honors
+idempotency keys; with the guard in `log`, T06 fails as it did before
+(`tests/test_duplicate_guard_restart.py`). `python -m failure_lab run` pins
+the guard to `auto` with no overrides and the default 24-hour window, so its
+T06 result is the default's.
+The refused agent also gets a denial, not the first attempt's result, and has
+to find out by other means whether the refund executed.
 
 This test exists because the PRD requires it to, and it must not be softened to
-make the product look better. The result is reported in full: which layer
-caught the duplicate (in configuration C it is the downstream, not the
-gateway), and the fact that the gateway still charged twice. The mitigation is
-in the agent: derive your idempotency key from the business operation, not from
-the attempt. `failure_lab/identity.py` keeps `request_id`,
-`idempotency_key` and `business_operation_id` as three separate things
-precisely so this test can be asked.
+make the product look better: its expected map and its claim change only when
+the measured behaviour does, together with this section. The result is
+reported in full: which layer caught the duplicate (`deduplicated_by`), whether
+the duplicate guard refused it (`refused_by_duplicate_guard`), and how many
+times the gateway charged. The mitigations are in the caller: derive your
+idempotency key from the business operation, not from the attempt, or bind the
+operation with `intent_id`, which answers a later key for the same request with
+the prior receipt ([request keys](concepts/request-keys.md)). T06 exercises
+neither. `failure_lab/identity.py` keeps `request_id`, `idempotency_key` and
+`business_operation_id` as three separate things precisely so this test can be
+asked.
 
 ---
 

@@ -598,6 +598,53 @@ python examples/permit_echo_retry.py</code></pre>
         <p class="ledger-colophon-note">Set in Instrument Serif, Public Sans &amp; IBM Plex Mono · Built on the permit-to-receipt loop · © 2026 Agent Middleware</p>
       </section>
 
+      <section id="live-demo" class="live-demo" aria-labelledby="live-demo-title">
+        <div class="home-width">
+          <p class="home-kicker">Live staging demo</p>
+          <h2 id="live-demo-title">A real receipt, issued while you watch.</h2>
+          <p>
+            The chat assistant&rsquo;s demo is a simulation, labelled as one. This button is not:
+            it makes one real call to the Agent Middleware <strong>staging</strong> gateway under a
+            small, capped demo permit. The gateway runs its harmless echo tool and returns a signed
+            receipt, which the gateway itself can verify below.
+          </p>
+          <p class="live-demo-stamp">Staging &mdash; test environment. No production data, no real money.</p>
+          <p>
+            <button type="button" id="live-demo-run">Run the live staging demo</button>
+            <span id="live-demo-status" role="status"></span>
+          </p>
+          <div id="live-demo-result" hidden>
+            <dl class="live-demo-receipt">
+              <div>
+                <dt>Receipt</dt>
+                <dd><code id="live-demo-receipt-id"></code></dd>
+              </div>
+              <div>
+                <dt>Tool</dt>
+                <dd id="live-demo-tool"></dd>
+              </div>
+              <div id="live-demo-credits-row">
+                <dt>Credits charged</dt>
+                <dd id="live-demo-credits"></dd>
+              </div>
+              <div>
+                <dt>Echo</dt>
+                <dd id="live-demo-echo"></dd>
+              </div>
+            </dl>
+            <p>
+              <button type="button" id="live-demo-verify">Verify this receipt with the gateway</button>
+              <span id="live-demo-verdict" role="status"></span>
+            </p>
+          </div>
+          <p class="live-demo-note">
+            Demo runs are limited per visitor and by the permit&rsquo;s total credit cap. When the
+            cap is reached or staging is unavailable, this panel says so &mdash; it never shows a
+            simulated receipt as if it were real.
+          </p>
+        </div>
+      </section>
+
       <div class="waiting-room">
         <div class="footer-arcade" hidden>
           <button type="button" id="arcade-launch" class="arcade-launch" data-arcade-script="/arcade.js?v=home-light-2" data-arcade-style="/arcade.css?v=home-light-1" hidden>
@@ -609,6 +656,7 @@ python examples/permit_echo_retry.py</code></pre>
     </main>
 
     @@SITE_FOOTER@@
+        <script defer src="/live-demo.js"></script>
         <script src="https://cdn.botpress.cloud/webchat/v3.7/inject.js" defer></script>
         <script src="https://files.bpcontent.cloud/2025/08/20/22/20250820224742-U4AVK59V.js" defer></script>
   </body>

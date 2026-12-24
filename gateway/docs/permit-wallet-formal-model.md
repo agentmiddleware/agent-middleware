@@ -1,9 +1,8 @@
 # Permit cap and wallet debit formal model (SEL-1015)
 
 Formal-methods pass on the gateway's permit spend-cap and wallet-debit state
-machines, following the model → counter-example → concurrent repro → fix loop
-([Boris Cherny, Sep 2026](https://x.com/bcherny/status/2102898067133595992);
-research catalog item C3).
+machines, following the model, counter-example, concurrent repro, fix loop
+(Boris Cherny, Sep 2026; research catalog item C3).
 
 **Status:** draft analysis against `main`. Executable model and tests live in
 [`../tests/test_permit_wallet_formal_pass.py`](../tests/test_permit_wallet_formal_pass.py).
@@ -21,24 +20,24 @@ One permit, one wallet, two idempotency keys, one request hash. Transitions:
 | --- | --- | --- |
 | Reserve budget + call slot | `PermitService.authorize_and_reserve` guarded UPDATE (`spent_credits` / `tool_call_counts_json`, status active, `expires_at > now`) | `step_reserve` |
 | Release budget / call slot | `release_budget`, `release_tool_call` | `step_release`, `step_release_call` |
-| Revoke | `revoke_permit` → `status=revoked` | `step_revoke` |
+| Revoke | `revoke_permit` sets `status=revoked` | `step_revoke` |
 | Expire | predicate on `expires_at` (status stays `active` in storage) | `step_expire` |
 | Idempotency begin | `(wallet, endpoint, key)` unique; hash conflict | `step_begin_idem` |
 | Debit | `BillingEngine._apply_charge_to_locked_wallet`: velocity then soft daily check; guarded UPDATE on `balance` / child `max_spend` / spendable status | `step_debit` |
 | Refund | `refund_charge` (deterministic entry id) | `step_refund` |
-| Governed success | begin → reserve → debit (unwind reserve on debit refuse) | `step_governed_success` |
+| Governed success | begin, reserve, debit (unwind reserve on debit refuse) | `step_governed_success` |
 
 Bounds: amounts `{1}`, `max_credits=2`, `balance=5`, `max_calls=2`,
-`daily_limit=3`, depth ≤ 8, two keys (`k1`,`k2`), one hash (`hA`).
+`daily_limit=3`, depth at most 8, two keys (`k1`,`k2`), one hash (`hA`).
 
 ## Invariants checked
 
-1. `spent_le_max` — `spent_credits ≤ max_credits`
-2. `calls_le_max` — per-tool call count ≤ `max_calls`
-3. `balance_nonnegative` — wallet balance ≥ 0 after every committed debit
-4. `one_debit_per_op_key` — at most one debit per `operation_key`
-5. `daily_spent_le_limit` — after velocity-before-check, `daily_spent ≤ daily_limit`
-6. `cross_key_at_most_one_debit_per_hash` — at most one successful debit per
+1. `spent_le_max`: `spent_credits <= max_credits`
+2. `calls_le_max`: per-tool call count `<= max_calls`
+3. `balance_nonnegative`: wallet balance `>= 0` after every committed debit
+4. `one_debit_per_op_key`: at most one debit per `operation_key`
+5. `daily_spent_le_limit`: after velocity-before-check, `daily_spent <= daily_limit`
+6. `cross_key_at_most_one_debit_per_hash`: at most one successful debit per
    logical request hash **across distinct idempotency keys**
 
 ## Results (honest)
@@ -47,14 +46,14 @@ Bounds: amounts `{1}`, `max_credits=2`, `balance=5`, `max_calls=2`,
 
 Running the BFS with `cross_key_guard=False` (local-path semantics on main):
 
-- Invariants 1–5 hold across the explored state space.
+- Invariants 1 through 5 hold across the explored state space.
 - Concurrent SQLite interleaves in the test module confirm:
   - two barriered reserves against `max_credits=1` admit exactly one;
   - two interleaved charges against balance `1` debit at most `1` and keep
     balance non-negative;
   - two interleaved charges against `daily_limit=1` debit at most `1`;
   - same idempotency key replay does not double-debit;
-  - reserve → insufficient debit → `release_budget` + `release_tool_call`
+  - reserve, then insufficient debit, then `release_budget` + `release_tool_call`
     returns `spent` to 0.
 
 These match the earlier budget-race fix documented in
@@ -68,8 +67,8 @@ Invariant 6 **fails** when `cross_key_guard=False`.
 
 Concrete path found by BFS (shape):
 
-1. `governed(key=k1,hash=hA,amt=1,guard=False)` — reserves and debits.
-2. `governed(key=k2,hash=hA,amt=1,guard=False)` — reserves and debits again.
+1. `governed(key=k1,hash=hA,amt=1,guard=False)`: reserves and debits.
+2. `governed(key=k2,hash=hA,amt=1,guard=False)`: reserves and debits again.
 
 End state: two completed keys, two ledger debits, same request hash.
 

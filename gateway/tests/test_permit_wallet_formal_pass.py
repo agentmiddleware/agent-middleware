@@ -20,12 +20,13 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, cast
 
 import anyio
 import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
+from sqlalchemy.sql.elements import ColumnElement
 
 from app.db.database import get_session_factory
 from app.db.models import LedgerEntryModel, PermitModel, WalletModel
@@ -557,8 +558,14 @@ async def _debit_total(wallet_id: str) -> Decimal:
             (
                 await session.execute(
                     select(LedgerEntryModel.amount).where(
-                        LedgerEntryModel.wallet_id == wallet_id,  # type: ignore[arg-type]
-                        LedgerEntryModel.action == "debit",  # type: ignore[arg-type]
+                        cast(
+                            ColumnElement[bool],
+                            LedgerEntryModel.wallet_id == wallet_id,
+                        ),
+                        cast(
+                            ColumnElement[bool],
+                            LedgerEntryModel.action == "debit",
+                        ),
                     )
                 )
             )

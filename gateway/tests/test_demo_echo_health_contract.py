@@ -229,3 +229,50 @@ async def test_discovery_exception_conversion_preserves_safe_timeout_reason(
     assert "private group details" not in caplog.text
     assert "credential" not in caplog.text
     assert helpers.ECHO not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("mutate", "reason"),
+    [
+        ("inactive", "registration_inactive"),
+        ("not_executable", "not_executable"),
+        ("invalid_binding", "invalid_dedicated_binding"),
+        ("budget_exceeded", "budget_exceeded"),
+    ],
+)
+async def test_stale_dedicated_registration_reports_unavailable_reason(
+    servers, clean_database, monkeypatch, mutate, reason
+):
+    """A leftover registration must not keep health or issuance marked ready."""
+    registry, register, _, _, calls = servers
+    config = helpers.settings()
+    await register(config)
+    monkeypatch.setattr(health, "get_settings", lambda: config)
+    monkeypatch.setattr(service_registry, "get_service_registry", lambda: registry)
+    assert upstream_mcp.is_demo_echo_registered(registry, settings=config)
+
+    record = registry.get_local(helpers.TOOL)
+    assert record is not None
+    if mutate == "inactive":
+        record["is_active"] = False
+    elif mutate == "not_executable":
+        record["is_executable"] = False
+    elif mutate == "invalid_binding":
+        record["upstream_origin"] = "http://localhost:9000"
+    elif mutate == "budget_exceeded":
+        config.DEMO_MAX_PERMIT_CREDITS = helpers.settings(
+            DEMO_MAX_PERMIT_CREDITS="0.1"
+        ).DEMO_MAX_PERMIT_CREDITS
+    else:
+        raise AssertionError(mutate)
+
+    report = await health._check_upstream_mcp()
+    expected = {"enabled": True, "status": "unavailable", "reason": reason}
+    assert report["status"] == "up"
+    assert report["demo_echo"] == expected
+    assert report["demo_availability"] == expected
+    assert not upstream_mcp.is_demo_echo_registered(registry, settings=config)
+    assert registry.get_executor("finance.lookup") is not None
+    assert calls == []
+    assert "credential" not in json.dumps(report)
+    assert helpers.ECHO not in json.dumps(report)

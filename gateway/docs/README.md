@@ -17,7 +17,7 @@ consequential MCP tool behind a governed boundary. Start with the
 | Understand retry, debit, and crash outcomes | [Failure semantics](failure-semantics.md) |
 | Understand what a receipt proves (and what it does not) | [Receipt boundary](receipt-boundary.md) |
 | Measure the lost-response fault against a correctly used native idempotency key | [Failure lab](failure-lab.md) |
-| Run nineteen injected failures and get a signed evidence bundle | [Failure lab suite](failure-lab-suite.md) |
+| Run twenty injected failures and get a signed evidence bundle | [Failure lab suite](failure-lab-suite.md) |
 | Review security claims and limits | [Security limitations](../SECURITY_LIMITATIONS.md) and [security review kit](security-review-kit.md) |
 | Rotate or revoke API keys | [API key rotation](api-key-rotation.md) |
 | Configure API-key hashing (pepper) | [API key hashing](api-key-hashing.md) |

@@ -58,7 +58,7 @@ def register_permit_upstream_status_lookup(
     """Register a read-only async action-permit lookup in the MCP registry.
 
     The origin must exactly match the stored dispatch origin. Lookups receive
-    the forwarded key persisted on the attempt at claim time. A pre-066 attempt
+    the forwarded key persisted on the attempt at claim time. A pre-065 attempt
     leaves that column NULL: action calls then match on invocation_id only, and
     non-action calls still pass the raw idempotency key they forwarded.
     Delegated registration validates async callables and replaces prior

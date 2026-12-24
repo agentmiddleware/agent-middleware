@@ -67,7 +67,7 @@ keep verifying:
 | `counterparty` | The other party of the call (hostname or domain) so a checker can compare it to the permit's `recipient_domain` |
 | `sequence` | Per-permit sequence number starting at `0` for the first receipt under that permit |
 | `prev_receipt_digest` | Lowercase hex SHA-256 of the previous receipt's exact `signing_input` UTF-8 bytes under the same permit. **Omitted when `sequence` is `0`** (there is no previous receipt). Present if and only if `sequence` is greater than 0 |
-| `forwarded_idempotency_key_hash` | Lowercase hex SHA-256 of the UTF-8 bytes of the exact string placed in `_meta["io.agentmiddleware/idempotency_key"]` for a dispatched call. Signed only when set. The raw caller key and the forwarded key itself are never stored in the receipt. Omitted for denials and pre-dispatch failures that never sent upstream |
+| `forwarded_idempotency_key_hash` | Lowercase hex SHA-256 of the UTF-8 bytes of the exact string placed in `_meta["io.agentmiddleware/idempotency_key"]` for a dispatched call. Signed only when set. The raw caller key and the forwarded key itself are never stored in the receipt. Omitted when the member is unset, including denials and pre-dispatch failures, claim-only crash recovery that never recorded a send, attempts with no stored forwarded key, and receipts issued before this member existed. Absence does not prove the call was not sent |
 
 A gap in `sequence` values under one permit shows a missing middle receipt.
 `permit_digest` and `approval_digest` never invent values: each is computed

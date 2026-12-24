@@ -25,9 +25,12 @@ Input object (all values strings, all required, nonblank;
   (caller key, or the derived `mcp-retry-` key for unkeyed calls).
 - `endpoint` is the idempotency endpoint used for that record.
 - `request_hash` is the request hash already bound to the idempotency
-  record (SHA-256 of the canonical `{tool_name, arguments, wallet_id,
-  permit_id}` object). That makes the forwarded key payload bound and
-  independent of JSON key order or whitespace in the arguments.
+  record. The gateway hashes the canonical request object with
+  `tool_name`, `arguments`, `wallet_id`, and `permit_id`. When a verified
+  intent is present, that object also includes `intent_ref`. When the
+  caller supplies `intent_id`, that object also includes `intent_id`.
+  That makes the forwarded key payload bound and independent of JSON key
+  order or whitespace in the arguments.
 
 Serialize with the `amw-action-json-v1` byte rule: `json.dumps` with
 `sort_keys=True`, `separators=(",", ":")`, `ensure_ascii=False`,
@@ -60,6 +63,7 @@ forwarded key. The receipt ID names one governed call under a permit; it
 is not a guarantee that the remote side effect ran once.
 
 See [`vectors.json`](vectors.json) for pinned inputs, canonical bytes,
-keys, and hashes.
+keys, and hashes. Those inputs were captured from gateway wallet, permit,
+and dispatch records.
 
 Apache 2.0 (gateway is Fair Source, FSL-1.1)

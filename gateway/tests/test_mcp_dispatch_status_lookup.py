@@ -29,6 +29,7 @@ from app.db.database import get_session_factory
 from app.db.models import McpDispatchAttemptModel, ReceiptModel
 from app.services import mcp_dispatch_reconciliation as reconciliation_module
 from app.services.agent_money import get_agent_money
+from app.services.forwarded_idempotency_key import derive_forwarded_idempotency_key
 from app.services.idempotency import ACTION_MCP_IDEMPOTENCY_ENDPOINT
 from app.services.mcp_dispatch_attempts import (
     DISPATCH_CLAIMED,
@@ -472,7 +473,7 @@ async def test_done_without_a_live_executor_to_validate_stays_uncertain(
 
 
 @pytest.mark.anyio
-async def test_action_call_does_not_claim_a_forwarded_key(
+async def test_lookup_uses_persisted_forwarded_key_even_for_action_endpoint(
     client: AsyncClient,
     clean_database,
 ) -> None:
@@ -481,8 +482,6 @@ async def test_action_call_does_not_claim_a_forwarded_key(
     assert context is not None
     lookup = RecordingLookup(None)
     reconciler = _reconciler(lookup)
-
-    from app.services.forwarded_idempotency_key import derive_forwarded_idempotency_key
 
     assert await reconciler._lookup_status(context) is None
     expected_fwd = derive_forwarded_idempotency_key(

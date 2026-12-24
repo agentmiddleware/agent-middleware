@@ -38,7 +38,31 @@ paths = [
 description = "Fake keys in test files and generated test vectors (generic-api-key only)"
 targetRules = ["generic-api-key"]
 paths = [
-  '''(?:^|/)(?:gateway/tests/|spec/test-vectors/|sdk/python/tests/|sdk/typescript/test/|integrations/[^/]+/tests/|spec/forwarded-key-v1/)''',
+  '''(?:^|/)(?:gateway/tests/|spec/test-vectors/|sdk/python/tests/|sdk/typescript/test/|integrations/[^/]+/tests/)''',
+]
+
+# Forwarded-key vectors keep the directory constraint and match only the
+# exact published fixture values. An unrelated generic-api-key assignment
+# under this path is still reported.
+[[allowlists]]
+description = "Exact forwarded-key vector fixture values (generic-api-key only)"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = [
+  '''(?:^|/)spec/forwarded-key-v1/vectors\.json$''',
+]
+regexTarget = "match"
+regexes = [
+  '''fwd1-71ee109fb59f4f33005960e63f961749b8fef5ea2ec7e0e640fe9d09f81713f2''',
+  '''3193c41a900a79504c4a7a705af54d14419addf3eabe5304a9c09bf8e692e07f''',
+  '''fwd1-7e26c53b3fed7aa1f669a1fc20a469f96cf29d9413f8a4d01d4d087482e0e294''',
+  '''b3e565659c1de41586c3e42f1a3b1b387056e9c40aab0b7a90b6302fa924a01e''',
+  '''fwd1-47d6c7cd9facbee25c898db088c5c01e2e88fd9b7ce099ac94cd57fc6dff1a12''',
+  '''9ca2df769925d7cd4ac9cb9d9fe054acf401e697d7811d410bb06196519c54e0''',
+  '''fwd1-fcd0164eba9e4b9d17da4e20a04f4c49cfa3e534f624a3f47750a3593404096d''',
+  '''ac6fa59e71f70146f498cc906ed3f42eec7bc382cd940ea4e7f9691fa71e71a0''',
+  '''fwd1-de17a815ba3fbb6f0bbc97c3dde753ad32cc60177f657aa1484e4c025d4bdd03''',
+  '''09f0d2e21115658966e97227f242a8688469f00267748dd682c72fea195bd1a1''',
 ]
 
 [[allowlists]]

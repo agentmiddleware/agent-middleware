@@ -44,6 +44,9 @@ from tests.support.golden_regen import require_golden_regen_ack
 from tests.test_trust_helpers import create_tool_permit, provision_agent_wallet
 
 GOLDEN_DIR = Path(__file__).parent / "fixtures" / "receipt_signing_golden"
+CAPTURED_FORWARDED_KEY_RECEIPT = (
+    Path(__file__).parent / "fixtures" / "captured_forwarded_key_receipt.json"
+)
 # Fixed 32-byte seed; NOT a production key. Exists only to make the
 # signature pin deterministic.
 _TEST_SEED = bytes(range(32))
@@ -86,6 +89,50 @@ def _base_model(**overrides) -> ReceiptModel:
     )
     fields.update(overrides)
     return ReceiptModel(**fields)
+
+
+def _captured_forwarded_key_model() -> ReceiptModel:
+    """Signing snapshot of a receipt issued by a real gateway dispatch.
+
+    Identifiers, hashes, credits, and timestamps come from that product
+    receipt. The snapshot re-signs those bytes with the public test seed
+    and ``sk_golden_0001``, the same key the published vector suite uses.
+    The gateway runtime kid on the captured receipt is environment-local
+    and is not a published verifier key.
+    """
+    captured = json.loads(CAPTURED_FORWARDED_KEY_RECEIPT.read_text())
+    return ReceiptModel(
+        receipt_id=captured["receipt_id"],
+        idempotency_record_id=captured["idempotency_record_id"],
+        dispatch_attempt_id=captured["dispatch_attempt_id"],
+        permit_id=captured["permit_id"],
+        wallet_id=captured["wallet_id"],
+        key_id=captured["key_id"],
+        tool=captured["tool"],
+        request_hash=captured["request_hash"],
+        response_hash=captured["response_hash"],
+        ledger_entry_id=captured["ledger_entry_id"],
+        credits_authorized=Decimal(captured["credits_authorized"]),
+        credits_charged=Decimal(captured["credits_charged"]),
+        outcome=captured["outcome"],
+        reason_code=captured["reason_code"],
+        enforcement_mode=captured["enforcement_mode"],
+        gateway_build=captured["gateway_build"],
+        audit_event_id=captured["audit_event_id"],
+        approval_id=captured["approval_id"],
+        permit_digest=captured["permit_digest"],
+        approval_digest=captured["approval_digest"],
+        counterparty=captured["counterparty"],
+        sequence=captured["sequence"],
+        prev_receipt_digest=captured["prev_receipt_digest"],
+        forwarded_idempotency_key_hash=captured["forwarded_idempotency_key_hash"],
+        constraints_evaluated_json=captured["constraints_evaluated_json"],
+        upstream_honors_idempotency_key=captured["upstream_honors_idempotency_key"],
+        upstream_status_check_supported=captured["upstream_status_check_supported"],
+        created_at=datetime.fromisoformat(captured["created_at"]),
+        signature="",
+        signature_key_id="sk_golden_0001",
+    )
 
 
 CASES = {
@@ -160,15 +207,8 @@ CASES = {
         True,
     ),
     # Migration 065: forwarded upstream key hash signed only when set.
-    "success_forwarded_key": (
-        _base_model(
-            receipt_id="rcpt_golden_0007",
-            forwarded_idempotency_key_hash=(
-                "0b8aa25c183cf2082c57a02174966c93425392e6f1ecc784b7b90618e1aeacc7"
-            ),
-        ),
-        True,
-    ),
+    # Fields are the receipt issued by the captured product dispatch.
+    "success_forwarded_key": (_captured_forwarded_key_model(), True),
 }
 
 

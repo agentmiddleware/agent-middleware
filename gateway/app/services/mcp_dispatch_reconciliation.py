@@ -93,7 +93,7 @@ class UpstreamDispatchStatusQuery:
     on the gateway's idempotency record. ``forwarded_idempotency_key`` is the
     value actually sent as ``io.agentmiddleware/idempotency_key`` when the
     attempt persisted it at claim time (``fwd1-`` or ``act1-``). A NULL column
-    is a pre-066 attempt: non-action recovery passes the raw idempotency key
+    is a pre-065 attempt: non-action recovery passes the raw idempotency key
     that older code forwarded, and action recovery passes None so the lookup
     matches on ``invocation_id``.
     """
@@ -590,7 +590,7 @@ class McpDispatchReconciliationService:
                 attempt.attempt_id,
             )
         # Prefer the exact key claimed for this attempt (`fwd1-` / `act1-`).
-        # Pre-066 NULL rows keep the prior contract via `_status_forwarded_key`.
+        # Pre-065 NULL rows keep the prior contract via `_status_forwarded_key`.
         forwarded_key = self._status_forwarded_key(context)
         query = UpstreamDispatchStatusQuery(
             attempt_id=attempt.attempt_id,
@@ -1103,7 +1103,7 @@ class McpDispatchReconciliationService:
         """Key the status lookup should match, never a freshly derived one.
 
         The persisted claim value is what this attempt sent. A NULL column
-        keeps the pre-066 contract: non-action forwards the raw caller key,
+        keeps the pre-065 contract: non-action forwards the raw caller key,
         action forwards nothing and matches on invocation id. The raw key is
         not hashed into a receipt.
         """
@@ -1131,7 +1131,7 @@ class McpDispatchReconciliationService:
         whose receipt is written later). Claim-only recoveries omit it.
         Other terminal states (including status-proven success) imply a
         classified outcome past claim and may sign from the stored key.
-        A NULL forwarded key is a pre-066 send: omit rather than inventing
+        A NULL forwarded key is a pre-065 send: omit rather than inventing
         one. Live paths that reach ``call_tool`` pass the hash explicitly.
         """
         if attempt.dispatched_at is None:

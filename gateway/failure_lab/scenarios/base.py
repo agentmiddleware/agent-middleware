@@ -14,10 +14,11 @@ computed against the **documented** expectation for that configuration:
   exercises (there is no gateway budget in a direct integration).
 * ``NOT_RUN`` -- with a stated reason.
 
-Every scenario also declares ``expected`` verdicts. The pytest tier asserts
-observed == expected, so a regression *and* an unexpected improvement both
-surface: an improvement means the documentation and the expectation must be
-updated together, not silently.
+Every scenario also declares ``expected`` verdicts. A run exits 1 when an
+observed verdict differs from its expectation, and CI runs the fast tier and,
+on pushes to main, the slow tier (docs/failure-lab-suite.md, section 5), so a
+regression *and* an unexpected improvement both surface: an improvement means
+the documentation and the expectation must be updated together, not silently.
 """
 
 from __future__ import annotations

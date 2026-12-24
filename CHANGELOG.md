@@ -4,6 +4,20 @@ This repository starts with a fresh history. Releases are listed here once tagge
 
 ## [Unreleased]
 
+- MCP: optional caller `intent_id` binds at most one dispatch for
+  `(wallet, permit, intent_id)` across request keys on upstream MCP tools.
+  Pass it as `mcpContext.intent_id` or
+  `params._meta["io.agentmiddleware/intent_id"]`. Same intent and same request
+  under a new key returns the prior receipt (or `idempotency_in_progress`
+  while flying), including after the first call exhausted permit budget or
+  call slots. Same intent with a different request is refused with
+  `intent_id_reused`. A same-key retry that changes or newly supplies
+  `intent_id` is refused (`intent_id_conflict` or `idempotency_key_reused`)
+  so a silent key replay cannot leave a second key free to dispatch that
+  intent. Local tools refuse a supplied `intent_id` with
+  `intent_id_unsupported_for_backend`. Omitting `intent_id` leaves today's
+  per-key behavior unchanged. Distinct from the signed intent pilot
+  (`intent_ref` / `intent_bindings`). Migration `064_caller_intent_id`.
 - Audit: `wallet_access_denied` events are appended to the authenticated
   caller's audit chain, or to the gateway stream when the caller has no
   wallet. The wallet named in the request is stored only as
@@ -101,11 +115,17 @@ This repository starts with a fresh history. Releases are listed here once tagge
   read its audit events. The upstream refund failure is logged too. Docs now
   state that `error.data.upstream_result` is sent by `POST /mcp` and
   `POST /mcp/messages` and omitted by the REST invoke route.
-- Tool registry (Preview): operators can declare `honors_idempotency_key` and
-  `status_endpoint` via `register_local` / `register_upstream`.
-  `honors_idempotency_key` is metadata only for now and does not change
-  dispatch, keying, or receipt ID behavior. A declared `status_endpoint`
-  with no registered lookup is inert.
+- Tool registry / receipts (Preview, SEL-863): operators can declare
+  `honors_idempotency_key` and `status_endpoint` via `register_local` /
+  `register_upstream`. The gateway snapshots the declaration onto each
+  upstream dispatch attempt at prepare time and, when known, signs additive
+  receipt fields `upstream_honors_idempotency_key` and
+  `upstream_status_check_supported` (omitted when unknown; never invents
+  True). When `honors_idempotency_key` is `False`, soft global duplicate-guard
+  modes (`off` / `log`) escalate to `enforce` for that tool only. When
+  `status_endpoint` is declared and a status lookup is registered for the
+  origin, reconciliation prefers that lookup; the declaration alone stays
+  non-magical. Migration 063 adds the columns.
 - Receipts: additive signed fields `permit_digest`, `approval_digest`,
   `counterparty`, `sequence` (per-permit, from 0 when a caller opts in; left
   unset otherwise), and `prev_receipt_digest` (omitted at sequence 0). Digests

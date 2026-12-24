@@ -1,0 +1,16 @@
+{
+  "agent": "codex",
+  "correction": "Preserve authorized terminal replays across a demo scope change. Keep fresh execution denied and prove that neither the retry nor a denial spends again.",
+  "date": "2026-12-20",
+  "id": "manual-2026-12-20-bb6ead1b",
+  "path": "gateway/app/routers/mcp.py",
+  "pattern": "idempotency-or-replay",
+  "pr": 607,
+  "repo": "agentmiddleware/agent-middleware",
+  "resolved": false,
+  "reviewer": "coderabbitai",
+  "severity": "blocking",
+  "source": "manual",
+  "url": "https://github.com/agentmiddleware/agent-middleware/pull/607",
+  "wrong": "Enabling dedicated demo echo denied same-key replay of completed, authorized non-echo calls before checking stored results."
+}

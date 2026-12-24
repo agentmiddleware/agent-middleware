@@ -1,4 +1,6 @@
 (() => {
+  "use strict";
+
   const table = document.getElementById("compare-matrix");
   const tools = document.getElementById("matrix-tools");
   const against = document.getElementById("compare-against");
@@ -25,8 +27,7 @@
       if (!row.hidden) count++;
     }
     const selection = pair ? against.selectedOptions[0].text : "all alternatives";
-    summary.textContent =
-      "Comparing Agent Middleware with " + selection + " across " + count + " capabilities.";
+    summary.textContent = "Comparing Agent Middleware with " + selection + " across " + count + " capabilities.";
   }
 
   function useDefault() {

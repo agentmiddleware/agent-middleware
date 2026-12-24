@@ -18,8 +18,8 @@ fi
 
 gate_needle="jq -e -s '${SINGLE_OBJECT_FILTER}' \"\$BODY_FILE\" >/dev/null"
 gate_count="$(grep -F -c "$gate_needle" "$WORKFLOW" || true)"
-if [[ "$gate_count" -ne 2 ]]; then
-  echo "expected the single-object jq gate in both HTTP steps, found ${gate_count}" >&2
+if [[ "$gate_count" -ne 3 ]]; then
+  echo "expected the single-object jq gate in all three HTTP steps, found ${gate_count}" >&2
   exit 1
 fi
 
@@ -34,8 +34,8 @@ if grep -F 'jq -e -s' "$WORKFLOW" | grep -F -q '|| true'; then
 fi
 
 curl_gates="$(grep -F -c 'if [ "$CURL_RC" -eq 0 ] && jq -e -s' "$WORKFLOW" || true)"
-if [[ "$curl_gates" -ne 2 ]]; then
-  echo "expected both HTTP steps to require CURL_RC 0 before the JSON gate, found ${curl_gates}" >&2
+if [[ "$curl_gates" -ne 3 ]]; then
+  echo "expected all three HTTP steps to require CURL_RC 0 before the JSON gate, found ${curl_gates}" >&2
   exit 1
 fi
 
@@ -49,6 +49,78 @@ done
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
+
+# Exercise the actual readiness and dependency steps against a fake HTTP transport.
+# Only these steps get the test doubles. A failed first response must be retried.
+ready_step="$(sed -n '/^        id: readiness$/,/^      - name: Check TLS/{ /^          /s/^          //p; }' "$WORKFLOW")"
+deps_step="$(sed -n '/^        id: dependencies$/,/^      - name: Check \/health\/ready/{ /^          /s/^          //p; }' "$WORKFLOW")"
+if [[ -z "$ready_step" || -z "$deps_step" ]]; then
+  echo 'missing readiness or dependency step' >&2
+  exit 1
+fi
+check_step() (
+  export GITHUB_OUTPUT="$TMP/output"
+  export endpoint="$1"
+  step="$2"
+  shift 2
+  export GITHUB_STEP_SUMMARY="$TMP/summary"
+  expected="$1"
+  first="$2"
+  second="$3"
+  attempts="$4"
+  sleep() { [[ "$1" = 20 ]]; }
+  curl() {
+    local file
+    while [[ "$1" != "-o" ]]; do shift; done
+    file="$2"
+    [[ "${!#}" = "https://api.agentmiddleware.dev/health/$endpoint" ]] || return 22
+    if [[ -f "$TMP/calls" ]]; then
+      printf '%s' "$second" > "$file"
+    else
+      printf '%s' "$first" > "$file"
+    fi
+    echo request >> "$TMP/calls"
+    printf '200'
+  }
+  export -f curl sleep
+  export TMP first second
+  rm -f "$TMP/calls"
+  actual=0
+  bash -eo pipefail -c "$step" >/dev/null || actual=$?
+  if [[ "$expected" != "$actual" || "$(wc -l < "$TMP/calls")" -ne "$attempts" ]]; then
+    echo "unexpected result for $endpoint (exit $actual, expected $expected, expected attempts $attempts)" >&2
+    exit 1
+  fi
+)
+ready='{"status":"ready","checks":{"state_store":{"status":"up"},"database":{"status":"up"},"signing_key":{"status":"up"},"mqtt":{"status":"not_used"}}}'
+broken="$(jq '.checks.state_store.status = "down"' <<< "$ready")"
+check_step ready "$ready_step" 0 "$ready" "$ready" 1
+check_step ready "$ready_step" 0 "$broken" "$ready" 2
+check_step ready "$ready_step" 1 "$broken" "$broken" 2
+check_step ready "$ready_step" 1 "$ready$ready" '{"status":"healthy"}' 2
+
+# A healthy gateway can be configured without a primary upstream. These
+# hosted APIs require it. Older revisions omit the optional demo field.
+primary='{"status":"healthy","runtime_degradation":{"degraded":false},"dependencies":{"upstream_mcp":{"enabled":true,"status":"up","upstream_tool_count":1}}}'
+registered="$(jq '.dependencies.upstream_mcp |= (.upstream_tool_count = 2 | .demo_echo = {"status":"registered"})' <<< "$primary")"
+check_step dependencies "$deps_step" 0 "$primary" "$primary" 1
+check_step dependencies "$deps_step" 0 "$registered" "$registered" 1
+for change in \
+  '. = {"enabled":false,"status":"not_configured"}' \
+  '. = null' '.status = "down"' '.enabled = "true"' '.enabled = false' \
+  'del(.upstream_tool_count)' '.upstream_tool_count = 0' \
+  '.upstream_tool_count = 1.5' '.upstream_tool_count = "1"' \
+  '.upstream_tool_count = 9007199254740992' \
+  '.demo_echo = null' '.demo_echo = {}' '.demo_echo = []' \
+  '.demo_echo.status = "unavailable"' '.demo_echo.status = "Registered"'; do
+  bad="$(jq ".dependencies.upstream_mcp |= ($change)" <<< "$registered")"
+  check_step dependencies "$deps_step" 1 "$bad" "$bad" 2
+done
+unavailable="$(jq '.dependencies.upstream_mcp.demo_echo.status = "unavailable"' <<< "$registered")"
+check_step dependencies "$deps_step" 0 "$unavailable" "$registered" 2
+check_step dependencies "$deps_step" 1 "$primary$primary" '{"status":"healthy","runtime_degradation":{"degraded":false}}' 2
+degraded="$(jq '.runtime_degradation.degraded = true' <<< "$registered")"
+check_step dependencies "$deps_step" 1 "$degraded" "$degraded" 2
 
 failures=0
 
@@ -137,7 +209,7 @@ check health-object shape pass
 check health-object health pass
 check health-object deps fail
 
-# Dependencies control: one object with status healthy and degraded false.
+# Generic dependency fields only. The production step above also checks the upstream.
 check deps-object shape pass
 check deps-object health pass
 check deps-object deps pass

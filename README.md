@@ -10,9 +10,11 @@ The [Python SDK](sdk/python/README.md) is available on [PyPI](https://pypi.org/p
 
 ## Try it in 3 minutes
 
-Use Python 3.10 or newer for the [hosted demo](https://github.com/agentmiddleware/amw-demo). Get a demo key at the [demo key page](https://www.agentmiddleware.dev/demo-key/). The example also needs the associated wallet ID.
+The [hosted demo](https://github.com/agentmiddleware/amw-demo) requires Python 3.10 or newer and an available `partner.echo` tool. If the tool is unavailable or [demo key issuance](https://www.agentmiddleware.dev/demo-key/) returns HTTP 503, [verify a published sample offline](https://www.agentmiddleware.dev/proof/) or [run locally](QUICKSTART.md). Neither path needs a hosted key.
 
-Connecting an MCP client to the hosted endpoint `https://api.agentmiddleware.dev/mcp`? [Get an API key](https://www.agentmiddleware.dev/demo-key/) and send it as the `X-API-Key` header.
+On success, save the demo key and its wallet ID together. If a call was interrupted, [check its outcome](https://www.agentmiddleware.dev/demo-key/#check-call) before retrying. A replacement key creates a separate wallet.
+
+For a hosted demo call to `https://api.agentmiddleware.dev/mcp`, send the demo key in the `X-API-Key` header.
 
 ```bash
 git clone https://github.com/agentmiddleware/amw-demo.git
@@ -80,7 +82,7 @@ repository is outside this checkout; partner evaluation guidance is here.
 
 ## Failure lab on E2B
 
-AMW Preview can run the fourteen `failure_lab` scenarios (timeouts, same-key
+AMW Preview can run the sixteen `failure_lab` scenarios (timeouts, same-key
 retries, crashes mid-dispatch, and related cases) each in its own E2B sandbox.
 See [scripts/e2b/README.md](scripts/e2b/README.md).
 

@@ -35,6 +35,10 @@ from failure_lab.scenarios.t11_database_restart import DatabaseRestart
 from failure_lab.scenarios.t12_cache_failure import CacheFailure
 from failure_lab.scenarios.t13_retention_expiration import RetentionExpiration
 from failure_lab.scenarios.t14_standard_mcp_client import StandardMcpClient
+from failure_lab.scenarios.t15_success_without_effect import SuccessWithoutEffect
+from failure_lab.scenarios.t16_replayed_success_without_effect import (
+    ReplayedSuccessWithoutEffect,
+)
 
 SCENARIO_CLASSES: tuple[type[Scenario], ...] = (
     ConcurrentIdenticalRetry,
@@ -51,6 +55,8 @@ SCENARIO_CLASSES: tuple[type[Scenario], ...] = (
     CacheFailure,
     RetentionExpiration,
     StandardMcpClient,
+    SuccessWithoutEffect,
+    ReplayedSuccessWithoutEffect,
 )
 
 SCENARIOS_BY_ID: dict[str, type[Scenario]] = {

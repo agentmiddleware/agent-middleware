@@ -80,6 +80,7 @@ from failure_lab.configurations import (
     ALL_CONFIGURATIONS,
     CONFIGURATION_LABELS,
     Configuration,
+    READBACK_KEY,
 )
 from failure_lab.evidence import (
     BundleResult,
@@ -1168,8 +1169,6 @@ def summary_lines(run: LabRun) -> list[str]:
 
 def _readback_lines(run: LabRun) -> list[str]:
     """Verdict counts and any error from ``--readback``, totalled over the run."""
-    from failure_lab.readback import GRADING_NOTE, READBACK_KEY, summarize
-
     reports = [
         configuration.extra[READBACK_KEY]
         for result in run.results
@@ -1178,6 +1177,11 @@ def _readback_lines(run: LabRun) -> list[str]:
     ]
     if not reports:
         return []
+    # Imported only when there is a report: the module needs the SDK.
+    try:
+        from failure_lab.readback import GRADING_NOTE, summarize
+    except ImportError as exc:
+        return [f"read back did not run: {type(exc).__name__}: {exc}", ""]
     total = summarize(reports)
     counts = "  ".join(f"{name} {n}" for name, n in total["verdicts"].items())
     grading = total["grading"]

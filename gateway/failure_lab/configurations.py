@@ -454,6 +454,12 @@ class Target:
         )
 
 
+#: Key under which a gateway configuration's ``extra`` carries the read back
+#: report. Kept here, not in :mod:`failure_lab.readback`, because that module
+#: needs the SDK and a run without ``--readback`` must not.
+READBACK_KEY = "readback"
+
+
 @dataclass
 class LabEnvironment:
     """Process-wide handles a run shares across configurations."""

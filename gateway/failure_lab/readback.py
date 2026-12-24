@@ -19,6 +19,8 @@ What it uses, and what it deliberately does not:
   SDK, before it is used. The read is also fed to that verifier as its
   independent downstream observation, so its
   ``DOWNSTREAM_EXECUTION_ESTABLISHED`` claim is reported next to the verdict.
+  When several receipts share the operation the read is withheld, and that
+  claim stays ``NOT_ESTABLISHED`` for each of them.
 * **What landed** comes from the tool's read only ``GET /refunds`` lookup,
   behind the tool's own credential. The lab's ``/__lab/effects`` route and
   the control token are never used here; :func:`grade` uses the ledger only
@@ -33,17 +35,18 @@ Verdicts, one per receipt but about the receipt's operation, from two lookups ta
 * ``effect_duplicated``: more than one refund for the operation.
 * ``unverified``: the receipt, its binding or the lookup could not be
   established, or the two lookups disagreed. A journaled call that got no
-  receipt back (a client timeout, or a first attempt whose response never
-  arrived) is also reported, as ``unverified``, so it is counted rather than
+  receipt back is also reported, as ``unverified``, so it is counted rather than
   left out.
 
-For a ``delivery_uncertain`` receipt whose verdict is ``effect_confirmed`` or
-``effect_absent``, the checker also signs a resolution-v0.1 record
+For a ``delivery_uncertain`` receipt that is the only receipt for its
+operation and whose verdict is ``effect_confirmed`` or ``effect_absent``, the
+checker also signs a resolution-v0.1 record
 (``confirmed_success`` or ``confirmed_not_delivered``) with its own Ed25519
 key, chained per wallet, and checks it with the SDK's ``verify_resolution``
 to confirm the project's own verifier accepts it.
 The other verdicts, and every receipt that is not ``delivery_uncertain``,
-have no value in resolution-v0.1, so no record is signed for them and the
+have no value in resolution-v0.1, and a verdict shared by several receipts
+cannot be pinned on one of them. No record is signed in those cases and the
 report says why.
 
 Nothing here changes a scenario verdict, a charge, a receipt or a ledger row.
@@ -66,6 +69,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from failure_lab import verifier as lab_verifier
+from failure_lab.configurations import READBACK_KEY
 from failure_lab.gateway import DOWNSTREAM_BASE_URL
 from failure_lab.refund_tool import REST_PATH
 
@@ -73,8 +77,6 @@ if TYPE_CHECKING:
     from failure_lab.configurations import Target
     from failure_lab.effect_ledger import EffectLedger
 
-#: Key under which a gateway configuration's ``extra`` carries the report.
-READBACK_KEY = "readback"
 READBACK_VERSION = "failure-lab-readback/1"
 
 EFFECT_CONFIRMED = "effect_confirmed"
@@ -400,8 +402,7 @@ def _no_receipt_entry(index: int, call: dict[str, Any]) -> dict[str, Any]:
         "request_hash_bound": False,
         "verdict": UNVERIFIED,
         "reason": (
-            "no receipt came back for this call (a client timeout or a first "
-            "attempt whose response never arrived), so there is nothing signed "
+            "no receipt was returned for this call, so there is nothing signed "
             "to bind it to"
         ),
         "resolution": None,
@@ -473,6 +474,24 @@ async def _check_receipt(
 
     verdict, reason = decide(second.refunds, arguments)
     entry.update(verdict=verdict, reason=reason)
+    # The lookup is keyed by operation, and a refund row names no dispatch.
+    # When several receipts share the operation (a failed attempt and its
+    # retry, say), the verdict describes the operation and cannot be pinned
+    # on any one of those receipts.
+    shared = receipts_per_operation.get(operation_id, 1)
+    entry["receipts_for_operation"] = shared
+    if shared > 1:
+        # Verified without the read: feeding it in would establish an execution
+        # for a receipt that may never have dispatched.
+        entry["lab_verifier"] = receipt.as_dict()
+        entry["agrees_with_receipt"] = None
+        entry["resolution"] = None
+        entry["resolution_note"] = (
+            f"{shared} receipts share operation {operation_id!r} and a refund row "
+            "names no dispatch, so the verdict describes the operation and is "
+            "neither compared with this receipt nor signed"
+        )
+        return entry
     # The lab verifier's DOWNSTREAM_EXECUTION_ESTABLISHED claim, fed with this
     # read instead of the ledger: the slot it documents for an independent
     # observation of the downstream system.
@@ -487,21 +506,6 @@ async def _check_receipt(
         },
     )
     entry["lab_verifier"] = observed.as_dict()
-    # The lookup is keyed by operation, and a refund row names no dispatch.
-    # When several receipts share the operation (a failed attempt and its
-    # retry, say), the verdict describes the operation and cannot be pinned
-    # on any one of those receipts.
-    shared = receipts_per_operation.get(operation_id, 1)
-    entry["receipts_for_operation"] = shared
-    if shared > 1:
-        entry["agrees_with_receipt"] = None
-        entry["resolution"] = None
-        entry["resolution_note"] = (
-            f"{shared} receipts share operation {operation_id!r} and a refund row "
-            "names no dispatch, so the verdict describes the operation and is "
-            "neither compared with this receipt nor signed"
-        )
-        return entry
     implied = _RECEIPT_IMPLIES.get(str(outcome))
     entry["agrees_with_receipt"] = None if implied is None else verdict == implied
 

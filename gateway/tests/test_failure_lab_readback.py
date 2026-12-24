@@ -10,6 +10,9 @@ supplied.
 from __future__ import annotations
 
 import copy
+import subprocess
+import sys
+from pathlib import Path
 
 import httpx
 import pytest
@@ -229,7 +232,8 @@ async def test_a_retried_operation_is_not_pinned_on_one_receipt(
     """T04: a failed attempt and its successful retry share one refund.
 
     The refund row names no dispatch, so the read back must not call the
-    accurate failed_refunded receipt contradicted, and must not sign.
+    accurate failed_refunded receipt contradicted, must not establish a
+    downstream execution for either receipt, and must not sign.
     """
     from app.main import app
 
@@ -248,6 +252,9 @@ async def test_a_retried_operation_is_not_pinned_on_one_receipt(
         for entry in report["entries"]:
             if entry.get("receipts_for_operation", 1) > 1:
                 shared_seen += 1
+                downstream = entry["lab_verifier"]["claims"][2]
+                assert downstream["claim"] == "DOWNSTREAM_EXECUTION_ESTABLISHED"
+                assert downstream["status"] == "NOT_ESTABLISHED"
                 assert entry["agrees_with_receipt"] is None
                 assert entry["resolution"] is None
             elif entry.get("receipt_outcome") == "failed_refunded":
@@ -391,6 +398,37 @@ async def test_replayed_success_without_effect_is_caught_by_the_read_back(
             assert entry["resolution"] is None
             assert entry["correct"] is True
         assert report["grading"]["wrong"] == 0
+
+
+def test_a_run_without_readback_does_not_need_the_sdk():
+    """The scenarios and the run summary must load with the SDK missing."""
+    code = """
+import sys
+sys.modules["amw"] = None
+sys.modules["b2a_sdk"] = None
+from types import SimpleNamespace
+import failure_lab.cli
+import failure_lab.scenarios
+from failure_lab.configurations import READBACK_KEY
+from failure_lab.runner import _readback_lines
+
+def run(extra):
+    configuration = SimpleNamespace(extra=extra)
+    return SimpleNamespace(results=[SimpleNamespace(configurations=[configuration])])
+
+assert "failure_lab.readback" not in sys.modules
+assert _readback_lines(run({})) == []
+[line, _] = _readback_lines(run({READBACK_KEY: {"error": "no sdk"}}))
+assert line.startswith("read back did not run: ")
+"""
+    done = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=Path(__file__).resolve().parents[1],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
 
 
 def test_run_summary_prints_verdict_counts_and_read_back_errors():

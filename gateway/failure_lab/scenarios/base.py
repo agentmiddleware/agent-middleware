@@ -38,6 +38,7 @@ from failure_lab import TEST_DEFINITION_VERSION
 from failure_lab.configurations import (
     ALL_CONFIGURATIONS,
     CONFIGURATION_LABELS,
+    READBACK_KEY,
     AttemptOutcome,
     Configuration,
     LabEnvironment,
@@ -45,7 +46,6 @@ from failure_lab.configurations import (
     configured_target,
 )
 from failure_lab.identity import OperationIdentity, new_business_operation_id
-from failure_lab.readback import READBACK_KEY, CheckerKey, check_target, grade
 from failure_lab.refund_tool import RefundRequest
 
 
@@ -192,8 +192,12 @@ async def _readback(env: LabEnvironment, target: Target) -> dict[str, Any]:
     Runs after the scenario has decided its own verdict and while the target
     is still live. It only reads, and a failure of the check is recorded in
     the report instead of turning the configuration into a harness error.
+    The import is here because the module needs the SDK, and a run without
+    ``--readback`` must work when it is not installed.
     """
     try:
+        from failure_lab.readback import CheckerKey, check_target, grade
+
         if env.readback_key is None:
             env.readback_key = CheckerKey.generate()
         report = await check_target(target, key=env.readback_key)

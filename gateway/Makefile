@@ -217,7 +217,7 @@ failure-lab-explore:
 
 # Clean-room integration judge: executable assertions, not an AI's self-report.
 failure-lab-integration-check:
-	uv run --with-requirements requirements.txt --with-editable "../sdk/python[verify]" python -m failure_lab.integration_check.judge \
+	uv run --with-requirements requirements.txt python -m failure_lab.integration_check.judge \
 	  --candidate $(or $(CANDIDATE),failure_lab/integration_check/reference_candidate.py)
 
 # The self-serve diagnostic, on loopback only. Refuses production-like boots.

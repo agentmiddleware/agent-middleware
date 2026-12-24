@@ -50,9 +50,7 @@ refund row names no dispatch.
 | `effect_duplicated` | More than one refund |
 | `unverified` | The receipt signature, the `request_hash` binding or the lookup could not be established, or the call got no receipt back |
 
-A journaled call that got no receipt back (a client timeout, or a first
-attempt whose response never arrived, as in T05) has nothing signed to bind it
-to. It is reported as its own `unverified` entry with `receipt_id: null`, and
+A journaled call that got no receipt back has nothing signed to bind it to. It is reported as its own `unverified` entry with `receipt_id: null`, and
 `calls_without_receipt` counts them, so they are not left out of the totals.
 
 Each entry also carries the lab verifier's `DOWNSTREAM_EXECUTION_ESTABLISHED`
@@ -60,7 +58,8 @@ claim, fed with this read as its independent observation, and
 `agrees_with_receipt` for `success` and `failed_refunded` receipts. When more
 than one receipt shares an operation, such as a failed attempt and its retry
 in T04, the verdict cannot be pinned on one of them: `receipts_for_operation`
-says how many, `agrees_with_receipt` is `null` and nothing is signed.
+says how many, the read is not fed to the lab verifier (so that claim stays
+`NOT_ESTABLISHED`), `agrees_with_receipt` is `null` and nothing is signed.
 
 `grade` then applies the same rule to the effect ledger. `correct` is true or
 false per decided verdict; `unverified` is counted separately and never

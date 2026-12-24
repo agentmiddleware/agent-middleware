@@ -59,6 +59,18 @@ NO_APPROVAL_SUCCESSES = {
 GOLDEN_COUNT = len(list(GOLDEN_DIR.glob("*.json")))
 
 
+def _golden_allowed_tools() -> list[str]:
+    """Tools recorded in the golden corpus. Replay bundles that mean to
+    allow the recorded calls must name every one of them."""
+    tools: set[str] = set()
+    for path in GOLDEN_DIR.glob("*.json"):
+        signing_input = json.loads(path.read_text())["signing_input"]
+        if isinstance(signing_input, str):
+            signing_input = json.loads(signing_input)
+        tools.add(signing_input["tool"])
+    return sorted(tools)
+
+
 def _recorded_keys():
     return key_set_from_document(json.loads(SPEC_KEYS.read_text()))
 
@@ -1655,7 +1667,7 @@ def test_real_receipts_carry_no_risk_tier():
 def test_real_receipts_replay_as_unchanged_allows(
     tmp_path, capsys, configured_signing_key
 ):
-    """#365: a bundle that allows the recorded tool and sets no risk_tier
+    """#365: a bundle that allows the recorded tools and sets no risk_tier
     must not flip every real recorded allow to replay_input_unknown."""
     out = tmp_path / "out"
     code = replay_main(
@@ -1664,7 +1676,7 @@ def test_real_receipts_replay_as_unchanged_allows(
             str(
                 _bundle(
                     tmp_path,
-                    {"policies": [{"allowed_tools": ["golden-path-echo"]}]},
+                    {"policies": [{"allowed_tools": _golden_allowed_tools()}]},
                 )
             ),
             "--calls",
@@ -1706,7 +1718,7 @@ def test_real_receipts_still_fail_closed_on_an_explicit_tier(tmp_path):
             load_policy_bundle(
                 _bundle(
                     tmp_path,
-                    {"allowed_tools": ["golden-path-echo"], "risk_tier": tier},
+                    {"allowed_tools": _golden_allowed_tools(), "risk_tier": tier},
                 )
             ),
         )

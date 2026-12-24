@@ -1,6 +1,6 @@
 # E2B failure lab runner
 
-Runs the nineteen AMW Preview `failure_lab` scenarios (T01 through T19), each
+Runs the twenty AMW Preview `failure_lab` scenarios (T01 through T20), each
 in its own [E2B](https://e2b.dev) cloud sandbox, in parallel.
 
 The scenarios live in this repository under `gateway/failure_lab/scenarios/`.
@@ -120,7 +120,7 @@ does not spend sandbox credits.
 E2B bills per second of running sandbox time. On the default base template
 (2 vCPU, 0.5 GiB RAM) that is about `$0.00003025` per second.
 
-A full run of nineteen scenarios with a concurrency cap of 10 creates nineteen
+A full run of twenty scenarios with a concurrency cap of 10 creates twenty
 sandboxes. Most of the bill is install and boot, not the scenario itself. A
 realistic full run is often on the order of `$0.10` to `$0.50` of usage,
 depending on how long `uv` install takes in each sandbox. The runner prints a

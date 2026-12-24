@@ -12,7 +12,7 @@ make failure-lab-all        # every scenario, including the crash and concurrenc
 > same thing.** [`failure-lab.md`](failure-lab.md) documents
 > `scripts/failure_lab.py`, which measures one workflow under one injected
 > fault and is what `make failure-lab` runs. This document describes the
-> `failure_lab/` package: nineteen scenarios, an evidence bundle, a claims
+> `failure_lab/` package: twenty scenarios, an evidence bundle, a claims
 > manifest, an independent verifier, an independent read back and a
 > self-serve diagnostic. The two
 > overlap on the lost-response scenario and reach the same conclusion
@@ -278,8 +278,9 @@ every report and every evidence bundle rather than living only here.
 
 Fourteen P0 scenarios, two effect faults (T15, T16) that exist for the
 [independent read back](failure-lab-readback.md), two restarts the
-duplicate guard does not match (T17, T18), and T06's restart against a
-provider-shaped downstream (T19). Both tiers run in the
+duplicate guard does not match (T17, T18), T06's restart against a
+provider-shaped downstream (T19), and T17's restart with the opt-in signed
+intent pilot enabled (T20). Both tiers run in the
 Python 3.12 gateway job of `.github/workflows/ci.yml`, and a tier fails that
 job when any observed verdict differs from its expectation. `fast` runs
 whenever the job does: on every push to main, and on pull requests that change
@@ -307,6 +308,7 @@ the gateway (other than documentation alone) or a project it depends on.
 | T17 | Agent restart under a new permit | fast | Expected FAIL in C and D: the duplicate guard misses a replan under a new permit, and the gateway charges it again. See below. |
 | T18 | Agent restart with a regenerated operation id | fast | Expected FAIL in B, C and D: neither the guard nor native idempotency matches a regenerated operation id. See below. |
 | T19 | Agent restart against a provider-shaped downstream | fast | Against idempotency scoped to the request key, as processors document it, the direct baseline executes twice and the gateway refuses the replan. See below. |
+| T20 | Agent restart under a new permit, with the signed intent pilot | fast | With the opt-in pilot on, the gateway refuses T17's replan (`intent_already_used`): one execution, one debit. Off by default; T17 is the default's row. See below. |
 
 ### Where authorization is actually decided
 
@@ -409,12 +411,13 @@ In T06 the restarted agent keeps its permit and sends the same arguments, so
 the gateway refuses the replan with `duplicate_request_new_key`: one execution,
 one debit, and the scenario passes in configurations C and D.
 
-The gap is narrower, not gone. The gateway has no notion of the business
-operation. A restarted agent that comes back under a new permit, or with any
-argument changed (for example a new key of its own carried in the arguments;
-see
+The gap is narrower, not gone. By default the gateway has no notion of the
+business operation. A restarted agent that comes back under a new permit, or
+with any argument changed (for example a new key of its own carried in the
+arguments; see
 [request keys](concepts/request-keys.md#when-your-own-key-travels-in-the-arguments)),
-is a new operation to it; T17 and T18 measure both. So is a retry outside the
+is a new operation to it; T17 and T18 measure both, and T20 measures the
+new-permit case with the opt-in signed intent pilot enabled. So is a retry outside the
 guard window, on a permit that allows identical repeats, for a tool the
 registry declares read-only, under a per-tool override set to `log`, or with
 the guard set to `log` or `off` for a tool that honors idempotency keys; with
@@ -484,7 +487,7 @@ The mitigations differ by scenario:
   stable `intent_id`: the regenerated request is then refused with
   `intent_id_reused` (`tests/test_caller_intent_id.py`).
 - **The [signed intent pilot](intent-pilot.md)** is the documented mechanism
-  for identity across permits.
+  for identity across permits. T20 measures it against T17's restart.
 
 Neither scenario exercises these mitigations, a retry outside the guard
 window, a permit that allows identical repeats, a read-only tool, or the guard
@@ -529,6 +532,49 @@ restart under a new permit (T17) or with a regenerated argument (T18) is not
 matched. T19 does not exercise a retry after the provider has dropped the key,
 a duplicated full refund (which the balance invariant would refuse), Stripe's
 API v2 (which keeps keys for 30 days), or other providers.
+
+### T20 and the signed intent pilot
+
+T17's restart escapes the default duplicate guard because the guard is per
+permit. The gateway ships an opt-in answer, the
+[signed intent pilot](intent-pilot.md): an operator pins one authorizer key
+and one executor key per upstream tool (`MCP_INTENT_POLICIES`), and the caller
+sends an `X-AMW-Intent` header carrying an authorizer-signed grant for one
+business operation, countersigned by the executor. The gateway reserves the
+operation's `intent_hash` (over the pinned principal, the pinned provider
+target and the `business_operation_id`) before the first dispatch, so a later
+grant for the same operation cannot dispatch again, under any key or permit
+in the same AMW database.
+
+T20 reruns T17's restart with the pilot enabled for the lab's tool, in the
+gateway configurations only and for each configuration only. Per configuration
+it mints an ephemeral authorizer and executor, issues both permits bound to
+the same `business_operation_id`, and signs a fresh grant for each call: the
+restarted agent holds a new key, a new permit and a new grant.
+
+| | C (gateway, native) | D (gateway, naive) |
+|---|---|---|
+| T17 (pilot off, the default) | FAIL: 1 execution, 2 debits | FAIL: 2 executions, 2 debits |
+| T20 (pilot on) | PASS: 1 execution, 1 debit | PASS: 1 execution, 1 debit |
+
+The replan is denied before dispatch with `intent_already_used`, and the
+pilot's binding is consumed by the first permit's attempt. A run where the
+replan is stopped for any other reason, or where no consumed binding names the
+first attempt, reads ERROR, so a misconfigured pilot cannot pass as a working
+one. The direct configurations are not run, because the pilot is a gateway
+extension. T17's direct native baseline also stops this restart; with the
+pilot on, the gateway configurations stop it too, removing T17's second charge
+in C and both its second execution and its second charge in D.
+
+Read T20 as "with the pilot enabled", never as the default: the pilot is off
+unless configured, and T17 stays the default's row. The lab plays the
+authorizer, the executor and the agent, so who names the business operation is
+the remaining gap: a grant for a new `business_operation_id` is a new operation
+to the pilot, and T20 does not exercise it. Nor does it exercise a restart
+after the first grant has expired, PostgreSQL, or isolated AMW deployments,
+which the pilot does not coordinate. The keys, every header and both
+signatures are registered with the evidence bundle's leak scan and never
+written to it.
 
 ---
 

@@ -1,4 +1,4 @@
-"""Exercise T06, T17, T18 and T19 under the duplicate guard policies.
+"""Exercise T06 and T17 to T20 under the duplicate guard policies.
 
 ``auto`` is the configured default, so its result is the one T06's documented
 expectation records; ``log`` shows the gap the guard closes. T17 and T18
@@ -6,6 +6,7 @@ record what ``auto`` does not close: a restart under a new permit, or with a
 regenerated operation id.
 """
 
+import json
 import os
 import subprocess
 import sys
@@ -233,6 +234,67 @@ async def test_the_guard_stops_a_restart_a_provider_shaped_downstream_executes(
         # not call the two receipts silent about it.
         assert not any("collectively silent" in r for r in entry.remaining_risks)
         assert "gateway regression" in extra["gateway_guarantee_scope"]
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("strict_trust_mode")
+async def test_the_signed_intent_pilot_stops_the_restart_the_guard_misses(
+    tmp_path, clean_database
+):
+    """T20: T17's restart under a new permit, with the pilot on for the tool.
+
+    The duplicate guard is per permit and misses this replan (T17). With the
+    pilot on, the gateway reserved the operation at the first attempt and
+    refuses the second grant with intent_already_used before dispatch.
+    """
+    get_settings().MCP_UPSTREAM_DUPLICATE_GUARD = DuplicateGuardMode.AUTO
+    env = LabEnvironment(
+        run_dir=tmp_path, app=app, admin_api_key=BOOTSTRAP_HEADERS["X-API-Key"]
+    )
+    scenario = get_scenario("T20")
+    result = await scenario.run(env, configurations=GATEWAY_CONFIGURATIONS)
+    for entry in result.configurations:
+        assert not entry.error, entry.error
+        extra = entry.extra
+        assert extra["premise_established"] is True
+        assert extra["first_attempt_status"] == "delivery_uncertain"
+        assert extra["permit_changed"] and not extra["operation_id_changed"]
+        assert extra["restart_attempt_status"] == "denied"
+        assert extra["restart_attempt_reason"] == "intent_already_used"
+        assert extra["refused_by"] == "the signed intent pilot"
+        assert extra["refused_by_duplicate_guard"] is False
+        assert extra["intent_pilot_exercised"] is True
+        binding = extra["intent_binding"]
+        assert binding["consumed"] is True
+        assert binding["attempt_permit_id"] == extra["first_permit_id"]
+        assert len(extra["intent_grants"]) == 2
+        # The consumed binding is the first grant's, tied by its hash.
+        assert binding["grant_sha256"] == extra["intent_grants"][0]["grant_sha256"]
+        assert binding["grant_sha256"] != extra["intent_grants"][1]["grant_sha256"]
+        # The pilot's denial does not name the first attempt, so the risk that
+        # the receipts do not link themselves stays.
+        assert any(
+            "names neither the first attempt" in risk for risk in entry.remaining_risks
+        )
+        assert {g["permit_id"] for g in extra["intent_grants"]} == {
+            extra["first_permit_id"],
+            extra["restart_permit_id"],
+        }
+        assert entry.counters.downstream_executions == 1
+        assert entry.counters.gateway_debits == 1
+        assert entry.counters.gateway_refunds == 0
+        assert extra["fault_layer_requests_after_restart"] == 0
+        assert entry.verdict is Verdict.PASS
+        assert entry.verdict.value == scenario.expected[entry.configuration]
+        assert "signed intent pilot on" in entry.label
+
+    # The pilot was on for T20's own configurations only.
+    assert get_settings().MCP_INTENT_POLICIES == {}
+    # Keys, headers and signatures were registered for the leak scan, and
+    # none of them reached the results.
+    assert len(env.scenario_secrets) >= 2 * (6 + 2 * 3)
+    published = json.dumps(result.as_dict())
+    assert not [value for value in env.scenario_secrets if value in published]
 
 
 def test_auto_is_the_configured_default():

@@ -877,6 +877,7 @@ async def _execute(
             admin_api_key,
             environment.downstream_bearer_token,
             environment.control_token,
+            *environment.scenario_secrets,
         ],
         scenarios=scenarios,
         event_log=log,
@@ -959,6 +960,7 @@ async def _execute(
             admin_api_key,
             environment.downstream_bearer_token,
             environment.control_token,
+            *environment.scenario_secrets,
             *environment_secret_values(),
         ],
     )

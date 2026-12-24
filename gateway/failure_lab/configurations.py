@@ -37,7 +37,7 @@ import asyncio
 import contextlib
 import secrets
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -56,6 +56,7 @@ from failure_lab.gateway import (
     Tenant,
 )
 from failure_lab.identity import OperationIdentity
+from failure_lab.intent import INTENT_HEADER
 from failure_lab.refund_tool import (
     DownstreamApp,
     RefundRequest,
@@ -143,6 +144,11 @@ class AttemptOutcome:
             "receipt_outcome": self.receipt.get("outcome") if self.receipt else None,
             "details": self.details,
         }
+
+
+#: Returns the ``X-AMW-Intent`` header value for one call, given the permit the
+#: call goes under and its arguments.
+IntentSigner = Callable[[str | None, dict[str, Any]], str]
 
 
 class Agent:
@@ -337,12 +343,16 @@ class GatewayAgent(Agent):
         permit_id: str | None,
         *,
         transport: str = "jsonrpc",
+        intent_signer: IntentSigner | None = None,
     ) -> None:
         self.configuration = configuration
         self.gateway = gateway
         self.tenant = tenant
         self.permit_id = permit_id
         self.transport = transport
+        #: Signs an ``X-AMW-Intent`` header for each call (the signed intent
+        #: pilot, T20). ``None`` sends no header, as every other scenario does.
+        self.intent_signer = intent_signer
 
     def with_permit(self, permit_id: str | None) -> GatewayAgent:
         return GatewayAgent(
@@ -351,6 +361,7 @@ class GatewayAgent(Agent):
             self.tenant,
             permit_id,
             transport=self.transport,
+            intent_signer=self.intent_signer,
         )
 
     async def submit(
@@ -374,6 +385,11 @@ class GatewayAgent(Agent):
             if self.transport == "rest"
             else self.gateway.invoke
         )
+        extra_headers = (
+            {INTENT_HEADER: self.intent_signer(self.permit_id, dict(arguments))}
+            if self.intent_signer is not None
+            else None
+        )
         started = time.perf_counter()
         try:
             async with asyncio.timeout(timeout_seconds):
@@ -382,6 +398,7 @@ class GatewayAgent(Agent):
                     permit_id=self.permit_id,
                     identity=identity,
                     arguments=arguments,
+                    extra_headers=extra_headers,
                 )
         except TimeoutError:
             return AttemptOutcome(
@@ -448,11 +465,20 @@ class Target:
         return self.gateway, self.tenant, self.permit
 
     def gateway_agent(
-        self, permit_id: str | None, *, transport: str = "jsonrpc"
+        self,
+        permit_id: str | None,
+        *,
+        transport: str = "jsonrpc",
+        intent_signer: IntentSigner | None = None,
     ) -> GatewayAgent:
         gateway, tenant, _ = self.require_gateway()
         return GatewayAgent(
-            self.configuration, gateway, tenant, permit_id, transport=transport
+            self.configuration,
+            gateway,
+            tenant,
+            permit_id,
+            transport=transport,
+            intent_signer=intent_signer,
         )
 
 
@@ -482,6 +508,10 @@ class LabEnvironment:
     #: The checker's signing key, made on first use and kept for the run so
     #: every configuration's records verify against one published key.
     readback_key: Any = None
+    #: Secret values a scenario minted during the run (T20's pilot keys and
+    #: intent headers). The runner adds them to the evidence bundle's exact-
+    #: value leak scan; they are never written anywhere.
+    scenario_secrets: list[str] = field(default_factory=list, repr=False)
 
 
 @contextlib.asynccontextmanager

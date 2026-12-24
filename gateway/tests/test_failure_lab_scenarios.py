@@ -60,8 +60,8 @@ def strict_trust_mode(monkeypatch):
 
 
 def test_the_suite_covers_the_p0_test_plan():
-    """Nineteen tests, no gaps, no duplicates."""
-    assert ALL_IDS == [f"T{index:02d}" for index in range(1, 20)]
+    """Twenty tests, no gaps, no duplicates."""
+    assert ALL_IDS == [f"T{index:02d}" for index in range(1, 21)]
     assert len(set(ALL_IDS)) == len(ALL_IDS)
     assert set(FAST_SCENARIO_IDS) | set(SLOW_SCENARIO_IDS) == set(ALL_IDS)
     assert not set(FAST_SCENARIO_IDS) & set(SLOW_SCENARIO_IDS)
@@ -235,6 +235,31 @@ def test_the_expected_map_records_the_gateway_beating_a_provider_shaped_baseline
         get_scenario("T06")
         .label_for(Configuration.DIRECT_NATIVE)
         .startswith("Correct native baseline")
+    )
+
+
+def test_the_expected_map_records_the_signed_intent_pilot_closing_t17():
+    """T20 reruns T17's restart with the opt-in signed intent pilot enabled.
+
+    The pilot reserves the business operation across permits, so the replan
+    is refused before dispatch in both gateway configurations. The pilot is a
+    gateway extension, so the direct configurations are not run. The
+    expectation and the documentation (docs/failure-lab-suite.md, "T20 and the
+    signed intent pilot") move together; T17 stays the default's row.
+    """
+    scenario = get_scenario("T20")
+    assert scenario.expected == {
+        "A_direct_naive": Verdict.NOT_APPLICABLE.value,
+        "B_direct_native_idempotency": Verdict.NOT_APPLICABLE.value,
+        "C_gateway_with_native_idempotency": Verdict.PASS.value,
+        "D_gateway_naive_downstream": Verdict.PASS.value,
+    }
+    assert scenario.tier == "fast"
+    assert type(scenario).__mro__[1] is type(get_scenario("T17")).__mro__[1]
+    for configuration in (Configuration.GATEWAY_NATIVE, Configuration.GATEWAY_NAIVE):
+        assert "signed intent pilot on" in scenario.label_for(configuration)
+    assert get_scenario("T17").expected["C_gateway_with_native_idempotency"] == (
+        Verdict.FAIL.value
     )
 
 

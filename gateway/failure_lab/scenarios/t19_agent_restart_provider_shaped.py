@@ -55,6 +55,12 @@ class AgentRestartProviderShaped(AgentRestartNewIdentity):
     )
     restart_change = KEY_ONLY
     native_description = "request-key idempotency"
+    in_scope_duplicate_note = (
+        "Scope note: this replan kept the permit and the arguments, so it is "
+        "inside the duplicate guard's documented match on permit and request "
+        "hash. A duplicate here is a gateway regression, not an out-of-scope "
+        "gap."
+    )
     guarantee_scope = (
         "The gateway's documented replay guarantee is keyed on the idempotency "
         "key the caller presents. Its upstream duplicate guard, on by default "

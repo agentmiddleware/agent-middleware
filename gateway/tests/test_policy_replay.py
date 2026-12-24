@@ -59,24 +59,17 @@ NO_APPROVAL_SUCCESSES = {
 GOLDEN_COUNT = len(list(GOLDEN_DIR.glob("*.json")))
 
 
-def _golden_allowed_tools() -> list[str]:
-    """Tools recorded in the golden corpus. Replay bundles that mean to
-    allow the recorded calls must name every one of them."""
-    tools: set[str] = set()
-    for path in GOLDEN_DIR.glob("*.json"):
-        signing_input = json.loads(path.read_text())["signing_input"]
-        if isinstance(signing_input, str):
-            signing_input = json.loads(signing_input)
-        tools.add(signing_input["tool"])
-    return sorted(tools)
-
-
 def _recorded_keys():
     return key_set_from_document(json.loads(SPEC_KEYS.read_text()))
 
 
 def _calls():
     return load_recorded_calls(GOLDEN_DIR, recorded_keys=_recorded_keys())
+
+
+def _recorded_tools() -> list[str]:
+    """Tools named by the golden corpus, in stable order."""
+    return sorted({call.payload["tool"] for call in _calls()})
 
 
 def _bundle(tmp_path: Path, document: dict, name: str = "bundle.json"):
@@ -1676,7 +1669,7 @@ def test_real_receipts_replay_as_unchanged_allows(
             str(
                 _bundle(
                     tmp_path,
-                    {"policies": [{"allowed_tools": _golden_allowed_tools()}]},
+                    {"policies": [{"allowed_tools": _recorded_tools()}]},
                 )
             ),
             "--calls",
@@ -1718,7 +1711,7 @@ def test_real_receipts_still_fail_closed_on_an_explicit_tier(tmp_path):
             load_policy_bundle(
                 _bundle(
                     tmp_path,
-                    {"allowed_tools": _golden_allowed_tools(), "risk_tier": tier},
+                    {"allowed_tools": _recorded_tools(), "risk_tier": tier},
                 )
             ),
         )

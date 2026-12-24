@@ -41,11 +41,15 @@ that go beyond the gateway's guarantees.
   the key, nothing has been reserved, charged or sent. Recovery can release the
   key so a retry reaches the tool for the first time. That contradicts the
   scenario's claim that a retry with the same key never reaches the tool.
-- **T06, agent restart with a new key.** The gateway treats a fresh key as a
-  new operation and can charge twice, even if the downstream tool deduplicates
-  the effect. Keep the original key when retrying the same business operation.
+  It normally shows `FAIL`, `yes`, `PASS`.
+- **T06, agent restart with a new key.** With the duplicate guard on (the
+  default), the gateway refuses a fresh key for the same permit, tool and
+  arguments, so T06 normally shows `PASS`, `yes`, `PASS`. Under a new permit,
+  with changed arguments, or with the guard set to `log` or `off`, the gateway
+  treats a fresh key as a new operation and can charge twice. Keep the original
+  key when retrying the same business operation.
 
-Both cases normally show `FAIL`, `yes`, `PASS`. An unexpected result, a
+An unexpected result, a
 missing report or a failed command fails the runner and makes it exit nonzero.
 When a scenario process exits nonzero with empty stdout (common after exit
 137 / SIGKILL), the summary reports that exit status, with an out-of-memory

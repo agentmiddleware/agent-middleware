@@ -269,8 +269,10 @@ every report and every evidence bundle rather than living only here.
 ## 5. The scenario suite
 
 Fourteen P0 scenarios, plus two effect faults (T15, T16) that exist for the
-[independent read back](failure-lab-readback.md). `fast` runs on every pull
-request; `slow` runs on main, nightly, and release candidates.
+[independent read back](failure-lab-readback.md). `fast` runs in CI on every
+pull request that changes `gateway/` (the Python 3.12 gateway job in
+`.github/workflows/ci.yml`); `slow` runs on main, nightly, and release
+candidates.
 
 | | Scenario | Tier | What it establishes |
 |---|---|---|---|
@@ -279,7 +281,7 @@ request; `slow` runs on main, nightly, and release candidates.
 | T03 | Execute then lose response | fast | The ambiguous outcome becomes a distinct receipted state, never a claim of success |
 | T04 | Crash before dispatch | slow | A death before the one-shot claim provably sent nothing, so recovery refunds |
 | T05 | Crash after dispatch | slow | A death after the claim is receipted uncertain and never redispatched |
-| T06 | Agent restart with a new key | fast | **Expected to fail.** See below. |
+| T06 | Agent restart with a new key | fast | The duplicate guard refuses a new key for the same permit, tool and arguments. See below. |
 | T07 | Concurrent budget race | slow | Concurrent consumption never exceeds the authorised limit |
 | T08 | Permit revocation race | slow | Authorisation is evaluated at one well-defined point |
 | T09 | Forbidden parameter | slow | Out-of-permit operations are refused before anything is dispatched |
@@ -377,21 +379,40 @@ to `PUBLIC_URL`. Both can be empty in a sandbox. Neither field is signed.
 An offline holder needs an independently trusted public key and expected
 issuer to establish who signed the receipt.
 
-### T06 is expected to fail, and it stays
+### T06 and the duplicate guard
 
 An agent that restarts and replans may mint a **new** idempotency key for the
-**same** business operation. The gateway's guarantee is keyed on the
-idempotency key, so two distinct keys are two distinct operations by design —
-and the duplicate business effect is not prevented.
+**same** business operation. The gateway's replay guarantee is keyed on the
+idempotency key, so on its own it treats two distinct keys as two distinct
+operations.
+
+T06 was expected to fail in the gateway configurations until #563 turned the
+upstream duplicate guard on by default (`MCP_UPSTREAM_DUPLICATE_GUARD=auto`).
+The guard refuses a new key when the permit, the tool and the request hash,
+which covers every argument, match an earlier attempt inside the guard window.
+In T06 the restarted agent keeps its permit and sends the same arguments, so
+the gateway refuses the replan with `duplicate_request_new_key`: one execution,
+one debit, and the scenario passes in configurations C and D.
+
+The gap is narrower, not gone. The gateway still has no notion of the business
+operation. A restarted agent that comes back under a new permit, or with any
+argument changed (for example a new key of its own carried in the arguments),
+is a new operation to it. So is a retry outside the guard window, on a permit
+that allows identical repeats, for a tool the registry declares read-only, or
+with the guard set to `log` or `off`; with the guard in `log`, T06 fails as it
+did before (`tests/test_duplicate_guard_restart.py`). The refused agent also
+gets a denial, not the first attempt's result, and has to find out by other
+means whether the refund executed.
 
 This test exists because the PRD requires it to, and it must not be softened to
-make the product look better. The result is reported in full: which layer
-caught the duplicate (in configuration C it is the downstream, not the
-gateway), and the fact that the gateway still charged twice. The mitigation is
-in the agent: derive your idempotency key from the business operation, not from
-the attempt. `failure_lab/identity.py` keeps `request_id`,
-`idempotency_key` and `business_operation_id` as three separate things
-precisely so this test can be asked.
+make the product look better: its expected map changes only when the measured
+behaviour does, together with this section. The result is reported in full:
+which layer caught the duplicate (`deduplicated_by`), and how many times the
+gateway charged. The mitigation is still in the agent: derive your idempotency
+key from the business operation, not from the attempt.
+`failure_lab/identity.py` keeps `request_id`, `idempotency_key` and
+`business_operation_id` as three separate things precisely so this test can be
+asked.
 
 ---
 

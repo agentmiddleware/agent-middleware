@@ -315,6 +315,14 @@ jobs:
           uv run --no-sync python -m pytest \
             tests/test_demo_echo_health_contract.py tests/test_demo_echo_upstream.py \
             -v -rs --tb=short --timeout 60
+      - name: Failure lab fast tier
+        # gateway/docs/failure-lab-suite.md promises this tier on every pull
+        # request that changes the gateway. It exits 1 when any scenario's
+        # observed verdict differs from its documented expectation.
+        if: matrix.project == 'gateway' && matrix.python-version == '3.12'
+        run: |
+          uv run --no-sync python -m failure_lab run --tier fast --source ci_run \
+            --no-telemetry --output "$RUNNER_TEMP/failure-lab-fast"
       - name: Runnable Python examples from source
         if: matrix.project == 'gateway' && matrix.python-version == '3.12'
         run: uv run --no-sync python -m pytest ../examples/tests -q -rs

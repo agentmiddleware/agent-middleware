@@ -1,4 +1,8 @@
-"""Exercise T06 under both guard policies without changing the lab baseline."""
+"""Exercise T06 under the duplicate guard policies.
+
+``auto`` is the configured default, so its result is the one T06's documented
+expectation records; ``log`` shows the gap the guard closes.
+"""
 
 from decimal import Decimal
 
@@ -20,7 +24,12 @@ from tests.test_trust_helpers import BOOTSTRAP_HEADERS
 @pytest.mark.anyio
 @pytest.mark.usefixtures("strict_trust_mode")
 @pytest.mark.parametrize(
-    "mode", [DuplicateGuardMode.LOG, DuplicateGuardMode.PROTECT_PENDING]
+    "mode",
+    [
+        DuplicateGuardMode.LOG,
+        DuplicateGuardMode.PROTECT_PENDING,
+        DuplicateGuardMode.AUTO,
+    ],
 )
 async def test_fresh_key_after_lost_response(tmp_path, clean_database, mode):
     """A restarted caller loses the key after the downstream committed the refund."""
@@ -75,3 +84,14 @@ async def test_fresh_key_after_lost_response(tmp_path, clean_database, mode):
             assert entry.counters.gateway_sent_attempts == 1
             assert entry.extra["fault_layer_requests_after_restart"] == 0
             assert entry.counters.downstream_executions == 1
+
+        if mode is DuplicateGuardMode.AUTO:
+            # The default is what T06's documented expectation describes.
+            expected = get_scenario("T06").expected[entry.configuration]
+            assert entry.verdict.value == expected
+
+
+def test_auto_is_the_configured_default():
+    """T06's expectation describes ``auto``; it only holds while that is the default."""
+    field = type(get_settings()).model_fields["MCP_UPSTREAM_DUPLICATE_GUARD"]
+    assert field.default is DuplicateGuardMode.AUTO

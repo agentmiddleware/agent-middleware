@@ -15,8 +15,8 @@ One consequential operation, modelled two ways:
   carried in the request body as a durable, never-expiring idempotency key: a
   repeat with the same payload returns the stored result without executing
   again, and a repeat with a different payload is refused as a conflict. This
-  is the best-case "correct native baseline" every gateway result is compared
-  against. It is stronger than what payment processors document: Stripe's API
+  is the best-case "correct native baseline" every scenario except T19 is
+  compared against. It is stronger than what payment processors document: Stripe's API
   v1 scopes idempotency to the request key the caller sends and removes keys
   after at least 24 hours (https://docs.stripe.com/api/idempotent_requests).
 

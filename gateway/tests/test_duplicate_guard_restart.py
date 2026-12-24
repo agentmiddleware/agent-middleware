@@ -201,6 +201,11 @@ async def test_the_guard_stops_a_restart_a_provider_shaped_downstream_executes(
         assert entry.verdict.value == scenario.expected[entry.configuration]
 
     baseline = by_configuration[Configuration.DIRECT_NATIVE.value]
+    # The reshaped columns are labelled as such on the real result rows.
+    assert baseline.label.startswith("Provider-shaped"), baseline.label
+    assert by_configuration[Configuration.GATEWAY_NATIVE.value].label.startswith(
+        "Provider-shaped"
+    )
     assert baseline.extra["native_scope"] == "request_key"
     assert baseline.counters.downstream_executions == 2
     assert baseline.extra["deduplicated_by"] == "nothing"
@@ -224,6 +229,10 @@ async def test_the_guard_stops_a_restart_a_provider_shaped_downstream_executes(
         assert repeated["outcome"] == "denied"
         assert Decimal(repeated["credits_charged"]) == 0
         assert entry.verdict is Verdict.PASS
+        # The denial receipt names the replan a duplicate, so the report must
+        # not call the two receipts silent about it.
+        assert not any("collectively silent" in r for r in entry.remaining_risks)
+        assert "gateway regression" in extra["gateway_guarantee_scope"]
 
 
 def test_auto_is_the_configured_default():

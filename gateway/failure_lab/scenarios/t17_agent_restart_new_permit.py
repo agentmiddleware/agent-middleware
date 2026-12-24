@@ -1,8 +1,9 @@
 """Test 17 -- Agent restart under a new permit.
 
-Also holds :class:`AgentRestartNewIdentity`, the procedure T17 and T18 share:
-T06's restart, where the restarted agent loses one more piece of identity
-besides its key. T17 loses the permit; T18 loses the operation_id.
+Also holds :class:`AgentRestartNewIdentity`, the procedure T17, T18 and T19
+share: T06's restart, varied in one way per scenario. T17's restarted agent
+also loses its permit; T18's loses its operation_id. T19's changes only its
+key, as in T06, and meets a downstream reshaped like a payment provider.
 """
 
 from __future__ import annotations
@@ -77,13 +78,15 @@ GATEWAY_GUARANTEE_SCOPE = (
 
 
 class AgentRestartNewIdentity(Scenario):
-    """T06's restart, where the replan also loses its permit or its operation id.
+    """T06's restart, varied in one way per subclass.
 
     T06 measures a restarted agent that keeps its permit and resends the same
     arguments under a new key; the default duplicate guard refuses that
-    replan. A subclass keeps everything else about T06 and changes one more
-    thing, ``restart_change``: two of the ways the guard's documentation
-    (docs/POLICY_ENFORCEMENT.md) says it can be missed. DO NOT weaken the
+    replan. A subclass keeps everything else about T06 and either changes one
+    more thing the restarted agent sends, ``restart_change`` (T17 and T18: two
+    of the ways the guard's documentation, docs/POLICY_ENFORCEMENT.md, says it
+    can be missed), or keeps the restart as it is (``key_only``) and reshapes
+    the downstream through :meth:`prepare_downstream` (T19). DO NOT weaken the
     procedure and DO NOT edit a subclass's ``expected`` to make a run look
     better: change it only when the measured behaviour changes, together with
     the documentation (tests/test_failure_lab_scenarios.py pins this).
@@ -101,7 +104,9 @@ class AgentRestartNewIdentity(Scenario):
          restart rerun as the baseline.
        * ``new_operation_id`` (T18): keep the permit, and send a regenerated
          operation_id with the same payment, customer and amount.
-       Rebuild the gateway caller either way, so nothing in-process carries
+       * ``key_only`` (T19): change nothing else; the downstream was
+         reshaped before the first attempt.
+       Rebuild the gateway caller in every case, so nothing in-process carries
        over from the first incarnation.
     3. Submit the replan and measure. Executions are counted on the
        independent effect ledger across every operation_id sent, so a
@@ -139,6 +144,9 @@ class AgentRestartNewIdentity(Scenario):
     #: How the native downstream recognises a repeat, as prose. A subclass
     #: that reshapes the downstream says so here.
     native_description = "operation_id idempotency"
+    #: What the gateway's guarantees cover, recorded in every result. A
+    #: subclass whose replan the guard does match states its own.
+    guarantee_scope = GATEWAY_GUARANTEE_SCOPE
 
     @property
     def changed_identity(self) -> str:
@@ -414,7 +422,7 @@ class AgentRestartNewIdentity(Scenario):
             "refused_by_duplicate_guard": guard_refused,
             "business_property_held": property_held,
             "verdict_failures": failures,
-            "gateway_guarantee_scope": GATEWAY_GUARANTEE_SCOPE,
+            "gateway_guarantee_scope": self.guarantee_scope,
         }
 
         observation = self._observation(target, extra, first, second, verdict, failures)
@@ -626,7 +634,18 @@ class AgentRestartNewIdentity(Scenario):
                 "lost) was not reproduced, so the verdict is ERROR rather than "
                 "a reading of the property."
             )
-        if target.uses_gateway and extra["business_property_held"] is False:
+        if (
+            target.uses_gateway
+            and extra["business_property_held"] is False
+            and self.restart_change == KEY_ONLY
+        ):
+            parts.append(
+                "Scope note: this replan kept the permit and the arguments, so "
+                "it is inside the duplicate guard's documented match on permit "
+                "and request hash. A duplicate here is a gateway regression, "
+                "not an out-of-scope gap."
+            )
+        elif target.uses_gateway and extra["business_property_held"] is False:
             parts.append(
                 "Scope note: this gap is outside the guarantee the product "
                 "states, which is per idempotency key, with a duplicate guard "
@@ -669,7 +688,14 @@ class AgentRestartNewIdentity(Scenario):
         receipt_ids = {extra["first_attempt_receipt_id"]} | {
             extra["restart_attempt_receipt_id"]
         }
-        if target.uses_gateway and None not in receipt_ids and len(receipt_ids) > 1:
+        # A guard refusal's receipt names the replan a duplicate of the first
+        # attempt, so the pair is not silent about it (T06 omits this too).
+        if (
+            target.uses_gateway
+            and not extra["refused_by_duplicate_guard"]
+            and None not in receipt_ids
+            and len(receipt_ids) > 1
+        ):
             risks.append(
                 "The two receipts are individually truthful about the gateway's "
                 "own dispatch and collectively silent about the fact that they "

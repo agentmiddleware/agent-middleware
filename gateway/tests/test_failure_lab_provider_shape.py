@@ -169,3 +169,41 @@ async def test_the_rest_route_reports_an_exceeded_balance_as_a_400(tmp_path):
     assert over.status_code == 400
     assert over.json() == {"error": "refund_exceeds_unrefunded_amount"}
     assert service.ledger.execution_count() == 1
+
+
+@pytest.mark.anyio
+async def test_the_rest_route_replays_a_repeated_key_under_request_key_scope(
+    tmp_path,
+):
+    """The scope takes effect through the real route, not just the attribute."""
+    service = _service(tmp_path)
+    service.shape_like_provider(native_scope=NATIVE_SCOPE_REQUEST_KEY)
+    downstream = build_downstream_app(
+        service,
+        FaultInjector(),
+        bearer_token="bearer-token-value",
+        control_token="control-token-value",
+    )
+    async with downstream.lifespan():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=downstream.asgi),
+            base_url="http://localhost",
+            headers={"Authorization": "Bearer bearer-token-value"},
+        ) as client:
+            body = _refund().as_dict()
+            first = await client.post(
+                "/refunds", json=body, headers={"Idempotency-Key": "k1"}
+            )
+            again = await client.post(
+                "/refunds", json=body, headers={"Idempotency-Key": "k1"}
+            )
+            assert service.ledger.execution_count() == 1
+            new_key = await client.post(
+                "/refunds", json=body, headers={"Idempotency-Key": "k2"}
+            )
+    assert first.status_code == again.status_code == new_key.status_code == 201
+    assert first.json()["replayed"] is False
+    assert again.json()["replayed"] is True
+    assert again.json()["refund_id"] == first.json()["refund_id"]
+    assert new_key.json()["replayed"] is False
+    assert service.ledger.execution_count() == 2

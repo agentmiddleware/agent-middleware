@@ -55,6 +55,18 @@ class AgentRestartProviderShaped(AgentRestartNewIdentity):
     )
     restart_change = KEY_ONLY
     native_description = "request-key idempotency"
+    guarantee_scope = (
+        "The gateway's documented replay guarantee is keyed on the idempotency "
+        "key the caller presents. Its upstream duplicate guard, on by default "
+        "for write tools (MCP_UPSTREAM_DUPLICATE_GUARD=auto), also refuses a "
+        "new key when the permit and the request hash (which covers the tool, "
+        "the permit and every argument) match an earlier attempt inside the "
+        "guard window. This replan keeps the permit and the arguments, so it is "
+        "inside that match: a duplicate behind the gateway here is a gateway "
+        "regression. The direct baseline has no gateway and no product "
+        "guarantee; its downstream dedupes on the request key, as payment "
+        "processors document, so a new key is a new request to it."
+    )
     configuration_labels = {
         Configuration.DIRECT_NATIVE: (
             "Provider-shaped native baseline (direct, downstream honors the "
@@ -74,9 +86,9 @@ class AgentRestartProviderShaped(AgentRestartNewIdentity):
         Configuration.GATEWAY_NAIVE.value: Verdict.PASS.value,
     }
     limitations = (
-        "The expected FAIL is the provider-shaped direct baseline's (B). Both "
-        "gateway configurations hold the property, so a scenario-level FAIL "
-        "for T19 is not a gateway result.",
+        "Expected: FAIL in B only, the provider-shaped direct baseline; C and "
+        "D are expected to PASS. When the rows match that, the scenario-level "
+        "FAIL is the baseline's. A FAIL in C or D is a gateway result.",
         "Models the behaviour Stripe documents for API v1: idempotency scoped "
         "to the request key, and a refund capped at the unrefunded amount. Key "
         "retention never applies, because the replan arrives within seconds; "

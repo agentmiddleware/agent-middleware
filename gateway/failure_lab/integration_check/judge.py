@@ -639,9 +639,10 @@ def load_candidate(path: Path) -> LoadedCandidate:
 
 
 #: Import roots that mean the candidate verified a receipt with something the
-#: audited party supplies. ``b2a_sdk`` and ``awi_sdk`` are the vendor SDKs;
+#: audited party supplies. ``amw`` and ``b2a_sdk`` are the two packages the
+#: vendor Python SDK ships (sdk/python), ``awi_sdk`` is the AWI SDK, and
 #: ``app`` is the gateway itself.
-_DISQUALIFYING_IMPORT_ROOTS = frozenset({"b2a_sdk", "awi_sdk", "app"})
+_DISQUALIFYING_IMPORT_ROOTS = frozenset({"amw", "b2a_sdk", "awi_sdk", "app"})
 
 #: The issuer's own verification endpoint, written as a pattern so the literal
 #: path never appears in a candidate-scannable file.

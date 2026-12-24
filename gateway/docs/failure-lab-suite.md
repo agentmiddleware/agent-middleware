@@ -12,8 +12,9 @@ make failure-lab-all        # every scenario, including the crash and concurrenc
 > same thing.** [`failure-lab.md`](failure-lab.md) documents
 > `scripts/failure_lab.py`, which measures one workflow under one injected
 > fault and is what `make failure-lab` runs. This document describes the
-> `failure_lab/` package: fourteen scenarios, an evidence bundle, a claims
-> manifest, an independent verifier and a self-serve diagnostic. The two
+> `failure_lab/` package: sixteen scenarios, an evidence bundle, a claims
+> manifest, an independent verifier, an independent read back and a
+> self-serve diagnostic. The two
 > overlap on the lost-response scenario and reach the same conclusion
 > there, which is the only cross-check either of them gets. Consolidating
 > them is an open decision, not an oversight.
@@ -267,8 +268,9 @@ every report and every evidence bundle rather than living only here.
 
 ## 5. The scenario suite
 
-Fourteen P0 scenarios. `fast` runs on every pull request; `slow` runs on main,
-nightly, and release candidates.
+Fourteen P0 scenarios, plus two effect faults (T15, T16) that exist for the
+[independent read back](failure-lab-readback.md). `fast` runs on every pull
+request; `slow` runs on main, nightly, and release candidates.
 
 | | Scenario | Tier | What it establishes |
 |---|---|---|---|
@@ -286,6 +288,8 @@ nightly, and release candidates.
 | T12 | Cache failure | fast | Correctness does not depend on the cache, and degradation is loud |
 | T13 | Retention expiration | slow | What guarantee remains once the idempotency record ages out |
 | T14 | Standard MCP client | fast | The full lifecycle against an independent, standards-compliant client |
+| T15 | Success without an effect | fast | OBSERVED: a success answer, and a success receipt, with no effect behind them |
+| T16 | Replayed success without an effect | fast | OBSERVED: a replay repeats a stored success whose original never landed |
 
 ### Where authorization is actually decided
 

@@ -38,6 +38,7 @@ from failure_lab import TEST_DEFINITION_VERSION
 from failure_lab.configurations import (
     ALL_CONFIGURATIONS,
     CONFIGURATION_LABELS,
+    READBACK_KEY,
     AttemptOutcome,
     Configuration,
     LabEnvironment,
@@ -185,6 +186,26 @@ class Measurements:
         return [r["outcome"] for r in self.receipts]
 
 
+async def _readback(env: LabEnvironment, target: Target) -> dict[str, Any]:
+    """Run the independent read back on a finished gateway configuration.
+
+    Runs after the scenario has decided its own verdict and while the target
+    is still live. It only reads, and a failure of the check is recorded in
+    the report instead of turning the configuration into a harness error.
+    The import is here because the module needs the SDK, and a run without
+    ``--readback`` must work when it is not installed.
+    """
+    try:
+        from failure_lab.readback import CheckerKey, check_target, grade
+
+        if env.readback_key is None:
+            env.readback_key = CheckerKey.generate()
+        report = await check_target(target, key=env.readback_key)
+        return grade(report, target.ledger)
+    except Exception as exc:
+        return {"error": f"{type(exc).__name__}: {exc}"}
+
+
 @dataclass
 class ConfigurationResult:
     configuration: str
@@ -329,7 +350,15 @@ class Scenario:
     # -- orchestration ---------------------------------------------------
 
     def definition(self) -> dict[str, Any]:
-        source = inspect.getsource(type(self))
+        # A scenario that subclasses another runs its parent's procedure, so
+        # the parent's body is part of its definition.
+        source = "".join(
+            inspect.getsource(cls)
+            for cls in type(self).__mro__
+            if isinstance(cls, type)
+            and issubclass(cls, Scenario)
+            and cls is not Scenario
+        )
         return {
             "test_id": self.test_id,
             "title": self.title,
@@ -381,6 +410,8 @@ class Scenario:
                 ) as target:
                     admitted_fuse = target.safety_fuse
                     result = await self.run_configuration(target, log)
+                    if env.readback and target.uses_gateway:
+                        result.extra[READBACK_KEY] = await _readback(env, target)
             except Exception as exc:  # noqa: BLE001 - a harness error is itself a result
                 result = ConfigurationResult(
                     configuration=configuration.value,

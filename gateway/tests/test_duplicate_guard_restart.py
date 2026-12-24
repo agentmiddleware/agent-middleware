@@ -1,7 +1,9 @@
-"""Exercise T06 under the duplicate guard policies.
+"""Exercise T06, T17 and T18 under the duplicate guard policies.
 
 ``auto`` is the configured default, so its result is the one T06's documented
-expectation records; ``log`` shows the gap the guard closes.
+expectation records; ``log`` shows the gap the guard closes. T17 and T18
+record what ``auto`` does not close: a restart under a new permit, or with a
+regenerated operation id.
 """
 
 import os
@@ -97,6 +99,72 @@ async def test_fresh_key_after_lost_response(tmp_path, clean_database, mode):
             # The default is what T06's documented expectation describes.
             expected = get_scenario("T06").expected[entry.configuration]
             assert entry.verdict.value == expected
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("strict_trust_mode")
+@pytest.mark.parametrize("test_id", ["T17", "T18"])
+async def test_restart_under_a_new_permit_or_operation_id_escapes_the_guard(
+    tmp_path, clean_database, test_id
+):
+    """T17 and T18: the default guard matches on permit and request hash.
+
+    T17's replan comes back under a new permit; T18's regenerates its
+    operation_id. The request hash covers the permit and every argument, so
+    the guard matches neither and the gateway dispatches and charges again.
+    """
+    get_settings().MCP_UPSTREAM_DUPLICATE_GUARD = DuplicateGuardMode.AUTO
+    env = LabEnvironment(
+        run_dir=tmp_path, app=app, admin_api_key=BOOTSTRAP_HEADERS["X-API-Key"]
+    )
+    scenario = get_scenario(test_id)
+    result = await scenario.run(env, configurations=GATEWAY_CONFIGURATIONS)
+    assert {entry.configuration for entry in result.configurations} == {
+        Configuration.GATEWAY_NATIVE.value,
+        Configuration.GATEWAY_NAIVE.value,
+    }
+    for entry in result.configurations:
+        assert not entry.error, entry.error
+        native = entry.configuration == Configuration.GATEWAY_NATIVE.value
+        extra = entry.extra
+        # The premise: the first attempt executed and its response was lost.
+        assert extra["premise_established"] is True
+        assert extra["first_attempt_fault_applied"]
+        assert extra["effect_ledger_executions_before_restart"] == 1
+        assert extra["first_attempt_status"] == "delivery_uncertain"
+        assert extra["idempotency_key_changed"]
+        assert extra["caller_rebuilt_after_restart"]
+        # The guard did not match: the replan was dispatched and charged.
+        assert extra["restart_attempt_status"] == "success"
+        assert extra["refused_by_duplicate_guard"] is False
+        assert extra["fault_layer_requests_after_restart"] == 1
+        assert entry.counters.gateway_debits == 2
+        assert entry.counters.gateway_refunds == 0
+        assert entry.counters.gateway_net_debits == 2
+        assert entry.counters.gateway_sent_attempts == 2
+        assert extra["business_property_held"] is False
+        receipts = {r["receipt_id"]: r for r in entry.receipts}
+        original = receipts[extra["first_attempt_receipt_id"]]
+        repeated = receipts[extra["restart_attempt_receipt_id"]]
+        assert original["outcome"] == "delivery_uncertain"
+        assert repeated["outcome"] == "success"
+        # The request hash covers the permit and every argument
+        # (app/routers/mcp.py), so it differs under either change.
+        assert original["request_hash"] != repeated["request_hash"]
+        if test_id == "T17":
+            assert extra["permit_changed"] and not extra["operation_id_changed"]
+            assert original["permit_id"] != repeated["permit_id"]
+            # Only a native downstream absorbs the unchanged operation_id.
+            assert entry.counters.downstream_executions == (1 if native else 2)
+            assert extra["deduplicated_by"] == ("downstream" if native else "nothing")
+        else:
+            assert extra["operation_id_changed"] and not extra["permit_changed"]
+            assert original["permit_id"] == repeated["permit_id"]
+            assert entry.counters.downstream_executions == 2
+            assert extra["deduplicated_by"] == "nothing"
+        assert extra["duplicate_executions"] == entry.counters.downstream_executions - 1
+        assert entry.verdict is Verdict.FAIL
+        assert entry.verdict.value == scenario.expected[entry.configuration]
 
 
 def test_auto_is_the_configured_default():

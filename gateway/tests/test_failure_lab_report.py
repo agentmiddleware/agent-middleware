@@ -429,6 +429,50 @@ def test_the_cost_side_is_reported_not_only_the_benefit():
     assert "latency" in joined
 
 
+def test_a_confirmed_replan_charge_is_not_labelled_uncertain():
+    """T17 and T18: one uncertain attempt, then a replan the gateway saw succeed.
+
+    Two debits, one of them for an uncertain outcome. The report must not say
+    both are retained against an operation whose outcome is unknown.
+    """
+    result = _result(
+        [
+            _entry(
+                Configuration.DIRECT_NATIVE,
+                verdict=Verdict.FAIL,
+                executions=2,
+                known=1,
+                unresolved=1,
+            ),
+            _entry(
+                Configuration.GATEWAY_NATIVE,
+                verdict=Verdict.FAIL,
+                executions=2,
+                dispatches=2,
+                downstream_requests=2,
+                known=1,
+                uncertain=1,
+                receipts=2,
+                debits=2,
+            ),
+        ],
+        verdict=Verdict.FAIL,
+    )
+    costs = build_comparison(result).conclusion.gateway_disadvantages
+
+    assert any(
+        line.startswith("1 charge(s) are retained against an operation whose outcome")
+        for line in costs
+    ), costs
+    assert any(
+        line.startswith(
+            "1 further charge(s) were taken for attempts the gateway did not"
+        )
+        for line in costs
+    ), costs
+    assert not any(line.startswith("2 charge(s) are retained") for line in costs)
+
+
 def test_load_shielding_is_credited_when_it_happens():
     result = _result(
         [

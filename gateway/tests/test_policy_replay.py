@@ -67,6 +67,11 @@ def _calls():
     return load_recorded_calls(GOLDEN_DIR, recorded_keys=_recorded_keys())
 
 
+def _recorded_tools() -> list[str]:
+    """Tools named by the golden corpus, in stable order."""
+    return sorted({call.payload["tool"] for call in _calls()})
+
+
 def _bundle(tmp_path: Path, document: dict, name: str = "bundle.json"):
     path = tmp_path / name
     path.write_text(json.dumps(document))
@@ -1655,7 +1660,7 @@ def test_real_receipts_carry_no_risk_tier():
 def test_real_receipts_replay_as_unchanged_allows(
     tmp_path, capsys, configured_signing_key
 ):
-    """#365: a bundle that allows the recorded tool and sets no risk_tier
+    """#365: a bundle that allows the recorded tools and sets no risk_tier
     must not flip every real recorded allow to replay_input_unknown."""
     out = tmp_path / "out"
     code = replay_main(
@@ -1664,7 +1669,7 @@ def test_real_receipts_replay_as_unchanged_allows(
             str(
                 _bundle(
                     tmp_path,
-                    {"policies": [{"allowed_tools": ["golden-path-echo"]}]},
+                    {"policies": [{"allowed_tools": _recorded_tools()}]},
                 )
             ),
             "--calls",
@@ -1706,7 +1711,7 @@ def test_real_receipts_still_fail_closed_on_an_explicit_tier(tmp_path):
             load_policy_bundle(
                 _bundle(
                     tmp_path,
-                    {"allowed_tools": ["golden-path-echo"], "risk_tier": tier},
+                    {"allowed_tools": _recorded_tools(), "risk_tier": tier},
                 )
             ),
         )

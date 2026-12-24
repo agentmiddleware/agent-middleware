@@ -58,7 +58,8 @@ class AgentRestartIntentPilot(AgentRestartNewIdentity):
     replan was stopped before dispatch for any reason other than the pilot's
     ``intent_already_used``, or no consumed binding names the first permit's
     attempt, the verdict is ERROR, so a misconfigured pilot cannot read as a
-    PASS. A replan the pilot let through is a FAIL.
+    PASS. A replan the pilot let through, with its first binding intact, is a
+    FAIL.
     """
 
     test_id = "T20"
@@ -82,6 +83,19 @@ class AgentRestartIntentPilot(AgentRestartNewIdentity):
         DUPLICATE_GUARD_REASON: "the duplicate guard",
         INTENT_ALREADY_USED: PILOT,
     }
+    in_scope_duplicate_note = (
+        "Scope note: the signed intent pilot was enabled for this tool, and it "
+        "documents at most one dispatch per business operation across keys "
+        "and permits (docs/intent-pilot.md). This replan named the same "
+        "business_operation_id, so a duplicate here is a pilot regression, "
+        "not an out-of-scope gap."
+    )
+    dispatched_replan_risk = (
+        "The gateway dispatched the replan although the signed intent pilot "
+        "was enabled for this tool and the grant named the same "
+        "business_operation_id; the pilot documents at most one dispatch per "
+        "business operation across keys and permits."
+    )
     configuration_labels = {
         Configuration.GATEWAY_NATIVE: (
             "Native controls + Agent Middleware, signed intent pilot on"
@@ -118,9 +132,9 @@ class AgentRestartIntentPilot(AgentRestartNewIdentity):
         "is not exercised here.",
         "The direct configurations are not run: the pilot is a gateway "
         "extension. T17's direct native baseline, which dedupes on the "
-        "business operation_id and never forgets it, also stops this restart; "
-        "what the pilot adds over it is the second charge in C and the second "
-        "execution in D.",
+        "business operation_id and never forgets it, also stops this restart. "
+        "With the pilot on, the gateway configurations stop it too, removing "
+        "T17's second charge in C and its second execution in D.",
         "One process, one SQLite database, the schema from create_all rather "
         "than the Alembic migrations, and the gateway's own JCS module for "
         "signing. A restart after the first grant has expired, PostgreSQL, "
@@ -243,11 +257,13 @@ class AgentRestartIntentPilot(AgentRestartNewIdentity):
                 binding = await gateway.intent_binding(operation_hash)
         finally:
             self._pilot = None
-        return self._judge_pilot(target, log, result, pilot, binding, operation_hash)
+        return self._judge_pilot(
+            target.configuration, log, result, pilot, binding, operation_hash
+        )
 
     def _judge_pilot(
         self,
-        target: Target,
+        configuration: Configuration,
         log: EventLog,
         result: ConfigurationResult,
         pilot: IntentPilot,
@@ -308,11 +324,11 @@ class AgentRestartIntentPilot(AgentRestartNewIdentity):
         log.emit(
             "intent_pilot.verdict",
             (
-                f"{target.configuration.value}: pilot exercised={exercised}, "
+                f"{configuration.value}: pilot exercised={exercised}, "
                 f"verdict {result.verdict.value}"
             ),
             scenario=self.test_id,
-            configuration=target.configuration.value,
+            configuration=configuration.value,
             intent_pilot_exercised=exercised,
             intent_pilot_failures=failures,
             intent_binding=binding,

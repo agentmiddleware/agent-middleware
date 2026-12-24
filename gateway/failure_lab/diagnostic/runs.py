@@ -575,6 +575,12 @@ async def execute(
             logger.exception("diagnostic run %s failed", record.run_id)
             return record
 
+        # Secrets a scenario minted while it ran (T20's pilot keys, intent
+        # headers and signatures): the bundle and every body served from now
+        # on are scanned for them too.
+        secret_values.extend(environment.scenario_secrets)
+        remember_run_secrets(*environment.scenario_secrets)
+
         record.comparisons = [build_comparison(result) for result in results]
         record.answer = build_answer(record.comparisons)
         record.exit_status = _exit_status(results)

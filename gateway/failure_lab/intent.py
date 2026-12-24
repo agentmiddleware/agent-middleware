@@ -106,7 +106,9 @@ class SignedIntent:
             "permit_id": self.permit_id,
             "business_operation_id": self.business_operation_id,
             "intent_hash": self.intent_hash,
-            "authorization_hash": self.authorization_hash,
+            # Published as grant_sha256: the evidence redactor blanks any key
+            # naming "authorization", and this is a hash of a public grant.
+            "grant_sha256": self.authorization_hash,
             "nbf": self.nbf,
             "exp": self.exp,
         }

@@ -128,7 +128,7 @@ def test_secrets_stay_out_of_reprs_and_evidence():
         "permit_id",
         "business_operation_id",
         "intent_hash",
-        "authorization_hash",
+        "grant_sha256",
         "nbf",
         "exp",
     }
@@ -159,7 +159,7 @@ def _binding(pilot: IntentPilot, **changes):
     return {
         "intent_hash": "h",
         "attempt_id": "a",
-        "authorization_hash": "x",
+        "grant_sha256": "x",
         "policy_fingerprint": pilot.fingerprint(),
         "consumed": True,
         "attempt_permit_id": "permit-1",
@@ -168,13 +168,11 @@ def _binding(pilot: IntentPilot, **changes):
     }
 
 
-class _Target:
-    configuration = Configuration.GATEWAY_NATIVE
-
-
 def _judged(result, pilot, binding):
     scenario = AgentRestartIntentPilot()
-    return scenario._judge_pilot(_Target(), EventLog(), result, pilot, binding, "h")  # type: ignore[arg-type]
+    return scenario._judge_pilot(
+        Configuration.GATEWAY_NATIVE, EventLog(), result, pilot, binding, "h"
+    )
 
 
 def test_a_pilot_refusal_with_a_consumed_binding_keeps_its_pass():
@@ -220,3 +218,21 @@ def test_a_replan_the_pilot_let_through_stays_a_fail():
     result = _result(verdict=Verdict.FAIL, deduplicated_by="nothing", refused_by=None)
     judged = _judged(result, pilot, _binding(pilot))
     assert judged.verdict is Verdict.FAIL
+
+
+def test_the_grant_hash_survives_evidence_redaction():
+    """Published under a name the redactor leaves alone; it hashes a public grant."""
+    from failure_lab.evidence import redact
+
+    signed = _sign(_pilot())
+    published = redact({"grant": signed.evidence()})
+    assert published["grant"]["grant_sha256"] == signed.authorization_hash
+
+
+def test_a_pilot_duplicate_is_reported_inside_the_pilots_guarantee():
+    """A T20 FAIL is a pilot regression, never an out-of-scope gap."""
+    scenario = AgentRestartIntentPilot()
+    assert scenario.in_scope_duplicate_note is not None
+    assert "pilot regression" in scenario.in_scope_duplicate_note
+    assert scenario.dispatched_replan_risk is not None
+    assert "signed intent pilot" in scenario.dispatched_replan_risk

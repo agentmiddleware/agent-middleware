@@ -268,6 +268,14 @@ async def test_the_signed_intent_pilot_stops_the_restart_the_guard_misses(
         assert binding["consumed"] is True
         assert binding["attempt_permit_id"] == extra["first_permit_id"]
         assert len(extra["intent_grants"]) == 2
+        # The consumed binding is the first grant's, tied by its hash.
+        assert binding["grant_sha256"] == extra["intent_grants"][0]["grant_sha256"]
+        assert binding["grant_sha256"] != extra["intent_grants"][1]["grant_sha256"]
+        # The pilot's denial does not name the first attempt, so the risk that
+        # the receipts do not link themselves stays.
+        assert any(
+            "names neither the first attempt" in risk for risk in entry.remaining_risks
+        )
         assert {g["permit_id"] for g in extra["intent_grants"]} == {
             extra["first_permit_id"],
             extra["restart_permit_id"],

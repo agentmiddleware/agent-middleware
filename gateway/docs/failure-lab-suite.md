@@ -411,12 +411,13 @@ In T06 the restarted agent keeps its permit and sends the same arguments, so
 the gateway refuses the replan with `duplicate_request_new_key`: one execution,
 one debit, and the scenario passes in configurations C and D.
 
-The gap is narrower, not gone. The gateway has no notion of the business
-operation. A restarted agent that comes back under a new permit, or with any
-argument changed (for example a new key of its own carried in the arguments;
-see
+The gap is narrower, not gone. By default the gateway has no notion of the
+business operation. A restarted agent that comes back under a new permit, or
+with any argument changed (for example a new key of its own carried in the
+arguments; see
 [request keys](concepts/request-keys.md#when-your-own-key-travels-in-the-arguments)),
-is a new operation to it; T17 and T18 measure both. So is a retry outside the
+is a new operation to it; T17 and T18 measure both, and T20 measures the
+new-permit case with the opt-in signed intent pilot enabled. So is a retry outside the
 guard window, on a permit that allows identical repeats, for a tool the
 registry declares read-only, under a per-tool override set to `log`, or with
 the guard set to `log` or `off` for a tool that honors idempotency keys; with
@@ -561,8 +562,9 @@ pilot's binding is consumed by the first permit's attempt. A run where the
 replan is stopped for any other reason, or where no consumed binding names the
 first attempt, reads ERROR, so a misconfigured pilot cannot pass as a working
 one. The direct configurations are not run, because the pilot is a gateway
-extension; T17's direct native baseline also stops this restart, and what the
-pilot adds over it is the second charge in C and the second execution in D.
+extension. T17's direct native baseline also stops this restart; with the
+pilot on, the gateway configurations stop it too, removing T17's second charge
+in C and its second execution in D.
 
 Read T20 as "with the pilot enabled", never as the default: the pilot is off
 unless configured, and T17 stays the default's row. The lab plays the

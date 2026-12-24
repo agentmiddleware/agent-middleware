@@ -759,7 +759,9 @@ class GatewayUnderTest:
             return {
                 "intent_hash": binding.intent_hash,
                 "attempt_id": binding.attempt_id,
-                "authorization_hash": binding.authorization_hash,
+                # The gateway's authorization_hash: sha256 of the canonical
+                # grant. Named so the evidence redactor does not blank it.
+                "grant_sha256": binding.authorization_hash,
                 "policy_fingerprint": binding.policy_fingerprint,
                 "consumed": binding.consumed_at is not None,
                 "attempt_permit_id": attempt.permit_id if attempt else None,

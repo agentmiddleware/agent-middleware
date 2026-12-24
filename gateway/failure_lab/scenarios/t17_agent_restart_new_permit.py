@@ -153,6 +153,13 @@ class AgentRestartNewIdentity(Scenario):
     #: dispatch earns no credit (an expired permit or an exhausted budget also
     #: stops a call there).
     credited_refusals: dict[str, str] = {DUPLICATE_GUARD_REASON: "the duplicate guard"}
+    #: For a subclass whose replan is inside a documented gateway guarantee
+    #: (T19: the guard's match; T20: the pilot), the scope note a duplicate
+    #: behind the gateway gets instead of the out-of-scope one.
+    in_scope_duplicate_note: str | None = None
+    #: Replaces the default remaining risk when the gateway dispatched the
+    #: replan, for a subclass with a guarantee the default sentence omits.
+    dispatched_replan_risk: str | None = None
 
     @property
     def changed_identity(self) -> str:
@@ -670,14 +677,9 @@ class AgentRestartNewIdentity(Scenario):
         if (
             target.uses_gateway
             and extra["business_property_held"] is False
-            and self.restart_change == KEY_ONLY
+            and self.in_scope_duplicate_note is not None
         ):
-            parts.append(
-                "Scope note: this replan kept the permit and the arguments, so "
-                "it is inside the duplicate guard's documented match on permit "
-                "and request hash. A duplicate here is a gateway regression, "
-                "not an out-of-scope gap."
-            )
+            parts.append(self.in_scope_duplicate_note)
         elif target.uses_gateway and extra["business_property_held"] is False:
             parts.append(
                 "Scope note: this gap is outside the guarantee the product "
@@ -707,10 +709,13 @@ class AgentRestartNewIdentity(Scenario):
         debits = extra["gateway_debits"]
         if target.uses_gateway and extra["fault_layer_requests_after_restart"] > 0:
             risks.append(
-                "The gateway dispatched the replan as a new operation. Its "
-                "replay guarantee is per key and its duplicate guard is per "
-                f"permit and request hash, and the restart changed "
-                f"{self.changed_phrase}."
+                self.dispatched_replan_risk
+                or (
+                    "The gateway dispatched the replan as a new operation. Its "
+                    "replay guarantee is per key and its duplicate guard is per "
+                    f"permit and request hash, and the restart changed "
+                    f"{self.changed_phrase}."
+                )
             )
         if debits is not None and debits > 1:
             risk = f"The gateway recorded {debits} debits for one intended refund."
@@ -727,9 +732,23 @@ class AgentRestartNewIdentity(Scenario):
         receipt_ids = {extra["first_attempt_receipt_id"]} | {
             extra["restart_attempt_receipt_id"]
         }
-        # A credited refusal's receipt names the replan a duplicate of the first
-        # attempt, so the pair is not silent about it (T06 omits this too).
+        # The duplicate guard's denial shares the first receipt's permit and
+        # request hash, so the pair is not silent about it (T06 omits this too).
+        # Another mechanism's denial need not name the first attempt.
         if (
+            target.uses_gateway
+            and extra["refused_by"]
+            and not extra["refused_by_duplicate_guard"]
+            and None not in receipt_ids
+            and len(receipt_ids) > 1
+        ):
+            risks.append(
+                f"The denial receipt records {extra['restart_attempt_reason']} "
+                "but names neither the first attempt nor its permit, so the "
+                "two receipts do not say they describe the same refund; only "
+                "the gateway's own records link them."
+            )
+        elif (
             target.uses_gateway
             and not extra["refused_by"]
             and None not in receipt_ids

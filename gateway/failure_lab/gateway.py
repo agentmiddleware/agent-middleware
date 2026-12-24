@@ -115,6 +115,13 @@ class Tenant:
     wallet_id: str
     key_id: str
     api_key: str
+    #: The calling agent's own log of every governed call it made through this
+    #: wallet: tool, arguments and permit, written before the call is sent.
+    #: An outside checker reads this, not the gateway, to learn what was
+    #: asked for. See :mod:`failure_lab.readback`.
+    call_journal: list[dict[str, Any]] = field(
+        default_factory=list, repr=False, compare=False
+    )
 
     @property
     def headers(self) -> dict[str, str]:

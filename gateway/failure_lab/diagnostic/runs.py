@@ -182,7 +182,7 @@ def _refuse_empty(chosen: list[str]) -> list[str]:
 
     :func:`~failure_lab.scenarios.select_scenarios` treats a falsy selection as
     *every* scenario -- including the slow tier -- so an empty list handed to
-    :func:`execute` does not run nothing, it runs all eighteen from one web
+    :func:`execute` does not run nothing, it runs all nineteen from one web
     request. The allowlist can legitimately empty out (it is
     ``CURATED_WEB_SCENARIOS`` intersected with ``FAST_SCENARIO_IDS``, so
     re-tiering all three empties it), which is exactly the case where the

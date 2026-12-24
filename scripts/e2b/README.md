@@ -1,6 +1,6 @@
 # E2B failure lab runner
 
-Runs the eighteen AMW Preview `failure_lab` scenarios (T01 through T18), each
+Runs the nineteen AMW Preview `failure_lab` scenarios (T01 through T19), each
 in its own [E2B](https://e2b.dev) cloud sandbox, in parallel.
 
 The scenarios live in this repository under `gateway/failure_lab/scenarios/`.
@@ -54,6 +54,10 @@ became the default.
   request hash that covers every argument, so it misses both replans, and the
   gateway executes or charges the refund again. Both normally show `FAIL`,
   `yes`, `PASS`.
+- **T19, agent restart against a provider-shaped downstream.** The `FAIL` is
+  the direct baseline's: a downstream whose idempotency is scoped to the
+  request key, as payment processors document it, executes the restart twice.
+  The gateway refuses the replan. It normally shows `FAIL`, `yes`, `PASS`.
 
 An unexpected result, a missing report or a failed command fails the runner
 and makes it exit nonzero.
@@ -116,7 +120,7 @@ does not spend sandbox credits.
 E2B bills per second of running sandbox time. On the default base template
 (2 vCPU, 0.5 GiB RAM) that is about `$0.00003025` per second.
 
-A full run of eighteen scenarios with a concurrency cap of 10 creates eighteen
+A full run of nineteen scenarios with a concurrency cap of 10 creates nineteen
 sandboxes. Most of the bill is install and boot, not the scenario itself. A
 realistic full run is often on the order of `$0.10` to `$0.50` of usage,
 depending on how long `uv` install takes in each sandbox. The runner prints a

@@ -103,6 +103,7 @@ def test_discovery_agrees_with_the_scenario_registry():
         ("T04", "same key safe to retry"),
         ("T17", "does not match a new permit or a regenerated operation id"),
         ("T18", "does not match a new permit or a regenerated operation id"),
+        ("T19", "provider-shaped baseline executes the restart twice"),
     ],
 )
 def test_expected_failure_is_visible_even_when_runner_passes(

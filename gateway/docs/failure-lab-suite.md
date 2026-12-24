@@ -399,7 +399,9 @@ one debit, and the scenario passes in configurations C and D.
 The gap is narrower, not gone. Unless the caller sends the opt-in `intent_id`
 (#567), the gateway has no notion of the business operation. A restarted agent
 that comes back under a new permit, or with any argument changed (for example
-a new key of its own carried in the arguments), is a new operation to it. So
+a new key of its own carried in the arguments; see
+[request keys](concepts/request-keys.md#when-your-own-key-travels-in-the-arguments)),
+is a new operation to it. So
 is a retry outside the guard window, on a permit that allows identical
 repeats, for a tool the registry declares read-only, under a per-tool override
 set to `log`, or with the guard set to `log` or `off` for a tool that honors

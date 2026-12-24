@@ -394,23 +394,27 @@ In T06 the restarted agent keeps its permit and sends the same arguments, so
 the gateway refuses the replan with `duplicate_request_new_key`: one execution,
 one debit, and the scenario passes in configurations C and D.
 
-The gap is narrower, not gone. The gateway still has no notion of the business
-operation. A restarted agent that comes back under a new permit, or with any
-argument changed (for example a new key of its own carried in the arguments),
-is a new operation to it. So is a retry outside the guard window, on a permit
-that allows identical repeats, for a tool the registry declares read-only, or
-with the guard set to `log` or `off`; with the guard in `log`, T06 fails as it
-did before (`tests/test_duplicate_guard_restart.py`). The refused agent also
-gets a denial, not the first attempt's result, and has to find out by other
-means whether the refund executed.
+The gap is narrower, not gone. Unless the caller sends the opt-in `intent_id`
+(#567), the gateway has no notion of the business operation. A restarted agent
+that comes back under a new permit, or with any argument changed (for example
+a new key of its own carried in the arguments), is a new operation to it. So
+is a retry outside the guard window, on a permit that allows identical
+repeats, for a tool the registry declares read-only, or with the guard set to
+`log` or `off` for a tool that honors idempotency keys; with the guard in
+`log`, T06 fails as it did before (`tests/test_duplicate_guard_restart.py`).
+The refused agent also gets a denial, not the first attempt's result, and has
+to find out by other means whether the refund executed.
 
 This test exists because the PRD requires it to, and it must not be softened to
-make the product look better: its expected map changes only when the measured
-behaviour does, together with this section. The result is reported in full:
-which layer caught the duplicate (`deduplicated_by`), and how many times the
-gateway charged. The mitigation is still in the agent: derive your idempotency
-key from the business operation, not from the attempt.
-`failure_lab/identity.py` keeps `request_id`, `idempotency_key` and
+make the product look better: its expected map and its claim change only when
+the measured behaviour does, together with this section. The result is
+reported in full: which layer caught the duplicate (`deduplicated_by`), whether
+the duplicate guard refused it (`refused_by_duplicate_guard`), and how many
+times the gateway charged. The mitigations are in the caller: derive your
+idempotency key from the business operation, not from the attempt, or bind the
+operation with `intent_id`, which answers a later key for the same request with
+the prior receipt ([request keys](concepts/request-keys.md)). T06 exercises
+neither. `failure_lab/identity.py` keeps `request_id`, `idempotency_key` and
 `business_operation_id` as three separate things precisely so this test can be
 asked.
 

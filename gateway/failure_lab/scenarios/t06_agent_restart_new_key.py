@@ -44,6 +44,10 @@ DEDUPLICATED_BY_GATEWAY = "gateway"
 DEDUPLICATED_BY_DOWNSTREAM = "downstream"
 DEDUPLICATED_BY_NOTHING = "nothing"
 
+#: The reason code the gateway gives when its upstream duplicate guard refuses
+#: a new key whose permit, tool and request hash match an earlier attempt.
+DUPLICATE_GUARD_REASON = "duplicate_request_new_key"
+
 #: The scope statement this test exists to make explicit. The gateway's
 #: documented replay guarantee is keyed on the idempotency key the caller
 #: presents. Its upstream duplicate guard (``MCP_UPSTREAM_DUPLICATE_GUARD``,
@@ -59,7 +63,8 @@ GATEWAY_GUARANTEE_SCOPE = (
     "tools (MCP_UPSTREAM_DUPLICATE_GUARD=auto), also refuses a new key when the "
     "permit, the tool and the request hash (which covers every argument) match "
     "an earlier attempt inside the guard window. The gateway never sees the "
-    "business_operation_id as an identity: a restarted agent that comes back "
+    "business_operation_id as an identity: unless the caller sends the opt-in "
+    "intent_id (which this test does not), a restarted agent that comes back "
     "under a new permit, or with any argument changed, is a new operation to "
     "it. This test measures the gap between those guarantees and the "
     "business-level property a reader might assume they cover: one intended "
@@ -123,8 +128,8 @@ class AgentRestartNewKey(Scenario):
     title = "Agent restart with a new idempotency key"
     claim = (
         "One intended business operation executes at most once and is paid "
-        "for at most once, even when a restarted agent presents a new "
-        "idempotency key for it."
+        "for at most once when a restarted agent presents a new idempotency "
+        "key for it under the same permit and with the same arguments."
     )
     tier = "fast"
     configurations = ALL_CONFIGURATIONS
@@ -135,14 +140,16 @@ class AgentRestartNewKey(Scenario):
         Configuration.GATEWAY_NAIVE.value: Verdict.PASS.value,
     }
     limitations = (
-        "The gateway configurations pass because the upstream duplicate guard "
-        "(MCP_UPSTREAM_DUPLICATE_GUARD=auto, the default) matches the replanned "
-        "attempt on permit, tool and request hash. The restarted agent here "
-        "keeps its permit and sends the same arguments. Under a new permit, "
-        "with any argument changed, outside the guard window, on a permit that "
-        "allows identical repeats, for a tool the registry declares read_only, "
-        "or with the guard set to log or off, the gateway treats the new key as "
-        "a new operation, and this scenario would record the gap as a FAIL.",
+        "The expected PASS in the gateway configurations holds under the "
+        "default upstream duplicate guard (MCP_UPSTREAM_DUPLICATE_GUARD=auto), "
+        "which matches the replanned attempt on permit, tool and request hash; "
+        "the restarted agent here keeps its permit and sends the same "
+        "arguments. Under a new permit, with any argument changed, outside the "
+        "guard window, on a permit that allows identical repeats, for a tool "
+        "the registry declares read_only, or with the guard set to log or off "
+        "(for a tool that honors idempotency keys), the gateway treats the new "
+        "key as a new operation, and this scenario records the gap as a FAIL. "
+        "The opt-in intent_id binding (#567) is not exercised here.",
         "An agent that derives its key from the business operation "
         "(KeyPolicy.BUSINESS) does not hit this; the other scenarios use that "
         "policy. This one exists because real agents replan.",
@@ -739,6 +746,14 @@ class AgentRestartNewKey(Scenario):
         extra["business_property_held"] = property_held
 
         dedup = extra["deduplicated_by"]
+        # No crossing after the restart only says the replan was stopped in
+        # front of the tool. Credit the duplicate guard only when that is the
+        # reason the gateway gave; an expired permit or an exhausted budget
+        # also stops a call before dispatch.
+        guard_refused = (
+            dedup == DEDUPLICATED_BY_GATEWAY and second.reason == DUPLICATE_GUARD_REASON
+        )
+        extra["refused_by_duplicate_guard"] = guard_refused
         replan_requests = extra["fault_layer_requests_after_restart"]
         downstream_clause = (
             "the downstream, whose native operation_id idempotency did not "
@@ -788,7 +803,7 @@ class AgentRestartNewKey(Scenario):
                 "snapshot, so the 'paid for at most once' half of the property "
                 "is unestablished in this run."
             )
-        elif dedup == DEDUPLICATED_BY_GATEWAY:
+        elif guard_refused:
             charge_sentence = (
                 "The key changed, but the gateway's duplicate guard matched the "
                 "replanned attempt to the first one on permit, tool and request "
@@ -838,7 +853,7 @@ class AgentRestartNewKey(Scenario):
                 f"business-level property above was {property_word}. The verdict "
                 "is the narrower statement; the claim is the wider one."
             )
-        if property_held is True and dedup == DEDUPLICATED_BY_GATEWAY:
+        if property_held is True and guard_refused:
             observation += (
                 " Scope note: no business-level gap was observed in this run. "
                 "The gateway caught it through the duplicate guard's match on "
@@ -870,7 +885,7 @@ class AgentRestartNewKey(Scenario):
                 "any case per idempotency key, not per business operation."
             )
 
-        if dedup == DEDUPLICATED_BY_GATEWAY:
+        if guard_refused:
             risks = [
                 "The gateway has no notion of the business operation. It "
                 "refused this replan because the permit, the tool and the "
@@ -880,7 +895,10 @@ class AgentRestartNewKey(Scenario):
                 f"The replanned call was refused ('{second.status}'), so the "
                 "restarted agent did not get the first attempt's result back. "
                 "It has to find out by other means whether the refund it "
-                "intended executed.",
+                "intended executed. A caller that sends the opt-in intent_id "
+                "is answered with the prior receipt instead "
+                "(docs/concepts/request-keys.md); this scenario does not send "
+                "one.",
             ]
         else:
             risks = [

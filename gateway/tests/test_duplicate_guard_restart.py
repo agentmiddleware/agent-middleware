@@ -69,6 +69,8 @@ async def test_fresh_key_after_lost_response(tmp_path, clean_database, mode):
             assert entry.counters.gateway_sent_attempts == 2
             assert entry.extra["fault_layer_requests_after_restart"] == 1
             assert entry.counters.downstream_executions == (1 if native else 2)
+            assert entry.extra["refused_by_duplicate_guard"] is False
+            assert "duplicate guard matched" not in entry.observation
         else:
             assert entry.verdict is Verdict.PASS
             assert restart["status"] == repeated["outcome"] == "denied"
@@ -84,6 +86,8 @@ async def test_fresh_key_after_lost_response(tmp_path, clean_database, mode):
             assert entry.counters.gateway_sent_attempts == 1
             assert entry.extra["fault_layer_requests_after_restart"] == 0
             assert entry.counters.downstream_executions == 1
+            assert entry.extra["refused_by_duplicate_guard"] is True
+            assert "duplicate guard matched" in entry.observation
 
         if mode is DuplicateGuardMode.AUTO:
             # The default is what T06's documented expectation describes.

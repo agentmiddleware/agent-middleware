@@ -131,8 +131,13 @@ class KYCService:
 
         # Resolve the Stripe key at call time so a rotated STRIPE_SECRET_KEY
         # is picked up without process restart (do not bind stripe.api_key at
-        # import).
+        # import). Stripe treats an empty per-request key as a request to use
+        # leftover global stripe.api_key, so refuse before the SDK call.
         api_key = get_settings().STRIPE_SECRET_KEY
+        if not api_key:
+            raise KYCVerificationError(
+                "Failed to create verification session: Stripe is not configured"
+            )
         try:
             verification_session = stripe.identity.VerificationSession.create(
                 type=self.VERIFICATION_TYPE,

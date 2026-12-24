@@ -5,6 +5,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from app.core.config import get_settings
 from app.main import app
 from app.services.receipts import get_receipt_service
 from tests.test_trust_helpers import (
@@ -12,6 +13,12 @@ from tests.test_trust_helpers import (
     create_tool_permit,
     provision_agent_wallet,
 )
+
+
+@pytest.fixture(autouse=True)
+def _configured_stripe_secret(monkeypatch):
+    """KYC session creation refuses when STRIPE_SECRET_KEY is empty."""
+    monkeypatch.setattr(get_settings(), "STRIPE_SECRET_KEY", "configured-in-tests")
 
 
 @pytest.fixture

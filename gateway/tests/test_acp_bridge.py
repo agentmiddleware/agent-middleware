@@ -52,6 +52,16 @@ async def client():
         yield c
 
 
+@pytest.fixture(autouse=True)
+def _configured_stripe_secret(monkeypatch):
+    """Mark Stripe as configured for tests that call the real charge/cancel helpers.
+
+    Those helpers refuse when STRIPE_SECRET_KEY is empty so an empty
+    per-request key cannot fall back to leftover global ``stripe.api_key``.
+    """
+    monkeypatch.setattr(get_settings(), "STRIPE_SECRET_KEY", "configured-in-tests")
+
+
 @pytest.fixture
 def spt_stub(monkeypatch):
     """Stub the outbound SPT charge; records every call it receives."""

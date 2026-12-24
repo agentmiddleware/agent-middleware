@@ -1,0 +1,16 @@
+{
+  "agent": "cursor",
+  "correction": "Refuse empty STRIPE_SECRET_KEY before KYC, charge, cancel, and replay Stripe calls",
+  "date": "2026-12-24",
+  "id": "manual-2026-12-24-0f41323d",
+  "path": "gateway/app/services/stripe_integration.py",
+  "pattern": "idempotency-or-replay",
+  "pr": 648,
+  "repo": "agentmiddleware/agent-middleware",
+  "resolved": false,
+  "reviewer": "cursor-bugbot",
+  "severity": "blocking",
+  "source": "manual",
+  "url": "https://github.com/agentmiddleware/agent-middleware/pull/648",
+  "wrong": "Passed an empty per-request Stripe api_key, which Stripe treats as a request to use leftover global stripe.api_key"
+}

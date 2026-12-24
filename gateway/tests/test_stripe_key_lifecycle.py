@@ -11,17 +11,19 @@ import os
 import subprocess
 import sys
 import uuid
-from decimal import Decimal
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+import stripe
 
 from app.core.config import get_settings
-from app.db.database import get_session_factory
-from app.db.models import WalletModel
-from app.services.kyc_service import KYCService
-from app.services.stripe_integration import StripeIntegration
+from app.services.agent_money import get_agent_money
+from app.services.kyc_service import KYCService, KYCVerificationError
+from app.services.stripe_integration import (
+    PaymentsNotConfiguredError,
+    StripeIntegration,
+)
 
 pytestmark = pytest.mark.anyio
 
@@ -74,20 +76,12 @@ async def test_rotated_stripe_secret_key_is_passed_to_kyc_and_payments(
     second_key = "sk_test_lifecycle_key_v2"
     monkeypatch.setattr(settings, "STRIPE_SECRET_KEY", first_key)
 
-    wallet_id = f"spn-lifecycle-{uuid.uuid4().hex[:12]}"
-    async with get_session_factory()() as session:
-        async with session.begin():
-            session.add(
-                WalletModel(
-                    wallet_id=wallet_id,
-                    wallet_type="sponsor",
-                    owner_name="Stripe key lifecycle",
-                    email=f"{wallet_id}@example.com",
-                    balance=Decimal("100"),
-                    status="pending_kyc",
-                    kyc_status="pending",
-                )
-            )
+    sponsor = await get_agent_money().create_sponsor_wallet(
+        sponsor_name="Stripe key lifecycle",
+        email=f"stripe-key-lifecycle-{uuid.uuid4().hex[:12]}@test.com",
+        require_kyc=True,
+    )
+    wallet_id = sponsor.wallet_id
 
     def _fake_session(_type=None, **_kwargs):
         fake = MagicMock()
@@ -136,3 +130,58 @@ async def test_rotated_stripe_secret_key_is_passed_to_kyc_and_payments(
             idempotency_key="lifecycle-charge-2",
         )
         assert mock_pi_create.call_args.kwargs["api_key"] == second_key
+
+
+async def test_empty_stripe_secret_does_not_fall_back_to_global_api_key(
+    clean_database, monkeypatch
+) -> None:
+    """An empty configured key must not reuse leftover process-global stripe.api_key."""
+    leftover = "sk_test_leftover_from_health_probe"
+    previous = stripe.api_key
+    stripe.api_key = leftover
+    monkeypatch.setattr(get_settings(), "STRIPE_SECRET_KEY", "")
+    try:
+        sponsor = await get_agent_money().create_sponsor_wallet(
+            sponsor_name="Stripe key lifecycle empty",
+            email=f"stripe-key-lifecycle-empty-{uuid.uuid4().hex[:12]}@test.com",
+            require_kyc=True,
+        )
+
+        with patch(
+            "app.services.kyc_service.stripe.identity.VerificationSession.create"
+        ) as mock_kyc_create:
+            with pytest.raises(KYCVerificationError, match="Stripe is not configured"):
+                await KYCService().create_verification_session(
+                    sponsor.wallet_id, "https://example.test/return"
+                )
+            mock_kyc_create.assert_not_called()
+
+        with patch(
+            "app.services.stripe_integration.stripe.PaymentIntent.create"
+        ) as mock_pi_create:
+            with pytest.raises(PaymentsNotConfiguredError):
+                await StripeIntegration().charge_shared_payment_token(
+                    spt_token="tok_lifecycle_empty",
+                    amount_minor=50,
+                    currency="usd",
+                    idempotency_key="lifecycle-charge-empty",
+                )
+            mock_pi_create.assert_not_called()
+
+        with patch(
+            "app.services.stripe_integration.stripe.PaymentIntent.cancel"
+        ) as mock_pi_cancel:
+            with pytest.raises(PaymentsNotConfiguredError):
+                await StripeIntegration().cancel_payment_intent("pi_lifecycle_empty")
+            mock_pi_cancel.assert_not_called()
+
+        with patch(
+            "app.services.stripe_integration.stripe.PaymentIntent.retrieve"
+        ) as mock_pi_retrieve:
+            with pytest.raises(PaymentsNotConfiguredError):
+                await StripeIntegration()._rehydrate_top_up_replay(
+                    {"payment_intent_id": "pi_lifecycle_replay"}
+                )
+            mock_pi_retrieve.assert_not_called()
+    finally:
+        stripe.api_key = previous

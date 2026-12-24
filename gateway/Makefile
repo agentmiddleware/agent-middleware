@@ -105,7 +105,7 @@ failure-lab:
 	uv run --with-requirements requirements.txt python scripts/failure_lab.py $(FAILURE_LAB_ARGS)
 
 failure-lab-check:
-	uv run --with-requirements requirements.txt python scripts/failure_lab.py --json
+	@uv run --with-requirements requirements.txt python scripts/failure_lab.py --json
 
 demo-trust-plane:
 	uv run --with-requirements requirements.txt python scripts/demo_trust_plane.py

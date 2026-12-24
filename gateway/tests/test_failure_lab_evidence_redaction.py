@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from failure_lab.effect_ledger import EffectLedger
 from failure_lab.evidence import build_evidence_bundle, verify_bundle_integrity
 
 
@@ -57,7 +58,31 @@ ALL_SECRETS = (
 )
 
 
+def _ledger_effect(tmp_path: Path, detail: str) -> dict:
+    """Record one effect through the product ledger, then attach test detail.
+
+    The ledger mints ``effect_id``. ``detail`` is a test-supplied string used
+    to plant a credential in the downstream-effects write path.
+    """
+    ledger = EffectLedger(tmp_path / "effects.db")
+    outcome = ledger.execute(
+        operation_id="op-sel-831",
+        request_id="req-sel-831",
+        idempotency_key="idem-sel-831",
+        amount=1,
+        currency="USD",
+        customer_id="cust-sel-831",
+        payment_id="pay-sel-831",
+        configuration="C_gateway_with_native_idempotency",
+    )
+    assert outcome.record is not None
+    row = ledger.effects()[0].as_dict()
+    row["detail"] = detail
+    return row
+
+
 def _result_document(
+    tmp_path: Path,
     *,
     observation: str,
     event_detail: str,
@@ -92,10 +117,7 @@ def _result_document(
                 "counters": {},
                 "attempts": [],
                 "downstream_effects": [
-                    {
-                        "effect_id": "fx-1",
-                        "detail": f"tool saw Authorization: {BEARER_TOKEN}",
-                    }
+                    _ledger_effect(tmp_path, f"tool saw Authorization: {BEARER_TOKEN}")
                 ],
                 "crossings": [],
                 "gateway": {
@@ -143,6 +165,7 @@ def test_no_evidence_bundle_file_contains_an_unredacted_secret(
     """Plant secrets in every write_bytes input channel; none may survive."""
     target = tmp_path / "bundle"
     document = _result_document(
+        tmp_path,
         observation=f"invoke used {RESULT_SECRET} as the agent credential",
         event_detail=f"Authorization: {BEARER_TOKEN}",
         test_id=TEST_ID_SECRET,
@@ -280,6 +303,7 @@ def test_string_seed_is_redacted_and_integer_seed_is_kept(
     ``environment["seed"]`` raw (AMW FAIL on 2a60edf1).
     """
     document = _result_document(
+        tmp_path,
         observation="seed redaction probe",
         event_detail="no credential in event",
     )
@@ -337,3 +361,58 @@ def test_string_seed_is_redacted_and_integer_seed_is_kept(
     assert int_environment["random_seed"] == PUBLIC_INTEGER_SEED
     assert int_environment["run"]["seed"] == PUBLIC_INTEGER_SEED
     assert verify_bundle_integrity(int_result.directory).ok
+
+
+def test_redacted_receipt_filename_suffix_is_rechecked_until_unused(
+    tmp_path: Path,
+) -> None:
+    """A one-shot suffix can reuse a name a later id already claimed.
+
+    Order: a literal ``redacted_credential-0002``, then two credential-shaped
+    ids that both redact to the same marker. The third receipt must not
+    overwrite the first; each payload stays on its own path.
+    """
+    first_id = "redacted_credential-0002"
+    second_id = "amw_aaaaaaaaaaaa"
+    third_id = "amw_bbbbbbbbbbbb"
+    markers = {
+        first_id: "payload-first",
+        second_id: "payload-second",
+        third_id: "payload-third",
+    }
+    document = _result_document(
+        tmp_path,
+        observation="receipt filename collision probe",
+        event_detail="no credential in event",
+    )
+    result = build_evidence_bundle(
+        tmp_path / "bundle",
+        [document],
+        receipts={
+            receipt_id: {"receipt_id": receipt_id, "marker": marker}
+            for receipt_id, marker in markers.items()
+        },
+        secret_values=(),
+        include_environment_secrets=False,
+        overwrite=True,
+    )
+
+    written = _bundle_bytes(result.directory)
+    manifest = json.loads(written["manifest.json"])
+    receipt_rows = manifest["receipts"]
+    paths = [row["path"] for row in receipt_rows]
+    assert len(paths) == 3
+    assert len(set(paths)) == 3
+    for relative in paths:
+        assert relative in written
+        payload = json.loads(written[relative])
+        assert payload["marker"] in markers.values()
+    recovered = {json.loads(written[path])["marker"] for path in paths}
+    assert recovered == set(markers.values())
+    assert second_id not in json.dumps(manifest)
+    assert third_id not in json.dumps(manifest)
+    assert all(
+        second_id not in relative and third_id not in relative for relative in written
+    )
+    integrity = verify_bundle_integrity(result.directory)
+    assert integrity.ok, integrity.problems

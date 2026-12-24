@@ -1030,7 +1030,14 @@ def build_evidence_bundle(
             if filename in used_filenames:
                 # Two receipt ids that differ only in characters the filename
                 # rules strip would otherwise silently overwrite each other.
-                filename = f"{filename[:-5]}-{index:04d}.json"
+                # Keep trying suffixes until the name is unused: a one-shot
+                # suffix can itself collide with an id already written
+                # (SEL-831).
+                stem = filename[:-5]
+                suffix = index
+                while filename in used_filenames:
+                    filename = f"{stem}-{suffix:04d}.json"
+                    suffix += 1
             used_filenames.add(filename)
             exported = isinstance(bundle, Mapping)
             if exported:

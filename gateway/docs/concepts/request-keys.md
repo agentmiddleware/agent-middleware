@@ -24,6 +24,27 @@ unchanged. Local tools refuse a supplied `intent_id` with
 binding. This does not replace the request key, and it does not fingerprint
 every identical tool and arguments pair by default.
 
+### When your own key travels in the arguments
+
+The upstream duplicate guard (`MCP_UPSTREAM_DUPLICATE_GUARD=auto` by default)
+refuses a new request key only when the permit, the tool and the request hash
+match an earlier attempt, and the request hash covers every argument. If your
+client also sends its own idempotency key to the downstream inside the tool
+arguments, as a payment API's key often is, and mints a new one after a
+restart, the retry is a different request. The guard does not match it, and
+the gateway dispatches and charges again.
+
+Send an `intent_id` derived from the business operation, such as the invoice or
+order ID, never from the attempt, and keep it across restarts. The retry then
+carries the same `intent_id` with a different request and is refused with
+`intent_id_reused` before dispatch, with no second debit. Better still, derive
+the argument key from the business operation as well: the retry is then the
+same request, and the gateway returns the prior receipt instead of a refusal.
+The binding is per wallet and permit, so a retry under a new permit is not
+covered. `tests/test_caller_intent_id.py` measures both outcomes
+(`test_restart_with_new_argument_key_dispatches_again_without_intent` and
+`test_restart_with_new_argument_key_is_refused_under_same_intent`).
+
 Use a stable key when a response may be lost. A request key does not prove that
 a remote tool ran exactly once. If delivery is uncertain, reconcile the remote
 action before deciding what to do next.

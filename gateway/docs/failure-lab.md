@@ -230,9 +230,13 @@ Read across the lost-response rows:
 - **Agent restart with a new key:** an agent that restarts, loses its key
   store, and mints a new key for the same invoice pays twice natively. The
   gateway refuses the second payout as a duplicate (`duplicate_request_new_key`):
-  one dispatch, one debit. This covers a duplicate the gateway can recognize; it
-  does not recover an identity the caller lost in general. A passing run prints
-  this under "Remaining limitations".
+  one dispatch, one debit. The refusal needs the retry to carry the same permit,
+  tool and arguments; a client that also sends a new key of its own inside the
+  arguments is not refused, unless it sends an `intent_id` derived from the
+  invoice ([request keys](concepts/request-keys.md#when-your-own-key-travels-in-the-arguments)).
+  This covers a duplicate the gateway can recognize; it does not recover an
+  identity the caller lost in general. A passing run prints this under
+  "Remaining limitations".
 - **Added latency** in this run was about 90 ms per call at the median
   (in-process, no sockets, throwaway SQLite). That bounds the gateway's own
   compute and durable-write overhead; it is not a network measurement.

@@ -401,7 +401,9 @@ one debit, and the scenario passes in configurations C and D.
 
 The gap is narrower, not gone. The gateway has no notion of the business
 operation. A restarted agent that comes back under a new permit, or with any
-argument changed (for example a new key of its own carried in the arguments),
+argument changed (for example a new key of its own carried in the arguments;
+see
+[request keys](concepts/request-keys.md#when-your-own-key-travels-in-the-arguments)),
 is a new operation to it; T17 and T18 measure both. So is a retry outside the
 guard window, on a permit that allows identical repeats, for a tool the
 registry declares read-only, under a per-tool override set to `log`, or with
@@ -467,9 +469,10 @@ The mitigations differ by scenario:
   request hash differs (a new permit in T17, a new argument in T18), so it is
   refused with `idempotency_key_reused` instead of dispatched.
 - **`intent_id` (#567)** is bound per wallet and permit
-  ([request keys](concepts/request-keys.md)), so it does not reach T17's
-  replan. In T18 it helps only if the agent keeps a stable `intent_id`: the
-  regenerated request is then refused with `intent_id_reused`.
+  ([request keys](concepts/request-keys.md#when-your-own-key-travels-in-the-arguments)),
+  so it does not reach T17's replan. In T18 it helps only if the agent keeps a
+  stable `intent_id`: the regenerated request is then refused with
+  `intent_id_reused` (`tests/test_caller_intent_id.py`).
 - **The [signed intent pilot](intent-pilot.md)** is the documented mechanism
   for identity across permits.
 

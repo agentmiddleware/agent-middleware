@@ -20,9 +20,10 @@ One consequential operation, modelled two ways:
   v1 scopes idempotency to the request key the caller sends and removes keys
   after at least 24 hours (https://docs.stripe.com/api/idempotent_requests).
 
-The ``request_key`` native scope models that documented behaviour instead:
-the forwarded request key is the native key, and a request without one is
-not deduplicated. A per-payment captured amount models the processor's
+The ``request_key`` native scope models the documented key scope instead
+(not key removal, which no scenario here waits long enough to reach): the
+forwarded request key is the native key, and a request without one is not
+deduplicated. A per-payment captured amount models the processor's
 balance invariant: a refund can return at most the unrefunded part of the
 charge (https://docs.stripe.com/api/refunds/create). Both are opt-in, off by
 default, and used only by the scenarios that say so (T19).
@@ -475,7 +476,9 @@ def build_downstream_app(
                 "status": "ok",
                 "tool": REFUND_TOOL_NAME,
                 "native_idempotency": service.native_idempotency,
-                "native_scope": service.native_scope,
+                "native_scope": (
+                    service.native_scope if service.native_idempotency else None
+                ),
                 "execution_count": await asyncio.to_thread(
                     service.ledger.execution_count
                 ),

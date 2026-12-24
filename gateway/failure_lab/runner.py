@@ -78,7 +78,6 @@ from failure_lab.claims import (
 )
 from failure_lab.configurations import (
     ALL_CONFIGURATIONS,
-    CONFIGURATION_LABELS,
     Configuration,
     READBACK_KEY,
 )
@@ -316,7 +315,7 @@ def error_result(
     configurations = [
         ConfigurationResult(
             configuration=configuration.value,
-            label=CONFIGURATION_LABELS[configuration],
+            label=scenario.label_for(configuration),
             verdict=(
                 Verdict.NOT_RUN
                 if configuration in scenario.configurations

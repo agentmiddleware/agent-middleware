@@ -259,7 +259,12 @@ class ScenarioResult:
 
     @property
     def verdict(self) -> Verdict:
-        """The scenario-level verdict: the worst gateway-side verdict."""
+        """The scenario-level verdict: the worst verdict across all configurations.
+
+        A direct baseline's FAIL counts too, so read the configuration rows
+        before attributing a scenario's FAIL to the gateway (T19's comes from
+        the provider-shaped direct baseline).
+        """
         verdicts = [c.verdict for c in self.configurations]
         if Verdict.ERROR in verdicts:
             return Verdict.ERROR
@@ -333,6 +338,10 @@ class Scenario:
     #: Documented expectation per configuration value.
     expected: dict[str, str] = {}
     limitations: tuple[str, ...] = ()
+    #: Column labels that differ from :data:`CONFIGURATION_LABELS` for this
+    #: scenario only; see :meth:`label_for`. Presentation, not definition: a
+    #: subclass that sets it changes its own source, which is hashed anyway.
+    configuration_labels: dict[Configuration, str] = {}
     #: Configurations the scenario does not exercise get this verdict.
     inapplicable_reason: str = (
         "no gateway component to exercise in a direct integration"
@@ -372,6 +381,17 @@ class Scenario:
             "options": _jsonable(self.options),
             "source_sha256": hashlib.sha256(source.encode("utf-8")).hexdigest(),
         }
+
+    def label_for(self, configuration: Configuration) -> str:
+        """The column label for ``configuration`` in this scenario's results.
+
+        A scenario that reshapes a configuration (T19's provider-shaped native
+        downstream) names it in ``configuration_labels``, so its report never
+        prints another scenario's label over its own measurements.
+        """
+        return self.configuration_labels.get(
+            configuration, CONFIGURATION_LABELS[configuration]
+        )
 
     def definition_hash(self) -> str:
         canonical = json.dumps(self.definition(), sort_keys=True, separators=(",", ":"))
@@ -416,7 +436,7 @@ class Scenario:
             except Exception as exc:  # noqa: BLE001 - a harness error is itself a result
                 result = ConfigurationResult(
                     configuration=configuration.value,
-                    label=CONFIGURATION_LABELS[configuration],
+                    label=self.label_for(configuration),
                     verdict=Verdict.ERROR,
                     expectation=self.expected.get(configuration.value, ""),
                     observation=f"harness error: {type(exc).__name__}: {exc}",
@@ -456,7 +476,7 @@ class Scenario:
     ) -> ConfigurationResult:
         return ConfigurationResult(
             configuration=configuration.value,
-            label=CONFIGURATION_LABELS[configuration],
+            label=self.label_for(configuration),
             verdict=Verdict.NOT_APPLICABLE,
             expectation=self.expected.get(configuration.value, ""),
             observation=reason,
@@ -554,7 +574,7 @@ class Scenario:
     ) -> ConfigurationResult:
         return ConfigurationResult(
             configuration=target.configuration.value,
-            label=CONFIGURATION_LABELS[target.configuration],
+            label=self.label_for(target.configuration),
             verdict=verdict,
             expectation=self.expected.get(target.configuration.value, ""),
             observation=observation,

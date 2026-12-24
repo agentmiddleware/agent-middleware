@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
-from failure_lab.configurations import Configuration
+from failure_lab.configurations import CONFIGURATION_LABELS, Configuration
 from failure_lab.scenarios.base import ConfigurationResult, ScenarioResult, Verdict
 
 #: How many downstream executions one business operation is supposed to cause.
@@ -247,7 +247,13 @@ def _differences(
             "uncertain state rather than an unexplained timeout"
         )
 
-    if governed.downstream_requests < native.downstream_requests:
+    # Load shielding is a difference other than duplicate prevention only when
+    # the baseline reached the same effect count. When it executed more (T19),
+    # the absorbed request is the prevented duplicate the Conclusion counts.
+    if (
+        governed.downstream_requests < native.downstream_requests
+        and native.downstream_effects == governed.downstream_effects
+    ):
         absorbed = native.downstream_requests - governed.downstream_requests
         added.append(
             f"{absorbed} request(s) were absorbed before reaching the tool at "
@@ -473,11 +479,16 @@ def _conclude(
             disadvantages,
         )
 
-    against = (
-        "the correct native baseline"
-        if prevented_vs_native
-        else "your existing integration"
-    )
+    # A scenario that reshapes the native baseline relabels its column (T19's
+    # is provider-shaped, not the best case), so name the column it measured.
+    if prevented_vs_native and native is not None:
+        against = (
+            "the correct native baseline"
+            if native.label == CONFIGURATION_LABELS[Configuration.DIRECT_NATIVE]
+            else f'the "{native.label}" column'
+        )
+    else:
+        against = "your existing integration"
     count = prevented_vs_native or prevented_vs_existing
     return Conclusion(
         ConclusionKind.GATEWAY_PREVENTED_DUPLICATES,

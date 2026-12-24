@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import pytest
 
-from failure_lab.configurations import ALL_CONFIGURATIONS, LabEnvironment
+from failure_lab.configurations import ALL_CONFIGURATIONS, Configuration, LabEnvironment
 from failure_lab.scenarios import (
     FAST_SCENARIO_IDS,
     SCENARIO_CLASSES,
@@ -226,6 +226,16 @@ def test_the_expected_map_records_the_gateway_beating_a_provider_shaped_baseline
     }
     assert scenario.tier == "fast"
     assert type(scenario).__mro__[1] is type(get_scenario("T17")).__mro__[1]
+    # Its reshaped columns are not labelled as the best case.
+    for configuration in (Configuration.DIRECT_NATIVE, Configuration.GATEWAY_NATIVE):
+        label = scenario.label_for(configuration)
+        assert label.startswith("Provider-shaped"), label
+        assert "operation_id" not in label
+    assert (
+        get_scenario("T06")
+        .label_for(Configuration.DIRECT_NATIVE)
+        .startswith("Correct native baseline")
+    )
 
 
 @pytest.mark.anyio

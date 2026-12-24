@@ -97,7 +97,8 @@ scenario the report says so.
 B is also stronger than what payment processors document. Stripe's API v1
 scopes idempotency to the request key the caller sends and removes keys after
 at least 24 hours ([idempotent requests](https://docs.stripe.com/api/idempotent_requests)).
-T19 reshapes the downstream that way and reruns T06's restart; see
+T19 reshapes the downstream to scope idempotency to the request key (it does
+not model key removal) and reruns T06's restart; see
 [T19 and a provider-shaped downstream](#t19-and-a-provider-shaped-downstream).
 Every other scenario keeps the best case.
 
@@ -502,22 +503,26 @@ and a refund can return at most the unrefunded part of the charge
 ([create a refund](https://docs.stripe.com/api/refunds/create)).
 
 T19 keeps T06's restart exactly (a new key, the same permit, the same
-arguments) and reshapes the downstream in every configuration: the native key
-is the forwarded request key, and the payment is captured for 10000 with a
-partial refund of 5000, so the balance invariant allows the duplicate, as a
-processor would.
+arguments) and reshapes the downstream. Where the tool dedupes (B and C), the
+native key is the forwarded request key. In all four configurations the
+payment is captured for 10000 and the refund is a partial 5000, so the
+balance invariant allows the duplicate, as a processor would. The report
+labels B and C as provider-shaped, so they are not read as the best case.
 
 | | A (direct, naive) | B (direct, provider-shaped) | C (gateway, provider-shaped) | D (gateway, naive) |
 |---|---|---|---|---|
 | T19 | OBSERVED: 2 executions | FAIL: 2 executions | PASS: 1 execution, 1 debit | PASS: 1 execution, 1 debit |
 
-The gateway forwards the caller's key to the downstream unchanged, so a
-provider-shaped tool sees the restart's new key as a new request and executes
-it again. Behind the gateway, the duplicate guard refuses the replan before
-dispatch (`duplicate_request_new_key`), because the permit and the request
-hash match the first attempt. The report concludes
+On the direct path the provider-shaped tool sees the restart's new key as a
+new request and executes it again (B). Behind the gateway the replan never
+reaches the tool: the duplicate guard refuses it before dispatch
+(`duplicate_request_new_key`), because the permit and the request hash match
+the first attempt. On the permit path this test uses, the gateway forwards the
+caller's key to the downstream unchanged, so without the guard's match the
+tool would see the new key just as B does. The report concludes
 `gateway_prevented_duplicates`: here the gateway stops a duplicate that the
-documented provider behaviour does not.
+documented provider behaviour does not. T19's scenario-level verdict reads
+FAIL because of B; both gateway configurations pass.
 
 That result rests on the guard's match, so it holds only where T06's does: a
 restart under a new permit (T17) or with a regenerated argument (T18) is not

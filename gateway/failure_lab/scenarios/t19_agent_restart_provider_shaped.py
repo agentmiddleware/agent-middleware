@@ -55,6 +55,15 @@ class AgentRestartProviderShaped(AgentRestartNewIdentity):
     )
     restart_change = KEY_ONLY
     native_description = "request-key idempotency"
+    configuration_labels = {
+        Configuration.DIRECT_NATIVE: (
+            "Provider-shaped native baseline (direct, downstream honors the "
+            "request key)"
+        ),
+        Configuration.GATEWAY_NATIVE: (
+            "Provider-shaped native controls + Agent Middleware"
+        ),
+    }
     # Declared here as well as on the shared procedure: the E2B runner reads
     # each scenario file's own tier line (scripts/e2b/run_failure_tests).
     tier = "fast"
@@ -65,6 +74,9 @@ class AgentRestartProviderShaped(AgentRestartNewIdentity):
         Configuration.GATEWAY_NAIVE.value: Verdict.PASS.value,
     }
     limitations = (
+        "The expected FAIL is the provider-shaped direct baseline's (B). Both "
+        "gateway configurations hold the property, so a scenario-level FAIL "
+        "for T19 is not a gateway result.",
         "Models the behaviour Stripe documents for API v1: idempotency scoped "
         "to the request key, and a refund capped at the unrefunded amount. Key "
         "retention never applies, because the replan arrives within seconds; "

@@ -39,6 +39,8 @@ async function evaluate({
   commitCount = commits.length,
   body = '',
   labels = [],
+  baseSha = 'e'.repeat(40),
+  compareCommits,
   createCommitStatus,
   allowWarnings = false,
   allowErrors = false,
@@ -49,7 +51,7 @@ async function evaluate({
   const calls = [];
   const warnings = [];
   const errors = [];
-  const pr = { number: 1, head: { ref: branch, sha: HEAD }, body, labels, commits: commitCount };
+  const pr = { number: 1, head: { ref: branch, sha: HEAD }, base: { ref: 'main', sha: baseSha }, body, labels, commits: commitCount };
   const context = {
     repo: { owner: 'example', repo: 'example' },
     payload: { pull_request: pr },
@@ -61,6 +63,7 @@ async function evaluate({
       repos: {
         createCommitStatus: createCommitStatus
           ?? (async (status) => { statuses.push(status); }),
+        compareCommits,
       },
       pulls: {
         get: async () => ({ data: pr }),
@@ -688,4 +691,128 @@ test('pull_request edited, labeled, and unlabeled re-run the gate', () => {
   for (const required of ['edited', 'labeled', 'unlabeled']) {
     assert.ok(parsed.includes(required), `pull_request types must include ${required}`);
   }
+});
+
+// --- Diff-fingerprint marker survival (base-only updates) ---
+
+const OLD_HEAD = '1'.repeat(40);
+const BASE_TIP = 'b'.repeat(40);
+const MERGE_BASE = 'a'.repeat(40);
+const PR_FILES = [
+  { filename: 'src/a.js', patch: '@@ -1 +1 @@\n-old\n+new' },
+  { filename: 'src/b.js', patch: '@@ -1 +1 @@\n-x\n+y' },
+];
+
+// Fake compareCommits graph for a PR whose marker was recorded at OLD_HEAD.
+// OLD_HEAD is an ancestor of HEAD exactly when oldStatus is 'ahead'.
+function compareMock({ oldFiles = PR_FILES, headFiles = PR_FILES, oldStatus = 'ahead', failOn = null } = {}) {
+  return async ({ base, head }) => {
+    const key = `${base}...${head}`;
+    if (key === failOn) {
+      throw new Error('compare API down');
+    }
+    if (base === OLD_HEAD && head === HEAD) return { data: { status: oldStatus, files: [] } };
+    if (base === BASE_TIP && (head === OLD_HEAD || head === HEAD)) {
+      return { data: { status: 'diverged', merge_base_commit: { sha: MERGE_BASE }, files: [] } };
+    }
+    if (base === MERGE_BASE && head === OLD_HEAD) return { data: { status: 'ahead', files: oldFiles } };
+    if (base === MERGE_BASE && head === HEAD) return { data: { status: 'ahead', files: headFiles } };
+    throw new Error(`unexpected compare ${key}`);
+  };
+}
+
+const survival = (overrides = {}) => ({
+  baseSha: BASE_TIP,
+  compareCommits: compareMock(),
+  ...overrides,
+});
+
+test('a PASS survives a base-only merge commit when the PR diff is unchanged', async () => {
+  expectVerdict(await evaluate(survival({
+    reviews: [review('deepseek', { body: `REVIEW: PASS deepseek ${OLD_HEAD}` })],
+  })));
+});
+
+test('a BLOCKED marker also survives a base-only update', async () => {
+  expectVerdict(await evaluate(survival({
+    reviews: [review('deepseek', { body: `REVIEW: BLOCKED deepseek ${OLD_HEAD}` })],
+  })), blockedBy('deepseek'));
+});
+
+test('a later current-head PASS supersedes a surviving earlier BLOCKED from the same engine', async () => {
+  expectVerdict(await evaluate(survival({
+    reviews: [
+      review('deepseek', {
+        id: 1,
+        submitted_at: '2026-11-18T12:00:00Z',
+        body: `REVIEW: BLOCKED deepseek ${OLD_HEAD}`,
+      }),
+      review('deepseek', {
+        id: 2,
+        submitted_at: '2026-11-18T13:00:00Z',
+      }),
+    ],
+  })));
+});
+
+test('a PASS does not survive an added commit that changes the PR diff', async () => {
+  expectVerdict(await evaluate(survival({
+    compareCommits: compareMock({
+      headFiles: [...PR_FILES, { filename: 'src/c.js', patch: '@@ -0,0 +1 @@\n+z' }],
+    }),
+    reviews: [review('deepseek', { body: `REVIEW: PASS deepseek ${OLD_HEAD}` })],
+  })), NO_PASS);
+});
+
+// GitHub omits `patch` for binary files and very large diffs. The fingerprint
+// must still change when the blob SHA changes, or an old PASS would stick.
+test('a PASS does not survive a no-patch file whose content SHA changed', async () => {
+  expectVerdict(await evaluate(survival({
+    compareCommits: compareMock({
+      oldFiles: [
+        ...PR_FILES,
+        {
+          filename: 'assets/logo.png',
+          status: 'modified',
+          sha: 'c'.repeat(40),
+        },
+      ],
+      headFiles: [
+        ...PR_FILES,
+        {
+          filename: 'assets/logo.png',
+          status: 'modified',
+          sha: 'd'.repeat(40),
+        },
+      ],
+    }),
+    reviews: [review('deepseek', { body: `REVIEW: PASS deepseek ${OLD_HEAD}` })],
+  })), NO_PASS);
+});
+
+test('a PASS does not survive an amended commit (marker SHA is not an ancestor)', async () => {
+  expectVerdict(await evaluate(survival({
+    compareCommits: compareMock({ oldStatus: 'diverged' }),
+    reviews: [review('deepseek', { body: `REVIEW: PASS deepseek ${OLD_HEAD}` })],
+  })), NO_PASS);
+});
+
+test('a PASS does not survive a diff-changing rebase (marker SHA is not an ancestor)', async () => {
+  expectVerdict(await evaluate(survival({
+    compareCommits: compareMock({ oldStatus: 'behind' }),
+    reviews: [review('deepseek', { body: `REVIEW: PASS deepseek ${OLD_HEAD}` })],
+  })), NO_PASS);
+});
+
+test('a PASS at an earlier SHA still cannot come from the author engine', async () => {
+  expectVerdict(await evaluate(survival({
+    reviews: [review('cursor', { body: `REVIEW: PASS cursor ${OLD_HEAD}` })],
+  })), NO_PASS);
+});
+
+test('marker survival fails closed when the compare API errors', async () => {
+  expectVerdict(await evaluate(survival({
+    compareCommits: compareMock({ failOn: `${OLD_HEAD}...${HEAD}` }),
+    reviews: [review('deepseek', { body: `REVIEW: PASS deepseek ${OLD_HEAD}` })],
+  })), NO_PASS);
 });

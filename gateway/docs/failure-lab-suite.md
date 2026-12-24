@@ -405,7 +405,8 @@ repeats, for a tool the registry declares read-only, under a per-tool override
 set to `log`, or with the guard set to `log` or `off` for a tool that honors
 idempotency keys; with the guard in `log`, T06 fails as it did before
 (`tests/test_duplicate_guard_restart.py`). `python -m failure_lab run` pins
-the guard to `auto` with no overrides, so its T06 result is the default's.
+the guard to `auto` with no overrides and the default 24-hour window, so its
+T06 result is the default's.
 The refused agent also gets a denial, not the first attempt's result, and has
 to find out by other means whether the refund executed.
 

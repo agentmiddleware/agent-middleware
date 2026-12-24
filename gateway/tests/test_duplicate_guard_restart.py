@@ -106,8 +106,12 @@ def test_auto_is_the_configured_default():
 
 
 def test_a_suite_run_pins_the_default_guard(tmp_path):
-    """An ambient guard setting must not flip T06 in ``python -m failure_lab run``."""
-    env = {**os.environ, "MCP_UPSTREAM_DUPLICATE_GUARD": "log"}
+    """Ambient guard settings must not flip T06 in ``python -m failure_lab run``."""
+    env = {
+        **os.environ,
+        "MCP_UPSTREAM_DUPLICATE_GUARD": "log",
+        "MCP_UPSTREAM_DUPLICATE_WINDOW_SECONDS": "1",
+    }
     done = subprocess.run(
         [
             sys.executable,

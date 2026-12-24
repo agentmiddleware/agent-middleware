@@ -34,8 +34,9 @@ List mode needs no sandbox credentials. Payloads read regular files and director
 
 `VERDICT` shows whether the scenario's claim held. `MATCHED EXPECTATION`
 compares that observation with the documented behavior. `RUNNER` can show
-`PASS` when the verdict is `FAIL`. Two scenarios deliberately check claims
-that go beyond the gateway's guarantees.
+`PASS` when the verdict is `FAIL`. T04 deliberately checks a claim that goes
+beyond the gateway's guarantees, and T06 did until the duplicate guard became
+the default.
 
 - **T04, crash before dispatch.** If the gateway crashes just after recording
   the key, nothing has been reserved, charged or sent. Recovery can release the
@@ -49,8 +50,8 @@ that go beyond the gateway's guarantees.
   treats a fresh key as a new operation and can charge twice. Keep the original
   key when retrying the same business operation.
 
-An unexpected result, a
-missing report or a failed command fails the runner and makes it exit nonzero.
+An unexpected result, a missing report or a failed command fails the runner
+and makes it exit nonzero.
 When a scenario process exits nonzero with empty stdout (common after exit
 137 / SIGKILL), the summary reports that exit status, with an out-of-memory
 hint for 137, instead of only "no scenario report". On exit 137 the E2B path

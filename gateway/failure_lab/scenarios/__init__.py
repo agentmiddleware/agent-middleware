@@ -63,11 +63,11 @@ SCENARIOS_BY_ID: dict[str, type[Scenario]] = {
     scenario.test_id: scenario for scenario in SCENARIO_CLASSES
 }
 
-#: Scenarios cheap enough to run on every pull request.
+#: Scenarios cheap enough to run on every pull request (CI's fast-tier step).
 FAST_SCENARIO_IDS = tuple(
     scenario.test_id for scenario in SCENARIO_CLASSES if scenario.tier == "fast"
 )
-#: Scenarios reserved for main, nightly and release candidates.
+#: Scenarios reserved for pushes to main (CI's slow-tier step).
 SLOW_SCENARIO_IDS = tuple(
     scenario.test_id for scenario in SCENARIO_CLASSES if scenario.tier == "slow"
 )

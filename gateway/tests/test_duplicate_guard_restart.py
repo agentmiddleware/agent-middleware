@@ -4,7 +4,11 @@
 expectation records; ``log`` shows the gap the guard closes.
 """
 
+import os
+import subprocess
+import sys
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 
@@ -99,3 +103,30 @@ def test_auto_is_the_configured_default():
     """T06's expectation describes ``auto``; it only holds while that is the default."""
     field = type(get_settings()).model_fields["MCP_UPSTREAM_DUPLICATE_GUARD"]
     assert field.default is DuplicateGuardMode.AUTO
+
+
+def test_a_suite_run_pins_the_default_guard(tmp_path):
+    """An ambient guard setting must not flip T06 in ``python -m failure_lab run``."""
+    env = {**os.environ, "MCP_UPSTREAM_DUPLICATE_GUARD": "log"}
+    done = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "failure_lab",
+            "run",
+            "--test",
+            "T06",
+            "--source",
+            "internal_test",
+            "--no-telemetry",
+            "--output",
+            str(tmp_path / "run"),
+        ],
+        cwd=Path(__file__).resolve().parents[1],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    assert done.returncode == 0, done.stdout[-4000:] + done.stderr[-4000:]

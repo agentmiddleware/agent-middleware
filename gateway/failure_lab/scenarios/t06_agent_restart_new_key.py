@@ -146,8 +146,9 @@ class AgentRestartNewKey(Scenario):
         "the restarted agent here keeps its permit and sends the same "
         "arguments. Under a new permit, with any argument changed, outside the "
         "guard window, on a permit that allows identical repeats, for a tool "
-        "the registry declares read_only, or with the guard set to log or off "
-        "(for a tool that honors idempotency keys), the gateway treats the new "
+        "the registry declares read_only, under a per-tool override set to log, "
+        "or with the guard set to log or off (for a tool that honors "
+        "idempotency keys), the gateway treats the new "
         "key as a new operation, and this scenario records the gap as a FAIL. "
         "The opt-in intent_id binding (#567) is not exercised here.",
         "An agent that derives its key from the business operation "

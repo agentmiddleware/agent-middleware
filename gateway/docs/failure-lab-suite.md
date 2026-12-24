@@ -269,10 +269,12 @@ every report and every evidence bundle rather than living only here.
 ## 5. The scenario suite
 
 Fourteen P0 scenarios, plus two effect faults (T15, T16) that exist for the
-[independent read back](failure-lab-readback.md). `fast` runs in CI on every
-pull request that changes `gateway/` (the Python 3.12 gateway job in
-`.github/workflows/ci.yml`); `slow` runs on main, nightly, and release
-candidates.
+[independent read back](failure-lab-readback.md). Both tiers run in the
+Python 3.12 gateway job of `.github/workflows/ci.yml`, and a tier fails that
+job when any observed verdict differs from its expectation. `fast` runs
+whenever the job does: on every push to main, and on pull requests that change
+the gateway (other than documentation alone) or a project it depends on.
+`slow` runs on pushes to main, merge groups and manual runs.
 
 | | Scenario | Tier | What it establishes |
 |---|---|---|---|
@@ -399,9 +401,11 @@ The gap is narrower, not gone. Unless the caller sends the opt-in `intent_id`
 that comes back under a new permit, or with any argument changed (for example
 a new key of its own carried in the arguments), is a new operation to it. So
 is a retry outside the guard window, on a permit that allows identical
-repeats, for a tool the registry declares read-only, or with the guard set to
-`log` or `off` for a tool that honors idempotency keys; with the guard in
-`log`, T06 fails as it did before (`tests/test_duplicate_guard_restart.py`).
+repeats, for a tool the registry declares read-only, under a per-tool override
+set to `log`, or with the guard set to `log` or `off` for a tool that honors
+idempotency keys; with the guard in `log`, T06 fails as it did before
+(`tests/test_duplicate_guard_restart.py`). `python -m failure_lab run` pins
+the guard to `auto` with no overrides, so its T06 result is the default's.
 The refused agent also gets a denial, not the first attempt's result, and has
 to find out by other means whether the refund executed.
 

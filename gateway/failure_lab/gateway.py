@@ -307,6 +307,11 @@ def boot_standalone_environment(
             "ENABLE_STANDARD_MCP_ENDPOINT": "true",
             # Lab scenarios call POST /mcp without a permit id.
             "MCP_AUTO_MINT_SELF_ISSUED_PERMIT": "true",
+            # T06's documented expectation describes the default duplicate
+            # guard. Pin it and clear per-tool overrides, so an ambient
+            # setting or a gateway/.env value cannot flip that verdict.
+            "MCP_UPSTREAM_DUPLICATE_GUARD": "auto",
+            "MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES": "",
             "MCP_UPSTREAM_ENABLED": "false",
             "TRUST_SIGNING_KEY_ID": "failure-lab-ephemeral-ed25519",
             "TRUST_SIGNING_PRIVATE_KEY_B64": seed,

@@ -105,7 +105,7 @@ failure-lab:
 	uv run --with-requirements requirements.txt python scripts/failure_lab.py $(FAILURE_LAB_ARGS)
 
 failure-lab-check:
-	uv run --with-requirements requirements.txt python scripts/failure_lab.py --json
+	@uv run --with-requirements requirements.txt python scripts/failure_lab.py --json
 
 demo-trust-plane:
 	uv run --with-requirements requirements.txt python scripts/demo_trust_plane.py
@@ -195,24 +195,24 @@ adversarial-battery-live:
 
 # Fast tier: cheap enough for every pull request.
 failure-lab-suite:
-	uv run --with-requirements requirements.txt python -m failure_lab run --tier fast --source ci_run
+	uv run --with-requirements requirements.txt --with-editable "../sdk/python[verify]" python -m failure_lab run --tier fast --source ci_run
 
 # Everything, including the concurrency and crash scenarios. Main, nightly, RC.
 failure-lab-all:
-	uv run --with-requirements requirements.txt python -m failure_lab run --source ci_run
+	uv run --with-requirements requirements.txt --with-editable "../sdk/python[verify]" python -m failure_lab run --source ci_run
 
 # Full run that keeps its evidence bundle for inspection or publication.
 failure-lab-evidence:
-	uv run --with-requirements requirements.txt python -m failure_lab run \
+	uv run --with-requirements requirements.txt --with-editable "../sdk/python[verify]" python -m failure_lab run \
 	  --source internal_test --output data/failure-lab --keep --archive
 
 # List the scenario suite with its claims, tiers and documented expectations.
 failure-lab-list:
-	uv run --with-requirements requirements.txt python -m failure_lab list
+	uv run --with-requirements requirements.txt --with-editable "../sdk/python[verify]" python -m failure_lab list
 
 # Seeded property-based state-machine exploration with minimized repros.
 failure-lab-explore:
-	uv run --with-requirements requirements.txt python -m failure_lab explore \
+	uv run --with-requirements requirements.txt --with-editable "../sdk/python[verify]" python -m failure_lab explore \
 	  --seed $(or $(SEED),1) --sequences $(or $(SEQUENCES),8)
 
 # Clean-room integration judge: executable assertions, not an AI's self-report.
@@ -222,11 +222,11 @@ failure-lab-integration-check:
 
 # The self-serve diagnostic, on loopback only. Refuses production-like boots.
 failure-lab-diagnostic:
-	uv run --with-requirements requirements.txt python -m failure_lab serve \
+	uv run --with-requirements requirements.txt --with-editable "../sdk/python[verify]" python -m failure_lab serve \
 	  --port $(or $(PORT),8900)
 
 # Re-check a published evidence bundle: manifest hashes plus an independent
 # re-verification of every receipt it carries.
 failure-lab-verify-bundle:
-	uv run --with-requirements requirements.txt python -m failure_lab verify \
+	uv run --with-requirements requirements.txt --with-editable "../sdk/python[verify]" python -m failure_lab verify \
 	  --bundle $(or $(BUNDLE),data/failure-lab)

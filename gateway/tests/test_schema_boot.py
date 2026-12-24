@@ -227,8 +227,8 @@ async def test_init_db_production_like_accepts_legacy_create_all_tables(
                 "reconciled_at",
             )
         ],
-        ("permits", "repeat_window_seconds"),
         ("receipts", "forwarded_idempotency_key_hash"),
+        ("permits", "repeat_window_seconds"),
         ("receipt_resolutions", "payload_hash"),
         ("receipt_resolutions", "signing_input"),
         ("resolution_chain_heads", "last_hash"),

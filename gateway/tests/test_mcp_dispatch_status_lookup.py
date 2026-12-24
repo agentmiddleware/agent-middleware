@@ -29,6 +29,7 @@ from app.db.database import get_session_factory
 from app.db.models import McpDispatchAttemptModel, ReceiptModel
 from app.services import mcp_dispatch_reconciliation as reconciliation_module
 from app.services.agent_money import get_agent_money
+from app.services.forwarded_idempotency_key import derive_forwarded_idempotency_key
 from app.services.idempotency import ACTION_MCP_IDEMPOTENCY_ENDPOINT
 from app.services.mcp_dispatch_attempts import (
     DISPATCH_CLAIMED,
@@ -481,8 +482,6 @@ async def test_lookup_uses_persisted_forwarded_key_even_for_action_endpoint(
     assert context is not None
     lookup = RecordingLookup(None)
     reconciler = _reconciler(lookup)
-
-    from app.services.forwarded_idempotency_key import derive_forwarded_idempotency_key
 
     assert await reconciler._lookup_status(context) is None
     expected_fwd = derive_forwarded_idempotency_key(

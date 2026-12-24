@@ -5,159 +5,159 @@
     {
       "name": "basic",
       "inputs": {
-        "wallet_id": "agt-2552f0379bae",
+        "wallet_id": "agt-8bd3ab6b1a1e",
         "endpoint": "/mcp/invoke",
         "idempotency_key": "caller-key-1",
-        "request_hash": "1811614c9a05eae88285780f86c85efacab1f8521d27fccdab1d71527ca60312"
+        "request_hash": "199f2ed286bc9410651cda92f0aa6c9471ac27cfe549c14bac7cf9af97bd3bd4"
       },
-      "canonical_json": "{\"endpoint\":\"/mcp/invoke\",\"idempotency_key\":\"caller-key-1\",\"owner_namespace\":\"io.agentmiddleware/forwarded-idempotency-key\",\"request_hash\":\"1811614c9a05eae88285780f86c85efacab1f8521d27fccdab1d71527ca60312\",\"v\":1,\"wallet_id\":\"agt-2552f0379bae\"}",
-      "expected_key": "fwd1-200ce9f6758234163c11e3104b66092e5cb8f60d8a43927e5480118933c82dae",
-      "expected_key_hash": "deab0fd7fddd8cefe40ee996a8a4ac5d6d310e7d5ea32c88fdc5fdb4af8d2f77"
+      "canonical_json": "{\"endpoint\":\"/mcp/invoke\",\"idempotency_key\":\"caller-key-1\",\"owner_namespace\":\"io.agentmiddleware/forwarded-idempotency-key\",\"request_hash\":\"199f2ed286bc9410651cda92f0aa6c9471ac27cfe549c14bac7cf9af97bd3bd4\",\"v\":1,\"wallet_id\":\"agt-8bd3ab6b1a1e\"}",
+      "expected_key": "fwd1-71ee109fb59f4f33005960e63f961749b8fef5ea2ec7e0e640fe9d09f81713f2",
+      "expected_key_hash": "3193c41a900a79504c4a7a705af54d14419addf3eabe5304a9c09bf8e692e07f"
     },
     {
       "name": "unicode_caller_key",
       "inputs": {
-        "wallet_id": "agt-2552f0379bae",
+        "wallet_id": "agt-8bd3ab6b1a1e",
         "endpoint": "/mcp/invoke",
         "idempotency_key": "key-München-返金",
-        "request_hash": "6dc87ce34e2fc4df1f7b4c22eda505d6cbd2236a0cd2d039463e7ac88ce1ca0d"
+        "request_hash": "a1b5c4ba66ac2c26346886c530df2272967dcf1e220edfec7a8cff814e3949b2"
       },
-      "canonical_json": "{\"endpoint\":\"/mcp/invoke\",\"idempotency_key\":\"key-München-返金\",\"owner_namespace\":\"io.agentmiddleware/forwarded-idempotency-key\",\"request_hash\":\"6dc87ce34e2fc4df1f7b4c22eda505d6cbd2236a0cd2d039463e7ac88ce1ca0d\",\"v\":1,\"wallet_id\":\"agt-2552f0379bae\"}",
-      "expected_key": "fwd1-702fbc9c820e9f0402f1a86e2913fca1234c2cd20ef1c3f53ce74a49fa3e3eb7",
-      "expected_key_hash": "5ea9119ec58edf26d9a91ca8923829b96ae8892079111ad7d9f3d41a4b24bf72"
+      "canonical_json": "{\"endpoint\":\"/mcp/invoke\",\"idempotency_key\":\"key-München-返金\",\"owner_namespace\":\"io.agentmiddleware/forwarded-idempotency-key\",\"request_hash\":\"a1b5c4ba66ac2c26346886c530df2272967dcf1e220edfec7a8cff814e3949b2\",\"v\":1,\"wallet_id\":\"agt-8bd3ab6b1a1e\"}",
+      "expected_key": "fwd1-7e26c53b3fed7aa1f669a1fc20a469f96cf29d9413f8a4d01d4d087482e0e294",
+      "expected_key_hash": "b3e565659c1de41586c3e42f1a3b1b387056e9c40aab0b7a90b6302fa924a01e"
     },
     {
       "name": "stable_repeat",
       "inputs": {
-        "wallet_id": "agt-2552f0379bae",
+        "wallet_id": "agt-8bd3ab6b1a1e",
         "endpoint": "/mcp/invoke",
         "idempotency_key": "caller-key-1",
-        "request_hash": "1811614c9a05eae88285780f86c85efacab1f8521d27fccdab1d71527ca60312"
+        "request_hash": "199f2ed286bc9410651cda92f0aa6c9471ac27cfe549c14bac7cf9af97bd3bd4"
       },
-      "canonical_json": "{\"endpoint\":\"/mcp/invoke\",\"idempotency_key\":\"caller-key-1\",\"owner_namespace\":\"io.agentmiddleware/forwarded-idempotency-key\",\"request_hash\":\"1811614c9a05eae88285780f86c85efacab1f8521d27fccdab1d71527ca60312\",\"v\":1,\"wallet_id\":\"agt-2552f0379bae\"}",
-      "expected_key": "fwd1-200ce9f6758234163c11e3104b66092e5cb8f60d8a43927e5480118933c82dae",
-      "expected_key_hash": "deab0fd7fddd8cefe40ee996a8a4ac5d6d310e7d5ea32c88fdc5fdb4af8d2f77"
+      "canonical_json": "{\"endpoint\":\"/mcp/invoke\",\"idempotency_key\":\"caller-key-1\",\"owner_namespace\":\"io.agentmiddleware/forwarded-idempotency-key\",\"request_hash\":\"199f2ed286bc9410651cda92f0aa6c9471ac27cfe549c14bac7cf9af97bd3bd4\",\"v\":1,\"wallet_id\":\"agt-8bd3ab6b1a1e\"}",
+      "expected_key": "fwd1-71ee109fb59f4f33005960e63f961749b8fef5ea2ec7e0e640fe9d09f81713f2",
+      "expected_key_hash": "3193c41a900a79504c4a7a705af54d14419addf3eabe5304a9c09bf8e692e07f"
     },
     {
       "name": "different_wallet_same_raw_key",
       "inputs": {
-        "wallet_id": "agt-6adfe53fab30",
+        "wallet_id": "agt-04b918664e61",
         "endpoint": "/mcp/invoke",
         "idempotency_key": "caller-key-1",
-        "request_hash": "7ded246845aa9da7196168a51f189f83265f79cd9b379a5a6c8beab1f251a994"
+        "request_hash": "1c64465e700c98943fe9735fddf68de7ebe015a027343f250f6f1710db979da0"
       },
-      "canonical_json": "{\"endpoint\":\"/mcp/invoke\",\"idempotency_key\":\"caller-key-1\",\"owner_namespace\":\"io.agentmiddleware/forwarded-idempotency-key\",\"request_hash\":\"7ded246845aa9da7196168a51f189f83265f79cd9b379a5a6c8beab1f251a994\",\"v\":1,\"wallet_id\":\"agt-6adfe53fab30\"}",
-      "expected_key": "fwd1-778e670fe735e3ec50e62befa6a57c032c97555f10797a75ea15f193ba0ecd29",
-      "expected_key_hash": "e0be28c810c553da38899906cee2803d11693019b417c232c7825b0f04b7e2de"
+      "canonical_json": "{\"endpoint\":\"/mcp/invoke\",\"idempotency_key\":\"caller-key-1\",\"owner_namespace\":\"io.agentmiddleware/forwarded-idempotency-key\",\"request_hash\":\"1c64465e700c98943fe9735fddf68de7ebe015a027343f250f6f1710db979da0\",\"v\":1,\"wallet_id\":\"agt-04b918664e61\"}",
+      "expected_key": "fwd1-47d6c7cd9facbee25c898db088c5c01e2e88fd9b7ce099ac94cd57fc6dff1a12",
+      "expected_key_hash": "9ca2df769925d7cd4ac9cb9d9fe054acf401e697d7811d410bb06196519c54e0"
     },
     {
       "name": "different_request_hash",
       "inputs": {
-        "wallet_id": "agt-2552f0379bae",
+        "wallet_id": "agt-8bd3ab6b1a1e",
         "endpoint": "/mcp/invoke",
-        "idempotency_key": "caller-key-1",
-        "request_hash": "9873b72c3c6f58993b46ea6286c435c93ffb8c05e06232215a45d786e93085a8"
+        "idempotency_key": "caller-key-2",
+        "request_hash": "d689530894dbc4f106bdda269f62dbbc89b95772166ea489bc6ec5b821f96882"
       },
-      "canonical_json": "{\"endpoint\":\"/mcp/invoke\",\"idempotency_key\":\"caller-key-1\",\"owner_namespace\":\"io.agentmiddleware/forwarded-idempotency-key\",\"request_hash\":\"9873b72c3c6f58993b46ea6286c435c93ffb8c05e06232215a45d786e93085a8\",\"v\":1,\"wallet_id\":\"agt-2552f0379bae\"}",
-      "expected_key": "fwd1-f1d8e623e498666369ffbee673a6fa1b99fb9e84226fde1a3f69e56b5717c355",
-      "expected_key_hash": "585696fcd941b7e7caa3919b0640384f9a3eb2bb99258fd416c8230aea3d1411",
+      "canonical_json": "{\"endpoint\":\"/mcp/invoke\",\"idempotency_key\":\"caller-key-2\",\"owner_namespace\":\"io.agentmiddleware/forwarded-idempotency-key\",\"request_hash\":\"d689530894dbc4f106bdda269f62dbbc89b95772166ea489bc6ec5b821f96882\",\"v\":1,\"wallet_id\":\"agt-8bd3ab6b1a1e\"}",
+      "expected_key": "fwd1-fcd0164eba9e4b9d17da4e20a04f4c49cfa3e534f624a3f47750a3593404096d",
+      "expected_key_hash": "ac6fa59e71f70146f498cc906ed3f42eec7bc382cd940ea4e7f9691fa71e71a0",
       "request_hash_derivation": {
         "before": {
-          "tool_name": "partner-fwd-key-vectors",
+          "tool_name": "tool-agt-8bd3ab6b1a1e-refund",
           "arguments": {
+            "amount": "12.00",
+            "order_id": "A1",
             "message": "hello"
           },
-          "wallet_id": "agt-2552f0379bae",
-          "permit_id": "permit-5ac10606248b47fd"
+          "wallet_id": "agt-8bd3ab6b1a1e",
+          "permit_id": "permit-7d8f327c82b448dd"
         },
         "after": {
-          "tool_name": "partner-fwd-key-vectors",
+          "tool_name": "tool-agt-8bd3ab6b1a1e-refund",
           "arguments": {
-            "message": "hello-again"
+            "amount": "12.01",
+            "order_id": "A1",
+            "message": "hello"
           },
-          "wallet_id": "agt-2552f0379bae",
-          "permit_id": "permit-5ac10606248b47fd"
+          "wallet_id": "agt-8bd3ab6b1a1e",
+          "permit_id": "permit-7d8f327c82b448dd"
         },
-        "before_request_hash": "1811614c9a05eae88285780f86c85efacab1f8521d27fccdab1d71527ca60312",
-        "after_request_hash": "9873b72c3c6f58993b46ea6286c435c93ffb8c05e06232215a45d786e93085a8"
+        "before_request_hash": "199f2ed286bc9410651cda92f0aa6c9471ac27cfe549c14bac7cf9af97bd3bd4",
+        "after_request_hash": "d689530894dbc4f106bdda269f62dbbc89b95772166ea489bc6ec5b821f96882"
       }
     },
     {
       "name": "different_tool",
       "inputs": {
-        "wallet_id": "agt-2552f0379bae",
+        "wallet_id": "agt-8bd3ab6b1a1e",
         "endpoint": "/mcp/invoke",
-        "idempotency_key": "caller-key-1",
-        "request_hash": "94baf3a67f0cb6c6c3d6d8748c26eef425934611a342c0b6122ba9b3d0ffa2a7"
+        "idempotency_key": "caller-key-3",
+        "request_hash": "4334c91cc475a1771b1f3db0fae9bfc9f2f6105942af2644ddfc3e28888ef46c"
       },
-      "canonical_json": "{\"endpoint\":\"/mcp/invoke\",\"idempotency_key\":\"caller-key-1\",\"owner_namespace\":\"io.agentmiddleware/forwarded-idempotency-key\",\"request_hash\":\"94baf3a67f0cb6c6c3d6d8748c26eef425934611a342c0b6122ba9b3d0ffa2a7\",\"v\":1,\"wallet_id\":\"agt-2552f0379bae\"}",
-      "expected_key": "fwd1-87ce59ad78c268fea898f3b7d5770dc133845250f4a1645a3bff58589d26177e",
-      "expected_key_hash": "6f145aac79c89c71a183e8a85f92d40758403b937ee5b133a355e6a58952f62e",
+      "canonical_json": "{\"endpoint\":\"/mcp/invoke\",\"idempotency_key\":\"caller-key-3\",\"owner_namespace\":\"io.agentmiddleware/forwarded-idempotency-key\",\"request_hash\":\"4334c91cc475a1771b1f3db0fae9bfc9f2f6105942af2644ddfc3e28888ef46c\",\"v\":1,\"wallet_id\":\"agt-8bd3ab6b1a1e\"}",
+      "expected_key": "fwd1-de17a815ba3fbb6f0bbc97c3dde753ad32cc60177f657aa1484e4c025d4bdd03",
+      "expected_key_hash": "09f0d2e21115658966e97227f242a8688469f00267748dd682c72fea195bd1a1",
       "request_hash_derivation": {
         "tool_a": {
-          "tool_name": "partner-fwd-key-vectors",
+          "tool_name": "tool-agt-8bd3ab6b1a1e-refund",
           "arguments": {
+            "amount": "12.00",
+            "order_id": "A1",
             "message": "hello"
           },
-          "wallet_id": "agt-2552f0379bae",
-          "permit_id": "permit-5ac10606248b47fd"
+          "wallet_id": "agt-8bd3ab6b1a1e",
+          "permit_id": "permit-7d8f327c82b448dd"
         },
         "tool_b": {
-          "tool_name": "partner-fwd-key-vectors-b",
+          "tool_name": "tool-agt-8bd3ab6b1a1e-notes",
           "arguments": {
+            "amount": "12.00",
+            "order_id": "A1",
             "message": "hello"
           },
-          "wallet_id": "agt-2552f0379bae",
-          "permit_id": "permit-17c842fb063c45cf"
+          "wallet_id": "agt-8bd3ab6b1a1e",
+          "permit_id": "permit-ee686514856247e7"
         },
-        "tool_a_request_hash": "1811614c9a05eae88285780f86c85efacab1f8521d27fccdab1d71527ca60312",
-        "tool_b_request_hash": "94baf3a67f0cb6c6c3d6d8748c26eef425934611a342c0b6122ba9b3d0ffa2a7"
+        "tool_a_request_hash": "199f2ed286bc9410651cda92f0aa6c9471ac27cfe549c14bac7cf9af97bd3bd4",
+        "tool_b_request_hash": "4334c91cc475a1771b1f3db0fae9bfc9f2f6105942af2644ddfc3e28888ef46c"
       }
     },
     {
       "name": "reordered_args_same_request_hash",
       "inputs": {
-        "wallet_id": "agt-2552f0379bae",
+        "wallet_id": "agt-8bd3ab6b1a1e",
         "endpoint": "/mcp/invoke",
         "idempotency_key": "caller-key-1",
-        "request_hash": "1811614c9a05eae88285780f86c85efacab1f8521d27fccdab1d71527ca60312"
+        "request_hash": "199f2ed286bc9410651cda92f0aa6c9471ac27cfe549c14bac7cf9af97bd3bd4"
       },
-      "canonical_json": "{\"endpoint\":\"/mcp/invoke\",\"idempotency_key\":\"caller-key-1\",\"owner_namespace\":\"io.agentmiddleware/forwarded-idempotency-key\",\"request_hash\":\"1811614c9a05eae88285780f86c85efacab1f8521d27fccdab1d71527ca60312\",\"v\":1,\"wallet_id\":\"agt-2552f0379bae\"}",
-      "expected_key": "fwd1-200ce9f6758234163c11e3104b66092e5cb8f60d8a43927e5480118933c82dae",
-      "expected_key_hash": "deab0fd7fddd8cefe40ee996a8a4ac5d6d310e7d5ea32c88fdc5fdb4af8d2f77",
+      "canonical_json": "{\"endpoint\":\"/mcp/invoke\",\"idempotency_key\":\"caller-key-1\",\"owner_namespace\":\"io.agentmiddleware/forwarded-idempotency-key\",\"request_hash\":\"199f2ed286bc9410651cda92f0aa6c9471ac27cfe549c14bac7cf9af97bd3bd4\",\"v\":1,\"wallet_id\":\"agt-8bd3ab6b1a1e\"}",
+      "expected_key": "fwd1-71ee109fb59f4f33005960e63f961749b8fef5ea2ec7e0e640fe9d09f81713f2",
+      "expected_key_hash": "3193c41a900a79504c4a7a705af54d14419addf3eabe5304a9c09bf8e692e07f",
       "request_hash_derivation": {
         "ordering_a": {
-          "tool_name": "partner-fwd-key-vectors",
+          "tool_name": "tool-agt-8bd3ab6b1a1e-refund",
           "arguments": {
+            "amount": "12.00",
+            "order_id": "A1",
             "message": "hello"
           },
-          "wallet_id": "agt-2552f0379bae",
-          "permit_id": "permit-5ac10606248b47fd"
+          "wallet_id": "agt-8bd3ab6b1a1e",
+          "permit_id": "permit-7d8f327c82b448dd"
         },
         "ordering_b": {
-          "permit_id": "permit-5ac10606248b47fd",
-          "wallet_id": "agt-2552f0379bae",
+          "tool_name": "tool-agt-8bd3ab6b1a1e-refund",
           "arguments": {
+            "order_id": "A1",
+            "amount": "12.00",
             "message": "hello"
           },
-          "tool_name": "partner-fwd-key-vectors"
+          "wallet_id": "agt-8bd3ab6b1a1e",
+          "permit_id": "permit-7d8f327c82b448dd"
         },
-        "request_hash_a": "1811614c9a05eae88285780f86c85efacab1f8521d27fccdab1d71527ca60312",
-        "request_hash_b": "1811614c9a05eae88285780f86c85efacab1f8521d27fccdab1d71527ca60312",
+        "request_hash_a": "199f2ed286bc9410651cda92f0aa6c9471ac27cfe549c14bac7cf9af97bd3bd4",
+        "request_hash_b": "199f2ed286bc9410651cda92f0aa6c9471ac27cfe549c14bac7cf9af97bd3bd4",
         "equal": true
       }
-    },
-    {
-      "name": "different_endpoint",
-      "inputs": {
-        "wallet_id": "agt-2552f0379bae",
-        "endpoint": "/mcp/action/v1",
-        "idempotency_key": "caller-key-1",
-        "request_hash": "1811614c9a05eae88285780f86c85efacab1f8521d27fccdab1d71527ca60312"
-      },
-      "canonical_json": "{\"endpoint\":\"/mcp/action/v1\",\"idempotency_key\":\"caller-key-1\",\"owner_namespace\":\"io.agentmiddleware/forwarded-idempotency-key\",\"request_hash\":\"1811614c9a05eae88285780f86c85efacab1f8521d27fccdab1d71527ca60312\",\"v\":1,\"wallet_id\":\"agt-2552f0379bae\"}",
-      "expected_key": "fwd1-ebf6e108139651f38cfa0bdaa731bbd91f205efadedbc7c292b7536f1e34f703",
-      "expected_key_hash": "90e800728ed7bfa38928d6782952d0417a91e5e067d8c0181ce83107b679d05c"
     }
   ]
 }

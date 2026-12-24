@@ -16,7 +16,8 @@ From the [repository README](../README.md):
 The "at most once per request key" wording refers to gateway dispatch and
 debit. It is not exactly-once delivery. See [CLAIMS.md](CLAIMS.md).
 
-Status, also from the README: Preview, solo maintainer.
+Status, also from the README: Preview, pre release, solo maintained. There
+are no production deployments to point to.
 
 ### Concepts
 

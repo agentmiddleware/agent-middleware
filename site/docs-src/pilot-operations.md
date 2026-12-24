@@ -229,9 +229,9 @@ In Agent Middleware (Preview), `/health/dependencies` reports dedicated demo ech
 
 * `upstream_mcp.demo_echo` reports whether `MCP_DEMO_ECHO_ENABLED` is turned on (`enabled: true` or `false`) and its registration status (`registered`, `not_configured`, or `unavailable`).
 * `upstream_mcp.demo_availability` reports whether the gateway advertises `partner.echo` through `ENABLE_DEMO_TENANT` and `DEMO_ALLOWED_TOOLS=partner.echo`, with its own `enabled` boolean and status.
-* When either enabled check fails, `/health/dependencies` includes a sanitized `reason` code (such as `registration_missing`, `discovery_timeout`, or `budget_exceeded`) without exposing secrets or credentials.
+* When either enabled check fails, `/health/dependencies` includes a sanitized `reason` code (such as `registration_missing`, `registration_inactive`, or `budget_exceeded`) without exposing secrets or credentials. Discovery failures such as `discovery_timeout` appear in the startup log, not in the health response; after a failed discovery with no registration, health reports `registration_missing`.
 
-Disabling `MCP_DEMO_ECHO_ENABLED` does not hide an unavailable advertised demo in monitoring. When upgrading operators who run `scripts/ops/uptime_probe.py` on a separate host, deploy the updated probe before rolling out the split gateway health schema so valid disabled states (`enabled: false`, `status: not_configured`) are accepted alongside legacy responses.
+Disabling `MCP_DEMO_ECHO_ENABLED` does not hide an unavailable advertised demo in monitoring. `/health/dependencies` and `scripts/ops/uptime_probe.py` verify echo upstream registration, not live upstream reachability; passing those checks does not prove that a demo call will succeed. When upgrading operators who run `scripts/ops/uptime_probe.py` on a separate host, deploy the updated probe before rolling out the split gateway health schema so valid disabled states (`enabled: false`, `status: not_configured`) are accepted alongside legacy responses.
 
 Optional Langfuse tracing is off by default and activates only when `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, and `LANGFUSE_HOST` (HTTPS, or HTTP for local loopback only) are all set in the gateway environment. Remove active Langfuse entries from `.env` before rolling back to an older gateway release.
 

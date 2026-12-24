@@ -168,6 +168,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Scenario option passed to every selected scenario (repeatable).",
     )
     run.add_argument(
+        "--readback",
+        action="store_true",
+        help=(
+            "After each gateway configuration, check every receipt's effect "
+            "through the tool's read only refund lookup and score the verdicts "
+            "against the effect ledger. Never changes a verdict."
+        ),
+    )
+    run.add_argument(
         "--no-telemetry",
         action="store_true",
         help="Do not write the local telemetry log for this run.",
@@ -369,6 +378,7 @@ def command_run(args: argparse.Namespace) -> int:
                     archive=bool(args.archive),
                     scenario_options=_options(args.option),
                     telemetry=not args.no_telemetry,
+                    readback=bool(args.readback),
                 )
             )
     except KeyError as exc:

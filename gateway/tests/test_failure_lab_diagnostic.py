@@ -824,6 +824,120 @@ def test_a_real_run_serves_nothing_with_a_credential_in_it(two_runs):
         )
 
 
+def test_the_guard_keeps_every_retained_runs_credentials_however_many_a_run_adds():
+    """Eviction counts runs, not values.
+
+    A run registers its two minted tokens before its scenarios start and any
+    secrets its scenarios minted (T20 adds two dozen) after they finish. With a
+    bound on values, three T20-sized runs pushed the first run's tokens out of
+    the guard while that run's result was still one of the retained ones the
+    server keeps serving.
+    """
+    from failure_lab.diagnostic import runs
+    from failure_lab.diagnostic.server import MAX_RETAINED_RUNS
+
+    assert runs.RETAINED_SECRET_RUNS > MAX_RETAINED_RUNS
+    saved = dict(runs._RUN_SECRETS)
+    runs._RUN_SECRETS.clear()
+    try:
+        tokens: dict[str, tuple[str, str]] = {}
+        for index in range(MAX_RETAINED_RUNS):
+            run_id = f"run-{index}"
+            tokens[run_id] = (f"bearer-token-{index}", f"control-token-{index}")
+            runs.remember_run_secrets(run_id, *tokens[run_id])
+            runs.remember_run_secrets(
+                run_id, *(f"scenario-secret-{index}-{n}" for n in range(24))
+            )
+        known = set(runs.known_secret_values())
+        for run_id, pair in tokens.items():
+            assert set(pair) <= known, f"{run_id}'s tokens left the guard"
+
+        # Past the bound, the oldest run goes, whole, and nothing else does.
+        for index in range(MAX_RETAINED_RUNS, runs.RETAINED_SECRET_RUNS + 1):
+            runs.remember_run_secrets(f"run-{index}", f"bearer-token-{index}")
+        known = set(runs.known_secret_values())
+        assert not {"bearer-token-0", "control-token-0"} & known
+        assert not any(value.startswith("scenario-secret-0-") for value in known)
+        assert {"bearer-token-1", "control-token-1"} <= known
+        assert len(runs._RUN_SECRETS) == runs.RETAINED_SECRET_RUNS
+    finally:
+        runs._RUN_SECRETS.clear()
+        runs._RUN_SECRETS.update(saved)
+
+
+#: T20 is not on the public allowlist; an embedder can add it. That is the one
+#: configuration in which the diagnostic surface sees scenario-minted secrets,
+#: so it is the one this drives.
+_T20_RUN_DRIVER = """
+import json, sys
+from starlette.testclient import TestClient
+from failure_lab.diagnostic import create_app, DiagnosticSettings, runs
+
+scanned = []
+real_bundle = runs.build_evidence_bundle
+
+def capturing_bundle(*args, **kwargs):
+    scanned.extend(kwargs["secret_values"])
+    return real_bundle(*args, **kwargs)
+
+runs.build_evidence_bundle = capturing_bundle
+out = {}
+settings = DiagnosticSettings(telemetry=False, allowed_scenarios=("T20",))
+with TestClient(create_app(settings)) as client:
+    started = client.post("/diagnostic/run", json={"scenarios": ["T20"]})
+    out["start"] = started.status_code
+    run_id = started.json()["run_id"]
+    with client.stream("GET", "/diagnostic/run/" + run_id + "/events") as stream:
+        for line in stream.iter_lines():
+            if line.startswith("event: complete") or line.startswith("event: failed"):
+                out["terminal"] = line
+                break
+    document = client.get("/diagnostic/run/" + run_id + ".json")
+    page = client.get("/diagnostic/run/" + run_id)
+    held = runs._RUN_SECRETS.get(run_id, ())
+    out["statuses"] = [document.status_code, page.status_code]
+    out["held"] = len(held)
+    out["held_scanned"] = all(value in scanned for value in held)
+    out["held_served"] = [
+        value for value in held if value in document.text or value in page.text
+    ]
+sys.stdout.write("RESULT" + json.dumps(out))
+"""
+
+
+def test_a_t20_run_registers_its_minted_secrets_with_the_scan_and_the_guard():
+    """The pilot's keys and signed intents reach both checks on the web path.
+
+    The bundle's leak scan and the guard on every served body are told about
+    the secrets T20 minted (6 private-key encodings and 3 values per signed
+    intent, per gateway configuration), not only the two per-run tokens.
+    """
+    import os
+    import subprocess
+
+    completed = subprocess.run(
+        [sys.executable, "-c", _T20_RUN_DRIVER],
+        capture_output=True,
+        text=True,
+        timeout=900,
+        cwd=str(ROOT),
+        env={**os.environ, "PYTHONPATH": str(ROOT)},
+    )
+    assert "RESULT" in completed.stdout, (
+        f"driver produced no result (exit {completed.returncode}):\n"
+        f"{completed.stdout[-2000:]}\n{completed.stderr[-2000:]}"
+    )
+    out = json.loads(completed.stdout.split("RESULT", 1)[1])
+    assert out["start"] == 202
+    assert out["terminal"] == "event: complete", out
+    assert out["statuses"] == [200, 200]
+    # 2 tokens, then at least 12 per gateway configuration: 6 key encodings
+    # and two signed intents of 3 values each.
+    assert out["held"] >= 2 + 2 * 12, out["held"]
+    assert out["held_scanned"], "a registered secret never reached the bundle scan"
+    assert out["held_served"] == []
+
+
 def test_one_scenarios_narration_does_not_silence_the_next():
     """Per-configuration state must not leak across scenarios.
 

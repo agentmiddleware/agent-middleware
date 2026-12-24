@@ -134,7 +134,8 @@ class AgentRestartIntentPilot(AgentRestartNewIdentity):
         "extension. T17's direct native baseline, which dedupes on the "
         "business operation_id and never forgets it, also stops this restart. "
         "With the pilot on, the gateway configurations stop it too, removing "
-        "T17's second charge in C and its second execution in D.",
+        "T17's second charge in C and both its second execution and its "
+        "second charge in D.",
         "One process, one SQLite database, the schema from create_all rather "
         "than the Alembic migrations, and the gateway's own JCS module for "
         "signing. A restart after the first grant has expired, PostgreSQL, "

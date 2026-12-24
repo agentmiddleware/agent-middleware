@@ -54,7 +54,7 @@ import tempfile
 import time
 import traceback
 import uuid
-from collections import deque
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -312,17 +312,26 @@ async def sandbox() -> Sandbox:
 #: standard than the page, which is backwards: the page is the thing a visitor
 #: sees without asking for it.
 #:
-#: Bounded, and deliberately larger than :data:`MAX_RETAINED_RUNS` times two,
-#: so no retained result can outlive the guard entry for its own run.
-RETAINED_RUN_SECRETS = 64
-_RUN_SECRETS: deque[str] = deque(maxlen=RETAINED_RUN_SECRETS)
+#: Kept per run and bounded by a count of runs, not of values, and that count
+#: is deliberately larger than :data:`MAX_RETAINED_RUNS`, so no retained result
+#: can outlive the guard entry for its own run. A count of values would not
+#: hold that: a run that also registers secrets its scenarios minted (T20 adds
+#: two dozen) would push older retained runs' credentials out.
+RETAINED_SECRET_RUNS = 32
+_RUN_SECRETS: OrderedDict[str, tuple[str, ...]] = OrderedDict()
 
 
-def remember_run_secrets(*values: str) -> None:
-    """Register per-run credential values with the response guard."""
-    for value in values:
-        if value and len(value) >= 8 and value not in _RUN_SECRETS:
-            _RUN_SECRETS.append(value)
+def remember_run_secrets(run_id: str, *values: str) -> None:
+    """Register credential values for ``run_id`` with the response guard.
+
+    Calls for the same run add to its entry. Registering a run beyond
+    :data:`RETAINED_SECRET_RUNS` forgets the oldest run's values, all at once.
+    """
+    held = _RUN_SECRETS.pop(run_id, ())
+    added = (value for value in values if value and len(value) >= 8)
+    _RUN_SECRETS[run_id] = tuple(dict.fromkeys((*held, *added)))
+    while len(_RUN_SECRETS) > RETAINED_SECRET_RUNS:
+        _RUN_SECRETS.popitem(last=False)
 
 
 def known_secret_values() -> tuple[str, ...]:
@@ -332,7 +341,8 @@ def known_secret_values() -> tuple[str, ...]:
     sandbox exists can contain a sandbox credential.
     """
     sandbox_values = _SANDBOX.secret_values if _SANDBOX is not None else ()
-    return (*sandbox_values, *_RUN_SECRETS)
+    run_values = (value for held in _RUN_SECRETS.values() for value in held)
+    return (*sandbox_values, *dict.fromkeys(run_values))
 
 
 async def release_sandbox() -> None:
@@ -537,7 +547,9 @@ async def execute(
         # guard on every served body knows this run's credentials for as long
         # as its result is addressable -- not just when the bundle is written.
         remember_run_secrets(
-            environment.downstream_bearer_token, environment.control_token
+            record.run_id,
+            environment.downstream_bearer_token,
+            environment.control_token,
         )
         try:
             # Some of the machinery under test writes startup lines straight to
@@ -579,7 +591,7 @@ async def execute(
         # headers and signatures): the bundle and every body served from now
         # on are scanned for them too.
         secret_values.extend(environment.scenario_secrets)
-        remember_run_secrets(*environment.scenario_secrets)
+        remember_run_secrets(record.run_id, *environment.scenario_secrets)
 
         record.comparisons = [build_comparison(result) for result in results]
         record.answer = build_answer(record.comparisons)
@@ -717,7 +729,7 @@ __all__ = [
     "MAX_ARCHIVE_BYTES",
     "MAX_SCENARIOS_PER_RUN",
     "PUBLIC_SCENARIOS",
-    "RETAINED_RUN_SECRETS",
+    "RETAINED_SECRET_RUNS",
     "RUN_TIMEOUT_SECONDS",
     "STARTUP_ENVIRONMENT",
     "ProductionRefused",

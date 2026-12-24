@@ -564,7 +564,7 @@ first attempt, reads ERROR, so a misconfigured pilot cannot pass as a working
 one. The direct configurations are not run, because the pilot is a gateway
 extension. T17's direct native baseline also stops this restart; with the
 pilot on, the gateway configurations stop it too, removing T17's second charge
-in C and its second execution in D.
+in C and both its second execution and its second charge in D.
 
 Read T20 as "with the pilot enabled", never as the default: the pilot is off
 unless configured, and T17 stays the default's row. The lab plays the

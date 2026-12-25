@@ -488,23 +488,26 @@ async def test_local_pre_dispatch_failure_receipt_does_not_block(
         async def _rolled_back(_self: Any, **_kwargs: Any) -> None:
             raise DispatchPrepareRolledBackError("dispatch_prepare_rolled_back")
 
-        monkeypatch.setattr(
-            McpDispatchAttemptService,
-            "authorize_reserve_and_prepare",
-            _rolled_back,
-        )
-        failed = await client.post(
-            "/mcp/messages",
-            json=_call_body(
-                tool_name=tool_name,
-                wallet_id=wallet_id,
-                permit_id=permit_id,
-                idempotency_key="guard-switch-prepare-1",
-                message="same-action",
-            ),
-            headers=provisioned["agent_headers"],
-        )
-        monkeypatch.undo()
+        # Scope the fault to this one call. monkeypatch.undo() would also
+        # undo the guard mode pinned by _use_default_guard, and the rest of
+        # the test would then run under whatever mode the environment set.
+        with monkeypatch.context() as fault:
+            fault.setattr(
+                McpDispatchAttemptService,
+                "authorize_reserve_and_prepare",
+                _rolled_back,
+            )
+            failed = await client.post(
+                "/mcp/messages",
+                json=_call_body(
+                    tool_name=tool_name,
+                    wallet_id=wallet_id,
+                    permit_id=permit_id,
+                    idempotency_key="guard-switch-prepare-1",
+                    message="same-action",
+                ),
+                headers=provisioned["agent_headers"],
+            )
         assert failed.status_code == 200, failed.text
         error = failed.json()["error"]
         assert error["message"] == "upstream_prepare_failed"

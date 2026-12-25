@@ -1,0 +1,110 @@
+/* Shared layout for prose marketing pages (guides, what-is, compare annex). */
+.article-page {
+  max-width: 44rem;
+  margin: 0 auto;
+  padding: clamp(2.5rem, 5vw, 4rem) var(--gutter) clamp(4rem, 8vw, 6rem);
+}
+
+/* Masthead rules live here so article pages do not need home.css or compare.css. */
+.article-page .ledger-masthead {
+  border-top: 3px solid var(--ledger-ink);
+  border-bottom: 1px solid var(--ledger-ink);
+  margin: 0 0 2rem;
+  padding: 10px 0 12px;
+  box-shadow: 0 4px 0 -3px var(--ledger-ink);
+}
+
+.article-page .ledger-masthead-row {
+  max-width: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 24px;
+  justify-content: space-between;
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+
+.article-page .ledger-masthead-center {
+  font-weight: 500;
+  color: var(--ledger-muted);
+}
+
+@media (max-width: 720px) {
+  .article-page .ledger-masthead-center {
+    display: none;
+  }
+}
+
+.article-page h1 {
+  margin: 0.4rem 0 1rem;
+  max-width: 22ch;
+}
+
+.article-page .article-lead {
+  font-size: 1.12rem;
+  line-height: 1.65;
+  margin: 0 0 1.5rem;
+  color: var(--home-muted);
+}
+
+.article-page h2 {
+  margin: 2.4rem 0 0.85rem;
+  font-size: 1.35rem;
+}
+
+.article-page h3 {
+  margin: 1.6rem 0 0.6rem;
+  font-size: 1.05rem;
+}
+
+.article-page p,
+.article-page li {
+  line-height: 1.65;
+}
+
+.article-page ul,
+.article-page ol {
+  padding-left: 1.25rem;
+  margin: 0.6rem 0 1.1rem;
+}
+
+.article-page li + li {
+  margin-top: 0.45rem;
+}
+
+.article-page table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 1rem 0 1.5rem;
+  font-size: 0.95rem;
+}
+
+.article-page th,
+.article-page td {
+  border: 1px solid var(--edge);
+  padding: 0.65rem 0.75rem;
+  text-align: left;
+  vertical-align: top;
+}
+
+.article-page th {
+  background: var(--home-soft);
+  font-weight: 600;
+}
+
+.article-page .article-meta {
+  margin-top: 2.5rem;
+  padding-top: 1.25rem;
+  border-top: 1px solid var(--edge);
+  color: var(--home-muted);
+  font-size: 0.95rem;
+}
+
+.article-page .matrix-scroll {
+  overflow-x: auto;
+  margin: 1rem 0 1.5rem;
+}

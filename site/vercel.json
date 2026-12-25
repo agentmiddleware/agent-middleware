@@ -343,6 +343,26 @@
       "permanent": true
     },
     {
+      "source": "/compare/mcp-gateways-retry-safety",
+      "destination": "/compare/mcp-gateways-retry-safety/",
+      "permanent": true
+    },
+    {
+      "source": "/what-is-agent-middleware",
+      "destination": "/what-is-agent-middleware/",
+      "permanent": true
+    },
+    {
+      "source": "/guides/idempotent-agent-tool-calls",
+      "destination": "/guides/idempotent-agent-tool-calls/",
+      "permanent": true
+    },
+    {
+      "source": "/guides/agent-refunded-twice-after-timeout",
+      "destination": "/guides/agent-refunded-twice-after-timeout/",
+      "permanent": true
+    },
+    {
       "source": "/demo-key",
       "destination": "/demo-key/",
       "permanent": true

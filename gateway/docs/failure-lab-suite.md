@@ -612,11 +612,13 @@ dispatches once, and the re-issue gets the original success receipt, as does
 the abandoned request's own late answer. The control executes once under its
 own derived key, so the join is scoped to the call, not to every unkeyed call.
 A run where a key, permit or intent went out on the wire, the original was
-answered before the client gave up, the original was not in flight with its
-answer held, or the hold was cut short reads ERROR, and so does a refusal of
-the original that comes from the lab's posture rather than the derived key, so
-a broken harness cannot pass. A refusal to derive a key for the unkeyed call
-reads FAIL. The direct configurations are not run:
+answered with a result before the client gave up, the original was not in
+flight with its answer held, or the hold was cut short reads ERROR, and so does
+a refusal of the original that comes from the lab's posture rather than the
+derived key, so a broken harness cannot pass. A refusal of the original by the
+derived-key path (no key derived, its retry slot busy, or its key in
+conflict), or an internal error, reads FAIL. The direct configurations are not
+run:
 a direct integration has no JSON-RPC id here and the lab's direct client always
 sends a key, so T03's direct arms are the baseline for a lost response that is
 retried.

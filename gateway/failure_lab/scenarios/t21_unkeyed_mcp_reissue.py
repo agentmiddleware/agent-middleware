@@ -64,12 +64,13 @@ class UnkeyedMcpReissue(Scenario):
     permit, and one completed governed record under a derived key that the
     downstream also saw. The control must execute once under its own derived
     key. A run where a key, permit or intent went out on the wire, the
-    original was answered before the client gave up, the original was not in
-    flight with its answer held, or the hold did not complete is ERROR, and so
-    is a refusal of the original for a reason this scenario does not measure
-    (the lab's posture), so a broken harness cannot match the expected PASS.
-    A refusal to derive a key for the unkeyed call, or an internal error, is
-    FAIL.
+    original was answered with a result before the client gave up, the
+    original was not in flight with its answer held, or the hold did not
+    complete is ERROR, and so is a refusal of the original for a reason this
+    scenario does not measure (the lab's posture), so a broken harness cannot
+    match the expected PASS. A refusal of the original by the derived-key
+    path (no key derived, its retry slot busy, or its key in conflict), or an
+    internal error, is FAIL.
     """
 
     test_id = "T21"
@@ -142,10 +143,17 @@ class UnkeyedMcpReissue(Scenario):
     sdk_read_timeout_code = 408
     in_progress_code = -32005
     internal_error_code = -32603
-    #: Refusals of the original that are this scenario's finding (FAIL): the
-    #: gateway declining to derive a key for an unkeyed mutating call. Any
-    #: other refusal comes from the lab's posture and reads ERROR.
-    refusals_under_test = ("idempotency_key_required",)
+    #: Refusals of the original that are this scenario's finding (FAIL). The
+    #: gateway declining to derive a key for an unkeyed mutating call, and
+    #: the two answers only its derived-key machinery can give the original
+    #: once the wire shows no key (its retry lock, fenced auto-permit mint or
+    #: governed record for this run's fresh arguments). Any other refusal
+    #: comes from the lab's posture and reads ERROR.
+    refusals_under_test = (
+        "idempotency_key_required",
+        "idempotency_in_progress",
+        "idempotency_key_reused",
+    )
     receipt_meta_key = "io.agentmiddleware/receipt"
     idempotency_meta_key = "io.agentmiddleware/idempotency_key"
     permit_meta_key = "io.agentmiddleware/permit_id"
@@ -439,10 +447,13 @@ class UnkeyedMcpReissue(Scenario):
             return premise, []
         if o.first_call == "refused":
             refusal = f"{o.first_refusal_code} {o.first_refusal_message}"
-            if (
-                o.first_refusal_message in UnkeyedMcpReissue.refusals_under_test
-                or o.first_refusal_code == UnkeyedMcpReissue.internal_error_code
-            ):
+            if o.first_refusal_code == UnkeyedMcpReissue.internal_error_code:
+                return [], [
+                    "the gateway failed the original unkeyed tools/call with an "
+                    f"internal error ({refusal}) although the preconditions for "
+                    "a derived key held"
+                ]
+            if o.first_refusal_message in UnkeyedMcpReissue.refusals_under_test:
                 return [], [
                     "the gateway refused the original unkeyed tools/call "
                     f"({refusal}) although the preconditions for a derived key "
@@ -455,8 +466,8 @@ class UnkeyedMcpReissue(Scenario):
             ], []
         if o.first_call != "abandoned":
             premise.append(
-                "nothing was lost: the original call was answered before the "
-                "client gave up"
+                "nothing was lost: the original call was answered with a result "
+                "before the client gave up"
             )
         if o.reissue_status == "timeout":
             premise.append(

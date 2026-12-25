@@ -336,7 +336,12 @@ def _refused(code: int, message: str, **changes) -> Observed:
 
 @pytest.mark.parametrize(
     ("code", "message"),
-    [(-32003, "idempotency_key_required"), (-32603, "internal error")],
+    [
+        (-32003, "idempotency_key_required"),
+        (-32005, "idempotency_in_progress"),
+        (-32003, "idempotency_key_reused"),
+        (-32603, "internal_error"),
+    ],
 )
 def test_a_refused_original_is_a_failure_not_a_harness_error(code, message):
     """A gateway that will not derive a key for a mutating tool is the finding."""

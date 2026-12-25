@@ -33,6 +33,18 @@
     <lastmod>@@BUILD_DATE@@</lastmod>
   </url>
   <url>
+    <loc>https://www.agentmiddleware.dev/guides/ai-agent-spending-cap-and-expiry/</loc>
+    <lastmod>@@BUILD_DATE@@</lastmod>
+  </url>
+  <url>
+    <loc>https://www.agentmiddleware.dev/guides/prove-ai-agent-refund-ran/</loc>
+    <lastmod>@@BUILD_DATE@@</lastmod>
+  </url>
+  <url>
+    <loc>https://www.agentmiddleware.dev/guides/ai-agent-tool-call-timeout-retry/</loc>
+    <lastmod>@@BUILD_DATE@@</lastmod>
+  </url>
+  <url>
     <loc>https://www.agentmiddleware.dev/demo-key/</loc>
     <lastmod>@@BUILD_DATE@@</lastmod>
   </url>

@@ -15,7 +15,7 @@ For a Call to `partner.echo`, the Request key identifies one logical operation. 
 
 On `POST /mcp`, changing the arguments for the same tool returns JSON-RPC `-32603`. Changing the tool can cause an earlier conflict during automatic Permit creation with code `-32003`. In both cases, match `error.message` against `idempotency_key_reused`. Stop and fix the caller. Retrying under a new key could dispatch a second action. See [Request key conflicts](/docs/errors/#request-key-conflicts) for the response on each route.
 
-If the agent regenerates arguments for a retry, a key hashed from those arguments changes with them, and the retry becomes a new request that can dispatch and charge again. A hash of the arguments is therefore a poor identity for a retry. Persist the key from the first attempt and resend the original payload. The [request keys guide](https://github.com/agentmiddleware/agent-middleware/blob/main/gateway/docs/concepts/request-keys.md) covers the optional argument-derived helper and its limits.
+If the agent regenerates arguments for a retry and derives the key from them, a change to any field the key covers produces a different key, and the retry becomes a new request that can dispatch and charge again. A change confined to a field the helper excludes keeps the key but is rejected with `idempotency_key_reused`. A hash of the arguments is therefore a poor identity for a retry. Persist the key from the first attempt and resend the original payload. The [request keys guide](https://github.com/agentmiddleware/agent-middleware/blob/main/gateway/docs/concepts/request-keys.md) covers the optional argument-derived helper and its limits.
 
 The gateway checks the Permit before charging. On the configured upstream MCP path, an accepted Request key can produce at most one gateway dispatch and one ledger debit. A Call still in progress can return an in progress response. An upstream timeout after dispatch can produce `delivery_uncertain`, which requires reconciliation.
 
@@ -32,5 +32,7 @@ For upstream MCP tools, send the same optional `intent_id` on the original Call 
 - REST `POST /mcp/tools/{id}/invoke` accepts `mcp_context.intent_id` or `mcpContext.intent_id`.
 
 For the same wallet, Permit and request, that ID lets the gateway recognize the action even under a different Request key. It returns the prior Receipt when finalized or `idempotency_in_progress` while the Call is running. A different request with that intent ID in the same scope is refused.
+
+If your client sends its own idempotency key to the downstream inside the tool arguments and mints a new one after a restart, the retry is a different request, so the gateway's duplicate check does not match it and the Call can dispatch and charge again. Derive the `intent_id` from the business operation, such as the invoice or order ID, and keep it across restarts: the retry is then refused with `intent_id_reused` before dispatch. The binding is per wallet and Permit, so a retry under a new Permit is not covered.
 
 Read [Permits](/docs/permits/), [Receipts](/docs/receipts/), and [Limits](/docs/limits/) before relying on a Call for a consequential tool.

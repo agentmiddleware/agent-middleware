@@ -172,8 +172,9 @@ test("homepage HTML does not hard-code receipt IDs", () => {
   assert.doesNotMatch(homeHtml, /rcpt-[0-9a-f]{16}/);
   assert.equal(homeHtml.match(/<h1\b/g)?.length, 1);
   assert.doesNotMatch(homeHtml, /rcpt-[0-9a-z]+\u2026/);
-  assert.ok(homeHtml.includes("<h1>Every retry,<br />\n              <em>accounted for.</em>\n              </h1>"));
-  assert.ok(homeHtml.includes('<p class="ledger-lede">Agent Middleware sits between AI agents and the tools they use. It checks what an agent is allowed to do, limits what it can spend, and records what the gateway knows.</p>'));
+  assert.ok(homeHtml.includes("<h1>Let agents retry safely.</h1>"));
+  assert.ok(homeHtml.includes('<p class="ledger-lede"><strong>AMW is a gateway that sits in front of an MCP tool.</strong> AMW is also called Agent Middleware and Agent Middleware API. It is not the middleware feature in LangChain or Microsoft Agent Framework.</p>'));
+  assert.ok(homeHtml.includes("For developers whose AI agents call real tools and APIs, and who need every call permitted, logged and safe to retry."));
   assert.ok(homeHtml.includes('<h2 id="guarantee-title">At most one gateway dispatch and debit <em>per accepted key.</em></h2>'));
   assert.ok(homeHtml.includes("<dt>Provider outcome</dt><dd>Not tested</dd>"));
   assert.doesNotMatch(homeHtml, /never recorded values/);

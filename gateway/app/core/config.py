@@ -440,6 +440,9 @@ class Settings(BaseSettings):
     # 64 KiB partner); this is the floor under everything, `/mcp/messages`
     # included. Raise it only for an operator who has a route that needs it.
     MAX_REQUEST_BODY_BYTES: int = 1_048_576
+    # Largest body either MCP transport accepts. Both pre-scan the raw body
+    # for JSON nesting depth before parsing, so this bounds that scan as well.
+    MCP_MAX_REQUEST_BODY_BYTES: int = Field(default=262_144, ge=1024, le=1_048_576)
 
     # --- Phase 9: WebAuthn mock (tests/local only) ---
     # When true and py_webauthn is absent, verification can short-circuit.

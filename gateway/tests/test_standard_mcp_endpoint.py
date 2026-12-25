@@ -1944,3 +1944,17 @@ async def test_empty_setting_keeps_the_retry_window(
         assert invocations == ["hi"]
     finally:
         get_service_registry().unregister_local(tool)
+
+
+@pytest.mark.anyio
+async def test_listed_names_that_match_no_tool_are_reported(monkeypatch):
+    from app.routers.mcp_standard import unmatched_client_key_required_tools
+
+    assert await unmatched_client_key_required_tools() == []
+    tool = "keyreq-known"
+    _register_counting_tool(tool, [])
+    try:
+        _require_client_key(monkeypatch, f"*, {tool}, keyreq-typo")
+        assert await unmatched_client_key_required_tools() == ["keyreq-typo"]
+    finally:
+        get_service_registry().unregister_local(tool)

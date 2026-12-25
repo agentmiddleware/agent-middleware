@@ -90,9 +90,14 @@ a refunded pre-dispatch failure (nothing reached the tool), the retry runs
 again instead. Tools registered `read_only` get no derived key.
 Identical deliberate calls inside one window collapse into one, so send your
 own key when that matters. To rule out the late-retry second charge for a
-tool, list its public tool id in `MCP_IDEMPOTENCY_KEY_REQUIRED_TOOLS`
-(comma-separated; `*` lists every upstream-backed tool): unkeyed calls to it
-are then refused instead of getting a derived key. Empty by default. The gateway never mints a random per-call key:
+tool, list its `name` exactly as `tools/list` returns it in
+`MCP_IDEMPOTENCY_KEY_REQUIRED_TOOLS` (comma-separated; `*` lists every
+upstream-backed tool). On the two paths above, unkeyed calls to it are then
+refused instead of getting a derived key. In multi-tool mode the name is
+`<prefix>.<sha256 of the upstream tool name>`, not the prefix. A name that
+matches no tool has no effect; the gateway logs
+`mcp_idempotency_key_required_tools_unmatched` for it at startup. Empty by
+default. The gateway never mints a random per-call key:
 an unkeyed call that gets no derived key (a `read_only` tool, a window of
 `0`, a tool listed in `MCP_IDEMPOTENCY_KEY_REQUIRED_TOOLS`, or an enterprise
 bearer that fails verification) is refused with

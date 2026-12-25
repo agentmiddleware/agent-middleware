@@ -569,6 +569,14 @@ async def lifespan(app: FastAPI):
         startup_time_s=time.monotonic() - startup_time,
     )
 
+    from .routers.mcp_standard import unmatched_client_key_required_tools
+
+    if unmatched := await unmatched_client_key_required_tools():
+        # A misspelled name would leave its tool on the retry window.
+        logger.warning(
+            "mcp_idempotency_key_required_tools_unmatched", tool_names=unmatched
+        )
+
     # Last startup step, so a failed boot never leaves the loop running.
     telemetry_pm = None
     if telemetry_analysis_enabled(settings):

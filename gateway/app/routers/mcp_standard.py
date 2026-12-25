@@ -449,6 +449,24 @@ def _effective_unkeyed_retry_window(
     return min(window, max(ttl_seconds, 0))
 
 
+def _client_key_required_tools() -> set[str]:
+    """Parsed ``MCP_IDEMPOTENCY_KEY_REQUIRED_TOOLS``."""
+    return {
+        item.strip()
+        for item in get_settings().MCP_IDEMPOTENCY_KEY_REQUIRED_TOOLS.split(",")
+        if item.strip()
+    }
+
+
+async def unmatched_client_key_required_tools() -> list[str]:
+    """Listed names that match no executable tool, so protect nothing."""
+    listed = _client_key_required_tools() - {"*"}
+    if not listed:
+        return []
+    services = await get_service_registry().list_executable()
+    return sorted(listed - {service["service_id"] for service in services})
+
+
 def _client_key_required(record: dict[str, Any] | None) -> bool:
     """Whether this tool is listed in MCP_IDEMPOTENCY_KEY_REQUIRED_TOOLS.
 
@@ -458,11 +476,7 @@ def _client_key_required(record: dict[str, Any] | None) -> bool:
     """
     if record is None:
         return False
-    listed = {
-        item.strip()
-        for item in get_settings().MCP_IDEMPOTENCY_KEY_REQUIRED_TOOLS.split(",")
-        if item.strip()
-    }
+    listed = _client_key_required_tools()
     if not listed:
         return False
     if "*" in listed and record.get("execution_backend") == "upstream_mcp":
@@ -942,7 +956,8 @@ async def _governed_tools_call(
     else:
         if not client_idempotency_key:
             # No client key and no deterministic retry slot (read-only tool,
-            # window 0, or an unverifiable enterprise bearer). A random
+            # window 0, a tool listed in MCP_IDEMPOTENCY_KEY_REQUIRED_TOOLS,
+            # or an unverifiable enterprise bearer). A random
             # per-attempt key would let a lost-response retry dispatch and
             # bill twice, so refuse before any permit, dispatch, or charge
             # (SEL-498 / #208).

@@ -449,6 +449,27 @@ def _effective_unkeyed_retry_window(
     return min(window, max(ttl_seconds, 0))
 
 
+def _client_key_required(record: dict[str, Any] | None) -> bool:
+    """Whether this tool is listed in MCP_IDEMPOTENCY_KEY_REQUIRED_TOOLS.
+
+    A listed tool gets no derived retry key: the retry window only covers a
+    retry that arrives inside it, and a later one would dispatch and bill
+    again. ``*`` lists every upstream-backed tool.
+    """
+    if record is None:
+        return False
+    listed = {
+        item.strip()
+        for item in get_settings().MCP_IDEMPOTENCY_KEY_REQUIRED_TOOLS.split(",")
+        if item.strip()
+    }
+    if not listed:
+        return False
+    if "*" in listed and record.get("execution_backend") == "upstream_mcp":
+        return True
+    return record.get("service_id") in listed
+
+
 async def _acquire_unkeyed_retry_lock(wallet_id: str, lock_key: str) -> str:
     """Serialize slot selection for one call identity; return the lock row id.
 
@@ -507,7 +528,8 @@ async def _resolve_unkeyed_retry(
 
     Returns ``(idempotency_key, permit_id)``, or None when no slot applies and
     the caller must refuse the unkeyed call (SEL-498): read-only tools (a replay would serve a
-    stale read), the window disabled, or an enterprise bearer that fails
+    stale read), the window disabled, a tool listed in
+    MCP_IDEMPOTENCY_KEY_REQUIRED_TOOLS, or an enterprise bearer that fails
     verification (the governed pipeline denies that call regardless).
 
     Under a per-identity lock:
@@ -526,6 +548,8 @@ async def _resolve_unkeyed_retry(
     )
     wallet_id = auth.wallet_id
     if window <= 0 or not wallet_id or (record is not None and record.get("read_only")):
+        return None
+    if _client_key_required(record):
         return None
     try:
         principal = _verified_enterprise_principal(auth.enterprise_bearer_token)

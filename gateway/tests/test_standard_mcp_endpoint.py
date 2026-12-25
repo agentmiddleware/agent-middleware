@@ -1854,3 +1854,93 @@ async def test_tools_call_explicit_permit_out_of_scope_is_refused_without_charge
         assert ledger_after == ledger_before
     finally:
         registry.unregister_local("standard-oos-target")
+
+
+# --- MCP_IDEMPOTENCY_KEY_REQUIRED_TOOLS: listed tools get no derived key ---
+
+
+def _settings():
+    from app.core.config import get_settings
+
+    return get_settings()
+
+
+def _require_client_key(monkeypatch, value: str) -> None:
+    monkeypatch.setattr(_settings(), "MCP_IDEMPOTENCY_KEY_REQUIRED_TOOLS", value)
+
+
+@pytest.mark.anyio
+async def test_listed_tool_refuses_unkeyed_calls_and_runs_keyed_ones_once(
+    client, standard_mcp_enabled, clean_database, monkeypatch
+):
+    tool = "keyreq-listed"
+    _require_client_key(monkeypatch, f"other-tool, {tool}")
+    caller = await provision_agent_wallet(client)
+    headers = {**caller["agent_headers"], **MCP_HEADERS}
+    invocations: list[str] = []
+    _register_counting_tool(tool, invocations)
+    try:
+        for rid in (1, 2):
+            _assert_idempotency_key_required(await _call(client, headers, tool, rid))
+        assert invocations == []
+        assert await _ledger_debits(client, caller, tool) == []
+
+        keyed = {**headers, "Idempotency-Key": "keyreq-listed-key-1"}
+        first = (await _call(client, keyed, tool, 3)).json()["result"]["receipt"]
+        again = (await _call(client, keyed, tool, 4)).json()["result"]["receipt"]
+        assert again["receipt_id"] == first["receipt_id"]
+        assert invocations == ["hi"]
+        assert len(await _ledger_debits(client, caller, tool)) == 1
+    finally:
+        get_service_registry().unregister_local(tool)
+
+
+@pytest.mark.anyio
+async def test_star_lists_upstream_tools_only(
+    client, standard_mcp_enabled, clean_database, monkeypatch
+):
+    from tests.test_duplicate_guard_effective_mode import _use_default_guard
+    from tests.test_upstream_retry_cap_enforcement import (
+        FakeUpstreamExecutor,
+        _register_upstream,
+    )
+
+    _use_default_guard(monkeypatch)
+    _require_client_key(monkeypatch, "*")
+    caller = await provision_agent_wallet(client)
+    headers = {**caller["agent_headers"], **MCP_HEADERS}
+    upstream, local = "keyreq.upstream.write", "keyreq-local"
+    executor = FakeUpstreamExecutor("success")
+    _register_upstream(upstream, executor, read_only=False)
+    invocations: list[str] = []
+    _register_counting_tool(local, invocations)
+    try:
+        _assert_idempotency_key_required(await _call(client, headers, upstream, 1))
+        assert executor.dispatch_count == 0
+        assert await _ledger_debits(client, caller, upstream) == []
+
+        # A gateway-local tool is not upstream-backed: it keeps the window.
+        assert "result" in (await _call(client, headers, local, 2)).json()
+        assert invocations == ["hi"]
+    finally:
+        get_service_registry().unregister_local(upstream)
+        get_service_registry().unregister_local(local)
+
+
+@pytest.mark.anyio
+async def test_empty_setting_keeps_the_retry_window(
+    client, standard_mcp_enabled, clean_database
+):
+    assert _settings().MCP_IDEMPOTENCY_KEY_REQUIRED_TOOLS == ""
+    tool = "keyreq-unlisted"
+    caller = await provision_agent_wallet(client)
+    headers = {**caller["agent_headers"], **MCP_HEADERS}
+    invocations: list[str] = []
+    _register_counting_tool(tool, invocations)
+    try:
+        first = (await _call(client, headers, tool, 1)).json()["result"]["receipt"]
+        replay = (await _call(client, headers, tool, 2)).json()["result"]["receipt"]
+        assert replay["receipt_id"] == first["receipt_id"]
+        assert invocations == ["hi"]
+    finally:
+        get_service_registry().unregister_local(tool)

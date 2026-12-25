@@ -494,6 +494,14 @@ class Settings(BaseSettings):
     # and a later identical retry runs and bills again.
     MCP_UNKEYED_RETRY_WINDOW_SECONDS: int = 300
 
+    # Tools that never get a derived key. An unkeyed call to a listed tool is
+    # refused with idempotency_key_required before any permit, dispatch or
+    # debit, so a retry that arrives after the retry window cannot run and
+    # bill a second time. Comma-separated public tool ids; "*" lists every
+    # tool backed by a configured upstream MCP server. Empty (default) keeps
+    # the retry window for every mutating tool.
+    MCP_IDEMPOTENCY_KEY_REQUIRED_TOOLS: str = ""
+
     @field_validator("MCP_UNKEYED_RETRY_WINDOW_SECONDS")
     @classmethod
     def _validate_unkeyed_retry_window(cls, value: int) -> int:

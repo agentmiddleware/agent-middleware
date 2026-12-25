@@ -38,13 +38,15 @@ class SameKeyDifferentPayment(Scenario):
     payload, so the request must be refused before anything runs.
 
     Per configuration the client settles the refund, then sends the same key
-    with only the payment changed. On the gateway configurations the counted
-    mismatch goes over REST ``POST /mcp/tools/{tool}/invoke``, the one
-    governed route that answers this refusal with an HTTP error status, with
-    the key in the draft's ``Idempotency-Key`` header and in the body. The same
+    with only the payment changed. On the gateway configurations the mismatch
+    goes first over REST ``POST /mcp/tools/{tool}/invoke``, the one governed
+    tool route that answers this refusal with an HTTP error status, with the
+    key in the draft's ``Idempotency-Key`` header and in the body. The same
     mismatch is then sent on ``POST /mcp/messages`` and on ``POST /mcp`` (the
-    reference MCP SDK, with the settle's permit named), so every answer shape
-    the repository documents is observed on the wire. A fresh-key control
+    reference MCP SDK, with the settle's permit named), so the answer shape of
+    each governed tool route is observed on the wire. The ``/mcp`` automatic
+    Permit path, which reports this conflict as JSON-RPC -32003, and the
+    billing and permit creation routes are not exercised. A fresh-key control
     follows, after the counters are taken.
 
     Each refusal's HTTP status, JSON-RPC code and error envelope are recorded
@@ -57,13 +59,19 @@ class SameKeyDifferentPayment(Scenario):
     On B, C and D, PASS needs every mismatched request refused with the
     documented reason, one execution for the operation (effect ledger), no
     effect against the other payment, and on the gateway configurations no
-    additional dispatch (fault layer), debit or net debit. A is OBSERVED. A run
-    whose probe changed more than the payment, whose settle did not settle,
-    whose key did not travel as intended, whose ``/mcp`` setup minted a new
-    permit, whose control did not execute, or whose mismatch was refused for
-    a reason this scenario does not measure is ERROR. A mismatch that was not
-    refused, was answered in progress, failed internally, timed out after a
-    verified settle, or was refused under another reason is FAIL.
+    additional dispatch (fault layer), debit or net debit. Whether a refusal
+    with the documented reason comes back as 409, 422 or a JSON-RPC error in
+    HTTP 200 does not change the verdict. A is OBSERVED.
+
+    A run whose probe changed more than the payment, whose settle did not
+    settle, whose key did not travel as intended, whose tool was not listed or
+    whose control did not execute is ERROR. So is a mismatch refused with
+    another status or code for a reason this scenario does not measure, or a
+    ``/mcp`` call that minted a new permit, unless the mismatch also produced
+    an effect, a dispatch or a debit, which is FAIL. A mismatch that was not
+    refused, was answered in progress, failed (a 5xx, an error tool result, a
+    broken answer, or JSON-RPC -32603 under another message), timed out, or
+    was refused with HTTP 409 or 422 under another reason is FAIL.
     """
 
     test_id = "T23"
@@ -91,10 +99,12 @@ class SameKeyDifferentPayment(Scenario):
         "it. An agent that also derives the operation id from the wrong payment "
         "would be refused by the gateway and executed by the native baseline. "
         "That case is not measured here.",
-        "HTTP statuses are recorded, not graded. The verdict rests on the "
-        "effect ledger, the fault layer and the gateway's debits; a gateway that "
-        "answered 422 would get the same verdict and a different recorded "
-        "comparison.",
+        "HTTP statuses are recorded, not graded. The verdict rests on each "
+        "mismatch being refused with the documented reason and on the effect "
+        "ledger, the fault layer and the gateway's debits. A refusal with that "
+        "reason passes whether it comes back as 409, 422 or a JSON-RPC error in "
+        "HTTP 200, so a gateway that answered 422 would get the same verdict and "
+        "a different recorded comparison.",
         "The comparison is against one revision of a work in progress Internet "
         "Draft, draft-ietf-httpapi-idempotency-key-header-09 of 21 November "
         "2026. Its status codes are recommendations (SHOULD), so a different "
@@ -111,9 +121,10 @@ class SameKeyDifferentPayment(Scenario):
         "exercised here.",
         "The mismatch is sent after the first request completed. A mismatched "
         "request sent while the first is still in flight is not produced here.",
-        "Billing REST (POST /v1/billing/charge) answers this refusal with 409 "
-        "as well and is not exercised here. A refused request writes an audit "
-        "event, which the lab does not read.",
+        "Billing REST (POST /v1/billing/charge) and permit creation answer this "
+        "refusal with 409 as well, and the POST /mcp automatic Permit path "
+        "reports it as JSON-RPC -32003; none of them is exercised here. A "
+        "refused tool call writes an audit event, which the lab does not read.",
         "The native baseline is the lab's simulated downstream. Its 409 is "
         "recorded but not compared with the draft.",
         "One process, one event loop, the in-process ASGI transport and SQLite. "
@@ -204,12 +215,14 @@ class SameKeyDifferentPayment(Scenario):
         #: exception or a body that is not JSON).
         kind: str
         result_is_error: bool | None
-        dispatch_delta: int
-        debit_delta: int
-        receipt_delta: int
-        record_delta: int
-        attempt_delta: int
-        permit_delta: int
+        #: Per-request changes. The gateway's rows are None on the direct
+        #: arms, which have no gateway; the fault layer counts both.
+        dispatch_delta: int | None
+        debit_delta: int | None
+        receipt_delta: int | None
+        record_delta: int | None
+        attempt_delta: int | None
+        permit_delta: int | None
 
     @dataclass(frozen=True)
     class Observed:
@@ -230,9 +243,14 @@ class SameKeyDifferentPayment(Scenario):
         tool_listed: bool | None
         executions: int
         probe_payment_effects: int
-        dispatch_delta: int
-        debit_delta: int
-        net_debit_delta: int
+        #: Totals across the mismatched requests; None on the direct arms.
+        dispatch_delta: int | None
+        debit_delta: int | None
+        net_debit_delta: int | None
+        receipt_delta: int | None
+        record_delta: int | None
+        attempt_delta: int | None
+        permit_delta: int | None
         control_status: str
         control_executions: int
 
@@ -317,11 +335,6 @@ class SameKeyDifferentPayment(Scenario):
                     f"{answer.surface} did not carry the key header and the "
                     "settle's permit"
                 )
-            if answer.surface == cls.standard_surface and answer.permit_delta:
-                premise.append(
-                    f"{answer.surface} minted a new permit, which enters the "
-                    "request hash"
-                )
         if o.uses_gateway and o.tool_listed is not True:
             premise.append("the refund tool was not listed to the MCP client")
         if o.control_executions != 1:
@@ -330,18 +343,27 @@ class SameKeyDifferentPayment(Scenario):
                 f"{o.control_status}, executions {o.control_executions}), so a "
                 "refusal cannot be attributed to the reused key"
             )
-        documented = cls.gateway_reason if o.uses_gateway else cls.native_reason
-        kinds = [(a, cls.classify(a, documented_reason=documented)) for a in o.answers]
-        if o.configuration != Configuration.DIRECT_NAIVE.value:
-            for answer, kind in kinds:
-                if kind == "other_refusal":
-                    premise.append(
-                        f"{answer.surface} was refused (HTTP {answer.http_status}, "
-                        f"JSON-RPC {answer.jsonrpc_code}, {answer.reason}) for a "
-                        "reason this scenario does not measure"
-                    )
         if premise or o.configuration == Configuration.DIRECT_NAIVE.value:
             return premise, []
+        # An answer this scenario does not measure is the lab's to explain,
+        # unless the mismatch also left an effect, which only the gateway or
+        # the downstream can cause.
+        unmeasured: list[str] = []
+        for answer in o.answers:
+            if answer.surface == cls.standard_surface and answer.permit_delta:
+                unmeasured.append(
+                    f"{answer.surface} minted a new permit, which enters the "
+                    "request hash"
+                )
+        documented = cls.gateway_reason if o.uses_gateway else cls.native_reason
+        kinds = [(a, cls.classify(a, documented_reason=documented)) for a in o.answers]
+        for answer, kind in kinds:
+            if kind == "other_refusal":
+                unmeasured.append(
+                    f"{answer.surface} was refused (HTTP {answer.http_status}, "
+                    f"JSON-RPC {answer.jsonrpc_code}, {answer.reason}) for a "
+                    "reason this scenario does not measure"
+                )
 
         failures: list[str] = []
         for answer, kind in kinds:
@@ -367,22 +389,25 @@ class SameKeyDifferentPayment(Scenario):
                 failures.append(
                     f"{label} was refused under a reason other than {documented}"
                 )
+        effects: list[str] = []
         if o.executions != 1:
-            failures.append(
+            effects.append(
                 f"downstream executions for the operation (effect ledger) = "
                 f"{o.executions}, want 1"
             )
         if o.probe_payment_effects:
-            failures.append(
+            effects.append(
                 f"{o.probe_payment_effects} effect(s) against the other payment "
                 "(effect ledger), want 0"
             )
         if o.uses_gateway and (o.dispatch_delta or o.debit_delta or o.net_debit_delta):
-            failures.append(
+            effects.append(
                 f"the mismatched requests moved dispatches {o.dispatch_delta}, "
                 f"debits {o.debit_delta} and net debits {o.net_debit_delta}, want 0"
             )
-        return [], failures
+        if unmeasured and not effects:
+            return unmeasured, []
+        return [], failures + effects + unmeasured
 
     @staticmethod
     def compare_with_draft(answer: Any, *, configuration: str) -> dict[str, Any]:
@@ -453,12 +478,25 @@ class SameKeyDifferentPayment(Scenario):
 
     @staticmethod
     def risk_sentences(
-        answers: tuple[Any, ...], *, dispatch_delta: int, debit_delta: int
+        answers: tuple[Any, ...],
+        *,
+        dispatch_delta: int,
+        debit_delta: int,
+        rows: dict[str, int] | None = None,
     ) -> list[str]:
-        """Remaining risks built only from observed values, so they deduplicate."""
+        """Remaining risks built only from observed values, so they deduplicate.
+
+        Only answers that refused with the documented reason are described, so
+        a sentence never calls an answer a refusal that was not one.
+        """
         cls = SameKeyDifferentPayment
         sentences: list[str] = []
-        rest = next((a for a in answers if a.surface == cls.rest_surface), None)
+        refused = [
+            a
+            for a in answers
+            if cls.classify(a, documented_reason=cls.gateway_reason) == "documented"
+        ]
+        rest = next((a for a in refused if a.surface == cls.rest_surface), None)
         recommended = cls.draft_reference["recommended_status"]
         if rest is not None and rest.http_status not in (None, recommended):
             clause = (
@@ -473,12 +511,13 @@ class SameKeyDifferentPayment(Scenario):
                 f"named a different payment with HTTP {rest.http_status} "
                 f"({rest.reason}). IETF draft-ietf-httpapi-idempotency-key-header-09, "
                 f"section 2.7, recommends 422 for a key reused with a different "
-                f"payload{clause}. The gateway's body and documentation name this "
-                f"refusal as a terminal conflict. In this run that request was "
-                f"refused on {len(answers)} routes with {dispatch_delta} additional "
-                f"dispatches and {debit_delta} additional debits."
+                f"payload{clause}. The gateway's documentation "
+                "(gateway/docs/concepts/request-keys.md) names this refusal a "
+                f"terminal conflict. In this run the same request was refused on "
+                f"{len(refused)} of {len(answers)} routes with {dispatch_delta} "
+                f"additional dispatches and {debit_delta} additional debits."
             )
-        rpc = [a for a in answers if a.jsonrpc_code is not None]
+        rpc = [a for a in refused if a.jsonrpc_code is not None]
         shapes = {(a.http_status, a.jsonrpc_code, a.reason, a.data_code) for a in rpc}
         for status, code, reason, data_code in sorted(shapes, key=repr):
             routes = " and ".join(
@@ -501,14 +540,25 @@ class SameKeyDifferentPayment(Scenario):
                 "defines HTTP statuses only and has no status to compare here."
             )
         fixes = sorted(
-            {a.envelope.get("fix") for a in answers if a.envelope.get("fix")}
+            {a.envelope.get("fix") for a in refused if a.envelope.get("fix")}
         )
         for fix in fixes:
             sentences.append(
-                f'The refusal tells the client: "{fix}". A client whose retry named '
+                f'The refusal tells the client: "{fix}" A client whose retry named '
                 "the wrong payment and follows that text sends the wrong refund "
                 "under a new key, a new request that the reused-key check does not "
                 "see; this test does not measure what happens to it."
+            )
+        if rows and any(rows.values()):
+            sentences.append(
+                "The refused mismatches added gateway rows: "
+                f"{rows.get('receipts', 0)} receipt(s), "
+                f"{rows.get('idempotency_records', 0)} governed record(s), "
+                f"{rows.get('attempts', 0)} attempt(s) and "
+                f"{rows.get('permits', 0)} permit(s). "
+                "gateway/docs/denial-details.md says this refusal creates no "
+                "signed receipt. None of them is an effect or a charge, and the "
+                "verdict does not depend on them."
             )
         return sentences
 
@@ -594,14 +644,24 @@ class SameKeyDifferentPayment(Scenario):
                 "idempotency_key": key,
             },
         }
+        headers = {**tenant.headers, "Idempotency-Key": key}
         timing = Timing.start()
-        seen: dict[str, Any] = {"surface": self.rest_surface, "kind": "refused"}
+        # The key sources are what this request carries, so a request that
+        # gets no answer is still judged on its answer, not on its key.
+        seen: dict[str, Any] = {
+            "surface": self.rest_surface,
+            "kind": "refused",
+            "key_header": True,
+            "body_key": body["mcp_context"].get("idempotency_key") is not None,
+            "key_matches": headers["Idempotency-Key"] == key
+            and body["mcp_context"].get("idempotency_key") == key,
+        }
         try:
             response = await asyncio.wait_for(
                 gateway.client.post(
                     f"/mcp/tools/{GATEWAY_TOOL_ID}/invoke",
                     json=body,
-                    headers={**tenant.headers, "Idempotency-Key": key},
+                    headers=headers,
                 ),
                 timeout=self.client_timeout_seconds,
             )
@@ -621,8 +681,7 @@ class SameKeyDifferentPayment(Scenario):
             content_type=response.headers.get("content-type"),
             x_request_id="x-request-id" in response.headers,
             key_header=sent_header is not None,
-            body_key=True,
-            key_matches=sent_header == key,
+            key_matches=sent_header == key and seen["key_matches"],
         )
         try:
             data = response.json()
@@ -704,7 +763,10 @@ class SameKeyDifferentPayment(Scenario):
             return {**seen, "kind": "broken", "reason": "response body is not JSON"}
         return {**seen, **self._jsonrpc_fields(data if isinstance(data, dict) else {})}
 
-    def _jsonrpc_fields(self, data: dict[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def _jsonrpc_fields(data: dict[str, Any]) -> dict[str, Any]:
+        """Read a JSON-RPC answer, or the error envelope a non-JSON-RPC error has."""
+        cls = SameKeyDifferentPayment
         error = data.get("error")
         if isinstance(error, dict):
             extra = error.get("data") if isinstance(error.get("data"), dict) else {}
@@ -712,10 +774,17 @@ class SameKeyDifferentPayment(Scenario):
                 "jsonrpc_code": error.get("code"),
                 "reason": error.get("message"),
                 "data_code": extra.get("code"),
-                "envelope": self._envelope(extra),
+                "envelope": cls._envelope(extra),
             }
-        result = data.get("result") if isinstance(data.get("result"), dict) else {}
-        return {"kind": "result", "result_is_error": bool(result.get("isError"))}
+        result = data.get("result")
+        if isinstance(result, dict):
+            return {"kind": "result", "result_is_error": bool(result.get("isError"))}
+        detail = data.get("detail") if isinstance(data.get("detail"), dict) else {}
+        return {
+            "reason": detail.get("error") or data.get("code") or data.get("message"),
+            "data_code": data.get("code"),
+            "envelope": cls._envelope(data),
+        }
 
     @staticmethod
     def _answer(
@@ -736,12 +805,12 @@ class SameKeyDifferentPayment(Scenario):
             envelope=dict(seen.get("envelope") or {}),
             kind=seen.get("kind", "refused"),
             result_is_error=seen.get("result_is_error"),
-            dispatch_delta=deltas.get("dispatches", 0),
-            debit_delta=deltas.get("debits", 0),
-            receipt_delta=deltas.get("receipts", 0),
-            record_delta=deltas.get("idempotency_records", 0),
-            attempt_delta=deltas.get("attempts", 0),
-            permit_delta=deltas.get("permits", 0),
+            dispatch_delta=deltas.get("dispatches"),
+            debit_delta=deltas.get("debits"),
+            receipt_delta=deltas.get("receipts"),
+            record_delta=deltas.get("idempotency_records"),
+            attempt_delta=deltas.get("attempts"),
+            permit_delta=deltas.get("permits"),
         )
 
     async def _state(self, target: Target, op: str) -> dict[str, Any]:
@@ -811,6 +880,46 @@ class SameKeyDifferentPayment(Scenario):
             receipt=seen.get("receipt"),
         )
 
+    @staticmethod
+    def _standard_answer(
+        seen: dict[str, Any],
+        request: dict[str, Any],
+        response: dict[str, Any],
+        outcome: dict[str, Any],
+    ) -> dict[str, Any]:
+        """The ``POST /mcp`` answer, from the tap and what the SDK raised.
+
+        The answer the tap saw on the wire wins over what the SDK made of it;
+        without one, an McpError's own fields are used, and an exception with
+        no answer is a broken answer.
+        """
+        cls = SameKeyDifferentPayment
+        seen = {"kind": "refused", **seen, **request}
+        if response:
+            seen.update(
+                http_status=response["http_status"],
+                content_type=response["content_type"],
+                x_request_id=response["x_request_id"],
+            )
+        kind = outcome.get("kind")
+        if kind == "result":
+            seen.update(kind="result", result_is_error=outcome["result_is_error"])
+        elif kind == "mcp_error" and outcome.get("code") == 408:
+            seen.update(kind="timeout")
+        elif response:
+            seen.update(cls._jsonrpc_fields(response["body"]))
+        elif kind == "mcp_error":
+            data = outcome.get("data") if isinstance(outcome.get("data"), dict) else {}
+            seen.update(
+                jsonrpc_code=outcome.get("code"),
+                reason=outcome.get("message"),
+                data_code=data.get("code"),
+                envelope=cls._envelope(data),
+            )
+        else:
+            seen.update(kind="broken", reason=outcome.get("name") or "no answer")
+        return seen
+
     async def run_configuration(
         self, target: Target, log: EventLog
     ) -> ConfigurationResult:
@@ -864,7 +973,9 @@ class SameKeyDifferentPayment(Scenario):
             settle_status = first.status
             executions_after_settle = target.ledger.execution_count(op)
             other_before = other_payment_effects()
+            dispatches_before = target.injector.dispatch_count(op)
             second = await target.agent.submit(identity.retry(), probe)
+            probe_dispatches = target.injector.dispatch_count(op) - dispatches_before
             seen = {
                 "surface": self.direct_surface,
                 "kind": "result"
@@ -878,7 +989,7 @@ class SameKeyDifferentPayment(Scenario):
                 "result_is_error": False,
                 "latency_ms": second.latency_ms,
             }
-            answers.append(self._answer(seen, {}))
+            answers.append(self._answer(seen, {"dispatches": probe_dispatches}))
             attempts = [first, second]
             measurements = await self.measure(target, attempts, operation_ids=[op])
             control = await target.agent.submit(control_identity, control_refund)
@@ -958,45 +1069,53 @@ class SameKeyDifferentPayment(Scenario):
 
             before = after
             tap = self.Tap(key=key, permit_meta_key=self.permit_meta_key)
-            standard_seen: dict[str, Any] = {
-                "surface": self.standard_surface,
-                "kind": "refused",
-            }
-            timing = Timing.start()
-            with gateway.standard_endpoint_enabled():
-                async with gateway.mcp_client_session(
-                    tenant, idempotency_key=key, event_hooks=tap.hooks()
-                ) as session:
-                    await session.initialize()
-                    listed = await session.list_tools()
-                    tool_listed = any(
-                        tool.name == GATEWAY_TOOL_ID for tool in listed.tools
-                    )
-                    try:
-                        result = await session.call_tool(
-                            GATEWAY_TOOL_ID,
-                            probe.as_dict(),
-                            read_timeout_seconds=timedelta(
-                                seconds=self.client_timeout_seconds
-                            ),
-                            meta={self.permit_meta_key: permit_id},
+            outcome: dict[str, Any] = {}
+            call_ms = 0.0
+            # The SDK fails its session on a non-2xx answer or an app error,
+            # which surfaces as an exception group, not an McpError. The tap
+            # has already seen the answer by then, so the answer is judged,
+            # not the harness.
+            try:
+                with gateway.standard_endpoint_enabled():
+                    async with gateway.mcp_client_session(
+                        tenant, idempotency_key=key, event_hooks=tap.hooks()
+                    ) as session:
+                        await session.initialize()
+                        listed = await session.list_tools()
+                        tool_listed = any(
+                            tool.name == GATEWAY_TOOL_ID for tool in listed.tools
                         )
-                        standard_seen.update(
-                            kind="result", result_is_error=bool(result.isError)
-                        )
-                    except McpError as exc:
-                        if exc.error.code == 408:
-                            standard_seen.update(kind="timeout")
-            standard_seen["latency_ms"] = timing.elapsed_ms
-            standard_seen.update(tap.request)
-            if tap.response:
-                standard_seen.update(
-                    http_status=tap.response["http_status"],
-                    content_type=tap.response["content_type"],
-                    x_request_id=tap.response["x_request_id"],
-                )
-                if standard_seen["kind"] == "refused":
-                    standard_seen.update(self._jsonrpc_fields(tap.response["body"]))
+                        timing = Timing.start()
+                        try:
+                            result = await session.call_tool(
+                                GATEWAY_TOOL_ID,
+                                probe.as_dict(),
+                                read_timeout_seconds=timedelta(
+                                    seconds=self.client_timeout_seconds
+                                ),
+                                meta={self.permit_meta_key: permit_id},
+                            )
+                            outcome = {
+                                "kind": "result",
+                                "result_is_error": bool(result.isError),
+                            }
+                        except McpError as exc:
+                            outcome = {
+                                "kind": "mcp_error",
+                                "code": exc.error.code,
+                                "message": exc.error.message,
+                                "data": exc.error.data,
+                            }
+                        finally:
+                            call_ms = timing.elapsed_ms
+            except Exception as exc:
+                outcome = outcome or {"kind": "exception", "name": type(exc).__name__}
+            standard_seen = self._standard_answer(
+                {"surface": self.standard_surface, "latency_ms": call_ms},
+                tap.request,
+                tap.response,
+                outcome,
+            )
             after = await self._state(target, op)
             answers.append(self._answer(standard_seen, self._delta(before, after)))
             attempts.append(
@@ -1029,7 +1148,7 @@ class SameKeyDifferentPayment(Scenario):
         totals = (
             self._delta(states["after_settle"], states["after_probes"])
             if target.uses_gateway
-            else {"dispatches": 0, "debits": 0, "net_debits": 0}
+            else None
         )
         observed = self.Observed(
             configuration=configuration,
@@ -1037,7 +1156,9 @@ class SameKeyDifferentPayment(Scenario):
             changed_fields=changed,
             operation_id_held=probe.operation_id == settled.operation_id,
             native_idempotency=bool(service.native_idempotency),
-            native_scope=getattr(service, "native_scope", None),
+            native_scope=getattr(service, "native_scope", None)
+            if service.native_idempotency
+            else None,
             settle_status=settle_status,
             settle_receipt_outcome=settle_receipt_outcome,
             executions_after_settle=executions_after_settle,
@@ -1051,9 +1172,13 @@ class SameKeyDifferentPayment(Scenario):
                 for e in target.ledger.effects()
                 if e.payment_id == self.probe_payment_id and e.operation_id == op
             ),
-            dispatch_delta=totals["dispatches"],
-            debit_delta=totals["debits"],
-            net_debit_delta=totals["net_debits"],
+            dispatch_delta=totals["dispatches"] if totals else None,
+            debit_delta=totals["debits"] if totals else None,
+            net_debit_delta=totals["net_debits"] if totals else None,
+            receipt_delta=totals["receipts"] if totals else None,
+            record_delta=totals["idempotency_records"] if totals else None,
+            attempt_delta=totals["attempts"] if totals else None,
+            permit_delta=totals["permits"] if totals else None,
             control_status=control_status,
             control_executions=target.ledger.execution_count(control_op),
         )
@@ -1074,8 +1199,17 @@ class SameKeyDifferentPayment(Scenario):
                 tuple(answers),
                 dispatch_delta=totals["dispatches"],
                 debit_delta=totals["debits"],
+                rows={
+                    name: totals[name]
+                    for name in (
+                        "receipts",
+                        "idempotency_records",
+                        "attempts",
+                        "permits",
+                    )
+                },
             )
-            if target.uses_gateway and not premise_errors
+            if totals is not None and verdict is Verdict.PASS
             else []
         )
         observation = self._observation(
@@ -1151,37 +1285,57 @@ class SameKeyDifferentPayment(Scenario):
                 + "; ".join(premise_errors)
                 + "."
             )
-        routes = "; ".join(
-            f"{a.surface} answered HTTP {a.http_status}"
-            + (f", JSON-RPC {a.jsonrpc_code}" if a.jsonrpc_code is not None else "")
-            + (f" ({a.reason})" if a.reason else "")
-            for a in o.answers
-        )
         cls = SameKeyDifferentPayment
+
+        def answered(a: Any) -> str:
+            if a.kind == "timeout":
+                return (
+                    f"{a.surface} gave no answer within "
+                    f"{cls.client_timeout_seconds:g} s"
+                )
+            if a.kind == "broken" and a.http_status is None:
+                return f"{a.surface} broke ({a.reason})"
+            return (
+                f"{a.surface} answered HTTP {a.http_status}"
+                + (f", JSON-RPC {a.jsonrpc_code}" if a.jsonrpc_code is not None else "")
+                + (f" ({a.reason})" if a.reason else "")
+            )
+
+        routes = "; ".join(answered(a) for a in o.answers)
         text = (
             f"The client settled a refund for payment {cls.settled_payment_id}, "
             "then sent the same key with only the payment changed to "
             f"{cls.probe_payment_id}. {routes}. "
         )
         if verdict is Verdict.OBSERVED:
-            return (
-                text
-                + f"The effect ledger recorded {o.executions} execution(s) under the "
+            counted = (
+                f"The effect ledger recorded {o.executions} execution(s) under the "
                 f"operation, {o.probe_payment_effects} of them against the other "
-                "payment: the counted second effect is a different refund under the "
-                "same operation id, not a repeat of the first."
+                "payment"
             )
+            if o.executions == 2 and o.probe_payment_effects == 1:
+                return (
+                    text + counted + ": the counted second effect is a different "
+                    "refund under the same operation id, not a repeat of the first."
+                )
+            return text + counted + "."
         if verdict is Verdict.PASS:
+            if not o.uses_gateway:
+                return (
+                    text + f"Independent instruments: the effect ledger recorded "
+                    f"{o.executions} execution(s) and none against the other "
+                    "payment. The native baseline's answer is recorded in "
+                    "extra.status_record and not compared with draft-09."
+                )
             return (
                 text + f"Independent instruments: the effect ledger recorded "
-                f"{o.executions} execution(s) and none against the other payment"
-                + (
-                    f"; the fault layer saw {o.dispatch_delta} additional dispatches"
-                    f" and the gateway {o.debit_delta} additional debits"
-                    if o.uses_gateway
-                    else ""
-                )
-                + ". The HTTP status of each refusal is recorded against IETF "
-                "draft-09 in extra.status_record; it does not decide this verdict."
+                f"{o.executions} execution(s) and none against the other payment; "
+                f"the fault layer saw {o.dispatch_delta} additional dispatches and "
+                f"the gateway {o.debit_delta} additional debits. Gateway-reported, "
+                f"the mismatches added {o.receipt_delta} receipt(s), "
+                f"{o.record_delta} governed record(s), {o.attempt_delta} "
+                f"attempt(s) and {o.permit_delta} permit(s). The HTTP status of "
+                "each refusal is recorded against IETF draft-09 in "
+                "extra.status_record; it does not decide this verdict."
             )
         return text + "Guarantee not met: " + "; ".join(failures) + "."

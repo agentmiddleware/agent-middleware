@@ -11,15 +11,18 @@ the judge never handles a product record.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import inspect
 import json
 import re
+from types import SimpleNamespace
 
 import httpx
 import pytest
 
 from failure_lab.configurations import Configuration
+from failure_lab.scenarios.base import Verdict
 from failure_lab.scenarios.t23_same_key_different_payment import (
     SameKeyDifferentPayment,
 )
@@ -83,12 +86,12 @@ def _answer(surface: str, **changes) -> Answer:
         "envelope": {} if native else dict(_ENVELOPE),
         "kind": "refused",
         "result_is_error": None,
-        "dispatch_delta": 0,
-        "debit_delta": 0,
-        "receipt_delta": 0,
-        "record_delta": 0,
-        "attempt_delta": 0,
-        "permit_delta": 0,
+        "dispatch_delta": 1 if native else 0,
+        "debit_delta": None if native else 0,
+        "receipt_delta": None if native else 0,
+        "record_delta": None if native else 0,
+        "attempt_delta": None if native else 0,
+        "permit_delta": None if native else 0,
         **shapes[surface],
     }
     fields.update(changes)
@@ -125,9 +128,13 @@ def _held(configuration: str = Configuration.GATEWAY_NAIVE.value) -> Observed:
         tool_listed=True if uses_gateway else None,
         executions=1,
         probe_payment_effects=0,
-        dispatch_delta=0,
-        debit_delta=0,
-        net_debit_delta=0,
+        dispatch_delta=0 if uses_gateway else None,
+        debit_delta=0 if uses_gateway else None,
+        net_debit_delta=0 if uses_gateway else None,
+        receipt_delta=0 if uses_gateway else None,
+        record_delta=0 if uses_gateway else None,
+        attempt_delta=0 if uses_gateway else None,
+        permit_delta=0 if uses_gateway else None,
         control_status="success" if uses_gateway else "succeeded",
         control_executions=1,
     )
@@ -274,6 +281,46 @@ def test_a_native_baseline_not_keyed_on_the_operation_is_an_error():
     premise, failures = T23.judge(observed)
     assert failures == []
     assert any("not keyed on the operation id" in line for line in premise)
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda o: _replace_answer(
+            o, T23.rest_surface, http_status=403, reason="permit_revoked"
+        ),
+        lambda o: _replace_answer(o, T23.standard_surface, permit_delta=1),
+    ],
+)
+def test_an_unmeasured_answer_with_no_effect_is_an_error(mutate):
+    premise, failures = T23.judge(mutate(_held()))
+    assert premise and failures == []
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda o: _replace_answer(
+            dataclasses.replace(o, executions=2, probe_payment_effects=1),
+            T23.rest_surface,
+            http_status=403,
+            reason="permit_revoked",
+        ),
+        lambda o: _replace_answer(
+            dataclasses.replace(o, dispatch_delta=1, debit_delta=1),
+            T23.standard_surface,
+            permit_delta=1,
+        ),
+    ],
+)
+def test_an_unmeasured_answer_does_not_hide_an_effect(mutate):
+    """Only the gateway or the downstream can cause the effect, so it reads FAIL."""
+    premise, failures = T23.judge(mutate(_held()))
+    assert premise == []
+    assert any("want 1" in line or "want 0" in line for line in failures), failures
+    assert any(
+        "does not measure" in line or "minted a new permit" in line for line in failures
+    ), failures
 
 
 def test_a_premise_error_suppresses_the_failures_it_would_otherwise_cause():
@@ -500,10 +547,12 @@ def test_the_risks_name_the_status_the_jsonrpc_shape_and_the_fix_text():
     rest, rpc, fix = sentences
     assert "HTTP 409 (idempotency_key_reused)" in rest
     assert "recommends 422" in rest and "uses 409 for a retry" in rest
-    assert "refused on 3 routes with 0 additional dispatches" in rest
+    assert "refused on 3 of 3 routes with 0 additional dispatches" in rest
+    assert "documentation (gateway/docs/concepts/request-keys.md)" in rest
+    assert "body and documentation" not in rest
     assert rpc.startswith("On POST /mcp and POST /mcp/messages")
     assert "also used for internal errors" in rpc
-    assert _ENVELOPE["fix"] in fix
+    assert f'"{_ENVELOPE["fix"]}" A client' in fix
 
 
 def test_the_risks_are_built_from_observed_values_so_they_deduplicate():
@@ -528,6 +577,76 @@ def test_a_jsonrpc_code_without_the_data_code_is_not_explained_as_the_conflict()
     )
     sentences = T23.risk_sentences(answers, dispatch_delta=0, debit_delta=0)
     assert not any("also used for internal errors" in s for s in sentences)
+
+
+def test_an_answer_that_was_not_a_refusal_is_not_described_as_one():
+    answers = _gateway_answers(
+        **{T23.rest_surface: {"kind": "result", "http_status": 200, "reason": None}}
+    )
+    sentences = T23.risk_sentences(answers, dispatch_delta=1, debit_delta=1)
+    assert not any(s.startswith(f"On {T23.rest_surface}") for s in sentences)
+    in_progress = _gateway_answers(
+        **{T23.rest_surface: {"reason": T23.in_progress_reason}}
+    )
+    sentences = T23.risk_sentences(in_progress, dispatch_delta=0, debit_delta=0)
+    assert not any(s.startswith(f"On {T23.rest_surface}") for s in sentences)
+
+
+def test_added_gateway_rows_are_named_only_when_there_are_some():
+    none = T23.risk_sentences(
+        _gateway_answers(),
+        dispatch_delta=0,
+        debit_delta=0,
+        rows={"receipts": 0, "idempotency_records": 0, "attempts": 0, "permits": 0},
+    )
+    assert not any("added gateway rows" in s for s in none)
+    some = T23.risk_sentences(
+        _gateway_answers(),
+        dispatch_delta=0,
+        debit_delta=0,
+        rows={"receipts": 1, "idempotency_records": 0, "attempts": 0, "permits": 0},
+    )
+    assert any("1 receipt(s)" in s and "denial-details.md" in s for s in some)
+
+
+def _observation_text(observed: Observed, verdict: Verdict) -> str:
+    premise, failures = T23.judge(observed)
+    return T23._observation(
+        observed, verdict=verdict, premise_errors=premise, failures=failures
+    )
+
+
+def test_the_naive_baseline_text_follows_the_counts():
+    naive = _held(Configuration.DIRECT_NAIVE.value)
+    two = dataclasses.replace(naive, executions=2, probe_payment_effects=1)
+    assert "a different refund under the same operation id" in _observation_text(
+        two, Verdict.OBSERVED
+    )
+    one = dataclasses.replace(naive, executions=1, probe_payment_effects=0)
+    text = _observation_text(one, Verdict.OBSERVED)
+    assert "a different refund" not in text
+    assert "1 execution(s) under the operation, 0 of them" in text
+
+
+def test_the_native_baseline_is_not_said_to_be_compared_with_the_draft():
+    text = _observation_text(_held(Configuration.DIRECT_NATIVE.value), Verdict.PASS)
+    assert "not compared with draft-09" in text
+    assert "recorded against IETF" not in text
+
+
+def test_the_gateway_pass_text_names_the_rows_it_compared():
+    text = _observation_text(_held(), Verdict.PASS)
+    assert "0 receipt(s), 0 governed record(s), 0 attempt(s) and 0 permit(s)" in text
+    assert "recorded against IETF draft-09" in text
+
+
+def test_an_unanswered_probe_is_not_said_to_have_answered():
+    observed = _replace_answer(
+        _held(), T23.rest_surface, kind="timeout", http_status=None
+    )
+    text = _observation_text(observed, Verdict.FAIL)
+    assert f"{T23.rest_surface} gave no answer within 5 s" in text
+    assert "answered HTTP None" not in text
 
 
 def test_no_dash_characters_in_the_copy():
@@ -622,7 +741,6 @@ async def test_the_tap_never_keeps_a_key_or_credential():
 
 def test_jsonrpc_fields_read_the_error_object_and_its_data_code():
     fields = T23._jsonrpc_fields(
-        T23,
         {
             "error": {
                 "code": -32603,
@@ -637,8 +755,182 @@ def test_jsonrpc_fields_read_the_error_object_and_its_data_code():
         "data_code": T23.gateway_reason,
         "envelope": dict(_ENVELOPE),
     }
-    result = T23._jsonrpc_fields(T23, {"result": {"isError": True}})
+    result = T23._jsonrpc_fields({"result": {"isError": True}})
     assert result == {"kind": "result", "result_is_error": True}
+
+
+def test_a_body_with_no_result_is_not_read_as_a_result():
+    """A non-JSON-RPC error envelope stays a refusal and keeps its code."""
+    envelope = {"detail": "Forbidden", "code": "forbidden", "message": "Forbidden"}
+    fields = T23._jsonrpc_fields(envelope)
+    assert "kind" not in fields
+    assert fields["reason"] == "forbidden" and fields["data_code"] == "forbidden"
+    assert T23._jsonrpc_fields({})["reason"] is None
+
+
+# -- the POST /mcp answer --------------------------------------------------------------
+
+
+_SENT = {"key_header": True, "key_matches": True, "permit_reference": True}
+_ERROR_BODY = {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "error": {"code": -32603, "message": T23.gateway_reason, "data": dict(_ENVELOPE)},
+}
+
+
+def _standard(response: dict, outcome: dict, request: dict = _SENT) -> Answer:
+    seen = T23._standard_answer(
+        {"surface": T23.standard_surface, "latency_ms": 1.0}, request, response, outcome
+    )
+    return T23._answer(seen, {"permits": 0})
+
+
+def _wire(status: int, body: dict) -> dict:
+    return {
+        "http_status": status,
+        "content_type": "application/json",
+        "x_request_id": False,
+        "body": body,
+    }
+
+
+def _verdict_with_standard(answer: Answer) -> tuple[list[str], list[str]]:
+    observed = _held()
+    return T23.judge(
+        dataclasses.replace(
+            observed,
+            answers=tuple(
+                answer if a.surface == T23.standard_surface else a
+                for a in observed.answers
+            ),
+        )
+    )
+
+
+def test_the_documented_jsonrpc_refusal_is_read_from_the_wire():
+    answer = _standard(
+        _wire(200, _ERROR_BODY),
+        {"kind": "mcp_error", "code": -32603, "message": T23.gateway_reason},
+    )
+    assert (answer.kind, answer.jsonrpc_code, answer.reason) == (
+        "refused",
+        -32603,
+        T23.gateway_reason,
+    )
+    assert _verdict_with_standard(answer) == ([], [])
+
+
+def test_a_documented_refusal_under_409_or_422_on_mcp_still_passes():
+    """The SDK raises on a non-2xx answer; the answer, not the harness, is judged."""
+    for status in (409, 422):
+        answer = _standard(
+            _wire(status, _ERROR_BODY), {"kind": "exception", "name": "ExceptionGroup"}
+        )
+        assert answer.http_status == status
+        assert _verdict_with_standard(answer) == ([], [])
+
+
+def test_a_5xx_on_mcp_is_the_gateways_failure_not_the_harness():
+    answer = _standard(
+        _wire(500, {"code": "internal_error", "message": "Internal Server Error"}),
+        {"kind": "exception", "name": "ExceptionGroup"},
+    )
+    premise, failures = _verdict_with_standard(answer)
+    assert premise == []
+    assert failures and "failed instead of refusing" in failures[0]
+
+
+def test_an_app_exception_after_the_call_was_sent_is_a_broken_answer():
+    answer = _standard({}, {"kind": "exception", "name": "RuntimeError"})
+    assert (answer.kind, answer.reason) == ("broken", "RuntimeError")
+    premise, failures = _verdict_with_standard(answer)
+    assert premise == []
+    assert failures and "failed instead of refusing" in failures[0]
+
+
+def test_an_mcp_error_with_no_answer_on_the_wire_keeps_its_own_fields():
+    answer = _standard(
+        {},
+        {
+            "kind": "mcp_error",
+            "code": -32603,
+            "message": T23.gateway_reason,
+            "data": {"code": T23.gateway_reason},
+        },
+    )
+    assert (answer.jsonrpc_code, answer.reason, answer.data_code) == (
+        -32603,
+        T23.gateway_reason,
+        T23.gateway_reason,
+    )
+
+
+def test_an_mcp_read_timeout_is_a_timeout():
+    answer = _standard({}, {"kind": "mcp_error", "code": 408, "message": "timed out"})
+    assert answer.kind == "timeout"
+    premise, failures = _verdict_with_standard(answer)
+    assert premise == [] and "gave no answer" in failures[0]
+
+
+def test_a_failure_before_the_tool_call_went_out_is_an_error():
+    """No tools/call on the wire means no key travelled: the harness, not the gateway."""
+    answer = _standard({}, {"kind": "exception", "name": "ExceptionGroup"}, request={})
+    premise, failures = _verdict_with_standard(answer)
+    assert failures == []
+    assert any("did not carry" in line for line in premise), premise
+
+
+# -- the REST probe without an answer -------------------------------------------------------
+
+
+class _Client:
+    def __init__(self, behaviour: str) -> None:
+        self.behaviour = behaviour
+
+    async def post(self, url: str, json: dict, headers: dict) -> httpx.Response:
+        if self.behaviour == "hang":
+            await asyncio.sleep(5)
+        raise httpx.ConnectError("refused by the test")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("behaviour", "phrase"),
+    [
+        ("hang", "gave no answer to a terminal conflict"),
+        ("raise", "failed instead of refusing as documented"),
+    ],
+)
+async def test_a_rest_probe_with_no_answer_is_judged_on_the_answer(behaviour, phrase):
+    """A timeout or a broken connection keeps the key it sent, so it reads FAIL."""
+    scenario = T23()
+    scenario.client_timeout_seconds = 0.05
+    seen, response = await scenario._rest(
+        SimpleNamespace(client=_Client(behaviour)),
+        SimpleNamespace(wallet_id=None, headers={"X-API-Key": _API_KEY_VALUE}),
+        permit_id="client-chosen",
+        key=_KEY,
+        arguments={"payment_id": T23.probe_payment_id},
+    )
+    assert response is None
+    assert (seen["key_header"], seen["body_key"], seen["key_matches"]) == (
+        True,
+        True,
+        True,
+    )
+    answer = T23._answer(seen, {"dispatches": 0, "debits": 0, "permits": 0})
+    observed = _replace_answer(_held(), T23.rest_surface)
+    observed = dataclasses.replace(
+        observed,
+        answers=(
+            answer,
+            *(a for a in observed.answers if a.surface != T23.rest_surface),
+        ),
+    )
+    premise, failures = T23.judge(observed)
+    assert premise == []
+    assert any(phrase in line for line in failures), failures
 
 
 # -- definition --------------------------------------------------------------------

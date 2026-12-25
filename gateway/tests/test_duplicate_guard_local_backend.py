@@ -9,8 +9,10 @@ mode (auto), same denial reason, same permit opt-out.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from datetime import timedelta
+from decimal import Decimal
 from typing import Any
 
 import pytest
@@ -20,9 +22,10 @@ from sqlalchemy import func, select
 from app.core.config import DuplicateGuardMode, get_settings
 from app.core.time import utc_now
 from app.db.database import get_session_factory
-from app.db.models import LedgerEntryModel, ReceiptModel
+from app.db.models import LedgerEntryModel, PermitModel, ReceiptModel
 from app.main import app
 from app.services.mcp_dispatch_attempts import governed_tool_is_read_only
+from app.services.permits import find_blocking_duplicate_receipt
 from app.schemas.billing import ServiceCategory
 from app.services.service_registry import get_service_registry
 from tests.test_trust_helpers import BOOTSTRAP_HEADERS, provision_agent_wallet
@@ -314,5 +317,123 @@ async def test_local_read_only_tool_duplicate_is_only_logged(
             and "effective_mode=log" in record.getMessage()
             for record in caplog.records
         )
+    finally:
+        get_service_registry().unregister_local(tool_name)
+
+
+@pytest.mark.anyio
+async def test_local_pre_dispatch_failure_receipt_does_not_block(
+    client, clean_database, monkeypatch
+):
+    """A failed_refunded receipt with no ledger entry must not block.
+
+    The upstream prepare path finalizes a failed_refunded receipt when
+    nothing was dispatched; that receipt carries no ledger entry. The
+    local lookup mirrors the dispatch-attempt rule that a pre-dispatch
+    error cannot block, so it counts only receipts carrying a ledger
+    entry. A charged failure (a ledger entry exists) still blocks, and
+    so does a success.
+    """
+    _use_default_guard(monkeypatch)
+    provisioned = await provision_agent_wallet(client)
+    wallet_id = provisioned["agent_wallet_id"]
+    tool_name = "guard.local.prepare.failure"
+    runs = _register_local(tool_name, read_only=False)
+    try:
+        permit_id = await _permit(
+            client,
+            wallet_id=wallet_id,
+            key_id=provisioned["key_id"],
+            tool_name=tool_name,
+            idem_key="permit-guard-local-prepare-failure",
+        )
+        first = await client.post(
+            "/mcp/messages",
+            json=_call_body(
+                tool_name=tool_name,
+                wallet_id=wallet_id,
+                permit_id=permit_id,
+                idempotency_key="guard-local-prepare-1",
+                message="charged-call",
+            ),
+            headers=provisioned["agent_headers"],
+        )
+        assert first.status_code == 200, first.text
+        assert runs["count"] == 1
+
+        factory = get_session_factory()
+        async with factory() as session:
+            permit_model = await session.get(PermitModel, permit_id)
+            assert permit_model is not None
+            success_receipt = (
+                await session.execute(
+                    select(ReceiptModel).where(
+                        ReceiptModel.permit_id == permit_id,
+                        ReceiptModel.outcome == "success",
+                    )
+                )
+            ).scalar_one()
+            assert success_receipt.ledger_entry_id is not None
+            uncharged_hash = hashlib.sha256(b"prepare-failure-seed").hexdigest()
+            charged_hash = hashlib.sha256(b"charged-failure-seed").hexdigest()
+            session.add(
+                ReceiptModel(
+                    receipt_id="rcpt-prepare-failure-seed",
+                    permit_id=permit_id,
+                    wallet_id=wallet_id,
+                    key_id=provisioned["key_id"],
+                    tool=tool_name,
+                    request_hash=uncharged_hash,
+                    response_hash=None,
+                    ledger_entry_id=None,
+                    credits_authorized=Decimal("2"),
+                    credits_charged=Decimal("0"),
+                    outcome="failed_refunded",
+                    reason_code="upstream_prepare_failed",
+                    signature=success_receipt.signature,
+                    signature_key_id=success_receipt.signature_key_id,
+                )
+            )
+            session.add(
+                ReceiptModel(
+                    receipt_id="rcpt-charged-failure-seed",
+                    permit_id=permit_id,
+                    wallet_id=wallet_id,
+                    key_id=provisioned["key_id"],
+                    tool=tool_name,
+                    request_hash=charged_hash,
+                    response_hash=None,
+                    ledger_entry_id=success_receipt.ledger_entry_id,
+                    credits_authorized=Decimal("2"),
+                    credits_charged=Decimal("0"),
+                    outcome="failed_refunded",
+                    reason_code="tool_execution_failed",
+                    signature=success_receipt.signature,
+                    signature_key_id=success_receipt.signature_key_id,
+                )
+            )
+            await session.commit()
+
+            # The pre-dispatch failure receipt does not block.
+            assert (
+                await find_blocking_duplicate_receipt(
+                    session, permit_model, tool_name, uncharged_hash
+                )
+            ) is None
+            # A charged failure still blocks.
+            charged_block = await find_blocking_duplicate_receipt(
+                session, permit_model, tool_name, charged_hash
+            )
+            assert charged_block is not None
+            assert charged_block.receipt_id == "rcpt-charged-failure-seed"
+            # And the real success still blocks: the filter's main case.
+            success_block = await find_blocking_duplicate_receipt(
+                session,
+                permit_model,
+                tool_name,
+                success_receipt.request_hash,
+            )
+            assert success_block is not None
+            assert success_block.receipt_id == success_receipt.receipt_id
     finally:
         get_service_registry().unregister_local(tool_name)

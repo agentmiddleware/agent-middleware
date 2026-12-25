@@ -2043,7 +2043,13 @@ async def _execute_registered_tool_inner(
     demo_replay = None
     demo_settings = get_settings()
     demo_tools = demo_settings.demo_allowed_tools_list
-    if demo_tools or demo_settings.MCP_DEMO_ECHO_ENABLED:
+    # Fail closed: with the demo tenant on, an empty allow-list must deny
+    # demo wallets every tool rather than skip this gate.
+    if (
+        demo_tools
+        or demo_settings.MCP_DEMO_ECHO_ENABLED
+        or demo_settings.ENABLE_DEMO_TENANT
+    ):
         demo_wallet = await _is_demo_wallet(wallet_id)
         dedicated_demo = demo_settings.MCP_DEMO_ECHO_ENABLED and (
             demo_wallet or auth.tenant == DEMO_TENANT_LABEL
@@ -2077,7 +2083,7 @@ async def _execute_registered_tool_inner(
                     status_code=stored.status_code,
                 ),
             )
-        elif demo_wallet and demo_tools and tool_name not in demo_tools:
+        elif demo_wallet and tool_name not in demo_tools:
             raise OriginDenied("demo_tool_not_allowed")
 
     _ensure_local_mcp_tools_registered()

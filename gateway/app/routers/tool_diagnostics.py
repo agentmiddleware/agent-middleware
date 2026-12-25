@@ -157,11 +157,7 @@ async def preflight_tool(
     if wallet is None:
         return reply.deny("wallet_access_denied")
     reply.wallet = wallet_snapshot(wallet)
-    if (
-        wallet.tenant == "demo"
-        and settings.demo_allowed_tools_list
-        and body.tool not in settings.demo_allowed_tools_list
-    ):
+    if wallet.tenant == "demo" and body.tool not in settings.demo_allowed_tools_list:
         return reply.deny("demo_tool_not_allowed")
     try:
         await _assert_replay_iga_access(auth=auth, tool_name=body.tool)

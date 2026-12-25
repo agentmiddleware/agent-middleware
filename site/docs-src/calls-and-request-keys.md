@@ -33,4 +33,6 @@ For upstream MCP tools, send the same optional `intent_id` on the original Call 
 
 For the same wallet, Permit and request, that ID lets the gateway recognize the action even under a different Request key. It returns the prior Receipt when finalized or `idempotency_in_progress` while the Call is running. A different request with that intent ID in the same scope is refused.
 
+If your client sends its own idempotency key to the downstream inside the tool arguments and mints a new one after a restart, the retry is a different request, so the gateway's duplicate check does not match it and the Call can dispatch and charge again. Derive the `intent_id` from the business operation, such as the invoice or order ID, and keep it across restarts: the retry is then refused with `intent_id_reused` before dispatch. The binding is per wallet and Permit, so a retry under a new Permit is not covered.
+
 Read [Permits](/docs/permits/), [Receipts](/docs/receipts/), and [Limits](/docs/limits/) before relying on a Call for a consequential tool.

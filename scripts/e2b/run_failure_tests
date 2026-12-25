@@ -1191,10 +1191,6 @@ def print_summary(results: list[ScenarioResult], *, dry_run: bool) -> None:
                 print(
                     "      A crash before any reservation or debit can leave the same key safe to retry."
                 )
-            elif row.test_id == "T06":
-                print(
-                    "      A fresh key for the same operation can cause a second charge."
-                )
         if row.status == "PASS":
             continue
         if row.sandbox_id:

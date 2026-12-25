@@ -459,7 +459,7 @@ system actually did, from the downstream system's own ledger.</p>
   <fieldset>
     <legend>Failure modes</legend>
     {choices}
-    <p class="sub">The full suite of twenty runs from the command line. This
+    <p class="sub">The full suite of twenty-one runs from the command line. This
     page offers the fast ones so that a browser tab cannot be used to occupy the
     machine.</p>
   </fieldset>

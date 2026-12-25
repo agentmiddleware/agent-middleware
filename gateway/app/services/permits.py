@@ -345,7 +345,13 @@ def permit_model_to_response(model: PermitModel) -> PermitResponse:
 # unfunded call never dispatched, so its receipt must not block a later call
 # under a fresh key. This is the receipt-side mirror of the dispatch-attempt
 # rule in find_blocking_duplicate: an attempt that returned an error before
-# dispatch cannot block.
+# dispatch cannot block. The mirror needs one more condition, applied in
+# find_blocking_duplicate_receipt below: the receipt must carry a ledger
+# entry. A call that reached execution was charged first, so its receipt
+# names the charge; a failure before dispatch (an upstream prepare failure
+# finalizes a failed_refunded receipt with no ledger entry and no dispatch
+# attempt) never dispatched and must not block, even though its outcome is
+# in this set.
 _LOCAL_DISPATCHED_RECEIPT_OUTCOMES = frozenset(
     {
         "success",
@@ -376,7 +382,10 @@ async def find_blocking_duplicate_receipt(
     lookup for the local backend reads receipts, which already persist
     (permit_id, tool, request_hash) for every governed call. The window
     resolution matches find_blocking_duplicate: the permit's own
-    repeat_window_seconds when set, else the configured default.
+    repeat_window_seconds when set, else the configured default. Only
+    receipts carrying a ledger entry count: a call that was never charged
+    was never dispatched, so a pre-dispatch failure receipt (for example
+    an upstream prepare failure) cannot block a later call.
     """
     window = permit.repeat_window_seconds
     if window is None:
@@ -394,6 +403,9 @@ async def find_blocking_duplicate_receipt(
             col(ReceiptModel.request_hash) == request_hash,
             col(ReceiptModel.created_at) >= utc_now() - timedelta(seconds=window),
             col(ReceiptModel.outcome).in_(outcomes),
+            # Only a call that reached the charge stage can have dispatched:
+            # pre-dispatch failures finalize receipts with no ledger entry.
+            col(ReceiptModel.ledger_entry_id).is_not(None),
         )
         .order_by(col(ReceiptModel.created_at).desc())
         .limit(1)

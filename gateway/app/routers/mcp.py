@@ -3291,6 +3291,7 @@ async def _execute_registered_tool_inner(
         tool_name=tool_name,
         arguments=arguments,
         effective_request_payload=effective_request_payload,
+        effective_request_hash=effective_request_hash,
         wallet_id=wallet_id,
         key_id=auth.key_id,
         permit_id=permit_id,
@@ -3877,6 +3878,12 @@ class _InvocationContext:
     tool_name: str
     arguments: dict[str, Any]
     effective_request_payload: dict[str, Any]
+    # Hash of the admitted request, computed before execution. Receipts for
+    # local calls carry this hash, never a hash of the payload after the
+    # handler runs: a handler that mutates a nested argument would otherwise
+    # change the stored hash and defeat receipt-based lookups (and same-key
+    # replay matching) for its own call.
+    effective_request_hash: str
     wallet_id: str
     key_id: str | None
     permit_id: str | None
@@ -4285,7 +4292,8 @@ async def _dispatch_local_after_charge(
                     endpoint=call.idempotency_endpoint,
                     idempotency_key=call.idempotency_key,
                     tool_name=call.tool_name,
-                    request_payload=call.effective_request_payload,
+                    request_payload=None,
+                    request_hash=call.effective_request_hash,
                     arguments=call.arguments,
                     registered_cost=call.registered_cost,
                     credits_charged=credits_charged,
@@ -4432,7 +4440,8 @@ async def _dispatch_local_after_charge(
                 endpoint=call.idempotency_endpoint,
                 idempotency_key=call.idempotency_key,
                 tool_name=call.tool_name,
-                request_payload=call.effective_request_payload,
+                request_payload=None,
+                request_hash=call.effective_request_hash,
                 arguments=call.arguments,
                 registered_cost=call.registered_cost,
                 audit_event_id=audit_event.event_id,
@@ -4517,7 +4526,8 @@ async def _finalize_local_success(
                             wallet_id=call.wallet_id,
                             key_id=call.key_id,
                             tool=call.tool_name,
-                            request_payload=call.effective_request_payload,
+                            request_payload=None,
+                            request_hash=call.effective_request_hash,
                             response_payload=response_payload,
                             ledger_entry_id=charge_result.entry_id,
                             credits_authorized=call.registered_cost,
@@ -5562,6 +5572,7 @@ async def _finalize_governed_denial(
     response_extra_data: dict[str, Any] | None = None,
     approval_id: str | None = None,
     counterparty: str | None = None,
+    request_hash: str | None = None,
 ) -> dict[str, Any]:
     """Sign a non-success governed receipt and record the idempotent outcome.
 
@@ -5620,7 +5631,10 @@ async def _finalize_governed_denial(
             wallet_id=wallet_id,
             key_id=key_id,
             tool=tool_name,
-            request_payload=request_payload or arguments,
+            request_payload=(
+                (request_payload or arguments) if request_hash is None else None
+            ),
+            request_hash=request_hash,
             response_payload=response_payload or {"error": reason},
             ledger_entry_id=ledger_entry_id,
             credits_authorized=registered_cost,
@@ -5724,6 +5738,7 @@ async def _finalize_unrefunded_failure(
     response_hash_override: str | None = None,
     approval_id: str | None = None,
     counterparty: str | None = None,
+    request_hash: str | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     """Persist the signed failure and its exact-once operator work item.
 
@@ -5755,7 +5770,10 @@ async def _finalize_unrefunded_failure(
             permit_id=permit_model.permit_id,
             key_id=key_id,
             tool_name=tool_name,
-            request_payload=request_payload or arguments,
+            request_payload=(
+                (request_payload or arguments) if request_hash is None else None
+            ),
+            request_hash=request_hash,
             ledger_entry_id=ledger_entry_id,
             credits_authorized=registered_cost,
             credits_charged=credits_charged,

@@ -2058,16 +2058,20 @@ class Lab:
                 and native_effects is not None
                 and gateway_agent_hop_effects < native_effects
             ),
+            # Both ambiguity verdicts are about an ambiguity, so each first
+            # requires that the arm actually ended with an unresolved outcome.
+            # Without that, a run whose fault never fired (one dispatch, one
+            # debit, no refund, nothing ambiguous) would read true here.
             "gateway_never_redispatched_after_ambiguity": (
-                (by.get("gateway.lost_response.downstream_hop") is not None)
+                unresolved("gateway.lost_response.downstream_hop") == 1
+                and unresolved("gateway_native.lost_response.downstream_hop") == 1
                 and by["gateway.lost_response.downstream_hop"].gateway_dispatches == 1
-                and (by.get("gateway_native.lost_response.downstream_hop") is not None)
                 and by["gateway_native.lost_response.downstream_hop"].gateway_dispatches
                 == 1
             ),
             "gateway_retained_the_charge_after_ambiguity": (
-                debits("gateway.lost_response.downstream_hop") == 1
-                and (by.get("gateway.lost_response.downstream_hop") is not None)
+                unresolved("gateway.lost_response.downstream_hop") == 1
+                and debits("gateway.lost_response.downstream_hop") == 1
                 and by["gateway.lost_response.downstream_hop"].refunds == 0
             ),
             "gateway_refuses_a_new_key_duplicate_after_restart": (

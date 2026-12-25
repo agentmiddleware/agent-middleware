@@ -402,28 +402,43 @@ def _context_idempotency_key_sources(
 _MAX_JSON_NESTING_DEPTH = 100
 
 
+# Matches a backslash and the byte after it. Inside a JSON string that pair is
+# one escape; outside a string a backslash is not valid JSON at all.
+_JSON_ESCAPE = re.compile(rb"\\.", re.DOTALL)
+# Deletion table for bytes.translate: every byte except the four brackets.
+_NOT_BRACKET = bytes(range(256)).translate(None, b"[]{}")
+
+
 def _json_nesting_depth_exceeds(body: bytes, limit: int) -> bool:
-    """True when raw JSON bytes nest deeper than ``limit`` outside strings."""
+    """True when raw JSON bytes nest deeper than ``limit`` outside strings.
+
+    Every step before the final loop runs in C and in linear time: escapes are
+    dropped with one ``re.sub`` (a fixed two-byte pattern, so no backtracking),
+    the body is split on double quotes so the odd pieces, which are string
+    contents, can be skipped, and ``bytes.translate`` keeps only bracket bytes.
+    Only those reach the Python loop, and a body with ``limit`` or fewer
+    openers returns at once. An unterminated string swallows the rest of the
+    body. A backslash outside a string is not valid JSON; such a body is
+    refused by the parser that runs next.
+    """
+    pieces = _JSON_ESCAPE.sub(b"", body).split(b'"')
+    structural = b"".join(pieces[0::2]).translate(None, _NOT_BRACKET)
+    if structural.count(b"[") + structural.count(b"{") <= limit:
+        return False
     depth = 0
-    in_string = False
-    escaped = False
-    for byte in body:
-        if in_string:
-            if escaped:
-                escaped = False
-            elif byte == 0x5C:  # backslash
-                escaped = True
-            elif byte == 0x22:  # double quote
-                in_string = False
-        elif byte == 0x22:
-            in_string = True
-        elif byte in (0x7B, 0x5B):  # { or [
+    for byte in structural:
+        if byte in (0x7B, 0x5B):  # { or [
             depth += 1
             if depth > limit:
                 return True
-        elif byte in (0x7D, 0x5D):  # } or ]
+        else:  # } or ]
             depth = max(0, depth - 1)
     return False
+
+
+def _mcp_body_limit() -> int:
+    """Largest MCP request body, in bytes, both transports accept."""
+    return int(get_settings().MCP_MAX_REQUEST_BODY_BYTES)
 
 
 def _reject_non_finite_constant(token: str) -> Any:
@@ -834,6 +849,8 @@ async def handle_messages(
     The request body is a JSON-RPC 2.0 request.
     """
     raw_body = await request.body()
+    if len(raw_body) > _mcp_body_limit():
+        raise HTTPException(status_code=413, detail="Request body too large")
     if _json_nesting_depth_exceeds(raw_body, _MAX_JSON_NESTING_DEPTH):
         # Python 3.11's parser raises RecursionError, not JSONDecodeError, on
         # deep nesting; the standard endpoint already pre-screens raw bytes.

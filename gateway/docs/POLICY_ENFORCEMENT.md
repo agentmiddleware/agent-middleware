@@ -233,12 +233,17 @@ failure, delivery_uncertain, response_rejected). A denied or unfunded
 receipt never blocks, and neither does a receipt written before dispatch:
 an upstream prepare failure, for example, finalizes a failed_refunded
 receipt with no ledger entry, and a call that was never charged was never
-dispatched. Under `protect_pending` only unresolved outcomes
-(delivery_uncertain, response_rejected) block. The lookup sees only
-settled, receipted calls: two identical local calls racing in flight are
-not detected, and neither is a local execution that crashes after running
-but before its receipt is written, which leaves no receipt for the lookup
-to find. A repeat that arrives after the first call settles is detected
+dispatched. A receipt tied to a dispatch attempt also blocks only when
+that attempt actually dispatched: a charged upstream call that failed
+before dispatch finalizes a receipt whose attempt never dispatched, and
+it does not block either. Under `protect_pending` only unresolved
+outcomes (delivery_uncertain, response_rejected) block. The lookup sees
+only settled, receipted calls: two identical local calls racing in flight
+are not detected, and neither is a local execution whose receipt is never
+written, for example a crash after the side effect or a receipt write
+that fails after the charge commits, which leaves no receipt for the
+lookup to find. A repeat that arrives after the first call settles is
+detected
 for the outcomes the active mode matches; under `protect_pending` a
 repeat after a settled success or a refunded failure is not.
 

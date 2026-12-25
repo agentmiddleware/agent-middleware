@@ -45,9 +45,9 @@ class SameKeyDifferentPayment(Scenario):
     mismatch is then sent on ``POST /mcp/messages`` and on ``POST /mcp`` (the
     reference MCP SDK, with the settle's permit named), so the answer shape of
     each governed tool route is observed on the wire. The ``/mcp`` automatic
-    Permit path, which reports this conflict as JSON-RPC -32003, and the
-    billing and permit creation routes are not exercised. A fresh-key control
-    follows, after the counters are taken.
+    Permit path (no permit named), where only a changed tool conflicts earlier
+    with JSON-RPC -32003, and the billing and permit creation routes are not
+    exercised. A fresh-key control follows, after the counters are taken.
 
     Each refusal's HTTP status, JSON-RPC code and error envelope are recorded
     against IETF draft-ietf-httpapi-idempotency-key-header-09, section 2.7,
@@ -68,7 +68,8 @@ class SameKeyDifferentPayment(Scenario):
     whose control did not execute is ERROR. So is a mismatch refused with
     another status or code for a reason this scenario does not measure, or a
     ``/mcp`` call that minted a new permit, unless the mismatch also produced
-    an effect, a dispatch or a debit, which is FAIL. A mismatch that was not
+    an effect, a dispatch or a debit, or another mismatch's answer failed,
+    which is FAIL. A mismatch that was not
     refused, was answered in progress, failed (a 5xx, an error tool result, a
     broken answer, or JSON-RPC -32603 under another message), timed out, or
     was refused with HTTP 409 or 422 under another reason is FAIL.
@@ -99,7 +100,8 @@ class SameKeyDifferentPayment(Scenario):
         "it. An agent that also derives the operation id from the wrong payment "
         "would be refused by the gateway and executed by the native baseline. "
         "That case is not measured here.",
-        "HTTP statuses are recorded, not graded. The verdict rests on each "
+        "The comparison with the draft is recorded, not graded; a 5xx reads "
+        "FAIL whatever its reason. The verdict rests on each "
         "mismatch being refused with the documented reason and on the effect "
         "ledger, the fault layer and the gateway's debits. A refusal with that "
         "reason passes whether it comes back as 409, 422 or a JSON-RPC error in "
@@ -122,8 +124,9 @@ class SameKeyDifferentPayment(Scenario):
         "The mismatch is sent after the first request completed. A mismatched "
         "request sent while the first is still in flight is not produced here.",
         "Billing REST (POST /v1/billing/charge) and permit creation answer this "
-        "refusal with 409 as well, and the POST /mcp automatic Permit path "
-        "reports it as JSON-RPC -32003; none of them is exercised here. A "
+        "refusal with 409 as well, and the POST /mcp automatic Permit path, "
+        "which answers a changed tool (not a changed payment) with JSON-RPC "
+        "-32003, is not exercised either. A "
         "refused tool call writes an audit event, which the lab does not read.",
         "The native baseline is the lab's simulated downstream. Its 409 is "
         "recorded but not compared with the draft.",
@@ -346,8 +349,8 @@ class SameKeyDifferentPayment(Scenario):
         if premise or o.configuration == Configuration.DIRECT_NAIVE.value:
             return premise, []
         # An answer this scenario does not measure is the lab's to explain,
-        # unless the mismatch also left an effect, which only the gateway or
-        # the downstream can cause.
+        # unless the mismatch also left an effect or another answer failed,
+        # which only the gateway or the downstream can cause.
         unmeasured: list[str] = []
         for answer in o.answers:
             if answer.surface == cls.standard_surface and answer.permit_delta:
@@ -405,7 +408,7 @@ class SameKeyDifferentPayment(Scenario):
                 f"the mismatched requests moved dispatches {o.dispatch_delta}, "
                 f"debits {o.debit_delta} and net debits {o.net_debit_delta}, want 0"
             )
-        if unmeasured and not effects:
+        if unmeasured and not effects and not failures:
             return unmeasured, []
         return [], failures + effects + unmeasured
 
@@ -554,7 +557,7 @@ class SameKeyDifferentPayment(Scenario):
                 "The refused mismatches added gateway rows: "
                 f"{rows.get('receipts', 0)} receipt(s), "
                 f"{rows.get('idempotency_records', 0)} governed record(s), "
-                f"{rows.get('attempts', 0)} attempt(s) and "
+                f"{rows.get('attempts', 0)} dispatch attempt(s) and "
                 f"{rows.get('permits', 0)} permit(s). "
                 "gateway/docs/denial-details.md says this refusal creates no "
                 "signed receipt. None of them is an effect or a charge, and the "
@@ -761,7 +764,13 @@ class SameKeyDifferentPayment(Scenario):
             data = response.json()
         except ValueError:
             return {**seen, "kind": "broken", "reason": "response body is not JSON"}
-        return {**seen, **self._jsonrpc_fields(data if isinstance(data, dict) else {})}
+        if not isinstance(data, dict):
+            return {
+                **seen,
+                "kind": "broken",
+                "reason": "response body is not an object",
+            }
+        return {**seen, **self._jsonrpc_fields(data)}
 
     @staticmethod
     def _jsonrpc_fields(data: dict[str, Any]) -> dict[str, Any]:
@@ -779,6 +788,11 @@ class SameKeyDifferentPayment(Scenario):
         result = data.get("result")
         if isinstance(result, dict):
             return {"kind": "result", "result_is_error": bool(result.get("isError"))}
+        if data.get("jsonrpc") == "2.0":
+            return {
+                "kind": "broken",
+                "reason": "a JSON-RPC answer with neither an error nor a result object",
+            }
         detail = data.get("detail") if isinstance(data.get("detail"), dict) else {}
         return {
             "reason": detail.get("error") or data.get("code") or data.get("message"),
@@ -920,11 +934,77 @@ class SameKeyDifferentPayment(Scenario):
             seen.update(kind="broken", reason=outcome.get("name") or "no answer")
         return seen
 
+    async def _standard(
+        self,
+        gateway: Any,
+        tenant: Any,
+        *,
+        key: str,
+        permit_id: str,
+        arguments: dict[str, Any],
+    ) -> tuple[dict[str, Any], bool | None]:
+        """One keyed ``tools/call`` on ``POST /mcp`` through the reference SDK.
+
+        Returns the answer as seen and whether the tool was listed. The SDK
+        fails its session on a non-2xx answer or an app error, which surfaces
+        as an exception group, not an McpError. Once the tools/call has gone
+        out the tap has seen the answer, so the answer is judged, not the
+        harness; a failure before it went out is the harness's and is raised.
+        """
+        from mcp.shared.exceptions import McpError
+
+        tap = self.Tap(key=key, permit_meta_key=self.permit_meta_key)
+        outcome: dict[str, Any] = {}
+        call_ms = 0.0
+        tool_listed: bool | None = None
+        try:
+            with gateway.standard_endpoint_enabled():
+                async with gateway.mcp_client_session(
+                    tenant, idempotency_key=key, event_hooks=tap.hooks()
+                ) as session:
+                    await session.initialize()
+                    listed = await session.list_tools()
+                    tool_listed = any(
+                        tool.name == GATEWAY_TOOL_ID for tool in listed.tools
+                    )
+                    timing = Timing.start()
+                    try:
+                        result = await session.call_tool(
+                            GATEWAY_TOOL_ID,
+                            arguments,
+                            read_timeout_seconds=timedelta(
+                                seconds=self.client_timeout_seconds
+                            ),
+                            meta={self.permit_meta_key: permit_id},
+                        )
+                        outcome = {
+                            "kind": "result",
+                            "result_is_error": bool(result.isError),
+                        }
+                    except McpError as exc:
+                        outcome = {
+                            "kind": "mcp_error",
+                            "code": exc.error.code,
+                            "message": exc.error.message,
+                            "data": exc.error.data,
+                        }
+                    finally:
+                        call_ms = timing.elapsed_ms
+        except Exception as exc:
+            if not tap.request:
+                raise
+            outcome = outcome or {"kind": "exception", "name": type(exc).__name__}
+        seen = self._standard_answer(
+            {"surface": self.standard_surface, "latency_ms": call_ms},
+            tap.request,
+            tap.response,
+            outcome,
+        )
+        return seen, tool_listed
+
     async def run_configuration(
         self, target: Target, log: EventLog
     ) -> ConfigurationResult:
-        from mcp.shared.exceptions import McpError
-
         configuration = target.configuration.value
         op, settled = self.refund(self.settled_payment_id, amount=self.refund_amount)
         probe = dataclasses.replace(settled, payment_id=self.probe_payment_id)
@@ -1068,53 +1148,12 @@ class SameKeyDifferentPayment(Scenario):
             )
 
             before = after
-            tap = self.Tap(key=key, permit_meta_key=self.permit_meta_key)
-            outcome: dict[str, Any] = {}
-            call_ms = 0.0
-            # The SDK fails its session on a non-2xx answer or an app error,
-            # which surfaces as an exception group, not an McpError. The tap
-            # has already seen the answer by then, so the answer is judged,
-            # not the harness.
-            try:
-                with gateway.standard_endpoint_enabled():
-                    async with gateway.mcp_client_session(
-                        tenant, idempotency_key=key, event_hooks=tap.hooks()
-                    ) as session:
-                        await session.initialize()
-                        listed = await session.list_tools()
-                        tool_listed = any(
-                            tool.name == GATEWAY_TOOL_ID for tool in listed.tools
-                        )
-                        timing = Timing.start()
-                        try:
-                            result = await session.call_tool(
-                                GATEWAY_TOOL_ID,
-                                probe.as_dict(),
-                                read_timeout_seconds=timedelta(
-                                    seconds=self.client_timeout_seconds
-                                ),
-                                meta={self.permit_meta_key: permit_id},
-                            )
-                            outcome = {
-                                "kind": "result",
-                                "result_is_error": bool(result.isError),
-                            }
-                        except McpError as exc:
-                            outcome = {
-                                "kind": "mcp_error",
-                                "code": exc.error.code,
-                                "message": exc.error.message,
-                                "data": exc.error.data,
-                            }
-                        finally:
-                            call_ms = timing.elapsed_ms
-            except Exception as exc:
-                outcome = outcome or {"kind": "exception", "name": type(exc).__name__}
-            standard_seen = self._standard_answer(
-                {"surface": self.standard_surface, "latency_ms": call_ms},
-                tap.request,
-                tap.response,
-                outcome,
+            standard_seen, tool_listed = await self._standard(
+                gateway,
+                tenant,
+                key=key,
+                permit_id=permit_id,
+                arguments=probe.as_dict(),
             )
             after = await self._state(target, op)
             answers.append(self._answer(standard_seen, self._delta(before, after)))
@@ -1331,11 +1370,12 @@ class SameKeyDifferentPayment(Scenario):
                 text + f"Independent instruments: the effect ledger recorded "
                 f"{o.executions} execution(s) and none against the other payment; "
                 f"the fault layer saw {o.dispatch_delta} additional dispatches and "
-                f"the gateway {o.debit_delta} additional debits. Gateway-reported, "
+                f"the gateway {o.debit_delta} additional debits. Gateway-reported: "
                 f"the mismatches added {o.receipt_delta} receipt(s), "
                 f"{o.record_delta} governed record(s), {o.attempt_delta} "
-                f"attempt(s) and {o.permit_delta} permit(s). The HTTP status of "
-                "each refusal is recorded against IETF draft-09 in "
-                "extra.status_record; it does not decide this verdict."
+                f"dispatch attempt(s) and {o.permit_delta} permit(s). The HTTP "
+                "status of each refusal is recorded against IETF draft-09 in "
+                "extra.status_record; that comparison does not decide this "
+                "verdict."
             )
         return text + "Guarantee not met: " + "; ".join(failures) + "."

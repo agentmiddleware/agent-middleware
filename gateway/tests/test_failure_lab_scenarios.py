@@ -316,12 +316,12 @@ def test_the_expected_map_records_the_reissue_after_an_uncertain_outcome():
 def test_the_expected_map_records_a_reused_key_naming_a_different_payment():
     """T23: the same key, with only the payment changed, after a settled refund.
 
-    The gateway refuses the mismatch on every governed route before any
-    downstream effect, in both gateway configurations, and the native
-    baseline refuses it by operation id. The naive baseline executes a second
-    refund against the other payment, which is observed, not judged. The HTTP
-    status of each refusal is recorded against IETF draft-09 and does not
-    decide the verdict. The expectation and the documentation
+    The gateway refuses the mismatch on REST invoke, /mcp/messages and /mcp
+    before any further downstream effect, in both gateway configurations, and
+    the native baseline refuses it by operation id. The naive baseline executes
+    a second refund against the other payment, which is observed, not judged.
+    The HTTP status of each refusal is recorded against IETF draft-09; that
+    comparison does not decide the verdict. The expectation and the documentation
     (docs/failure-lab-suite.md, "T23 and a reused key naming a different
     payment") move together.
     """

@@ -729,10 +729,10 @@ configurations the mismatch goes first over REST
 and in the body. The same mismatch then goes over `POST /mcp/messages` and
 over `POST /mcp` (the reference MCP SDK, naming the settle's permit), so the
 answer shape of each governed tool route is observed on the wire. The
-`POST /mcp` automatic Permit path, which reports this conflict as JSON-RPC
-`-32003`, and the billing and permit creation routes, which answer 409, are
-not exercised. A fresh-key control for the other payment follows, after the
-counters are taken.
+`POST /mcp` automatic Permit path (no permit named), where only a changed tool
+conflicts earlier with JSON-RPC `-32003`, and the billing and permit creation
+routes, which answer 409, are not exercised. A fresh-key control for the other
+payment follows, after the counters are taken.
 
 | | A (direct, naive) | B (direct, native) | C (gateway, native) | D (gateway, naive) |
 |---|---|---|---|---|
@@ -763,7 +763,8 @@ settle, whose key did not travel on each route as intended, whose tool was not
 listed to the MCP client, or whose control did not execute reads ERROR. So does
 a mismatch refused with another status or code for a reason this scenario does
 not measure, or a `POST /mcp` call that minted a new permit, unless the
-mismatch also produced an effect, a dispatch or a debit, which reads FAIL. On
+mismatch also produced an effect, a dispatch or a debit, or another mismatch's
+answer failed, which reads FAIL. On
 B, C and D a mismatch that was not refused, was answered in progress, failed (a
 5xx, an error tool result, a broken answer, or JSON-RPC `-32603` under another
 message), timed out, or was refused with HTTP 409 or 422 under another reason

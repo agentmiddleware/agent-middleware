@@ -12,6 +12,7 @@ the judge never handles a product record.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import inspect
 import json
@@ -22,6 +23,7 @@ import httpx
 import pytest
 
 from failure_lab.configurations import Configuration
+from failure_lab.gateway import GATEWAY_TOOL_ID
 from failure_lab.scenarios.base import Verdict
 from failure_lab.scenarios.t23_same_key_different_payment import (
     SameKeyDifferentPayment,
@@ -321,6 +323,21 @@ def test_an_unmeasured_answer_does_not_hide_an_effect(mutate):
     assert any(
         "does not measure" in line or "minted a new permit" in line for line in failures
     ), failures
+
+
+def test_an_unmeasured_answer_does_not_hide_another_answers_failure():
+    """A 5xx on one route is the gateway's failure whatever another route said."""
+    observed = _replace_answer(
+        _replace_answer(_held(), T23.rest_surface, http_status=500),
+        T23.messages_surface,
+        http_status=403,
+        jsonrpc_code=None,
+        reason="access_denied",
+    )
+    premise, failures = T23.judge(observed)
+    assert premise == []
+    assert any("failed instead of refusing" in line for line in failures), failures
+    assert any("does not measure" in line for line in failures), failures
 
 
 def test_a_premise_error_suppresses_the_failures_it_would_otherwise_cause():
@@ -636,7 +653,11 @@ def test_the_native_baseline_is_not_said_to_be_compared_with_the_draft():
 
 def test_the_gateway_pass_text_names_the_rows_it_compared():
     text = _observation_text(_held(), Verdict.PASS)
-    assert "0 receipt(s), 0 governed record(s), 0 attempt(s) and 0 permit(s)" in text
+    assert (
+        "0 receipt(s), 0 governed record(s), 0 dispatch attempt(s) and 0 permit(s)"
+        in text
+    )
+    assert "that comparison does not decide this verdict" in text
     assert "recorded against IETF draft-09" in text
 
 
@@ -768,6 +789,14 @@ def test_a_body_with_no_result_is_not_read_as_a_result():
     assert T23._jsonrpc_fields({})["reason"] is None
 
 
+def test_a_jsonrpc_answer_with_neither_field_is_broken():
+    """A malformed JSON-RPC answer is a product failure, not an unmeasured refusal."""
+    fields = T23._jsonrpc_fields({"jsonrpc": "2.0", "id": 1, "result": None})
+    assert fields["kind"] == "broken"
+    answer = _answer(T23.messages_surface, jsonrpc_code=None, data_code=None, **fields)
+    assert T23.classify(answer, documented_reason=T23.gateway_reason) == "internal"
+
+
 # -- the POST /mcp answer --------------------------------------------------------------
 
 
@@ -879,6 +908,128 @@ def test_a_failure_before_the_tool_call_went_out_is_an_error():
     premise, failures = _verdict_with_standard(answer)
     assert failures == []
     assert any("did not carry" in line for line in premise), premise
+
+
+# -- the POST /mcp probe through a stub SDK session ------------------------------------------
+
+
+class _Session:
+    """Stands in for the reference SDK: runs the gateway client's event hooks,
+    then fails the way the SDK does on the answer it was given."""
+
+    def __init__(self, hooks: dict, key: str, status: int, body: dict, ending: str):
+        self.hooks, self.key = hooks, key
+        self.status, self.body, self.ending = status, body, ending
+
+    async def initialize(self) -> None:
+        if self.ending == "initialize_fails":
+            raise ExceptionGroup("unhandled errors in a TaskGroup", [OSError("boom")])
+
+    async def list_tools(self) -> SimpleNamespace:
+        return SimpleNamespace(tools=[SimpleNamespace(name=GATEWAY_TOOL_ID)])
+
+    async def call_tool(self, name, arguments, read_timeout_seconds, meta):
+        from mcp.shared.exceptions import McpError
+        from mcp.types import ErrorData
+
+        request = httpx.Request(
+            "POST",
+            "http://gateway.test/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments, "_meta": meta},
+            },
+            headers={"Idempotency-Key": self.key},
+        )
+        for hook in self.hooks["request"]:
+            await hook(request)
+        response = httpx.Response(self.status, json=self.body, request=request)
+        for hook in self.hooks["response"]:
+            await hook(response)
+        if self.ending == "result":
+            return SimpleNamespace(isError=False)
+        if self.ending == "mcp_error":
+            error = self.body["error"]
+            raise McpError(
+                ErrorData(
+                    code=error["code"], message=error["message"], data=error["data"]
+                )
+            )
+        raise ExceptionGroup(
+            "unhandled errors in a TaskGroup",
+            [httpx.HTTPStatusError("status", request=request, response=response)],
+        )
+
+
+def _stub_gateway(status: int, body: dict, ending: str) -> SimpleNamespace:
+    @contextlib.asynccontextmanager
+    async def mcp_client_session(tenant, *, idempotency_key, event_hooks):
+        yield _Session(event_hooks, idempotency_key, status, body, ending)
+
+    return SimpleNamespace(
+        standard_endpoint_enabled=contextlib.nullcontext,
+        mcp_client_session=mcp_client_session,
+    )
+
+
+async def _probe(status: int, body: dict, ending: str) -> tuple[Answer, bool | None]:
+    seen, listed = await T23()._standard(
+        _stub_gateway(status, body, ending),
+        SimpleNamespace(),
+        key=_KEY,
+        permit_id="client-chosen",
+        arguments={"payment_id": T23.probe_payment_id},
+    )
+    return T23._answer(seen, {"permits": 0}), listed
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("status", "ending"), [(200, "mcp_error"), (409, "exception"), (422, "exception")]
+)
+async def test_the_mcp_probe_judges_a_documented_refusal_however_it_arrives(
+    status, ending
+):
+    answer, listed = await _probe(status, _ERROR_BODY, ending)
+    assert listed is True
+    assert (answer.http_status, answer.reason) == (status, T23.gateway_reason)
+    assert (answer.key_header, answer.key_matches, answer.permit_reference) == (
+        True,
+        True,
+        True,
+    )
+    assert _verdict_with_standard(answer) == ([], [])
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("status", "body", "ending", "phrase"),
+    [
+        (
+            500,
+            {"code": "internal_error", "message": "Internal Server Error"},
+            "exception",
+            "failed instead of refusing",
+        ),
+        (200, {"jsonrpc": "2.0", "id": 2, "result": {}}, "result", "was not refused"),
+    ],
+)
+async def test_the_mcp_probe_reads_a_gateway_failure_as_fail(
+    status, body, ending, phrase
+):
+    answer, _ = await _probe(status, body, ending)
+    premise, failures = _verdict_with_standard(answer)
+    assert premise == []
+    assert failures and phrase in failures[0]
+
+
+@pytest.mark.anyio
+async def test_the_mcp_probe_raises_a_failure_before_the_call_went_out():
+    """Setup is the harness's: base.py records it as ERROR with its traceback."""
+    with pytest.raises(ExceptionGroup):
+        await _probe(200, _ERROR_BODY, "initialize_fails")
 
 
 # -- the REST probe without an answer -------------------------------------------------------

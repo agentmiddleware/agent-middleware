@@ -35,6 +35,21 @@
           "href": "/guides/agent-refunded-twice-after-timeout/",
           "description": "Stop timeout retries from issuing a second refund for the same customer action."
         },
+        {
+          "title": "Spending cap and expiry for one tool",
+          "href": "/guides/ai-agent-spending-cap-and-expiry/",
+          "description": "Issue a permit that names one MCP tool, a credit budget, and an expiry the gateway enforces."
+        },
+        {
+          "title": "Prove an agent refund ran",
+          "href": "/guides/prove-ai-agent-refund-ran/",
+          "description": "Match a signed AMW receipt to the payment provider record, including offline verification."
+        },
+        {
+          "title": "Timeout and retry after a tool call",
+          "href": "/guides/ai-agent-tool-call-timeout-retry/",
+          "description": "Treat a timeout as unknown, retry only with the same key and payload, with LangGraph and CrewAI notes."
+        },
         {"title": "Put a refund tool behind AMW", "slug": "put-a-refund-tool-behind-amw"},
         {"title": "MCP client setup", "slug": "mcp-client-setup"},
         {"title": "LangChain", "slug": "langchain"},

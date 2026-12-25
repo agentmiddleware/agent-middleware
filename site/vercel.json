@@ -363,6 +363,21 @@
       "permanent": true
     },
     {
+      "source": "/guides/ai-agent-spending-cap-and-expiry",
+      "destination": "/guides/ai-agent-spending-cap-and-expiry/",
+      "permanent": true
+    },
+    {
+      "source": "/guides/prove-ai-agent-refund-ran",
+      "destination": "/guides/prove-ai-agent-refund-ran/",
+      "permanent": true
+    },
+    {
+      "source": "/guides/ai-agent-tool-call-timeout-retry",
+      "destination": "/guides/ai-agent-tool-call-timeout-retry/",
+      "permanent": true
+    },
+    {
       "source": "/demo-key",
       "destination": "/demo-key/",
       "permanent": true

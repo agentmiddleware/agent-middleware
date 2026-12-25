@@ -92,8 +92,9 @@ Identical deliberate calls inside one window collapse into one, so send your
 own key when that matters. To rule out the late-retry second charge for a
 tool, list its `name` exactly as `tools/list` returns it in
 `MCP_IDEMPOTENCY_KEY_REQUIRED_TOOLS` (comma-separated; `*` lists every
-upstream-backed tool). On the two paths above, unkeyed calls to it are then
-refused instead of getting a derived key. In multi-tool mode the name is
+upstream-backed tool). An unkeyed call that would otherwise get a derived key
+is then refused. This covers `POST /mcp`, and the demo auto-permit path on
+`/mcp/messages` and `POST /mcp/tools/{service_id}/invoke`. In multi-tool mode the name is
 `<prefix>.<sha256 of the upstream tool name>`, not the prefix. A name that
 matches no tool has no effect; the gateway logs
 `mcp_idempotency_key_required_tools_unmatched` for it at startup. Empty by

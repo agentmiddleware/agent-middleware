@@ -495,13 +495,14 @@ class Settings(BaseSettings):
     MCP_UNKEYED_RETRY_WINDOW_SECONDS: int = 300
 
     # Tools that never get a derived key. Where an unkeyed call would get one
-    # (POST /mcp and the /mcp/messages demo auto-permit path), a listed tool
-    # is refused with idempotency_key_required before any permit, dispatch or
-    # debit, so a retry that arrives after the retry window cannot run and
-    # bill a second time. Comma-separated tool names exactly as tools/list
-    # returns them; "*" lists every tool backed by a configured upstream MCP
-    # server. A name that matches no tool has no effect and is logged at
-    # startup. Empty (default) keeps the retry window for every mutating tool.
+    # (POST /mcp, and the demo auto-permit path on /mcp/messages and
+    # /mcp/tools/{service_id}/invoke), a listed tool is refused with
+    # idempotency_key_required before any permit, dispatch or debit, so a
+    # retry that arrives after the retry window cannot run and bill a second
+    # time. Comma-separated tool names exactly as tools/list returns them; "*"
+    # lists every tool backed by a configured upstream MCP server. A name that
+    # matches no tool has no effect and is logged at startup. Empty (default)
+    # keeps the retry window for every mutating tool.
     MCP_IDEMPOTENCY_KEY_REQUIRED_TOOLS: str = ""
 
     @field_validator("MCP_UNKEYED_RETRY_WINDOW_SECONDS")

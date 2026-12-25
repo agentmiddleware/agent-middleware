@@ -91,6 +91,11 @@ This repository starts with a fresh history. Releases are listed here once tagge
   receipt does not match when the call was never charged or its dispatch
   attempt returned its error before dispatch. See
   `gateway/docs/POLICY_ENFORCEMENT.md` for the limits.
+- Local tools: a handler receives its own copy of the arguments, so it
+  cannot change the request that its receipt and audit event name. Before,
+  a handler that changed a nested argument in place changed the receipt's
+  `request_hash`, and the duplicate guard did not match a repeat of that
+  call under a new key.
 - Upstream MCP: optional reference status lookup (`register_reference_status_lookup`)
   performs a read-only `GET {origin}/amw/dispatch-status/{invocation_id}`. It is
   opt-in and registers nothing on import. The request sends `Accept-Encoding:

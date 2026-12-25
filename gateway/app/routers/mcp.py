@@ -17,6 +17,7 @@ subset only.
 """
 
 import asyncio
+import copy
 import inspect
 import json
 import logging
@@ -4217,10 +4218,24 @@ async def _dispatch_local_after_charge(
 ) -> Any:
     """Run a local tool once. Compensate and record any tool failure here."""
     try:
+        # The handler runs in process, so it gets its own copy of the
+        # arguments. For an ordinary governed call, call.arguments is the same
+        # object that call.effective_request_payload holds, and the audit
+        # event and the receipt hash that payload again after the tool
+        # returns. A handler that changed a nested value in place would change
+        # that hash: the receipt would no longer carry the hash admission
+        # stored on the idempotency record, and the cross-key duplicate guard,
+        # which looks that hash up, would let an identical request run again.
+        # The arguments are plain JSON values parsed from the request body, so
+        # deepcopy can copy every type in them, and every route caps their
+        # nesting below the depth at which deepcopy raises RecursionError. The
+        # copy is inside the try so that a failure to copy is compensated like
+        # any other failure after the charge.
+        handler_arguments = copy.deepcopy(call.arguments)
         if inspect.iscoroutinefunction(func):
-            result = await func(**call.arguments)
+            result = await func(**handler_arguments)
         else:
-            result = func(**call.arguments)
+            result = func(**handler_arguments)
     except Exception as exc:
         try:
             await money.refund_charge(

@@ -378,8 +378,38 @@ async def _cleanup_pass(last_success_utc: dict[str, str | None]) -> None:
         logger.info("cleanup_heartbeat", last_success_utc=last_success_utc.copy())
 
 
+def init_sentry_if_configured(cfg: Any | None = None) -> bool:
+    """Initialize Sentry when ``SENTRY_DSN`` is set and non-empty.
+
+    Import and ``sentry_sdk.init`` run only from this startup path, and only
+    when a DSN is present, so local/CI boots without a DSN stay unchanged
+    (no init, no network). Returns True when init ran.
+    """
+    resolved = cfg if cfg is not None else settings
+    dsn = (getattr(resolved, "SENTRY_DSN", None) or "").strip()
+    if not dsn:
+        return False
+    import sentry_sdk
+
+    environment = (getattr(resolved, "SENTRY_ENVIRONMENT", None) or "").strip()
+    if not environment:
+        environment = "production"
+    traces_sample_rate = float(
+        getattr(resolved, "SENTRY_TRACES_SAMPLE_RATE", 0.0) or 0.0
+    )
+    sentry_sdk.init(
+        dsn=dsn,
+        environment=environment,
+        traces_sample_rate=traces_sample_rate,
+        send_default_pii=False,
+        release=get_build_commit_sha(),
+    )
+    return True
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    init_sentry_if_configured(settings)
     validate_trust_mode_guardrails(settings)
     validate_api_key_hashing_config()
     warn_if_trust_mode_permissive(settings)

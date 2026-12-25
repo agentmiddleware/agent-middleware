@@ -404,6 +404,39 @@ class Settings(BaseSettings):
     # key = tracking off. Declared here so .env entries load.
     POSTHOG_API_KEY: SecretStr = SecretStr("")
     POSTHOG_HOST: str = ""
+    # Optional Sentry error reporting (app.main lifespan). Blank DSN = off.
+    # Empty SENTRY_ENVIRONMENT= from a copied .env keeps the default.
+    # Empty SENTRY_TRACES_SAMPLE_RATE= keeps 0.0 (free-tier default).
+    SENTRY_DSN: str | None = None
+    SENTRY_ENVIRONMENT: str = "production"
+    SENTRY_TRACES_SAMPLE_RATE: float = 0.0
+
+    @field_validator("SENTRY_DSN", mode="before")
+    @classmethod
+    def _empty_sentry_dsn_is_none(cls, value: object) -> object:
+        if value is None:
+            return None
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("SENTRY_ENVIRONMENT", mode="before")
+    @classmethod
+    def _empty_sentry_environment_keeps_default(cls, value: object) -> object:
+        # A copied .env with SENTRY_ENVIRONMENT= must not fail parsing or
+        # wipe the default; treat blank as unset.
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return "production"
+        return value
+
+    @field_validator("SENTRY_TRACES_SAMPLE_RATE", mode="before")
+    @classmethod
+    def _empty_sentry_traces_sample_rate_keeps_default(cls, value: object) -> object:
+        # Empty env values are strings; float("") would raise. Keep 0.0.
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return 0.0
+        return value
+
     # Optional Langfuse OTLP tracing for governed invokes
     # (app.core.langfuse_tracing). Blank keys = tracing off. Declared here
     # so .env entries load the same way as PostHog.

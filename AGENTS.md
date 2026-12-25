@@ -81,7 +81,7 @@ A correction that reviewers give more than once becomes a check. See [docs/corre
 
 - Use the linked `agent-middleware-web` project in `petrefiedthunders-projects`. Run project CLI commands from this repository root; Vercel uses `site/` as the project root.
 - The marketing site builds with `python3 build_site.py` inside `site/` and serves `dist/`. Its configuration is [site/vercel.json](site/vercel.json).
-- The [project analytics policy](site/README.md#analytics) takes precedence over the generated recommendations below: keep Vercel Web Analytics off and use PostHog only. [site/test_analytics_build.mjs](site/test_analytics_build.mjs) checks this behavior.
+- The [project analytics policy](site/README.md#analytics) takes precedence over the generated recommendations below: keep Vercel Web Analytics off and use PostHog only (org Agent Middleware, project 844468, US host). [site/test_analytics_build.mjs](site/test_analytics_build.mjs) checks this behavior.
 
 <!-- VERCEL BEST PRACTICES START -->
 ## Best practices for developing on Vercel
@@ -102,7 +102,7 @@ These defaults are optimized for AI coding agents (and humans) working on apps t
 - Use Vercel Blob for uploads/media; Use Edge Config for small, globally-read config
 - If a deployment URL returns a Vercel Deployment Protection 401/403, retry the same URL with `vercel curl <url>`; don't disable protection or manage bypass secrets manually
 - Add OpenTelemetry via `@vercel/otel` on Node; don't expect OTEL support on the Edge runtime
-- Keep Vercel Web Analytics off and use PostHog only
+- Keep Vercel Web Analytics off and use PostHog only (org Agent Middleware, project 844468, US host `https://us.i.posthog.com`)
 - Use AI Gateway for model routing. Set AI_GATEWAY_API_KEY and use a model string
   such as `anthropic/claude-sonnet-4.6`. AI Gateway is already the SDK default
   for routing. Always curl https://ai-gateway.vercel.sh/v1/models first; never

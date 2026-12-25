@@ -32,6 +32,10 @@ dependencies = [
     # IDNA 2003 cert spoofing, critical) and CVE-2026-64847 (process-pool
     # stderr block).
     "anyio>=4.14.2",
+    # Optional error reporting (app.main lifespan). Off unless SENTRY_DSN is
+    # set. Cap below 3.x: the fastapi extra was removed there; FastAPI is
+    # already a runtime dependency.
+    "sentry-sdk[fastapi]>=2.42.0,<3",
     # File upload support (>=0.0.30 fixes CVE-2026-53538/53539, >=0.0.31
     # fixes CVE-2026-53540).
     "python-multipart>=0.0.32",

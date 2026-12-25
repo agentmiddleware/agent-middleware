@@ -12,7 +12,7 @@ make failure-lab-all        # every scenario, including the crash and concurrenc
 > same thing.** [`failure-lab.md`](failure-lab.md) documents
 > `scripts/failure_lab.py`, which measures one workflow under one injected
 > fault and is what `make failure-lab` runs. This document describes the
-> `failure_lab/` package: twenty-one scenarios, an evidence bundle, a claims
+> `failure_lab/` package: twenty-two scenarios, an evidence bundle, a claims
 > manifest, an independent verifier, an independent read back and a
 > self-serve diagnostic. The two
 > overlap on the lost-response scenario and reach the same conclusion
@@ -280,8 +280,9 @@ Fourteen P0 scenarios, two effect faults (T15, T16) that exist for the
 [independent read back](failure-lab-readback.md), two restarts the
 duplicate guard does not match (T17, T18), T06's restart against a
 provider-shaped downstream (T19), T17's restart with the opt-in signed
-intent pilot enabled (T20), and an unkeyed re-issue from a standard MCP client
-that stopped waiting (T21). Both tiers run in the
+intent pilot enabled (T20), an unkeyed re-issue from a standard MCP client
+that stopped waiting (T21), and the same re-issue after the gateway answered
+the original `delivery_uncertain` (T22). Both tiers run in the
 Python 3.12 gateway job of `.github/workflows/ci.yml`, and a tier fails that
 job when any observed verdict differs from its expectation. `fast` runs
 whenever the job does: on every push to main, and on pull requests that change
@@ -311,6 +312,7 @@ the gateway (other than documentation alone) or a project it depends on.
 | T19 | Agent restart against a provider-shaped downstream | fast | Against idempotency scoped to the request key, as processors document it, the direct baseline executes twice and the gateway refuses the replan. See below. |
 | T20 | Agent restart under a new permit, with the signed intent pilot | fast | With the opt-in pilot on, the gateway refuses T17's replan (`intent_already_used`): one execution, one debit. Off by default; T17 is the default's row. See below. |
 | T21 | Unkeyed MCP re-issue with a new JSON-RPC id | fast | A standard MCP client stops waiting for an unkeyed call and sends it again with a new id inside the retry window; the gateway's derived key joins the original: one execution, one debit, the original receipt. See below. |
+| T22 | Unkeyed MCP re-issue after an uncertain outcome | fast | The gateway answers an unkeyed call `delivery_uncertain` and tells the model not to resend; the model re-issues it with a new id inside the retry window, and the gateway replays the same uncertain receipt: one execution, one debit kept, no refund. See below. |
 
 ### Where authorization is actually decided
 
@@ -639,14 +641,76 @@ Read T21 for what it measures:
   version 2), and the cancellation path is not measured.
 - The scenario scripts the re-issue: that SDK never re-issues on its own.
 - The original settles as a success. A re-issue after the gateway recorded
-  `delivery_uncertain` is a separate case, in which the gateway's own answer
-  tells the model not to resend, and a re-issue after the window runs and
-  bills again by design. Neither is exercised here.
+  `delivery_uncertain` is T22's case, below. A re-issue after the window runs
+  and bills again by design and is not exercised.
 - The derived key also merges two deliberately identical unkeyed calls inside
   the window, so a client that means to repeat a call must send its own key.
 - That the re-issue waited for the original, rather than replaying a record
   the original had just completed, is inferred from the time between them
   (about one second in a measured run), not measured.
+
+### T22 and the re-issue after an uncertain outcome
+
+T21's re-issue arrives while the original is still in flight. T22's arrives
+after the gateway has already answered the original. The downstream executed
+the refund and its response never came back, so the gateway's own call
+timeout classified the outcome as `delivery_uncertain`, which "is charged and
+never redispatched" ([errors](../../site/docs-src/errors.md)). On `POST /mcp`
+that answer is a tool result with `result.isError` and `result._meta.outcome`
+set and the receipt attached, and its text tells the model: "Do not resend or
+retry this call, with the same or a new idempotency key."
+
+T22 measures a model that resends anyway, with no key. The reference MCP SDK
+client sends the refund unkeyed against a downstream that executes it and
+withholds the answer (`RESPONSE_LOST_AFTER_EXECUTION`, as in T03). The client
+waits for the gateway's answer, then sends the same call again in the same
+session, so the SDK gives it a new JSON-RPC id. A control with different
+arguments follows, after the counters are taken.
+
+| | C (gateway, native) | D (gateway, naive) |
+|---|---|---|
+| T22 | PASS: 1 execution, 1 debit kept, no refund, the same uncertain receipt to both ids | PASS: 1 execution, 1 debit kept, no refund, the same uncertain receipt to both ids |
+
+The original is answered `delivery_uncertain` in about two seconds. The
+re-issue resolves to the original's derived key and auto permit and replays
+the stored outcome in a few tens of milliseconds: `delivery_uncertain` under
+the same receipt and the same dispatch attempt. It creates no attempt,
+receipt, governed record, permit, debit or refund, changes none of the
+original's attempt, record, receipt or permit, and the wallet balance and the
+permit's spend stay where the original left them. A
+stored `delivery_uncertain` result is not a refunded pre-dispatch failure, so
+the retry slot does not roll forward. The control executes once under its own
+derived key, so the replay is scoped to the call.
+
+A run where a key, permit or intent went out on the wire, the two ids are not
+distinct, the fault did not fire as armed, or the original was refused before
+dispatch for a reason from the lab's posture reads ERROR. Anything only the
+gateway can cause once the preconditions hold reads FAIL: a success it cannot
+support, an uncertain outcome sent as a JSON-RPC error, an error after dispatch
+that names no outcome, a refund, a second dispatch or debit, a re-issue told
+something other than the stored outcome, a refusal by the derived-key path, an
+internal error, or a client timeout on either call.
+The direct configurations are not run, for T21's reason.
+
+Read T22 for what it measures:
+
+- The re-issue goes against the gateway's own instruction not to resend. The
+  reference SDK never re-issues on its own; this models a model or
+  application that ignores that instruction.
+- The re-issue arrives about two seconds after the original, inside the
+  effective unkeyed retry window. After the window, or with a new client key,
+  it is a new call that runs and bills again by design, and only the answer's
+  text guards it.
+- The client waits for the answer, so the stored result is complete when the
+  re-issue arrives. A re-issue sent while the original is still in flight and
+  later settles as uncertain takes the gateway's bounded wait instead and is
+  not measured.
+- The gateway's 2 second call timeout classifies the loss, and under the
+  in-process transport it also cancels the withheld request, so a downstream
+  that keeps holding after the gateway gives up is not exercised.
+- The charge is kept by design, and a `delivery_uncertain` receipt is not
+  evidence about the downstream effect; only the independent effect ledger
+  speaks to that here.
 
 ---
 

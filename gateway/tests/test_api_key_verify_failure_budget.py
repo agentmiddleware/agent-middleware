@@ -1,0 +1,93 @@
+"""Failed scrypt verifications per key row are budgeted."""
+
+from __future__ import annotations
+
+import secrets
+
+import pytest
+
+from app.core.config import get_settings
+from app.services import api_key_service as svc
+
+PEPPER = secrets.token_bytes(32)
+KEY = "b2a_" + secrets.token_urlsafe(32)
+
+
+def _hash(key: str) -> str:
+    salt = secrets.token_bytes(svc._SALT_BYTES)
+    return svc._encode_hash(
+        salt,
+        svc._scrypt(PEPPER, salt, key, svc._SCRYPT_N, svc._SCRYPT_R, svc._SCRYPT_P),
+    )
+
+
+@pytest.fixture
+def budget(monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "API_KEY_VERIFY_FAILURES_PER_WINDOW", 3)
+    monkeypatch.setattr(settings, "API_KEY_VERIFY_FAILURE_WINDOW_SECONDS", 60.0)
+
+
+@pytest.fixture
+def count_scrypt(monkeypatch):
+    calls: list[int] = []
+    real = svc._verify_hash
+
+    def counting(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(svc, "_verify_hash", counting)
+    return calls
+
+
+def _mutated(n: int) -> str:
+    return KEY[:-4] + f"{n:04d}"
+
+
+@pytest.mark.anyio
+async def test_mutated_tails_stop_running_scrypt(budget, count_scrypt):
+    stored = _hash(KEY)
+    for n in range(10):
+        assert not await svc._verify_presented_key(PEPPER, stored, _mutated(n))
+    assert len(count_scrypt) == 3
+
+
+@pytest.mark.anyio
+async def test_cached_real_key_passes_while_budget_is_spent(budget, count_scrypt):
+    stored = _hash(KEY)
+    assert await svc._verify_presented_key(PEPPER, stored, KEY)
+    for n in range(5):
+        await svc._verify_presented_key(PEPPER, stored, _mutated(n))
+    assert await svc._verify_presented_key(PEPPER, stored, KEY)
+
+
+@pytest.mark.anyio
+async def test_budget_is_per_row(budget, count_scrypt):
+    a, b = _hash(KEY), _hash(KEY)
+    for n in range(5):
+        await svc._verify_presented_key(PEPPER, a, _mutated(n))
+    count_scrypt.clear()
+    assert await svc._verify_presented_key(PEPPER, b, KEY)
+    assert len(count_scrypt) == 1
+
+
+@pytest.mark.anyio
+async def test_window_expiry_restores_scrypt(budget, count_scrypt, monkeypatch):
+    stored = _hash(KEY)
+    now = [1000.0]
+    monkeypatch.setattr(svc.time, "monotonic", lambda: now[0])
+    for n in range(3):
+        await svc._verify_presented_key(PEPPER, stored, _mutated(n))
+    assert not await svc._verify_presented_key(PEPPER, stored, KEY)
+    now[0] += 61
+    assert await svc._verify_presented_key(PEPPER, stored, KEY)
+
+
+@pytest.mark.anyio
+async def test_zero_turns_budget_off(monkeypatch, count_scrypt):
+    monkeypatch.setattr(get_settings(), "API_KEY_VERIFY_FAILURES_PER_WINDOW", 0)
+    stored = _hash(KEY)
+    for n in range(6):
+        await svc._verify_presented_key(PEPPER, stored, _mutated(n))
+    assert len(count_scrypt) == 6

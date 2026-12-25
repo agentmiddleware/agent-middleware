@@ -307,17 +307,78 @@ class _VerifiedKeyCache:
 _verified_keys = _VerifiedKeyCache()
 
 
+class _FailedVerifyBudget:
+    """Per key row budget of failed scrypt runs in a sliding window.
+
+    Rows are found by the key's public head, so any string that keeps a real
+    key's head and changes its tail reaches scrypt, and each new tail misses
+    the verified-key cache. Without a ceiling one caller holding one key can
+    buy a full scrypt per request. Once a row has used its budget, a presented
+    key that the verified-key cache does not already know is refused without
+    running scrypt until the window moves on. A key verified recently still
+    passes through the cache.
+    """
+
+    def __init__(self, max_rows: int = 16384) -> None:
+        self._max = max_rows
+        self._failures: OrderedDict[str, list[float]] = OrderedDict()
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _limits() -> tuple[int, float]:
+        settings = get_settings()
+        return (
+            int(settings.API_KEY_VERIFY_FAILURES_PER_WINDOW),
+            float(settings.API_KEY_VERIFY_FAILURE_WINDOW_SECONDS),
+        )
+
+    def exhausted(self, stored_hash: str) -> bool:
+        limit, window = self._limits()
+        if limit <= 0:
+            return False
+        cutoff = time.monotonic() - window
+        with self._lock:
+            stamps = self._failures.get(stored_hash)
+            if not stamps:
+                return False
+            stamps[:] = [t for t in stamps if t > cutoff]
+            if not stamps:
+                del self._failures[stored_hash]
+                return False
+            return len(stamps) >= limit
+
+    def record_failure(self, stored_hash: str) -> None:
+        with self._lock:
+            self._failures.setdefault(stored_hash, []).append(time.monotonic())
+            self._failures.move_to_end(stored_hash)
+            while len(self._failures) > self._max:
+                self._failures.popitem(last=False)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._failures.clear()
+
+
+_failed_verifies = _FailedVerifyBudget()
+
+
 def clear_verified_key_cache() -> None:
     _verified_keys.clear()
+    _failed_verifies.clear()
 
 
 async def _verify_presented_key(pepper: bytes, stored: str, presented_key: str) -> bool:
     if _verified_keys.hit(stored, pepper, presented_key):
         return True
+    if _failed_verifies.exhausted(stored):
+        logger.warning("api_key_verify_failure_budget_exhausted")
+        return False
     # hashlib.scrypt releases the GIL; keep the event loop free while it runs.
     ok = await asyncio.to_thread(_verify_hash, pepper, stored, presented_key)
     if ok:
         _verified_keys.remember(stored, pepper, presented_key)
+    else:
+        _failed_verifies.record_failure(stored)
     return ok
 
 

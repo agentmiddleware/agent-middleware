@@ -414,6 +414,12 @@ class Settings(BaseSettings):
     # production-like environments (startup refuses to boot without it).
     # See docs/api-key-hashing.md. Never log it.
     API_KEY_HASH_PEPPER: SecretStr = SecretStr("")
+    # Failed scrypt verifications allowed per API key row per window. A key
+    # string that keeps a real key's public head reaches scrypt; past this
+    # budget, keys the verified-key cache does not know are refused without
+    # it. 0 turns the budget off.
+    API_KEY_VERIFY_FAILURES_PER_WINDOW: int = Field(default=20, ge=0, le=10000)
+    API_KEY_VERIFY_FAILURE_WINDOW_SECONDS: float = Field(default=60.0, gt=0, le=3600)
     TYPESAFE_BASE_URL: str = "https://api.typesafe.ai"
     # Default repeat detection window in seconds. Duplicates outside this window
     # are not detected.

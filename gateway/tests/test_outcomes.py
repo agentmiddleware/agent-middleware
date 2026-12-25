@@ -984,3 +984,52 @@ async def test_calendar_evidence_rejects_untrusted_sources_and_signers(
         reply = await client.post(case["post"], json=forged, headers=case["headers"])
         assert reply.status_code == 422, reply.text
         assert "evidence_signature_invalid" in reply.text
+
+
+@pytest.mark.anyio
+async def test_calendar_evidence_accepts_original_six_assertions(
+    client, clean_database, monkeypatch
+):
+    # The agreed amw-evidence-v0.1 package carries the original six
+    # assertions, without summary-equals-intended. The gateway accepts that
+    # set for the repeat run; the seventh assertion joins in the next
+    # contract revision. Signer and signature checks are unchanged.
+    six = [
+        {"assertion_id": name, "result": "satisfied"}
+        for name in adapters.CALENDAR_ASSERTIONS_ORIGINAL
+    ]
+    assert len(six) == 6
+    async with _calendar_dispatch(client, monkeypatch) as case:
+        reply = await client.post(
+            case["post"],
+            json=_calendar_evidence(case, assertion_results=six),
+            headers=case["headers"],
+        )
+        assert reply.status_code == 200, reply.text
+        assert reply.json()["outcome"] == "confirmed_success"
+        assert reply.json()["observation_trust"] == "provider_signed"
+    # An incomplete set is still rejected, even from a registered signer
+    # with a valid signature.
+    async with _calendar_dispatch(client, monkeypatch) as case:
+        reply = await client.post(
+            case["post"],
+            json=_calendar_evidence(case, assertion_results=six[:-1]),
+            headers=case["headers"],
+        )
+        assert reply.status_code == 422, reply.text
+        assert "evidence_assertions_invalid" in reply.text
+    # Six entries with the wrong membership are rejected the same way:
+    # summary-equals-intended cannot stand in for a missing original.
+    wrong = [
+        {"assertion_id": name, "result": "satisfied"}
+        for name in adapters.CALENDAR_ASSERTIONS
+        if name != "intended-calendar"
+    ]
+    async with _calendar_dispatch(client, monkeypatch) as case:
+        reply = await client.post(
+            case["post"],
+            json=_calendar_evidence(case, assertion_results=wrong),
+            headers=case["headers"],
+        )
+        assert reply.status_code == 422, reply.text
+        assert "evidence_assertions_invalid" in reply.text

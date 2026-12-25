@@ -44,6 +44,14 @@ CALENDAR_ASSERTIONS = (
     "summary-equals-intended",
     "exactly-one-non-cancelled-correlated-event",
 )
+# The original assertion set for the Calendar contract: the seven above
+# without summary-equals-intended. The agreed amw-evidence-v0.1 test package
+# and the artifacts signed against it carry this six-assertion set, and the
+# contract accepts it for the repeat run. summary-equals-intended joins in
+# the next contract revision, which will retire this set.
+CALENDAR_ASSERTIONS_ORIGINAL = tuple(
+    name for name in CALENDAR_ASSERTIONS if name != "summary-equals-intended"
+)
 STRIPE_CONTRACT = "stripe:test-refund@1"
 STRIPE_SOURCE = "stripe:refunds.list"
 STRIPE_SUBMITTER_SOURCES = frozenset({STRIPE_SOURCE})
@@ -172,11 +180,21 @@ def verify_assertions(
     observed_effect_digest: str | None,
 ) -> bool:
     """Check the complete assertion set and require positive proof for mismatch."""
-    names = {
-        CALENDAR_CONTRACT: CALENDAR_ASSERTIONS,
-        STRIPE_CONTRACT: STRIPE_ASSERTIONS,
+    accepted = {
+        CALENDAR_CONTRACT: (CALENDAR_ASSERTIONS, CALENDAR_ASSERTIONS_ORIGINAL),
+        STRIPE_CONTRACT: (STRIPE_ASSERTIONS,),
     }.get(contract)
-    if not names or len(assertion_results) != len(names):
+    if not accepted:
+        return False
+    names = next(
+        (
+            candidate
+            for candidate in accepted
+            if len(assertion_results) == len(candidate)
+        ),
+        None,
+    )
+    if names is None:
         return False
     by_id = {}
     for entry in assertion_results:

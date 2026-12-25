@@ -400,26 +400,27 @@ def _context_idempotency_key_sources(
 _MAX_JSON_NESTING_DEPTH = 100
 
 
-# A complete JSON string literal, unrolled so the regex engine never backtracks.
-_JSON_STRING_LITERAL = re.compile(rb'"[^"\\]*(?:\\.[^"\\]*)*"')
-# Deletion table for bytes.translate: every byte except the four brackets and
-# the double quote (kept to find an unterminated string).
-_NOT_STRUCTURAL = bytes(range(256)).translate(None, b'[]{}"')
+# Matches a backslash and the byte after it. Inside a JSON string that pair is
+# one escape; outside a string a backslash is not valid JSON at all.
+_JSON_ESCAPE = re.compile(rb"\\.", re.DOTALL)
+# Deletion table for bytes.translate: every byte except the four brackets.
+_NOT_BRACKET = bytes(range(256)).translate(None, b"[]{}")
 
 
 def _json_nesting_depth_exceeds(body: bytes, limit: int) -> bool:
     """True when raw JSON bytes nest deeper than ``limit`` outside strings.
 
-    String literals and every non-bracket byte are dropped with ``re.sub``
-    and ``bytes.translate``, which run in C, so only the bracket bytes reach
-    the Python loop. A body with ``limit`` or fewer openers returns at once.
-    An unterminated string swallows the rest of the body, as a byte-by-byte
-    scan would treat it.
+    Every step before the final loop runs in C and in linear time: escapes are
+    dropped with one ``re.sub`` (a fixed two-byte pattern, so no backtracking),
+    the body is split on double quotes so the odd pieces, which are string
+    contents, can be skipped, and ``bytes.translate`` keeps only bracket bytes.
+    Only those reach the Python loop, and a body with ``limit`` or fewer
+    openers returns at once. An unterminated string swallows the rest of the
+    body. A backslash outside a string is not valid JSON; such a body is
+    refused by the parser that runs next.
     """
-    structural = _JSON_STRING_LITERAL.sub(b"", body).translate(None, _NOT_STRUCTURAL)
-    quote = structural.find(b'"')
-    if quote != -1:
-        structural = structural[:quote]
+    pieces = _JSON_ESCAPE.sub(b"", body).split(b'"')
+    structural = b"".join(pieces[0::2]).translate(None, _NOT_BRACKET)
     if structural.count(b"[") + structural.count(b"{") <= limit:
         return False
     depth = 0

@@ -64,15 +64,54 @@ def test_matches_byte_scan_on_edge_cases(body, limit):
     assert _json_nesting_depth_exceeds(body, limit) == _reference(body, limit)
 
 
+def _random_body(rng: random.Random) -> bytes:
+    """Random bracket soup whose backslashes appear only inside strings.
+
+    A backslash outside a string is not valid JSON, so the two scans may read
+    it differently; the parser refuses such a body either way.
+    """
+    out = bytearray()
+    for _ in range(rng.randint(0, 25)):
+        roll = rng.random()
+        if roll < 0.6:
+            out += rng.choice([b"[", b"]", b"{", b"}", b",", b"1", b":"])
+        else:
+            out += b'"'
+            for _ in range(rng.randint(0, 6)):
+                if rng.random() < 0.3:
+                    out += b"\\" + rng.choice([b'"', b"\\", b"n", b"["])
+                else:
+                    out += rng.choice([b"a", b"[", b"]", b"{", b"}"])
+            if rng.random() < 0.9:
+                out += b'"'
+            else:
+                break  # an unterminated string must end the body
+    return bytes(out)
+
+
 def test_matches_byte_scan_on_random_bodies():
     rng = random.Random(20261225)
-    alphabet = b'[]{}"\\ax,:1'
-    for _ in range(3000):
-        body = bytes(rng.choice(alphabet) for _ in range(rng.randint(0, 60)))
+    for _ in range(5000):
+        body = _random_body(rng)
         for limit in (0, 2, 5):
             assert _json_nesting_depth_exceeds(body, limit) == _reference(
                 body, limit
             ), body
+
+
+def test_unterminated_escaped_quotes_scan_in_linear_time():
+    import time
+
+    small = b'"\\a' + b'\\"\\a' * 20_000
+    large = b'"\\a' + b'\\"\\a' * 80_000
+    started = time.perf_counter()
+    _json_nesting_depth_exceeds(small, 100)
+    small_time = time.perf_counter() - started
+    started = time.perf_counter()
+    _json_nesting_depth_exceeds(large, 100)
+    large_time = time.perf_counter() - started
+    # Four times the input; a quadratic scan would take about sixteen times.
+    assert large_time < max(small_time, 0.001) * 10
 
 
 def test_deep_and_flat_large_bodies():

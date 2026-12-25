@@ -60,8 +60,8 @@ def strict_trust_mode(monkeypatch):
 
 
 def test_the_suite_covers_the_p0_test_plan():
-    """Twenty-one tests, no gaps, no duplicates."""
-    assert ALL_IDS == [f"T{index:02d}" for index in range(1, 22)]
+    """Twenty-two tests, no gaps, no duplicates."""
+    assert ALL_IDS == [f"T{index:02d}" for index in range(1, 23)]
     assert len(set(ALL_IDS)) == len(ALL_IDS)
     assert set(FAST_SCENARIO_IDS) | set(SLOW_SCENARIO_IDS) == set(ALL_IDS)
     assert not set(FAST_SCENARIO_IDS) & set(SLOW_SCENARIO_IDS)
@@ -274,6 +274,31 @@ def test_the_expected_map_records_the_unkeyed_reissue_joining_the_original():
     "T21 and the unkeyed re-issue") move together.
     """
     scenario = get_scenario("T21")
+    assert scenario.expected == {
+        "A_direct_naive": Verdict.NOT_APPLICABLE.value,
+        "B_direct_native_idempotency": Verdict.NOT_APPLICABLE.value,
+        "C_gateway_with_native_idempotency": Verdict.PASS.value,
+        "D_gateway_naive_downstream": Verdict.PASS.value,
+    }
+    assert scenario.tier == "fast"
+    assert scenario.configurations == (
+        Configuration.GATEWAY_NATIVE,
+        Configuration.GATEWAY_NAIVE,
+    )
+    assert "T03" in scenario.inapplicable_reason
+
+
+def test_the_expected_map_records_the_reissue_after_an_uncertain_outcome():
+    """T22: the unkeyed re-issue after the gateway answered delivery_uncertain.
+
+    The gateway replays the stored uncertain outcome to the re-issue under the
+    same receipt and keeps the one charge, in both gateway configurations. A
+    direct integration has no JSON-RPC id and always sends a key, so the
+    direct configurations are not run. The expectation and the documentation
+    (docs/failure-lab-suite.md, "T22 and the re-issue after an uncertain
+    outcome") move together.
+    """
+    scenario = get_scenario("T22")
     assert scenario.expected == {
         "A_direct_naive": Verdict.NOT_APPLICABLE.value,
         "B_direct_native_idempotency": Verdict.NOT_APPLICABLE.value,

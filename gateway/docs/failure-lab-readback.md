@@ -133,7 +133,7 @@ its own key and its own read access, outside the gateway.
 * Only calls made through `GatewayAgent.submit` are journaled, so only their
   receipts are read back. T14's calls through a standard MCP client session
   are not; for T14 the report covers only its one compatibility call. T21's
-  calls are made the same way and are not read back either.
+  and T22's calls are made the same way and are not read back either.
 * The lookup uses the tool's bearer credential, which in the lab is the same
   one the gateway holds. A real deployment would give the checker its own
   read only credential.

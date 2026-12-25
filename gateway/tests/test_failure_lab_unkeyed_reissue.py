@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import dataclasses
 import inspect
+import re
 
 import httpx
 import pytest
@@ -60,7 +61,8 @@ def _held() -> Observed:
         keyed_calls=0,
         call_ids=(2, 3),
         first_call="abandoned",
-        first_refusal=None,
+        first_refusal_code=None,
+        first_refusal_message=None,
         executions_at_reissue=1,
         crossings_at_reissue=0,
         plan_applied=1,
@@ -260,7 +262,6 @@ def test_the_held_observation_passes():
         {"plan_applied": 0},
         {"sent_attempts_at_reissue": 0},
         {"receipts_at_reissue": 1},
-        {"reissue_lead_ms": None},
         {"reissue_lead_ms": -5.0},
         {"delayed_crossings": 0},
         {"uncertain_outcome": True},
@@ -319,21 +320,62 @@ def test_a_second_dispatch_in_the_native_configuration_still_fails():
     assert any("dispatched the re-issue again" in failure for failure in failures)
 
 
-def test_a_refused_original_is_a_failure_not_a_harness_error():
+def _refused(code: int, message: str, **changes) -> Observed:
+    return dataclasses.replace(
+        _held(),
+        first_call="refused",
+        first_refusal_code=code,
+        first_refusal_message=message,
+        executions_at_reissue=0,
+        delayed_crossings=0,
+        executions=0,
+        crossings=0,
+        **changes,
+    )
+
+
+@pytest.mark.parametrize(
+    ("code", "message"),
+    [(-32003, "idempotency_key_required"), (-32603, "internal error")],
+)
+def test_a_refused_original_is_a_failure_not_a_harness_error(code, message):
     """A gateway that will not derive a key for a mutating tool is the finding."""
+    premise, failures = UnkeyedMcpReissue.judge(_refused(code, message))
+    assert premise == []
+    assert failures and message in failures[0]
+
+
+@pytest.mark.parametrize(
+    ("code", "message"),
+    [
+        (-32003, "intent_binding_mismatch"),
+        (-32003, "wallet_scoped_key_required"),
+        (-32003, "idempotency_key_required_for_human_approval"),
+        (-32602, "invalid params"),
+    ],
+)
+def test_a_refusal_from_the_labs_posture_is_an_error(code, message):
+    """The lab's setup decided it, not the derived key: the run does not count."""
+    premise, failures = UnkeyedMcpReissue.judge(_refused(code, message))
+    assert premise and message in premise[0]
+    assert failures == []
+
+
+def test_a_refusal_caused_by_a_key_the_harness_sent_is_an_error():
+    """The harness checks run before a refusal is blamed on the gateway."""
     premise, failures = UnkeyedMcpReissue.judge(
-        dataclasses.replace(
-            _held(),
-            first_call="refused",
-            first_refusal="-32003 idempotency_key_required",
-            executions_at_reissue=0,
-            delayed_crossings=0,
-            executions=0,
-            crossings=0,
-        )
+        _refused(-32003, "idempotency_key_required", keyed_calls=1)
+    )
+    assert premise and "carried a key" in premise[0]
+    assert failures == []
+
+
+def test_an_original_with_no_completion_time_fails_rather_than_reads_as_completed():
+    premise, failures = UnkeyedMcpReissue.judge(
+        dataclasses.replace(_held(), reissue_lead_ms=None)
     )
     assert premise == []
-    assert failures and "idempotency_key_required" in failures[0]
+    assert any("no completion time" in failure for failure in failures)
 
 
 def test_a_missing_late_answer_does_not_decide_the_verdict():
@@ -356,5 +398,13 @@ def test_the_mcp_client_session_accepts_event_hooks_without_changing_its_callers
 def test_the_defaults_are_part_of_the_definition_hash():
     """Class attributes are hashed with the class source; module constants are not."""
     source = inspect.getsource(UnkeyedMcpReissue)
-    for name in ("delay_ms", "abandon_after_seconds", "reissue_timeout_seconds"):
-        assert f"    {name} = " in source
+    for name in (
+        "delay_ms",
+        "abandon_after_seconds",
+        "reissue_timeout_seconds",
+        "gate_seconds",
+        "drain_seconds",
+        "control_timeout_seconds",
+    ):
+        assert name in vars(UnkeyedMcpReissue), name
+        assert re.search(rf"^    {name} = ", source, re.MULTILINE), name

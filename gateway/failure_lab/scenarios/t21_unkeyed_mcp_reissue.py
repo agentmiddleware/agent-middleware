@@ -20,6 +20,7 @@ from failure_lab.configurations import (
 from failure_lab.faults import FaultMode, FaultPlan
 from failure_lab.gateway import GATEWAY_TOOL_ID
 from failure_lab.scenarios.base import (
+    REFUSED_STATUSES,
     ConfigurationResult,
     EventLog,
     Scenario,
@@ -62,16 +63,21 @@ class UnkeyedMcpReissue(Scenario):
     no refund, one success receipt that the re-issue received, one auto
     permit, and one completed governed record under a derived key that the
     downstream also saw. The control must execute once under its own derived
-    key. A run where no response was lost, the original was not in flight
-    with its answer held, the hold did not complete, or a key went out on the
-    wire is ERROR, so a broken harness cannot match the expected PASS.
+    key. A run where a key, permit or intent went out on the wire, the
+    original was answered before the client gave up, the original was not in
+    flight with its answer held, or the hold did not complete is ERROR, and so
+    is a refusal of the original for a reason this scenario does not measure
+    (the lab's posture), so a broken harness cannot match the expected PASS.
+    A refusal to derive a key for the unkeyed call, or an internal error, is
+    FAIL.
     """
 
     test_id = "T21"
     title = "Unkeyed MCP re-issue with a new JSON-RPC id"
     claim = (
         "When a standard MCP client stops waiting for an unkeyed tools/call "
-        "and re-issues it with a new JSON-RPC id, the gateway does not run it "
+        "and re-issues it with a new JSON-RPC id inside the effective unkeyed "
+        "retry window (120 seconds by default), the gateway does not run it "
         "again: one dispatch, one debit, and the original receipt returned to "
         "the re-issue."
     )
@@ -135,6 +141,11 @@ class UnkeyedMcpReissue(Scenario):
     #: (``httpx.codes.REQUEST_TIMEOUT``).
     sdk_read_timeout_code = 408
     in_progress_code = -32005
+    internal_error_code = -32603
+    #: Refusals of the original that are this scenario's finding (FAIL): the
+    #: gateway declining to derive a key for an unkeyed mutating call. Any
+    #: other refusal comes from the lab's posture and reads ERROR.
+    refusals_under_test = ("idempotency_key_required",)
     receipt_meta_key = "io.agentmiddleware/receipt"
     idempotency_meta_key = "io.agentmiddleware/idempotency_key"
     permit_meta_key = "io.agentmiddleware/permit_id"
@@ -143,16 +154,20 @@ class UnkeyedMcpReissue(Scenario):
         "Within the effective unkeyed retry window, an unkeyed mutating "
         "tools/call on POST /mcp with the same wallet, API key, verified "
         "principal, tool and canonical arguments resolves to one derived key "
-        "and one auto permit, whatever its JSON-RPC id "
-        "(docs/failure-semantics.md, docs/concepts/request-keys.md)."
+        "and one auto permit, whatever its JSON-RPC id, unless the stored "
+        "result is a refunded pre-dispatch failure, which rolls forward to the "
+        "next attempt slot (docs/failure-semantics.md, "
+        "docs/concepts/request-keys.md)."
     )
 
     class Wire:
         """What crossed the wire between the client and ``POST /mcp``.
 
-        Records shapes, never values: which key sources a request carried,
-        its JSON-RPC id and method, and what came back. No header value and no
-        API key is stored.
+        Records which key sources a request carried (presence only, never the
+        key), its JSON-RPC id, method and operation id, and what came back. No
+        credential and no key or header value is stored, with one exception:
+        the MCP-Protocol-Version header, whose value is the negotiated protocol
+        version.
         """
 
         def __init__(
@@ -301,7 +316,8 @@ class UnkeyedMcpReissue(Scenario):
         #: came back before the client gave up) or ``refused`` (the gateway
         #: answered the original with an error).
         first_call: str
-        first_refusal: str | None
+        first_refusal_code: int | None
+        first_refusal_message: str | None
         executions_at_reissue: int
         crossings_at_reissue: int
         plan_applied: int
@@ -404,13 +420,9 @@ class UnkeyedMcpReissue(Scenario):
         Verdict failures mean the gateway did not hold the property (FAIL).
         """
         o = observed
-        if o.first_call == "refused":
-            return [], [
-                "the gateway refused the original unkeyed tools/call "
-                f"({o.first_refusal}) although the preconditions for a derived "
-                "key held"
-            ]
         premise: list[str] = []
+        # What the harness sent is checked first: a refusal caused by a key,
+        # permit or intent the harness put on the wire is the harness's fault.
         if not o.tool_listed:
             premise.append("the refund tool was not listed to the client")
         if o.keyed_calls:
@@ -423,6 +435,24 @@ class UnkeyedMcpReissue(Scenario):
                 f"the wire shows JSON-RPC ids {list(o.call_ids)} for the "
                 "operation, not two distinct ids"
             )
+        if premise:
+            return premise, []
+        if o.first_call == "refused":
+            refusal = f"{o.first_refusal_code} {o.first_refusal_message}"
+            if (
+                o.first_refusal_message in UnkeyedMcpReissue.refusals_under_test
+                or o.first_refusal_code == UnkeyedMcpReissue.internal_error_code
+            ):
+                return [], [
+                    "the gateway refused the original unkeyed tools/call "
+                    f"({refusal}) although the preconditions for a derived key "
+                    "held"
+                ]
+            return [
+                f"the original was refused ({refusal}) for a reason this "
+                "scenario does not measure, so the lab's posture, not the "
+                "derived key, decided it"
+            ], []
         if o.first_call != "abandoned":
             premise.append(
                 "nothing was lost: the original call was answered before the "
@@ -447,7 +477,7 @@ class UnkeyedMcpReissue(Scenario):
                 f"sent attempts {o.sent_attempts_at_reissue}, receipts "
                 f"{o.receipts_at_reissue}; want 1, 0, 1, 1, 0)"
             )
-        if o.reissue_lead_ms is None or o.reissue_lead_ms <= 0:
+        if o.reissue_lead_ms is not None and o.reissue_lead_ms <= 0:
             premise.append(
                 "the original had already completed when the re-issue was sent, "
                 "so this run would measure a replay after completion"
@@ -467,6 +497,10 @@ class UnkeyedMcpReissue(Scenario):
             return premise, []
 
         failures: list[str] = []
+        if o.reissue_lead_ms is None:
+            failures.append(
+                "the original's dispatch attempt recorded no completion time"
+            )
         if o.executions != 1:
             failures.append(
                 f"downstream executions (effect ledger) = {o.executions}, want 1"
@@ -767,23 +801,31 @@ class UnkeyedMcpReissue(Scenario):
                     await asyncio.sleep(0.02)
                 late_answer = wire.answer_for(first_id)
 
+                if first_code == self.sdk_read_timeout_code:
+                    first_status, first_state = "timeout", "no_information"
+                    first_reason = (
+                        f"the client stopped waiting after {abandon:g} s; the "
+                        "request was not cancelled"
+                    )
+                elif first_answered:
+                    first_status, first_state = "succeeded", "confirmed_success"
+                    first_reason = "answered before the client gave up"
+                else:
+                    first_status = self._status_for(first_message, first_code, None)
+                    first_state = (
+                        "confirmed_rejected"
+                        if first_status in REFUSED_STATUSES
+                        else "no_information"
+                    )
+                    first_reason = first_message
                 abandoned = self._attempt(
                     target,
                     op,
                     jsonrpc_id=first_id,
-                    status="timeout"
-                    if first_code == self.sdk_read_timeout_code
-                    else (
-                        "succeeded"
-                        if first_answered
-                        else self._status_for(first_message, first_code, None)
-                    ),
-                    client_visible_state="no_information",
+                    status=first_status,
+                    client_visible_state=first_state,
                     latency_ms=first_latency,
-                    reason=(
-                        f"the client stopped waiting after {abandon:g} s; the "
-                        "request was not cancelled"
-                    ),
+                    reason=first_reason,
                 )
                 reissue_ids = [call["jsonrpc_id"] for call in wire.calls_for(op)]
                 reissue = self._attempt(
@@ -943,29 +985,40 @@ class UnkeyedMcpReissue(Scenario):
 
         first_code = seen["first_code"]
         early_answer = seen["early_answer"]
+        refusal_code: int | None = None
+        refusal_message: str | None = None
         if seen["first_answered"]:
-            first_call, first_refusal = "answered", None
+            first_call = "answered"
         elif first_code is not None and first_code != self.sdk_read_timeout_code:
-            first_call, first_refusal = (
-                "refused",
-                f"{first_code} {seen['first_message']}",
-            )
+            first_call = "refused"
+            refusal_code, refusal_message = first_code, seen["first_message"]
         elif early_answer and early_answer.get("error_code") is not None:
             first_call = "refused"
-            first_refusal = (
-                f"{early_answer['error_code']} {early_answer['error_message']}"
-            )
+            refusal_code = early_answer["error_code"]
+            refusal_message = early_answer["error_message"]
         else:
-            first_call, first_refusal = "abandoned", None
+            first_call = "abandoned"
 
         reissue_receipt = seen["reissue_receipt"] or {}
         receipt_ids = [row["receipt_id"] for row in receipts]
         late_answer = seen["late_answer"]
-        completed = [self._epoch(a.get("completed_at")) for a in attempts]
-        completed = [c for c in completed if c is not None]
+        # The original's own attempt: the one dispatch in flight when the
+        # re-issue was sent, read again after the run for its completion time.
+        sent_at_reissue = [a for a in attempts_at if a["sent"]]
+        original_id = (
+            sent_at_reissue[0]["attempt_id"] if len(sent_at_reissue) == 1 else None
+        )
+        original_completed = next(
+            (
+                self._epoch(a.get("completed_at"))
+                for a in attempts
+                if a["attempt_id"] == original_id
+            ),
+            None,
+        )
         lead_ms = (
-            round((min(completed) - seen["reissue_sent_at"]) * 1000, 1)
-            if completed
+            round((original_completed - seen["reissue_sent_at"]) * 1000, 1)
+            if original_completed is not None
             else None
         )
         control_crossings = target.injector.dispatch_count(control_op)
@@ -977,11 +1030,12 @@ class UnkeyedMcpReissue(Scenario):
             keyed_calls=wire.keyed_calls(),
             call_ids=tuple(call["jsonrpc_id"] for call in wire.calls_for(op)),
             first_call=first_call,
-            first_refusal=first_refusal,
+            first_refusal_code=refusal_code,
+            first_refusal_message=refusal_message,
             executions_at_reissue=seen["executions_at"],
             crossings_at_reissue=seen["crossings_at"],
             plan_applied=seen["applied_at"],
-            sent_attempts_at_reissue=sum(1 for a in attempts_at if a["sent"]),
+            sent_attempts_at_reissue=len(sent_at_reissue),
             receipts_at_reissue=at_reissue.receipt_count - baseline.receipt_count,
             reissue_lead_ms=lead_ms,
             delayed_crossings=sum(
@@ -990,7 +1044,7 @@ class UnkeyedMcpReissue(Scenario):
                 if c.fault == FaultMode.DELAYED.value and c.delivered and c.reached_tool
             ),
             uncertain_outcome="delivery_uncertain"
-            in ([row["outcome"] for row in receipts] + [seen["reissue_status"]]),
+            in [row["outcome"] for row in receipts],
             reissue_status=seen["reissue_status"],
             reissue_is_error=seen["reissue_is_error"],
             reissue_receipt_matches=len(receipt_ids) == 1
@@ -1200,9 +1254,8 @@ class UnkeyedMcpReissue(Scenario):
             return (
                 "The reference MCP SDK client (protocol "
                 f"{protocol_version}) sent an unkeyed tools/call and the gateway "
-                f"refused it ({o.first_refusal}). Guarantee not met: "
-                + "; ".join(failures)
-                + "."
+                f"refused it ({o.first_refusal_code} {o.first_refusal_message}). "
+                "Guarantee not met: " + "; ".join(failures) + "."
             )
         text = (
             f"The reference MCP SDK client (protocol {protocol_version}) sent an "

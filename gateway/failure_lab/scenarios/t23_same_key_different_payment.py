@@ -123,10 +123,10 @@ class SameKeyDifferentPayment(Scenario):
         "exercised here.",
         "The mismatch is sent after the first request completed. A mismatched "
         "request sent while the first is still in flight is not produced here.",
-        "Billing REST (POST /v1/billing/charge) and permit creation answer this "
-        "refusal with 409 as well, and the POST /mcp automatic Permit path, "
-        "which answers a changed tool (not a changed payment) with JSON-RPC "
-        "-32003, is not exercised either. A "
+        "Billing REST (POST /v1/billing/charge) and permit creation, which "
+        "answer this refusal with 409 as well, and the POST /mcp automatic "
+        "Permit path, which answers a changed tool (not a changed payment) with "
+        "JSON-RPC -32003, are not exercised here. A "
         "refused tool call writes an audit event, which the lab does not read.",
         "The native baseline is the lab's simulated downstream. Its 409 is "
         "recorded but not compared with the draft.",

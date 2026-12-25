@@ -902,8 +902,13 @@ def test_an_mcp_read_timeout_is_a_timeout():
     assert premise == [] and "gave no answer" in failures[0]
 
 
-def test_a_failure_before_the_tool_call_went_out_is_an_error():
-    """No tools/call on the wire means no key travelled: the harness, not the gateway."""
+def test_the_reader_treats_an_empty_request_as_the_harnesss():
+    """The pure reader: no tools/call on the wire means no key travelled.
+
+    ``_standard`` raises such a failure before reading it (see
+    test_the_mcp_probe_raises_a_failure_before_the_call_went_out); this pins
+    that the reader alone would still not charge it to the gateway.
+    """
     answer = _standard({}, {"kind": "exception", "name": "ExceptionGroup"}, request={})
     premise, failures = _verdict_with_standard(answer)
     assert failures == []

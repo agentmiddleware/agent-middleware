@@ -416,8 +416,9 @@ class Settings(BaseSettings):
     API_KEY_HASH_PEPPER: SecretStr = SecretStr("")
     # Distinct wrong keys that may run scrypt per API key row per window. A
     # key string that keeps a real key's public head reaches scrypt; past this
-    # budget, only keys this process has already verified are accepted, and
-    # every other key is refused without scrypt. 0 turns the budget off.
+    # budget, only keys still in the verified-key cache are accepted, expired
+    # entries included, and every other key is refused without scrypt. 0
+    # turns the budget off.
     # See docs/api-key-hashing.md.
     API_KEY_VERIFY_FAILURES_PER_WINDOW: int = Field(default=20, ge=0, le=10000)
     API_KEY_VERIFY_FAILURE_WINDOW_SECONDS: float = Field(default=60.0, gt=0, le=3600)

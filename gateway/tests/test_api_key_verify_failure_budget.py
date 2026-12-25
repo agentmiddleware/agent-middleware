@@ -143,3 +143,43 @@ async def test_repeating_one_wrong_key_spends_one_failure(budget, count_scrypt):
         assert not await svc._verify_presented_key(PEPPER, stored, KEY[:-1])
     assert len(count_scrypt) == 1
     assert await svc._verify_presented_key(PEPPER, stored, KEY)
+
+
+@pytest.mark.anyio
+async def test_key_in_use_is_not_evicted_while_budget_is_spent(
+    budget, count_scrypt, monkeypatch
+):
+    monkeypatch.setattr(svc, "_verified_keys", svc._VerifiedKeyCache(max_entries=2))
+    now = [1000.0]
+    monkeypatch.setattr(svc.time, "monotonic", lambda: now[0])
+    stored = _hash(KEY)
+    assert await svc._verify_presented_key(PEPPER, stored, KEY)
+    now[0] += svc._verified_keys._ttl + 1
+    for n in range(3):
+        await svc._verify_presented_key(PEPPER, stored, _mutated(n))
+    for other in ("h1", "h2", "h3"):
+        assert await svc._verify_presented_key(PEPPER, stored, KEY)
+        svc._verified_keys.remember(other, PEPPER, other)
+
+
+@pytest.mark.anyio
+async def test_verified_key_recovers_from_a_failed_scrypt_run(budget, monkeypatch):
+    stored = _hash(KEY)
+    now = [1000.0]
+    monkeypatch.setattr(svc.time, "monotonic", lambda: now[0])
+    assert await svc._verify_presented_key(PEPPER, stored, KEY)
+    now[0] += svc._verified_keys._ttl + 1
+    with monkeypatch.context() as broken:
+        # _verify_hash reports a scrypt error, such as malloc failure, as False.
+        broken.setattr(svc, "_verify_hash", lambda *args: False)
+        assert not await svc._verify_presented_key(PEPPER, stored, KEY)
+    assert await svc._verify_presented_key(PEPPER, stored, KEY)
+
+
+@pytest.mark.anyio
+async def test_exhausted_warning_names_the_key_row(budget, caplog):
+    stored = _hash(KEY)
+    for n in range(4):
+        await svc._verify_presented_key(PEPPER, stored, _mutated(n), key_id="key-1")
+    assert "api_key_verify_failure_budget_exhausted key_id=key-1" in caplog.text
+    assert _mutated(3) not in caplog.text

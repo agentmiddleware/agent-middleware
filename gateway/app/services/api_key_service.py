@@ -263,8 +263,8 @@ class _VerifiedKeyCache:
 
     An expired entry is kept until the size bound drops it. It is a miss for a
     normal lookup, and is used only when the row's failure budget is spent
-    (``allow_expired``), so other callers' failures cannot lock out a key this
-    process has already verified.
+    (``allow_expired``), so other callers' failures do not lock out a key that
+    is still in this cache.
     """
 
     def __init__(self, max_entries: int = 4096, ttl_seconds: float = 60.0) -> None:
@@ -294,9 +294,16 @@ class _VerifiedKeyCache:
         expires, cached_pepper, verifier = entry
         if expires < time.monotonic() and not allow_expired:
             return False
-        return hmac.compare_digest(cached_pepper, pepper) and hmac.compare_digest(
-            verifier, self._fast(presented_key)
-        )
+        if not (
+            hmac.compare_digest(cached_pepper, pepper)
+            and hmac.compare_digest(verifier, self._fast(presented_key))
+        ):
+            return False
+        with self._lock:
+            # Keep keys in use; the size bound drops the least recently used.
+            if stored_hash in self._entries:
+                self._entries.move_to_end(stored_hash)
+        return True
 
     def remember(self, stored_hash: str, pepper: bytes, presented_key: str) -> None:
         verifier = self._fast(presented_key)
@@ -329,9 +336,10 @@ class _FailedVerifyBudget:
     - A key that already failed on the row inside the window is refused
       without scrypt and is not counted again, so one client repeating one
       wrong key spends one failure.
-    - Once the row has used its budget, only a key this process has verified
-      before is accepted. Any other key, including the real key on its first
-      use in this process, is refused until enough failures leave the window.
+    - Once the row has used its budget, only a key still held in the
+      verified-key cache, expired or not, is accepted. Any other key,
+      including the real key on its first use in this process, is refused
+      until a failure leaves the window.
 
     A failure is stored after its scrypt run, so requests already in flight
     can exceed the limit.
@@ -404,17 +412,18 @@ def clear_verified_key_cache() -> None:
     _failed_verifies.clear()
 
 
-async def _verify_presented_key(pepper: bytes, stored: str, presented_key: str) -> bool:
+async def _verify_presented_key(
+    pepper: bytes, stored: str, presented_key: str, *, key_id: str | None = None
+) -> bool:
     if _verified_keys.hit(stored, pepper, presented_key):
         return True
     fingerprint = _failed_verifies.fingerprint(pepper, presented_key)
     already_failed, exhausted = _failed_verifies.check(stored, fingerprint)
-    if already_failed:
-        return False
-    if exhausted:
+    if already_failed or exhausted:
         if _verified_keys.hit(stored, pepper, presented_key, allow_expired=True):
             return True
-        logger.warning("api_key_verify_failure_budget_exhausted")
+        if exhausted:
+            logger.warning("api_key_verify_failure_budget_exhausted key_id=%s", key_id)
         return False
     # hashlib.scrypt releases the GIL; keep the event loop free while it runs.
     ok = await asyncio.to_thread(_verify_hash, pepper, stored, presented_key)
@@ -811,7 +820,9 @@ class APIKeyService:
             )
             key = None
             for candidate in result.scalars().all():
-                if await _verify_presented_key(pepper, candidate.key_hash, api_key):
+                if await _verify_presented_key(
+                    pepper, candidate.key_hash, api_key, key_id=candidate.key_id
+                ):
                     key = candidate
                     break
 

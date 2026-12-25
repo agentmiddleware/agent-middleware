@@ -154,6 +154,7 @@ from ..trust import (
     PermitValidation,
     PermitWriteContendedError,
     PermitError,
+    PermitReservationRolledBackError,
     PolicyDecision,
     ReceiptWriteContendedError,
     SigningKeyUnavailableError,
@@ -1471,6 +1472,13 @@ async def _execute_registered_tool(
     record held would name a retry that meets ``idempotency_in_progress``
     forever.
 
+    A ``PermitReservationRolledBackError`` is the same case reached by a fault
+    instead of contention: the local reservation failed before its COMMIT was
+    issued, so nothing is reserved and the record is released the same way.
+    The caller is answered ``internal_error``, not -32005, and the key is free
+    for the retry. A fault raised by the COMMIT itself is not that type and
+    keeps the record, because the reservation may have been applied.
+
     Releasing it is what makes the retryable answer true rather than merely
     polite. Reconciliation deliberately does not delete uncharged local
     records, so a record left in progress would meet every retry of that key
@@ -1529,10 +1537,12 @@ async def _execute_registered_tool(
         raise
     except (Exception, asyncio.CancelledError) as exc:
         # The three contention types are provably pre-effect wherever they
-        # escape. Any other fault is only proven pre-charge while it is still in
-        # the span before the reserve: nothing there takes a reservation, a
-        # prepared attempt, a quote or a charge, so the owned record is all that
-        # is left holding. Past it, the inner branches own their cleanup.
+        # escape, and so is a local reservation that failed before its COMMIT
+        # was issued: its transaction rolled back, so it holds nothing. Any
+        # other fault is only proven pre-charge while it is still in the span
+        # before the reserve: nothing there takes a reservation, a prepared
+        # attempt, a quote or a charge, so the owned record is all that is
+        # left holding. Past it, the inner branches own their cleanup.
         # Deliberate typed outcomes keep their record on purpose and are never
         # swept up here.
         contended = isinstance(
@@ -1541,6 +1551,7 @@ async def _execute_registered_tool(
                 AuditChainContendedError,
                 ReceiptWriteContendedError,
                 PermitWriteContendedError,
+                PermitReservationRolledBackError,
             ),
         )
         if not contended and (
@@ -1551,7 +1562,7 @@ async def _execute_registered_tool(
         # A denied or rolled-back reserve has no hold. Other post-reserve
         # branches handle their own use unless this is an unaccepted action.
         precharge = not owned_record.get("past_precharge_span") or isinstance(
-            exc, PermitWriteContendedError
+            exc, (PermitWriteContendedError, PermitReservationRolledBackError)
         )
         record_id = owned_record.get("record_id")
         record_key = owned_record.get("key", idempotency_key)
@@ -1571,10 +1582,11 @@ async def _execute_registered_tool(
                     else {GOVERNED_MCP_IDEMPOTENCY_ENDPOINT, endpoint}
                 ):
                     try:
-                        # A retryable contention here proves no effect. The
-                        # approval stays consumed, but retrying the released key
-                        # can then obtain a signed human_approval_consumed denial.
-                        # An interrupted approval has no such rollback proof.
+                        # A retryable contention or a rolled-back reservation
+                        # here proves no effect. The approval stays consumed,
+                        # but retrying the released key can then obtain a
+                        # signed human_approval_consumed denial. An interrupted
+                        # approval has no such rollback proof.
                         if (
                             not contended
                             and approval is not None
@@ -3881,8 +3893,8 @@ class _InvocationContext:
     # Hash of the admitted request, computed before execution. Receipts for
     # local calls carry this hash, never a hash of the payload after the
     # handler runs: a handler that mutates a nested argument would otherwise
-    # change the stored hash and defeat receipt-based lookups (and same-key
-    # replay matching) for its own call.
+    # change the stored hash and defeat receipt-based lookups for its own
+    # call.
     effective_request_hash: str
     wallet_id: str
     key_id: str | None
@@ -4105,13 +4117,17 @@ async def _reserve_governed_invocation(
             )
         )
         try:
+            # A PermitReservationRolledBackError from here reaches the
+            # governed wrapper, which releases the in-progress record so the
+            # same key can be retried. A fault raised by the reservation's
+            # COMMIT is not that type: the wrapper keeps the record.
             permit_validation = await asyncio.shield(reservation)
         except asyncio.CancelledError as exc:
 
             async def unwind_reservation() -> None:
                 try:
                     verdict = await reservation
-                except PermitWriteContendedError:
+                except (PermitWriteContendedError, PermitReservationRolledBackError):
                     # The counter transaction rolled back. Restore the
                     # wrapper's pre-reservation cleanup without decrementing
                     # any other caller's counters or freeing a spent approval.

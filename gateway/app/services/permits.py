@@ -4,13 +4,16 @@ import json
 import logging
 import re
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlparse
 
-from sqlalchemy import case, func, or_, select, update as sa_update
+from sqlalchemy import and_, case, exists, func, or_, select, update as sa_update
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import col
@@ -23,12 +26,14 @@ from app.core.config import (
 from app.core.credits import credit_amount_fits_storage
 from app.core.resilience import (
     WRITE_CONFLICT_MAX_ATTEMPTS,
+    is_retryable_write_conflict,
     run_with_write_conflict_retry,
 )
 from app.core.time import to_naive_utc, utc_now
 from app.db.database import get_session_factory
 from app.db.models import (
     BillingAlertModel,
+    IdempotencyRecordModel,
     McpDispatchAttemptModel,
     PermitModel,
     ReceiptModel,
@@ -136,6 +141,44 @@ class PermitWriteContendedError(PermitError):
 
     def __init__(self) -> None:
         super().__init__(self.reason)
+
+
+class PermitReservationRolledBackError(RuntimeError):
+    """``authorize_and_reserve`` failed before its transaction issued COMMIT.
+
+    Raised only for a fault inside the reservation's transaction body. COMMIT
+    is issued by leaving that body cleanly, so nothing this attempt wrote can
+    be durable: no budget is reserved and no call counter moved. A fault
+    raised by the COMMIT itself keeps its own type. A driver can report a
+    failed COMMIT after the server applied it, and permit counters are not
+    keyed by invocation, so that outcome cannot be proven either way.
+
+    Not a ``PermitError``: the handlers that catch that base read ``reason``
+    as a verdict on the permit, and this is a fault, not a verdict. The
+    original fault stays chained as ``__cause__``.
+    """
+
+    def __init__(self) -> None:
+        super().__init__("permit reservation rolled back before commit")
+
+
+@asynccontextmanager
+async def _fault_before_commit_is_rolled_back() -> AsyncIterator[None]:
+    """Name a fault raised inside a transaction body, before its COMMIT.
+
+    Enter it inside ``session.begin()`` so it exits first: it sees the body's
+    exceptions and never the COMMIT's. A ``PermitError`` keeps its type, and
+    so does a write conflict the restart helper replays. Cancellation is not
+    an ``Exception`` and passes through untouched.
+    """
+    try:
+        yield
+    except PermitError:
+        raise
+    except Exception as exc:
+        if isinstance(exc, OperationalError) and is_retryable_write_conflict(exc):
+            raise
+        raise PermitReservationRolledBackError() from exc
 
 
 @dataclass(frozen=True)
@@ -341,20 +384,18 @@ def permit_model_to_response(model: PermitModel) -> PermitResponse:
     )
 
 
-# Receipt outcomes that prove a local call actually ran its tool. A denied or
-# unfunded call never dispatched, so its receipt must not block a later call
-# under a fresh key. This is the receipt-side mirror of the dispatch-attempt
+# Receipt outcomes that can show a call ran its tool. A denied or unfunded
+# call never dispatched, so its receipt must not block a later call under a
+# fresh key. A failed outcome alone does not say whether anything ran, so
+# find_blocking_duplicate_receipt applies two more conditions. The receipt
+# must carry a ledger entry: a call is charged before anything is sent, so a
+# receipt with no charge (an upstream prepare failure finalizes a
+# failed_refunded receipt with no ledger entry and no dispatch attempt) shows
+# no run. And a failed receipt must not belong to a dispatch attempt that
+# returned its error before dispatch, because a charge does not prove
+# dispatch. Together they are the receipt-side mirror of the dispatch-attempt
 # rule in find_blocking_duplicate: an attempt that returned an error before
-# dispatch cannot block. The mirror needs one more condition, applied in
-# find_blocking_duplicate_receipt below: the receipt must carry a ledger
-# entry. A call that reached execution was charged first, so its receipt
-# names the charge; a failure before dispatch (an upstream prepare failure
-# finalizes a failed_refunded receipt with no ledger entry and no dispatch
-# attempt) never dispatched and must not block, even though its outcome is
-# in this set. A charged call can also fail before dispatch: its receipt
-# then carries a ledger entry but links a dispatch attempt that never
-# dispatched, and it must not block either; find_blocking_duplicate_receipt
-# excludes receipts whose linked attempt has no dispatched_at.
+# dispatch cannot block.
 _LOCAL_DISPATCHED_RECEIPT_OUTCOMES = frozenset(
     {
         "success",
@@ -382,16 +423,16 @@ async def find_blocking_duplicate_receipt(
     """Latest prior local receipt that a fresh-key repeat would duplicate.
 
     Local calls write no dispatch-attempt rows, so the cross-key duplicate
-    lookup for the local backend reads receipts, which already persist
-    (permit_id, tool, request_hash) for every governed call. The window
-    resolution matches find_blocking_duplicate: the permit's own
-    repeat_window_seconds when set, else the configured default. Only
-    receipts carrying a ledger entry count: a call that was never charged
-    was never dispatched, so a pre-dispatch failure receipt (for example
-    an upstream prepare failure) cannot block a later call. A receipt
-    linked to a dispatch attempt counts only when that attempt actually
-    dispatched (dispatched_at set): a charged upstream call that failed
-    before dispatch is likewise excluded.
+    lookup for the local backend reads receipts, which persist
+    (permit_id, tool, request_hash) for every governed call that finalized.
+    A call that has not written its receipt yet is read from its idempotency
+    record by find_blocking_unreceipted_execution. The window resolution
+    matches find_blocking_duplicate: the permit's own repeat_window_seconds
+    when set, else the configured default. Only receipts carrying a ledger
+    entry count: a call that was never charged was never dispatched, so a
+    pre-dispatch failure receipt (for example an upstream prepare failure)
+    cannot block a later call. A charged failure whose dispatch attempt
+    returned its error before dispatch does not count either.
     """
     window = permit.repeat_window_seconds
     if window is None:
@@ -401,12 +442,22 @@ async def find_blocking_duplicate_receipt(
         if pending_only
         else _LOCAL_DISPATCHED_RECEIPT_OUTCOMES
     )
-    # A receipt linked to a dispatch attempt proves dispatch only when the
-    # attempt actually dispatched: a charged upstream call can fail before
-    # dispatch and still finalize a receipt that carries its ledger entry
-    # and attempt id, with the attempt's dispatched_at left unset.
-    undispatched_attempts = select(col(McpDispatchAttemptModel.attempt_id)).where(
-        col(McpDispatchAttemptModel.dispatched_at).is_(None)
+    # The lookup has no backend filter: a tool id an upstream served earlier
+    # shares its receipts with the local tool that serves it now. An upstream
+    # call can be charged and then fail before anything is sent. Its receipt
+    # names a dispatch attempt that returned its error before dispatch, which
+    # is the test find_blocking_duplicate applies, and it holds whether or not
+    # the refund went through. Every other charged failure blocks, including
+    # a local tool that ran and raised: a local call has no dispatch attempt.
+    attempt = McpDispatchAttemptModel
+    never_sent = exists().where(
+        col(attempt.attempt_id) == col(ReceiptModel.dispatch_attempt_id),
+        col(attempt.state) == "returned_error",
+        col(attempt.dispatched_at).is_(None),
+    )
+    failed_before_dispatch = and_(
+        col(ReceiptModel.outcome).in_(("failed_refunded", "failed_unrefunded")),
+        never_sent,
     )
     stmt = (
         select(ReceiptModel)
@@ -416,18 +467,79 @@ async def find_blocking_duplicate_receipt(
             col(ReceiptModel.request_hash) == request_hash,
             col(ReceiptModel.created_at) >= utc_now() - timedelta(seconds=window),
             col(ReceiptModel.outcome).in_(outcomes),
-            # A receipt proves dispatch only together with the condition
-            # below: it must carry a ledger entry (an uncharged call was
-            # never dispatched), and any dispatch attempt it links must
-            # actually have dispatched (a charged call can still fail
-            # before dispatch).
+            # A receipt shows a run only together with the two conditions
+            # below. It must carry a ledger entry: an uncharged call was
+            # never dispatched.
             col(ReceiptModel.ledger_entry_id).is_not(None),
-            or_(
-                col(ReceiptModel.dispatch_attempt_id).is_(None),
-                col(ReceiptModel.dispatch_attempt_id).not_in(undispatched_attempts),
-            ),
+            # And a charge does not prove dispatch: a failed receipt whose
+            # dispatch attempt returned its error before dispatch is left
+            # out. This is the attempt lookup's own test (state
+            # returned_error and no dispatched_at), so a receipt whose
+            # attempt is in any other state still counts, as that attempt
+            # does for an upstream tool. Filter before selecting the latest
+            # row, as the attempt lookup does, so an exempt failure cannot
+            # hide an older receipt.
+            ~failed_before_dispatch,
         )
         .order_by(col(ReceiptModel.created_at).desc())
+        .limit(1)
+    )
+    return (await session.execute(stmt)).scalar_one_or_none()
+
+
+async def find_blocking_unreceipted_execution(
+    session: AsyncSession,
+    permit: PermitModel,
+    request_hash: str,
+    *,
+    pending_only: bool = False,
+) -> IdempotencyRecordModel | None:
+    """Latest prior local call that was charged and has no receipt.
+
+    A governed local call writes its receipt only after its tool returns, so
+    a call that is still running, or whose worker stopped after the tool's
+    side effect, is invisible to find_blocking_duplicate_receipt. Its
+    idempotency record is not: the gateway links the ledger debit to that
+    record immediately before it runs the tool. A record that carries a debit
+    and has no receipt is therefore durable evidence that the tool was
+    cleared to run.
+
+    The request hash covers the tool, the arguments, the wallet and the
+    permit, so no separate tool or permit predicate is needed. The caller's
+    own record never matches: reservation precedes the charge, so that record
+    carries no debit yet.
+
+    Under pending_only (protect_pending) only a record with no stored outcome
+    matches: the call is still running or is held for operator review. A call
+    whose error was already returned and stored permits a new call in that
+    mode, as its signed failed_unrefunded receipt does once it is written.
+    """
+    # Late import: idempotency imports action_permits, which imports this
+    # module at module level.
+    from app.services.idempotency import GOVERNED_MCP_IDEMPOTENCY_ENDPOINT
+
+    window = permit.repeat_window_seconds
+    if window is None:
+        window = get_settings().MCP_UPSTREAM_DUPLICATE_WINDOW_SECONDS
+    record = IdempotencyRecordModel
+    conditions: list[ColumnElement[bool]] = [
+        col(record.wallet_id) == permit.subject_wallet_id,
+        col(record.endpoint) == GOVERNED_MCP_IDEMPOTENCY_ENDPOINT,
+        col(record.operation_kind) == "local",
+        col(record.request_hash) == request_hash,
+        col(record.created_at) >= utc_now() - timedelta(seconds=window),
+        col(record.ledger_entry_id).is_not(None),
+        # The receipt, once written, is the ground truth for its call.
+        ~exists().where(
+            col(ReceiptModel.idempotency_record_id) == col(record.record_id)
+        ),
+    ]
+    if pending_only:
+        conditions.append(col(record.response_json).is_(None))
+    stmt = (
+        select(record)
+        .where(*conditions)
+        .order_by(col(record.created_at).desc())
         .limit(1)
     )
     return (await session.execute(stmt)).scalar_one_or_none()
@@ -850,7 +962,9 @@ class PermitService:
 
         async def _once() -> PermitValidation:
             async with factory() as session:
-                async with session.begin():
+                # The second context exits first, so it names only a fault
+                # from the body below, never one raised by the COMMIT.
+                async with session.begin(), _fault_before_commit_is_rolled_back():
                     model = await session.get(
                         PermitModel, permit_id, with_for_update=True
                     )
@@ -871,11 +985,13 @@ class PermitService:
                     # mirroring the upstream guard in
                     # McpDispatchAttemptService.authorize_reserve_and_prepare.
                     # The caller passes the invocation's request hash (the
-                    # idempotency key is not an input to it), and prior local
-                    # executions are read back from their receipts, the only
-                    # durable record a local call writes. Callers that cannot
-                    # supply the hash (ACP bridge, x402) skip the guard, as
-                    # they do not write receipts keyed by it.
+                    # idempotency key is not an input to it). Prior local
+                    # executions are read back from the two durable records a
+                    # local call writes: its idempotency record, which carries
+                    # the debit before the tool runs, and its receipt, written
+                    # after. Callers that cannot supply the hash (ACP bridge,
+                    # x402) skip the guard, as they do not write receipts
+                    # keyed by it.
                     if request_hash is not None:
                         duplicate_denial = await self._duplicate_guard_denial(
                             session=session,
@@ -1147,7 +1263,10 @@ class PermitService:
         records the detection and allows). Mode resolution, the read-only
         classification, the permit opt-out, and the denial reason are shared
         with the upstream guard; only the prior-execution lookup differs,
-        because local calls write receipts rather than dispatch attempts.
+        because local calls write no dispatch attempts. It reads the
+        idempotency record first and the receipt second. A call's evidence
+        moves one way, from a debit on its record to a receipt, so that order
+        cannot miss a call whose receipt commits between the two reads.
         """
         # Late import: mcp_dispatch_attempts imports this module at module
         # level, so the shared guard helpers can only be imported here.
@@ -1169,21 +1288,45 @@ class PermitService:
         )
         if duplicate_mode == DuplicateGuardMode.OFF or model.allow_identical_repeats:
             return None
-        blocking_prior = await find_blocking_duplicate_receipt(
-            session,
-            model,
-            tool_name,
-            request_hash,
-            pending_only=duplicate_mode == DuplicateGuardMode.PROTECT_PENDING,
+        pending_only = duplicate_mode == DuplicateGuardMode.PROTECT_PENDING
+        details: dict[str, Any]
+        unreceipted = await find_blocking_unreceipted_execution(
+            session, model, request_hash, pending_only=pending_only
         )
-        if blocking_prior is None:
-            return None
+        if unreceipted is not None:
+            prior_state = (
+                "in_progress"
+                if unreceipted.response_json is None
+                else "receipt_pending"
+            )
+            evidence = (
+                f"prior_record={unreceipted.record_id}, prior_state={prior_state}"
+            )
+            details = {
+                "prior_idempotency_record_id": unreceipted.record_id,
+                "prior_state": prior_state,
+                "request_hash": request_hash,
+            }
+        else:
+            blocking_prior = await find_blocking_duplicate_receipt(
+                session, model, tool_name, request_hash, pending_only=pending_only
+            )
+            if blocking_prior is None:
+                return None
+            evidence = (
+                f"prior_receipt={blocking_prior.receipt_id}, "
+                f"prior_outcome={blocking_prior.outcome}"
+            )
+            details = {
+                "prior_receipt_id": blocking_prior.receipt_id,
+                "prior_outcome": blocking_prior.outcome,
+                "request_hash": request_hash,
+            }
         msg = (
             f"Duplicate request detected: new idempotency key with "
             f"identical request hash (permit={model.permit_id}, "
             f"tool={tool_name}, request_hash={request_hash[:16]}..., "
-            f"prior_receipt={blocking_prior.receipt_id}, "
-            f"prior_outcome={blocking_prior.outcome}, "
+            f"{evidence}, "
             f"effective_mode={duplicate_mode.value})"
         )
         if duplicate_mode == DuplicateGuardMode.LOG:
@@ -1193,16 +1336,7 @@ class PermitService:
         # Both enforcement modes use the same zero-debit denial.
         logger.info(msg)
         record_duplicate_guard_block(duplicate_mode)
-        return PermitValidation(
-            False,
-            DUPLICATE_DENIAL_REASON_CODE,
-            model,
-            {
-                "prior_receipt_id": blocking_prior.receipt_id,
-                "prior_outcome": blocking_prior.outcome,
-                "request_hash": request_hash,
-            },
-        )
+        return PermitValidation(False, DUPLICATE_DENIAL_REASON_CODE, model, details)
 
     async def _run_with_write_retry(self, operation):
         """Run one full-transaction DB operation, restarting it on transient

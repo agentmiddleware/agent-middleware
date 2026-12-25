@@ -91,11 +91,9 @@ This repository starts with a fresh history. Releases are listed here once tagge
   receipt does not match when the call was never charged or its dispatch
   attempt returned its error before dispatch. See
   `gateway/docs/POLICY_ENFORCEMENT.md` for the limits.
-- Local tools: a receipt carries the request hash taken at admission, and a
-  handler receives its own copy of the arguments, so it cannot change the
-  request that its receipt and audit event name. Before, a handler that
-  changed a nested argument in place changed the request hash on its receipt
-  and its audit event.
+- Local tools: a receipt and its audit event carry the request hash taken at
+  admission. Before, a handler that changed a nested argument in place
+  changed the request hash on both.
 - Local permit reservation: a fault raised inside the reservation before its
   commit releases the governed idempotency claim, so the same key can be
   retried and no longer answers `idempotency_in_progress`. After a consumed

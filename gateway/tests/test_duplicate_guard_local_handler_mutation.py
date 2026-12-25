@@ -1,12 +1,13 @@
 """Cross-key duplicate guard when a local handler changes its arguments.
 
-The gateway stores one hash of a request, taken when it admits the call, on
-the idempotency record, and the cross-key guard looks that hash up. The
-receipt carries that same hash. The audit event is written after the tool
-returns and hashes the request payload again. A local handler runs in
-process, so it must not be able to change that payload: if it could, the
-audit event would name a request nobody sent, and the evidence bundle would
-report that it disagrees with the signed receipt it is linked to.
+The gateway takes one hash of a request when it admits the call. The
+idempotency record, the receipt and the audit event all carry it, and the
+cross-key guard looks it up. A local handler runs in process and receives
+the admitted arguments themselves, so it can change a nested value before
+the receipt and the audit event are written. Neither may hash the payload
+again at that point: the receipt would no longer match a repeat of the
+request, or the evidence bundle would report that the audit event disagrees
+with the signed receipt it is linked to.
 
 Every call here is a real ``POST /mcp/messages``. The only test inputs beyond
 the request are the handler body, timing, and one injected refund fault.
@@ -41,7 +42,7 @@ from tests.test_trust_helpers import provision_agent_wallet
 from tests.test_upstream_retry_cap_enforcement import _call_body
 
 # What every call in this file sends. Each call gets its own copy. One value
-# sits two levels below the arguments, so only a deep copy protects it.
+# sits two levels below the arguments.
 _ARGUMENTS: dict[str, Any] = {
     "items": ["A", "B"],
     "options": {"notify": True, "route": {"hops": ["x"]}},
@@ -181,8 +182,7 @@ async def test_receipt_names_the_request_as_sent_when_the_handler_leaves_it_alon
 ):
     """The ordinary case: the receipt's hash is the hash of the request.
 
-    This holds with or without the handler's own copy of the arguments, so it
-    pins the receipt hash of a handler that changes nothing.
+    This pins the hashes of a handler that changes nothing.
     """
     _enforce(monkeypatch)
     provisioned = await provision_agent_wallet(client)
@@ -291,8 +291,7 @@ async def test_a_handler_that_changes_its_arguments_still_blocks_a_fresh_key(
         assert await _receipt_outcomes(permit_id) == [outcome, "denied"]
 
         # The record, the receipt and the audit event all name the request
-        # the gateway admitted, which is the request the caller sent. The
-        # audit event is the one that depends on the handler's own copy.
+        # the gateway admitted, which is the request the caller sent.
         expected = _admitted_hash(
             tool_name=tool_name, wallet_id=wallet_id, permit_id=permit_id
         )
@@ -308,8 +307,7 @@ async def test_a_handler_that_changes_its_arguments_still_blocks_a_fresh_key(
         # The evidence bundle only compares the receipt's hash with the hash
         # its audit event recorded, so it would pass if both changed together.
         # The comparisons with `expected` above are what tie both to the
-        # request as sent. Without the handler's own copy the two differ and
-        # this reports audit_request_hash_mismatch.
+        # request as sent.
         evidence = await client.get(
             f"/v1/evidence/{receipt['receipt_id']}",
             headers=provisioned["agent_headers"],

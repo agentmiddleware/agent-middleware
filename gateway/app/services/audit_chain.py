@@ -20,7 +20,11 @@ from app.core.config import get_settings
 from app.core.resilience import is_retryable_write_conflict
 from app.core.time import to_naive_utc, utc_now
 from app.db.database import get_session_factory
-from app.db.models import AuditChainHeadModel, ControlPlaneAuditEventModel
+from app.db.models import (
+    AuditChainHeadModel,
+    ControlPlaneAuditEventModel,
+    SigningKeyModel,
+)
 from app.services.signing_keys import (
     get_signing_key_service,
     payload_hash_matches,
@@ -812,6 +816,7 @@ async def _event_defect(
     expected_previous_hash: str | None,
     check_signature: bool,
     session: AsyncSession | None = None,
+    key_cache: dict[str, SigningKeyModel | None] | None = None,
 ) -> tuple[str | None, dict[str, Any] | None]:
     """``(reason, payload)``: the first defect's reason, or None if sound.
 
@@ -832,12 +837,26 @@ async def _event_defect(
             "alg": "Ed25519",
             "kid": event.signature_key_id,
         }
-        ok = await get_signing_key_service().verify_payload(
-            signed_payload,
-            signature=event.signature,
-            key_id=event.signature_key_id,
-            session=session,
-        )
+        service = get_signing_key_service()
+        if key_cache is None:
+            ok = await service.verify_payload(
+                signed_payload,
+                signature=event.signature,
+                key_id=event.signature_key_id,
+                session=session,
+            )
+        else:
+            # One chain walk can check thousands of events signed by a handful
+            # of keys. Read each key row once per walk, not once per event.
+            if event.signature_key_id not in key_cache:
+                key_cache[event.signature_key_id] = await service.get_public_key(
+                    event.signature_key_id, session=session
+                )
+            ok = service.verify_payload_with_key(
+                signed_payload,
+                signature=event.signature,
+                key=key_cache[event.signature_key_id],
+            )
         if not ok:
             return "audit_signature_invalid", payload
     expected_chain_hash = sha256_hex(
@@ -1036,6 +1055,8 @@ async def _verify_single_chain(
 
     walked = 0
     checked = 0
+    # Signing key rows by key_id, read once for this walk (see _event_defect).
+    key_cache: dict[str, SigningKeyModel | None] = {}
     first_walked_id: str | None = None
     first_event_id: str | None = None
     last_event_id: str | None = None
@@ -1131,6 +1152,7 @@ async def _verify_single_chain(
                 event,
                 expected_previous_hash=previous_hash,
                 check_signature=in_window,
+                key_cache=key_cache,
             )
             if defect is not None:
                 return AuditChainVerification(

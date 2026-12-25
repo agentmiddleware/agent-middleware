@@ -348,6 +348,11 @@ class _FailedVerifyBudget:
             return len(stamps) >= limit
 
     def record_failure(self, stored_hash: str) -> None:
+        limit, _ = self._limits()
+        if limit <= 0:
+            # exhausted() returns before pruning when the budget is off, so
+            # anything stored here would never be dropped.
+            return
         with self._lock:
             self._failures.setdefault(stored_hash, []).append(time.monotonic())
             self._failures.move_to_end(stored_hash)

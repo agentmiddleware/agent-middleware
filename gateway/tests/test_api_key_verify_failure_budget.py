@@ -91,3 +91,13 @@ async def test_zero_turns_budget_off(monkeypatch, count_scrypt):
     for n in range(6):
         await svc._verify_presented_key(PEPPER, stored, _mutated(n))
     assert len(count_scrypt) == 6
+
+
+@pytest.mark.anyio
+async def test_disabled_budget_stores_no_failures(monkeypatch):
+    monkeypatch.setattr(get_settings(), "API_KEY_VERIFY_FAILURES_PER_WINDOW", 0)
+    svc.clear_verified_key_cache()
+    stored = _hash(KEY)
+    for n in range(3):
+        await svc._verify_presented_key(PEPPER, stored, _mutated(n))
+    assert not svc._failed_verifies._failures

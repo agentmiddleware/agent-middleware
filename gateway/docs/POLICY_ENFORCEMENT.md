@@ -227,13 +227,20 @@ For local tools the same guard runs inside
 `PermitService.authorize_and_reserve`, with the same modes, opt-out, window,
 and denial. Local calls write no dispatch attempts, so the prior-execution
 lookup reads receipts, which persist (permit_id, tool, request_hash) for
-every governed call: a prior receipt blocks when its outcome proves the tool
-ran (success, a refunded or unrefunded failure, delivery_uncertain,
-response_rejected), and a denied or unfunded receipt never blocks. Under
-`protect_pending` only unresolved outcomes (delivery_uncertain,
-response_rejected) block, because a local call has no in-flight record for
-the lookup to see; two identical local calls racing in flight are therefore
-not detected, while a repeat that arrives after the first call settles is.
+every governed call: a prior receipt blocks when it carries a ledger entry
+and its outcome proves the tool ran (success, a refunded or unrefunded
+failure, delivery_uncertain, response_rejected). A denied or unfunded
+receipt never blocks, and neither does a receipt written before dispatch:
+an upstream prepare failure, for example, finalizes a failed_refunded
+receipt with no ledger entry, and a call that was never charged was never
+dispatched. Under `protect_pending` only unresolved outcomes
+(delivery_uncertain, response_rejected) block. The lookup sees only
+settled, receipted calls: two identical local calls racing in flight are
+not detected, and neither is a local execution that crashes after running
+but before its receipt is written, which leaves no receipt for the lookup
+to find. A repeat that arrives after the first call settles is detected
+for the outcomes the active mode matches; under `protect_pending` a
+repeat after a settled success or a refunded failure is not.
 
 | `MCP_UPSTREAM_DUPLICATE_GUARD` | Behavior within the repeat window |
 | --- | --- |

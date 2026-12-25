@@ -351,7 +351,10 @@ def permit_model_to_response(model: PermitModel) -> PermitResponse:
 # names the charge; a failure before dispatch (an upstream prepare failure
 # finalizes a failed_refunded receipt with no ledger entry and no dispatch
 # attempt) never dispatched and must not block, even though its outcome is
-# in this set.
+# in this set. A charged call can also fail before dispatch: its receipt
+# then carries a ledger entry but links a dispatch attempt that never
+# dispatched, and it must not block either; find_blocking_duplicate_receipt
+# excludes receipts whose linked attempt has no dispatched_at.
 _LOCAL_DISPATCHED_RECEIPT_OUTCOMES = frozenset(
     {
         "success",
@@ -385,7 +388,10 @@ async def find_blocking_duplicate_receipt(
     repeat_window_seconds when set, else the configured default. Only
     receipts carrying a ledger entry count: a call that was never charged
     was never dispatched, so a pre-dispatch failure receipt (for example
-    an upstream prepare failure) cannot block a later call.
+    an upstream prepare failure) cannot block a later call. A receipt
+    linked to a dispatch attempt counts only when that attempt actually
+    dispatched (dispatched_at set): a charged upstream call that failed
+    before dispatch is likewise excluded.
     """
     window = permit.repeat_window_seconds
     if window is None:
@@ -395,6 +401,13 @@ async def find_blocking_duplicate_receipt(
         if pending_only
         else _LOCAL_DISPATCHED_RECEIPT_OUTCOMES
     )
+    # A receipt linked to a dispatch attempt proves dispatch only when the
+    # attempt actually dispatched: a charged upstream call can fail before
+    # dispatch and still finalize a receipt that carries its ledger entry
+    # and attempt id, with the attempt's dispatched_at left unset.
+    undispatched_attempts = select(col(McpDispatchAttemptModel.attempt_id)).where(
+        col(McpDispatchAttemptModel.dispatched_at).is_(None)
+    )
     stmt = (
         select(ReceiptModel)
         .where(
@@ -403,9 +416,16 @@ async def find_blocking_duplicate_receipt(
             col(ReceiptModel.request_hash) == request_hash,
             col(ReceiptModel.created_at) >= utc_now() - timedelta(seconds=window),
             col(ReceiptModel.outcome).in_(outcomes),
-            # Only a call that reached the charge stage can have dispatched:
-            # pre-dispatch failures finalize receipts with no ledger entry.
+            # A receipt proves dispatch only together with the condition
+            # below: it must carry a ledger entry (an uncharged call was
+            # never dispatched), and any dispatch attempt it links must
+            # actually have dispatched (a charged call can still fail
+            # before dispatch).
             col(ReceiptModel.ledger_entry_id).is_not(None),
+            or_(
+                col(ReceiptModel.dispatch_attempt_id).is_(None),
+                col(ReceiptModel.dispatch_attempt_id).not_in(undispatched_attempts),
+            ),
         )
         .order_by(col(ReceiptModel.created_at).desc())
         .limit(1)

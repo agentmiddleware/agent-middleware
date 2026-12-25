@@ -1,8 +1,8 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.agentmiddleware/agent-middleware",
-  "title": "Agent Middleware",
-  "description": "Permits, signed receipts and safe retries for agent tool calls.",
+  "title": "AMW",
+  "description": "AMW (Agent Middleware / Agent Middleware API): MCP gateway; permits, safe retries, signed receipts.",
   "version": "1.3.0",
   "websiteUrl": "https://www.agentmiddleware.dev/",
   "repository": {

@@ -104,13 +104,16 @@ def check_demo_permit_bounds(
         )
     if caller_tenant == DEMO_TENANT_LABEL and issuer_tenant != DEMO_TENANT_LABEL:
         raise DemoPermitDenied("a demo key may only issue permits for demo wallets")
-    if demo_allowed_tools:
-        tools = list(allowed_tools or [])
-        if not tools or any(tool not in demo_allowed_tools for tool in tools):
-            raise DemoPermitDenied(
-                "demo permit allowed_tools must be a non-empty subset of "
-                f"{demo_allowed_tools}"
-            )
+    # Fail closed: an empty DEMO_ALLOWED_TOOLS allows no tool. It used to
+    # switch the allow-list off, which let a demo key permit any tool.
+    if not demo_allowed_tools:
+        raise DemoPermitDenied("demo permits are disabled: DEMO_ALLOWED_TOOLS is empty")
+    tools = list(allowed_tools or [])
+    if not tools or any(tool not in demo_allowed_tools for tool in tools):
+        raise DemoPermitDenied(
+            "demo permit allowed_tools must be a non-empty subset of "
+            f"{demo_allowed_tools}"
+        )
     if max_permit_credits is not None and max_credits > max_permit_credits:
         raise DemoPermitDenied(
             f"demo permit max_credits {max_credits} exceeds the cap {max_permit_credits}"

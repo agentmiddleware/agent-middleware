@@ -674,20 +674,22 @@ arguments follows, after the counters are taken.
 The original is answered `delivery_uncertain` in about two seconds. The
 re-issue resolves to the original's derived key and auto permit and replays
 the stored outcome in a few tens of milliseconds: `delivery_uncertain` under
-the same receipt and the same dispatch attempt. It creates no gateway row and
-changes none of the original's attempt, record, receipt or permit, and the
-wallet balance and the permit's spend stay where the original left them. A
+the same receipt and the same dispatch attempt. It creates no attempt,
+receipt, governed record, permit, debit or refund, changes none of the
+original's attempt, record, receipt or permit, and the wallet balance and the
+permit's spend stay where the original left them. A
 stored `delivery_uncertain` result is not a refunded pre-dispatch failure, so
 the retry slot does not roll forward. The control executes once under its own
 derived key, so the replay is scoped to the call.
 
 A run where a key, permit or intent went out on the wire, the two ids are not
-distinct, the fault did not fire as armed, or the original was refused for a
-reason from the lab's posture reads ERROR. Anything only the gateway can
-cause once the preconditions hold reads FAIL: a success it cannot support, an
-uncertain outcome sent as a JSON-RPC error, a refund, a second dispatch or
-debit, a re-issue told something other than the stored outcome, a refusal by
-the derived-key path, an internal error, or a client timeout on either call.
+distinct, the fault did not fire as armed, or the original was refused before
+dispatch for a reason from the lab's posture reads ERROR. Anything only the
+gateway can cause once the preconditions hold reads FAIL: a success it cannot
+support, an uncertain outcome sent as a JSON-RPC error, an error after dispatch
+that names no outcome, a refund, a second dispatch or debit, a re-issue told
+something other than the stored outcome, a refusal by the derived-key path, an
+internal error, or a client timeout on either call.
 The direct configurations are not run, for T21's reason.
 
 Read T22 for what it measures:

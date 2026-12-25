@@ -17,6 +17,7 @@ import re
 import httpx
 import pytest
 
+from failure_lab.scenarios.base import Verdict
 from failure_lab.scenarios.t21_unkeyed_mcp_reissue import UnkeyedMcpReissue
 from failure_lab.scenarios.t22_unkeyed_mcp_reissue_after_uncertain import (
     UnkeyedMcpReissueAfterUncertain,
@@ -92,8 +93,8 @@ def _held() -> Observed:
         refunds_at_answer=0,
         permits_at_answer=1,
         receipt_permit_matches=True,
+        answered_after_completion_ms=5.0,
         reissue_sent=True,
-        reissue_after_completion_ms=40.0,
         reissue_channel="result",
         reissue_status="delivery_uncertain",
         reissue_is_error=True,
@@ -117,18 +118,18 @@ def _held() -> Observed:
 
 def _refused(code: int, message: str, status: str, **changes) -> Observed:
     """The original refused before dispatch: nothing ran, nothing was armed."""
-    return dataclasses.replace(
-        _held(),
-        first_channel="jsonrpc_error",
-        first_status=status,
-        first_is_error=None,
-        first_refusal_code=code,
-        first_refusal_message=message,
-        plan_applied=0,
-        lost_crossings_at_answer=0,
-        executions_at_answer=0,
+    fields = {
+        "first_channel": "jsonrpc_error",
+        "first_status": status,
+        "first_is_error": None,
+        "first_refusal_code": code,
+        "first_refusal_message": message,
+        "plan_applied": 0,
+        "lost_crossings_at_answer": 0,
+        "executions_at_answer": 0,
         **changes,
-    )
+    }
+    return dataclasses.replace(_held(), **fields)
 
 
 # -- the wire recorder ---------------------------------------------------------
@@ -312,8 +313,9 @@ def test_an_original_that_succeeded_because_no_fault_fired_is_an_error():
         {"refunds_at_answer": 1},
         {"debits_at_answer": 2},
         {"permits_at_answer": 2},
-        {"reissue_after_completion_ms": None},
-        {"reissue_after_completion_ms": -1.0},
+        {"answered_after_completion_ms": 0.0},
+        {"answered_after_completion_ms": -1.0},
+        {"reissue_channel": "jsonrpc_error", "reissue_is_error": None},
         {"reissue_channel": "timeout", "reissue_status": "timeout"},
         {"reissue_status": "in_progress", "reissue_is_error": None},
         {"reissue_status": "denied", "reissue_is_error": None},
@@ -400,6 +402,81 @@ def test_a_refusal_from_the_labs_posture_is_an_error(code, message, status):
     assert failures == []
 
 
+def test_an_error_after_dispatch_is_the_gateways_failure_not_the_posture():
+    """A receipt-less JSON-RPC error after the tool ran cannot be a posture refusal."""
+    premise, failures = T22.judge(
+        _refused(
+            -32007,
+            "receipt_write_contended_after_effects",
+            "error",
+            plan_applied=1,
+            executions_at_answer=1,
+        )
+    )
+    assert premise == []
+    assert failures and "dispatched the original" in failures[0]
+    assert "receipt_write_contended_after_effects" in failures[0]
+
+
+def test_the_ordering_rule_reads_only_one_attempt():
+    """Two attempts are reported as two attempts, not as an ordering problem."""
+    premise, failures = T22.judge(
+        dataclasses.replace(
+            _held(), attempts_at_answer=2, answered_after_completion_ms=None
+        )
+    )
+    assert premise == []
+    assert any("attempts 2" in line for line in failures), failures
+    assert not any(
+        "before the gateway's recorded completion" in line for line in failures
+    )
+
+
+def test_a_reissue_uncertain_on_the_wrong_channel_names_the_channel():
+    premise, failures = T22.judge(
+        dataclasses.replace(
+            _held(), reissue_channel="jsonrpc_error", reissue_is_error=None
+        )
+    )
+    assert premise == []
+    assert any(
+        "re-issue's delivery_uncertain came back as a JSON-RPC" in line
+        for line in failures
+    )
+
+
+def _observation(observed: Observed, failures: list[str]) -> str:
+    return T22._observation(
+        observed,
+        verdict=Verdict.FAIL,
+        premise_errors=[],
+        failures=failures,
+        ids=list(observed.call_ids),
+        prefix="mcp-retry-",
+        protocol_version="2025-11-25",
+    )
+
+
+def test_a_refused_original_is_not_reported_as_executed():
+    observed = _refused(-32003, "idempotency_key_required", "denied", call_ids=(2,))
+    text = _observation(observed, T22.judge(observed)[1])
+    assert "the tool executed" not in text
+    assert "JSON-RPC error -32003 idempotency_key_required" in text
+
+
+def test_an_unanswered_original_is_not_reported_as_answered():
+    observed = dataclasses.replace(
+        _held(),
+        first_channel="timeout",
+        first_status="timeout",
+        call_ids=(2,),
+        reissue_sent=False,
+    )
+    text = _observation(observed, T22.judge(observed)[1])
+    assert "the tool executed" not in text
+    assert "got no answer within its wait" in text
+
+
 def test_a_refusal_caused_by_a_key_the_harness_sent_is_an_error():
     premise, failures = T22.judge(
         _refused(-32003, "idempotency_key_reused", "key_conflict", keyed_calls=1)
@@ -429,6 +506,10 @@ def test_an_unclassified_failure_is_not_counted_as_a_known_outcome():
     assert T22._client_state("internal_error") == "no_information"
     assert T22._client_state("delivery_uncertain") == "explicit_uncertain"
     assert T22._client_state("denied") == "confirmed_rejected"
+    assert T22._client_state("error") == "no_information"
+    assert T22._client_state("timeout") == "no_information"
+    for receipted in ("failed_refunded", "response_rejected", "failed_unrefunded"):
+        assert T22._client_state(receipted) == "confirmed_rejected", receipted
 
 
 def test_the_defaults_are_part_of_the_definition_hash():

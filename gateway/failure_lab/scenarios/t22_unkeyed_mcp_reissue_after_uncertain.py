@@ -18,7 +18,7 @@ from failure_lab.configurations import (
     Target,
 )
 from failure_lab.faults import FaultMode, FaultPlan
-from failure_lab.gateway import GATEWAY_TOOL_ID
+from failure_lab.gateway import CLIENT_TERMINAL_OUTCOMES, GATEWAY_TOOL_ID
 from failure_lab.scenarios.base import (
     REFUSED_STATUSES,
     ConfigurationResult,
@@ -369,8 +369,10 @@ class UnkeyedMcpReissueAfterUncertain(Scenario):
         refunds_at_answer: int
         permits_at_answer: int
         receipt_permit_matches: bool
+        #: The client's receipt of the original's answer minus the gateway's
+        #: completion time of its one attempt; None without exactly one attempt.
+        answered_after_completion_ms: float | None
         reissue_sent: bool
-        reissue_after_completion_ms: float | None
         reissue_channel: str | None
         reissue_status: str | None
         reissue_is_error: bool | None
@@ -490,6 +492,13 @@ class UnkeyedMcpReissueAfterUncertain(Scenario):
                     f"the gateway refused the original unkeyed tools/call ({refusal}) "
                     "although the preconditions for a derived key held"
                 ]
+            if o.plan_applied or o.executions_at_answer:
+                return [], [
+                    "the gateway dispatched the original (fault applied "
+                    f"{o.plan_applied}, effect ledger {o.executions_at_answer}) and "
+                    f"then answered a JSON-RPC error ({refusal}) that names no "
+                    "outcome for it"
+                ]
             return [
                 f"the original was refused ({refusal}) for a reason this scenario "
                 "does not measure, so the lab's posture, not the derived key, "
@@ -547,6 +556,16 @@ class UnkeyedMcpReissueAfterUncertain(Scenario):
                 f"{list(o.receipt_outcomes_at_answer)}; want one completed "
                 "delivery_uncertain attempt and receipt, named by the answer"
             )
+        if (
+            o.attempts_at_answer == 1
+            and o.answered_after_completion_ms is not None
+            and o.answered_after_completion_ms <= 0
+        ):
+            failures.append(
+                "the client received the original's answer before the gateway's "
+                "recorded completion of its attempt "
+                f"({o.answered_after_completion_ms} ms)"
+            )
         if o.records_at_answer != 1 or not o.derived_record_completed_at_answer:
             failures.append(
                 f"{o.records_at_answer} new governed record(s); want one, "
@@ -564,14 +583,6 @@ class UnkeyedMcpReissueAfterUncertain(Scenario):
                 "one, named by its receipt"
             )
         if o.reissue_sent:
-            if (
-                o.reissue_after_completion_ms is None
-                or o.reissue_after_completion_ms <= 0
-            ):
-                failures.append(
-                    "the gateway answered the original before it recorded the "
-                    "original's attempt as complete"
-                )
             if o.reissue_channel == "timeout":
                 failures.append(
                     "the gateway did not answer the re-issue within the client's "
@@ -583,6 +594,14 @@ class UnkeyedMcpReissueAfterUncertain(Scenario):
                 failures.append(
                     "the re-issue was answered idempotency_in_progress although "
                     "the stored result was complete"
+                )
+            elif (
+                o.reissue_channel == "jsonrpc_error"
+                and o.reissue_status in cls.charged_outcomes
+            ):
+                failures.append(
+                    f"the re-issue's {o.reissue_status} came back as a JSON-RPC "
+                    "error, which reads as retryable, not as an isError tool result"
                 )
             elif o.reissue_status != cls.uncertain or o.reissue_is_error is not True:
                 failures.append(
@@ -602,7 +621,8 @@ class UnkeyedMcpReissueAfterUncertain(Scenario):
             ):
                 failures.append(
                     f"the re-issue changed gateway state: {o.new_rows_from_reissue} "
-                    "new row(s), original rows unchanged "
+                    "new attempt, receipt, record, permit, debit or refund row(s), "
+                    "original rows unchanged "
                     f"{o.original_rows_unchanged}, balance unchanged "
                     f"{o.balance_unchanged}, permit spend unchanged "
                     f"{o.permit_spend_unchanged}"
@@ -672,7 +692,7 @@ class UnkeyedMcpReissueAfterUncertain(Scenario):
             return "explicit_uncertain"
         if status == "success":
             return "confirmed_success"
-        if status in REFUSED_STATUSES:
+        if status in REFUSED_STATUSES or status in CLIENT_TERMINAL_OUTCOMES:
             return "confirmed_rejected"
         return "no_information"
 
@@ -862,7 +882,6 @@ class UnkeyedMcpReissueAfterUncertain(Scenario):
             no_resend_phrase=self.no_resend_phrase,
         )
         reissue: dict[str, Any] | None = None
-        reissue_sent_at: float | None = None
         with gateway.standard_endpoint_enabled():
             async with gateway.mcp_client_session(
                 tenant, idempotency_key=None, event_hooks=wire.hooks()
@@ -876,6 +895,7 @@ class UnkeyedMcpReissueAfterUncertain(Scenario):
                 first = await self._call(
                     session, refund.as_dict(), first_timeout, McpError
                 )
+                first_answered_at = time.time()
                 log.emit(
                     "attempt.first",
                     f"T22: the original was answered {first['status']} after "
@@ -905,7 +925,6 @@ class UnkeyedMcpReissueAfterUncertain(Scenario):
                         await asyncio.sleep(0.02)
                 else:
                     # 2. The re-issue: same session, same arguments, new id.
-                    reissue_sent_at = time.time()
                     reissue = await self._call(
                         session, refund.as_dict(), reissue_timeout, McpError
                     )
@@ -943,7 +962,7 @@ class UnkeyedMcpReissueAfterUncertain(Scenario):
             tool_listed=tool_listed,
             first=first,
             reissue=reissue,
-            reissue_sent_at=reissue_sent_at,
+            first_answered_at=first_answered_at,
             control=control,
             executions_at=executions_at,
             lost_at=lost_at,
@@ -1053,10 +1072,10 @@ class UnkeyedMcpReissueAfterUncertain(Scenario):
         receipt_ids = [row["receipt_id"] for row in receipts_at]
         attempt = attempts_at[0] if len(attempts_at) == 1 else None
         completed_epoch = self._epoch(attempt.get("completed_at")) if attempt else None
-        reissue_sent_at = seen["reissue_sent_at"]
+        first_answered_at = seen["first_answered_at"]
         after_completion_ms = (
-            round((reissue_sent_at - completed_epoch) * 1000, 1)
-            if reissue_sent_at is not None and completed_epoch is not None
+            round((first_answered_at - completed_epoch) * 1000, 1)
+            if first_answered_at is not None and completed_epoch is not None
             else None
         )
         reissue_receipt = (reissue or {}).get("receipt") or {}
@@ -1097,7 +1116,7 @@ class UnkeyedMcpReissueAfterUncertain(Scenario):
             receipt_permit_matches=len(receipts_at) == 1
             and receipts_at[0]["permit_id"] in {p["permit_id"] for p in permits_at},
             reissue_sent=reissue is not None,
-            reissue_after_completion_ms=after_completion_ms,
+            answered_after_completion_ms=after_completion_ms,
             reissue_channel=reissue["channel"] if reissue else None,
             reissue_status=reissue["status"] if reissue else None,
             reissue_is_error=reissue["is_error"] if reissue else None,
@@ -1144,7 +1163,11 @@ class UnkeyedMcpReissueAfterUncertain(Scenario):
             protocol_version=seen["protocol_version"],
         )
         risks = []
-        if not first["says_no_resend"] or (reissue and not reissue["says_no_resend"]):
+        if any(
+            answer["status"] == self.uncertain and not answer["says_no_resend"]
+            for answer in (first, reissue)
+            if answer is not None
+        ):
             risks.append(
                 "An answer did not carry the gateway's 'Do not resend' text; the "
                 "verdict does not depend on that copy."
@@ -1190,7 +1213,7 @@ class UnkeyedMcpReissueAfterUncertain(Scenario):
                 "permits": len(permits_at),
                 "wallet_balance": at_answer.wallet_balance,
             },
-            "reissue_after_original_recorded_ms": after_completion_ms,
+            "original_answered_after_recorded_ms": after_completion_ms,
             "changes_from_reissue": {
                 "new_rows": created_by_reissue,
                 "original_rows_unchanged": original_rows_unchanged,
@@ -1288,22 +1311,37 @@ class UnkeyedMcpReissueAfterUncertain(Scenario):
                 + "; ".join(premise_errors)
                 + "."
             )
+        cls = UnkeyedMcpReissueAfterUncertain
         first_id = ids[0] if ids else "?"
         second_id = ids[1] if len(ids) > 1 else "?"
-        text = (
+        sent = (
             f"The reference MCP SDK client (protocol {protocol_version}) sent an "
-            f"unkeyed tools/call with JSON-RPC id {first_id}; the tool executed "
-            "and its answer never came back, and the gateway answered "
-            f"{o.first_status}. "
+            f"unkeyed tools/call with JSON-RPC id {first_id}"
         )
+        if o.first_channel == "timeout":
+            text = f"{sent} and got no answer within its wait. "
+        elif (
+            o.first_channel == "jsonrpc_error"
+            and o.first_status not in cls.charged_outcomes
+        ):
+            text = (
+                f"{sent}; the gateway answered JSON-RPC error "
+                f"{o.first_refusal_code} {o.first_refusal_message}. "
+            )
+        else:
+            text = (
+                f"{sent}; the tool executed and its answer never came back, and "
+                f"the gateway answered {o.first_status}. "
+            )
         if verdict is Verdict.PASS:
             return (
                 text + f"The client sent the same call again with JSON-RPC id "
                 f"{second_id}, again with no key. The gateway resolved it to the "
                 f"original's derived key ({prefix}...) and replayed the stored "
                 "outcome: the re-issue was told delivery_uncertain under the same "
-                "receipt and dispatch attempt, and it created and changed no "
-                "gateway row. Independent instruments: the effect ledger recorded "
+                "receipt and dispatch attempt. It created no attempt, receipt, "
+                "governed record, permit, debit or refund, and changed none of the "
+                "original's. Independent instruments: the effect ledger recorded "
                 f"{o.executions} execution(s) and the fault layer {o.crossings} "
                 "request(s) into the tool, none of them answered. "
                 f"Gateway-reported: {o.debits_at_answer} debit(s) kept and "

@@ -101,3 +101,45 @@ async def test_disabled_budget_stores_no_failures(monkeypatch):
     for n in range(3):
         await svc._verify_presented_key(PEPPER, stored, _mutated(n))
     assert not svc._failed_verifies._failures
+
+
+@pytest.mark.anyio
+async def test_key_in_use_survives_its_cache_ttl_while_budget_is_spent(
+    budget, count_scrypt, monkeypatch
+):
+    stored = _hash(KEY)
+    now = [1000.0]
+    monkeypatch.setattr(svc.time, "monotonic", lambda: now[0])
+    assert await svc._verify_presented_key(PEPPER, stored, KEY)
+    now[0] += svc._verified_keys._ttl - 1
+    for n in range(3):
+        await svc._verify_presented_key(PEPPER, stored, _mutated(n))
+    now[0] += 2  # the cache entry has expired, the failures have not
+    ran = len(count_scrypt)
+    assert await svc._verify_presented_key(PEPPER, stored, KEY)
+    assert not await svc._verify_presented_key(PEPPER, stored, _mutated(99))
+    other_pepper = secrets.token_bytes(32)
+    assert not await svc._verify_presented_key(other_pepper, stored, KEY)
+    assert len(count_scrypt) == ran
+
+
+@pytest.mark.anyio
+async def test_expired_entry_runs_scrypt_again_while_budget_remains(
+    budget, count_scrypt, monkeypatch
+):
+    stored = _hash(KEY)
+    now = [1000.0]
+    monkeypatch.setattr(svc.time, "monotonic", lambda: now[0])
+    assert await svc._verify_presented_key(PEPPER, stored, KEY)
+    now[0] += svc._verified_keys._ttl + 1
+    assert await svc._verify_presented_key(PEPPER, stored, KEY)
+    assert len(count_scrypt) == 2
+
+
+@pytest.mark.anyio
+async def test_repeating_one_wrong_key_spends_one_failure(budget, count_scrypt):
+    stored = _hash(KEY)
+    for _ in range(10):
+        assert not await svc._verify_presented_key(PEPPER, stored, KEY[:-1])
+    assert len(count_scrypt) == 1
+    assert await svc._verify_presented_key(PEPPER, stored, KEY)

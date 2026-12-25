@@ -260,6 +260,11 @@ class _VerifiedKeyCache:
     pepper to be in use, and the row is still read from the database on every
     request, so revocation, expiry and use limits apply immediately. Only the
     expensive KDF is skipped.
+
+    An expired entry is kept until the size bound drops it. It is a miss for a
+    normal lookup, and is used only when the row's failure budget is spent
+    (``allow_expired``), so other callers' failures cannot lock out a key this
+    process has already verified.
     """
 
     def __init__(self, max_entries: int = 4096, ttl_seconds: float = 60.0) -> None:
@@ -274,15 +279,21 @@ class _VerifiedKeyCache:
             presented_key.encode("utf-8"), salt=self._secret, n=2, r=1, p=1, dklen=32
         )
 
-    def hit(self, stored_hash: str, pepper: bytes, presented_key: str) -> bool:
+    def hit(
+        self,
+        stored_hash: str,
+        pepper: bytes,
+        presented_key: str,
+        *,
+        allow_expired: bool = False,
+    ) -> bool:
         with self._lock:
             entry = self._entries.get(stored_hash)
-            if entry is None:
-                return False
-            expires, cached_pepper, verifier = entry
-            if expires < time.monotonic():
-                del self._entries[stored_hash]
-                return False
+        if entry is None:
+            return False
+        expires, cached_pepper, verifier = entry
+        if expires < time.monotonic() and not allow_expired:
+            return False
         return hmac.compare_digest(cached_pepper, pepper) and hmac.compare_digest(
             verifier, self._fast(presented_key)
         )
@@ -308,20 +319,28 @@ _verified_keys = _VerifiedKeyCache()
 
 
 class _FailedVerifyBudget:
-    """Per key row budget of failed scrypt runs in a sliding window.
+    """Per key row budget of distinct failed keys in a sliding window.
 
     Rows are found by the key's public head, so any string that keeps a real
     key's head and changes its tail reaches scrypt, and each new tail misses
     the verified-key cache. Without a ceiling one caller holding one key can
-    buy a full scrypt per request. Once a row has used its budget, a presented
-    key that the verified-key cache does not already know is refused without
-    running scrypt until the window moves on. A key verified recently still
-    passes through the cache.
+    buy a full scrypt per request.
+
+    - A key that already failed on the row inside the window is refused
+      without scrypt and is not counted again, so one client repeating one
+      wrong key spends one failure.
+    - Once the row has used its budget, only a key this process has verified
+      before is accepted. Any other key, including the real key on its first
+      use in this process, is refused until enough failures leave the window.
+
+    A failure is stored after its scrypt run, so requests already in flight
+    can exceed the limit.
     """
 
     def __init__(self, max_rows: int = 16384) -> None:
         self._max = max_rows
-        self._failures: OrderedDict[str, list[float]] = OrderedDict()
+        self._secret = secrets.token_bytes(32)
+        self._failures: OrderedDict[str, dict[bytes, float]] = OrderedDict()
         self._lock = threading.Lock()
 
     @staticmethod
@@ -332,29 +351,42 @@ class _FailedVerifyBudget:
             float(settings.API_KEY_VERIFY_FAILURE_WINDOW_SECONDS),
         )
 
-    def exhausted(self, stored_hash: str) -> bool:
+    def fingerprint(self, pepper: bytes, presented_key: str) -> bytes:
+        """Cheap per-process verifier of a presented key; never persisted."""
+        return hashlib.scrypt(
+            presented_key.encode("utf-8"),
+            salt=self._secret + pepper,
+            n=2,
+            r=1,
+            p=1,
+            dklen=32,
+        )
+
+    def check(self, stored_hash: str, fingerprint: bytes) -> tuple[bool, bool]:
+        """Return ``(already_failed, exhausted)`` for the row."""
         limit, window = self._limits()
         if limit <= 0:
-            return False
+            return False, False
         cutoff = time.monotonic() - window
         with self._lock:
-            stamps = self._failures.get(stored_hash)
-            if not stamps:
-                return False
-            stamps[:] = [t for t in stamps if t > cutoff]
-            if not stamps:
+            failures = self._failures.get(stored_hash)
+            if failures is None:
+                return False, False
+            for old in [f for f, at in failures.items() if at <= cutoff]:
+                del failures[old]
+            if not failures:
                 del self._failures[stored_hash]
-                return False
-            return len(stamps) >= limit
+                return False, False
+            return fingerprint in failures, len(failures) >= limit
 
-    def record_failure(self, stored_hash: str) -> None:
+    def record_failure(self, stored_hash: str, fingerprint: bytes) -> None:
         limit, _ = self._limits()
         if limit <= 0:
-            # exhausted() returns before pruning when the budget is off, so
+            # check() returns before pruning when the budget is off, so
             # anything stored here would never be dropped.
             return
         with self._lock:
-            self._failures.setdefault(stored_hash, []).append(time.monotonic())
+            self._failures.setdefault(stored_hash, {})[fingerprint] = time.monotonic()
             self._failures.move_to_end(stored_hash)
             while len(self._failures) > self._max:
                 self._failures.popitem(last=False)
@@ -375,7 +407,13 @@ def clear_verified_key_cache() -> None:
 async def _verify_presented_key(pepper: bytes, stored: str, presented_key: str) -> bool:
     if _verified_keys.hit(stored, pepper, presented_key):
         return True
-    if _failed_verifies.exhausted(stored):
+    fingerprint = _failed_verifies.fingerprint(pepper, presented_key)
+    already_failed, exhausted = _failed_verifies.check(stored, fingerprint)
+    if already_failed:
+        return False
+    if exhausted:
+        if _verified_keys.hit(stored, pepper, presented_key, allow_expired=True):
+            return True
         logger.warning("api_key_verify_failure_budget_exhausted")
         return False
     # hashlib.scrypt releases the GIL; keep the event loop free while it runs.
@@ -383,7 +421,7 @@ async def _verify_presented_key(pepper: bytes, stored: str, presented_key: str) 
     if ok:
         _verified_keys.remember(stored, pepper, presented_key)
     else:
-        _failed_verifies.record_failure(stored)
+        _failed_verifies.record_failure(stored, fingerprint)
     return ok
 
 

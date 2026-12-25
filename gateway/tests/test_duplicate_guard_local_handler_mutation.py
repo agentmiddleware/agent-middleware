@@ -2,11 +2,11 @@
 
 The gateway stores one hash of a request, taken when it admits the call, on
 the idempotency record, and the cross-key guard looks that hash up. The
-receipt and its audit event are written after the tool returns, and each
-hashes the same request payload again. A local handler runs in process, so it
-must not be able to change that payload: if it could, the receipt would be
-signed over a request nobody sent, and an identical request under a new key
-would find no matching receipt and run the tool again.
+receipt carries that same hash. The audit event is written after the tool
+returns and hashes the request payload again. A local handler runs in
+process, so it must not be able to change that payload: if it could, the
+audit event would name a request nobody sent, and the evidence bundle would
+report that it disagrees with the signed receipt it is linked to.
 
 Every call here is a real ``POST /mcp/messages``. The only test inputs beyond
 the request are the handler body, timing, and one injected refund fault.
@@ -290,8 +290,9 @@ async def test_a_handler_that_changes_its_arguments_still_blocks_a_fresh_key(
         assert await _ledger_count(wallet_id) == ledger_after_first
         assert await _receipt_outcomes(permit_id) == [outcome, "denied"]
 
-        # Why it was refused: the receipt and its audit event name the
-        # request the gateway admitted, which is the request the caller sent.
+        # The record, the receipt and the audit event all name the request
+        # the gateway admitted, which is the request the caller sent. The
+        # audit event is the one that depends on the handler's own copy.
         expected = _admitted_hash(
             tool_name=tool_name, wallet_id=wallet_id, permit_id=permit_id
         )
@@ -304,9 +305,11 @@ async def test_a_handler_that_changes_its_arguments_still_blocks_a_fresh_key(
             "prior_outcome": outcome,
             "request_hash": expected,
         }
-        # The evidence check compares the receipt with its own audit event, so
-        # it passes even when both carry a changed hash. The comparisons with
-        # `expected` above are what pin the hash.
+        # The evidence bundle only compares the receipt's hash with the hash
+        # its audit event recorded, so it would pass if both changed together.
+        # The comparisons with `expected` above are what tie both to the
+        # request as sent. Without the handler's own copy the two differ and
+        # this reports audit_request_hash_mismatch.
         evidence = await client.get(
             f"/v1/evidence/{receipt['receipt_id']}",
             headers=provisioned["agent_headers"],

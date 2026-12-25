@@ -3894,8 +3894,8 @@ class _InvocationContext:
     # Hash of the admitted request, computed before execution. Receipts for
     # local calls carry this hash, never a hash of the payload after the
     # handler runs: a handler that mutates a nested argument would otherwise
-    # change the stored hash and defeat receipt-based lookups (and same-key
-    # replay matching) for its own call.
+    # change the stored hash and defeat receipt-based lookups for its own
+    # call.
     effective_request_hash: str
     wallet_id: str
     key_id: str | None
@@ -4249,14 +4249,16 @@ async def _dispatch_local_after_charge(
         # a nested value in place would leave the audit event with a different
         # request hash than the signed receipt it is linked to, and the
         # evidence bundle would report audit_request_hash_mismatch for a call
-        # that ran as admitted. The audit event and the failure records below
-        # also store call.arguments, so the copy keeps them on the request as
-        # it was sent.
+        # that ran as admitted.
         # The arguments are plain JSON values parsed from the request body, so
-        # deepcopy can copy every type in them, and every route caps their
-        # nesting below the depth at which deepcopy raises RecursionError. The
-        # copy is inside the try so that a failure to copy is compensated like
-        # any other failure after the charge.
+        # deepcopy can copy every type in them. Their nesting is bounded on
+        # every route: the JSON-RPC routes refuse a deeply nested body, a tool
+        # with an input schema refuses deeply nested arguments, and the REST
+        # route is otherwise bounded by the serialization depth of its request
+        # model, which fails before the charge. Each bound is well below the
+        # depth at which deepcopy raises RecursionError under the default
+        # recursion limit. The copy is inside the try so that a failure to
+        # copy is compensated like any other failure after the charge.
         handler_arguments = copy.deepcopy(call.arguments)
         if inspect.iscoroutinefunction(func):
             result = await func(**handler_arguments)

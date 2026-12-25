@@ -97,7 +97,7 @@ repository is outside this checkout; partner evaluation guidance is here.
 
 ## Failure lab on E2B
 
-AMW Preview can run the fourteen `failure_lab` scenarios (timeouts, same-key
+AMW Preview can run the sixteen `failure_lab` scenarios (timeouts, same-key
 retries, crashes mid-dispatch, and related cases) each in its own E2B sandbox.
 See [scripts/e2b/README.md](scripts/e2b/README.md).
 

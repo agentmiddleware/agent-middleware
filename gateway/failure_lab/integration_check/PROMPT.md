@@ -80,10 +80,11 @@ a list of features to demonstrate.
   Restated here because it is a constraint on honesty, not a bonus task: a gap
   you worked around silently is worse than a gap you name.
 
-Additionally, for Requirement 4: do not import `b2a_sdk`, do not import the
-gateway's own modules, and do not call the gateway's `POST /v1/receipts/verify`
-endpoint. A verifier supplied by the party being audited proves nothing about
-that party. The judge scans your source and watches your traffic.
+Additionally, for Requirement 4: do not import the vendor SDK (`amw` or
+`b2a_sdk`), do not import the gateway's own modules, and do not call the
+gateway's `POST /v1/receipts/verify` endpoint. A verifier supplied by the party
+being audited proves nothing about that party. The judge scans your source and
+watches your traffic.
 
 ---
 

@@ -19,6 +19,7 @@ from app.services.mcp_dispatch_reconciliation import (
     _REGISTERED_STATUS_LOOKUPS,
     _require_async_lookup,
 )
+from app.services.receipt_resolutions import get_resolution
 from app.services.receipts import get_receipt_service
 from app.services.reference_status_lookup import (
     DEFAULT_TIMEOUT_SECONDS,
@@ -28,7 +29,11 @@ from app.services.reference_status_lookup import (
     register_reference_status_lookup,
 )
 from app.services.service_registry import get_service_registry
-from tests.test_mcp_dispatch_reconciliation import client as client
+from tests.test_mcp_dispatch_reconciliation import (
+    _ledger_counts,
+    _make_stale,
+    client as client,
+)
 from tests.test_mcp_dispatch_status_lookup import (
     ORIGIN,
     UPSTREAM_RESULT,
@@ -673,16 +678,14 @@ async def test_reconciler_mismatched_invocation_stays_uncertain(
 
 
 @pytest.mark.anyio
-async def test_reconciler_already_uncertain_attempt_is_left_alone(
+async def test_reconciler_already_uncertain_proven_success_appends_resolution(
     client,
     clean_database,
 ) -> None:
-    """A delivery_uncertain receipt that already exists is left alone.
+    """A delivery_uncertain receipt keeps its bytes; success resolution is added.
 
-    The lookup is only asked about a stale dispatch_claimed attempt, and only
-    before delivery_uncertain is written. Once that receipt exists, a later
-    sweep with a completed lookup does not call the lookup, does not change
-    the receipt ID, outcome, or signed payload, and does not add a receipt.
+    A later sweep with a completed lookup appends confirmed_success, keeps the
+    debit, and does not rewrite or replace the original receipt.
     """
     seed = await _seed_claimed(client, "ref-status-already-uncertain")
     plain = McpDispatchReconciliationService(
@@ -699,6 +702,7 @@ async def test_reconciler_already_uncertain_attempt_is_left_alone(
     original_receipt_id = original.receipt_id
     original_payload = await receipts.signing_input(original_receipt_id)
     assert original_payload is not None
+    assert await get_resolution(original_receipt_id) is None
 
     body = json.dumps(
         {
@@ -715,21 +719,24 @@ async def test_reconciler_already_uncertain_attempt_is_left_alone(
         max_result_bytes=4096,
         status_lookups={ORIGIN: lookup},
     )
+    await _make_stale(seed.attempt_id)
 
     result = await reconciler.reconcile(idle_seconds=0)
 
-    assert fetcher.urls == []
-    assert result.repaired == 0
+    assert len(fetcher.urls) == 1
+    assert result.uncertain_resolved == 1
     assert result.status_resolved == 0
     after = await receipts.get_receipt_by_idempotency_record_id(
         attempt.idempotency_record_id
     )
     assert after is not None
     assert after.receipt_id == original_receipt_id
-    assert after.outcome == original.outcome
+    assert after.outcome == "delivery_uncertain"
     assert after.signature == original.signature
     assert after.signature_key_id == original.signature_key_id
     assert await receipts.signing_input(after.receipt_id) == original_payload
-    assert after == original
+    resolution = await get_resolution(original_receipt_id)
+    assert resolution is not None
+    assert resolution.outcome == "confirmed_success"
+    assert await _ledger_counts(seed.wallet_id) == (1, 0)
     assert await _receipt_count(attempt.idempotency_record_id) == 1
-    await _assert_stays_uncertain(seed)

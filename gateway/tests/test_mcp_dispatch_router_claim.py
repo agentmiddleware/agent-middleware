@@ -80,6 +80,11 @@ async def test_claim_is_durable_before_the_upstream_send() -> None:
             assert events == ["claim"]
             events.append("send_started")
 
+        async def authorize_wire_send(self, attempt_id: str) -> None:
+            assert attempt_id == "attempt-1"
+            assert events == ["claim", "send_started"]
+            events.append("fence")
+
     from app.services.forwarded_idempotency_key import derive_forwarded_idempotency_key
 
     expected_forwarded = derive_forwarded_idempotency_key(
@@ -97,17 +102,21 @@ async def test_claim_is_durable_before_the_upstream_send() -> None:
             invocation_id: str,
             idempotency_key: str,
             before_dispatch: Callable[[], Awaitable[None]],
+            before_send=None,
+            **_kwargs,
         ) -> None:
             assert invocation_id == "record-1"
             assert idempotency_key == expected_forwarded
             await before_dispatch()
+            if before_send is not None:
+                await before_send()
             events.append("send")
             raise _StopAfterSend
 
     with pytest.raises(_StopAfterSend):
         await _execute(executor=Executor(), dispatch_service=DispatchService())
 
-    assert events == ["claim", "send_started", "send"]
+    assert events == ["claim", "send_started", "fence", "send"]
 
 
 @pytest.mark.anyio
@@ -129,9 +138,13 @@ async def test_losing_claim_preserves_contract_without_compensation() -> None:
             invocation_id: str,
             idempotency_key: str,
             before_dispatch: Callable[[], Awaitable[None]],
+            before_send=None,
+            **_kwargs,
         ) -> None:
             del invocation_id, idempotency_key
             await before_dispatch()
+            if before_send is not None:
+                await before_send()
             self.sent = True
 
     executor = Executor()

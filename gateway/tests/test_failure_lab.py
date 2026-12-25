@@ -633,6 +633,26 @@ def test_restart_arms_do_not_pass_the_key_check_without_a_second_key(
     assert retry["passed"] is False
 
 
+def test_ambiguity_verdicts_need_an_ambiguity(
+    unfired_fault_run: subprocess.CompletedProcess[str],
+) -> None:
+    """No fault, no ambiguity: one dispatch and one kept debit prove nothing.
+
+    Both downstream-hop arms dispatch once and keep their single debit whether
+    or not the response was lost, so these two verdicts must also require the
+    unresolved outcome that makes them about an ambiguity.
+    """
+    summary = json.loads(unfired_fault_run.stdout)
+
+    for name in (
+        "gateway.lost_response.downstream_hop",
+        "gateway_native.lost_response.downstream_hop",
+    ):
+        assert _scenario(summary, name)["unresolved_outcomes"] == 0, name
+    assert summary["verdicts"]["gateway_never_redispatched_after_ambiguity"] is False
+    assert summary["verdicts"]["gateway_retained_the_charge_after_ambiguity"] is False
+
+
 def test_a_failed_run_does_not_report_expected_outcomes_as_measured(
     unfired_fault_run: subprocess.CompletedProcess[str],
 ) -> None:

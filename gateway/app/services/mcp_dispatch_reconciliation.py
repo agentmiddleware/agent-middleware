@@ -58,6 +58,10 @@ from app.services.permits import (
     get_permit_service,
     permit_constraints_snapshot,
 )
+from app.services.receipt_resolutions import (
+    ReceiptResolutionError,
+    resolve_and_settle,
+)
 from app.services.receipts import ReceiptError, ReceiptService, get_receipt_service
 from app.services.refund_ownership import OperatorRefundOwned
 from app.services.service_registry import get_service_registry
@@ -93,7 +97,7 @@ class UpstreamDispatchStatusQuery:
     on the gateway's idempotency record. ``forwarded_idempotency_key`` is the
     value actually sent as ``io.agentmiddleware/idempotency_key`` when the
     attempt persisted it at claim time (``fwd1-`` or ``act1-``). A NULL column
-    is a pre-065 attempt: non-action recovery passes the raw idempotency key
+    is a pre-067 attempt: non-action recovery passes the raw idempotency key
     that older code forwarded, and action recovery passes None so the lookup
     matches on ``invocation_id``.
     """
@@ -118,11 +122,13 @@ class UpstreamDispatchStatus:
 
     ``delivered`` must be a real ``bool``. ``delivered=True`` requires the raw
     MCP ``CallToolResult`` payload, which goes through the live path's result
-    checks: a normal result finalizes as ``succeeded`` (the charge stands), and
-    an ``isError`` result finalizes as ``returned_error`` and is refunded,
-    exactly as on the live path. ``delivered=False`` is logged but does not
-    change the outcome: the attempt stays ``delivery_uncertain`` (see
-    ``_proven_outcome``).
+    checks: on a stale claim, a normal result finalizes as ``succeeded`` (the
+    charge stands), and an ``isError`` result finalizes as ``returned_error``
+    and is refunded, exactly as on the live path. On an already signed
+    ``delivery_uncertain`` receipt, a proven success appends
+    ``confirmed_success`` without rewriting that receipt or moving money.
+    ``delivered=False`` is logged but does not change the outcome and never
+    auto-appends ``confirmed_not_delivered`` (see ``_proven_outcome``).
 
     The reflected-credential check compares against the binding's current
     bearer token only. The attempt does not record which token was used at
@@ -209,6 +215,8 @@ class DispatchReconciliationResult:
     budget_released: int
     failed_attempt_ids: tuple[str, ...]
     status_resolved: int = 0
+    uncertain_resolved: int = 0
+    settlements_recovered: int = 0
 
     @property
     def repaired(self) -> int:
@@ -219,6 +227,8 @@ class DispatchReconciliationResult:
             + self.idempotency_recovered
             + self.budget_released
             + self.status_resolved
+            + self.uncertain_resolved
+            + self.settlements_recovered
         )
 
 
@@ -281,6 +291,8 @@ class McpDispatchReconciliationService:
         terminal_recovered = 0
         idempotency_recovered = 0
         status_resolved = 0
+        uncertain_resolved = 0
+        settlements_recovered = 0
         failed: list[str] = []
         processed: set[str] = set()
 
@@ -364,6 +376,128 @@ class McpDispatchReconciliationService:
             failed=failed,
         )
 
+        # Already-signed delivery_uncertain receipts. A registered status
+        # lookup may prove delivery and append confirmed_success without
+        # moving money. Bare delivered=False never auto-settles. Filter to
+        # origins with a lookup before applying limit so ineligible rows do
+        # not consume the batch; skip this stage when none are registered.
+        # Inconclusive probes bump resolution_probe_count (not updated_at or
+        # reconcile_probe_count) so the lowest-count-first batch rotates
+        # without delaying terminal recovery or outcomes pilot backoff.
+        lookups = (
+            self._status_lookups
+            if self._status_lookups is not None
+            else _REGISTERED_STATUS_LOOKUPS
+        )
+        if lookups:
+            unresolved = await self._dispatch.list_unresolved_uncertain_contexts(
+                idle_seconds=terminal_idle,
+                limit=limit,
+                upstream_origins=frozenset(lookups),
+            )
+            for context in unresolved:
+                attempt_id = context.attempt.attempt_id
+                if attempt_id in processed:
+                    continue
+                try:
+                    if await self._reconcile_uncertain_resolution(context):
+                        uncertain_resolved += 1
+                    else:
+                        await self._dispatch.touch_uncertain_after_probe(
+                            attempt_id=attempt_id,
+                            expected_resolution_probe_count=int(
+                                context.attempt.resolution_probe_count
+                            ),
+                        )
+                except Exception as exc:
+                    failed.append(attempt_id)
+                    logger.warning(
+                        "mcp_dispatch_uncertain_resolution_failed "
+                        "attempt_id=%s error=%s",
+                        attempt_id,
+                        type(exc).__name__,
+                    )
+                    # Rotate even when settle raises so a sticky error row
+                    # cannot monopolize the lowest-probe-count front of the
+                    # batch.
+                    try:
+                        await self._dispatch.touch_uncertain_after_probe(
+                            attempt_id=attempt_id,
+                            expected_resolution_probe_count=int(
+                                context.attempt.resolution_probe_count
+                            ),
+                        )
+                    except Exception as touch_exc:
+                        logger.warning(
+                            "mcp_dispatch_uncertain_probe_touch_failed "
+                            "attempt_id=%s error=%s",
+                            attempt_id,
+                            type(touch_exc).__name__,
+                        )
+
+        # Signed confirmed_not_delivered whose refund or budget release did
+        # not finish. resolve_and_settle is idempotent via checkpoints, so
+        # re-running settlement completes the incomplete path without a
+        # double refund.
+        incomplete_settlements = (
+            await self._dispatch.list_incomplete_not_delivered_settlements(
+                idle_seconds=terminal_idle,
+                limit=limit,
+            )
+        )
+        for attempt, receipt_id in incomplete_settlements:
+            if attempt.attempt_id in processed:
+                continue
+            try:
+                await resolve_and_settle(receipt_id, "confirmed_not_delivered")
+                settlements_recovered += 1
+            except ReceiptResolutionError as exc:
+                if exc.reason == "resolution_outcome_conflict":
+                    logger.warning(
+                        "mcp_dispatch_incomplete_settlement_conflict "
+                        "attempt_id=%s receipt_id=%s",
+                        attempt.attempt_id,
+                        receipt_id,
+                    )
+                    continue
+                failed.append(attempt.attempt_id)
+                logger.warning(
+                    "mcp_dispatch_incomplete_settlement_failed attempt_id=%s error=%s",
+                    attempt.attempt_id,
+                    type(exc).__name__,
+                )
+                try:
+                    await self._dispatch.touch_incomplete_settlement_after_failure(
+                        attempt_id=attempt.attempt_id,
+                        expected_updated_at=attempt.updated_at,
+                    )
+                except Exception as touch_exc:
+                    logger.warning(
+                        "mcp_dispatch_incomplete_settlement_touch_failed "
+                        "attempt_id=%s error=%s",
+                        attempt.attempt_id,
+                        type(touch_exc).__name__,
+                    )
+            except Exception as exc:
+                failed.append(attempt.attempt_id)
+                logger.warning(
+                    "mcp_dispatch_incomplete_settlement_failed attempt_id=%s error=%s",
+                    attempt.attempt_id,
+                    type(exc).__name__,
+                )
+                try:
+                    await self._dispatch.touch_incomplete_settlement_after_failure(
+                        attempt_id=attempt.attempt_id,
+                        expected_updated_at=attempt.updated_at,
+                    )
+                except Exception as touch_exc:
+                    logger.warning(
+                        "mcp_dispatch_incomplete_settlement_touch_failed "
+                        "attempt_id=%s error=%s",
+                        attempt.attempt_id,
+                        type(touch_exc).__name__,
+                    )
+
         return DispatchReconciliationResult(
             prepared_finalized=prepared_finalized,
             dispatched_uncertain=dispatched_uncertain,
@@ -372,6 +506,8 @@ class McpDispatchReconciliationService:
             budget_released=budget_released,
             failed_attempt_ids=tuple(dict.fromkeys(failed)),
             status_resolved=status_resolved,
+            uncertain_resolved=uncertain_resolved,
+            settlements_recovered=settlements_recovered,
         )
 
     async def _release_held_budgets(
@@ -537,12 +673,16 @@ class McpDispatchReconciliationService:
                     await self._finalize_terminal(terminal)
                     return "status_resolved"
             try:
+                # Keep wire_send_started_at so confirmed_not_delivered cannot
+                # refund while a worker that already passed the send fence may
+                # still call_tool. Worker finalizers clear the stamp.
                 await self._dispatch.complete(
                     attempt_id=attempt.attempt_id,
                     state="delivery_uncertain",
                     result_payload={"error": "delivery_uncertain"},
                     error_code="delivery_uncertain",
                     max_result_bytes=self._max_result_bytes,
+                    clear_wire_send_stamp=False,
                 )
             except DispatchAttemptConflictError:
                 raced = await self._required_context(attempt.attempt_id)
@@ -556,9 +696,46 @@ class McpDispatchReconciliationService:
         else:
             raise DispatchAttemptError("dispatch_reconciliation_state_invalid")
 
+    async def _reconcile_uncertain_resolution(
+        self,
+        context: DispatchAttemptContext,
+    ) -> bool:
+        """Append confirmed_success when a status lookup proves delivery.
+
+        Returns True when a resolution was appended (or already present for
+        the same success outcome). Never refunds and never appends
+        confirmed_not_delivered from a bare not-delivered answer.
+        """
+        attempt = context.attempt
+        if attempt.state != "delivery_uncertain":
+            return False
+        proven = await self._lookup_status(context, allow_uncertain=True)
+        if proven is None or proven.get("state") != "succeeded":
+            return False
+        receipt = await self._receipts.get_receipt_by_idempotency_record_id(
+            attempt.idempotency_record_id
+        )
+        if receipt is None or receipt.outcome != "delivery_uncertain":
+            return False
+        try:
+            await resolve_and_settle(receipt.receipt_id, "confirmed_success")
+        except ReceiptResolutionError as exc:
+            if exc.reason == "resolution_outcome_conflict":
+                logger.warning(
+                    "mcp_dispatch_uncertain_resolution_conflict "
+                    "attempt_id=%s receipt_id=%s",
+                    attempt.attempt_id,
+                    receipt.receipt_id,
+                )
+                return False
+            raise
+        return True
+
     async def _lookup_status(
         self,
         context: DispatchAttemptContext,
+        *,
+        allow_uncertain: bool = False,
     ) -> dict[str, Any] | None:
         """Ask the optional per-upstream hook how a stale claim ended.
 
@@ -567,7 +744,9 @@ class McpDispatchReconciliationService:
         resends here and hands the hook only an immutable query, not the
         executor. The hook itself is operator code, so what it calls is the
         operator's responsibility. Legacy ``dispatched`` rows are skipped: ``complete()`` only lets them
-        become delivery_uncertain.
+        become delivery_uncertain. Already-signed ``delivery_uncertain``
+        attempts are probed only when ``allow_uncertain`` is set, and only for
+        appending a success resolution (never for refund).
         """
         attempt = context.attempt
         lookups = (
@@ -576,7 +755,10 @@ class McpDispatchReconciliationService:
             else _REGISTERED_STATUS_LOOKUPS
         )
         lookup = lookups.get(attempt.upstream_origin)
-        if lookup is None or attempt.state != DISPATCH_CLAIMED:
+        allowed_states = {DISPATCH_CLAIMED}
+        if allow_uncertain:
+            allowed_states.add("delivery_uncertain")
+        if lookup is None or attempt.state not in allowed_states:
             # A declared status_endpoint without a registered lookup stays
             # non-magical: no invented HTTP call (SEL-863).
             return None
@@ -1103,7 +1285,7 @@ class McpDispatchReconciliationService:
         """Key the status lookup should match, never a freshly derived one.
 
         The persisted claim value is what this attempt sent. A NULL column
-        keeps the pre-065 contract: non-action forwards the raw caller key,
+        keeps the pre-067 contract: non-action forwards the raw caller key,
         action forwards nothing and matches on invocation id. The raw key is
         not hashed into a receipt.
         """
@@ -1131,7 +1313,7 @@ class McpDispatchReconciliationService:
         whose receipt is written later). Claim-only recoveries omit it.
         Other terminal states (including status-proven success) imply a
         classified outcome past claim and may sign from the stored key.
-        A NULL forwarded key is a pre-065 send: omit rather than inventing
+        A NULL forwarded key is a pre-067 send: omit rather than inventing
         one. Live paths that reach ``call_tool`` pass the hash explicitly.
         """
         if attempt.dispatched_at is None:

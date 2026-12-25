@@ -1,54 +1,24 @@
-# Schema 065: forwarded idempotency key provenance
+# Schema 065 for resolution probe rotation
 
-Migration `065_receipt_forwarded_key_hash` revises `064_caller_intent_id`.
-It adds nullable `receipts.forwarded_idempotency_key_hash` (String(64)),
-nullable `mcp_dispatch_attempts.forwarded_idempotency_key` (String(69)), and
-nullable `mcp_dispatch_attempts.upstream_send_started_at` (DateTime).
-Existing rows stay NULL. Signatures do not cover the receipt field when it is
-absent, so receipts issued before 065 keep verifying. There is no backfill.
-
-The attempt key column stores the exact `fwd1-` or `act1-` digest the claim
-intends to place in `_meta["io.agentmiddleware/idempotency_key"]`. It is
-written in the same update as the dispatch claim, before the upstream send,
-so status lookup can reuse it after a crash. Claim storage is not proof the
-worker reached `session.call_tool`. The raw caller key is never stored there.
-
-`upstream_send_started_at` is written after a successful claim and immediately
-before `session.call_tool`. Crash recovery that only has claim evidence
-(manufactured `delivery_uncertain` with a NULL send-started marker) omits the
-receipt hash. Recovery after the send boundary was crossed keeps the hash even
-when the terminal state is manufactured `delivery_uncertain`. Recovery of a
-NULL attempt key (a send from before this column existed) also omits the hash.
-
-New receipts for calls that crossed the send boundary store the lowercase hex
-SHA-256 of that exact forwarded string. The raw caller key and the forwarded
-key itself are never stored on the receipt. A crash after the send-started
-marker commit and before `session.call_tool` can still sign the hash.
+`065_resolution_probe_count` follows `064_caller_intent_id`. It adds a
+non-null `resolution_probe_count` column on `mcp_dispatch_attempts` with
+server default `0`. Uncertain receipt-resolution sweeps rotate on this
+counter so they do not advance `reconcile_probe_count`, which the outcomes
+pilot uses for provider read-back backoff. Existing rows keep probe count 0.
+The change is additive and defaulted.
 
 ## Compatibility release
 
-Production boot requires the database revision to match the packaged head, so
-a 064-packaged image cannot restart after 065 is applied. Qualify a
-065-capable image against a disposable PostgreSQL upgrade from 064 first.
-These release checks have not been run against staging or production.
+A 064 image cannot restart against 065. Qualify the candidate on disposable
+PostgreSQL first. Follow the [coordinated upgrade](schema-059-rollout.md)
+through `064_caller_intent_id`, then apply `065_resolution_probe_count`.
+Verify that `alembic current` and the image's single `alembic heads` result
+both identify `065_resolution_probe_count`. Existing attempt rows remain at
+probe count 0 until a resolution sweep touches them.
 
 ## Rollback boundary
 
-Downgrade drops the new columns only when every receipt hash, every attempt
-forwarded key, and every send-started marker is still NULL. If any receipt
-signed the new member, any attempt stored the digest it forwarded, or any
-attempt recorded send-started, downgrade refuses so that evidence is not
-destroyed.
-
-Clearing a signed receipt hash changes its verification payload. Clearing an
-attempt key also activates legacy status-lookup behavior. Reapplying 065 only
-recreates the nullable columns; it does not restore removed values.
-
-Once any provenance exists, retain the 065-capable schema and image and roll
-forward. Do not clear provenance to force a downgrade past 065 onto
-`064_caller_intent_id`.
-
-If an older image is required and every hash, attempt key, and send-started
-marker is still NULL, downgrade to `064_caller_intent_id` is a schema
-reversal only. Prefer a database backup taken before the first non-NULL
-provenance write when you must recover those values later.
+Quiesce writers that run uncertain-resolution sweeps. Downgrade drops
+`resolution_probe_count` and loses rotation progress for the resolution
+queue. Prefer rolling forward with a 065-compatible image when operators
+already depend on that rotation. Never invent probe counts during recovery.

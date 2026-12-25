@@ -327,6 +327,9 @@ async def _cleanup_pass(last_success_utc: dict[str, str | None]) -> None:
                     terminal_idempotency_incomplete=(
                         dispatch_metrics.terminal_idempotency_incomplete
                     ),
+                    incomplete_settlement_count=(
+                        dispatch_metrics.incomplete_settlement_count
+                    ),
                     reconciliation_backlog=dispatch_metrics.reconciliation_backlog,
                 )
 

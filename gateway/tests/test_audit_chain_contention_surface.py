@@ -395,8 +395,12 @@ async def test_a_charged_upstream_call_is_never_told_to_retry(
             invocation_id: str,
             idempotency_key: str,
             before_dispatch: Any,
+            before_send=None,
+            **_kwargs,
         ) -> UpstreamMcpResult:
             await before_dispatch()
+            if before_send is not None:
+                await before_send()
             dispatches["count"] += 1
             payload = {"content": [{"type": "text", "text": "partner ok"}]}
             canonical = json.dumps(
@@ -722,8 +726,12 @@ class _NeverDispatchedExecutor:
         invocation_id: str,
         idempotency_key: str,
         before_dispatch: Callable[[], Awaitable[None]],
+        before_send=None,
+        **_kwargs,
     ) -> UpstreamMcpResult:
         await before_dispatch()
+        if before_send is not None:
+            await before_send()
         self.dispatches += 1
         raise AssertionError("upstream must not be reached on an unfunded call")
 

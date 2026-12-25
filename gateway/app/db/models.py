@@ -955,7 +955,7 @@ class ReceiptModel(SQLModel, table=True):
     prev_receipt_digest: Optional[str] = Field(default=None, max_length=64)
     # SHA-256 of the UTF-8 bytes of the exact string placed in
     # _meta["io.agentmiddleware/idempotency_key"] for a dispatched call.
-    # Signed only when set so pre-065 receipts keep verifying. The raw caller
+    # Signed only when set so pre-067 receipts keep verifying. The raw caller
     # key and the forwarded key itself are never stored here.
     forwarded_idempotency_key_hash: Optional[str] = Field(default=None, max_length=64)
     # Permit schema v2: snapshot of constraints that were evaluated at invoke time
@@ -1287,7 +1287,7 @@ class McpDispatchAttemptModel(SQLModel, table=True):
     # NULL preserves attempts created before claim fencing was introduced.
     dispatch_claim_hash: Optional[str] = Field(default=None, max_length=64)
     # Exact fwd1- or act1- digest placed in upstream _meta for this claim.
-    # NULL is a pre-065 attempt: reconciliation must not invent a key for it.
+    # NULL is a pre-067 attempt: reconciliation must not invent a key for it.
     # The raw caller key is never stored here.
     forwarded_idempotency_key: Optional[str] = Field(default=None, max_length=69)
     # Set after claim_dispatch succeeds and immediately before session.call_tool.
@@ -1347,6 +1347,18 @@ class McpDispatchAttemptModel(SQLModel, table=True):
     )
     reconcile_probe_count: int = Field(
         default=0, sa_column_kwargs={"server_default": "0"}
+    )
+    # Resolution-queue rotation for signed delivery_uncertain receipts
+    # (065_resolution_probe_count). Kept separate from reconcile_probe_count so
+    # uncertain cleanup passes do not lengthen outcomes pilot read-back delays.
+    resolution_probe_count: int = Field(
+        default=0, sa_column_kwargs={"server_default": "0"}
+    )
+    # Pre-call_tool fence stamp (066_wire_send_started_at). Set under row lock
+    # when send is authorized so confirmed_not_delivered cannot refund in the
+    # gap before the wire call. Cleared on terminal completion.
+    wire_send_started_at: Optional[datetime] = Field(
+        sa_type=NaiveUTCDateTime, default=None
     )
     reconciled_at: Optional[datetime] = Field(sa_type=NaiveUTCDateTime, default=None)
 

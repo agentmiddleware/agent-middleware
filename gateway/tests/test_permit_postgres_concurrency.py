@@ -110,6 +110,8 @@ class PausedUpstreamExecutor:
         invocation_id: str,
         idempotency_key: str,
         before_dispatch: Callable[[], Awaitable[None]],
+        before_send=None,
+        **_kwargs,
     ) -> UpstreamMcpResult:
         self.calls.append(
             {
@@ -119,6 +121,8 @@ class PausedUpstreamExecutor:
             }
         )
         await before_dispatch()
+        if before_send is not None:
+            await before_send()
         self.dispatch_count += 1
         self.dispatched.set()
         await self.release.wait()
@@ -2275,6 +2279,8 @@ class ConcurrentUpstreamExecutor:
         invocation_id: str,
         idempotency_key: str,
         before_dispatch: Callable[[], Awaitable[None]],
+        before_send=None,
+        **_kwargs,
     ) -> UpstreamMcpResult:
         self.calls.append(
             {
@@ -2286,6 +2292,8 @@ class ConcurrentUpstreamExecutor:
         if self.delay_seconds > 0:
             await asyncio.sleep(self.delay_seconds)
         await before_dispatch()
+        if before_send is not None:
+            await before_send()
         self.dispatch_count += 1
         if self.mode == "delivery_uncertain":
             raise UpstreamMcpDeliveryUncertainError()

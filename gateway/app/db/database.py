@@ -145,6 +145,8 @@ REQUIRED_TRUST_COLUMNS = {
             "reconcile_lease_expires_at",
             "reconcile_next_probe_at",
             "reconcile_probe_count",
+            "resolution_probe_count",
+            "wire_send_started_at",
             "reconciled_at",
         }
     ),

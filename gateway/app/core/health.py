@@ -483,6 +483,9 @@ async def _check_upstream_mcp() -> dict[str, Any]:
             "terminal_idempotency_incomplete": (
                 dispatch_metrics.terminal_idempotency_incomplete
             ),
+            "incomplete_settlement_count": (
+                dispatch_metrics.incomplete_settlement_count
+            ),
             "reconciliation_backlog": dispatch_metrics.reconciliation_backlog,
         },
     }

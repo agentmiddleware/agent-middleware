@@ -17,6 +17,22 @@
     <lastmod>@@BUILD_DATE@@</lastmod>
   </url>
   <url>
+    <loc>https://www.agentmiddleware.dev/compare/mcp-gateways-retry-safety/</loc>
+    <lastmod>@@BUILD_DATE@@</lastmod>
+  </url>
+  <url>
+    <loc>https://www.agentmiddleware.dev/what-is-agent-middleware/</loc>
+    <lastmod>@@BUILD_DATE@@</lastmod>
+  </url>
+  <url>
+    <loc>https://www.agentmiddleware.dev/guides/idempotent-agent-tool-calls/</loc>
+    <lastmod>@@BUILD_DATE@@</lastmod>
+  </url>
+  <url>
+    <loc>https://www.agentmiddleware.dev/guides/agent-refunded-twice-after-timeout/</loc>
+    <lastmod>@@BUILD_DATE@@</lastmod>
+  </url>
+  <url>
     <loc>https://www.agentmiddleware.dev/demo-key/</loc>
     <lastmod>@@BUILD_DATE@@</lastmod>
   </url>

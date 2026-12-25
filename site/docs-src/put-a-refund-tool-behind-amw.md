@@ -9,6 +9,8 @@ description: Configure one refund MCP tool as the governed upstream.
 
 Start with a refund tool that your team owns and exposes through Streamable HTTP MCP. AMW connects to one exact upstream tool and exposes it under a public tool ID. The `partner.refund` tool in this gateway checkout is a synthetic staging fixture, not a refund processor.
 
+If an agent already refunded a customer twice after a timeout, read [Prevent a double refund after timeout](/guides/agent-refunded-twice-after-timeout/) before you configure the gateway.
+
 ## Configure the gateway
 
 Set these values on the gateway deployment. Keep the upstream bearer token in the deployment secret store.

@@ -494,6 +494,12 @@ class Settings(BaseSettings):
     # and a later identical retry runs and bills again.
     MCP_UNKEYED_RETRY_WINDOW_SECONDS: int = 300
 
+    # Seconds the unauthenticated /health/dependencies public report is
+    # reused before the probes run again. Each probe hits Postgres, Redis and
+    # the dispatch-attempt summary, so without a cache an anonymous caller
+    # sets the probe rate. 0 disables the cache (every request probes).
+    HEALTH_DEPENDENCIES_CACHE_SECONDS: float = Field(default=15.0, ge=0, le=300)
+
     @field_validator("MCP_UNKEYED_RETRY_WINDOW_SECONDS")
     @classmethod
     def _validate_unkeyed_retry_window(cls, value: int) -> int:

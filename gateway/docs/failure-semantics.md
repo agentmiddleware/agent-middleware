@@ -408,6 +408,10 @@ JSON-RPC id is not part of it, because retries carry fresh ids.
 - **Mutating tools only.** Tools registered `read_only` (for example
   `partner.notes.count`) get no derived key, so an unkeyed call to one is
   refused (below). Undeclared tools are treated as mutating.
+- **Tools that require a client key.** A tool listed in
+  `MCP_IDEMPOTENCY_KEY_REQUIRED_TOOLS` gets no derived key either, so an
+  unkeyed call to it is refused (below). See
+  [request keys](concepts/request-keys.md).
 - **No-effect failures retry.** If the stored result is a refunded
   pre-dispatch failure, the retry moves to the next attempt slot and runs
   again (up to three attempts per window) instead of replaying the failure.
@@ -415,8 +419,8 @@ JSON-RPC id is not part of it, because retries carry fresh ids.
 Two deliberately identical un-keyed calls inside one window still collapse
 into one; clients that need repeats must send their own key. The gateway never mints a
 random per-call key: an unkeyed call with no derived key (a `read_only` tool,
-the window set to `0`, or an enterprise bearer that fails verification) is
-refused with JSON-RPC `-32003` `idempotency_key_required` (HTTP 400 on
+the window set to `0`, a tool listed in `MCP_IDEMPOTENCY_KEY_REQUIRED_TOOLS`,
+or an enterprise bearer that fails verification) is refused with JSON-RPC `-32003` `idempotency_key_required` (HTTP 400 on
 `/mcp/tools/{service_id}/invoke`) before any permit, dispatch, or charge, so
 a retry cannot run or bill twice. A
 governed `/mcp/messages` call without a key is still refused with

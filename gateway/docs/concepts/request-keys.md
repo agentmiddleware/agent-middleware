@@ -89,9 +89,19 @@ so a retry across a clock bucket edge still replays. If the stored result is
 a refunded pre-dispatch failure (nothing reached the tool), the retry runs
 again instead. Tools registered `read_only` get no derived key.
 Identical deliberate calls inside one window collapse into one, so send your
-own key when that matters. The gateway never mints a random per-call key:
+own key when that matters. To rule out the late-retry second charge for a
+tool, list its `name` exactly as `tools/list` returns it in
+`MCP_IDEMPOTENCY_KEY_REQUIRED_TOOLS` (comma-separated; `*` lists every
+upstream-backed tool). An unkeyed call that would otherwise get a derived key
+is then refused. This covers `POST /mcp`, and the demo auto-permit path on
+`/mcp/messages` and `POST /mcp/tools/{service_id}/invoke`. In multi-tool mode the name is
+`<prefix>.<sha256 of the upstream tool name>`, not the prefix. A name that
+matches no tool has no effect; the gateway logs
+`mcp_idempotency_key_required_tools_unmatched` for it at startup. Empty by
+default. The gateway never mints a random per-call key:
 an unkeyed call that gets no derived key (a `read_only` tool, a window of
-`0`, or an enterprise bearer that fails verification) is refused with
+`0`, a tool listed in `MCP_IDEMPOTENCY_KEY_REQUIRED_TOOLS`, or an enterprise
+bearer that fails verification) is refused with
 `-32003 idempotency_key_required` before any permit, dispatch, or charge. The SDK's `invoke_tool`
 requires a key; its `"auto"` option derives one from arguments and is
 unsuitable when distinct calls can have the same arguments.

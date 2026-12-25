@@ -428,7 +428,8 @@ After that window the gateway can mint a new permit. The upstream
 duplicate guard only compares requests on the same permit, so the same
 write can run and charge again. Save and reuse your own key if you might
 retry later. Supply a key for read-only tools, calls requiring human
-approval, or when the retry window is disabled.
+approval, tools listed in `MCP_IDEMPOTENCY_KEY_REQUIRED_TOOLS`, or when the
+retry window is disabled.
 `tests/test_minimal_path_e2e.py` exercises the opted-in path and a keyed
 retry with the official Python SDK client.
 

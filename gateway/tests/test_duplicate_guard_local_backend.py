@@ -10,24 +10,39 @@ mode (auto), same denial reason, same permit opt-out.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import timedelta
-from decimal import Decimal
 from typing import Any
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select
+from sqlmodel import col
 
 from app.core.config import DuplicateGuardMode, get_settings
 from app.core.time import utc_now
 from app.db.database import get_session_factory
-from app.db.models import LedgerEntryModel, PermitModel, ReceiptModel
+from app.db.models import (
+    LedgerEntryModel,
+    McpDispatchAttemptModel,
+    ReceiptModel,
+)
 from app.main import app
-from app.services.mcp_dispatch_attempts import governed_tool_is_read_only
-from app.services.permits import find_blocking_duplicate_receipt
+from app.services.mcp_dispatch_attempts import (
+    DispatchPrepareRolledBackError,
+    McpDispatchAttemptService,
+    governed_tool_is_read_only,
+)
 from app.schemas.billing import ServiceCategory
 from app.services.service_registry import get_service_registry
+from app.services.upstream_mcp import (
+    UpstreamMcpDeliveryUncertainError,
+    UpstreamMcpPreDispatchError,
+    UpstreamMcpResult,
+)
 from tests.test_trust_helpers import BOOTSTRAP_HEADERS, provision_agent_wallet
 from tests.test_upstream_retry_cap_enforcement import (
     _call_body,
@@ -321,119 +336,428 @@ async def test_local_read_only_tool_duplicate_is_only_logged(
         get_service_registry().unregister_local(tool_name)
 
 
+@dataclass
+class _GuardUpstreamExecutor:
+    """Upstream executor double that can die at a chosen boundary.
+
+    Mirrors the production call_tool contract: ``before_dispatch`` is the
+    durable checkpoint written immediately before the network send.
+    Failing before calling it is provably non-delivered; failing after
+    it is inherently ambiguous.
+    """
+
+    mode: str  # "success" | "delivery_uncertain" | "pre_dispatch_failure"
+    dispatch_count: int = 0
+
+    async def call_tool(
+        self,
+        arguments: dict[str, Any],
+        *,
+        invocation_id: str,
+        idempotency_key: str,
+        before_dispatch: Callable[[], Awaitable[None]],
+    ) -> UpstreamMcpResult:
+        if self.mode == "pre_dispatch_failure":
+            raise UpstreamMcpPreDispatchError("upstream_connection_failed")
+        await before_dispatch()
+        self.dispatch_count += 1
+        if self.mode == "delivery_uncertain":
+            raise UpstreamMcpDeliveryUncertainError()
+        payload = {
+            "content": [{"type": "text", "text": "partner ok"}],
+            "isError": False,
+        }
+        canonical = json.dumps(
+            payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        )
+        return UpstreamMcpResult(
+            payload=payload,
+            canonical_json=canonical,
+            response_hash=hashlib.sha256(canonical.encode()).hexdigest(),
+            size_bytes=len(canonical.encode()),
+            is_error=False,
+        )
+
+
+def _register_upstream(tool_name: str, executor: _GuardUpstreamExecutor) -> None:
+    get_service_registry().register_upstream(
+        service_id=tool_name,
+        name="Guard Upstream Tool",
+        description="Controlled remote MCP test tool",
+        category=ServiceCategory.AGENT_COMMS,
+        executor=executor,
+        input_schema={
+            "type": "object",
+            "properties": {"message": {"type": "string"}},
+            "required": ["message"],
+            "additionalProperties": False,
+        },
+        output_schema={"type": "object"},
+        credits_per_unit=2.0,
+        upstream_tool_name="partner.echo",
+        upstream_origin="https://partner.example",
+    )
+
+
 @pytest.mark.anyio
 async def test_local_pre_dispatch_failure_receipt_does_not_block(
     client, clean_database, monkeypatch
 ):
-    """A failed_refunded receipt with no ledger entry must not block.
+    """A receipt written before dispatch must not block a local repeat.
 
-    The upstream prepare path finalizes a failed_refunded receipt when
-    nothing was dispatched; that receipt carries no ledger entry. The
-    local lookup mirrors the dispatch-attempt rule that a pre-dispatch
-    error cannot block, so it counts only receipts carrying a ledger
-    entry. A charged failure (a ledger entry exists) still blocks, and
-    so does a success.
+    An upstream call whose dispatch prepare rolls back finalizes a
+    failed_refunded receipt with no ledger entry: nothing was charged
+    and nothing was dispatched. When the same public tool is later
+    registered as a local tool, a fresh-key call with identical
+    arguments must run. A charged local failure, by contrast, still
+    blocks its fresh-key repeat.
     """
     _use_default_guard(monkeypatch)
     provisioned = await provision_agent_wallet(client)
     wallet_id = provisioned["agent_wallet_id"]
-    tool_name = "guard.local.prepare.failure"
-    runs = _register_local(tool_name, read_only=False)
+    tool_name = "guard.switch.prepare"
+    executor = _GuardUpstreamExecutor(mode="success")
+    _register_upstream(tool_name, executor)
     try:
         permit_id = await _permit(
             client,
             wallet_id=wallet_id,
             key_id=provisioned["key_id"],
             tool_name=tool_name,
-            idem_key="permit-guard-local-prepare-failure",
+            idem_key="permit-guard-switch-prepare",
         )
-        first = await client.post(
+
+        async def _rolled_back(_self: Any, **_kwargs: Any) -> None:
+            raise DispatchPrepareRolledBackError("dispatch_prepare_rolled_back")
+
+        monkeypatch.setattr(
+            McpDispatchAttemptService,
+            "authorize_reserve_and_prepare",
+            _rolled_back,
+        )
+        failed = await client.post(
             "/mcp/messages",
             json=_call_body(
                 tool_name=tool_name,
                 wallet_id=wallet_id,
                 permit_id=permit_id,
-                idempotency_key="guard-local-prepare-1",
-                message="charged-call",
+                idempotency_key="guard-switch-prepare-1",
+                message="same-action",
             ),
             headers=provisioned["agent_headers"],
         )
-        assert first.status_code == 200, first.text
-        assert runs["count"] == 1
+        monkeypatch.undo()
+        assert failed.status_code == 200, failed.text
+        error = failed.json()["error"]
+        assert error["message"] == "upstream_prepare_failed"
+        prepare_receipt = error["data"]["receipt"]
+        assert prepare_receipt["outcome"] == "failed_refunded"
+        assert prepare_receipt["ledger_entry_id"] is None
 
-        factory = get_session_factory()
+        # The same public tool is now registered as a local tool. The
+        # pre-dispatch receipt must not block the fresh-key call.
+        runs = _register_local(tool_name, read_only=False)
+        local_call = await client.post(
+            "/mcp/messages",
+            json=_call_body(
+                tool_name=tool_name,
+                wallet_id=wallet_id,
+                permit_id=permit_id,
+                idempotency_key="guard-switch-prepare-2",
+                message="same-action",
+            ),
+            headers=provisioned["agent_headers"],
+        )
+        assert local_call.status_code == 200, local_call.text
+        assert local_call.json()["result"]["receipt"]["outcome"] == "success"
+        assert runs["count"] == 1
+    finally:
+        get_service_registry().unregister_local(tool_name)
+
+    # A charged local failure still blocks: the handler ran, the wallet
+    # was charged, and the failure receipt carries the ledger entry.
+    failing_tool = "guard.local.charged.failure"
+    failing_runs = {"count": 0}
+
+    def _failing_handler(message: str) -> dict[str, Any]:
+        failing_runs["count"] += 1
+        raise RuntimeError("tool exploded")
+
+    get_service_registry().register_local(
+        service_id=failing_tool,
+        name="Failing Local Tool",
+        description="Test local tool that always raises",
+        category=ServiceCategory.AGENT_COMMS,
+        func=_failing_handler,
+        credits_per_unit=2.0,
+        unit_name="call",
+        read_only=False,
+    )
+    try:
+        permit_id = await _permit(
+            client,
+            wallet_id=wallet_id,
+            key_id=provisioned["key_id"],
+            tool_name=failing_tool,
+            idem_key="permit-guard-local-charged-failure",
+        )
+        first_failure = await client.post(
+            "/mcp/messages",
+            json=_call_body(
+                tool_name=failing_tool,
+                wallet_id=wallet_id,
+                permit_id=permit_id,
+                idempotency_key="guard-local-charged-1",
+                message="boom",
+            ),
+            headers=provisioned["agent_headers"],
+        )
+        assert first_failure.status_code == 200, first_failure.text
+        failure_error = first_failure.json()["error"]
+        assert failure_error["message"] == "tool_execution_failed"
+        assert failure_error["data"]["receipt"]["ledger_entry_id"] is not None
+        assert failing_runs["count"] == 1
+
+        repeat = await client.post(
+            "/mcp/messages",
+            json=_call_body(
+                tool_name=failing_tool,
+                wallet_id=wallet_id,
+                permit_id=permit_id,
+                idempotency_key="guard-local-charged-2",
+                message="boom",
+            ),
+            headers=provisioned["agent_headers"],
+        )
+        assert repeat.status_code == 200, repeat.text
+        assert repeat.json()["error"]["message"] == "duplicate_request_new_key"
+        assert failing_runs["count"] == 1
+    finally:
+        get_service_registry().unregister_local(failing_tool)
+
+
+@pytest.mark.anyio
+async def test_local_attempt_linked_receipt_blocks_only_when_dispatched(
+    client, clean_database, monkeypatch
+):
+    """An attempt-linked receipt blocks only when the attempt dispatched.
+
+    A charged upstream call that fails before dispatch finalizes a
+    failed_refunded receipt carrying its ledger entry and its attempt
+    id, with the attempt's dispatched_at unset. After the same tool is
+    registered as local, a fresh-key repeat must run. An upstream call
+    that did dispatch (here it ends delivery_uncertain) blocks the
+    fresh-key local repeat.
+    """
+    _use_default_guard(monkeypatch)
+    provisioned = await provision_agent_wallet(client)
+    wallet_id = provisioned["agent_wallet_id"]
+    factory = get_session_factory()
+
+    async def _latest_receipt(permit_id: str, tool_name: str) -> ReceiptModel:
         async with factory() as session:
-            permit_model = await session.get(PermitModel, permit_id)
-            assert permit_model is not None
-            success_receipt = (
-                await session.execute(
-                    select(ReceiptModel).where(
-                        ReceiptModel.permit_id == permit_id,
-                        ReceiptModel.outcome == "success",
+            receipt = (
+                (
+                    await session.execute(
+                        select(ReceiptModel)
+                        .where(
+                            ReceiptModel.permit_id == permit_id,
+                            ReceiptModel.tool == tool_name,
+                        )
+                        .order_by(col(ReceiptModel.created_at).desc())
                     )
                 )
-            ).scalar_one()
-            assert success_receipt.ledger_entry_id is not None
-            uncharged_hash = hashlib.sha256(b"prepare-failure-seed").hexdigest()
-            charged_hash = hashlib.sha256(b"charged-failure-seed").hexdigest()
-            session.add(
-                ReceiptModel(
-                    receipt_id="rcpt-prepare-failure-seed",
-                    permit_id=permit_id,
-                    wallet_id=wallet_id,
-                    key_id=provisioned["key_id"],
-                    tool=tool_name,
-                    request_hash=uncharged_hash,
-                    response_hash=None,
-                    ledger_entry_id=None,
-                    credits_authorized=Decimal("2"),
-                    credits_charged=Decimal("0"),
-                    outcome="failed_refunded",
-                    reason_code="upstream_prepare_failed",
-                    signature=success_receipt.signature,
-                    signature_key_id=success_receipt.signature_key_id,
-                )
+                .scalars()
+                .first()
             )
-            session.add(
-                ReceiptModel(
-                    receipt_id="rcpt-charged-failure-seed",
-                    permit_id=permit_id,
-                    wallet_id=wallet_id,
-                    key_id=provisioned["key_id"],
-                    tool=tool_name,
-                    request_hash=charged_hash,
-                    response_hash=None,
-                    ledger_entry_id=success_receipt.ledger_entry_id,
-                    credits_authorized=Decimal("2"),
-                    credits_charged=Decimal("0"),
-                    outcome="failed_refunded",
-                    reason_code="tool_execution_failed",
-                    signature=success_receipt.signature,
-                    signature_key_id=success_receipt.signature_key_id,
-                )
-            )
-            await session.commit()
+        assert receipt is not None
+        return receipt
 
-            # The pre-dispatch failure receipt does not block.
-            assert (
-                await find_blocking_duplicate_receipt(
-                    session, permit_model, tool_name, uncharged_hash
-                )
-            ) is None
-            # A charged failure still blocks.
-            charged_block = await find_blocking_duplicate_receipt(
-                session, permit_model, tool_name, charged_hash
+    # Charged but never dispatched: must not block.
+    tool_name = "guard.switch.undispatched"
+    executor = _GuardUpstreamExecutor(mode="pre_dispatch_failure")
+    _register_upstream(tool_name, executor)
+    try:
+        permit_id = await _permit(
+            client,
+            wallet_id=wallet_id,
+            key_id=provisioned["key_id"],
+            tool_name=tool_name,
+            idem_key="permit-guard-switch-undispatched",
+        )
+        failed = await client.post(
+            "/mcp/messages",
+            json=_call_body(
+                tool_name=tool_name,
+                wallet_id=wallet_id,
+                permit_id=permit_id,
+                idempotency_key="guard-switch-undispatched-1",
+                message="charged-not-dispatched",
+            ),
+            headers=provisioned["agent_headers"],
+        )
+        assert failed.status_code == 200, failed.text
+        assert "error" in failed.json()
+        receipt = await _latest_receipt(permit_id, tool_name)
+        assert receipt.outcome == "failed_refunded"
+        assert receipt.ledger_entry_id is not None
+        assert receipt.dispatch_attempt_id is not None
+        async with factory() as session:
+            attempt = await session.get(
+                McpDispatchAttemptModel, receipt.dispatch_attempt_id
             )
-            assert charged_block is not None
-            assert charged_block.receipt_id == "rcpt-charged-failure-seed"
-            # And the real success still blocks: the filter's main case.
-            success_block = await find_blocking_duplicate_receipt(
-                session,
-                permit_model,
-                tool_name,
-                success_receipt.request_hash,
+        assert attempt is not None
+        assert attempt.dispatched_at is None
+
+        runs = _register_local(tool_name, read_only=False)
+        local_call = await client.post(
+            "/mcp/messages",
+            json=_call_body(
+                tool_name=tool_name,
+                wallet_id=wallet_id,
+                permit_id=permit_id,
+                idempotency_key="guard-switch-undispatched-2",
+                message="charged-not-dispatched",
+            ),
+            headers=provisioned["agent_headers"],
+        )
+        assert local_call.status_code == 200, local_call.text
+        assert local_call.json()["result"]["receipt"]["outcome"] == "success"
+        assert runs["count"] == 1
+    finally:
+        get_service_registry().unregister_local(tool_name)
+
+    # Dispatched, outcome unresolved: must block.
+    tool_name = "guard.switch.dispatched"
+    executor = _GuardUpstreamExecutor(mode="delivery_uncertain")
+    _register_upstream(tool_name, executor)
+    try:
+        permit_id = await _permit(
+            client,
+            wallet_id=wallet_id,
+            key_id=provisioned["key_id"],
+            tool_name=tool_name,
+            idem_key="permit-guard-switch-dispatched",
+        )
+        uncertain = await client.post(
+            "/mcp/messages",
+            json=_call_body(
+                tool_name=tool_name,
+                wallet_id=wallet_id,
+                permit_id=permit_id,
+                idempotency_key="guard-switch-dispatched-1",
+                message="dispatched-uncertain",
+            ),
+            headers=provisioned["agent_headers"],
+        )
+        assert uncertain.status_code == 200, uncertain.text
+        receipt = await _latest_receipt(permit_id, tool_name)
+        assert receipt.outcome == "delivery_uncertain"
+        assert receipt.dispatch_attempt_id is not None
+        async with factory() as session:
+            attempt = await session.get(
+                McpDispatchAttemptModel, receipt.dispatch_attempt_id
             )
-            assert success_block is not None
-            assert success_block.receipt_id == success_receipt.receipt_id
+        assert attempt is not None
+        assert attempt.dispatched_at is not None
+
+        runs = _register_local(tool_name, read_only=False)
+        repeat = await client.post(
+            "/mcp/messages",
+            json=_call_body(
+                tool_name=tool_name,
+                wallet_id=wallet_id,
+                permit_id=permit_id,
+                idempotency_key="guard-switch-dispatched-2",
+                message="dispatched-uncertain",
+            ),
+            headers=provisioned["agent_headers"],
+        )
+        assert repeat.status_code == 200, repeat.text
+        assert repeat.json()["error"]["message"] == "duplicate_request_new_key"
+        assert runs["count"] == 0
+    finally:
+        get_service_registry().unregister_local(tool_name)
+
+
+@pytest.mark.anyio
+async def test_local_mutating_handler_repeat_is_still_denied(
+    client, clean_database, monkeypatch
+):
+    """A handler that mutates its arguments cannot defeat the guard.
+
+    Local receipts carry the hash of the admitted request, computed
+    before execution. A handler that mutates a nested argument (here it
+    appends to the list it was given) must not change the stored hash:
+    a fresh-key repeat with the original arguments is still a duplicate.
+    """
+    _use_default_guard(monkeypatch)
+    provisioned = await provision_agent_wallet(client)
+    wallet_id = provisioned["agent_wallet_id"]
+    tool_name = "guard.local.mutating"
+    runs = {"count": 0}
+
+    def _mutating_handler(items: list[str]) -> dict[str, Any]:
+        runs["count"] += 1
+        items.append("mutated")
+        return {"items": items}
+
+    get_service_registry().register_local(
+        service_id=tool_name,
+        name="Mutating Local Tool",
+        description="Test local tool whose handler mutates its arguments",
+        category=ServiceCategory.AGENT_COMMS,
+        func=_mutating_handler,
+        credits_per_unit=2.0,
+        unit_name="call",
+        read_only=False,
+    )
+    try:
+        permit_id = await _permit(
+            client,
+            wallet_id=wallet_id,
+            key_id=provisioned["key_id"],
+            tool_name=tool_name,
+            idem_key="permit-guard-local-mutating",
+        )
+
+        def _body(idempotency_key: str) -> dict[str, Any]:
+            return {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": tool_name,
+                    "arguments": {"items": ["A"]},
+                    "mcpContext": {
+                        "wallet_id": wallet_id,
+                        "permit_id": permit_id,
+                        "idempotency_key": idempotency_key,
+                    },
+                },
+            }
+
+        first = await client.post(
+            "/mcp/messages",
+            json=_body("guard-local-mutating-1"),
+            headers=provisioned["agent_headers"],
+        )
+        assert first.status_code == 200, first.text
+        assert first.json()["result"]["receipt"]["outcome"] == "success"
+        assert runs["count"] == 1
+
+        duplicate = await client.post(
+            "/mcp/messages",
+            json=_body("guard-local-mutating-2"),
+            headers=provisioned["agent_headers"],
+        )
+        assert duplicate.status_code == 200, duplicate.text
+        error = duplicate.json()["error"]
+        assert error["message"] == "duplicate_request_new_key"
+        assert (
+            error["data"]["receipt"]["request_hash"]
+            == first.json()["result"]["receipt"]["request_hash"]
+        )
+        assert runs["count"] == 1
     finally:
         get_service_registry().unregister_local(tool_name)

@@ -42,12 +42,16 @@ from app.services.mcp_dispatch_attempts import (
     McpDispatchAttemptService,
     governed_tool_is_read_only,
 )
+from app.services.mcp_dispatch_reconciliation import (
+    McpDispatchReconciliationService,
+)
 from app.schemas.billing import ServiceCategory
 from app.services.agent_money import AgentMoney
 from app.services.service_registry import get_service_registry
 from app.services.upstream_mcp import (
     UpstreamMcpDeliveryUncertainError,
     UpstreamMcpPreDispatchError,
+    UpstreamMcpResponseRejectedError,
     UpstreamMcpResult,
 )
 from tests.test_trust_helpers import BOOTSTRAP_HEADERS, provision_agent_wallet
@@ -257,6 +261,10 @@ async def test_local_write_tool_duplicate_across_keys_is_rejected_by_default(
         # The denial details name the prior execution it duplicates.
         assert (
             receipt["request_hash"] == first.json()["result"]["receipt"]["request_hash"]
+        )
+        assert (
+            error["data"]["details"]["prior_receipt_id"]
+            == first.json()["result"]["receipt"]["receipt_id"]
         )
         assert runs["count"] == 1
         counts_after, spent_after = await _permit_slot_state(permit_id)
@@ -601,14 +609,15 @@ async def test_local_pre_dispatch_failure_receipt_does_not_block(
 async def test_local_attempt_linked_receipt_blocks_only_when_dispatched(
     client, clean_database, monkeypatch
 ):
-    """An attempt-linked receipt blocks only when the attempt dispatched.
+    """A failed receipt is exempt only when its attempt returned before dispatch.
 
     A charged upstream call that fails before dispatch finalizes a
     failed_refunded receipt carrying its ledger entry and its attempt
-    id, with the attempt's dispatched_at unset. After the same tool is
-    registered as local, a fresh-key repeat must run. An upstream call
-    that did dispatch (here it ends delivery_uncertain) blocks the
-    fresh-key local repeat.
+    id. The attempt is in state returned_error with dispatched_at unset.
+    After the same tool is registered as local, a fresh-key repeat must
+    run. A receipt whose attempt is in any other state blocks: an
+    upstream call that did dispatch (here it ends delivery_uncertain)
+    blocks the fresh-key local repeat.
     """
     _use_default_guard(monkeypatch)
     provisioned = await provision_agent_wallet(client)
@@ -668,6 +677,7 @@ async def test_local_attempt_linked_receipt_blocks_only_when_dispatched(
                 McpDispatchAttemptModel, receipt.dispatch_attempt_id
             )
         assert attempt is not None
+        assert attempt.state == "returned_error"
         assert attempt.dispatched_at is None
 
         runs = _register_local(tool_name, read_only=False)
@@ -720,6 +730,7 @@ async def test_local_attempt_linked_receipt_blocks_only_when_dispatched(
                 McpDispatchAttemptModel, receipt.dispatch_attempt_id
             )
         assert attempt is not None
+        assert attempt.state == "delivery_uncertain"
         assert attempt.dispatched_at is not None
 
         runs = _register_local(tool_name, read_only=False)
@@ -901,8 +912,8 @@ async def test_failure_before_dispatch_does_not_block_the_local_tool(
     _use_default_guard(monkeypatch)
     provisioned = await provision_agent_wallet(client)
     wallet_id = provisioned["agent_wallet_id"]
-    tool_name = f"guard.switch.{cause}"
-    drain_tool = f"guard.switch.{cause}.drain"
+    tool_name = f"guard.stopped.{cause}"
+    drain_tool = f"guard.stopped.{cause}.drain"
     executor = FakeUpstreamExecutor(
         mode=(
             "pre_dispatch_failure"
@@ -929,7 +940,7 @@ async def test_failure_before_dispatch_does_not_block_the_local_tool(
             wallet_id=wallet_id,
             key_id=provisioned["key_id"],
             tool_name=tool_name,
-            idem_key=f"permit-guard-switch-{cause}",
+            idem_key=f"permit-guard-stopped-{cause}",
             max_credits=max_credits,
         )
         if cause == "unfunded":
@@ -939,7 +950,7 @@ async def test_failure_before_dispatch_does_not_block_the_local_tool(
                 wallet_id=wallet_id,
                 key_id=provisioned["key_id"],
                 tool_name=drain_tool,
-                idem_key=f"permit-guard-switch-{cause}-drain",
+                idem_key=f"permit-guard-stopped-{cause}-drain",
                 max_credits=2,
             )
             drained = await _same_action(
@@ -947,7 +958,7 @@ async def test_failure_before_dispatch_does_not_block_the_local_tool(
                 provisioned,
                 tool_name=drain_tool,
                 permit_id=drain_permit,
-                key=f"guard-switch-{cause}-drain",
+                key=f"guard-stopped-{cause}-drain",
             )
             assert drained.json()["result"]["receipt"]["outcome"] == "success"
         with monkeypatch.context() as fault:
@@ -972,12 +983,17 @@ async def test_failure_before_dispatch_does_not_block_the_local_tool(
                 provisioned,
                 tool_name=tool_name,
                 permit_id=permit_id,
-                key=f"guard-switch-{cause}-1",
+                key=f"guard-stopped-{cause}-1",
             )
         assert first.status_code == 200, first.text
         refunded = first.json()["error"]["data"]["receipt"]
         assert refunded["outcome"] == outcome
         assert refunded["reason_code"] == reason_code
+        # The gateway reached the upstream only in the variants where the
+        # upstream itself stopped the call, and nothing was dispatched.
+        assert len(executor.calls) == (
+            1 if cause in ("pre_dispatch", "refund_fails") else 0
+        )
         assert executor.dispatch_count == 0
         assert await _receipt_is_charged(permit_id) == [charged]
 
@@ -988,7 +1004,7 @@ async def test_failure_before_dispatch_does_not_block_the_local_tool(
             provisioned,
             tool_name=tool_name,
             permit_id=permit_id,
-            key=f"guard-switch-{cause}-2",
+            key=f"guard-stopped-{cause}-2",
         )
         assert second.status_code == 200, second.text
         assert "error" not in second.json(), second.text
@@ -1103,6 +1119,8 @@ async def test_refund_before_dispatch_does_not_hide_an_older_execution(
             refunded.json()["error"]["data"]["receipt"]["reason_code"]
             == "upstream_pre_dispatch_failed"
         )
+        # The second call reached the upstream and was not dispatched.
+        assert len(executor.calls) == 2
         assert executor.dispatch_count == 1
 
         monkeypatch.setattr(
@@ -1122,5 +1140,215 @@ async def test_refund_before_dispatch_does_not_hide_an_older_execution(
         assert error["data"]["details"]["prior_receipt_id"] == success["receipt_id"]
         assert error["data"]["details"]["prior_outcome"] == "success"
         assert runs["count"] == 0
+    finally:
+        get_service_registry().unregister_local(tool_name)
+
+
+@dataclass
+class _RejectedResponseExecutor(FakeUpstreamExecutor):
+    """Upstream double that dispatches and then cannot keep the response."""
+
+    async def call_tool(
+        self,
+        arguments: dict[str, Any],
+        *,
+        invocation_id: str,
+        idempotency_key: str,
+        before_dispatch: Callable[[], Awaitable[None]],
+    ) -> UpstreamMcpResult:
+        await before_dispatch()
+        self.dispatch_count += 1
+        raise UpstreamMcpResponseRejectedError("upstream_response_invalid")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "mode", [DuplicateGuardMode.AUTO, DuplicateGuardMode.PROTECT_PENDING]
+)
+@pytest.mark.parametrize("outcome", ["delivery_uncertain", "response_rejected"])
+async def test_an_unresolved_upstream_receipt_blocks_the_local_tool(
+    client, clean_database, monkeypatch, mode, outcome
+):
+    """An upstream call that may have run blocks the tool id served locally.
+
+    A local call records neither delivery_uncertain nor response_rejected, so
+    these receipts reach the local lookup only when a tool id moves from an
+    upstream to a local backend. They are the only receipts protect_pending
+    matches, and auto, which enforces for a write tool, matches them too.
+    """
+    settings = get_settings()
+    monkeypatch.setattr(settings, "MCP_UPSTREAM_DUPLICATE_GUARD", mode)
+    monkeypatch.setattr(settings, "MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES", "")
+    provisioned = await provision_agent_wallet(client)
+    wallet_id = provisioned["agent_wallet_id"]
+    tool_name = f"guard.moved.{outcome}.{mode.value}"
+    executor = (
+        FakeUpstreamExecutor(mode="delivery_uncertain")
+        if outcome == "delivery_uncertain"
+        else _RejectedResponseExecutor()
+    )
+    _register_fake_upstream(tool_name, executor)
+    try:
+        permit_id = await _permit(
+            client,
+            wallet_id=wallet_id,
+            key_id=provisioned["key_id"],
+            tool_name=tool_name,
+            idem_key=f"permit-{tool_name}",
+        )
+        first = await _same_action(
+            client,
+            provisioned,
+            tool_name=tool_name,
+            permit_id=permit_id,
+            key=f"{tool_name}-1",
+        )
+        assert first.status_code == 200, first.text
+        unresolved = first.json()["error"]["data"]["receipt"]
+        assert unresolved["outcome"] == outcome
+        assert executor.dispatch_count == 1
+
+        get_service_registry().unregister_local(tool_name)
+        runs = _register_local(tool_name)
+        ledger_before_repeat = await _ledger_count(wallet_id)
+        repeat = await _same_action(
+            client,
+            provisioned,
+            tool_name=tool_name,
+            permit_id=permit_id,
+            key=f"{tool_name}-2",
+        )
+        assert repeat.status_code == 200, repeat.text
+        answer = repeat.json()
+        assert "error" in answer, answer
+        error = answer["error"]
+        assert error["message"] == "duplicate_request_new_key"
+        assert error["data"]["details"]["prior_receipt_id"] == unresolved["receipt_id"]
+        assert error["data"]["details"]["prior_outcome"] == outcome
+        assert runs["count"] == 0
+        assert await _ledger_count(wallet_id) == ledger_before_repeat
+    finally:
+        get_service_registry().unregister_local(tool_name)
+
+
+@dataclass
+class _StoppedWorkerExecutor(FakeUpstreamExecutor):
+    """Upstream double whose worker stops without reporting an outcome.
+
+    The gateway sees a plain exception, records no terminal state for the
+    attempt, and leaves it for the dispatch reconciler. ``claimed`` chooses
+    whether the durable dispatch claim was written before the worker stopped.
+    """
+
+    claimed: bool = False
+
+    async def call_tool(
+        self,
+        arguments: dict[str, Any],
+        *,
+        invocation_id: str,
+        idempotency_key: str,
+        before_dispatch: Callable[[], Awaitable[None]],
+    ) -> UpstreamMcpResult:
+        if self.claimed:
+            await before_dispatch()
+            self.dispatch_count += 1
+        raise RuntimeError("injected worker stop")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("claimed", "attempt_state", "outcome"),
+    [
+        (False, "returned_error", "failed_refunded"),
+        (True, "delivery_uncertain", "delivery_uncertain"),
+    ],
+)
+async def test_a_receipt_the_dispatch_reconciler_wrote_follows_the_same_rule(
+    client, clean_database, monkeypatch, claimed, attempt_state, outcome
+):
+    """The reconciler writes both receipts that the exemption tells apart.
+
+    A worker that stops in the middle of an upstream call leaves its attempt
+    for the dispatch reconciler. If it stopped before the dispatch claim,
+    nothing was sent: the reconciler refunds the charge and signs a failed
+    receipt for an attempt that returned its error before dispatch, and the
+    same tool id served locally runs under a new key. If it stopped after the
+    claim, the request may have been sent: the reconciler signs a
+    delivery_uncertain receipt, and the local repeat is refused.
+    """
+    _use_default_guard(monkeypatch)
+    provisioned = await provision_agent_wallet(client)
+    wallet_id = provisioned["agent_wallet_id"]
+    tool_name = f"guard.switch.reconciled.{'claimed' if claimed else 'prepared'}"
+    executor = _StoppedWorkerExecutor(claimed=claimed)
+    _register_fake_upstream(tool_name, executor)
+    factory = get_session_factory()
+    try:
+        permit_id = await _permit(
+            client,
+            wallet_id=wallet_id,
+            key_id=provisioned["key_id"],
+            tool_name=tool_name,
+            idem_key=f"permit-{tool_name}",
+        )
+        first = await _same_action(
+            client,
+            provisioned,
+            tool_name=tool_name,
+            permit_id=permit_id,
+            key=f"{tool_name}-1",
+        )
+        assert first.status_code == 200, first.text
+        assert "error" in first.json()
+        assert await _receipt_outcomes(permit_id) == []
+
+        swept = await McpDispatchReconciliationService(max_result_bytes=4096).reconcile(
+            idle_seconds=0
+        )
+        assert swept.failed_attempt_ids == ()
+        assert (swept.prepared_finalized, swept.dispatched_uncertain) == (
+            (0, 1) if claimed else (1, 0)
+        )
+        async with factory() as session:
+            receipt = (
+                await session.execute(
+                    select(ReceiptModel).where(col(ReceiptModel.permit_id) == permit_id)
+                )
+            ).scalar_one()
+            assert receipt.dispatch_attempt_id is not None
+            attempt = await session.get(
+                McpDispatchAttemptModel, receipt.dispatch_attempt_id
+            )
+        assert attempt is not None
+        assert receipt.outcome == outcome
+        assert receipt.ledger_entry_id is not None
+        assert attempt.state == attempt_state
+        assert (attempt.dispatched_at is not None) is claimed
+        assert executor.dispatch_count == (1 if claimed else 0)
+
+        get_service_registry().unregister_local(tool_name)
+        runs = _register_local(tool_name)
+        ledger_before_repeat = await _ledger_count(wallet_id)
+        repeat = await _same_action(
+            client,
+            provisioned,
+            tool_name=tool_name,
+            permit_id=permit_id,
+            key=f"{tool_name}-2",
+        )
+        assert repeat.status_code == 200, repeat.text
+        answer = repeat.json()
+        if claimed:
+            assert "error" in answer, answer
+            error = answer["error"]
+            assert error["message"] == "duplicate_request_new_key"
+            assert error["data"]["details"]["prior_receipt_id"] == receipt.receipt_id
+            assert runs["count"] == 0
+            assert await _ledger_count(wallet_id) == ledger_before_repeat
+        else:
+            assert "result" in answer, answer
+            assert answer["result"]["receipt"]["outcome"] == "success"
+            assert runs["count"] == 1
     finally:
         get_service_registry().unregister_local(tool_name)

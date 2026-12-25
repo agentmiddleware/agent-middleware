@@ -60,8 +60,8 @@ def strict_trust_mode(monkeypatch):
 
 
 def test_the_suite_covers_the_p0_test_plan():
-    """Twenty-two tests, no gaps, no duplicates."""
-    assert ALL_IDS == [f"T{index:02d}" for index in range(1, 23)]
+    """Twenty-three tests, no gaps, no duplicates."""
+    assert ALL_IDS == [f"T{index:02d}" for index in range(1, 24)]
     assert len(set(ALL_IDS)) == len(ALL_IDS)
     assert set(FAST_SCENARIO_IDS) | set(SLOW_SCENARIO_IDS) == set(ALL_IDS)
     assert not set(FAST_SCENARIO_IDS) & set(SLOW_SCENARIO_IDS)
@@ -311,6 +311,29 @@ def test_the_expected_map_records_the_reissue_after_an_uncertain_outcome():
         Configuration.GATEWAY_NAIVE,
     )
     assert "T03" in scenario.inapplicable_reason
+
+
+def test_the_expected_map_records_a_reused_key_naming_a_different_payment():
+    """T23: the same key, with only the payment changed, after a settled refund.
+
+    The gateway refuses the mismatch on REST invoke, /mcp/messages and /mcp
+    before any further downstream effect, in both gateway configurations, and
+    the native baseline refuses it by operation id. The naive baseline executes
+    a second refund against the other payment, which is observed, not judged.
+    The HTTP status of each refusal is recorded against IETF draft-09; that
+    comparison does not decide the verdict. The expectation and the documentation
+    (docs/failure-lab-suite.md, "T23 and a reused key naming a different
+    payment") move together.
+    """
+    scenario = get_scenario("T23")
+    assert scenario.expected == {
+        "A_direct_naive": Verdict.OBSERVED.value,
+        "B_direct_native_idempotency": Verdict.PASS.value,
+        "C_gateway_with_native_idempotency": Verdict.PASS.value,
+        "D_gateway_naive_downstream": Verdict.PASS.value,
+    }
+    assert scenario.tier == "fast"
+    assert scenario.configurations == ALL_CONFIGURATIONS
 
 
 @pytest.mark.anyio

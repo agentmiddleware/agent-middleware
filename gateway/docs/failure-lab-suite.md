@@ -12,7 +12,7 @@ make failure-lab-all        # every scenario, including the crash and concurrenc
 > same thing.** [`failure-lab.md`](failure-lab.md) documents
 > `scripts/failure_lab.py`, which measures one workflow under one injected
 > fault and is what `make failure-lab` runs. This document describes the
-> `failure_lab/` package: twenty-two scenarios, an evidence bundle, a claims
+> `failure_lab/` package: twenty-three scenarios, an evidence bundle, a claims
 > manifest, an independent verifier, an independent read back and a
 > self-serve diagnostic. The two
 > overlap on the lost-response scenario and reach the same conclusion
@@ -281,8 +281,9 @@ Fourteen P0 scenarios, two effect faults (T15, T16) that exist for the
 duplicate guard does not match (T17, T18), T06's restart against a
 provider-shaped downstream (T19), T17's restart with the opt-in signed
 intent pilot enabled (T20), an unkeyed re-issue from a standard MCP client
-that stopped waiting (T21), and the same re-issue after the gateway answered
-the original `delivery_uncertain` (T22). Both tiers run in the
+that stopped waiting (T21), the same re-issue after the gateway answered
+the original `delivery_uncertain` (T22), and a reused key that now names a
+different payment (T23). Both tiers run in the
 Python 3.12 gateway job of `.github/workflows/ci.yml`, and a tier fails that
 job when any observed verdict differs from its expectation. `fast` runs
 whenever the job does: on every push to main, and on pull requests that change
@@ -313,6 +314,7 @@ the gateway (other than documentation alone) or a project it depends on.
 | T20 | Agent restart under a new permit, with the signed intent pilot | fast | With the opt-in pilot on, the gateway refuses T17's replan (`intent_already_used`): one execution, one debit. Off by default; T17 is the default's row. See below. |
 | T21 | Unkeyed MCP re-issue with a new JSON-RPC id | fast | A standard MCP client stops waiting for an unkeyed call and sends it again with a new id inside the retry window; the gateway's derived key joins the original: one execution, one debit, the original receipt. See below. |
 | T22 | Unkeyed MCP re-issue after an uncertain outcome | fast | The gateway answers an unkeyed call `delivery_uncertain` and tells the model not to resend; the model re-issues it with a new id inside the retry window, and the gateway replays the same uncertain receipt: one execution, one debit kept, no refund. See below. |
+| T23 | Same key, a different payment | fast | A reused key whose request names a different payment is refused on REST invoke, `/mcp/messages` and `/mcp` before any further downstream effect; each refusal's HTTP status is recorded against IETF draft-09, which recommends 422. See below. |
 
 ### Where authorization is actually decided
 
@@ -711,6 +713,83 @@ Read T22 for what it measures:
 - The charge is kept by design, and a `delivery_uncertain` receipt is not
   evidence about the downstream effect; only the independent effect ledger
   speaks to that here.
+
+### T23 and a reused key naming a different payment
+
+T02 reuses a key with a changed amount. T23 reuses it with a changed payment:
+the same key, the same operation id, customer, amount and currency, and a
+different `payment_id`. That is the mismatch an agent produces when it retries
+the right call against the wrong business object. Both enforcement points
+compare the whole payload, so it must be refused before anything runs.
+
+Per configuration the client settles a refund for `pay_t23`, then sends the
+same key with only the payment changed to `pay_t23_other`. On the gateway
+configurations the mismatch goes first over REST
+`POST /mcp/tools/{tool}/invoke`, with the key in the `Idempotency-Key` header
+and in the body. The same mismatch then goes over `POST /mcp/messages` and
+over `POST /mcp` (the reference MCP SDK, naming the settle's permit), so the
+answer shape of each governed tool route is observed on the wire. The
+`POST /mcp` automatic Permit path (no permit named), where only a changed tool
+conflicts earlier with JSON-RPC `-32003`, and the billing and permit creation
+routes, which answer 409, are not exercised. A fresh-key control for the other
+payment follows, after the counters are taken.
+
+| | A (direct, naive) | B (direct, native) | C (gateway, native) | D (gateway, naive) |
+|---|---|---|---|---|
+| T23 | OBSERVED: a second refund executes against the other payment under the same operation id | PASS: 409 `operation_id_reused_with_different_payload`, 1 execution | PASS: refused on three routes, 1 execution, no dispatch or debit added | PASS: refused on three routes, 1 execution, no dispatch or debit added |
+
+What each gateway route answered in the measured run:
+
+| Route | HTTP | JSON-RPC | Reason | Draft-09, section 2.7 |
+|---|---|---|---|---|
+| `POST /mcp/tools/{tool}/invoke` | 409 | | `idempotency_key_reused` | Recommends 422 for a key reused with a different payload, and uses 409 for a retry while the original is still being processed |
+| `POST /mcp/messages` | 200 | -32603 | `idempotency_key_reused`, also in `error.data.code` | Defines HTTP statuses only; not comparable |
+| `POST /mcp` | 200 | -32603 | `idempotency_key_reused`, also in `error.data.code` | Defines HTTP statuses only; not comparable |
+
+Each refusal's status and JSON-RPC code are the ones
+`spec/request-key-v1/README.md` documents for its route: 409 on REST invoke and
+`-32603` on the JSON-RPC routes. The comparison with
+[draft-ietf-httpapi-idempotency-key-header-09](https://www.ietf.org/archive/id/draft-ietf-httpapi-idempotency-key-header-09.txt),
+section 2.7, is recorded per route in `extra.status_record` and in the
+report's remaining risks. It does not decide the verdict. The draft's statuses
+are recommendations (SHOULD). The verdict rests on each mismatch being refused
+with the documented reason and on the effect ledger, the fault layer and the
+gateway's debits, so a refusal with that reason passes whether it comes back as
+409, 422 or a JSON-RPC error in HTTP 200, and a gateway that answered 422 would
+get the same verdict and a different recorded comparison.
+
+A run whose mismatch changed more than the payment, whose settle did not
+settle, whose key did not travel on each route as intended, whose tool was not
+listed to the MCP client, or whose control did not execute reads ERROR. So does
+a mismatch refused with another status or code for a reason this scenario does
+not measure, or a `POST /mcp` call that minted a new permit, unless the
+mismatch also produced an effect, a dispatch or a debit, or another mismatch's
+answer failed, which reads FAIL. On
+B, C and D a mismatch that was not refused, was answered in progress, failed (a
+5xx, an error tool result, a broken answer, or JSON-RPC `-32603` under another
+message), timed out, or was refused with HTTP 409 or 422 under another reason
+reads FAIL, as does a second execution, an effect against the other payment,
+or, on the gateway configurations, an added dispatch, debit or net debit.
+
+Read T23 for what it measures:
+
+- Only the payment changes. A changed customer or currency should be refused
+  the same way, since the whole payload is compared, but neither is sent; T02
+  covers a changed amount.
+- The mismatch keeps the settled operation id, so the native baseline sees the
+  same operation with a different payload. An agent that also derives the
+  operation id from the wrong payment would be refused by the gateway and
+  executed by the native baseline. That case is not measured.
+- The REST invoke route is the only governed tool route that answers this
+  refusal with an HTTP error status, and the gateway marks it deprecated.
+  `POST /mcp`, the route it recommends, answers inside HTTP 200 with a JSON-RPC
+  error, which the draft does not describe.
+- The refusal tells the client to use a new request key for a new action. A
+  client whose retry named the wrong payment and follows that text sends the
+  wrong refund under a new key, which the reused-key check does not see. That
+  is not measured here.
+- The mismatch is sent after the first request completed. A mismatched request
+  sent while the first is still in flight is not produced.
 
 ---
 

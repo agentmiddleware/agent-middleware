@@ -53,6 +53,7 @@ from failure_lab.scenarios.t21_unkeyed_mcp_reissue import UnkeyedMcpReissue
 from failure_lab.scenarios.t22_unkeyed_mcp_reissue_after_uncertain import (
     UnkeyedMcpReissueAfterUncertain,
 )
+from failure_lab.scenarios.t23_same_key_different_payment import SameKeyDifferentPayment
 
 SCENARIO_CLASSES: tuple[type[Scenario], ...] = (
     ConcurrentIdenticalRetry,
@@ -77,6 +78,7 @@ SCENARIO_CLASSES: tuple[type[Scenario], ...] = (
     AgentRestartIntentPilot,
     UnkeyedMcpReissue,
     UnkeyedMcpReissueAfterUncertain,
+    SameKeyDifferentPayment,
 )
 
 SCENARIOS_BY_ID: dict[str, type[Scenario]] = {

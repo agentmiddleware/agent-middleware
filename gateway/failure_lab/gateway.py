@@ -32,7 +32,7 @@ import os
 import secrets
 import time
 import uuid
-from collections.abc import AsyncIterator, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -318,6 +318,12 @@ def boot_standalone_environment(
             # its own configurations (T20); an ambient policy must not reach
             # the others.
             "MCP_INTENT_POLICIES": "{}",
+            # T14 and T21 call POST /mcp without a key, so the gateway derives
+            # one per unkeyed retry window, which is the smaller of these two
+            # (docs/concepts/request-keys.md). Pinned to the defaults so an
+            # ambient value cannot disable the window or shrink it.
+            "MCP_UNKEYED_RETRY_WINDOW_SECONDS": "300",
+            "STANDARD_MCP_PERMIT_TTL_SECONDS": "120",
             "MCP_UPSTREAM_ENABLED": "false",
             "TRUST_SIGNING_KEY_ID": "failure-lab-ephemeral-ed25519",
             "TRUST_SIGNING_PRIVATE_KEY_B64": seed,
@@ -1247,12 +1253,15 @@ class GatewayUnderTest:
         tenant: Tenant,
         *,
         idempotency_key: str | None,
+        event_hooks: Mapping[str, list[Callable[[Any], Awaitable[None]]]] | None = None,
     ) -> AsyncIterator[Any]:
         """An official MCP SDK client session against ``POST /mcp``.
 
         This is an independent client implementation relative to the
         product's own SDK: the transport, framing, negotiation and error
         handling are the reference SDK's, not this repository's.
+        ``event_hooks`` go to the session's httpx client unchanged, so a
+        scenario can record what crossed the wire (T21).
         """
         from mcp import ClientSession
         from mcp.client.streamable_http import streamable_http_client
@@ -1265,6 +1274,9 @@ class GatewayUnderTest:
             base_url=GATEWAY_BASE_URL,
             headers=headers,
             follow_redirects=False,
+            event_hooks={
+                key: list(hooks) for key, hooks in (event_hooks or {}).items()
+            },
         )
         try:
             async with streamable_http_client(

@@ -1,6 +1,6 @@
 """Property-based, stateful exploration of the governed-call lifecycle.
 
-The twenty scenarios in :mod:`failure_lab.scenarios` each ask one question
+The twenty-one scenarios in :mod:`failure_lab.scenarios` each ask one question
 the authors already knew to ask. This module asks the questions nobody wrote
 down: it generates command sequences from a seeded random source, drives them
 against a real gateway, and checks a fixed set of invariants against what was

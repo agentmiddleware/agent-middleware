@@ -4,6 +4,8 @@ import json
 import logging
 import re
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -11,6 +13,7 @@ from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlparse
 
 from sqlalchemy import and_, case, exists, func, or_, select, update as sa_update
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import col
@@ -23,6 +26,7 @@ from app.core.config import (
 from app.core.credits import credit_amount_fits_storage
 from app.core.resilience import (
     WRITE_CONFLICT_MAX_ATTEMPTS,
+    is_retryable_write_conflict,
     run_with_write_conflict_retry,
 )
 from app.core.time import to_naive_utc, utc_now
@@ -137,6 +141,44 @@ class PermitWriteContendedError(PermitError):
 
     def __init__(self) -> None:
         super().__init__(self.reason)
+
+
+class PermitReservationRolledBackError(RuntimeError):
+    """``authorize_and_reserve`` failed before its transaction issued COMMIT.
+
+    Raised only for a fault inside the reservation's transaction body. COMMIT
+    is issued by leaving that body cleanly, so nothing this attempt wrote can
+    be durable: no budget is reserved and no call counter moved. A fault
+    raised by the COMMIT itself keeps its own type. A driver can report a
+    failed COMMIT after the server applied it, and permit counters are not
+    keyed by invocation, so that outcome cannot be proven either way.
+
+    Not a ``PermitError``: the handlers that catch that base read ``reason``
+    as a verdict on the permit, and this is a fault, not a verdict. The
+    original fault stays chained as ``__cause__``.
+    """
+
+    def __init__(self) -> None:
+        super().__init__("permit reservation rolled back before commit")
+
+
+@asynccontextmanager
+async def _fault_before_commit_is_rolled_back() -> AsyncIterator[None]:
+    """Name a fault raised inside a transaction body, before its COMMIT.
+
+    Enter it inside ``session.begin()`` so it exits first: it sees the body's
+    exceptions and never the COMMIT's. A ``PermitError`` keeps its type, and
+    so does a write conflict the restart helper replays. Cancellation is not
+    an ``Exception`` and passes through untouched.
+    """
+    try:
+        yield
+    except PermitError:
+        raise
+    except Exception as exc:
+        if isinstance(exc, OperationalError) and is_retryable_write_conflict(exc):
+            raise
+        raise PermitReservationRolledBackError() from exc
 
 
 @dataclass(frozen=True)
@@ -914,7 +956,9 @@ class PermitService:
 
         async def _once() -> PermitValidation:
             async with factory() as session:
-                async with session.begin():
+                # The second context exits first, so it names only a fault
+                # from the body below, never one raised by the COMMIT.
+                async with session.begin(), _fault_before_commit_is_rolled_back():
                     model = await session.get(
                         PermitModel, permit_id, with_for_update=True
                     )

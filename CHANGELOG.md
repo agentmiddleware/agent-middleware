@@ -96,6 +96,12 @@ This repository starts with a fresh history. Releases are listed here once tagge
   a handler that changed a nested argument in place changed the receipt's
   `request_hash`, and the duplicate guard did not match a repeat of that
   call under a new key.
+- Local permit reservation: a fault raised inside the reservation before its
+  commit releases the governed idempotency claim, so the same key can be
+  retried and no longer answers `idempotency_in_progress`. After a consumed
+  human approval the retry is refused with a signed `human_approval_consumed`
+  denial. A fault reported by the commit keeps the claim. See
+  `gateway/docs/failure-semantics.md`.
 - Upstream MCP: optional reference status lookup (`register_reference_status_lookup`)
   performs a read-only `GET {origin}/amw/dispatch-status/{invocation_id}`. It is
   opt-in and registers nothing on import. The request sends `Accept-Encoding:

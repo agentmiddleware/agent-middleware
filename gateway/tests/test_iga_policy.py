@@ -1268,6 +1268,7 @@ async def test_ledger_contention_releases_iga_use(
         "classified_text",
         "audit_contended",
         "reserve_contended",
+        "reserve_rolled_back",
         "denied_audit",
         "denied_receipt",
     ],
@@ -1338,7 +1339,34 @@ async def test_generic_precharge_fault_releases_iga_use_and_frees_the_key(
                 raise RuntimeError("policy backend down")
             return await real(*args, **kwargs)
 
-        if fault in {"reserve_contended", "denied_audit", "denied_receipt"}:
+        if fault == "reserve_rolled_back":
+            # A database fault inside the reservation's transaction, before
+            # its commit. The reservation rolls back and holds nothing, so
+            # the granted use goes back with the abandoned key.
+            from sqlalchemy.exc import OperationalError
+
+            import app.services.permits as permits_module
+            from app.core.config import DuplicateGuardMode, get_settings
+
+            settings = get_settings()
+            monkeypatch.setattr(
+                settings, "MCP_UPSTREAM_DUPLICATE_GUARD", DuplicateGuardMode.ENFORCE
+            )
+            monkeypatch.setattr(settings, "MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES", "")
+            real_lookup = permits_module.find_blocking_unreceipted_execution
+
+            async def one_shot_lookup(*args, **kwargs):
+                state["calls"] += 1
+                if state["calls"] == 1:
+                    raise OperationalError("SELECT 1", {}, Exception("disk I/O error"))
+                return await real_lookup(*args, **kwargs)
+
+            monkeypatch.setattr(
+                permits_module,
+                "find_blocking_unreceipted_execution",
+                one_shot_lookup,
+            )
+        elif fault in {"reserve_contended", "denied_audit", "denied_receipt"}:
             real_reserve = PermitService.authorize_and_reserve
 
             async def one_shot_reserve(self, *args, **kwargs):

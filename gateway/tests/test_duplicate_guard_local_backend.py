@@ -496,11 +496,10 @@ async def test_local_pre_dispatch_failure_receipt_does_not_block(
         async def _rolled_back(_self: Any, **_kwargs: Any) -> None:
             raise DispatchPrepareRolledBackError("dispatch_prepare_rolled_back")
 
-        # Scope the fault to this one call. monkeypatch.undo() would also
-        # undo the guard mode pinned by _use_default_guard, and the rest of
-        # the test would then run under whatever mode the environment set.
-        with monkeypatch.context() as fault:
-            fault.setattr(
+        # A scoped patch: undoing the shared monkeypatch fixture here
+        # would also drop the pinned guard mode set above.
+        with monkeypatch.context() as scoped:
+            scoped.setattr(
                 McpDispatchAttemptService,
                 "authorize_reserve_and_prepare",
                 _rolled_back,
@@ -815,8 +814,22 @@ async def test_local_mutating_handler_repeat_is_still_denied(
             headers=provisioned["agent_headers"],
         )
         assert first.status_code == 200, first.text
-        assert first.json()["result"]["receipt"]["outcome"] == "success"
+        first_receipt = first.json()["result"]["receipt"]
+        assert first_receipt["outcome"] == "success"
         assert runs["count"] == 1
+
+        # The receipt's evidence must verify: the audit event linked to
+        # the receipt carries the same admitted request hash, even though
+        # the handler mutated the arguments after admission.
+        evidence = await client.get(
+            f"/v1/receipts/{first_receipt['receipt_id']}/evidence",
+            headers=provisioned["agent_headers"],
+        )
+        assert evidence.status_code == 200, evidence.text
+        evidence_body = evidence.json()
+        assert evidence_body["valid"] is True
+        checks = {check["name"]: check for check in evidence_body["checks"]}
+        assert checks["request_hash"]["status"] == "passed"
 
         duplicate = await client.post(
             "/mcp/messages",

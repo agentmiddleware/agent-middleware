@@ -4307,6 +4307,7 @@ async def _dispatch_local_after_charge(
                             request_payload=call.effective_request_payload,
                             arguments=call.arguments,
                             ledger_entry_id=charge_result.entry_id,
+                            request_hash=call.effective_request_hash,
                         ),
                         "refund_reconciliation_status": "pending",
                         **_approval_metadata(call.approval_check),
@@ -4461,6 +4462,7 @@ async def _dispatch_local_after_charge(
                     request_payload=call.effective_request_payload,
                     arguments=call.arguments,
                     ledger_entry_id=charge_result.entry_id,
+                    request_hash=call.effective_request_hash,
                 ),
                 **_approval_metadata(call.approval_check),
             },
@@ -4550,6 +4552,7 @@ async def _finalize_local_success(
                             request_payload=call.effective_request_payload,
                             arguments=call.arguments,
                             ledger_entry_id=charge_result.entry_id,
+                            request_hash=call.effective_request_hash,
                         ),
                         **_approval_metadata(call.approval_check),
                     },
@@ -6125,9 +6128,17 @@ def _trust_metadata(
     request_payload: dict[str, Any] | None,
     arguments: dict[str, Any],
     ledger_entry_id: str | None = None,
+    request_hash: str | None = None,
 ) -> dict[str, Any]:
+    # Callers that already hashed the admitted request pass it in: the
+    # payload object can be mutated by a local handler after admission,
+    # and the audit hash must stay the admission hash the receipt carries.
     metadata: dict[str, Any] = {
-        "request_hash": sha256_hex(request_payload or arguments),
+        "request_hash": (
+            request_hash
+            if request_hash is not None
+            else sha256_hex(request_payload or arguments)
+        ),
     }
     if permit_id:
         metadata["permit_id"] = permit_id

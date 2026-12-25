@@ -25,7 +25,7 @@ def test_server_identity_and_version():
         "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json"
     )
     assert server["name"] == "io.github.agentmiddleware/agent-middleware"
-    assert server["title"] == "Agent Middleware"
+    assert server["title"] == "AMW"
     assert server["websiteUrl"] == "https://www.agentmiddleware.dev/"
     assert server["repository"]["url"] == (
         "https://github.com/agentmiddleware/agent-middleware"
@@ -39,7 +39,8 @@ def test_server_identity_and_version():
 def test_server_description_is_within_registry_limit():
     description = _server_json()["description"]
     assert description == (
-        "Permits, signed receipts and safe retries for agent tool calls."
+        "AMW (Agent Middleware / Agent Middleware API): MCP gateway; "
+        "permits, safe retries, signed receipts."
     )
     assert len(description) <= 100
 

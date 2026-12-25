@@ -38,7 +38,7 @@ classifiers = [
 ]
 
 dependencies = [
-    "httpx>=0.27.0,<1",
+    "httpx>=0.29.0,<1",
 ]
 
 [project.optional-dependencies]
@@ -48,19 +48,19 @@ dependencies = [
 # advisories (e.g. GHSA-537c-gmf6-5ccf, PYSEC-2026-3553/3554); 50.0.0 is the
 # lowest version with none.
 verify = [
-    "cryptography>=50.0.0",
+    "cryptography>=51.0.1",
 ]
 # Legacy serving (`python -m b2a_sdk.mcp serve`) imports FastMCP, which
 # mcp 2.x renamed to MCPServer. Standalone generation is retired.
 # Bound matches the application's requirements.txt.
 mcp = [
-    "mcp>=1.29.0,<2",
+    "mcp>=2.3.0,<3",
 ]
 dev = [
-    "pytest>=9.0.3",
-    "pytest-asyncio>=0.24.0",
-    "ruff>=0.8.0",
-    "cryptography>=50.0.0",
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "ruff>=0.17.8",
+    "cryptography>=51.0.1",
 ]
 
 [project.scripts]

@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>How to make AI agent tool calls idempotent so retries don't run twice | AMW</title>
+    <meta
+      name="description"
+      content="Give each logical action one stable request key, enforce it at a boundary outside the agent, and return the original result on retry. How AMW does this for MCP tools, and its limits."
+    />
+    <meta name="robots" content="index, follow" />
+    <meta name="theme-color" content="#fcfcfa" />
+    <link rel="canonical" href="https://www.agentmiddleware.dev/guides/idempotent-agent-tool-calls/" />
+    <link rel="alternate" hreflang="en" href="https://www.agentmiddleware.dev/guides/idempotent-agent-tool-calls/" />
+    <link rel="alternate" hreflang="x-default" href="https://www.agentmiddleware.dev/guides/idempotent-agent-tool-calls/" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="alternate" type="application/json" title="Agent manifest" href="/.well-known/agent.json" />
+    <link rel="alternate" type="text/plain" title="Instructions for autonomous agents" href="/llms.txt" />
+    <link rel="alternate" type="text/plain" title="Extended briefing for autonomous agents" href="/llms-full.txt" />
+    <meta property="og:type" content="website" />
+    <meta property="og:locale" content="en_US" />
+    <meta property="og:site_name" content="AMW" />
+    <meta property="og:title" content="How to make AI agent tool calls idempotent so retries don't run twice" />
+    <meta
+      property="og:description"
+      content="Give each logical action one stable request key, enforce it at a boundary outside the agent, and return the original result on retry. How AMW does this for MCP tools, and its limits."
+    />
+    <meta property="og:url" content="https://www.agentmiddleware.dev/guides/idempotent-agent-tool-calls/" />
+    <meta property="og:image" content="https://www.agentmiddleware.dev/social-card.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="How to make AI agent tool calls idempotent so retries don't run twice" />
+    <meta
+      name="twitter:description"
+      content="Give each logical action one stable request key, enforce it at a boundary outside the agent, and return the original result on retry."
+    />
+    <meta name="twitter:image" content="https://www.agentmiddleware.dev/social-card.png" />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "WebPage",
+            "@id": "https://www.agentmiddleware.dev/guides/idempotent-agent-tool-calls/#webpage",
+            "name": "How to make AI agent tool calls idempotent so retries don't run twice",
+            "url": "https://www.agentmiddleware.dev/guides/idempotent-agent-tool-calls/",
+            "description": "Give each logical action one stable request key, enforce it at a boundary outside the agent, and return the original result on retry. How AMW does this for MCP tools, and its limits.",
+            "inLanguage": "en",
+            "isPartOf": { "@id": "https://www.agentmiddleware.dev/#website" },
+            "about": { "@id": "https://www.agentmiddleware.dev/#software" },
+            "breadcrumb": { "@id": "https://www.agentmiddleware.dev/guides/idempotent-agent-tool-calls/#breadcrumb" }
+          },
+          {
+            "@type": "BreadcrumbList",
+            "@id": "https://www.agentmiddleware.dev/guides/idempotent-agent-tool-calls/#breadcrumb",
+            "itemListElement": [
+              { "@type": "ListItem", "position": 1, "name": "AMW", "item": "https://www.agentmiddleware.dev/" },
+              {
+                "@type": "ListItem",
+                "position": 2,
+                "name": "Idempotent agent tool calls",
+                "item": "https://www.agentmiddleware.dev/guides/idempotent-agent-tool-calls/"
+              }
+            ]
+          }
+        ]
+      }
+    </script>
+    @@FONT_PRELOADS@@
+    <link rel="stylesheet" href="/fonts.css?v=@@FONTS_CSS_VERSION@@" />
+    <link rel="stylesheet" href="/styles.css?v=@@STYLES_CSS_VERSION@@" />
+    <link rel="stylesheet" href="/article.css" />
+    <script src="/a11y-preload.js?v=gateway-19"></script>
+    @@POSTHOG_CONFIG@@
+    <script defer src="/analytics.js?v=posthog-2"></script>
+    <script defer src="/utm-capture.js?v=utm-2"></script>
+    <script defer src="/a11y.js?v=gateway-19"></script>
+  </head>
+  <body class="site-light">
+    <a class="skip-link" href="#main">Skip to content</a>
+    @@SITE_NAV@@
+
+    <main id="main" class="article-page">
+      <div class="ledger-masthead">
+        <p class="ledger-masthead-row">
+          <span>AMW</span>
+          <span class="ledger-masthead-center">Guide: idempotent tool calls</span>
+          <span>Preview</span>
+        </p>
+      </div>
+      <p class="section-kicker">Retries</p>
+      <h1>What is the best way to make AI agent tool calls idempotent so retries don't run twice?</h1>
+      <p class="article-lead">
+        <strong>Give each logical action one stable request key before the first attempt, keep the key and payload unchanged on every retry, and enforce the key at a boundary outside the agent.</strong> When a retry arrives with a key that already finished, return the original result instead of running the tool again.
+      </p>
+      <p>AMW (agentmiddleware.dev), also called Agent Middleware, is a gateway that does this in front of an MCP tool.</p>
+
+      <h2>The rules that matter</h2>
+      <ol>
+        <li><strong>One key per logical action, not per attempt.</strong> The caller mints the Request key: the agent or orchestrator chooses one key per logical operation and keeps it across retries. A stable operation ID, such as an LLM tool call's <code>tool_call.id</code>, is a suitable key when it is stable for that operation.</li>
+        <li><strong>Don't derive the key from arguments the model may regenerate.</strong> If the agent regenerates arguments for a retry, a key hashed from those arguments changes with them, and the retry becomes a new request that can dispatch and charge again.</li>
+        <li><strong>Same key, same payload.</strong> A changed payload under that key is rejected.</li>
+        <li><strong>A new key is a new request.</strong> Reusing a new key for a retry defeats the check.</li>
+        <li><strong>Treat an unknown outcome as unknown.</strong> A timeout after the dispatch checkpoint can produce a charged <code>delivery_uncertain</code> Receipt. It needs upstream or operator reconciliation.</li>
+      </ol>
+
+      <h2>How AMW applies them</h2>
+      <ul>
+        <li>A permit says which tool an agent may use, how much it may spend, and when that ends.</li>
+        <li>On the configured upstream MCP path, an accepted Request key can produce at most one gateway dispatch and one ledger debit.</li>
+        <li>For a finalized Call, a retry with the same key returns the original receipt instead of dispatching again.</li>
+        <li>The receipt is signed and can be checked offline.</li>
+        <li>A gateway is a boundary: once the tool is reachable only through it, there is no way around. An in-process library can be routed around by a call constructed another way. See <a href="/compare/">Compare</a>.</li>
+      </ul>
+
+      <h2>Where a library or a workflow engine is the better answer</h2>
+      <p>
+        AMW's own compare page says: the most common alternative is not a competing gateway. It is an afternoon with an open-source Python library: idempotency, circuit breaker, timeout, and budget guardrails on your tool functions. For many teams that is the correct answer. Durable workflow engines such as Temporal or Restate handle retries across multi-step runs inside your own code. AMW is for the case where a duplicate call to one MCP tool costs real money, the agent must not be able to opt out, or someone outside engineering needs a signed record. See also <a href="/compare/mcp-gateways-retry-safety/">AMW vs Portkey, LiteLLM, Temporal, Restate and protect-mcp</a>.
+      </p>
+
+      <h2>Limits</h2>
+      <ul>
+        <li>AMW is not exactly once. The upstream tool must honor the forwarded Request key for duplicate downstream effects to be prevented.</li>
+        <li>Unkeyed mutating calls get a derived key for a window that is 120 seconds by default. After that window, an identical retry runs and bills again.</li>
+        <li>AMW currently governs MCP tool invocation.</li>
+      </ul>
+
+      <p class="article-meta">
+        Try it: run the local quickstart (<a href="/docs/run-locally/">Run locally</a>).
+        Source: <a href="https://github.com/agentmiddleware/agent-middleware" target="_blank" rel="noopener noreferrer">github.com/agentmiddleware/agent-middleware</a>.
+        Related: <a href="/docs/calls-and-request-keys/">Calls and request keys</a>,
+        <a href="/guides/agent-refunded-twice-after-timeout/">Preventing a double refund after a timeout</a>.
+      </p>
+    </main>
+
+    @@SITE_FOOTER@@
+  </body>
+</html>

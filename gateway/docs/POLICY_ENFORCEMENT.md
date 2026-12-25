@@ -292,6 +292,14 @@ only. For a local tool they report its effective mode as `off` and do not
 look for a prior execution, so preflight can answer `would_dispatch` for a
 call that the guard then refuses.
 
+The tool manifest has the same limit. For a governed local tool,
+`annotations.replay` in `/mcp/tools.json` reports `duplicateGuard` as `off`,
+`newKey` as `new_request`, a null `defaultWindowSeconds` and
+`permitMayOverrideWindow` as false. The gateway still applies the effective
+mode to that tool and reads the permit's `repeat_window_seconds`, so under
+the default mode it refuses an identical request under a new key for every
+local tool that is not marked `read_only`.
+
 The original key of a held call answers `idempotency_in_progress` and does
 not run the tool again; see [failure semantics](failure-semantics.md).
 

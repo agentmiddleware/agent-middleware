@@ -38,8 +38,7 @@ from .core.durable_state import (
 )
 from .core.health import (
     CHECK_TIMEOUT_SECONDS,
-    PUBLIC_DEPENDENCY_KEYS,
-    build_public_dependency_report,
+    get_public_dependency_report,
     check_redis_liveness,
     check_database_readiness,
     check_signing_key_readiness,
@@ -1477,8 +1476,9 @@ async def health_dependencies():
     # surfaces. Full truth stays in the startup log (phase="runtime_posture").
     # The other probes are not started: their verdicts would be discarded, and
     # an anonymous caller must not be able to trigger outbound calls for them.
-    report = await gather_dependency_report(only=PUBLIC_DEPENDENCY_KEYS)
-    return build_public_dependency_report(report)
+    # The report is reused for HEALTH_DEPENDENCIES_CACHE_SECONDS, so the
+    # probe rate does not follow the anonymous request rate.
+    return await get_public_dependency_report()
 
 
 @app.get(

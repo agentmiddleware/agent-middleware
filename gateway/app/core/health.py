@@ -751,3 +751,65 @@ def build_public_dependency_report(full_report: dict[str, Any]) -> dict[str, Any
         "metric_scopes": _METRIC_SCOPES,
         "unhealthy": unhealthy,
     }
+
+
+# ---------------------------------------------------------------------------
+# Cached public report
+# ---------------------------------------------------------------------------
+
+# (monotonic time the report was built, the public report)
+_public_report_cache: tuple[float, dict[str, Any]] | None = None
+# Single flight, bound to the running loop: when the cache expires under a
+# burst of anonymous requests, one coroutine runs the probes and the rest
+# wait for its report instead of each opening their own connections.
+_public_report_lock: tuple[Any, asyncio.Lock] | None = None
+
+
+def _public_report_single_flight() -> asyncio.Lock:
+    global _public_report_lock
+    loop = asyncio.get_running_loop()
+    if _public_report_lock is None or _public_report_lock[0] is not loop:
+        _public_report_lock = (loop, asyncio.Lock())
+    return _public_report_lock[1]
+
+
+def reset_public_dependency_report_cache() -> None:
+    """Drop the cached public report (tests, and after config changes)."""
+    global _public_report_cache
+    _public_report_cache = None
+
+
+def _cached_public_report(ttl: float) -> dict[str, Any] | None:
+    if _public_report_cache is None:
+        return None
+    built_at, report = _public_report_cache
+    if time.monotonic() - built_at >= ttl:
+        return None
+    return report
+
+
+async def get_public_dependency_report() -> dict[str, Any]:
+    """Return the public (wedge) dependency report, reused for a short TTL.
+
+    The route is unauthenticated and each build probes Postgres, Redis, the
+    signing key and the dispatch-attempt summary. Reusing the report for
+    ``HEALTH_DEPENDENCIES_CACHE_SECONDS`` caps that work at one build per
+    TTL per process, whatever the request rate. A TTL of 0 builds on every
+    request.
+    """
+    global _public_report_cache
+    ttl = float(get_settings().HEALTH_DEPENDENCIES_CACHE_SECONDS)
+    if ttl <= 0:
+        report = await gather_dependency_report(only=PUBLIC_DEPENDENCY_KEYS)
+        return build_public_dependency_report(report)
+    cached = _cached_public_report(ttl)
+    if cached is not None:
+        return cached
+    async with _public_report_single_flight():
+        cached = _cached_public_report(ttl)
+        if cached is not None:
+            return cached
+        report = await gather_dependency_report(only=PUBLIC_DEPENDENCY_KEYS)
+        public = build_public_dependency_report(report)
+        _public_report_cache = (time.monotonic(), public)
+        return public

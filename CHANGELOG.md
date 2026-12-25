@@ -78,6 +78,19 @@ This repository starts with a fresh history. Releases are listed here once tagge
   id to `log` or `enforce` for one tool. The classification does not use an
   upstream `readOnlyHint`. A permit with `allow_identical_repeats` still
   opts out.
+- Duplicate guard on local tools (breaking for callers that repeat an
+  identical local action under a new idempotency key): the cross-key guard
+  that `MCP_UPSTREAM_DUPLICATE_GUARD` controls now also runs for local tools,
+  with the same modes, overrides, window and permit opt-out. A prior local
+  call matches from its idempotency record once its debit is linked and
+  until its receipt exists, and from its receipt after that. The refusal is
+  `duplicate_request_new_key` with no debit and no second run. Its details
+  carry `prior_receipt_id` and `prior_outcome`, or
+  `prior_idempotency_record_id` and `prior_state` (`in_progress` or
+  `receipt_pending`) when the earlier call has no receipt yet. A failed
+  receipt does not match when the call was never charged or its dispatch
+  attempt returned its error before dispatch. See
+  `gateway/docs/POLICY_ENFORCEMENT.md` for the limits.
 - Upstream MCP: optional reference status lookup (`register_reference_status_lookup`)
   performs a read-only `GET {origin}/amw/dispatch-status/{invocation_id}`. It is
   opt-in and registers nothing on import. The request sends `Accept-Encoding:

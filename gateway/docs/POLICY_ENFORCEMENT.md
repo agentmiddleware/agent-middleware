@@ -226,21 +226,74 @@ Preflight uses the same filter and is advisory.
 For local tools the same guard runs inside
 `PermitService.authorize_and_reserve`, with the same modes, opt-out, window,
 and denial. Local calls write no dispatch attempts, so the prior-execution
-lookup reads receipts, which persist (permit_id, tool, request_hash) for
-every governed call: a prior receipt blocks when it carries a ledger entry
-and its outcome proves the tool ran (success, a refunded or unrefunded
-failure, delivery_uncertain, response_rejected). A denied or unfunded
-receipt never blocks, and neither does a receipt written before dispatch:
-an upstream prepare failure, for example, finalizes a failed_refunded
-receipt with no ledger entry, and a call that was never charged was never
-dispatched. Under `protect_pending` only unresolved outcomes
-(delivery_uncertain, response_rejected) block. The lookup sees only
-settled, receipted calls: two identical local calls racing in flight are
-not detected, and neither is a local execution that crashes after running
-but before its receipt is written, which leaves no receipt for the lookup
-to find. A repeat that arrives after the first call settles is detected
-for the outcomes the active mode matches; under `protect_pending` a
-repeat after a settled success or a refunded failure is not.
+lookup reads the two records a governed local call does write.
+
+The first is the call's idempotency record. The gateway links the ledger
+debit to that record immediately before it runs the tool, and writes the
+receipt only after the tool returns. A prior local call's record on the same
+wallet with the same request hash (the hash covers the tool, the arguments,
+the wallet and the permit) that carries a debit and has no receipt therefore
+matches. That covers a call that is still running, a call that was
+interrupted after the tool ran and is held for operator review, and a failed
+call whose refund failed and whose receipt is not signed yet. A record with
+no debit never matches, because its tool has not run. For a record the
+window starts when the call started.
+
+The second is the receipt, for the same permit, tool and request hash. A
+receipt matches when it carries a ledger entry and its outcome shows the
+tool ran or may have run: `success`, `delivery_uncertain`,
+`response_rejected`, and `failed_refunded` or `failed_unrefunded` unless the
+gateway stopped the call before it sent anything. A local tool that ran and
+raised is recorded under one of those two failed outcomes and matches. A
+receipt with no ledger entry never matches, because a call that was never
+charged was never sent; an upstream prepare failure, for example, finalizes
+a `failed_refunded` receipt with no ledger entry. A ledger entry alone does
+not prove dispatch, so a failed receipt also does not match when its
+upstream attempt returned its error before dispatch, whether or not the
+refund went through. The gateway writes those receipts only while an
+upstream serves the tool id, and the lookup reads them if a local tool later
+serves the same id. A `denied` or `insufficient_funds` receipt never
+matches. For a receipt the window starts when the receipt is created.
+
+The effective mode, resolved as in the table and override rules below,
+decides what a match does. `enforce` refuses the repeat on any match, and
+`log` logs the same matches and allows the call. `protect_pending` matches
+less. It matches a record only while that record has no stored outcome,
+which means the call is still running or is held for review. It matches a
+receipt only when the outcome is `delivery_uncertain` or
+`response_rejected`, and a local call records neither. Under
+`protect_pending` a fresh-key repeat of a local call that finished, with a
+receipt or a stored error, is therefore not refused, whether that call
+succeeded or failed.
+
+Five limits remain:
+
+- Two identical local calls both run when the second reserves its permit
+  before the first call's debit is linked to its record. Identical calls
+  sent at the same moment under two keys normally both run.
+- A call whose debit was linked but whose tool never started cannot be told
+  apart from one that ran, so under `enforce` and `protect_pending` it blocks
+  an identical request under a new key until the window ends, unless the
+  permit allows identical repeats.
+- A local call that is still running when its window ends stops blocking at
+  that point, as an upstream attempt does. In the modes that match its
+  receipt it blocks again from the time that receipt is written.
+- The record lookup reads local calls only. An upstream call that has no
+  receipt yet is not seen if a local tool takes over the same tool id before
+  that receipt is written.
+- The receipt lookup also reads receipts that the AWI HTTP routes write for
+  the same permit, tool id and arguments. Those routes exist only when proof
+  surfaces are enabled. A refunded AWI HTTP failure names its charge and has
+  no dispatch attempt, so under `enforce` and `log` it matches although
+  nothing was sent. `protect_pending` does not match it.
+
+Preflight and the diagnostics snapshot evaluate the guard for remote tools
+only. For a local tool they report its effective mode as `off` and do not
+look for a prior execution, so preflight can answer `would_dispatch` for a
+call that the guard then refuses.
+
+The original key of a held call answers `idempotency_in_progress` and does
+not run the tool again; see [failure semantics](failure-semantics.md).
 
 | `MCP_UPSTREAM_DUPLICATE_GUARD` | Behavior within the repeat window |
 | --- | --- |

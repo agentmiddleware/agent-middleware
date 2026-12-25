@@ -5,14 +5,18 @@ attempt rows, so PermitService.authorize_and_reserve applies the same guard
 reading prior executions back from their receipts. These tests mirror
 test_duplicate_guard_effective_mode.py for the local path: same default
 mode (auto), same denial reason, same permit opt-out.
+
+A receipt blocks only when it shows the tool ran. The last tests here cover
+failed calls: one whose tool ran still blocks, and one the gateway stopped
+before anything was sent does not, whether or not its refund went through.
+Calls that have no receipt yet are covered in
+test_duplicate_guard_local_unreceipted.py.
 """
 
 from __future__ import annotations
 
-import hashlib
 import logging
 from datetime import timedelta
-from decimal import Decimal
 from typing import Any
 
 import pytest
@@ -22,16 +26,22 @@ from sqlalchemy import func, select
 from app.core.config import DuplicateGuardMode, get_settings
 from app.core.time import utc_now
 from app.db.database import get_session_factory
-from app.db.models import LedgerEntryModel, PermitModel, ReceiptModel
+from app.db.models import LedgerEntryModel, ReceiptModel
 from app.main import app
-from app.services.mcp_dispatch_attempts import governed_tool_is_read_only
-from app.services.permits import find_blocking_duplicate_receipt
+from app.services.mcp_dispatch_attempts import (
+    DispatchPrepareRolledBackError,
+    McpDispatchAttemptService,
+    governed_tool_is_read_only,
+)
 from app.schemas.billing import ServiceCategory
+from app.services.agent_money import AgentMoney
 from app.services.service_registry import get_service_registry
 from tests.test_trust_helpers import BOOTSTRAP_HEADERS, provision_agent_wallet
 from tests.test_upstream_retry_cap_enforcement import (
+    FakeUpstreamExecutor,
     _call_body,
     _permit_slot_state,
+    _register_upstream,
 )
 
 
@@ -56,12 +66,15 @@ def _register_local(
     *,
     read_only: bool = False,
     credits_per_unit: float = 2.0,
+    fails: bool = False,
 ) -> dict[str, int]:
     """Register a local tool whose body counts how many times it ran."""
     runs = {"count": 0}
 
     def _handler(message: str = "") -> dict[str, Any]:
         runs["count"] += 1
+        if fails:
+            raise RuntimeError("injected tool failure")
         return {"message": message}
 
     get_service_registry().register_local(
@@ -85,6 +98,7 @@ async def _permit(
     tool_name: str,
     idem_key: str,
     allow_identical_repeats: bool = False,
+    max_credits: float = 100,
 ) -> str:
     response = await client.post(
         "/v1/permits",
@@ -94,7 +108,7 @@ async def _permit(
             "subject_key_id": key_id,
             "allowed_tools": [tool_name],
             "scopes": [f"tool:{tool_name}:invoke", "billing:charge"],
-            "max_credits": 100,
+            "max_credits": max_credits,
             "allow_identical_repeats": allow_identical_repeats,
             "expires_at": (utc_now() + timedelta(hours=1)).isoformat(),
         },
@@ -124,6 +138,51 @@ async def _receipt_outcomes(permit_id: str) -> list[str]:
             .order_by(ReceiptModel.created_at)
         )
         return list(result.scalars().all())
+
+
+async def _receipt_reasons(permit_id: str) -> list[tuple[str, str | None]]:
+    """Each receipt the gateway wrote for the permit: (outcome, reason_code)."""
+    factory = get_session_factory()
+    async with factory() as session:
+        result = await session.execute(
+            select(ReceiptModel.outcome, ReceiptModel.reason_code)
+            .where(ReceiptModel.permit_id == permit_id)
+            .order_by(ReceiptModel.created_at)
+        )
+        return [(outcome, reason) for outcome, reason in result.all()]
+
+
+async def _receipt_is_charged(permit_id: str) -> list[bool]:
+    """Whether each of the permit's receipts names a ledger entry, oldest first."""
+    factory = get_session_factory()
+    async with factory() as session:
+        rows = await session.execute(
+            select(ReceiptModel.ledger_entry_id)
+            .where(ReceiptModel.permit_id == permit_id)
+            .order_by(ReceiptModel.created_at)
+        )
+        return [entry is not None for entry in rows.scalars().all()]
+
+
+async def _same_action(
+    client: AsyncClient,
+    provisioned: dict[str, Any],
+    *,
+    tool_name: str,
+    permit_id: str,
+    key: str,
+):
+    return await client.post(
+        "/mcp/messages",
+        json=_call_body(
+            tool_name=tool_name,
+            wallet_id=provisioned["agent_wallet_id"],
+            permit_id=permit_id,
+            idempotency_key=key,
+            message="same-action",
+        ),
+        headers=provisioned["agent_headers"],
+    )
 
 
 @pytest.mark.anyio
@@ -322,118 +381,302 @@ async def test_local_read_only_tool_duplicate_is_only_logged(
 
 
 @pytest.mark.anyio
-async def test_local_pre_dispatch_failure_receipt_does_not_block(
+async def test_local_tool_failure_refund_still_blocks_a_fresh_key(
     client, clean_database, monkeypatch
 ):
-    """A failed_refunded receipt with no ledger entry must not block.
+    """The tool ran and failed. A refund does not make a repeat safe."""
+    _use_default_guard(monkeypatch)
+    provisioned = await provision_agent_wallet(client)
+    tool_name = "guard.local.raised"
+    runs = _register_local(tool_name, fails=True)
+    try:
+        permit_id = await _permit(
+            client,
+            wallet_id=provisioned["agent_wallet_id"],
+            key_id=provisioned["key_id"],
+            tool_name=tool_name,
+            idem_key="permit-guard-local-raised",
+        )
+        first = await _same_action(
+            client,
+            provisioned,
+            tool_name=tool_name,
+            permit_id=permit_id,
+            key="guard-local-raised-1",
+        )
+        failed = first.json()["error"]["data"]["receipt"]
+        assert failed["outcome"] == "failed_refunded"
+        assert failed["reason_code"] == "tool_execution_failed"
+        assert runs["count"] == 1
 
-    The upstream prepare path finalizes a failed_refunded receipt when
-    nothing was dispatched; that receipt carries no ledger entry. The
-    local lookup mirrors the dispatch-attempt rule that a pre-dispatch
-    error cannot block, so it counts only receipts carrying a ledger
-    entry. A charged failure (a ledger entry exists) still blocks, and
-    so does a success.
+        duplicate = await _same_action(
+            client,
+            provisioned,
+            tool_name=tool_name,
+            permit_id=permit_id,
+            key="guard-local-raised-2",
+        )
+        error = duplicate.json()["error"]
+        assert error["message"] == "duplicate_request_new_key"
+        assert error["data"]["details"]["prior_receipt_id"] == failed["receipt_id"]
+        assert runs["count"] == 1
+        assert await _receipt_reasons(permit_id) == [
+            ("failed_refunded", "tool_execution_failed"),
+            ("denied", "duplicate_request_new_key"),
+        ]
+    finally:
+        get_service_registry().unregister_local(tool_name)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("cause", "outcome", "reason_code", "charged"),
+    [
+        ("pre_dispatch", "failed_refunded", "upstream_pre_dispatch_failed", True),
+        ("prepare", "failed_refunded", "upstream_prepare_failed", False),
+        ("unfunded", "failed_refunded", "insufficient_funds", False),
+        ("refund_fails", "failed_unrefunded", "refund_failed", True),
+    ],
+)
+async def test_failure_before_dispatch_does_not_block_the_local_tool(
+    client, clean_database, monkeypatch, cause, outcome, reason_code, charged
+):
+    """A call the gateway stopped before sending anything proves no run.
+
+    The receipt lookup has no backend filter, so a tool id that an upstream
+    served and a local tool now serves shares its receipts. Each variant makes
+    a real upstream call stop before dispatch, then registers the same tool id
+    locally and repeats the request under a new key. In the last variant the
+    refund of that call fails too, which changes the receipt's outcome and
+    not what was sent.
+
+    A call that was never charged leaves a receipt with no ledger entry. A
+    call that was charged and then stopped leaves a receipt that names its
+    charge, so the ledger entry alone does not show that anything was sent.
     """
     _use_default_guard(monkeypatch)
     provisioned = await provision_agent_wallet(client)
     wallet_id = provisioned["agent_wallet_id"]
-    tool_name = "guard.local.prepare.failure"
-    runs = _register_local(tool_name, read_only=False)
+    tool_name = f"guard.switch.{cause}"
+    drain_tool = f"guard.switch.{cause}.drain"
+    executor = FakeUpstreamExecutor(
+        mode=(
+            "pre_dispatch_failure"
+            if cause in ("pre_dispatch", "refund_fails")
+            else "success"
+        )
+    )
+    price = 2.0
+    max_credits = 100.0
+    if cause == "unfunded":
+        # Price the upstream call at the wallet's whole balance, issue the
+        # permit while the wallet can cover it, then spend a little through
+        # another tool so the gateway refuses the upstream charge.
+        wallet = await client.get(
+            f"/v1/billing/wallets/{wallet_id}", headers=BOOTSTRAP_HEADERS
+        )
+        assert wallet.status_code == 200, wallet.text
+        price = float(wallet.json()["balance"])
+        max_credits = price
+    _register_upstream(tool_name, executor, credits_per_call=price)
     try:
         permit_id = await _permit(
             client,
             wallet_id=wallet_id,
             key_id=provisioned["key_id"],
             tool_name=tool_name,
-            idem_key="permit-guard-local-prepare-failure",
+            idem_key=f"permit-guard-switch-{cause}",
+            max_credits=max_credits,
         )
-        first = await client.post(
-            "/mcp/messages",
-            json=_call_body(
-                tool_name=tool_name,
+        if cause == "unfunded":
+            _register_local(drain_tool)
+            drain_permit = await _permit(
+                client,
                 wallet_id=wallet_id,
+                key_id=provisioned["key_id"],
+                tool_name=drain_tool,
+                idem_key=f"permit-guard-switch-{cause}-drain",
+                max_credits=2,
+            )
+            drained = await _same_action(
+                client,
+                provisioned,
+                tool_name=drain_tool,
+                permit_id=drain_permit,
+                key=f"guard-switch-{cause}-drain",
+            )
+            assert drained.json()["result"]["receipt"]["outcome"] == "success"
+        with monkeypatch.context() as fault:
+            if cause == "prepare":
+
+                async def _rolled_back(*_args: Any, **_kwargs: Any) -> None:
+                    raise DispatchPrepareRolledBackError("dispatch_prepare_rolled_back")
+
+                fault.setattr(
+                    McpDispatchAttemptService,
+                    "authorize_reserve_and_prepare",
+                    _rolled_back,
+                )
+            if cause == "refund_fails":
+
+                async def _refund_store_down(*_args: Any, **_kwargs: Any) -> None:
+                    raise RuntimeError("injected refund failure")
+
+                fault.setattr(AgentMoney, "refund_charge", _refund_store_down)
+            first = await _same_action(
+                client,
+                provisioned,
+                tool_name=tool_name,
                 permit_id=permit_id,
-                idempotency_key="guard-local-prepare-1",
-                message="charged-call",
-            ),
-            headers=provisioned["agent_headers"],
-        )
+                key=f"guard-switch-{cause}-1",
+            )
         assert first.status_code == 200, first.text
+        refunded = first.json()["error"]["data"]["receipt"]
+        assert refunded["outcome"] == outcome
+        assert refunded["reason_code"] == reason_code
+        assert executor.dispatch_count == 0
+        assert await _receipt_is_charged(permit_id) == [charged]
+
+        get_service_registry().unregister_local(tool_name)
+        runs = _register_local(tool_name)
+        second = await _same_action(
+            client,
+            provisioned,
+            tool_name=tool_name,
+            permit_id=permit_id,
+            key=f"guard-switch-{cause}-2",
+        )
+        assert second.status_code == 200, second.text
+        assert "error" not in second.json(), second.text
+        success = second.json()["result"]["receipt"]
+        assert success["outcome"] == "success"
+        assert success["request_hash"] == refunded["request_hash"]
         assert runs["count"] == 1
+        assert await _receipt_reasons(permit_id) == [
+            (outcome, reason_code),
+            ("success", None),
+        ]
+    finally:
+        get_service_registry().unregister_local(tool_name)
+        get_service_registry().unregister_local(drain_tool)
 
-        factory = get_session_factory()
-        async with factory() as session:
-            permit_model = await session.get(PermitModel, permit_id)
-            assert permit_model is not None
-            success_receipt = (
-                await session.execute(
-                    select(ReceiptModel).where(
-                        ReceiptModel.permit_id == permit_id,
-                        ReceiptModel.outcome == "success",
-                    )
-                )
-            ).scalar_one()
-            assert success_receipt.ledger_entry_id is not None
-            uncharged_hash = hashlib.sha256(b"prepare-failure-seed").hexdigest()
-            charged_hash = hashlib.sha256(b"charged-failure-seed").hexdigest()
-            session.add(
-                ReceiptModel(
-                    receipt_id="rcpt-prepare-failure-seed",
-                    permit_id=permit_id,
-                    wallet_id=wallet_id,
-                    key_id=provisioned["key_id"],
-                    tool=tool_name,
-                    request_hash=uncharged_hash,
-                    response_hash=None,
-                    ledger_entry_id=None,
-                    credits_authorized=Decimal("2"),
-                    credits_charged=Decimal("0"),
-                    outcome="failed_refunded",
-                    reason_code="upstream_prepare_failed",
-                    signature=success_receipt.signature,
-                    signature_key_id=success_receipt.signature_key_id,
-                )
-            )
-            session.add(
-                ReceiptModel(
-                    receipt_id="rcpt-charged-failure-seed",
-                    permit_id=permit_id,
-                    wallet_id=wallet_id,
-                    key_id=provisioned["key_id"],
-                    tool=tool_name,
-                    request_hash=charged_hash,
-                    response_hash=None,
-                    ledger_entry_id=success_receipt.ledger_entry_id,
-                    credits_authorized=Decimal("2"),
-                    credits_charged=Decimal("0"),
-                    outcome="failed_refunded",
-                    reason_code="tool_execution_failed",
-                    signature=success_receipt.signature,
-                    signature_key_id=success_receipt.signature_key_id,
-                )
-            )
-            await session.commit()
 
-            # The pre-dispatch failure receipt does not block.
-            assert (
-                await find_blocking_duplicate_receipt(
-                    session, permit_model, tool_name, uncharged_hash
-                )
-            ) is None
-            # A charged failure still blocks.
-            charged_block = await find_blocking_duplicate_receipt(
-                session, permit_model, tool_name, charged_hash
-            )
-            assert charged_block is not None
-            assert charged_block.receipt_id == "rcpt-charged-failure-seed"
-            # And the real success still blocks: the filter's main case.
-            success_block = await find_blocking_duplicate_receipt(
-                session,
-                permit_model,
-                tool_name,
-                success_receipt.request_hash,
-            )
-            assert success_block is not None
-            assert success_block.receipt_id == success_receipt.receipt_id
+@pytest.mark.anyio
+async def test_upstream_error_after_dispatch_still_blocks_the_local_tool(
+    client, clean_database, monkeypatch
+):
+    """The upstream was called and returned an error, so the repeat is refused."""
+    _use_default_guard(monkeypatch)
+    provisioned = await provision_agent_wallet(client)
+    tool_name = "guard.switch.returned"
+    executor = FakeUpstreamExecutor(mode="returned_error")
+    _register_upstream(tool_name, executor)
+    try:
+        permit_id = await _permit(
+            client,
+            wallet_id=provisioned["agent_wallet_id"],
+            key_id=provisioned["key_id"],
+            tool_name=tool_name,
+            idem_key="permit-guard-switch-returned",
+        )
+        first = await _same_action(
+            client,
+            provisioned,
+            tool_name=tool_name,
+            permit_id=permit_id,
+            key="guard-switch-returned-1",
+        )
+        failed = first.json()["error"]["data"]["receipt"]
+        assert failed["outcome"] == "failed_refunded"
+        assert failed["reason_code"] == "upstream_returned_error"
+        assert executor.dispatch_count == 1
+
+        get_service_registry().unregister_local(tool_name)
+        runs = _register_local(tool_name)
+        duplicate = await _same_action(
+            client,
+            provisioned,
+            tool_name=tool_name,
+            permit_id=permit_id,
+            key="guard-switch-returned-2",
+        )
+        assert duplicate.json()["error"]["message"] == "duplicate_request_new_key"
+        assert runs["count"] == 0
+        assert await _receipt_reasons(permit_id) == [
+            ("failed_refunded", "upstream_returned_error"),
+            ("denied", "duplicate_request_new_key"),
+        ]
+    finally:
+        get_service_registry().unregister_local(tool_name)
+
+
+@pytest.mark.anyio
+async def test_refund_before_dispatch_does_not_hide_an_older_execution(
+    client, clean_database, monkeypatch
+):
+    """The exemption filters rows before the latest one is chosen.
+
+    An upstream call succeeds, then an identical call under a second key is
+    refunded before dispatch (log mode, so the guard lets it through). The
+    newer refund must neither block nor hide the older success.
+    """
+    settings = get_settings()
+    monkeypatch.setattr(
+        settings, "MCP_UPSTREAM_DUPLICATE_GUARD", DuplicateGuardMode.LOG
+    )
+    monkeypatch.setattr(settings, "MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES", "")
+    provisioned = await provision_agent_wallet(client)
+    tool_name = "guard.switch.older"
+    executor = FakeUpstreamExecutor(mode="success")
+    _register_upstream(tool_name, executor)
+    try:
+        permit_id = await _permit(
+            client,
+            wallet_id=provisioned["agent_wallet_id"],
+            key_id=provisioned["key_id"],
+            tool_name=tool_name,
+            idem_key="permit-guard-switch-older",
+        )
+        ran = await _same_action(
+            client,
+            provisioned,
+            tool_name=tool_name,
+            permit_id=permit_id,
+            key="guard-switch-older-1",
+        )
+        success = ran.json()["result"]["receipt"]
+        assert success["outcome"] == "success"
+        assert executor.dispatch_count == 1
+        executor.mode = "pre_dispatch_failure"
+        refunded = await _same_action(
+            client,
+            provisioned,
+            tool_name=tool_name,
+            permit_id=permit_id,
+            key="guard-switch-older-2",
+        )
+        assert (
+            refunded.json()["error"]["data"]["receipt"]["reason_code"]
+            == "upstream_pre_dispatch_failed"
+        )
+        assert executor.dispatch_count == 1
+
+        monkeypatch.setattr(
+            settings, "MCP_UPSTREAM_DUPLICATE_GUARD", DuplicateGuardMode.AUTO
+        )
+        get_service_registry().unregister_local(tool_name)
+        runs = _register_local(tool_name)
+        duplicate = await _same_action(
+            client,
+            provisioned,
+            tool_name=tool_name,
+            permit_id=permit_id,
+            key="guard-switch-older-3",
+        )
+        error = duplicate.json()["error"]
+        assert error["message"] == "duplicate_request_new_key"
+        assert error["data"]["details"]["prior_receipt_id"] == success["receipt_id"]
+        assert error["data"]["details"]["prior_outcome"] == "success"
+        assert runs["count"] == 0
     finally:
         get_service_registry().unregister_local(tool_name)

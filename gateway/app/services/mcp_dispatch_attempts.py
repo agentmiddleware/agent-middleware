@@ -66,6 +66,11 @@ from app.services.idempotency import (
     InvalidIntentIdError,
 )
 from app.services.refund_ownership import UNSIGNED_RECEIPT_KEY
+from app.services.resolution_links import (
+    settlement_allowed,
+    settlement_receipt_link,
+    settlement_resolution_link,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -2459,34 +2464,12 @@ class McpDispatchAttemptService:
                 if attempt.state == "returned_error":
                     pass
                 elif attempt.state == "delivery_uncertain":
-                    receipt = (
-                        await session.execute(
-                            select(ReceiptModel).where(
-                                cast(
-                                    ColumnElement[bool],
-                                    ReceiptModel.dispatch_attempt_id
-                                    == attempt.attempt_id,
-                                )
-                            )
-                        )
-                    ).scalar_one_or_none()
-                    resolution = None
-                    if receipt is not None:
-                        resolution = (
-                            await session.execute(
-                                select(ReceiptResolutionModel).where(
-                                    cast(
-                                        ColumnElement[bool],
-                                        ReceiptResolutionModel.receipt_id
-                                        == receipt.receipt_id,
-                                    )
-                                )
-                            )
-                        ).scalar_one_or_none()
-                    if (
-                        resolution is None
-                        or resolution.outcome != "confirmed_not_delivered"
-                    ):
+                    # Local import avoids the receipt resolution service import cycle.
+                    from app.services.receipt_resolutions import (
+                        dispatch_settlement_authorized,
+                    )
+
+                    if not await dispatch_settlement_authorized(session, attempt):
                         raise DispatchAttemptConflictError(
                             "dispatch_refund_state_invalid"
                         )
@@ -3049,73 +3032,78 @@ class McpDispatchAttemptService:
         held. Uncertain probes skip resolved receipts, and the unreleased-budget
         sweep only selects ``returned_error``, so this backlog is invisible
         without an explicit recovery query. Each row is ``(attempt, receipt_id)``.
+        Operator resolutions that keep the charge are excluded before ``limit``.
         """
         if idle_seconds < 0 or not 1 <= limit <= 500:
             raise DispatchAttemptError("dispatch_reconciliation_query_invalid")
         cutoff = utc_now() - timedelta(seconds=idle_seconds)
         factory = get_session_factory()
+        query = (
+            select(
+                McpDispatchAttemptModel,
+                ReceiptModel,
+                ReceiptResolutionModel,
+            )
+            .select_from(McpDispatchAttemptModel)
+            .join(ReceiptModel, settlement_receipt_link())
+            .join(
+                ReceiptResolutionModel,
+                cast(
+                    ColumnElement[bool],
+                    ReceiptResolutionModel.receipt_id == ReceiptModel.receipt_id,
+                ),
+            )
+            .where(
+                settlement_resolution_link(),
+                cast(
+                    ColumnElement[bool],
+                    McpDispatchAttemptModel.state == "delivery_uncertain",
+                ),
+                cast(
+                    ColumnElement[bool],
+                    ReceiptModel.outcome == "delivery_uncertain",
+                ),
+                cast(
+                    ColumnElement[bool],
+                    ReceiptResolutionModel.outcome == "confirmed_not_delivered",
+                ),
+                cast(
+                    ColumnElement[bool],
+                    McpDispatchAttemptModel.updated_at < cutoff,
+                ),
+                or_(
+                    cast(
+                        ColumnElement[bool],
+                        cast(Any, McpDispatchAttemptModel.debit_refunded_at).is_(None),
+                    ),
+                    cast(
+                        ColumnElement[bool],
+                        cast(Any, McpDispatchAttemptModel.budget_released_at).is_(None),
+                    ),
+                ),
+            )
+            .order_by(
+                cast(ColumnElement[Any], McpDispatchAttemptModel.updated_at),
+                col(McpDispatchAttemptModel.attempt_id),
+            )
+        )
+        selected: list[tuple[McpDispatchAttemptModel, str]] = []
+        offset = 0
         async with factory() as session:
-            rows = (
-                await session.execute(
-                    select(
-                        McpDispatchAttemptModel,
-                        col(ReceiptModel.receipt_id),
-                    )
-                    .join(
-                        ReceiptModel,
-                        cast(
-                            ColumnElement[bool],
-                            ReceiptModel.dispatch_attempt_id
-                            == McpDispatchAttemptModel.attempt_id,
-                        ),
-                    )
-                    .join(
-                        ReceiptResolutionModel,
-                        cast(
-                            ColumnElement[bool],
-                            ReceiptResolutionModel.receipt_id
-                            == ReceiptModel.receipt_id,
-                        ),
-                    )
-                    .where(
-                        cast(
-                            ColumnElement[bool],
-                            McpDispatchAttemptModel.state == "delivery_uncertain",
-                        ),
-                        cast(
-                            ColumnElement[bool],
-                            ReceiptModel.outcome == "delivery_uncertain",
-                        ),
-                        cast(
-                            ColumnElement[bool],
-                            ReceiptResolutionModel.outcome == "confirmed_not_delivered",
-                        ),
-                        cast(
-                            ColumnElement[bool],
-                            McpDispatchAttemptModel.updated_at < cutoff,
-                        ),
-                        or_(
-                            cast(
-                                ColumnElement[bool],
-                                cast(
-                                    Any, McpDispatchAttemptModel.debit_refunded_at
-                                ).is_(None),
-                            ),
-                            cast(
-                                ColumnElement[bool],
-                                cast(
-                                    Any, McpDispatchAttemptModel.budget_released_at
-                                ).is_(None),
-                            ),
-                        ),
-                    )
-                    .order_by(
-                        cast(ColumnElement[Any], McpDispatchAttemptModel.updated_at)
-                    )
-                    .limit(limit)
-                )
-            ).all()
-        return [(attempt, str(receipt_id)) for attempt, receipt_id in rows]
+            while len(selected) < limit:
+                page_size = max(limit, 100)
+                rows = (
+                    await session.execute(query.offset(offset).limit(page_size))
+                ).all()
+                for attempt, receipt, resolution in rows:
+                    if settlement_allowed(resolution, receipt):
+                        selected.append((attempt, str(receipt.receipt_id)))
+                        if len(selected) == limit:
+                            break
+                if len(rows) < page_size:
+                    break
+                offset += len(rows)
+        return selected
 
     async def assert_dispatch_send_authorized(self, attempt_id: str) -> None:
         """Refuse send when the attempt left the claim window or was settled.
@@ -3408,53 +3396,56 @@ class McpDispatchAttemptService:
                     )
                 )
             ).one()
-            incomplete_settlement = await session.scalar(
-                select(func.count())
-                .select_from(McpDispatchAttemptModel)
-                .join(
-                    ReceiptModel,
-                    cast(
-                        ColumnElement[bool],
-                        ReceiptModel.dispatch_attempt_id
-                        == McpDispatchAttemptModel.attempt_id,
-                    ),
-                )
-                .join(
-                    ReceiptResolutionModel,
-                    cast(
-                        ColumnElement[bool],
-                        ReceiptResolutionModel.receipt_id == ReceiptModel.receipt_id,
-                    ),
-                )
-                .where(
-                    cast(
-                        ColumnElement[bool],
-                        McpDispatchAttemptModel.state == "delivery_uncertain",
-                    ),
-                    cast(
-                        ColumnElement[bool],
-                        ReceiptModel.outcome == "delivery_uncertain",
-                    ),
-                    cast(
-                        ColumnElement[bool],
-                        ReceiptResolutionModel.outcome == "confirmed_not_delivered",
-                    ),
-                    or_(
+            incomplete_rows = (
+                await session.execute(
+                    select(ReceiptModel, ReceiptResolutionModel)
+                    .select_from(McpDispatchAttemptModel)
+                    .join(ReceiptModel, settlement_receipt_link())
+                    .join(
+                        ReceiptResolutionModel,
                         cast(
                             ColumnElement[bool],
-                            cast(Any, McpDispatchAttemptModel.debit_refunded_at).is_(
-                                None
-                            ),
+                            ReceiptResolutionModel.receipt_id
+                            == ReceiptModel.receipt_id,
+                        ),
+                    )
+                    .where(
+                        settlement_resolution_link(),
+                        cast(
+                            ColumnElement[bool],
+                            McpDispatchAttemptModel.state == "delivery_uncertain",
                         ),
                         cast(
                             ColumnElement[bool],
-                            cast(Any, McpDispatchAttemptModel.budget_released_at).is_(
-                                None
+                            ReceiptModel.outcome == "delivery_uncertain",
+                        ),
+                        cast(
+                            ColumnElement[bool],
+                            ReceiptResolutionModel.outcome == "confirmed_not_delivered",
+                        ),
+                        or_(
+                            cast(
+                                ColumnElement[bool],
+                                cast(
+                                    Any, McpDispatchAttemptModel.debit_refunded_at
+                                ).is_(None),
+                            ),
+                            cast(
+                                ColumnElement[bool],
+                                cast(
+                                    Any, McpDispatchAttemptModel.budget_released_at
+                                ).is_(None),
                             ),
                         ),
-                    ),
+                    )
                 )
+            ).all()
+            incomplete_settlement = sum(
+                1
+                for receipt, resolution in incomplete_rows
+                if settlement_allowed(resolution, receipt)
             )
+
         return DispatchAttemptMetrics(
             state_counts={str(state): int(count) for state, count, _ in state_rows},
             unresolved_delivery_count=sum(

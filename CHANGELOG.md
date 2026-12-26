@@ -4,6 +4,15 @@ This repository starts with a fresh history. Releases are listed here once tagge
 
 ## [Unreleased]
 
+- Operator receipt resolution (SEL-351 follow-up): add a bootstrap-admin-only
+  resolution endpoint and operator CLI for
+  delivery_uncertain receipt IDs, with bounded evidence and explicit refunds.
+  Add schema 068 evidence columns and resolution-v0.2 evidence-hash signatures;
+  preserve offline verification of resolution-v0.1 and original receipt bytes.
+  Keep original replays unchanged; repeat requests finish interrupted refunds
+  through separate ledger entries. Optional fixture lookups remain unregistered
+  by default and refuse unfenced negative answers.
+
 - Receipts: bootstrap admins can settle a `delivery_uncertain` receipt with
   `POST /v1/receipts/{receipt_id}/resolution` (`confirmed_success` keeps the
   debit; `confirmed_not_delivered` refunds it and releases reserved permit

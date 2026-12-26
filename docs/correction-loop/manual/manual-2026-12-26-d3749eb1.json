@@ -1,0 +1,16 @@
+{
+  "agent": "cursor",
+  "correction": "Preserve the signed operator refund decision across settlement, refund checkpoints, budget release, and recovery",
+  "date": "2026-12-26",
+  "id": "manual-2026-12-26-d3749eb1",
+  "path": "gateway/app/services/receipt_resolutions.py",
+  "pattern": "tenant-or-ownership-boundary",
+  "pr": 393,
+  "repo": "agentmiddleware/agent-middleware",
+  "resolved": false,
+  "reviewer": "bugbot",
+  "severity": "blocking",
+  "source": "manual",
+  "url": "https://github.com/agentmiddleware/agent-middleware/pull/393",
+  "wrong": "Merging main dropped the operator refund authorization checks, allowing settlement and recovery to refund a receipt the operator resolved without a refund"
+}

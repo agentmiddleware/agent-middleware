@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import random
+import json
 import uuid
 from typing import Any, NoReturn, cast
 
@@ -12,6 +13,7 @@ from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
+from sqlmodel import col
 
 from app.core.resilience import is_retryable_write_conflict
 from app.core.time import utc_now
@@ -28,13 +30,20 @@ from app.services.mcp_dispatch_attempts import get_mcp_dispatch_attempt_service
 from app.services.ownership import CallerIdentity
 from app.services.permits import get_permit_service
 from app.services.receipts import get_receipt_service
+from app.services.resolution_links import (
+    is_operator_resolution,
+    operator_refund_intent,
+    settlement_allowed,
+    settlement_resolution,
+)
 from app.services.signing_keys import (
     canonical_json,
     get_signing_key_service,
     sha256_hex,
 )
 
-RESOLUTION_VERSION = "resolution-v0.1"
+RESOLUTION_VERSION = "resolution-v0.2"
+MAX_EVIDENCE_BYTES = 16384
 RESOLUTION_OUTCOMES = frozenset({"confirmed_success", "confirmed_not_delivered"})
 
 
@@ -49,8 +58,8 @@ class _HeadConflict(Exception):
 
 
 def _signed_fields(model: ReceiptResolutionModel) -> dict[str, Any]:
-    return {
-        "version": RESOLUTION_VERSION,
+    fields = {
+        "version": RESOLUTION_VERSION if model.evidence_hash else "resolution-v0.1",
         "resolution_id": model.resolution_id,
         "receipt_id": model.receipt_id,
         "wallet_id": model.wallet_id,
@@ -60,6 +69,24 @@ def _signed_fields(model: ReceiptResolutionModel) -> dict[str, Any]:
         "outcome": model.outcome,
         "created_at": model.created_at,
     }
+
+    if model.evidence_hash is not None:
+        fields["evidence_hash"] = model.evidence_hash
+    return fields
+
+
+def canonical_evidence(evidence: dict[str, Any]) -> tuple[str, str]:
+    try:
+        encoded = canonical_json(evidence)
+        if (
+            not isinstance(evidence, dict)
+            or not evidence
+            or len(encoded.encode("utf-8")) > MAX_EVIDENCE_BYTES
+        ):
+            raise ValueError("evidence size")
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise ReceiptResolutionError("resolution_evidence_invalid") from exc
+    return encoded, sha256_hex(encoded.encode("utf-8"))
 
 
 def resolution_signing_input(
@@ -94,6 +121,15 @@ async def _assert_valid_resolution(
     *,
     expected_outcome: str | None = None,
 ) -> None:
+    if model.evidence_hash is not None:
+        try:
+            encoded, digest = canonical_evidence(json.loads(model.evidence or "null"))
+        except (ValueError, TypeError) as exc:
+            raise ReceiptResolutionError("resolution_integrity_invalid") from exc
+        if encoded != model.evidence or digest != model.evidence_hash:
+            raise ReceiptResolutionError("resolution_integrity_invalid")
+    elif model.evidence is not None:
+        raise ReceiptResolutionError("resolution_integrity_invalid")
     receipt, receipt_input = await _receipt_input(session, model.receipt_id)
     if expected_outcome is not None and model.outcome != expected_outcome:
         raise ReceiptResolutionError("resolution_outcome_conflict")
@@ -312,6 +348,13 @@ async def resolve_and_settle(
         if existing.outcome != outcome:
             raise ReceiptResolutionError("resolution_outcome_conflict")
         if outcome == "confirmed_not_delivered":
+            if is_operator_resolution(existing):
+                async with get_session_factory()() as session:
+                    receipt = await session.get(ReceiptModel, receipt_id)
+                    if receipt is None:
+                        raise ReceiptResolutionError("receipt_not_found")
+                    if not operator_refund_intent(existing, receipt):
+                        raise ReceiptResolutionError("resolution_refund_conflict")
             try:
                 # Durable not-delivered already exists: allow clearing a
                 # stranded stamp so incomplete refund recovery can finish.
@@ -345,6 +388,41 @@ async def resolve_and_settle(
     return resolution
 
 
+async def _settlement_attempt_id(
+    session: AsyncSession, receipt: ReceiptModel
+) -> str | None:
+    """Find the dispatch attempt, including historical operator-resolved receipts."""
+    if receipt.dispatch_attempt_id is not None:
+        return receipt.dispatch_attempt_id
+    if receipt.idempotency_record_id is None:
+        return None
+    resolution = (
+        await session.execute(
+            select(ReceiptResolutionModel).where(
+                col(ReceiptResolutionModel.receipt_id) == receipt.receipt_id
+            )
+        )
+    ).scalar_one_or_none()
+    if resolution is None or not is_operator_resolution(resolution):
+        return None
+    attempt = (
+        await session.execute(
+            select(McpDispatchAttemptModel).where(
+                col(McpDispatchAttemptModel.idempotency_record_id)
+                == receipt.idempotency_record_id
+            )
+        )
+    ).scalar_one_or_none()
+    if attempt is None:
+        return None
+    if (
+        attempt.wallet_id != receipt.wallet_id
+        or attempt.ledger_entry_id != receipt.ledger_entry_id
+    ):
+        raise ReceiptResolutionError("resolution_dispatch_linkage_invalid")
+    return attempt.attempt_id
+
+
 async def _assert_not_delivered_settlement_supported(
     receipt_id: str,
     *,
@@ -370,10 +448,9 @@ async def _assert_not_delivered_settlement_supported(
             raise ReceiptResolutionError("receipt_not_found")
         if receipt.outcome != "delivery_uncertain":
             raise ReceiptResolutionError("receipt_not_delivery_uncertain")
-        if receipt.dispatch_attempt_id is not None:
-            attempt = await session.get(
-                McpDispatchAttemptModel, receipt.dispatch_attempt_id
-            )
+        linked_attempt_id = await _settlement_attempt_id(session, receipt)
+        if linked_attempt_id is not None:
+            attempt = await session.get(McpDispatchAttemptModel, linked_attempt_id)
             # Refuse while the pre-call_tool fence stamp is set unless the
             # operator abandons a parked send. Do not clear here: clearing
             # before append_resolution would unlock refunds if signing fails.
@@ -393,11 +470,12 @@ async def _clear_parked_wire_send_stamp_for_receipt(receipt_id: str) -> None:
     async with factory() as session:
         async with session.begin():
             receipt = await session.get(ReceiptModel, receipt_id)
-            if receipt is None or receipt.dispatch_attempt_id is None:
+            if receipt is None:
                 return
-            attempt = await session.get(
-                McpDispatchAttemptModel, receipt.dispatch_attempt_id
-            )
+            linked_attempt_id = await _settlement_attempt_id(session, receipt)
+            if linked_attempt_id is None:
+                return
+            attempt = await session.get(McpDispatchAttemptModel, linked_attempt_id)
             if (
                 attempt is None
                 or attempt.state != "delivery_uncertain"
@@ -417,11 +495,31 @@ async def _settle_not_delivered(receipt_id: str) -> None:
             raise ReceiptResolutionError("receipt_not_found")
         if receipt.outcome != "delivery_uncertain":
             raise ReceiptResolutionError("receipt_not_delivery_uncertain")
-        attempt = None
-        if receipt.dispatch_attempt_id is not None:
-            attempt = await session.get(
-                McpDispatchAttemptModel, receipt.dispatch_attempt_id
+        resolution = (
+            await session.execute(
+                select(ReceiptResolutionModel).where(
+                    col(ReceiptResolutionModel.receipt_id) == receipt_id
+                )
             )
+        ).scalar_one_or_none()
+        if resolution is not None and is_operator_resolution(resolution):
+            await _assert_valid_resolution(session, resolution)
+            if not settlement_allowed(resolution, receipt):
+                raise ReceiptResolutionError("resolution_refund_conflict")
+        attempt = None
+        linked_attempt_id = await _settlement_attempt_id(session, receipt)
+        if linked_attempt_id is not None:
+            attempt = await session.get(McpDispatchAttemptModel, linked_attempt_id)
+        if (
+            resolution is not None
+            and is_operator_resolution(resolution)
+            and attempt is not None
+            and (
+                attempt.wallet_id != receipt.wallet_id
+                or attempt.ledger_entry_id != receipt.ledger_entry_id
+            )
+        ):
+            raise ReceiptResolutionError("resolution_dispatch_linkage_invalid")
         debit = None
         if attempt is not None and attempt.ledger_entry_id is not None:
             debit = await session.get(LedgerEntryModel, attempt.ledger_entry_id)
@@ -475,8 +573,17 @@ async def _settle_not_delivered(receipt_id: str) -> None:
     )
 
 
-async def append_resolution(receipt_id: str, outcome: str) -> ReceiptResolutionModel:
-    """Sign and append one final outcome; exact webhook replays return its row."""
+async def append_resolution(
+    receipt_id: str, outcome: str, evidence: dict[str, Any] | None = None
+) -> ReceiptResolutionModel:
+    """Append immutable evidence; replay only an identical outcome and digest.
+
+    Evidence-free calls retain the historical v0.1 format for compatibility.
+    The operator boundary always supplies evidence.
+    """
+    encoded, digest = (
+        canonical_evidence(evidence) if evidence is not None else (None, None)
+    )
     if outcome not in RESOLUTION_OUTCOMES:
         raise ReceiptResolutionError("resolution_outcome_invalid")
 
@@ -484,6 +591,8 @@ async def append_resolution(receipt_id: str, outcome: str) -> ReceiptResolutionM
     if existing is not None:
         if existing.outcome != outcome:
             raise ReceiptResolutionError("resolution_outcome_conflict")
+        if existing.evidence_hash != digest:
+            raise ReceiptResolutionError("resolution_evidence_conflict")
         return existing
 
     # Refuse invalid source receipts before provisioning a new signing key.
@@ -513,6 +622,8 @@ async def append_resolution(receipt_id: str, outcome: str) -> ReceiptResolutionM
                     await _assert_valid_resolution(
                         session, existing, expected_outcome=outcome
                     )
+                    if existing.evidence_hash != digest:
+                        raise ReceiptResolutionError("resolution_evidence_conflict")
                     return existing
 
                 await signing_keys.validate_prepared_signing_key(
@@ -530,6 +641,8 @@ async def append_resolution(receipt_id: str, outcome: str) -> ReceiptResolutionM
                     prev_hash=prev_hash,
                     receipt_hash=sha256_hex(receipt_input.encode("utf-8")),
                     outcome=outcome,
+                    evidence=encoded,
+                    evidence_hash=digest,
                     created_at=utc_now(),
                     payload_hash="",
                     resolution_hash="",
@@ -600,3 +713,41 @@ async def append_resolution(receipt_id: str, outcome: str) -> ReceiptResolutionM
         finally:
             await session.close()
     raise AssertionError("resolution_retry_budget_invalid")
+
+
+async def operator_refund_authorized(session: AsyncSession, attempt_id: str) -> bool:
+    """Validate signed refund intent before releasing a reservation/checkpoint."""
+    attempt = await session.get(McpDispatchAttemptModel, attempt_id)
+    if attempt is None:
+        return False
+    receipt, resolution = await settlement_resolution(session, attempt)
+    if receipt is None or resolution is None:
+        return False
+    await _assert_valid_resolution(session, resolution)
+    return (
+        resolution.outcome == "confirmed_not_delivered"
+        and is_operator_resolution(resolution)
+        and operator_refund_intent(resolution, receipt)
+        and receipt.wallet_id == attempt.wallet_id
+        and receipt.ledger_entry_id == attempt.ledger_entry_id
+    )
+
+
+async def dispatch_settlement_authorized(
+    session: AsyncSession, attempt: McpDispatchAttemptModel
+) -> bool:
+    """Check either a v0.1 settlement or an operator's signed refund decision."""
+    receipt, resolution = await settlement_resolution(session, attempt)
+    if receipt is None or resolution is None:
+        return False
+    if not is_operator_resolution(resolution):
+        return resolution.outcome == "confirmed_not_delivered"
+    if not await operator_refund_authorized(session, attempt.attempt_id):
+        return False
+    refund = await session.get(LedgerEntryModel, f"refund-{attempt.ledger_entry_id}")
+    return (
+        refund is not None
+        and refund.wallet_id == attempt.wallet_id
+        and refund.action == "refund"
+        and refund.correlation_id == attempt.ledger_entry_id
+    )

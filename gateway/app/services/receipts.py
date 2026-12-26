@@ -1005,6 +1005,7 @@ class ReceiptService:
                 prev_receipt_digest=effective_prev_receipt_digest,
                 upstream_honors_idempotency_key=effective_upstream_honors,
                 upstream_status_check_supported=effective_upstream_status,
+                langfuse_trace_id=current_invoke_trace_id(),
                 constraints_evaluated_json=json.dumps(constraints_evaluated)
                 if constraints_evaluated
                 else None,

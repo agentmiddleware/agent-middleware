@@ -31,15 +31,21 @@ def unique_fields(items):
 
 
 def read_report(path):
+    # Resolve directory aliases, leaving the file itself subject to O_NOFOLLOW.
+    path = Path(path)
+    parent = Path(os.path.realpath(path.parent, strict=True))
+    if any(os.path.lexists(root / ".git") for root in (parent, *parent.parents)):
+        raise Blocked("store the drill report outside Git")
     flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
-    with os.fdopen(os.open(path, flags), "rb") as file:
+    with os.fdopen(os.open(parent / path.name, flags), "rb") as file:
         info = os.fstat(file.fileno())
         if (
             not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
             or info.st_uid != os.getuid()
             or stat.S_IMODE(info.st_mode) not in (0o400, 0o600)
         ):
-            raise Blocked("require a private, owner-only regular file")
+            raise Blocked("require a private, owner-only regular file with one link")
         data = file.read(MAX_BYTES + 1)
     if len(data) > MAX_BYTES:
         raise Blocked("evidence file too large")

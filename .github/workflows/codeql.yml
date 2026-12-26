@@ -1,6 +1,16 @@
-# CodeQL code scanning. Code scanning on PRIVATE repos needs GitHub Advanced Security, which a
-# free personal account doesn't have, so analysis is skipped while the repo is private and starts
-# automatically once it is public (no edit needed).
+# CodeQL advanced configuration (this file).
+#
+# Status (as of 2026-10-20): the workflow is disabled_manually in the repo Actions
+# settings. On that day GitHub default CodeQL setup was enabled
+# (dynamic/github-code-scanning/codeql). Analyze jobs then failed with:
+# "CodeQL analyses from advanced configurations cannot be processed when the
+# default setup is enabled". Re-enable this workflow only after turning off
+# default setup (or migrating fully to advanced config). Until then, default
+# setup owns code scanning; do not treat a quiet Actions history for this file
+# as a YAML syntax bug.
+#
+# The detect job still skips on private repositories (!github.event.repository.private)
+# because private code scanning needs GitHub Advanced Security.
 name: CodeQL
 
 on:

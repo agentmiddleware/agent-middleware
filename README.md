@@ -1,12 +1,27 @@
-# Agent Middleware
+# AMW (agentmiddleware.dev)
 
 [![SPONSORED BY E2B FOR STARTUPS](https://img.shields.io/badge/SPONSORED%20BY-E2B%20FOR%20STARTUPS-ff3001?style=for-the-badge&labelColor=black)](https://e2b.dev/startups)
 
-Agent Middleware requires a signed permit for risky agent tool calls. For each accepted request key, the gateway dispatches a configured upstream call at most once and debits at most once. Anyone can check a finalized receipt offline.
+**AMW is a gateway that sits in front of an MCP tool.** It is not the middleware feature in LangChain or Microsoft Agent Framework.
 
-**Status:** Preview, solo maintainer. We are looking for design
-partners with one real consequential tool. Install the gateway from source.
-The [Python SDK](sdk/python/README.md) is available on [PyPI](https://pypi.org/project/amw-sdk/) as `amw-sdk`.
+Also called Agent Middleware and Agent Middleware API.
+
+AMW requires a signed permit for risky agent tool calls. For each accepted request key, the gateway dispatches a configured upstream call at most once and debits at most once. Anyone can check a finalized receipt offline.
+
+- **Permit:** a signed grant that limits an agent to specified tools, a budget, and an expiry.
+- **Request key:** the Idempotency-Key header that identifies a request for retry handling. The caller picks it and keeps it across retries.
+- **Retry:** after finalization, retrying with the same key and payload returns the original receipt without another gateway dispatch. A new key is a new request.
+- **Receipt:** a signed record of a call's outcome and hashes of its request and response, verifiable offline.
+
+**Good fit:** one internal MCP tool where a duplicate call costs real money, or where someone outside engineering needs to check what ran.
+**Not a fit:** governance across every tool and framework at once; tools that are cheap and already idempotent; certified compliance reporting.
+
+**Limits:** AMW is not exactly once. The upstream tool must honor the forwarded key. A delivery_uncertain outcome needs reconciliation.
+
+**Status:** Preview, solo maintainer. We are looking for design partners with one real consequential tool.
+Site and docs: https://www.agentmiddleware.dev · Python SDK: https://pypi.org/project/amw-sdk/
+
+Install the gateway from source. The [Python SDK](sdk/python/README.md) is available on [PyPI](https://pypi.org/project/amw-sdk/) as `amw-sdk`.
 
 ## Try it in 3 minutes
 
@@ -82,7 +97,7 @@ repository is outside this checkout; partner evaluation guidance is here.
 
 ## Failure lab on E2B
 
-AMW Preview can run the fourteen `failure_lab` scenarios (timeouts, same-key
+AMW Preview can run the sixteen `failure_lab` scenarios (timeouts, same-key
 retries, crashes mid-dispatch, and related cases) each in its own E2B sandbox.
 See [scripts/e2b/README.md](scripts/e2b/README.md).
 

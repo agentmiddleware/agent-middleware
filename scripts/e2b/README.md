@@ -97,7 +97,7 @@ Run `python3 -B -m unittest discover -s scripts/e2b` for the offline launcher te
 
 ## Failure lab runner
 
-Runs the fourteen AMW Preview `failure_lab` scenarios (T01 through T14), each
+Runs the sixteen AMW Preview `failure_lab` scenarios (T01 through T16), each
 in its own [E2B](https://e2b.dev) cloud sandbox, in parallel.
 
 The scenarios live in this repository under `gateway/failure_lab/scenarios/`.
@@ -145,19 +145,24 @@ List mode needs no sandbox credentials. Payloads read regular files and director
 
 `VERDICT` shows whether the scenario's claim held. `MATCHED EXPECTATION`
 compares that observation with the documented behavior. `RUNNER` can show
-`PASS` when the verdict is `FAIL`. Two scenarios deliberately check claims
-that go beyond the gateway's guarantees.
+`PASS` when the verdict is `FAIL`. T04 deliberately checks a claim that goes
+beyond the gateway's guarantees, and T06 did until the duplicate guard became
+the default.
 
 - **T04, crash before dispatch.** If the gateway crashes just after recording
   the key, nothing has been reserved, charged or sent. Recovery can release the
   key so a retry reaches the tool for the first time. That contradicts the
   scenario's claim that a retry with the same key never reaches the tool.
-- **T06, agent restart with a new key.** The gateway treats a fresh key as a
-  new operation and can charge twice, even if the downstream tool deduplicates
-  the effect. Keep the original key when retrying the same business operation.
+  It normally shows `FAIL`, `yes`, `PASS`.
+- **T06, agent restart with a new key.** With the duplicate guard on (the
+  default), the gateway refuses a fresh key for the same permit, tool and
+  arguments, so T06 normally shows `PASS`, `yes`, `PASS`. Under a new permit,
+  with changed arguments, or with the guard set to `log` or `off`, the gateway
+  treats a fresh key as a new operation and can charge twice. Keep the original
+  key when retrying the same business operation.
 
-Both cases normally show `FAIL`, `yes`, `PASS`. An unexpected result, a
-missing report or a failed command fails the runner and makes it exit nonzero.
+An unexpected result, a missing report or a failed command fails the runner
+and makes it exit nonzero.
 When a scenario process exits nonzero with empty stdout (common after exit
 137 / SIGKILL), the summary reports that exit status, with an out-of-memory
 hint for 137, instead of only "no scenario report". On exit 137 the E2B path
@@ -217,7 +222,7 @@ does not spend sandbox credits.
 E2B bills per second of running sandbox time. On the default base template
 (2 vCPU, 0.5 GiB RAM) that is about `$0.00003025` per second.
 
-A full run of fourteen scenarios with a concurrency cap of 10 creates fourteen
+A full run of sixteen scenarios with a concurrency cap of 10 creates sixteen
 sandboxes. Most of the bill is install and boot, not the scenario itself. A
 realistic full run is often on the order of `$0.10` to `$0.50` of usage,
 depending on how long `uv` install takes in each sandbox. The runner prints a

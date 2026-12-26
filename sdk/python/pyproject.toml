@@ -5,17 +5,21 @@ build-backend = "hatchling.build"
 [project]
 name = "amw-sdk"
 version = "0.6.1"
-description = "Python SDK for governed MCP permits, idempotent agent-tool calls, receipts, and audit evidence"
+description = "Python SDK for AMW (Agent Middleware): permits, request keys for safe retries, and receipts you can verify offline, for MCP tool calls"
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.10"
 keywords = [
+    "amw",
+    "agent-middleware",
     "mcp",
+    "mcp-gateway",
     "model-context-protocol",
     "agent-authorization",
     "delegated-authorization",
     "permits",
     "idempotency",
+    "retry-safe",
     "replay-protection",
     "signed-receipts",
     "audit",
@@ -64,11 +68,12 @@ amw = "amw.cli:main"
 b2a-verify-receipt = "b2a_sdk.verify_cli:main"
 
 [project.urls]
-Homepage = "https://github.com/agentmiddleware/agent-middleware"
-Documentation = "https://github.com/agentmiddleware/agent-middleware"
+Homepage = "https://www.agentmiddleware.dev/"
+Documentation = "https://www.agentmiddleware.dev/docs/python-sdk/"
 Repository = "https://github.com/agentmiddleware/agent-middleware"
 Issues = "https://github.com/agentmiddleware/agent-middleware/issues"
 Changelog = "https://github.com/agentmiddleware/agent-middleware/blob/main/sdk/python/CHANGELOG.md"
+"Verify a receipt offline" = "https://www.agentmiddleware.dev/proof/"
 
 [tool.ruff]
 line-length = 100

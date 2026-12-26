@@ -3,7 +3,12 @@
     {
       "title": "Start",
       "pages": [
-        {"title": "What is AMW", "slug": "what-is-amw"},
+        {"title": "What is AMW (Agent Middleware)?", "slug": "what-is-amw"},
+        {
+          "title": "What is Agent Middleware",
+          "href": "/what-is-agent-middleware/",
+          "description": "Disambiguation: AMW is the gateway product, not LangChain or Microsoft Agent Framework middleware."
+        },
         {"title": "Three minute quickstart", "slug": "three-minute-quickstart"},
         {"title": "Run locally", "slug": "run-locally"}
       ]
@@ -20,6 +25,31 @@
     {
       "title": "Guides",
       "pages": [
+        {
+          "title": "Idempotent agent tool calls",
+          "href": "/guides/idempotent-agent-tool-calls/",
+          "description": "Keep one request key across retries so AI agent tool calls do not run twice."
+        },
+        {
+          "title": "Prevent a double refund after timeout",
+          "href": "/guides/agent-refunded-twice-after-timeout/",
+          "description": "Stop timeout retries from issuing a second refund for the same customer action."
+        },
+        {
+          "title": "Spending cap and expiry for one tool",
+          "href": "/guides/ai-agent-spending-cap-and-expiry/",
+          "description": "Issue a permit that names one MCP tool, a credit budget, and an expiry the gateway enforces."
+        },
+        {
+          "title": "Prove an agent refund ran",
+          "href": "/guides/prove-ai-agent-refund-ran/",
+          "description": "Match a signed AMW receipt to the payment provider record, including offline verification."
+        },
+        {
+          "title": "Timeout and retry after a tool call",
+          "href": "/guides/ai-agent-tool-call-timeout-retry/",
+          "description": "Treat a timeout as unknown, retry only with the same key and payload, with LangGraph and CrewAI notes."
+        },
         {"title": "Put a refund tool behind AMW", "slug": "put-a-refund-tool-behind-amw"},
         {"title": "MCP client setup", "slug": "mcp-client-setup"},
         {"title": "LangChain", "slug": "langchain"},

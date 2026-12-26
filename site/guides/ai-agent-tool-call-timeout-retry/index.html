@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>AI agent tool call timed out: did it run, and should the agent retry? | AMW</title>
+    <meta
+      name="description"
+      content="Treat a timeout after the call was sent as unknown, not failed. Retry only with the same request key and the same payload. What AMW returns in each case, with LangGraph and CrewAI notes."
+    />
+    <meta name="robots" content="index, follow" />
+    <meta name="theme-color" content="#fcfcfa" />
+    <link rel="canonical" href="https://www.agentmiddleware.dev/guides/ai-agent-tool-call-timeout-retry/" />
+    <link rel="alternate" hreflang="en" href="https://www.agentmiddleware.dev/guides/ai-agent-tool-call-timeout-retry/" />
+    <link rel="alternate" hreflang="x-default" href="https://www.agentmiddleware.dev/guides/ai-agent-tool-call-timeout-retry/" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="alternate" type="application/json" title="Agent manifest" href="/.well-known/agent.json" />
+    <link rel="alternate" type="text/plain" title="Instructions for autonomous agents" href="/llms.txt" />
+    <link rel="alternate" type="text/plain" title="Extended briefing for autonomous agents" href="/llms-full.txt" />
+    <meta property="og:type" content="website" />
+    <meta property="og:locale" content="en_US" />
+    <meta property="og:site_name" content="AMW" />
+    <meta property="og:title" content="AI agent tool call timed out: did it run, and should the agent retry?" />
+    <meta
+      property="og:description"
+      content="Treat a timeout after the call was sent as unknown, not failed. Retry only with the same request key and the same payload. What AMW returns in each case, with LangGraph and CrewAI notes."
+    />
+    <meta property="og:url" content="https://www.agentmiddleware.dev/guides/ai-agent-tool-call-timeout-retry/" />
+    <meta property="og:image" content="https://www.agentmiddleware.dev/social-card.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="AI agent tool call timed out: did it run, and should the agent retry?" />
+    <meta
+      name="twitter:description"
+      content="Treat a timeout after the call was sent as unknown, not failed. Retry only with the same request key and the same payload."
+    />
+    <meta name="twitter:image" content="https://www.agentmiddleware.dev/social-card.png" />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "WebPage",
+            "@id": "https://www.agentmiddleware.dev/guides/ai-agent-tool-call-timeout-retry/#webpage",
+            "name": "An agent tool call timed out and I don't know if it went through. Should the agent retry?",
+            "url": "https://www.agentmiddleware.dev/guides/ai-agent-tool-call-timeout-retry/",
+            "description": "Treat a timeout after the call was sent as unknown, not failed. Retry only with the same request key and the same payload. What AMW returns in each case, with LangGraph and CrewAI notes.",
+            "inLanguage": "en",
+            "isPartOf": { "@id": "https://www.agentmiddleware.dev/#website" },
+            "about": { "@id": "https://www.agentmiddleware.dev/#software" },
+            "breadcrumb": { "@id": "https://www.agentmiddleware.dev/guides/ai-agent-tool-call-timeout-retry/#breadcrumb" }
+          },
+          {
+            "@type": "BreadcrumbList",
+            "@id": "https://www.agentmiddleware.dev/guides/ai-agent-tool-call-timeout-retry/#breadcrumb",
+            "itemListElement": [
+              { "@type": "ListItem", "position": 1, "name": "AMW", "item": "https://www.agentmiddleware.dev/" },
+              {
+                "@type": "ListItem",
+                "position": 2,
+                "name": "Timeout and retry",
+                "item": "https://www.agentmiddleware.dev/guides/ai-agent-tool-call-timeout-retry/"
+              }
+            ]
+          }
+        ]
+      }
+    </script>
+    @@FONT_PRELOADS@@
+    <link rel="stylesheet" href="/fonts.css?v=@@FONTS_CSS_VERSION@@" />
+    <link rel="stylesheet" href="/styles.css?v=@@STYLES_CSS_VERSION@@" />
+    <link rel="stylesheet" href="/article.css" />
+    <script src="/a11y-preload.js?v=gateway-19"></script>
+    @@POSTHOG_CONFIG@@
+    <script defer src="/analytics.js?v=posthog-2"></script>
+    <script defer src="/utm-capture.js?v=utm-2"></script>
+    <script defer src="/a11y.js?v=gateway-19"></script>
+  </head>
+  <body class="site-light">
+    <a class="skip-link" href="#main">Skip to content</a>
+    @@SITE_NAV@@
+
+    <main id="main" class="article-page">
+      <div class="ledger-masthead">
+        <p class="ledger-masthead-row">
+          <span>AMW</span>
+          <span class="ledger-masthead-center">Guide: timeout and retry</span>
+          <span>Preview</span>
+        </p>
+      </div>
+      <p class="section-kicker">Retries</p>
+      <h1>An agent tool call timed out and I don't know if it went through. Should the agent retry?</h1>
+      <p class="article-lead">
+        <strong>Only with the same request key and the same payload, and treat a timeout after the call was sent as "unknown", not "failed". A fresh key makes it a new request that can run again.</strong>
+      </p>
+      <p>
+        AMW (agentmiddleware.dev), also called Agent Middleware and Agent Middleware API, is a gateway in front of an MCP tool. It is not the middleware feature in LangChain or Microsoft Agent Framework. This is what it returns in each case.
+      </p>
+
+      <h2>What happens on each retry</h2>
+      <div class="matrix-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>Situation</th>
+              <th>What AMW does</th>
+              <th>What the agent should do</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>First call finished; retry with the same key and payload</td>
+              <td>"returns the original receipt instead of dispatching again"</td>
+              <td>Use the returned receipt.</td>
+            </tr>
+            <tr>
+              <td>First call still running</td>
+              <td>Returns <code>idempotency_in_progress</code> (JSON-RPC -32005)</td>
+              <td>Wait, then retry later with the same key.</td>
+            </tr>
+            <tr>
+              <td>Timeout after the call was dispatched</td>
+              <td>A charged <code>delivery_uncertain</code> receipt. "delivery_uncertain is charged and never redispatched." REST returns HTTP 504.</td>
+              <td>Stop. Reconcile with the upstream tool before anyone decides whether it happened. "Do not infer that an upstream action failed from a timeout."</td>
+            </tr>
+            <tr>
+              <td>Same key, different arguments</td>
+              <td><code>idempotency_key_reused</code>. "Treat idempotency_key_reused as a terminal conflict."</td>
+              <td>Stop and fix the caller.</td>
+            </tr>
+            <tr>
+              <td>New key</td>
+              <td>"A fresh key starts a new request and could cause a second charge."</td>
+              <td>Don't do this to get past a timeout.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2>Why LangGraph and CrewAI agents hit this</h2>
+      <ul>
+        <li>
+          <strong>LangGraph.</strong> After an interrupt, "the runtime restarts the entire node from the beginning ... This means any code that ran before the interrupt will execute again." (<a href="https://docs.langchain.com/oss/python/langgraph/interrupts" target="_blank" rel="noopener noreferrer">LangGraph docs</a>). A payment or email call placed before the interrupt will be sent again unless the key is the same.
+        </li>
+        <li>
+          <strong>Any framework that re-asks the model.</strong> If the model regenerates the tool call, its arguments can change and so can a key derived from them. Mint the key when the action is planned, store it with the task state, and fill amounts and recipients from the stored task rather than from the model's new output. AMW refuses the changed payload under the same key.
+        </li>
+      </ul>
+
+      <h2>Using AMW with LangChain or CrewAI</h2>
+      <p>
+        From the AMW docs: both wrappers take a caller-supplied call key and permit key. "Keep each key and the arguments unchanged for a retry." The LangChain wrapper "keeps its Permit request snapshot in process memory, so this example does not establish crash recovery across a process restart." The CrewAI wrapper "is not published to PyPI" and is installed from the repository. Both wrappers' docs use the local quickstart tool <code>partner.notes.write</code>.
+      </p>
+
+      <h2>Where AMW stops</h2>
+      <ul>
+        <li>"AMW is not exactly once." The upstream must honor the forwarded key.</li>
+        <li>A gateway dispatch record does not prove the upstream tool executed.</li>
+        <li>A crash can leave a charge that needs manual review before a receipt exists.</li>
+        <li>Preview, one tool per pilot.</li>
+      </ul>
+
+      <p class="article-meta">
+        Related:
+        <a href="/docs/calls-and-request-keys/">Calls and request keys</a>,
+        <a href="/docs/errors/">Errors</a>,
+        <a href="/docs/langchain/">LangChain</a>,
+        <a href="/docs/crewai/">CrewAI</a>,
+        <a href="/guides/idempotent-agent-tool-calls/">Idempotent agent tool calls</a>,
+        <a href="/guides/agent-refunded-twice-after-timeout/">Preventing a double refund after a timeout</a>.
+      </p>
+    </main>
+
+    @@SITE_FOOTER@@
+  </body>
+</html>

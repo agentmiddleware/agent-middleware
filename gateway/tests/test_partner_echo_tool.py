@@ -13,6 +13,7 @@ from app.services.partner_echo_tool import (
     sync_partner_echo_tool_registration,
 )
 from app.services.service_registry import get_service_registry
+from app.services.upstream_mcp import UpstreamMcpConfigurationError
 
 
 @pytest.fixture
@@ -71,4 +72,28 @@ def test_partner_echo_removed_when_flag_flips_off(echo_flag):
     echo_flag(True)
     assert get_service_registry().get_local(PARTNER_ECHO_TOOL_ID) is not None
     echo_flag(False)
+    assert get_service_registry().get_local(PARTNER_ECHO_TOOL_ID) is None
+
+
+def test_partner_echo_yields_to_dedicated_demo_echo(echo_flag, monkeypatch):
+    echo_flag(False)
+    settings = get_settings()
+    monkeypatch.setattr(settings, "ENABLE_PARTNER_ECHO_TOOL", True)
+    monkeypatch.setattr(settings, "MCP_DEMO_ECHO_ENABLED", True)
+    sync_partner_echo_tool_registration()
+    assert get_service_registry().get_local(PARTNER_ECHO_TOOL_ID) is None
+
+
+def test_partner_echo_single_tool_conflict_names_both_settings(echo_flag, monkeypatch):
+    echo_flag(False)
+    settings = get_settings()
+    monkeypatch.setattr(settings, "ENABLE_PARTNER_ECHO_TOOL", True)
+    monkeypatch.setattr(settings, "MCP_DEMO_ECHO_ENABLED", False)
+    monkeypatch.setattr(settings, "MCP_UPSTREAM_MULTI_TOOL_ENABLED", False)
+    monkeypatch.setattr(settings, "MCP_UPSTREAM_PUBLIC_TOOL_ID", PARTNER_ECHO_TOOL_ID)
+    with pytest.raises(UpstreamMcpConfigurationError) as exc_info:
+        sync_partner_echo_tool_registration()
+    assert "ENABLE_PARTNER_ECHO_TOOL" in exc_info.value.detail
+    assert "MCP_UPSTREAM_PUBLIC_TOOL_ID" in exc_info.value.detail
+    assert "MCP_UPSTREAM_MULTI_TOOL_ENABLED" in exc_info.value.detail
     assert get_service_registry().get_local(PARTNER_ECHO_TOOL_ID) is None

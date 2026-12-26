@@ -102,6 +102,31 @@ def register_partner_echo_tool() -> None:
         logger.info("Registered partner echo MCP tool: %s", PARTNER_ECHO_TOOL_ID)
 
 
+def is_partner_echo_local_registration(
+    record: dict[str, Any] | None, func: Any
+) -> bool:
+    """Whether ``record`` is this module's opt-in local registration.
+
+    The dedicated upstream demo and arbitrary local executors can occupy
+    the same public ID, so readiness must tell this specific registration
+    apart: the callable this module registers, or its exact advertised
+    shape (permit-required ``Partner Echo``).
+    """
+    if record is None:
+        return False
+    return bool(
+        record.get("service_id") == PARTNER_ECHO_TOOL_ID
+        and record.get("execution_backend") == "local"
+        and (
+            func is _echo
+            or (
+                record.get("name") == PARTNER_ECHO_TOOL_NAME
+                and record.get("require_permit") is True
+            )
+        )
+    )
+
+
 def unregister_partner_echo_tool() -> None:
     """Remove the partner echo tool from the local registry."""
     global _registered
@@ -123,6 +148,39 @@ def sync_partner_echo_tool_registration() -> None:
     settings = get_settings()
 
     if settings.ENABLE_PARTNER_ECHO_TOOL:
+        # Dedicated demo echo takes precedence: when MCP_DEMO_ECHO_ENABLED
+        # is on, the upstream registration in register_configured_upstream_mcp
+        # must own partner.echo, so the local tool must not occupy it first.
+        if settings.MCP_DEMO_ECHO_ENABLED:
+            if _registered:
+                unregister_partner_echo_tool()
+            logger.info(
+                "Skipping partner echo local registration: "
+                "MCP_DEMO_ECHO_ENABLED dedicated demo echo takes precedence "
+                "over ENABLE_PARTNER_ECHO_TOOL for %s",
+                PARTNER_ECHO_TOOL_ID,
+            )
+            return
+        # Single-tool upstream would register partner.echo itself. Detect
+        # that before the local registration can shadow it, with a message
+        # naming the conflicting settings (the upstream conflict guard in
+        # register_configured_upstream_mcp stays as the backstop).
+        if (
+            not settings.MCP_UPSTREAM_MULTI_TOOL_ENABLED
+            and settings.MCP_UPSTREAM_PUBLIC_TOOL_ID == PARTNER_ECHO_TOOL_ID
+        ):
+            from .upstream_mcp import UpstreamMcpConfigurationError
+
+            raise UpstreamMcpConfigurationError(
+                "ENABLE_PARTNER_ECHO_TOOL conflicts with "
+                "MCP_UPSTREAM_PUBLIC_TOOL_ID=partner.echo when "
+                "MCP_UPSTREAM_MULTI_TOOL_ENABLED=false: the single-tool "
+                "upstream would register partner.echo itself, so the local "
+                "ENABLE_PARTNER_ECHO_TOOL registration must not occupy it "
+                "first. Disable ENABLE_PARTNER_ECHO_TOOL or change "
+                "MCP_UPSTREAM_PUBLIC_TOOL_ID (or set "
+                "MCP_UPSTREAM_MULTI_TOOL_ENABLED=true with a prefix)"
+            )
         register_partner_echo_tool()
     elif _registered:
         unregister_partner_echo_tool()

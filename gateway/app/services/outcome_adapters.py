@@ -22,6 +22,19 @@ from app.services.signing_keys import sha256_hex
 
 CALENDAR_CONTRACT = "nalvis:calendar-create@1"
 CALENDAR_SOURCE = "google-calendar:events.get"
+# Source labels an external evidence submitter may claim for the Calendar
+# contract. The contract's observation procedure is events.list (private
+# property filter) followed by events.get for a found event, so a signed
+# artifact names the operations it actually performed: both, or the list
+# query alone for an attempt that found nothing. CALENDAR_SOURCE stays the
+# canonical label the gateway's own read-back adapter emits.
+CALENDAR_SUBMITTER_SOURCES = frozenset(
+    {
+        CALENDAR_SOURCE,
+        "google-calendar:events.list",
+        "google-calendar:events.list+events.get",
+    }
+)
 CALENDAR_ASSERTIONS = (
     "correlated-event-exists",
     "start-equals-intended",
@@ -31,8 +44,17 @@ CALENDAR_ASSERTIONS = (
     "summary-equals-intended",
     "exactly-one-non-cancelled-correlated-event",
 )
+# The original assertion set for the Calendar contract: the seven above
+# without summary-equals-intended. The agreed amw-evidence-v0.1 test package
+# and the artifacts signed against it carry this six-assertion set, and the
+# contract accepts it for the repeat run. summary-equals-intended joins in
+# the next contract revision, which will retire this set.
+CALENDAR_ASSERTIONS_ORIGINAL = tuple(
+    name for name in CALENDAR_ASSERTIONS if name != "summary-equals-intended"
+)
 STRIPE_CONTRACT = "stripe:test-refund@1"
 STRIPE_SOURCE = "stripe:refunds.list"
+STRIPE_SUBMITTER_SOURCES = frozenset({STRIPE_SOURCE})
 STRIPE_ASSERTIONS = (
     "correlated-refund-succeeded",
     "amount-equals-intended",
@@ -158,11 +180,21 @@ def verify_assertions(
     observed_effect_digest: str | None,
 ) -> bool:
     """Check the complete assertion set and require positive proof for mismatch."""
-    names = {
-        CALENDAR_CONTRACT: CALENDAR_ASSERTIONS,
-        STRIPE_CONTRACT: STRIPE_ASSERTIONS,
+    accepted = {
+        CALENDAR_CONTRACT: (CALENDAR_ASSERTIONS, CALENDAR_ASSERTIONS_ORIGINAL),
+        STRIPE_CONTRACT: (STRIPE_ASSERTIONS,),
     }.get(contract)
-    if not names or len(assertion_results) != len(names):
+    if not accepted:
+        return False
+    names = next(
+        (
+            candidate
+            for candidate in accepted
+            if len(assertion_results) == len(candidate)
+        ),
+        None,
+    )
+    if names is None:
         return False
     by_id = {}
     for entry in assertion_results:

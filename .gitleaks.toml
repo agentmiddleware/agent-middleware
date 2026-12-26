@@ -41,6 +41,58 @@ paths = [
   '''(?:^|/)(?:gateway/tests/|spec/test-vectors/|sdk/python/tests/|sdk/typescript/test/|integrations/[^/]+/tests/)''',
 ]
 
+# Forwarded-key vectors keep the file constraint and match only exact
+# fixture values. PR gitleaks scans every commit the branch adds, so the
+# list includes values that appeared in earlier commits of this PR as well
+# as the current published set. An unrelated generic-api-key assignment
+# under this path is still reported.
+[[allowlists]]
+description = "Exact forwarded-key vector fixture values (generic-api-key only)"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = [
+  '''(?:^|/)spec/forwarded-key-v1/vectors\.json$''',
+]
+regexTarget = "match"
+regexes = [
+  '''fwd1-0d45b3d6ed6ffb09c87c28cd79d2c41ec79f06db9fb898f7de78018889ed915c''',
+  '''fwd1-200ce9f6758234163c11e3104b66092e5cb8f60d8a43927e5480118933c82dae''',
+  '''fwd1-2e95f2a8e66ece92fcf447868a8e654bf6a42bfdf34ce783462f3780f2a0995b''',
+  '''fwd1-44e7f2604ecabd3e7e6f90d9856aabbbad414f06ffa26efdb3ea293d2cac2153''',
+  '''fwd1-47d6c7cd9facbee25c898db088c5c01e2e88fd9b7ce099ac94cd57fc6dff1a12''',
+  '''fwd1-61a6b67f9eb14554f95414c129ebcd776294e0063edb1159d549205a96f11bc3''',
+  '''fwd1-702fbc9c820e9f0402f1a86e2913fca1234c2cd20ef1c3f53ce74a49fa3e3eb7''',
+  '''fwd1-71ee109fb59f4f33005960e63f961749b8fef5ea2ec7e0e640fe9d09f81713f2''',
+  '''fwd1-778e670fe735e3ec50e62befa6a57c032c97555f10797a75ea15f193ba0ecd29''',
+  '''fwd1-7e26c53b3fed7aa1f669a1fc20a469f96cf29d9413f8a4d01d4d087482e0e294''',
+  '''fwd1-87ce59ad78c268fea898f3b7d5770dc133845250f4a1645a3bff58589d26177e''',
+  '''fwd1-b01a5c7af6c164f8a1413e0f6b4dec3d658423ad6ad299f2c37b4d68b7abc7f6''',
+  '''fwd1-b02866f668a7b9b4753226df27a3035c0257ffbd02bf759b87224c1fa9f7dbe9''',
+  '''fwd1-de17a815ba3fbb6f0bbc97c3dde753ad32cc60177f657aa1484e4c025d4bdd03''',
+  '''fwd1-ebf6e108139651f38cfa0bdaa731bbd91f205efadedbc7c292b7536f1e34f703''',
+  '''fwd1-f1d8e623e498666369ffbee673a6fa1b99fb9e84226fde1a3f69e56b5717c355''',
+  '''fwd1-f77bb847d9d7b2394041e3a6bb6a63b61d24ab5a508ef7193d014318e2846f5b''',
+  '''fwd1-fcd0164eba9e4b9d17da4e20a04f4c49cfa3e534f624a3f47750a3593404096d''',
+  '''09f0d2e21115658966e97227f242a8688469f00267748dd682c72fea195bd1a1''',
+  '''3193c41a900a79504c4a7a705af54d14419addf3eabe5304a9c09bf8e692e07f''',
+  '''485102993ccb35d34a585a6cd18fddc0e7f493dc760b881502bbebba7da381b9''',
+  '''585696fcd941b7e7caa3919b0640384f9a3eb2bb99258fd416c8230aea3d1411''',
+  '''5d543aa936ee1dff964a3cde3b80e745cb4b4cdb557e98437bcf12235d3e4fe9''',
+  '''5ea9119ec58edf26d9a91ca8923829b96ae8892079111ad7d9f3d41a4b24bf72''',
+  '''6f145aac79c89c71a183e8a85f92d40758403b937ee5b133a355e6a58952f62e''',
+  '''716c65e45b1c416653969fa49738f8be811424f67e5be3b9b940aec2652a8572''',
+  '''8c0f167bc9df4ed1f34e258d02359bbdb3e6f0e04b7d45c3b79d058d2daa982a''',
+  '''90e800728ed7bfa38928d6782952d0417a91e5e067d8c0181ce83107b679d05c''',
+  '''9ca2df769925d7cd4ac9cb9d9fe054acf401e697d7811d410bb06196519c54e0''',
+  '''a11d69301485381ee5f3fed1daf7855b9ab2656af92a303c1f00ff5a1b668218''',
+  '''ac66b971bc490e0b986823a986c04afe5043601731b53db6ff52dabace1b3421''',
+  '''ac6fa59e71f70146f498cc906ed3f42eec7bc382cd940ea4e7f9691fa71e71a0''',
+  '''b3e565659c1de41586c3e42f1a3b1b387056e9c40aab0b7a90b6302fa924a01e''',
+  '''cf4f92a43a4fb34ab3f93641adec1b98f7aff9c47b68b073bdc960c336b4ea10''',
+  '''deab0fd7fddd8cefe40ee996a8a4ac5d6d310e7d5ea32c88fdc5fdb4af8d2f77''',
+  '''e0be28c810c553da38899906cee2803d11693019b417c232c7825b0f04b7e2de''',
+]
+
 [[allowlists]]
 description = "Clearly-fake placeholder values in docs, specs and tests"
 regexTarget = "match"

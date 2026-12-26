@@ -42,6 +42,7 @@ from app.db.models import (
     ReceiptModel,
     ReceiptResolutionModel,
 )
+from app.services.forwarded_idempotency_key import validate_persisted_forwarded_key
 from app.services.intents import (
     IntentError,
     VerifiedIntent,
@@ -2046,14 +2047,35 @@ class McpDispatchAttemptService:
                 "dispatch_abandon_commit_uncertain"
             ) from exc
 
-    async def claim_dispatch(self, attempt_id: str) -> McpDispatchAttemptModel:
+    async def claim_dispatch(
+        self,
+        attempt_id: str,
+        *,
+        forwarded_idempotency_key: str | None = None,
+    ) -> McpDispatchAttemptModel:
         """Acquire the durable, non-reacquirable right to send exactly once.
 
         Every activation generates a fresh process-local secret and persists
         only its hash. A later activation can never adopt an existing claim.
         If the database commits but its acknowledgement is lost, this still-
         live call may recover only the row carrying its own generated hash.
+
+        ``forwarded_idempotency_key`` is the exact ``fwd1-`` or ``act1-``
+        digest this claim intends to place in upstream ``_meta``. It is
+        written in this same update, before the send, so status lookup can
+        reuse it after a crash. Storing it here is claim provenance, not
+        proof the worker reached ``session.call_tool``; crash recovery must
+        not sign ``forwarded_idempotency_key_hash`` from this field alone.
+        Omit it only for callers that are not about to forward a key; a raw
+        caller key is rejected.
         """
+        if forwarded_idempotency_key is not None:
+            try:
+                forwarded_idempotency_key = validate_persisted_forwarded_key(
+                    forwarded_idempotency_key
+                )
+            except ValueError as exc:
+                raise DispatchAttemptError("forwarded_idempotency_key_invalid") from exc
         claim_hash = hashlib.sha256(secrets.token_bytes(32)).hexdigest()
         factory = get_session_factory()
         claim_written = False
@@ -2113,6 +2135,7 @@ class McpDispatchAttemptService:
                         .values(
                             state=DISPATCH_CLAIMED,
                             dispatch_claim_hash=claim_hash,
+                            forwarded_idempotency_key=forwarded_idempotency_key,
                             dispatched_at=now,
                             updated_at=now,
                         )
@@ -2163,6 +2186,67 @@ class McpDispatchAttemptService:
                 and recovered.state == DISPATCH_CLAIMED
                 and recovered.dispatch_claim_hash == claim_hash
                 and recovered_debit_valid
+            ):
+                return recovered
+            raise
+
+    async def mark_upstream_send_started(
+        self,
+        attempt_id: str,
+    ) -> McpDispatchAttemptModel:
+        """Record that this claim is about to enter ``session.call_tool``.
+
+        Must run after a successful ``claim_dispatch`` and before the upstream
+        send. Crash recovery treats a stored forwarded key without this marker
+        as claim-only (omit receipt hash). Once set, manufactured
+        ``delivery_uncertain`` recoveries may sign the hash because the worker
+        crossed the send boundary with that key.
+
+        Like ``claim_dispatch``, a driver can report a failed COMMIT after the
+        database durably applied it. Re-read the row on that uncertain
+        acknowledgement and proceed when the marker is present so the live
+        path still reaches ``call_tool`` instead of aborting with a signed
+        false-positive hash and a held charge.
+        """
+        factory = get_session_factory()
+        marker_written = False
+        try:
+            async with factory() as session:
+                async with session.begin():
+                    attempt = await session.get(
+                        McpDispatchAttemptModel,
+                        attempt_id,
+                        with_for_update=True,
+                    )
+                    if attempt is None:
+                        raise DispatchAttemptError("dispatch_attempt_not_found")
+                    if attempt.state != DISPATCH_CLAIMED:
+                        raise DispatchAttemptConflictError(
+                            "dispatch_send_started_state_invalid"
+                        )
+                    if attempt.dispatched_at is None:
+                        raise DispatchAttemptConflictError(
+                            "dispatch_send_started_unclaimed"
+                        )
+                    if attempt.upstream_send_started_at is None:
+                        now = utc_now()
+                        attempt.upstream_send_started_at = now
+                        attempt.updated_at = now
+                        session.add(attempt)
+                        marker_written = True
+                    return attempt
+        except Exception:
+            if not marker_written:
+                raise
+            async with factory() as recovery_session:
+                recovered = await recovery_session.get(
+                    McpDispatchAttemptModel,
+                    attempt_id,
+                )
+            if (
+                recovered is not None
+                and recovered.state == DISPATCH_CLAIMED
+                and recovered.upstream_send_started_at is not None
             ):
                 return recovered
             raise

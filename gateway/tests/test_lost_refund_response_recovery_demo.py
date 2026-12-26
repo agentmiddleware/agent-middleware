@@ -185,7 +185,8 @@ async def test_lost_refund_response_recovery_demo(
         assert len(crossings) == 1
         forwarded_key = crossings[0].idempotency_key
         invocation_id = crossings[0].invocation_id
-        assert forwarded_key == identity.idempotency_key
+        assert isinstance(forwarded_key, str) and forwarded_key.startswith("fwd1-")
+        assert forwarded_key != identity.idempotency_key
         effects = [
             record
             for record in target.ledger.effects()

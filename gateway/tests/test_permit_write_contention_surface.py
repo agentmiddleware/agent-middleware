@@ -599,8 +599,12 @@ def failing_upstream_tool():
             invocation_id: str,
             idempotency_key: str,
             before_dispatch: Any,
+            before_send=None,
+            **_kwargs,
         ) -> UpstreamMcpResult:
             await before_dispatch()
+            if before_send is not None:
+                await before_send()
             dispatches["count"] += 1
             payload = {
                 "content": [{"type": "text", "text": "partner refused"}],

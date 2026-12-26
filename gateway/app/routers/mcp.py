@@ -99,6 +99,7 @@ from ..services.tool_diagnostics import diagnostics_requested, invocation_diagno
 from ..services.demo_tenant import DEMO_TENANT_LABEL, DEMO_TOOL
 from ..services.dogfood_tool import sync_dogfood_tool_registration
 from ..services.mcp_phase9_tools import sync_proof_surface_mcp_registration
+from ..services.partner_echo_tool import sync_partner_echo_tool_registration
 from ..services.tool_arguments import argument_violations
 from ..services.mcp_dispatch_attempts import (
     INTENT_ID_REUSED_REASON_CODE,
@@ -202,6 +203,7 @@ def _ensure_local_mcp_tools_registered() -> None:
     """Align local MCP tools with proof-surface + dogfood flags (lazy + flag flips)."""
     sync_proof_surface_mcp_registration()
     sync_dogfood_tool_registration()
+    sync_partner_echo_tool_registration()
 
 
 async def build_mcp_tools_manifest(

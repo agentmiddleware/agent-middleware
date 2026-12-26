@@ -1,0 +1,850 @@
+"""Regression tests for Copilot review findings on SEL-861 (PR #564)."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import timedelta
+from unittest.mock import patch
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select, update as sa_update
+
+from app.core.config import DuplicateGuardMode, get_settings
+from app.core.time import utc_now
+from app.db.database import get_session_factory
+from app.db.models import (
+    ControlPlaneAuditEventModel,
+    McpDispatchAttemptModel,
+    PermitModel,
+    ReceiptModel,
+)
+from app.main import app
+from app.services.audit_chain import is_pending_unsigned_audit_event
+from app.services.mcp_dispatch_attempts import (
+    DispatchClaimUnavailableError,
+    find_blocking_duplicate,
+    get_mcp_dispatch_attempt_service,
+)
+from app.services.mcp_dispatch_reconciliation import (
+    McpDispatchReconciliationService,
+    UpstreamDispatchStatus,
+)
+from app.services.permits import get_permit_service
+from app.services import receipt_resolutions as receipt_resolutions_mod
+from app.services.receipt_resolutions import (
+    ReceiptResolutionError,
+    append_resolution,
+    get_resolution,
+    resolve_and_settle,
+)
+from app.services.signing_keys import SigningKeyError, SigningKeyService
+from tests.test_mcp_dispatch_reconciliation import CREDITS, _attempt, _ledger_counts
+from tests.test_mcp_dispatch_status_lookup import (
+    ORIGIN,
+    UPSTREAM_RESULT,
+    _reconciler,
+    _seed_claimed,
+)
+from tests.test_receipt_resolution_settlement import _uncertain_with_debit
+from tests.test_trust_helpers import BOOTSTRAP_HEADERS
+
+
+@pytest.fixture
+async def client():
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as test_client:
+        yield test_client
+
+
+@pytest.mark.anyio
+async def test_incomplete_not_delivered_settlement_is_recovered(client, clean_database):
+    """Finding 1: crash after append_resolution must be recovered by reconcile."""
+    seed, receipt = await _uncertain_with_debit(client, "copilot-incomplete")
+    await append_resolution(receipt.receipt_id, "confirmed_not_delivered")
+    attempt = await _attempt(seed.attempt_id)
+    assert attempt.debit_refunded_at is None
+    assert attempt.budget_released_at is None
+    assert await _ledger_counts(seed.wallet_id) == (1, 0)
+
+    metrics = await get_mcp_dispatch_attempt_service().summarize(idle_seconds=0)
+    assert metrics.incomplete_settlement_count >= 1
+    assert metrics.reconciliation_backlog >= 1
+
+    factory = get_session_factory()
+    async with factory() as session:
+        async with session.begin():
+            row = await session.get(McpDispatchAttemptModel, seed.attempt_id)
+            assert row is not None
+            row.updated_at = utc_now() - timedelta(minutes=10)
+            session.add(row)
+
+    result = await McpDispatchReconciliationService(
+        max_result_bytes=4096, status_lookups={}
+    ).reconcile(idle_seconds=0)
+    assert result.settlements_recovered >= 1
+    assert await _ledger_counts(seed.wallet_id) == (1, 1)
+    recovered = await _attempt(seed.attempt_id)
+    assert recovered.debit_refunded_at is not None
+    assert recovered.budget_released_at is not None
+
+    # Idempotent: a second sweep must not refund twice.
+    second = await McpDispatchReconciliationService(
+        max_result_bytes=4096, status_lookups={}
+    ).reconcile(idle_seconds=0)
+    assert second.settlements_recovered == 0
+    assert await _ledger_counts(seed.wallet_id) == (1, 1)
+    after = await get_mcp_dispatch_attempt_service().summarize(idle_seconds=0)
+    assert after.incomplete_settlement_count == 0
+
+
+@pytest.mark.anyio
+async def test_send_fence_blocks_after_confirmed_not_delivered(client, clean_database):
+    """Finding 2: claimed worker cannot send after confirmed_not_delivered.
+
+    A worker may pause after claiming while reconciliation parks the attempt
+    as delivery_uncertain. Operator settlement must revoke send authority
+    before a resumed worker can call_tool.
+    """
+    seed, receipt = await _uncertain_with_debit(client, "copilot-fence")
+    await resolve_and_settle(receipt.receipt_id, "confirmed_not_delivered")
+    with pytest.raises(DispatchClaimUnavailableError) as raised:
+        await get_mcp_dispatch_attempt_service().assert_dispatch_send_authorized(
+            seed.attempt_id
+        )
+    assert raised.value.args[0] in {
+        "dispatch_send_revoked_by_settlement",
+        "dispatch_attempt_advanced",
+    }
+
+
+@pytest.mark.anyio
+async def test_send_fence_refuses_after_parked_uncertain(client, clean_database):
+    """Finding 2 (Engine): resume after park must refuse send before settle.
+
+    A worker paused after claim can resume once reconciliation has already
+    signed delivery_uncertain. The fence must refuse that send so a later
+    confirmed_not_delivered refund cannot race a resumed call_tool.
+    """
+    seed, receipt = await _uncertain_with_debit(client, "copilot-parked-fence")
+    attempt = await _attempt(seed.attempt_id)
+    assert attempt.state == "delivery_uncertain"
+    assert attempt.wire_send_started_at is None
+    assert await get_resolution(receipt.receipt_id) is None
+
+    with pytest.raises(
+        DispatchClaimUnavailableError, match="dispatch_attempt_advanced"
+    ):
+        await get_mcp_dispatch_attempt_service().assert_dispatch_send_authorized(
+            seed.attempt_id
+        )
+    parked = await _attempt(seed.attempt_id)
+    assert parked.wire_send_started_at is None
+
+    await resolve_and_settle(receipt.receipt_id, "confirmed_not_delivered")
+    assert await _ledger_counts(seed.wallet_id) == (1, 1)
+
+
+@pytest.mark.anyio
+async def test_wire_send_stamp_blocks_not_delivered_settlement(client, clean_database):
+    """Bugbot: durable fence refuses confirmed_not_delivered while send is open."""
+    seed, receipt = await _uncertain_with_debit(client, "copilot-wire-fence")
+    stamped_at = utc_now() - timedelta(seconds=5)
+    factory = get_session_factory()
+    async with factory() as session:
+        async with session.begin():
+            row = await session.get(McpDispatchAttemptModel, seed.attempt_id)
+            assert row is not None
+            row.wire_send_started_at = stamped_at
+            session.add(row)
+
+    with pytest.raises(ReceiptResolutionError, match="dispatch_in_flight"):
+        await resolve_and_settle(receipt.receipt_id, "confirmed_not_delivered")
+    assert await get_resolution(receipt.receipt_id) is None
+    assert await _ledger_counts(seed.wallet_id) == (1, 0)
+
+    async with factory() as session:
+        async with session.begin():
+            row = await session.get(McpDispatchAttemptModel, seed.attempt_id)
+            assert row is not None
+            row.wire_send_started_at = None
+            session.add(row)
+
+    await resolve_and_settle(receipt.receipt_id, "confirmed_not_delivered")
+    assert await _ledger_counts(seed.wallet_id) == (1, 1)
+
+
+@pytest.mark.anyio
+async def test_assert_send_authorized_stamps_claimed_attempt(client, clean_database):
+    """Bugbot: pre-call_tool fence stamps wire_send_started_at under the lock."""
+    seed = await _seed_claimed(client, "copilot-stamp-claimed")
+    service = get_mcp_dispatch_attempt_service()
+    before = await _attempt(seed.attempt_id)
+    assert before.wire_send_started_at is None
+    assert before.state == "dispatch_claimed"
+
+    await service.assert_dispatch_send_authorized(seed.attempt_id)
+    stamped = await _attempt(seed.attempt_id)
+    assert stamped.wire_send_started_at is not None
+
+    await service.complete(
+        attempt_id=seed.attempt_id,
+        state="delivery_uncertain",
+        result_payload={"error": "delivery_uncertain"},
+        error_code="delivery_uncertain",
+        max_result_bytes=4096,
+    )
+    after = await _attempt(seed.attempt_id)
+    assert after.wire_send_started_at is None
+    assert after.state == "delivery_uncertain"
+    with pytest.raises(
+        DispatchClaimUnavailableError, match="dispatch_attempt_advanced"
+    ):
+        await service.assert_dispatch_send_authorized(seed.attempt_id)
+
+
+@pytest.mark.anyio
+async def test_reconciler_park_preserves_wire_send_stamp(client, clean_database):
+    """Bugbot: reconciler uncertain park must not clear an open send fence."""
+    seed = await _seed_claimed(client, "copilot-park-preserve")
+    service = get_mcp_dispatch_attempt_service()
+    await service.assert_dispatch_send_authorized(seed.attempt_id)
+    stamped = await _attempt(seed.attempt_id)
+    assert stamped.wire_send_started_at is not None
+    stamp = stamped.wire_send_started_at
+
+    factory = get_session_factory()
+    async with factory() as session:
+        async with session.begin():
+            row = await session.get(McpDispatchAttemptModel, seed.attempt_id)
+            assert row is not None
+            # Make the claim idle so reconciler will park it.
+            row.updated_at = utc_now() - timedelta(minutes=10)
+            session.add(row)
+
+    result = await McpDispatchReconciliationService(
+        max_result_bytes=4096, status_lookups={}
+    ).reconcile(idle_seconds=0)
+    assert result.dispatched_uncertain >= 1
+    parked = await _attempt(seed.attempt_id)
+    assert parked.state == "delivery_uncertain"
+    assert parked.wire_send_started_at == stamp
+
+    async with factory() as session:
+        receipt = (
+            await session.execute(
+                select(ReceiptModel).where(
+                    ReceiptModel.dispatch_attempt_id == seed.attempt_id
+                )
+            )
+        ).scalar_one()
+        receipt_id = receipt.receipt_id
+
+    with pytest.raises(ReceiptResolutionError, match="dispatch_in_flight"):
+        await resolve_and_settle(receipt_id, "confirmed_not_delivered")
+
+    # Engine: dead worker after park; operator abandon clears stamp then refunds.
+    await resolve_and_settle(
+        receipt_id,
+        "confirmed_not_delivered",
+        abandon_in_flight_send=True,
+    )
+    settled = await _attempt(seed.attempt_id)
+    assert settled.wire_send_started_at is None
+    assert settled.debit_refunded_at is not None
+    assert await _ledger_counts(seed.wallet_id) == (1, 1)
+
+
+@pytest.mark.anyio
+async def test_uncertain_replay_after_park_clears_wire_send_stamp(
+    client, clean_database
+):
+    """Bugbot: exact uncertain replay must clear a preserved send fence."""
+    seed = await _seed_claimed(client, "copilot-uncertain-replay")
+    service = get_mcp_dispatch_attempt_service()
+    await service.assert_dispatch_send_authorized(seed.attempt_id)
+    assert (await _attempt(seed.attempt_id)).wire_send_started_at is not None
+
+    factory = get_session_factory()
+    async with factory() as session:
+        async with session.begin():
+            row = await session.get(McpDispatchAttemptModel, seed.attempt_id)
+            assert row is not None
+            row.updated_at = utc_now() - timedelta(minutes=10)
+            session.add(row)
+
+    result = await McpDispatchReconciliationService(
+        max_result_bytes=4096, status_lookups={}
+    ).reconcile(idle_seconds=0)
+    assert result.dispatched_uncertain >= 1
+    parked = await _attempt(seed.attempt_id)
+    assert parked.state == "delivery_uncertain"
+    assert parked.wire_send_started_at is not None
+
+    replayed = await service.complete(
+        attempt_id=seed.attempt_id,
+        state="delivery_uncertain",
+        result_payload={"error": "delivery_uncertain"},
+        error_code="delivery_uncertain",
+        max_result_bytes=4096,
+    )
+    assert replayed.state == "delivery_uncertain"
+    assert replayed.wire_send_started_at is None
+
+    async with factory() as session:
+        receipt = (
+            await session.execute(
+                select(ReceiptModel).where(
+                    ReceiptModel.dispatch_attempt_id == seed.attempt_id
+                )
+            )
+        ).scalar_one()
+        receipt_id = receipt.receipt_id
+
+    await resolve_and_settle(receipt_id, "confirmed_not_delivered")
+    assert (await _attempt(seed.attempt_id)).debit_refunded_at is not None
+
+
+@pytest.mark.anyio
+async def test_aged_wire_send_stamp_still_blocks_not_delivered(client, clean_database):
+    """Engine: stamp age alone must not unlock confirmed_not_delivered."""
+    seed, receipt = await _uncertain_with_debit(client, "copilot-aged-stamp")
+    aged_at = utc_now() - timedelta(seconds=3700)
+    factory = get_session_factory()
+    async with factory() as session:
+        async with session.begin():
+            row = await session.get(McpDispatchAttemptModel, seed.attempt_id)
+            assert row is not None
+            row.wire_send_started_at = aged_at
+            session.add(row)
+
+    with pytest.raises(ReceiptResolutionError, match="dispatch_in_flight"):
+        await resolve_and_settle(receipt.receipt_id, "confirmed_not_delivered")
+    assert await _ledger_counts(seed.wallet_id) == (1, 0)
+
+
+@pytest.mark.anyio
+async def test_dead_worker_parked_stamp_abandons_then_refunds(client, clean_database):
+    """Engine: claimed -> fence -> park -> abandon settle must refund."""
+    seed = await _seed_claimed(client, "copilot-dead-worker-abandon")
+    service = get_mcp_dispatch_attempt_service()
+    await service.authorize_wire_send(seed.attempt_id)
+    assert (await _attempt(seed.attempt_id)).wire_send_started_at is not None
+
+    factory = get_session_factory()
+    async with factory() as session:
+        async with session.begin():
+            row = await session.get(McpDispatchAttemptModel, seed.attempt_id)
+            assert row is not None
+            row.updated_at = utc_now() - timedelta(minutes=10)
+            session.add(row)
+
+    result = await McpDispatchReconciliationService(
+        max_result_bytes=4096, status_lookups={}
+    ).reconcile(idle_seconds=0)
+    assert result.dispatched_uncertain >= 1
+    parked = await _attempt(seed.attempt_id)
+    assert parked.state == "delivery_uncertain"
+    assert parked.wire_send_started_at is not None
+
+    async with factory() as session:
+        receipt = (
+            await session.execute(
+                select(ReceiptModel).where(
+                    ReceiptModel.dispatch_attempt_id == seed.attempt_id
+                )
+            )
+        ).scalar_one()
+        receipt_id = receipt.receipt_id
+
+    with pytest.raises(ReceiptResolutionError, match="dispatch_in_flight"):
+        await resolve_and_settle(receipt_id, "confirmed_not_delivered")
+
+    # Bugbot: failed append after abandon preflight must leave the stamp set.
+    async def boom_append(rid: str, outcome: str):
+        raise SigningKeyError("signing_unavailable")
+
+    with patch.object(receipt_resolutions_mod, "append_resolution", boom_append):
+        with pytest.raises(SigningKeyError, match="signing_unavailable"):
+            await resolve_and_settle(
+                receipt_id,
+                "confirmed_not_delivered",
+                abandon_in_flight_send=True,
+            )
+    assert (await _attempt(seed.attempt_id)).wire_send_started_at is not None
+    assert await get_resolution(receipt_id) is None
+    assert await _ledger_counts(seed.wallet_id) == (1, 0)
+
+    await resolve_and_settle(
+        receipt_id,
+        "confirmed_not_delivered",
+        abandon_in_flight_send=True,
+    )
+    settled = await _attempt(seed.attempt_id)
+    assert settled.wire_send_started_at is None
+    assert settled.debit_refunded_at is not None
+    assert await _ledger_counts(seed.wallet_id) == (1, 1)
+
+
+@pytest.mark.anyio
+async def test_abandon_in_flight_send_refuses_while_still_claimed(
+    client, clean_database
+):
+    """Engine: abandon must not clear a stamp on a still-claimed attempt."""
+    seed = await _seed_claimed(client, "copilot-abandon-not-parked")
+    service = get_mcp_dispatch_attempt_service()
+    await service.authorize_wire_send(seed.attempt_id)
+
+    factory = get_session_factory()
+    async with factory() as session:
+        async with session.begin():
+            row = await session.get(McpDispatchAttemptModel, seed.attempt_id)
+            assert row is not None
+            row.updated_at = utc_now() - timedelta(minutes=10)
+            session.add(row)
+    await McpDispatchReconciliationService(
+        max_result_bytes=4096, status_lookups={}
+    ).reconcile(idle_seconds=0)
+    async with factory() as session:
+        receipt = (
+            await session.execute(
+                select(ReceiptModel).where(
+                    ReceiptModel.dispatch_attempt_id == seed.attempt_id
+                )
+            )
+        ).scalar_one()
+        receipt_id = receipt.receipt_id
+    # Simulate a still-claimed row with a stamp after a receipt exists.
+    async with factory() as session:
+        async with session.begin():
+            row = await session.get(McpDispatchAttemptModel, seed.attempt_id)
+            assert row is not None
+            row.state = "dispatch_claimed"
+            row.wire_send_started_at = utc_now()
+            session.add(row)
+
+    with pytest.raises(ReceiptResolutionError, match="abandon_send_not_parked"):
+        await resolve_and_settle(
+            receipt_id,
+            "confirmed_not_delivered",
+            abandon_in_flight_send=True,
+        )
+    assert (await _attempt(seed.attempt_id)).wire_send_started_at is not None
+    assert await _ledger_counts(seed.wallet_id) == (1, 0)
+
+
+@pytest.mark.anyio
+async def test_second_fence_after_park_clears_stamp_and_allows_settle(
+    client, clean_database
+):
+    """Engine: resume after park must abort send and clear the fence stamp."""
+    seed = await _seed_claimed(client, "copilot-second-fence")
+    service = get_mcp_dispatch_attempt_service()
+    await service.assert_dispatch_send_authorized(seed.attempt_id)
+    assert (await _attempt(seed.attempt_id)).wire_send_started_at is not None
+
+    factory = get_session_factory()
+    async with factory() as session:
+        async with session.begin():
+            row = await session.get(McpDispatchAttemptModel, seed.attempt_id)
+            assert row is not None
+            row.updated_at = utc_now() - timedelta(minutes=10)
+            session.add(row)
+
+    result = await McpDispatchReconciliationService(
+        max_result_bytes=4096, status_lookups={}
+    ).reconcile(idle_seconds=0)
+    assert result.dispatched_uncertain >= 1
+    assert (await _attempt(seed.attempt_id)).wire_send_started_at is not None
+
+    with pytest.raises(
+        DispatchClaimUnavailableError, match="dispatch_attempt_advanced"
+    ):
+        await service.assert_dispatch_send_authorized(seed.attempt_id)
+    aborted = await _attempt(seed.attempt_id)
+    assert aborted.state == "delivery_uncertain"
+    assert aborted.wire_send_started_at is None
+
+    async with factory() as session:
+        receipt = (
+            await session.execute(
+                select(ReceiptModel).where(
+                    ReceiptModel.dispatch_attempt_id == seed.attempt_id
+                )
+            )
+        ).scalar_one()
+        receipt_id = receipt.receipt_id
+
+    await resolve_and_settle(receipt_id, "confirmed_not_delivered")
+    assert (await _attempt(seed.attempt_id)).debit_refunded_at is not None
+
+
+@pytest.mark.anyio
+async def test_authorize_wire_send_clears_stamp_on_second_fence_failure(
+    client, clean_database, monkeypatch
+):
+    """Bugbot: generic second-fence failure must not strand the send stamp."""
+    seed = await _seed_claimed(client, "copilot-second-fence-fail")
+    service = get_mcp_dispatch_attempt_service()
+    real_assert = service.assert_dispatch_send_authorized
+    calls = {"n": 0}
+
+    async def flaky_assert(attempt_id: str) -> None:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            await real_assert(attempt_id)
+            return
+        raise RuntimeError("fence_db_blip")
+
+    monkeypatch.setattr(service, "assert_dispatch_send_authorized", flaky_assert)
+
+    with pytest.raises(RuntimeError, match="fence_db_blip"):
+        await service.authorize_wire_send(seed.attempt_id)
+
+    after = await _attempt(seed.attempt_id)
+    assert after.state == "dispatch_claimed"
+    assert after.wire_send_started_at is None
+    assert calls["n"] == 2
+
+
+@pytest.mark.anyio
+async def test_authorize_wire_send_clears_stamp_when_second_fence_cancelled(
+    client, clean_database, monkeypatch
+):
+    """Bugbot: cancellation after the first stamp must still clear under shield."""
+    seed = await _seed_claimed(client, "copilot-second-fence-cancel")
+    service = get_mcp_dispatch_attempt_service()
+    real_assert = service.assert_dispatch_send_authorized
+    calls = {"n": 0}
+
+    async def cancelling_assert(attempt_id: str) -> None:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            await real_assert(attempt_id)
+            return
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(service, "assert_dispatch_send_authorized", cancelling_assert)
+
+    with pytest.raises(asyncio.CancelledError):
+        await service.authorize_wire_send(seed.attempt_id)
+
+    after = await _attempt(seed.attempt_id)
+    assert after.state == "dispatch_claimed"
+    assert after.wire_send_started_at is None
+    assert calls["n"] == 2
+
+
+@pytest.mark.anyio
+async def test_incomplete_settlement_failure_rotates_updated_at(
+    client, clean_database, monkeypatch
+):
+    """Bugbot: sticky incomplete settlement failure must bump updated_at."""
+    seed, receipt = await _uncertain_with_debit(client, "copilot-rotate")
+    await append_resolution(receipt.receipt_id, "confirmed_not_delivered")
+
+    factory = get_session_factory()
+    stale_at = utc_now() - timedelta(minutes=30)
+    async with factory() as session:
+        async with session.begin():
+            row = await session.get(McpDispatchAttemptModel, seed.attempt_id)
+            assert row is not None
+            row.updated_at = stale_at
+            session.add(row)
+
+    async def _boom(_receipt_id: str, _outcome: str):
+        raise RuntimeError("settlement_sticky_boom")
+
+    monkeypatch.setattr(
+        "app.services.mcp_dispatch_reconciliation.resolve_and_settle",
+        _boom,
+    )
+    result = await McpDispatchReconciliationService(
+        max_result_bytes=4096, status_lookups={}
+    ).reconcile(idle_seconds=0)
+    assert seed.attempt_id in result.failed_attempt_ids
+    rotated = await _attempt(seed.attempt_id)
+    assert rotated.updated_at > stale_at
+    assert rotated.debit_refunded_at is None
+
+
+@pytest.mark.anyio
+async def test_settled_not_delivered_excluded_from_reconcile_budgets(
+    client, clean_database
+):
+    """Finding 3: complete settlement must not reinflate spent_credits."""
+    seed, receipt = await _uncertain_with_debit(client, "copilot-consumed")
+    permit_before = await get_permit_service().get_permit(seed.permit_id)
+    assert permit_before is not None
+    spent_before = permit_before.spent_credits
+
+    await resolve_and_settle(receipt.receipt_id, "confirmed_not_delivered")
+    permit_settled = await get_permit_service().get_permit(seed.permit_id)
+    assert permit_settled is not None
+    assert permit_settled.spent_credits == spent_before - CREDITS
+
+    factory = get_session_factory()
+    async with factory() as session:
+        async with session.begin():
+            model = await session.get(PermitModel, seed.permit_id)
+            assert model is not None
+            model.expires_at = utc_now() - timedelta(minutes=1)
+            model.updated_at = utc_now() - timedelta(hours=1)
+            session.add(model)
+
+    # On the buggy code, _consumed_credits still counted the uncertain
+    # receipt and reinflated spent_credits. After the fix, reconcile must
+    # leave the refunded projection in place.
+    await get_permit_service().reconcile_budgets(idle_seconds=0)
+    permit_after = await get_permit_service().get_permit(seed.permit_id)
+    assert permit_after is not None
+    assert permit_after.spent_credits == spent_before - CREDITS
+
+
+@pytest.mark.anyio
+async def test_resolution_unexpected_failure_returns_503(
+    client, clean_database, monkeypatch
+):
+    """Finding 4: unexpected settlement failures become logged stable 503s."""
+    _, receipt = await _uncertain_with_debit(client, "copilot-503")
+
+    async def _boom(*_args, **_kwargs):
+        raise RuntimeError("settlement_boom")
+
+    monkeypatch.setattr(
+        "app.routers.receipts.resolve_and_settle",
+        _boom,
+    )
+    response = await client.post(
+        f"/v1/receipts/{receipt.receipt_id}/resolution",
+        json={"outcome": "confirmed_success"},
+        headers=BOOTSTRAP_HEADERS,
+    )
+    assert response.status_code == 503
+    assert response.json()["detail"] == "receipt_resolution_failed"
+
+
+@pytest.mark.anyio
+async def test_settled_audit_survives_signing_outage(client, clean_database):
+    """Finding 5: unsigned mcp.receipt_resolution.settled keeps the operator."""
+    seed, receipt = await _uncertain_with_debit(client, "copilot-audit")
+    # Settlement (and its resolution signature) must commit first. The finding
+    # is about audit signing failing after that commit, so refuse signing only
+    # on the replay that records mcp.receipt_resolution.settled.
+    await resolve_and_settle(receipt.receipt_id, "confirmed_not_delivered")
+    assert await _ledger_counts(seed.wallet_id) == (1, 1)
+
+    def _refuse_to_sign(self, payload, key_id):
+        raise SigningKeyError("trust_signing_private_key_required")
+
+    with patch.object(SigningKeyService, "sign_payload_with_key_id", _refuse_to_sign):
+        response = await client.post(
+            f"/v1/receipts/{receipt.receipt_id}/resolution",
+            json={"outcome": "confirmed_not_delivered"},
+            headers=BOOTSTRAP_HEADERS,
+        )
+    assert response.status_code == 200, response.text
+
+    factory = get_session_factory()
+    async with factory() as session:
+        rows = list(
+            (
+                await session.execute(
+                    select(ControlPlaneAuditEventModel).where(
+                        ControlPlaneAuditEventModel.wallet_id == receipt.wallet_id,
+                        ControlPlaneAuditEventModel.event
+                        == "mcp.receipt_resolution.settled",
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert len(rows) == 1
+    assert is_pending_unsigned_audit_event(rows[0])
+    assert rows[0].key_id is not None or rows[0].auth_source is not None
+
+
+@pytest.mark.anyio
+async def test_resolution_probe_does_not_advance_reconcile_probe_count(
+    client, clean_database
+):
+    """Finding 6: resolution-queue rotation uses its own counter."""
+    seed = await _seed_claimed(client, "copilot-probe-counter")
+    plain = McpDispatchReconciliationService(max_result_bytes=4096, status_lookups={})
+    await plain.reconcile(idle_seconds=300)
+    attempt = await _attempt(seed.attempt_id)
+    assert attempt.state == "delivery_uncertain"
+    before_reconcile = int(attempt.reconcile_probe_count)
+    before_resolution = int(attempt.resolution_probe_count)
+
+    factory = get_session_factory()
+    async with factory() as session:
+        async with session.begin():
+            row = await session.get(McpDispatchAttemptModel, seed.attempt_id)
+            assert row is not None
+            row.updated_at = utc_now() - timedelta(minutes=10)
+            session.add(row)
+
+    class _Inconclusive:
+        async def __call__(self, query):
+            return UpstreamDispatchStatus(delivered=False)
+
+    await _reconciler(_Inconclusive()).reconcile(idle_seconds=0)
+    after = await _attempt(seed.attempt_id)
+    assert after.reconcile_probe_count == before_reconcile
+    assert after.resolution_probe_count == before_resolution + 1
+
+
+@pytest.mark.anyio
+async def test_touch_uncertain_after_probe_is_atomic(client, clean_database):
+    """Finding 7: conditional UPDATE refuses a stale expected count."""
+    seed = await _seed_claimed(client, "copilot-atomic-touch")
+    plain = McpDispatchReconciliationService(max_result_bytes=4096, status_lookups={})
+    await plain.reconcile(idle_seconds=300)
+
+    service = get_mcp_dispatch_attempt_service()
+    assert (
+        await service.touch_uncertain_after_probe(
+            attempt_id=seed.attempt_id,
+            expected_resolution_probe_count=0,
+        )
+        is True
+    )
+    assert (
+        await service.touch_uncertain_after_probe(
+            attempt_id=seed.attempt_id,
+            expected_resolution_probe_count=0,
+        )
+        is False
+    )
+    touched = await _attempt(seed.attempt_id)
+    assert touched.resolution_probe_count == 1
+    # updated_at must stay put (terminal idle clock).
+    factory = get_session_factory()
+    stale_at = utc_now() - timedelta(minutes=15)
+    async with factory() as session:
+        async with session.begin():
+            await session.execute(
+                sa_update(McpDispatchAttemptModel)
+                .where(McpDispatchAttemptModel.attempt_id == seed.attempt_id)
+                .values(updated_at=stale_at)
+            )
+    assert (
+        await service.touch_uncertain_after_probe(
+            attempt_id=seed.attempt_id,
+            expected_resolution_probe_count=1,
+        )
+        is True
+    )
+    after = await _attempt(seed.attempt_id)
+    assert after.resolution_probe_count == 2
+    assert after.updated_at == stale_at
+
+
+@pytest.mark.anyio
+async def test_uncertain_batch_skips_origins_without_lookup(client, clean_database):
+    """Finding 8: rows without a registered lookup must not consume the limit."""
+    with_lookup = await _seed_claimed(client, "copilot-eligible")
+    without = await _seed_claimed(client, "copilot-ineligible")
+    plain = McpDispatchReconciliationService(max_result_bytes=4096, status_lookups={})
+    await plain.reconcile(idle_seconds=300)
+
+    factory = get_session_factory()
+    async with factory() as session:
+        async with session.begin():
+            for attempt_id, origin in (
+                (with_lookup.attempt_id, ORIGIN),
+                (without.attempt_id, "https://no-lookup.example"),
+            ):
+                row = await session.get(McpDispatchAttemptModel, attempt_id)
+                assert row is not None
+                row.upstream_origin = origin
+                row.updated_at = utc_now() - timedelta(minutes=10)
+                row.resolution_probe_count = 0
+                session.add(row)
+
+    # Force the ineligible (older) row first by updated_at if unfiltered.
+    async with factory() as session:
+        async with session.begin():
+            bad = await session.get(McpDispatchAttemptModel, without.attempt_id)
+            good = await session.get(McpDispatchAttemptModel, with_lookup.attempt_id)
+            assert bad is not None and good is not None
+            bad.updated_at = utc_now() - timedelta(minutes=30)
+            good.updated_at = utc_now() - timedelta(minutes=10)
+            session.add(bad)
+            session.add(good)
+
+    queried: list[str] = []
+
+    class _Record:
+        async def __call__(self, query):
+            queried.append(query.attempt_id)
+            return UpstreamDispatchStatus(
+                delivered=True, result_payload=UPSTREAM_RESULT
+            )
+
+    result = await _reconciler(_Record()).reconcile(idle_seconds=0, limit=1)
+    assert queried == [with_lookup.attempt_id]
+    assert without.attempt_id not in queried
+    assert result.uncertain_resolved == 1
+
+
+@pytest.mark.anyio
+async def test_signed_resolution_clears_unresolved_delivery_count(
+    client, clean_database
+):
+    """Finding 10: corroborated resolutions leave historical state, clear alert."""
+    seed, receipt = await _uncertain_with_debit(client, "copilot-metrics")
+    before = await get_mcp_dispatch_attempt_service().summarize(idle_seconds=0)
+    assert before.unresolved_delivery_count >= 1
+    assert before.state_counts.get("delivery_uncertain", 0) >= 1
+
+    await resolve_and_settle(receipt.receipt_id, "confirmed_success")
+    after = await get_mcp_dispatch_attempt_service().summarize(idle_seconds=0)
+    assert after.state_counts.get("delivery_uncertain", 0) >= 1
+    assert after.unresolved_delivery_count == 0
+
+
+@pytest.mark.anyio
+async def test_protect_pending_allows_repeat_after_confirmed_success(
+    client, clean_database, monkeypatch
+):
+    """Finding 11: pending_only must ignore finally-resolved uncertain attempts."""
+    monkeypatch.setattr(
+        get_settings(),
+        "MCP_UPSTREAM_DUPLICATE_GUARD",
+        DuplicateGuardMode.PROTECT_PENDING,
+    )
+    seed, receipt = await _uncertain_with_debit(client, "copilot-pending")
+    attempt = await _attempt(seed.attempt_id)
+    permit = await get_permit_service().get_permit(seed.permit_id)
+    assert permit is not None
+
+    factory = get_session_factory()
+    async with factory() as session:
+        blocked = await find_blocking_duplicate(
+            session,
+            await session.get(PermitModel, seed.permit_id),
+            attempt.public_tool_id,
+            attempt.request_hash,
+            pending_only=True,
+        )
+        assert blocked is not None
+        assert blocked.attempt_id == seed.attempt_id
+
+    await resolve_and_settle(receipt.receipt_id, "confirmed_success")
+    assert await get_resolution(receipt.receipt_id) is not None
+
+    async with factory() as session:
+        permit_row = await session.get(PermitModel, seed.permit_id)
+        assert permit_row is not None
+        after = await find_blocking_duplicate(
+            session,
+            permit_row,
+            attempt.public_tool_id,
+            attempt.request_hash,
+            pending_only=True,
+        )
+        assert after is None

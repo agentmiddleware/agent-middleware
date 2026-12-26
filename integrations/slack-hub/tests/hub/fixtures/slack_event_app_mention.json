@@ -1,0 +1,16 @@
+{
+  "type": "event_callback",
+  "token": "TEST-ONLY-legacy-token",
+  "team_id": "T_TEST",
+  "api_app_id": "A_TEST",
+  "event_id": "Ev_APP_MENTION",
+  "event_time": 1700000000,
+  "event": {
+    "type": "app_mention",
+    "user": "U_REQUESTER",
+    "text": "task @worker-bot please summarize",
+    "ts": "1700000000.000100",
+    "channel": "C_CONNECT",
+    "event_ts": "1700000000.000100"
+  }
+}

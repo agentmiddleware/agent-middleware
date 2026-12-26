@@ -57,6 +57,10 @@ from app.services.permits import (
     get_permit_service,
     permit_constraints_snapshot,
 )
+from app.services.receipt_resolutions import (
+    ReceiptResolutionError,
+    resolve_and_settle,
+)
 from app.services.receipts import ReceiptError, ReceiptService, get_receipt_service
 from app.services.refund_ownership import OperatorRefundOwned
 from app.services.service_registry import get_service_registry
@@ -115,11 +119,13 @@ class UpstreamDispatchStatus:
 
     ``delivered`` must be a real ``bool``. ``delivered=True`` requires the raw
     MCP ``CallToolResult`` payload, which goes through the live path's result
-    checks: a normal result finalizes as ``succeeded`` (the charge stands), and
-    an ``isError`` result finalizes as ``returned_error`` and is refunded,
-    exactly as on the live path. ``delivered=False`` is logged but does not
-    change the outcome: the attempt stays ``delivery_uncertain`` (see
-    ``_proven_outcome``).
+    checks: on a stale claim, a normal result finalizes as ``succeeded`` (the
+    charge stands), and an ``isError`` result finalizes as ``returned_error``
+    and is refunded, exactly as on the live path. On an already signed
+    ``delivery_uncertain`` receipt, a proven success appends
+    ``confirmed_success`` without rewriting that receipt or moving money.
+    ``delivered=False`` is logged but does not change the outcome and never
+    auto-appends ``confirmed_not_delivered`` (see ``_proven_outcome``).
 
     The reflected-credential check compares against the binding's current
     bearer token only. The attempt does not record which token was used at
@@ -206,6 +212,8 @@ class DispatchReconciliationResult:
     budget_released: int
     failed_attempt_ids: tuple[str, ...]
     status_resolved: int = 0
+    uncertain_resolved: int = 0
+    settlements_recovered: int = 0
 
     @property
     def repaired(self) -> int:
@@ -216,6 +224,8 @@ class DispatchReconciliationResult:
             + self.idempotency_recovered
             + self.budget_released
             + self.status_resolved
+            + self.uncertain_resolved
+            + self.settlements_recovered
         )
 
 
@@ -244,6 +254,9 @@ class McpDispatchReconciliationService:
         )
         self._status_lookup_timeout = status_lookup_timeout_seconds
         self._dispatch = dispatch_service or get_mcp_dispatch_attempt_service()
+        # A scan hint only. The durable release gate owns correctness even
+        # when another worker starts at the beginning or a process restarts.
+        self._budget_cursor: tuple[datetime, str] | None = None
         self._money = money or get_agent_money()
         self._permits = permit_service or get_permit_service()
         self._receipts = receipt_service or get_receipt_service()
@@ -274,8 +287,9 @@ class McpDispatchReconciliationService:
         dispatched_uncertain = 0
         terminal_recovered = 0
         idempotency_recovered = 0
-        budget_released = 0
         status_resolved = 0
+        uncertain_resolved = 0
+        settlements_recovered = 0
         failed: list[str] = []
         processed: set[str] = set()
 
@@ -352,58 +366,134 @@ class McpDispatchReconciliationService:
                     type(exc).__name__,
                 )
 
-        # Reservations the live path could not give back. A contended
-        # release on the upstream failure path is absorbed there rather than
-        # propagated -- propagating would skip the audit event and the receipt
-        # for a call that really was dispatched -- so finishing it is this
-        # sweep's job. Nothing else picks these up: the attempt is terminal,
-        # so it is not stale-active, and the live path completed its
-        # idempotency record, so the two queries above both skip it.
-        #
-        # release_dispatch_budget_once is the once-only gate on every engine,
-        # so re-running it against an attempt that raced to release in the
-        # meantime returns False without touching the permit.
-        unreleased = await self._dispatch.list_unreleased_budget_attempts(
+        budget_released = await self._release_held_budgets(
             idle_seconds=terminal_idle,
             limit=limit,
+            processed=processed,
+            failed=failed,
         )
-        for attempt in unreleased:
+
+        # Already-signed delivery_uncertain receipts. A registered status
+        # lookup may prove delivery and append confirmed_success without
+        # moving money. Bare delivered=False never auto-settles. Filter to
+        # origins with a lookup before applying limit so ineligible rows do
+        # not consume the batch; skip this stage when none are registered.
+        # Inconclusive probes bump resolution_probe_count (not updated_at or
+        # reconcile_probe_count) so the lowest-count-first batch rotates
+        # without delaying terminal recovery or outcomes pilot backoff.
+        lookups = (
+            self._status_lookups
+            if self._status_lookups is not None
+            else _REGISTERED_STATUS_LOOKUPS
+        )
+        if lookups:
+            unresolved = await self._dispatch.list_unresolved_uncertain_contexts(
+                idle_seconds=terminal_idle,
+                limit=limit,
+                upstream_origins=frozenset(lookups),
+            )
+            for context in unresolved:
+                attempt_id = context.attempt.attempt_id
+                if attempt_id in processed:
+                    continue
+                try:
+                    if await self._reconcile_uncertain_resolution(context):
+                        uncertain_resolved += 1
+                    else:
+                        await self._dispatch.touch_uncertain_after_probe(
+                            attempt_id=attempt_id,
+                            expected_resolution_probe_count=int(
+                                context.attempt.resolution_probe_count
+                            ),
+                        )
+                except Exception as exc:
+                    failed.append(attempt_id)
+                    logger.warning(
+                        "mcp_dispatch_uncertain_resolution_failed "
+                        "attempt_id=%s error=%s",
+                        attempt_id,
+                        type(exc).__name__,
+                    )
+                    # Rotate even when settle raises so a sticky error row
+                    # cannot monopolize the lowest-probe-count front of the
+                    # batch.
+                    try:
+                        await self._dispatch.touch_uncertain_after_probe(
+                            attempt_id=attempt_id,
+                            expected_resolution_probe_count=int(
+                                context.attempt.resolution_probe_count
+                            ),
+                        )
+                    except Exception as touch_exc:
+                        logger.warning(
+                            "mcp_dispatch_uncertain_probe_touch_failed "
+                            "attempt_id=%s error=%s",
+                            attempt_id,
+                            type(touch_exc).__name__,
+                        )
+
+        # Signed confirmed_not_delivered whose refund or budget release did
+        # not finish. resolve_and_settle is idempotent via checkpoints, so
+        # re-running settlement completes the incomplete path without a
+        # double refund.
+        incomplete_settlements = (
+            await self._dispatch.list_incomplete_not_delivered_settlements(
+                idle_seconds=terminal_idle,
+                limit=limit,
+            )
+        )
+        for attempt, receipt_id in incomplete_settlements:
             if attempt.attempt_id in processed:
                 continue
-            # Release only against durable proof that the money came back, or
-            # that it never left. The query cannot express this: a
-            # returned_error attempt whose refund failed earlier in this very
-            # sweep still matches `budget_released_at IS NULL`, and handing
-            # its reservation back while the debit stands would cut
-            # spent_credits below what the wallet actually paid -- letting the
-            # next call spend past max_credits. That over-spend is the
-            # opposite failure from the stranded reservation this sweep exists
-            # to repair, and the worse of the two.
-            #
-            # A missing operation debit means the call was refused before it
-            # was ever charged (the pre-dispatch insufficient-funds path),
-            # which still holds a reservation and is safe to give back.
-            # Anything with a live, unrefunded debit belongs to the
-            # compensation path, not here.
-            if attempt.debit_refunded_at is None:
-                if await self._find_operation_debit(attempt) is not None:
-                    continue
             try:
-                if await self._permits.release_dispatch_budget_once(
-                    attempt.attempt_id,
-                    caller=CallerIdentity.for_wallet(attempt.wallet_id),
-                ):
-                    budget_released += 1
-            except OperatorRefundOwned:
-                continue
-            except Exception as exc:
+                await resolve_and_settle(receipt_id, "confirmed_not_delivered")
+                settlements_recovered += 1
+            except ReceiptResolutionError as exc:
+                if exc.reason == "resolution_outcome_conflict":
+                    logger.warning(
+                        "mcp_dispatch_incomplete_settlement_conflict "
+                        "attempt_id=%s receipt_id=%s",
+                        attempt.attempt_id,
+                        receipt_id,
+                    )
+                    continue
                 failed.append(attempt.attempt_id)
                 logger.warning(
-                    "mcp_dispatch_budget_release_recovery_failed "
-                    "attempt_id=%s error=%s",
+                    "mcp_dispatch_incomplete_settlement_failed attempt_id=%s error=%s",
                     attempt.attempt_id,
                     type(exc).__name__,
                 )
+                try:
+                    await self._dispatch.touch_incomplete_settlement_after_failure(
+                        attempt_id=attempt.attempt_id,
+                        expected_updated_at=attempt.updated_at,
+                    )
+                except Exception as touch_exc:
+                    logger.warning(
+                        "mcp_dispatch_incomplete_settlement_touch_failed "
+                        "attempt_id=%s error=%s",
+                        attempt.attempt_id,
+                        type(touch_exc).__name__,
+                    )
+            except Exception as exc:
+                failed.append(attempt.attempt_id)
+                logger.warning(
+                    "mcp_dispatch_incomplete_settlement_failed attempt_id=%s error=%s",
+                    attempt.attempt_id,
+                    type(exc).__name__,
+                )
+                try:
+                    await self._dispatch.touch_incomplete_settlement_after_failure(
+                        attempt_id=attempt.attempt_id,
+                        expected_updated_at=attempt.updated_at,
+                    )
+                except Exception as touch_exc:
+                    logger.warning(
+                        "mcp_dispatch_incomplete_settlement_touch_failed "
+                        "attempt_id=%s error=%s",
+                        attempt.attempt_id,
+                        type(touch_exc).__name__,
+                    )
 
         return DispatchReconciliationResult(
             prepared_finalized=prepared_finalized,
@@ -413,7 +503,69 @@ class McpDispatchReconciliationService:
             budget_released=budget_released,
             failed_attempt_ids=tuple(dict.fromkeys(failed)),
             status_resolved=status_resolved,
+            uncertain_resolved=uncertain_resolved,
+            settlements_recovered=settlements_recovered,
         )
+
+    async def _release_held_budgets(
+        self,
+        *,
+        idle_seconds: int,
+        limit: int,
+        processed: set[str],
+        failed: list[str],
+    ) -> int:
+        """Recover reservations left behind by a contended release.
+
+        Cap successful releases at limit. Read at most two pages, including
+        failed lookups and contended writes, then resume past the last row
+        next pass. Wrap at exhaustion so older failures are retried.
+        """
+        released = 0
+        after = self._budget_cursor
+        for page in range(2):
+            rows = await self._dispatch.list_unreleased_budget_attempts(
+                idle_seconds=idle_seconds,
+                limit=limit,
+                after=after,
+            )
+            if not rows and after is not None and page == 0:
+                # An exactly full previous page may have ended the scan.
+                after = None
+                continue
+            for attempt in rows:
+                if attempt.attempt_id in processed:
+                    continue
+                try:
+                    # The query is a snapshot. Never free a reservation when
+                    # a debit landed later or debit inspection failed.
+                    if attempt.debit_refunded_at is None:
+                        if await self._find_operation_debit(attempt) is not None:
+                            continue
+                    if await self._permits.release_dispatch_budget_once(
+                        attempt.attempt_id,
+                        caller=CallerIdentity.for_wallet(attempt.wallet_id),
+                    ):
+                        released += 1
+                        if released == limit:
+                            self._budget_cursor = None
+                            return released
+                except OperatorRefundOwned:
+                    continue
+                except Exception as exc:
+                    failed.append(attempt.attempt_id)
+                    logger.warning(
+                        "mcp_dispatch_budget_release_recovery_failed "
+                        "attempt_id=%s error=%s",
+                        attempt.attempt_id,
+                        type(exc).__name__,
+                    )
+            if len(rows) < limit:
+                after = None
+                break
+            after = rows[-1].updated_at, rows[-1].attempt_id
+        self._budget_cursor = after
+        return released
 
     async def reconcile_attempt(
         self,
@@ -518,12 +670,16 @@ class McpDispatchReconciliationService:
                     await self._finalize_terminal(terminal)
                     return "status_resolved"
             try:
+                # Keep wire_send_started_at so confirmed_not_delivered cannot
+                # refund while a worker that already passed the send fence may
+                # still call_tool. Worker finalizers clear the stamp.
                 await self._dispatch.complete(
                     attempt_id=attempt.attempt_id,
                     state="delivery_uncertain",
                     result_payload={"error": "delivery_uncertain"},
                     error_code="delivery_uncertain",
                     max_result_bytes=self._max_result_bytes,
+                    clear_wire_send_stamp=False,
                 )
             except DispatchAttemptConflictError:
                 raced = await self._required_context(attempt.attempt_id)
@@ -537,9 +693,46 @@ class McpDispatchReconciliationService:
         else:
             raise DispatchAttemptError("dispatch_reconciliation_state_invalid")
 
+    async def _reconcile_uncertain_resolution(
+        self,
+        context: DispatchAttemptContext,
+    ) -> bool:
+        """Append confirmed_success when a status lookup proves delivery.
+
+        Returns True when a resolution was appended (or already present for
+        the same success outcome). Never refunds and never appends
+        confirmed_not_delivered from a bare not-delivered answer.
+        """
+        attempt = context.attempt
+        if attempt.state != "delivery_uncertain":
+            return False
+        proven = await self._lookup_status(context, allow_uncertain=True)
+        if proven is None or proven.get("state") != "succeeded":
+            return False
+        receipt = await self._receipts.get_receipt_by_idempotency_record_id(
+            attempt.idempotency_record_id
+        )
+        if receipt is None or receipt.outcome != "delivery_uncertain":
+            return False
+        try:
+            await resolve_and_settle(receipt.receipt_id, "confirmed_success")
+        except ReceiptResolutionError as exc:
+            if exc.reason == "resolution_outcome_conflict":
+                logger.warning(
+                    "mcp_dispatch_uncertain_resolution_conflict "
+                    "attempt_id=%s receipt_id=%s",
+                    attempt.attempt_id,
+                    receipt.receipt_id,
+                )
+                return False
+            raise
+        return True
+
     async def _lookup_status(
         self,
         context: DispatchAttemptContext,
+        *,
+        allow_uncertain: bool = False,
     ) -> dict[str, Any] | None:
         """Ask the optional per-upstream hook how a stale claim ended.
 
@@ -548,7 +741,9 @@ class McpDispatchReconciliationService:
         resends here and hands the hook only an immutable query, not the
         executor. The hook itself is operator code, so what it calls is the
         operator's responsibility. Legacy ``dispatched`` rows are skipped: ``complete()`` only lets them
-        become delivery_uncertain.
+        become delivery_uncertain. Already-signed ``delivery_uncertain``
+        attempts are probed only when ``allow_uncertain`` is set, and only for
+        appending a success resolution (never for refund).
         """
         attempt = context.attempt
         lookups = (
@@ -557,7 +752,10 @@ class McpDispatchReconciliationService:
             else _REGISTERED_STATUS_LOOKUPS
         )
         lookup = lookups.get(attempt.upstream_origin)
-        if lookup is None or attempt.state != DISPATCH_CLAIMED:
+        allowed_states = {DISPATCH_CLAIMED}
+        if allow_uncertain:
+            allowed_states.add("delivery_uncertain")
+        if lookup is None or attempt.state not in allowed_states:
             # A declared status_endpoint without a registered lookup stays
             # non-magical: no invented HTTP call (SEL-863).
             return None

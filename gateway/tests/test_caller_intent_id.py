@@ -89,6 +89,16 @@ async def _permit(
     return resp.json()["permit_id"]
 
 
+@pytest.fixture(params=["preflight", "prepare"])
+def intent_visibility(request, monkeypatch):
+    """A competing binding may become visible only at transactional prepare."""
+    if request.param == "prepare":
+        # Leave the dispatch service's authoritative database lookup intact.
+        monkeypatch.setattr(
+            "app.routers.mcp.find_intent_binding", AsyncMock(return_value=None)
+        )
+
+
 @pytest.mark.anyio
 async def test_same_intent_new_key_same_args_replays_without_second_dispatch(
     client, clean_database, monkeypatch
@@ -148,6 +158,7 @@ async def test_same_intent_new_key_same_args_replays_without_second_dispatch(
         get_service_registry().unregister_local(tool_name)
 
 
+@pytest.mark.usefixtures("intent_visibility")
 @pytest.mark.anyio
 async def test_same_intent_different_args_rejected(client, clean_database, monkeypatch):
     """Same intent_id + different args is refused with intent_id_reused."""
@@ -709,6 +720,8 @@ class _HangingUpstreamExecutor:
         invocation_id: str,
         idempotency_key: str,
         before_dispatch: Callable[[], Awaitable[None]],
+        before_send=None,
+        **_kwargs,
     ) -> UpstreamMcpResult:
         self.calls.append(
             {
@@ -718,6 +731,8 @@ class _HangingUpstreamExecutor:
             }
         )
         await before_dispatch()
+        if before_send is not None:
+            await before_send()
         self.dispatch_count += 1
         self.started.set()
         await self.release.wait()
@@ -726,6 +741,7 @@ class _HangingUpstreamExecutor:
         )
 
 
+@pytest.mark.usefixtures("intent_visibility")
 @pytest.mark.anyio
 async def test_in_flight_intent_new_key_stays_retryable(
     client, clean_database, monkeypatch
@@ -887,6 +903,7 @@ async def test_rest_invoke_forwards_intent_id(client, clean_database, monkeypatc
         get_service_registry().unregister_local(tool_name)
 
 
+@pytest.mark.usefixtures("intent_visibility")
 @pytest.mark.anyio
 async def test_cross_key_intent_replay_checks_governed_access(
     client, clean_database, monkeypatch
@@ -1024,6 +1041,7 @@ async def test_key_bound_permit_wrong_api_key_cannot_read_intent_receipt(
         get_service_registry().unregister_local(tool_name)
 
 
+@pytest.mark.usefixtures("intent_visibility")
 @pytest.mark.anyio
 async def test_adopted_intent_same_key_retry_replays(
     client, clean_database, monkeypatch
@@ -1201,3 +1219,89 @@ def test_only_intent_unique_integrity_errors_are_remapped():
     assert _is_intent_id_unique_conflict(named) is True
     assert _is_intent_id_unique_conflict(foreign_key) is False
     assert _is_intent_id_unique_conflict(other_unique) is False
+
+
+async def _restart_with_new_argument_key(
+    client,
+    *,
+    intent_id: str | None,
+) -> tuple[FakeUpstreamExecutor, dict[str, Any]]:
+    """A caller loses its response, restarts, and mints a new key everywhere.
+
+    The client carries its own downstream idempotency key inside the tool
+    arguments (as a payment API's key often is). After the restart both that
+    argument key and the gateway request key are new, so the retry is a
+    different request: the duplicate guard, which compares the full request
+    hash, cannot match it to the first attempt.
+    """
+    provisioned = await provision_agent_wallet(client)
+    wallet_id = provisioned["agent_wallet_id"]
+    tool_name = f"test.intent.restart.{uuid4().hex[:8]}"
+    executor = FakeUpstreamExecutor("delivery_uncertain")
+    _register_upstream(tool_name, executor)
+    try:
+        permit_id = await _permit(
+            client,
+            wallet_id=wallet_id,
+            key_id=provisioned["key_id"],
+            tool_name=tool_name,
+        )
+
+        def body(gateway_key: str, argument_key: str) -> dict[str, Any]:
+            call = _call_body(
+                tool_name=tool_name,
+                wallet_id=wallet_id,
+                permit_id=permit_id,
+                idempotency_key=gateway_key,
+                intent_id=intent_id,
+            )
+            call["params"]["arguments"]["idempotency_key"] = argument_key
+            return call
+
+        first = await client.post(
+            "/mcp/messages",
+            json=body("restart-gateway-key-1", "restart-argument-key-1"),
+            headers=provisioned["agent_headers"],
+        )
+        assert first.status_code == 200, first.text
+        assert first.json()["error"]["message"] == "delivery_uncertain"
+        assert executor.dispatch_count == 1
+
+        executor.mode = "success"
+        second = await client.post(
+            "/mcp/messages",
+            json=body("restart-gateway-key-2", "restart-argument-key-2"),
+            headers=provisioned["agent_headers"],
+        )
+        assert second.status_code == 200, second.text
+        return executor, second.json()
+    finally:
+        get_service_registry().unregister_local(tool_name)
+
+
+@pytest.mark.anyio
+async def test_restart_with_new_argument_key_dispatches_again_without_intent(
+    client, clean_database, monkeypatch
+):
+    """The gap: under the default guard, a new key in the arguments is a new request."""
+    monkeypatch.setattr(get_settings(), "MCP_UPSTREAM_DUPLICATE_GUARD", "auto")
+
+    executor, retry = await _restart_with_new_argument_key(client, intent_id=None)
+
+    assert "error" not in retry
+    assert executor.dispatch_count == 2
+
+
+@pytest.mark.anyio
+async def test_restart_with_new_argument_key_is_refused_under_same_intent(
+    client, clean_database, monkeypatch
+):
+    """The documented fix: an intent_id from the business operation binds both attempts."""
+    monkeypatch.setattr(get_settings(), "MCP_UPSTREAM_DUPLICATE_GUARD", "auto")
+
+    executor, retry = await _restart_with_new_argument_key(
+        client, intent_id=f"invoice-INV-4410-{uuid4().hex[:8]}"
+    )
+
+    assert retry["error"]["message"] == "intent_id_reused"
+    assert executor.dispatch_count == 1

@@ -37,7 +37,7 @@ No deployment, authenticated tool invocation, fault-injection test, or productio
 
 ### Guarantees and limitations
 - The intended boundary is at most one gateway dispatch and at most one debit per accepted request key. It is not exactly-once downstream execution.
-- A new request key represents a new request, even when the agent intends the same business action.
+- By default, a new request key starts a separate request. On upstream tools, a matching [intent ID](/docs/calls-and-request-keys/) can link retries of the same request under the same wallet and permit across keys.
 - Stable request keys do not replace durable business-operation identities. A restarted agent may otherwise repeat an action under a new key.
 - After a durable dispatch claim, an unavailable trustworthy result can become `delivery_uncertain`. The debit remains, and the gateway must not automatically redispatch. A claim committed before the actual network send can also produce uncertainty.
 - Local governed tools do not have the same remote dispatch state machine. A post-effect crash can require manual review without a terminal receipt. This pilot uses the configured remote path.

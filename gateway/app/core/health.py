@@ -362,18 +362,48 @@ async def _check_llm(simulation_modes: dict[str, bool]) -> dict[str, Any]:
 
 async def _check_upstream_mcp() -> dict[str, Any]:
     """Report the fail-closed startup registration without exposing secrets."""
-    settings = get_settings()
-    if not settings.MCP_UPSTREAM_ENABLED:
-        return {"status": "not_configured", "enabled": False}
-
+    from ..services.demo_tenant import DEMO_TOOL
     from ..services.service_registry import get_service_registry
+    from ..services.upstream_mcp import demo_echo_registration_issue
+
+    settings = get_settings()
+    registry = get_service_registry()
+
+    demo_enabled = (
+        settings.ENABLE_DEMO_TENANT and DEMO_TOOL in settings.demo_allowed_tools_list
+    )
+    issue = (
+        demo_echo_registration_issue(registry, settings=settings)
+        if settings.MCP_DEMO_ECHO_ENABLED or demo_enabled
+        else None
+    )
+    optional: dict[str, Any] = {}
+    for name, enabled in (
+        ("demo_echo", settings.MCP_DEMO_ECHO_ENABLED),
+        ("demo_availability", demo_enabled),
+    ):
+        optional[name] = {
+            "enabled": enabled,
+            "status": (
+                "not_configured"
+                if not enabled
+                else "registered"
+                if issue is None
+                else "unavailable"
+            ),
+        }
+        if enabled and issue is not None:
+            optional[name]["reason"] = issue.value
+    if not settings.MCP_UPSTREAM_ENABLED:
+        return {"status": "not_configured", "enabled": False, **optional}
+
     from ..services.mcp_dispatch_attempts import (
+        DISPATCH_TERMINAL_IDLE_SECONDS,
         dispatch_reconciliation_idle_seconds,
         get_mcp_dispatch_attempt_service,
     )
     from ..services.upstream_mcp import get_upstream_mcp_metrics_snapshot
 
-    registry = get_service_registry()
     # Additive field: multi tool discovery is a Preview feature, so health
     # says so whenever it is on. Existing fields keep their meaning.
     tool_mode = (
@@ -386,6 +416,11 @@ async def _check_upstream_mcp() -> dict[str, Any]:
             service
             for service in await registry.list_local()
             if service.get("execution_backend") == "upstream_mcp"
+            # The exact demo ID is never a primary prefix plus a digest.
+            and not (
+                settings.MCP_DEMO_ECHO_ENABLED
+                and service.get("service_id") == DEMO_TOOL
+            )
             and str(service.get("service_id", "")).startswith(
                 settings.MCP_UPSTREAM_PUBLIC_TOOL_ID + "."
             )
@@ -399,6 +434,7 @@ async def _check_upstream_mcp() -> dict[str, Any]:
         for service in services
     ):
         return {
+            **optional,
             "status": "down",
             "enabled": True,
             "public_tool_id": settings.MCP_UPSTREAM_PUBLIC_TOOL_ID,
@@ -410,12 +446,14 @@ async def _check_upstream_mcp() -> dict[str, Any]:
         idle_seconds=dispatch_reconciliation_idle_seconds(
             connect_timeout_seconds=settings.MCP_UPSTREAM_CONNECT_TIMEOUT_SECONDS,
             call_timeout_seconds=settings.MCP_UPSTREAM_CALL_TIMEOUT_SECONDS,
-        )
+        ),
+        terminal_idle_seconds=DISPATCH_TERMINAL_IDLE_SECONDS,
     )
     returned_errors = dispatch_metrics.state_counts.get("returned_error", 0)
     rejected = dispatch_metrics.state_counts.get("response_rejected", 0)
     uncertainty_count = dispatch_metrics.unresolved_delivery_count
     return {
+        **optional,
         "status": "up",
         "enabled": True,
         "public_tool_id": (
@@ -436,10 +474,17 @@ async def _check_upstream_mcp() -> dict[str, Any]:
             "state_counts": dispatch_metrics.state_counts,
             "failures": returned_errors + rejected,
             "uncertainty_count": uncertainty_count,
+            "active_idle_seconds": dispatch_metrics.active_idle_seconds,
+            "terminal_idle_seconds": dispatch_metrics.terminal_idle_seconds,
             "stale_active": dispatch_metrics.stale_active,
+            "releasable_budget": dispatch_metrics.releasable_budget,
+            "budget_only": dispatch_metrics.budget_only,
             "unfinalized_terminal": dispatch_metrics.unfinalized_terminal,
             "terminal_idempotency_incomplete": (
                 dispatch_metrics.terminal_idempotency_incomplete
+            ),
+            "incomplete_settlement_count": (
+                dispatch_metrics.incomplete_settlement_count
             ),
             "reconciliation_backlog": dispatch_metrics.reconciliation_backlog,
         },

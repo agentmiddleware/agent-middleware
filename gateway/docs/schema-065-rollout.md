@@ -1,28 +1,24 @@
-# Schema 065: evidence for operator receipt resolutions
+# Schema 065 for resolution probe rotation
 
-Migration `065_resolution_evidence` revises `064_caller_intent_id`.
-It adds nullable `evidence` (canonical JSON text) and `evidence_hash` (SHA-256)
-columns to `receipt_resolutions`. Existing rows remain unchanged and retain
-resolution-v0.1 signatures. Operator writes use resolution-v0.2 and sign the
-evidence hash. Application writes cap canonical evidence at 16 KiB.
+`065_resolution_probe_count` follows `064_caller_intent_id`. It adds a
+non-null `resolution_probe_count` column on `mcp_dispatch_attempts` with
+server default `0`. Uncertain receipt-resolution sweeps rotate on this
+counter so they do not advance `reconcile_probe_count`, which the outcomes
+pilot uses for provider read-back backoff. Existing rows keep probe count 0.
+The change is additive and defaulted.
 
 ## Compatibility release
 
-Boot requires the packaged migration head. Qualify the 065 image and upgrade
-from 064 against disposable PostgreSQL before scheduling the production
-maintenance window. Apply migration 065 before starting the 065 image. No
-staging or production migration is part of this change.
+A 064 image cannot restart against 065. Qualify the candidate on disposable
+PostgreSQL first. Follow the [coordinated upgrade](schema-059-rollout.md)
+through `064_caller_intent_id`, then apply `065_resolution_probe_count`.
+Verify that `alembic current` and the image's single `alembic heads` result
+both identify `065_resolution_probe_count`. Existing attempt rows remain at
+probe count 0 until a resolution sweep touches them.
 
 ## Rollback boundary
 
-Downgrading drops both evidence columns only while all rows are v0.1. The
-migration refuses downgrade if evidence is present, preserving signed v0.2
-evidence.
-Export resolutions, original portable receipts, and trusted public keys first.
-An older application cannot validate v0.2 signatures. Restore a database backup
-from before the first v0.2 append if an older image is required. Downgrade and
-re-upgrade are safe only while all rows are v0.1 (or the table is empty).
-
-Refund ledger entries survive downgrade. A schema rollback does not reverse
-credits or recover the signed refund intent. Never delete a resolution to
-retry a refund; repeat the original operator request on the 065 application.
+Quiesce writers that run uncertain-resolution sweeps. Downgrade drops
+`resolution_probe_count` and loses rotation progress for the resolution
+queue. Prefer rolling forward with a 065-compatible image when operators
+already depend on that rotation. Never invent probe counts during recovery.

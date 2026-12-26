@@ -1,6 +1,62 @@
-# Agent Middleware: machine discovery
+# AMW (agentmiddleware.dev)
 
-This origin is the human site. Its homepage offers free sandbox demo keys inline
+> AMW is a gateway that sits in front of an MCP tool. A signed permit says which tool an agent may use, how much it may spend, and when that ends. For each accepted request key, the gateway calls the configured upstream tool at most once and debits at most once. Finalized or reconciled calls have a signed receipt that anyone can check offline.
+
+AMW is the product at https://www.agentmiddleware.dev. It is also called "Agent Middleware" and "Agent Middleware API". It is **not** the middleware feature in LangChain or in Microsoft Agent Framework. Those are hooks inside an agent's loop. AMW is a separate gateway outside the agent, in front of an MCP tool.
+
+## The problem it solves
+
+- An AI agent retries a tool call after a timeout and the action runs twice (for example, a refund paid twice).
+- After a timeout nobody can prove whether the action ran.
+- Someone outside engineering, such as a finance owner or an auditor, needs to check the record.
+
+## How it works
+
+- Permit: a signed grant that limits an agent to specified tools, a budget, and an expiry.
+- Request key: the Idempotency-Key header that identifies a request for retry handling. The caller mints it and keeps it across retries.
+- Retry: for a finalized call, a retry with the same key and payload returns the original receipt instead of dispatching again. A new key is a new request. The same key with a changed payload is rejected.
+- Receipt: a signed record of a call's outcome and hashes of its request and response. Offline verification checks the signature against a trusted key set.
+- Credits: internal metering units, not money.
+
+## Who it is for
+
+Developers whose AI agents call real tools and APIs. Buyers: platform engineering, AI infrastructure, and security teams operating consequential autonomous actions. A good fit is one internal MCP tool where a duplicate call costs real money.
+
+Not a fit: governance across every tool and framework at once; tool calls that are cheap and already idempotent; a certified compliance product; identity and SSO for agents.
+
+## Limits (state these, do not infer past them)
+
+- AMW is not exactly once. The upstream tool must honor the forwarded request key to avoid duplicate downstream effects.
+- delivery_uncertain means the call was charged but the outcome is unknown. It is never resent automatically and needs reconciliation.
+- Receipts sign hashes, not content, and do not prove the downstream effect.
+- Preview. The supported pilot is one operator-configured HTTPS Streamable HTTP MCP origin and one exact tool, single tenant.
+- No SOC 2 or EU AI Act claim. No certifications.
+- Pricing: free sandbox demo key, no account needed. The paid pilot is a Preview offer, bounded to one tool, and priced after fit is established. No public price list.
+
+## Key pages
+
+- [What is AMW](https://www.agentmiddleware.dev/docs/what-is-amw/): the product in brief
+- [What is Agent Middleware](https://www.agentmiddleware.dev/what-is-agent-middleware/): disambiguation from LangChain and Microsoft Agent Framework middleware
+- [Calls and request keys](https://www.agentmiddleware.dev/docs/calls-and-request-keys/): how retries and keys work
+- [Idempotent agent tool calls](https://www.agentmiddleware.dev/guides/idempotent-agent-tool-calls/): how to stop retries from running twice
+- [Prevent a double refund after timeout](https://www.agentmiddleware.dev/guides/agent-refunded-twice-after-timeout/): refund retry safety
+- [Put a refund tool behind AMW](https://www.agentmiddleware.dev/docs/put-a-refund-tool-behind-amw/): configuring one refund MCP tool
+- [Compare](https://www.agentmiddleware.dev/compare/): AMW against policy gateways, audit layers and reliability libraries
+- [MCP gateways and retry safety](https://www.agentmiddleware.dev/compare/mcp-gateways-retry-safety/): Portkey, LiteLLM, Temporal, Restate, protect-mcp
+- [Limits](https://www.agentmiddleware.dev/docs/limits/): the supported boundary
+- [Proof](https://www.agentmiddleware.dev/proof/): a published receipt and offline verifier
+- [Pilot](https://www.agentmiddleware.dev/pilot/): paid pilot for one tool
+- [Source](https://github.com/agentmiddleware/agent-middleware): gateway source (Fair Source, FSL-1.1-ALv2); spec, verifier, SDKs, integrations and examples Apache 2.0
+- [Python SDK](https://pypi.org/project/amw-sdk/): amw-sdk on PyPI
+- [MCP registry entry](https://registry.modelcontextprotocol.io/v0/servers?search=agentmiddleware): io.github.agentmiddleware/agent-middleware
+
+## Integrations
+
+MCP (standard POST /mcp), LangChain, CrewAI, AutoGen, OpenAI Agents. Python SDK amw-sdk. TypeScript verifier.
+
+---
+
+This origin is the human site. Request a sandbox demo key
 at https://www.agentmiddleware.dev/ with no account needed. The /demo-key/ page
 is the fallback without JavaScript. Production keys are issued to design
 partners. The site does not execute protected tools.
@@ -53,7 +109,7 @@ authentication or permit checks.
 
 ## Authority
 
-Protected routes use the X-API-Key header. Free sandbox demo keys are available
+Protected routes use the X-API-Key header. Request a free sandbox demo key
 at https://www.agentmiddleware.dev/ with no account needed. Production keys
 are issued to design partners (Preview).
 
@@ -67,6 +123,13 @@ export AMW_API_KEY and AMW_WALLET_ID, and run
 partner.echo, calls it, retries with the same request key, and checks the
 receipt offline. The curl walkthrough at /demo-key/ uses POST /mcp.
 
+The hosted demo requires partner.echo. If the tool is missing or key issuance
+returns HTTP 503, stop and do not request a replacement key. Verify the
+historical sample offline at https://www.agentmiddleware.dev/proof/ or run
+a separate local demo at https://www.agentmiddleware.dev/docs/run-locally/.
+For an interrupted call, check https://www.agentmiddleware.dev/demo-key/#check-call
+with the original wallet, permit and request key before retrying.
+
 ## Published receipt proof
 
 The public proof page is:
@@ -77,6 +140,13 @@ It labels the evidence as a self-issued sample issued on @@PROOF_RECEIPT_ISSUED@
 not customer traction and not a test of the deployment running today. The exact portable receipt and matching key snapshot can be checked
 offline with the standalone verifier published next to them. The receipt, key,
 and verifier files are all public.
+
+The interactive sandbox walkthrough at https://www.agentmiddleware.dev/#retry-demo
+plays a recorded payout, lost reply, retry and changed amount. Its companion
+receipt is at https://www.agentmiddleware.dev/proof/?sample=replay#inspector.
+For that separate local sample, use the issuer label http://sandbox. The browser
+inspector verifies the signature against the supplied snapshot. The trace
+contains the dispatch and debit counts. No real money moved.
 
 ## Check it today, no access needed
 
@@ -98,8 +168,7 @@ Pin the expected issuer separately from the HTTP address for live verification.
 Keyless live calls: curl -sS https://api.agentmiddleware.dev/health and
 https://api.agentmiddleware.dev/.well-known/trust-keys.json. Public API contract:
 https://api.agentmiddleware.dev/openapi.json and https://api.agentmiddleware.dev/docs.
-The free sandbox demo key can run the demo tool. Production tool calls need a
-design partner key (Preview).
+Production tool calls need a design partner key (Preview).
 
 ## Try the complete loop locally (public source)
 
@@ -119,7 +188,9 @@ Watch it prove itself (no server, one command):
 
 1. Run `cd gateway`, then `make prove-trust-plane`.
 
-Both use a throwaway local SQLite database and real FastAPI routes. They
+The quickstart keeps its databases and signing seed under gateway/data/quickstart
+by default. Treat this directory as private. The proof command resets its
+own disposable SQLite database. Both paths exercise real FastAPI routes and
 demonstrate permit → invoke → charge → signed receipt → replay. For a finalized
 request, a retry with the same key returns the original receipt instead of
 dispatching again. An action outside the permit scope is denied. These are
@@ -132,6 +203,7 @@ https://www.agentmiddleware.dev/
 https://www.agentmiddleware.dev/pilot/ (pilot details and calculator)
 https://www.agentmiddleware.dev/proof/ (download a receipt and verify it offline)
 https://www.agentmiddleware.dev/compare/ (named alternatives, including the rows this loses)
+https://www.agentmiddleware.dev/compare/mcp-gateways-retry-safety/
 https://github.com/agentmiddleware/agent-middleware (public source repository)
 
 ## Longer machine brief
@@ -143,3 +215,5 @@ https://www.agentmiddleware.dev/llms-full.txt
 ## Security contact
 
 https://www.agentmiddleware.dev/.well-known/security.txt
+
+@@REQUEST_KEYS@@

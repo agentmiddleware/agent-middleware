@@ -13,6 +13,15 @@ from app.db.models import ReceiptResolutionModel
 from app.services.signing_keys import RECEIPT_CANONICALIZATION
 
 
+class ResolutionCreateRequest(BaseModel):
+    outcome: Literal["confirmed_success", "confirmed_not_delivered"]
+    # When true with confirmed_not_delivered, clears a stranded
+    # wire_send_started_at on a parked delivery_uncertain attempt so a dead
+    # worker cannot block refund forever. Does not unlock by stamp age alone;
+    # a still-claimed attempt is refused. Audited on the settle request.
+    abandon_in_flight_send: bool = False
+
+
 class ResolutionResponse(BaseModel):
     version: Literal["resolution-v0.1", "resolution-v0.2"]
     evidence: dict[str, Any] | None = None

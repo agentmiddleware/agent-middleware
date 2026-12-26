@@ -47,3 +47,15 @@ regexTarget = "match"
 regexes = [
   '''(?i)(?:EXAMPLE|PLACEHOLDER|DUMMY|REDACTED|changeme|xxxxxxxx)''',
 ]
+
+# A dataclass field or parameter annotated with a `cryptography` key class, for
+# example `private_key: Ed25519PrivateKey`. The "value" is a class name, not key
+# material. Scoped to the generic-api-key rule and to the exact class names, so
+# an assigned string or bytes value is still reported.
+[[allowlists]]
+description = "Type annotation naming a cryptography key class (generic-api-key only)"
+targetRules = ["generic-api-key"]
+regexTarget = "match"
+regexes = [
+  '''^\w*key:\s*(?:Ed25519|Ed448|X25519|X448|RSA|EllipticCurve)(?:Private|Public)Key$''',
+]

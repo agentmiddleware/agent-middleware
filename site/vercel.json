@@ -5,7 +5,7 @@
   "cleanUrls": true,
   "headers": [
     {
-      "source": "/(.*)",
+      "source": "/(.+)",
       "headers": [
         { "key": "X-Content-Type-Options", "value": "nosniff" },
         { "key": "X-Frame-Options", "value": "SAMEORIGIN" },
@@ -21,7 +21,23 @@
       ]
     },
     {
-      "source": "/:asset(styles.css|fonts.css|a11y.js|a11y-preload.js|analytics.js|posthog.js|utm-capture.js|home-key.js|demo-client.js|wave.js|arcade-boot.js|arcade.js|arcade.css|favicon.svg|e2b-startups-badge-black.svg|social-card.png)",
+            "source": "/",
+            "headers": [
+                      { "key": "X-Content-Type-Options", "value": "nosniff" },
+                      { "key": "X-Frame-Options", "value": "SAMEORIGIN" },
+                      { "key": "Referrer-Policy", "value": "strict-origin-when-cross-origin" },
+                      {
+                                  "key": "Strict-Transport-Security",
+                                  "value": "max-age=63072000; includeSubDomains"
+                      },
+                      {
+              "key": "Content-Security-Policy",
+                                  "value": "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'self'; form-action 'none'; script-src 'self' https://cdn.botpress.cloud https://files.bpcontent.cloud; style-src 'self' https://fonts.googleapis.com; style-src-elem 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self' https://us.i.posthog.com https://api.agentmiddleware.dev https://cqtlzicxmaklslvxderm.supabase.co https://webchat.botpress.cloud; manifest-src 'self'; upgrade-insecure-requests"
+                      }
+            ]
+    },
+        {
+      "source": "/:asset(styles.css|fonts.css|home.css|a11y.js|a11y-preload.js|analytics.js|posthog.js|utm-capture.js|home-key.js|retry-demo.js|experience.css|demo-client.js|wave.js|arcade-boot.js|arcade.js|arcade.css|favicon.svg|e2b-startups-badge-black.svg|gateway.svg|social-card.png)",
       "headers": [
         {
           "key": "Cache-Control",
@@ -324,6 +340,41 @@
     {
       "source": "/compare",
       "destination": "/compare/",
+      "permanent": true
+    },
+    {
+      "source": "/compare/mcp-gateways-retry-safety",
+      "destination": "/compare/mcp-gateways-retry-safety/",
+      "permanent": true
+    },
+    {
+      "source": "/what-is-agent-middleware",
+      "destination": "/what-is-agent-middleware/",
+      "permanent": true
+    },
+    {
+      "source": "/guides/idempotent-agent-tool-calls",
+      "destination": "/guides/idempotent-agent-tool-calls/",
+      "permanent": true
+    },
+    {
+      "source": "/guides/agent-refunded-twice-after-timeout",
+      "destination": "/guides/agent-refunded-twice-after-timeout/",
+      "permanent": true
+    },
+    {
+      "source": "/guides/ai-agent-spending-cap-and-expiry",
+      "destination": "/guides/ai-agent-spending-cap-and-expiry/",
+      "permanent": true
+    },
+    {
+      "source": "/guides/prove-ai-agent-refund-ran",
+      "destination": "/guides/prove-ai-agent-refund-ran/",
+      "permanent": true
+    },
+    {
+      "source": "/guides/ai-agent-tool-call-timeout-retry",
+      "destination": "/guides/ai-agent-tool-call-timeout-retry/",
       "permanent": true
     },
     {

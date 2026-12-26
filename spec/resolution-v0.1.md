@@ -38,10 +38,16 @@ The v0.1 verifier checks that `signing_input` itself is canonical and that
 
 The two outcomes are statements by the issuing gateway about a provider
 reconciliation. `confirmed_success` says the provider confirmed delivery;
-`confirmed_not_delivered` says the provider confirmed no delivery. Neither
-outcome, by itself, states that a debit or refund occurred. SEL-352 provides
-the append operation but does not call it from SEL-351's provider-outcome
-commit path.
+`confirmed_not_delivered` says the provider confirmed no delivery.
+
+When the gateway settles a resolution through
+`POST /v1/receipts/{receipt_id}/resolution` (bootstrap admin) or through a
+reconciler append of `confirmed_success` after a proven status lookup:
+`confirmed_success` keeps the original debit; `confirmed_not_delivered`
+refunds that debit and releases the reserved permit budget for the linked
+MCP dispatch attempt. The original receipt bytes and outcome stay
+`delivery_uncertain`. A bare status lookup answer of not delivered never
+auto appends `confirmed_not_delivered`.
 
 ## Portable response and authorized reads
 
@@ -57,6 +63,11 @@ outside the signature; the signed bytes remain the source of truth.
 
 - `GET /v1/receipts/{receipt_id}/resolution` returns one record by original
   receipt, or 404 when no resolution exists. Reading it requires receipt access.
+- `POST /v1/receipts/{receipt_id}/resolution` with body
+  `{"outcome":"confirmed_success"|"confirmed_not_delivered"}` appends a
+  resolution and settles the debit as described above. Bootstrap admin only.
+  Same outcome replays the existing record and finishes an interrupted
+  settlement; a conflicting outcome returns 409.
 - `GET /v1/receipts/resolutions/wallet/{wallet_id}?limit=...&offset=...`
   returns a page ordered by `sequence` with `records`, `total`, `limit`,
   `offset`, `has_more`, and `next_offset`. Reading it requires access to that

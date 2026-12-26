@@ -1479,6 +1479,38 @@ async def test_initialize_and_checkpoint_failures_are_pre_dispatch() -> None:
 
 
 @pytest.mark.anyio
+async def test_generic_before_send_failure_after_claim_is_delivery_uncertain() -> None:
+    """Bugbot: fence Exception after claim must not use pre-dispatch compensation."""
+    adapter = UpstreamMcpAdapter(_configuration())
+    _mark_discovered(adapter)
+    session = FakeSession()
+    _bind_session(adapter, session)
+    claimed = False
+
+    async def before_dispatch() -> None:
+        nonlocal claimed
+        claimed = True
+
+    async def before_send() -> None:
+        raise RuntimeError("fence_db_blip")
+
+    with pytest.raises(UpstreamMcpDeliveryUncertainError) as failure:
+        await adapter.call_tool(
+            {},
+            invocation_id="inv-fence-fail",
+            idempotency_key="idem-fence-fail",
+            before_dispatch=before_dispatch,
+            before_send=before_send,
+        )
+
+    assert claimed is True
+    assert failure.value.dispatch_started is True
+    assert failure.value.http_error_code == "upstream_dispatch_send_fence_failed"
+    assert failure.value.code == "upstream_delivery_uncertain"
+    assert "call_tool" not in session.events
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize(
     "cleanup_error",
     [

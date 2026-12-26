@@ -36,6 +36,8 @@ from typing import Any
 
 import httpx
 
+from failure_lab.effect_ledger import EFFECT_FATE_RESULT_ONLY, EFFECT_FATE_UNCOMMITTED
+
 # Request kinds the layer recognizes. Anything else passes through.
 KIND_TOOLS_CALL = "tools_call"  # MCP tools/call (the gateway path)
 KIND_INITIALIZE = "initialize"  # MCP initialize (pre-dispatch on the gateway path)
@@ -71,6 +73,25 @@ class FaultMode(str, Enum):
     #: this is ``os._exit``; in-process the layer marks itself down and
     #: refuses connections until :meth:`FaultInjector.restart`.
     CRASH_AFTER_EXECUTION = "crash_after_execution"
+    #: The tool runs and answers a normal success, but its write never
+    #: becomes durable: no effect row and no stored result. A success with
+    #: nothing behind it. Needs ``operation_id`` on the plan.
+    SUCCESS_WITHOUT_EFFECT = "success_without_effect"
+    #: The tool runs, answers a normal success and stores that success as its
+    #: native idempotency result, but never writes the effect row. A later
+    #: same payload call replays a success whose original never landed.
+    #: Needs ``operation_id`` on the plan.
+    STORED_SUCCESS_WITHOUT_EFFECT = "stored_success_without_effect"
+
+
+#: Modes that change what the tool makes durable rather than what reaches the
+#: caller. They are applied by the tool body through
+#: :meth:`FaultInjector.take_fate`, so the answer the caller gets is the one
+#: the real tool built.
+EFFECT_FATE_MODES = {
+    FaultMode.SUCCESS_WITHOUT_EFFECT: EFFECT_FATE_UNCOMMITTED,
+    FaultMode.STORED_SUCCESS_WITHOUT_EFFECT: EFFECT_FATE_RESULT_ONLY,
+}
 
 
 @dataclass
@@ -142,6 +163,7 @@ class FaultInjector:
         self._crossings: list[Crossing] = []
         self._sequence = 0
         self._lock = threading.Lock()
+        self._fates: dict[str, str] = {}
         self.crashed = False
 
     # -- arming -----------------------------------------------------------
@@ -161,6 +183,15 @@ class FaultInjector:
         """Bring a crashed in-process downstream back up."""
         with self._lock:
             self.crashed = False
+
+    def stage_fate(self, operation_id: str, fate: str) -> None:
+        with self._lock:
+            self._fates[operation_id] = fate
+
+    def take_fate(self, operation_id: str) -> str | None:
+        """Hand the tool body the effect fate staged for this operation, once."""
+        with self._lock:
+            return self._fates.pop(operation_id, None)
 
     def armed(self) -> list[FaultPlan]:
         with self._lock:
@@ -502,6 +533,26 @@ class FaultInjectionMiddleware:
                 delivered=False,
             )
             raise httpx.ConnectError("failure_lab: connection refused before execution")
+
+        if mode in EFFECT_FATE_MODES:
+            if operation_id is None:
+                raise RuntimeError(f"{mode.value} needs a request with an operation_id")
+            self.injector.stage_fate(operation_id, EFFECT_FATE_MODES[mode])
+            try:
+                status, messages = await _run_capturing(self.app, scope, replay)
+            finally:
+                # A request the tool rejected before executing leaves nothing
+                # staged for the next one.
+                self.injector.take_fate(operation_id)
+            self.injector._record(
+                **record_fields,
+                fault=mode.value,
+                reached_tool=True,
+                tool_status=status,
+                delivered=True,
+            )
+            await _forward(send, messages)
+            return
 
         # Every remaining mode executes the tool first.
         status, messages = await _run_capturing(self.app, scope, replay)

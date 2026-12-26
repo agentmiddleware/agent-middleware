@@ -28,6 +28,7 @@ from app.db.models import (
     McpDispatchAttemptModel,
     PermitModel,
     ReceiptModel,
+    ReceiptResolutionModel,
     WalletModel,
 )
 from app.schemas.billing import AlertType
@@ -1750,30 +1751,46 @@ class PermitService:
                         subject_key_id=permit_owner.subject_key_id,
                         error=PermitAccessDeniedError,
                     )
-                    # Only a terminal returned_error attempt has a reservation
-                    # to give back. Releasing budget for a prepared or
-                    # dispatched attempt frees credits that attempt may still
-                    # go on to spend, so the cap would be enforced against a
-                    # reservation that no longer exists. This pre-check is the
-                    # contract; the guarded claim below is the once-only gate.
-                    if attempt.state != "returned_error":
-                        from app.db.models import LedgerEntryModel
-                        from app.services.receipt_resolutions import (
-                            operator_refund_authorized,
-                        )
-
-                        refund = await session.get(
-                            LedgerEntryModel, f"refund-{attempt.ledger_entry_id}"
-                        )
+                    # returned_error: confirmed failure compensation.
+                    # delivery_uncertain: only after a signed
+                    # confirmed_not_delivered resolution (settlement). Releasing
+                    # budget for a prepared or claimed attempt that may still
+                    # send would under-count spent_credits. This pre-check is
+                    # the contract; the guarded claim below is the once-only gate.
+                    if attempt.state == "returned_error":
+                        pass
+                    elif attempt.state == "delivery_uncertain":
+                        receipt = (
+                            await session.execute(
+                                select(ReceiptModel).where(
+                                    cast(
+                                        ColumnElement[bool],
+                                        ReceiptModel.dispatch_attempt_id
+                                        == attempt.attempt_id,
+                                    )
+                                )
+                            )
+                        ).scalar_one_or_none()
+                        resolution = None
+                        if receipt is not None:
+                            resolution = (
+                                await session.execute(
+                                    select(ReceiptResolutionModel).where(
+                                        cast(
+                                            ColumnElement[bool],
+                                            ReceiptResolutionModel.receipt_id
+                                            == receipt.receipt_id,
+                                        )
+                                    )
+                                )
+                            ).scalar_one_or_none()
                         if (
-                            attempt.state != "delivery_uncertain"
-                            or not await operator_refund_authorized(session, attempt_id)
-                            or refund is None
-                            or refund.wallet_id != attempt.wallet_id
-                            or refund.action != "refund"
-                            or refund.correlation_id != attempt.ledger_entry_id
+                            resolution is None
+                            or resolution.outcome != "confirmed_not_delivered"
                         ):
                             raise PermitError("dispatch_budget_release_state_invalid")
+                    else:
+                        raise PermitError("dispatch_budget_release_state_invalid")
                     if attempt.budget_released_at is not None:
                         return False
                     # A stale sweep may already hold this attempt. Recheck
@@ -1943,7 +1960,11 @@ class PermitService:
         ``failed_unrefunded`` receipt counts as consumed unless its refund
         is proven complete -- an exactly-matching refund ledger entry *and*
         an idempotency record carrying the resolved reconciliation state --
-        so a half-finished refund is never credited back twice.
+        so a half-finished refund is never credited back twice. A
+        ``delivery_uncertain`` receipt with a signed
+        ``confirmed_not_delivered`` resolution is excluded only when both
+        ``debit_refunded_at`` and ``budget_released_at`` are set, so an
+        incomplete settlement is never credited back twice.
 
         Read-only: it issues no writes and takes no locks, which is what
         lets ``reconcile_budgets`` reuse it to *report* drift on live
@@ -2089,26 +2110,69 @@ class PermitService:
                     and state.get("ledger_entry_id") == failed_receipt_by_id[receipt_id]
                 ):
                     resolved_receipt_ids.add(receipt_id)
-        # Signed intent alone is insufficient: require the exact durable refund.
-        for receipt_id, outcome, _credits, ledger_id, _wallet in receipt_rows:
-            if (
-                outcome != "delivery_uncertain"
-                or ledger_id not in exact_refunded_ledger_ids
-            ):
-                continue
-            resolution = await session.scalar(
-                select(ReceiptResolutionModel).where(
-                    ReceiptResolutionModel.receipt_id == receipt_id,
-                    cast(
-                        ColumnElement[bool],
-                        ReceiptResolutionModel.outcome == "confirmed_not_delivered",
-                    ),
+        uncertain_receipt_ids = [
+            receipt_id
+            for (
+                receipt_id,
+                outcome,
+                _credits,
+                _ledger_entry_id,
+                _wallet_id,
+            ) in receipt_rows
+            if outcome == "delivery_uncertain"
+        ]
+        settled_uncertain_receipt_ids: set[str] = set()
+        if uncertain_receipt_ids:
+            settled_rows = (
+                await session.execute(
+                    select(
+                        cast(Any, ReceiptModel.receipt_id),
+                    )
+                    .join(
+                        ReceiptResolutionModel,
+                        cast(
+                            ColumnElement[bool],
+                            ReceiptResolutionModel.receipt_id
+                            == ReceiptModel.receipt_id,
+                        ),
+                    )
+                    .join(
+                        McpDispatchAttemptModel,
+                        cast(
+                            ColumnElement[bool],
+                            McpDispatchAttemptModel.attempt_id
+                            == ReceiptModel.dispatch_attempt_id,
+                        ),
+                    )
+                    .where(
+                        cast(
+                            ColumnElement[bool],
+                            cast(Any, ReceiptModel.receipt_id).in_(
+                                uncertain_receipt_ids
+                            ),
+                        ),
+                        cast(
+                            ColumnElement[bool],
+                            ReceiptResolutionModel.outcome == "confirmed_not_delivered",
+                        ),
+                        cast(
+                            ColumnElement[bool],
+                            cast(Any, McpDispatchAttemptModel.debit_refunded_at).is_not(
+                                None
+                            ),
+                        ),
+                        cast(
+                            ColumnElement[bool],
+                            cast(
+                                Any, McpDispatchAttemptModel.budget_released_at
+                            ).is_not(None),
+                        ),
+                    )
                 )
-            )
-            if resolution is not None:
-                evidence = json.loads(resolution.evidence or "{}")
-                if evidence.get("refund_entry_id") == f"refund-{ledger_id}":
-                    resolved_receipt_ids.add(receipt_id)
+            ).all()
+            settled_uncertain_receipt_ids = {
+                receipt_id for (receipt_id,) in settled_rows
+            }
         consumed_decimal = sum(
             (
                 Decimal(str(credits))
@@ -2120,12 +2184,15 @@ class PermitService:
                     _wallet_id,
                 ) in receipt_rows
                 if (
-                    outcome in {"success", "delivery_uncertain", "response_rejected"}
-                    and receipt_id not in resolved_receipt_ids
-                )
-                or (
-                    outcome == "failed_unrefunded"
-                    and receipt_id not in resolved_receipt_ids
+                    outcome in {"success", "response_rejected"}
+                    or (
+                        outcome == "delivery_uncertain"
+                        and receipt_id not in settled_uncertain_receipt_ids
+                    )
+                    or (
+                        outcome == "failed_unrefunded"
+                        and receipt_id not in resolved_receipt_ids
+                    )
                 )
             ),
             Decimal("0"),

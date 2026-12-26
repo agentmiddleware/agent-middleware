@@ -14,6 +14,7 @@ from sqlalchemy.sql.elements import ColumnElement
 
 from app.core.build_metadata import get_build_commit_sha
 from app.core.config import DuplicateGuardMode, get_settings
+from app.core.langfuse_tracing import current_invoke_trace_id
 from app.core.resilience import run_with_write_conflict_retry
 from app.core.time import utc_now
 from app.db.database import get_session_factory
@@ -210,6 +211,7 @@ def receipt_model_to_response(model: ReceiptModel) -> ReceiptResponse:
         prev_receipt_digest=model.prev_receipt_digest,
         upstream_honors_idempotency_key=model.upstream_honors_idempotency_key,
         upstream_status_check_supported=model.upstream_status_check_supported,
+        langfuse_trace_id=model.langfuse_trace_id,
         constraints_evaluated=_loads_dict(model.constraints_evaluated_json),
         created_at=model.created_at,
         signature=model.signature,
@@ -825,6 +827,7 @@ class ReceiptService:
                 prev_receipt_digest=effective_prev_receipt_digest,
                 upstream_honors_idempotency_key=effective_upstream_honors,
                 upstream_status_check_supported=effective_upstream_status,
+                langfuse_trace_id=current_invoke_trace_id(),
                 constraints_evaluated=replay_constraints,
                 action_binding=action_binding,
             )

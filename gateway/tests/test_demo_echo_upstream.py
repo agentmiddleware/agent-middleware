@@ -23,9 +23,12 @@ from app.routers import demo_keys
 from app.schemas.billing import ServiceCategory
 from app.services import service_registry, upstream_mcp
 from app.services.service_registry import ServiceRegistry
+from app.services import partner_echo_tool
 from app.services.upstream_mcp import (
+    DemoEchoFailureReason,
     UpstreamMcpAdapter,
     UpstreamMcpConfigurationError,
+    demo_echo_registration_issue,
     is_demo_echo_available,
     is_demo_echo_registered,
     register_configured_upstream_mcp,
@@ -393,6 +396,81 @@ async def test_local_callable_only_qualifies_for_legacy_local_demo(monkeypatch):
     assert not is_demo_echo_registered(registry, settings=config)
     config.MCP_DEMO_ECHO_ENABLED = False
     config.ENVIRONMENT = "staging"
+    assert not is_demo_echo_registered(registry, settings=config)
+
+
+def _register_opt_in_partner_echo(registry: ServiceRegistry) -> None:
+    registry.register_local(
+        service_id=TOOL,
+        name=partner_echo_tool.PARTNER_ECHO_TOOL_NAME,
+        description="Opt-in via ENABLE_PARTNER_ECHO_TOOL.",
+        category=ServiceCategory.AGENT_COMMS,
+        func=partner_echo_tool._echo,
+        input_model=partner_echo_tool.PartnerEchoInput,
+        credits_per_unit=partner_echo_tool.PARTNER_ECHO_CREDITS_PER_UNIT,
+        require_permit=True,
+    )
+
+
+def test_opt_in_partner_echo_qualifies_in_production_like_env():
+    registry = ServiceRegistry()
+    _register_opt_in_partner_echo(registry)
+    config = settings(
+        MCP_UPSTREAM_ENABLED=False,
+        MCP_DEMO_ECHO_ENABLED=False,
+        ENVIRONMENT="staging",
+        ENABLE_PARTNER_ECHO_TOOL=True,
+    )
+    assert is_demo_echo_registered(registry, settings=config)
+    assert demo_echo_registration_issue(registry, settings=config) is None
+
+
+def test_opt_in_partner_echo_still_checks_price_and_executor():
+    registry = ServiceRegistry()
+    _register_opt_in_partner_echo(registry)
+    config = settings(
+        MCP_UPSTREAM_ENABLED=False,
+        MCP_DEMO_ECHO_ENABLED=False,
+        ENVIRONMENT="staging",
+        ENABLE_PARTNER_ECHO_TOOL=True,
+        DEMO_MAX_PERMIT_CREDITS="0.5",
+    )
+    assert (
+        demo_echo_registration_issue(registry, settings=config)
+        == DemoEchoFailureReason.PRICE_OR_BUDGET_INVALID
+    )
+    config = settings(
+        MCP_UPSTREAM_ENABLED=False,
+        MCP_DEMO_ECHO_ENABLED=False,
+        ENVIRONMENT="staging",
+        ENABLE_PARTNER_ECHO_TOOL=True,
+    )
+    registry._func_registry.pop(TOOL)
+    assert (
+        demo_echo_registration_issue(registry, settings=config)
+        == DemoEchoFailureReason.EXECUTOR_MISSING
+    )
+
+
+def test_other_local_executor_still_rejected_in_production_like_env():
+    registry = ServiceRegistry()
+    registry.register_local(
+        service_id=TOOL,
+        name="echo",
+        description="local test",
+        category=ServiceCategory.PLATFORM_FEE,
+        func=lambda message: message,
+    )
+    config = settings(
+        MCP_UPSTREAM_ENABLED=False,
+        MCP_DEMO_ECHO_ENABLED=False,
+        ENVIRONMENT="staging",
+        ENABLE_PARTNER_ECHO_TOOL=True,
+    )
+    assert (
+        demo_echo_registration_issue(registry, settings=config)
+        == DemoEchoFailureReason.LOCAL_EXECUTOR_NOT_ALLOWED
+    )
     assert not is_demo_echo_registered(registry, settings=config)
 
 

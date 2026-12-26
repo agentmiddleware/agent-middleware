@@ -14,6 +14,7 @@ from app.core.config import get_settings
 from app.core.time import utc_now
 from app.services.outcome_adapters import (
     CALENDAR_ASSERTIONS,
+    CALENDAR_ASSERTIONS_ORIGINAL,
     CALENDAR_CONTRACT,
     CALENDAR_SOURCE,
     STRIPE_CONTRACT,
@@ -287,6 +288,44 @@ def test_strict_assertions_require_positive_correlated_observation():
     assert verify_assertions(CALENDAR_CONTRACT, "FAIL", results, digest, other)
     results[3]["result"] = "unestablished"
     assert not verify_assertions(CALENDAR_CONTRACT, "FAIL", results, digest, other)
+
+
+def test_calendar_assertions_accept_original_six_set():
+    digest = sha256_hex(EVENT)
+    other = sha256_hex({**EVENT, "end": EVENT["start"]})
+    six = [
+        {"assertion_id": name, "result": "satisfied"}
+        for name in CALENDAR_ASSERTIONS_ORIGINAL
+    ]
+    assert len(six) == 6
+    assert "summary-equals-intended" not in CALENDAR_ASSERTIONS_ORIGINAL
+    # The original six-assertion set verifies on a matching observation and
+    # still requires the observed digest to equal the intended one.
+    assert verify_assertions(CALENDAR_CONTRACT, "PASS", six, digest, digest)
+    assert not verify_assertions(CALENDAR_CONTRACT, "PASS", six, digest, other)
+    # NO_EVIDENCE under the original set: nothing observed, nothing established.
+    unestablished = [{**entry, "result": "unestablished"} for entry in six]
+    assert verify_assertions(
+        CALENDAR_CONTRACT, "NO_EVIDENCE", unestablished, digest, None
+    )
+    # A FAIL under the original set still needs the existence and marker
+    # assertions satisfied plus a contradicted one.
+    failed = [dict(entry) for entry in six]
+    failed[-1]["result"] = "contradicted"
+    assert verify_assertions(CALENDAR_CONTRACT, "FAIL", failed, digest, digest)
+    failed[0]["result"] = "unestablished"
+    assert not verify_assertions(CALENDAR_CONTRACT, "FAIL", failed, digest, digest)
+    # A five-assertion subset is incomplete under either accepted set.
+    assert not verify_assertions(CALENDAR_CONTRACT, "PASS", six[:-1], digest, digest)
+    # Six entries with the wrong membership fail: summary-equals-intended
+    # cannot stand in for a missing original assertion.
+    wrong = [
+        {"assertion_id": name, "result": "satisfied"}
+        for name in CALENDAR_ASSERTIONS
+        if name != "intended-calendar"
+    ]
+    assert len(wrong) == 6
+    assert not verify_assertions(CALENDAR_CONTRACT, "PASS", wrong, digest, digest)
 
 
 @pytest.mark.parametrize(

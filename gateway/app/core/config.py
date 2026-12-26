@@ -423,6 +423,14 @@ class Settings(BaseSettings):
     # production-like environments (startup refuses to boot without it).
     # See docs/api-key-hashing.md. Never log it.
     API_KEY_HASH_PEPPER: SecretStr = SecretStr("")
+    # Distinct wrong keys that may run scrypt per API key row per window. A
+    # key string that keeps a real key's public head reaches scrypt; past this
+    # budget, only keys still in the verified-key cache are accepted, expired
+    # entries included, and every other key is refused without scrypt. 0
+    # turns the budget off.
+    # See docs/api-key-hashing.md.
+    API_KEY_VERIFY_FAILURES_PER_WINDOW: int = Field(default=20, ge=0, le=10000)
+    API_KEY_VERIFY_FAILURE_WINDOW_SECONDS: float = Field(default=60.0, gt=0, le=3600)
     TYPESAFE_BASE_URL: str = "https://api.typesafe.ai"
     # Default repeat detection window in seconds. Duplicates outside this window
     # are not detected.
@@ -440,6 +448,9 @@ class Settings(BaseSettings):
     # 64 KiB partner); this is the floor under everything, `/mcp/messages`
     # included. Raise it only for an operator who has a route that needs it.
     MAX_REQUEST_BODY_BYTES: int = 1_048_576
+    # Largest body either MCP transport accepts. Both pre-scan the raw body
+    # for JSON nesting depth before parsing, so this bounds that scan as well.
+    MCP_MAX_REQUEST_BODY_BYTES: int = Field(default=262_144, ge=1024, le=1_048_576)
 
     # --- Phase 9: WebAuthn mock (tests/local only) ---
     # When true and py_webauthn is absent, verification can short-circuit.
@@ -502,6 +513,23 @@ class Settings(BaseSettings):
     # joined slot reuses its auto permit. With defaults the window is 120 s,
     # and a later identical retry runs and bills again.
     MCP_UNKEYED_RETRY_WINDOW_SECONDS: int = 300
+
+    # Seconds the unauthenticated /health/dependencies public report is
+    # reused before the probes run again. Each probe hits Postgres, Redis and
+    # the dispatch-attempt summary, so without a cache an anonymous caller
+    # sets the probe rate. 0 disables the cache (every request probes).
+    HEALTH_DEPENDENCIES_CACHE_SECONDS: float = Field(default=15.0, ge=0, le=300)
+
+    # Tools that never get a derived key. Where an unkeyed call would get one
+    # (POST /mcp, and the demo auto-permit path on /mcp/messages and
+    # /mcp/tools/{service_id}/invoke), a listed tool is refused with
+    # idempotency_key_required before any permit, dispatch or debit, so a
+    # retry that arrives after the retry window cannot run and bill a second
+    # time. Comma-separated tool names exactly as tools/list returns them; "*"
+    # lists every tool backed by a configured upstream MCP server. A name that
+    # matches no tool has no effect and is logged at startup. Empty (default)
+    # keeps the retry window for every mutating tool.
+    MCP_IDEMPOTENCY_KEY_REQUIRED_TOOLS: str = ""
 
     @field_validator("MCP_UNKEYED_RETRY_WINDOW_SECONDS")
     @classmethod

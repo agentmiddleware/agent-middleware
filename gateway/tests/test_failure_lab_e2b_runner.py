@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 import runpy
 import signal
 import subprocess
@@ -473,6 +474,41 @@ def test_die_after_install_unblocks_signal_watcher():
         runner["_stop_shutdown_watcher"]()
         for watcher in watchers:
             watcher.join(timeout=2.0)
+
+
+def test_watcher_retries_interrupted_read_and_still_kills(monkeypatch):
+    """An InterruptedError on the watcher read must not skip the kill pass.
+
+    Current main reads the wakeup pipe once. If that read raises
+    InterruptedError, the watcher thread dies and tracked sandboxes are not
+    killed. The retry loop must keep reading and still run the kill pass.
+    """
+    runner = runpy.run_path(str(RUNNER))
+    globals_ = runner["_shutdown_watcher"].__globals__
+    kills: list[str] = []
+    globals_["_LIVE_SANDBOXES"].add(_FakeSandbox("sbx-int", kills))
+
+    real_read = os.read
+    interrupted = {"done": False}
+
+    def _read_once_interrupted(fd: int, n: int) -> bytes:
+        if fd == globals_["_WAKEUP_R"] and not interrupted["done"]:
+            interrupted["done"] = True
+            raise InterruptedError()
+        return real_read(fd, n)
+
+    monkeypatch.setattr(os, "read", _read_once_interrupted)
+    runner["_install_signal_handlers"]()
+    try:
+        runner["_begin_shutdown"]()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and kills != ["sbx-int"]:
+            time.sleep(0.01)
+        assert interrupted["done"] is True
+        assert kills == ["sbx-int"]
+        assert globals_["_KILL_PASS_STARTED"].is_set()
+    finally:
+        runner["_stop_shutdown_watcher"]()
 
 
 def test_payload_refuses_pack_path_symlink_to_filtered_directory(tmp_path, capsys):

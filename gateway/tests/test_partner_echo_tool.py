@@ -89,6 +89,7 @@ def test_partner_echo_single_tool_conflict_names_both_settings(echo_flag, monkey
     settings = get_settings()
     monkeypatch.setattr(settings, "ENABLE_PARTNER_ECHO_TOOL", True)
     monkeypatch.setattr(settings, "MCP_DEMO_ECHO_ENABLED", False)
+    monkeypatch.setattr(settings, "MCP_UPSTREAM_ENABLED", True)
     monkeypatch.setattr(settings, "MCP_UPSTREAM_MULTI_TOOL_ENABLED", False)
     monkeypatch.setattr(settings, "MCP_UPSTREAM_PUBLIC_TOOL_ID", PARTNER_ECHO_TOOL_ID)
     with pytest.raises(UpstreamMcpConfigurationError) as exc_info:
@@ -97,3 +98,20 @@ def test_partner_echo_single_tool_conflict_names_both_settings(echo_flag, monkey
     assert "MCP_UPSTREAM_PUBLIC_TOOL_ID" in exc_info.value.detail
     assert "MCP_UPSTREAM_MULTI_TOOL_ENABLED" in exc_info.value.detail
     assert get_service_registry().get_local(PARTNER_ECHO_TOOL_ID) is None
+
+
+def test_partner_echo_registers_when_upstream_disabled_despite_retained_public_id(
+    echo_flag, monkeypatch
+):
+    echo_flag(False)
+    settings = get_settings()
+    monkeypatch.setattr(settings, "ENABLE_PARTNER_ECHO_TOOL", True)
+    monkeypatch.setattr(settings, "MCP_DEMO_ECHO_ENABLED", False)
+    monkeypatch.setattr(settings, "MCP_UPSTREAM_ENABLED", False)
+    monkeypatch.setattr(settings, "MCP_UPSTREAM_MULTI_TOOL_ENABLED", False)
+    monkeypatch.setattr(settings, "MCP_UPSTREAM_PUBLIC_TOOL_ID", PARTNER_ECHO_TOOL_ID)
+    sync_partner_echo_tool_registration()
+    record = get_service_registry().get_local(PARTNER_ECHO_TOOL_ID)
+    assert record is not None
+    assert record["execution_backend"] == "local"
+    assert record["is_executable"] is True

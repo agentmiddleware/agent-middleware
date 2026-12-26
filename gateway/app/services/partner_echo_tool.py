@@ -166,7 +166,8 @@ def sync_partner_echo_tool_registration() -> None:
         # naming the conflicting settings (the upstream conflict guard in
         # register_configured_upstream_mcp stays as the backstop).
         if (
-            not settings.MCP_UPSTREAM_MULTI_TOOL_ENABLED
+            settings.MCP_UPSTREAM_ENABLED
+            and not settings.MCP_UPSTREAM_MULTI_TOOL_ENABLED
             and settings.MCP_UPSTREAM_PUBLIC_TOOL_ID == PARTNER_ECHO_TOOL_ID
         ):
             from .upstream_mcp import UpstreamMcpConfigurationError

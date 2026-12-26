@@ -6,7 +6,12 @@ and the measurements are all in this repository.
 ```bash
 make failure-lab-suite      # the fast tier
 make failure-lab-all        # every scenario, including the crash and concurrency tests
+make failure-lab-recovery   # offline provider and signed operation regressions
 ```
+
+The [recovery tests](provider-recovery.md) run separately from the numbered
+scenarios. They exercise the actual gateway and SDK against test providers.
+They leave the original T03 and T06 controls and evidence format unchanged.
 
 > **There are two failure labs in this repository and they are not the
 > same thing.** [`failure-lab.md`](failure-lab.md) documents

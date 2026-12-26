@@ -132,3 +132,40 @@ async def test_signed_refund_receipt_and_readback_share_one_operation(
                 }
     finally:
         adapters.unregister_read_back(wallet_id=wallet, tool=_TOOL)
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_restarted_sdk_replays_signed_operation_and_detects_drift(client, pilot):
+    from amw import IdempotencyConflictError, request_key
+
+    agent = await pilot.issue(client)
+    identity = {
+        "principal": pilot.policy["principal"],
+        "provider_target": pilot.policy["provider_target"],
+        "business_operation_id": pilot.operation,
+    }
+
+    async def invoke(args):
+        # Rebuild the client, request key and signed grant each time.
+        async with AgentMiddlewareClient(
+            api_key=agent["agent_headers"]["X-API-Key"],
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as sdk:
+            return await sdk.invoke_tool(
+                _TOOL,
+                args,
+                wallet_id=agent["agent_wallet_id"],
+                permit_id=agent["permit_id"],
+                idempotency_key=request_key.for_operation(**identity),
+                intent=pilot.sign(
+                    agent, effect_hash=hashlib.sha256(dumps(args)).hexdigest()
+                ),
+            )
+
+    original = await invoke({"message": "hello"})
+    replay = await invoke({"message": "hello"})
+    assert original.receipt.receipt_id == replay.receipt.receipt_id
+    with pytest.raises(IdempotencyConflictError, match="idempotency_key_reused"):
+        await invoke({"message": "different"})
+    assert pilot.upstream.dispatch_count == 1

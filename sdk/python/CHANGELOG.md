@@ -27,6 +27,9 @@ Both HTTP clients report the SDK version in their User-Agent header.
 
 ### Added
 
+- `request_key.for_operation()` derives a stable request key from the principal,
+  provider target and business operation ID. It leaves existing keys and
+  automatic argument-based derivation unchanged.
 - `ActionToolBinding` and `action_payload_hash(binding, wallet_id, arguments)`
   compute the gateway-compatible `amw-action-json-v1` digest offline, including
   restricted schema validation and defaults. No gateway dependency is required.

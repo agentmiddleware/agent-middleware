@@ -493,6 +493,17 @@ jobs:
           RUN_POSTGRES_CONCURRENCY_TESTS: "1"
         run: |
           uv run --no-sync pytest -q tests/test_action_postgres.py tests/test_permit_postgres_concurrency.py tests/test_duplicate_guard_postgres_concurrency.py tests/test_action_database_guard.py --timeout 300
+      - name: Recovery and provider read-back tests on Postgres
+        env:
+          DATABASE_URL: postgresql+asyncpg://sellers@127.0.0.1:55439/amw_action_ci
+          ENVIRONMENT: test
+        # Keep the asyncpg pool and the tests on the same event loop.
+        run: >-
+          uv run --no-sync python -m pytest -q -rs --timeout 300
+          -o asyncio_default_fixture_loop_scope=session
+          -o asyncio_default_test_loop_scope=session
+          tests/test_business_operation_recovery.py tests/test_returned_error_recovery.py
+          tests/test_outcome_rechecks.py tests/test_innovation_pilot.py tests/test_pilot_metrics.py
 
   postgres-proofs:
     # Runs the gateway tests that only prove their claim against a live

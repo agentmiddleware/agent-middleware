@@ -30,6 +30,7 @@ from .sentinel_target import (
     sentinel_health_url,
 )
 from .trust_mode import is_production_like_environment
+from ..services.mcp_dispatch_attempts import get_wire_send_fence_metrics_snapshot
 from ..services.signing_keys import (
     SigningKeyError,
     get_signing_key_service,
@@ -655,6 +656,11 @@ async def gather_dependency_report(
         *(_run_check(name, probes[name]) for name in selected)
     )
     dependencies = dict(zip(selected, results, strict=True))
+    if "upstream_mcp" in dependencies and settings.MCP_UPSTREAM_ENABLED:
+        # Process-local counter: available even when the database check fails.
+        dependencies["upstream_mcp"]["send_fence_metrics"] = (
+            get_wire_send_fence_metrics_snapshot()
+        )
     if "mqtt" in dependencies:
         # The full report is served unauthenticated wherever proof surfaces
         # are mounted, so the broker address is projected out here too.

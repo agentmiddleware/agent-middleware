@@ -8,6 +8,7 @@ import asyncio
 import logging
 import math
 import secrets
+import threading
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -69,6 +70,54 @@ from app.services.refund_ownership import UNSIGNED_RECEIPT_KEY
 logger = logging.getLogger(__name__)
 
 INTENT_ID_REUSED_REASON_CODE = "intent_id_reused"
+
+_WIRE_SEND_FENCE_METRICS_LOCK = threading.Lock()
+_WIRE_SEND_FENCE_ERRORS: dict[str, int] = {
+    "revoked": 0,
+    "error": 0,
+    "cancelled": 0,
+}
+
+
+def get_wire_send_fence_metrics_snapshot() -> dict[str, Any]:
+    """Return process-local counts of refused or failed send authorizations."""
+    with _WIRE_SEND_FENCE_METRICS_LOCK:
+        return {
+            "errors_total": sum(_WIRE_SEND_FENCE_ERRORS.values()),
+            "errors": dict(_WIRE_SEND_FENCE_ERRORS),
+        }
+
+
+def _record_wire_send_fence_error(
+    attempt_id: str, stage: int, exc: BaseException
+) -> None:
+    if isinstance(exc, DispatchClaimUnavailableError):
+        category = "revoked"
+    elif isinstance(exc, Exception):
+        category = "error"
+    else:
+        category = "cancelled"
+    with _WIRE_SEND_FENCE_METRICS_LOCK:
+        _WIRE_SEND_FENCE_ERRORS[category] += 1
+    # Driver messages can contain SQL parameters and connection details.
+    original = getattr(exc, "orig", None)
+    sqlstate = getattr(original, "sqlstate", None) or getattr(original, "pgcode", None)
+    if not (
+        isinstance(sqlstate, str)
+        and len(sqlstate) == 5
+        and sqlstate.isascii()
+        and sqlstate.isalnum()
+    ):
+        sqlstate = None
+    logger.warning(
+        "mcp_dispatch_send_fence_failed attempt_id=%s stage=%d category=%s "
+        "error_type=%s sqlstate=%s",
+        attempt_id,
+        stage,
+        category,
+        type(exc).__name__,
+        sqlstate or "none",
+    )
 
 
 def assert_stored_intent_id_matches(
@@ -3132,17 +3181,22 @@ class McpDispatchAttemptService:
         settlement can see an in-flight send before refunding.
         """
         stamped = False
+        stage = 1
         try:
             await self.assert_dispatch_send_authorized(attempt_id)
             stamped = True
+            stage = 2
             await self.assert_dispatch_send_authorized(attempt_id)
-        except DispatchClaimUnavailableError:
+        except DispatchClaimUnavailableError as exc:
+            _record_wire_send_fence_error(attempt_id, stage, exc)
             raise
-        except Exception:
+        except Exception as exc:
+            _record_wire_send_fence_error(attempt_id, stage, exc)
             if stamped:
                 await self.clear_wire_send_stamp(attempt_id)
             raise
-        except BaseException:
+        except BaseException as exc:
+            _record_wire_send_fence_error(attempt_id, stage, exc)
             # Cancellation must still clear the stamp: an await under an
             # active cancel scope is cancelled again unless shielded.
             if stamped:

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from datetime import timedelta
+from typing import Any, cast
 from unittest.mock import patch
 
 import pytest
@@ -11,6 +13,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select, update as sa_update
 from sqlalchemy.exc import OperationalError
 
+from app.core import health
 from app.core.config import DuplicateGuardMode, get_settings
 from app.core.time import utc_now
 from app.db.database import get_session_factory
@@ -23,6 +26,8 @@ from app.db.models import (
     WalletModel,
 )
 from app.main import app
+from app.routers import mcp as mcp_router
+from app.services import mcp_dispatch_attempts
 from app.services.audit_chain import is_pending_unsigned_audit_event
 from app.services.mcp_dispatch_attempts import (
     DispatchClaimUnavailableError,
@@ -1060,3 +1065,371 @@ async def test_protect_pending_allows_repeat_after_confirmed_success(
             pending_only=True,
         )
         assert after is None
+
+
+class _RouterCallbacksCaptured(BaseException):
+    pass
+
+
+class _PostgresDriverError(Exception):
+    def __init__(self, sqlstate: str, message: str) -> None:
+        super().__init__(message)
+        self.sqlstate = sqlstate
+        self.pgcode = sqlstate
+
+
+async def _router_send_callbacks(seed: Any) -> tuple[Any, Any]:
+    """Capture the callbacks the production router gives to the executor."""
+    attempt = await _attempt(seed.attempt_id)
+    captured: dict[str, Any] = {}
+
+    class Capture:
+        async def call_tool(self, _arguments: Any, **kwargs: Any) -> None:
+            captured.update(kwargs)
+            raise _RouterCallbacksCaptured
+
+    with pytest.raises(_RouterCallbacksCaptured):
+        await mcp_router._execute_upstream_after_charge(
+            executor=Capture(),
+            dispatch_service=get_mcp_dispatch_attempt_service(),
+            dispatch_attempt=attempt,
+            decision=cast(Any, object()),
+            money=cast(Any, object()),
+            idem=cast(Any, object()),
+            permit_model=cast(Any, object()),
+            wallet_id=seed.wallet_id,
+            key_id=seed.key_id,
+            endpoint="/mcp/messages",
+            idempotency_endpoint=seed.idempotency_endpoint,
+            transport="jsonrpc",
+            idempotency_key=seed.idempotency_key,
+            idempotency_record_id=attempt.idempotency_record_id,
+            tool_name=seed.tool_name,
+            request_payload=seed.request_payload,
+            arguments={},
+            registered_cost=CREDITS,
+            credits_charged=attempt.credits_charged,
+            ledger_entry_id=attempt.ledger_entry_id,
+            description="MCP dispatch",
+            policy_metadata={},
+            approval_check=None,
+        )
+    return captured["before_dispatch"], captured["before_send"]
+
+
+async def _park_and_get_receipt(attempt_id: str) -> str:
+    await McpDispatchReconciliationService(
+        max_result_bytes=4096, status_lookups={}
+    ).reconcile(idle_seconds=0)
+    async with get_session_factory()() as session:
+        return (
+            await session.execute(
+                select(ReceiptModel.receipt_id).where(
+                    ReceiptModel.dispatch_attempt_id == attempt_id
+                )
+            )
+        ).scalar_one()
+
+
+def _fence_metric_errors() -> dict[str, int]:
+    snapshot = getattr(
+        mcp_dispatch_attempts, "get_wire_send_fence_metrics_snapshot", None
+    )
+    if snapshot is None:
+        return {"errors_total": 0, "revoked": 0, "error": 0, "cancelled": 0}
+    value = snapshot()
+    return {"errors_total": value["errors_total"], **value["errors"]}
+
+
+def _assert_fence_error_recorded(
+    caplog: pytest.LogCaptureFixture,
+    before: dict[str, int],
+    attempt_id: str,
+    stage: int,
+    error_type: str,
+    sqlstate: str | None = None,
+) -> None:
+    records = [
+        record
+        for record in caplog.records
+        if record.name == mcp_dispatch_attempts.__name__
+        and "mcp_dispatch_send_fence_failed" in record.getMessage()
+    ]
+    assert len(records) == 1
+    assert records[0].levelno == logging.WARNING
+    message = records[0].getMessage()
+    assert f"attempt_id={attempt_id}" in message
+    assert f"stage={stage}" in message
+    assert f"error_type={error_type}" in message
+    assert f"sqlstate={sqlstate or 'none'}" in message
+    after = _fence_metric_errors()
+    assert after["errors_total"] == before["errors_total"] + 1
+    assert after["error"] == before["error"] + 1
+
+
+def _database_outage() -> OperationalError:
+    return OperationalError(
+        "fence", None, ConnectionRefusedError("database connection refused")
+    )
+
+
+@pytest.mark.anyio
+async def test_refund_before_outage_prevents_stale_worker_send(
+    client, clean_database, monkeypatch, caplog
+):
+    """Park and refund after claim, then fail the resumed worker's send fence."""
+    seed = await _seed_attempt(client, suffix="refund-before-outage", state="prepared")
+    service = get_mcp_dispatch_attempt_service()
+    before_dispatch, before_send = await _router_send_callbacks(seed)
+    refunded: dict[str, Any] = {}
+
+    async def unavailable(_attempt_id: str) -> None:
+        raise _database_outage()
+
+    async def claim_then_refund() -> None:
+        await before_dispatch()
+        receipt_id = await _park_and_get_receipt(seed.attempt_id)
+        await resolve_and_settle(receipt_id, "confirmed_not_delivered")
+        assert await _ledger_counts(seed.wallet_id) == (1, 1)
+        refunded["receipt_id"] = receipt_id
+        monkeypatch.setattr(service, "assert_dispatch_send_authorized", unavailable)
+
+    adapter = UpstreamMcpAdapter(_configuration())
+    _mark_discovered(adapter)
+    upstream = FakeSession()
+    _bind_session(adapter, upstream)
+    before = _fence_metric_errors()
+    caplog.set_level(logging.WARNING, logger=mcp_dispatch_attempts.__name__)
+
+    outcome = (
+        await asyncio.gather(
+            adapter.call_tool(
+                {},
+                invocation_id="refund-before-outage",
+                idempotency_key=seed.idempotency_key,
+                before_dispatch=claim_then_refund,
+                before_send=before_send,
+            ),
+            return_exceptions=True,
+        )
+    )[0]
+
+    assert "call_tool" not in upstream.events
+    assert isinstance(outcome, UpstreamMcpDeliveryUncertainError)
+    assert outcome.http_error_code == "upstream_dispatch_send_fence_failed"
+    monkeypatch.undo()
+
+    settled = await _attempt(seed.attempt_id)
+    assert settled.debit_refunded_at is not None
+    assert settled.budget_released_at is not None
+    assert settled.wire_send_started_at is None
+    resolution = await get_resolution(refunded["receipt_id"])
+    assert resolution is not None and resolution.outcome == "confirmed_not_delivered"
+    assert await _ledger_counts(seed.wallet_id) == (1, 1)
+    permit = await get_permit_service().get_permit(seed.permit_id)
+    assert permit is not None and permit.spent_credits == 0
+    _assert_fence_error_recorded(caplog, before, seed.attempt_id, 1, "OperationalError")
+
+    with pytest.raises(DispatchClaimUnavailableError):
+        await service.authorize_wire_send(seed.attempt_id)
+    assert _fence_metric_errors()["revoked"] == before["revoked"] + 1
+
+
+@pytest.mark.anyio
+async def test_database_recovery_during_call_cannot_refund_in_flight_send(
+    client, clean_database, monkeypatch, caplog
+):
+    """An outage at the fence must not allow a send that recovery can refund."""
+    seed = await _seed_attempt(client, suffix="mid-flight-refund", state="prepared")
+    service = get_mcp_dispatch_attempt_service()
+    before_dispatch, before_send = await _router_send_callbacks(seed)
+    database_down = False
+    observed: dict[str, Any] = {}
+
+    async def unavailable(_attempt_id: str) -> None:
+        nonlocal database_down
+        database_down = True
+        raise _database_outage()
+
+    async def claim() -> None:
+        await before_dispatch()
+        monkeypatch.setattr(service, "assert_dispatch_send_authorized", unavailable)
+
+    class RecoveringSession(FakeSession):
+        async def call_tool(self, *args: Any, **kwargs: Any) -> Any:
+            nonlocal database_down
+            result = await super().call_tool(*args, **kwargs)
+            database_down = False
+            receipt_id = await _park_and_get_receipt(seed.attempt_id)
+            parked = await _attempt(seed.attempt_id)
+            observed["stamp"] = parked.wire_send_started_at
+            try:
+                await resolve_and_settle(receipt_id, "confirmed_not_delivered")
+            except ReceiptResolutionError as exc:
+                observed["settlement_error"] = exc.reason
+            observed["ledger"] = await _ledger_counts(seed.wallet_id)
+            return result
+
+    adapter = UpstreamMcpAdapter(_configuration())
+    _mark_discovered(adapter)
+    upstream = RecoveringSession()
+    _bind_session(adapter, upstream)
+    before = _fence_metric_errors()
+    caplog.set_level(logging.WARNING, logger=mcp_dispatch_attempts.__name__)
+
+    outcome = (
+        await asyncio.gather(
+            adapter.call_tool(
+                {},
+                invocation_id="mid-flight-refund",
+                idempotency_key=seed.idempotency_key,
+                before_dispatch=claim,
+                before_send=before_send,
+            ),
+            return_exceptions=True,
+        )
+    )[0]
+    monkeypatch.undo()
+
+    assert not observed, observed
+    assert "call_tool" not in upstream.events
+    assert database_down
+    assert isinstance(outcome, UpstreamMcpDeliveryUncertainError)
+    assert outcome.http_error_code == "upstream_dispatch_send_fence_failed"
+    assert await _ledger_counts(seed.wallet_id) == (1, 0)
+    _assert_fence_error_recorded(caplog, before, seed.attempt_id, 1, "OperationalError")
+
+    # The worker has stopped without sending, so recovery may now refund.
+    receipt_id = await _park_and_get_receipt(seed.attempt_id)
+    await resolve_and_settle(receipt_id, "confirmed_not_delivered")
+    assert await _ledger_counts(seed.wallet_id) == (1, 1)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("failing_call", [1, 2])
+@pytest.mark.parametrize(
+    ("sqlstate", "message"),
+    [
+        ("40001", "could not serialize access due to concurrent update"),
+        ("40P01", "deadlock detected"),
+        ("55P03", "could not obtain lock on row"),
+        ("57014", "canceling statement due to statement timeout"),
+    ],
+)
+async def test_postgres_contention_at_send_fence_fails_closed(
+    client, clean_database, monkeypatch, caplog, sqlstate, message, failing_call
+):
+    seed = await _seed_attempt(
+        client, suffix=f"pg-fence-{sqlstate}-{failing_call}", state="prepared"
+    )
+    service = get_mcp_dispatch_attempt_service()
+    before_dispatch, before_send = await _router_send_callbacks(seed)
+    real_assert = service.assert_dispatch_send_authorized
+    calls = 0
+
+    async def contended(attempt_id: str) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == failing_call:
+            raise OperationalError(
+                "fence", None, _PostgresDriverError(sqlstate, message)
+            )
+        await real_assert(attempt_id)
+
+    monkeypatch.setattr(service, "assert_dispatch_send_authorized", contended)
+    adapter = UpstreamMcpAdapter(_configuration())
+    _mark_discovered(adapter)
+    upstream = FakeSession()
+    _bind_session(adapter, upstream)
+    before = _fence_metric_errors()
+    caplog.set_level(logging.WARNING, logger=mcp_dispatch_attempts.__name__)
+
+    outcome = (
+        await asyncio.gather(
+            adapter.call_tool(
+                {},
+                invocation_id="pg-fence",
+                idempotency_key=seed.idempotency_key,
+                before_dispatch=before_dispatch,
+                before_send=before_send,
+            ),
+            return_exceptions=True,
+        )
+    )[0]
+
+    assert "call_tool" not in upstream.events
+    assert isinstance(outcome, UpstreamMcpDeliveryUncertainError)
+    assert outcome.http_error_code == "upstream_dispatch_send_fence_failed"
+    assert calls == failing_call
+    attempt = await _attempt(seed.attempt_id)
+    assert attempt.state == "dispatch_claimed"
+    assert attempt.wire_send_started_at is None
+    assert attempt.debit_refunded_at is None
+    assert await _ledger_counts(seed.wallet_id) == (1, 0)
+    _assert_fence_error_recorded(
+        caplog, before, seed.attempt_id, failing_call, "OperationalError", sqlstate
+    )
+    assert message not in "\n".join(
+        record.getMessage()
+        for record in caplog.records
+        if record.name == mcp_dispatch_attempts.__name__
+    )
+
+
+@pytest.mark.anyio
+async def test_stamped_in_flight_send_blocks_refund_after_reconciliation(
+    client, clean_database
+):
+    seed = await _seed_attempt(client, suffix="stamped-mid-flight", state="prepared")
+    before_dispatch, before_send = await _router_send_callbacks(seed)
+    observed: list[str] = []
+
+    class ReconcilingSession(FakeSession):
+        async def call_tool(self, *args: Any, **kwargs: Any) -> Any:
+            result = await super().call_tool(*args, **kwargs)
+            receipt_id = await _park_and_get_receipt(seed.attempt_id)
+            assert (await _attempt(seed.attempt_id)).wire_send_started_at is not None
+            with pytest.raises(ReceiptResolutionError) as raised:
+                await resolve_and_settle(receipt_id, "confirmed_not_delivered")
+            observed.append(raised.value.reason)
+            assert await _ledger_counts(seed.wallet_id) == (1, 0)
+            return result
+
+    adapter = UpstreamMcpAdapter(_configuration())
+    _mark_discovered(adapter)
+    upstream = ReconcilingSession()
+    _bind_session(adapter, upstream)
+    await adapter.call_tool(
+        {},
+        invocation_id="stamped-mid-flight",
+        idempotency_key=seed.idempotency_key,
+        before_dispatch=before_dispatch,
+        before_send=before_send,
+    )
+    assert observed == ["resolution_dispatch_in_flight"]
+
+
+@pytest.mark.anyio
+async def test_health_reports_send_fence_errors_when_database_is_down(
+    client, clean_database, monkeypatch
+):
+    seed = await _seed_claimed(client, "fence-health-metric")
+    service = get_mcp_dispatch_attempt_service()
+
+    async def unavailable(_attempt_id: str) -> None:
+        raise _database_outage()
+
+    async def summary_unavailable(*_args: Any, **_kwargs: Any) -> Any:
+        raise _database_outage()
+
+    monkeypatch.setattr(get_settings(), "MCP_UPSTREAM_ENABLED", True)
+    monkeypatch.setattr(service, "assert_dispatch_send_authorized", unavailable)
+    before = _fence_metric_errors()["errors_total"]
+    with pytest.raises(OperationalError):
+        await service.authorize_wire_send(seed.attempt_id)
+
+    monkeypatch.setattr(service, "summarize", summary_unavailable)
+    report = await health.gather_dependency_report(only=frozenset({"upstream_mcp"}))
+    metrics = report["dependencies"]["upstream_mcp"]["send_fence_metrics"]
+    assert metrics["errors_total"] == before + 1
+    assert metrics["errors"]["error"] >= 1

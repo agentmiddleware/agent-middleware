@@ -1,0 +1,16 @@
+{
+  "agent": "cursor",
+  "correction": "Fail closed on every send fence error, including PostgreSQL contention and timeouts, and record a log line and a metric for each fence error.",
+  "date": "2026-12-26",
+  "id": "manual-2026-12-26-7994f447",
+  "path": "gateway/app/services/mcp_dispatch_attempts.py",
+  "pattern": "race-or-concurrency",
+  "pr": 679,
+  "repo": "agentmiddleware/agent-middleware",
+  "resolved": false,
+  "reviewer": "AMW PR Reviewer",
+  "severity": "blocking",
+  "source": "manual",
+  "url": "https://github.com/agentmiddleware/agent-middleware/pull/679",
+  "wrong": "The send fence failed open after a refund, allowed unstamped sends that could be refunded mid-call, treated PostgreSQL contention as an outage, and emitted no log or metric."
+}

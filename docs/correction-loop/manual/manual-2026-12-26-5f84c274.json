@@ -1,0 +1,16 @@
+{
+  "agent": "cursor",
+  "correction": "Log audit write failures and preserve the original response or error",
+  "date": "2026-12-26",
+  "id": "manual-2026-12-26-5f84c274",
+  "path": "gateway/app/routers/receipts.py",
+  "pattern": null,
+  "pr": 393,
+  "repo": "agentmiddleware/agent-middleware",
+  "resolved": false,
+  "reviewer": "bugbot",
+  "severity": "blocking",
+  "source": "manual",
+  "url": "https://github.com/agentmiddleware/agent-middleware/pull/393",
+  "wrong": "An audit write failure in the finally block replaced the operator resolution response"
+}

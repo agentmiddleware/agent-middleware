@@ -663,3 +663,239 @@ async def test_lookup_context_conflict_is_audited_inconclusive(
             )
             == 1
         )
+
+
+async def _age_attempt(attempt_id):
+    from datetime import timedelta
+
+    from app.core.time import utc_now
+
+    async with get_session_factory()() as session:
+        attempt = await session.get(McpDispatchAttemptModel, attempt_id)
+        attempt.updated_at = utc_now() - timedelta(hours=1)
+        session.add(attempt)
+        await session.commit()
+
+
+@pytest.mark.anyio
+async def test_operator_no_refund_decision_survives_settlement_and_recovery(
+    client, clean_database, monkeypatch
+):
+    from app.db.models import PermitModel
+    from app.services.mcp_dispatch_attempts import (
+        DispatchAttemptConflictError,
+        get_mcp_dispatch_attempt_service,
+    )
+    from app.services.ownership import CallerIdentity
+    from app.services.permits import PermitError, get_permit_service
+
+    seed, receipt = await uncertain(client, "operator-no-refund-recovery")
+    request = body("confirmed_not_delivered", refund=False)
+    request["evidence"]["raw_lookup_answer"] = {
+        "refund_entry_id": f"refund-{seed.ledger_entry_id}"
+    }
+    path = f"/v1/admin/receipts/{receipt.receipt_id}/resolution"
+    first = await client.post(path, headers=BOOTSTRAP_HEADERS, json=request)
+    assert first.status_code == 200, first.text
+    assert "refund_entry_id" not in first.json()["evidence"]
+    async with get_session_factory()() as session:
+        spent = (await session.get(PermitModel, seed.permit_id)).spent_credits
+
+    conflict = await client.post(
+        f"/v1/receipts/{receipt.receipt_id}/resolution",
+        headers=BOOTSTRAP_HEADERS,
+        json={"outcome": "confirmed_not_delivered", "abandon_in_flight_send": True},
+    )
+    assert conflict.status_code == 409, conflict.text
+    assert conflict.json()["detail"] == "resolution_refund_conflict"
+
+    dispatch = get_mcp_dispatch_attempt_service()
+    with pytest.raises(
+        DispatchAttemptConflictError, match="dispatch_refund_state_invalid"
+    ):
+        await dispatch.mark_debit_refunded(
+            attempt_id=seed.attempt_id, ledger_entry_id=seed.ledger_entry_id
+        )
+    with pytest.raises(PermitError, match="dispatch_budget_release_state_invalid"):
+        await get_permit_service().release_dispatch_budget_once(
+            seed.attempt_id, caller=CallerIdentity.for_wallet(seed.wallet_id)
+        )
+
+    await _age_attempt(seed.attempt_id)
+    assert (
+        await dispatch.list_incomplete_not_delivered_settlements(idle_seconds=1) == []
+    )
+    assert (await dispatch.summarize(idle_seconds=1)).incomplete_settlement_count == 0
+    recovered = await get_mcp_dispatch_reconciliation_service().reconcile(
+        idle_seconds=1
+    )
+    assert recovered.settlements_recovered == 0
+
+    # An interrupted operator refund behind this decision must still be recovered.
+    other_seed = await _seed_attempt(
+        client, suffix="operator-refund-recovery", state="dispatched"
+    )
+    reconciler = get_mcp_dispatch_reconciliation_service()
+    await reconciler.reconcile(idle_seconds=300)
+    other_attempt = await _attempt(other_seed.attempt_id)
+    other_receipt = await get_receipt_service().get_receipt_by_idempotency_record_id(
+        other_attempt.idempotency_record_id
+    )
+    money = get_agent_money()
+    original = money.refund_charge
+
+    async def fail(**kwargs):
+        raise RuntimeError("injected interruption")
+
+    monkeypatch.setattr(money, "refund_charge", fail)
+    interrupted = await client.post(
+        f"/v1/admin/receipts/{other_receipt.receipt_id}/resolution",
+        headers=BOOTSTRAP_HEADERS,
+        json=body("confirmed_not_delivered", refund=True),
+    )
+    assert interrupted.status_code == 503, interrupted.text
+    monkeypatch.setattr(money, "refund_charge", original)
+    await _age_attempt(other_seed.attempt_id)
+
+    pending = await dispatch.list_incomplete_not_delivered_settlements(
+        idle_seconds=1, limit=1
+    )
+    assert [receipt_id for _, receipt_id in pending] == [other_receipt.receipt_id]
+    assert (await dispatch.summarize(idle_seconds=1)).incomplete_settlement_count == 1
+    recovered = await reconciler.reconcile(idle_seconds=1, limit=1)
+    assert recovered.settlements_recovered == 1
+    assert await _ledger_counts(other_seed.wallet_id) == (1, 1)
+
+    assert await _ledger_counts(seed.wallet_id) == (1, 0)
+    attempt = await _attempt(seed.attempt_id)
+    assert attempt.debit_refunded_at is None
+    assert attempt.budget_released_at is None
+    async with get_session_factory()() as session:
+        assert (await session.get(PermitModel, seed.permit_id)).spent_credits == spent
+    replay = await client.post(path, headers=BOOTSTRAP_HEADERS, json=request)
+    assert replay.status_code == 200, replay.text
+    assert replay.json() == first.json()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("recovery", ["operator", "reconciler"])
+async def test_historical_receipt_operator_refund_completes(
+    client, clean_database, monkeypatch, recovery
+):
+    from datetime import timedelta
+    from decimal import Decimal
+
+    from app.core.time import utc_now
+    from app.db.models import PermitModel
+    from app.services.mcp_dispatch_attempts import get_mcp_dispatch_attempt_service
+    from app.services.permits import get_permit_service
+    from app.services.receipts import ReceiptService
+
+    original_create = ReceiptService.create_receipt
+
+    async def create_historical(self, **kwargs):
+        kwargs["dispatch_attempt_id"] = None
+        kwargs["response_hash_override"] = None
+        return await original_create(self, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ReceiptService, "create_receipt", create_historical)
+        seed, receipt = await uncertain(client, f"operator-historical-{recovery}")
+    assert receipt.dispatch_attempt_id is None
+    assert receipt.idempotency_record_id is not None
+
+    dispatch = get_mcp_dispatch_attempt_service()
+    original_mark = dispatch.mark_debit_refunded
+
+    async def fail(**kwargs):
+        raise RuntimeError("injected interruption after refund")
+
+    monkeypatch.setattr(dispatch, "mark_debit_refunded", fail)
+    path = f"/v1/admin/receipts/{receipt.receipt_id}/resolution"
+    request = body("confirmed_not_delivered", refund=True)
+    interrupted = await client.post(path, headers=BOOTSTRAP_HEADERS, json=request)
+    assert interrupted.status_code == 503, interrupted.text
+    assert await _ledger_counts(seed.wallet_id) == (1, 1)
+    monkeypatch.setattr(dispatch, "mark_debit_refunded", original_mark)
+
+    if recovery == "reconciler":
+        await _age_attempt(seed.attempt_id)
+        pending = await dispatch.list_incomplete_not_delivered_settlements(
+            idle_seconds=1
+        )
+        assert [receipt_id for _, receipt_id in pending] == [receipt.receipt_id]
+        recovered = await get_mcp_dispatch_reconciliation_service().reconcile(
+            idle_seconds=1
+        )
+        assert recovered.settlements_recovered == 1
+
+    for _ in range(2):
+        response = await client.post(path, headers=BOOTSTRAP_HEADERS, json=request)
+        assert response.status_code == 200, response.text
+    assert await _ledger_counts(seed.wallet_id) == (1, 1)
+    attempt = await _attempt(seed.attempt_id)
+    assert attempt.debit_refunded_at is not None
+    assert attempt.budget_released_at is not None
+    async with get_session_factory()() as session:
+        permit = await session.get(PermitModel, seed.permit_id)
+        assert permit.spent_credits == Decimal("0")
+        assert await get_permit_service()._consumed_credits(
+            session, seed.permit_id
+        ) == Decimal("0")
+        permit.expires_at = utc_now() - timedelta(hours=1)
+        permit.updated_at = utc_now() - timedelta(hours=1)
+        session.add(permit)
+        await session.commit()
+    await get_permit_service().reconcile_budgets(idle_seconds=1)
+    async with get_session_factory()() as session:
+        permit = await session.get(PermitModel, seed.permit_id)
+        assert permit.spent_credits == Decimal("0")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("case", ["success", "missing", "conflict"])
+async def test_operator_response_preserved_when_audit_fails(
+    client, clean_database, monkeypatch, caplog, case
+):
+    from app.routers import receipts as receipts_router
+
+    seed, receipt = await uncertain(client, f"operator-audit-{case}")
+    path = f"/v1/admin/receipts/{receipt.receipt_id}/resolution"
+    if case == "conflict":
+        first = await client.post(path, headers=BOOTSTRAP_HEADERS, json=body())
+        assert first.status_code == 200, first.text
+
+    async def fail(**kwargs):
+        raise RuntimeError("injected audit failure")
+
+    monkeypatch.setattr(receipts_router, "record_audit_event", fail)
+    if case == "missing":
+        response = await client.post(
+            "/v1/admin/receipts/missing/resolution",
+            headers=BOOTSTRAP_HEADERS,
+            json=body(),
+        )
+        assert response.status_code == 404, response.text
+        assert response.json()["detail"] == "receipt_not_found"
+    elif case == "conflict":
+        response = await client.post(
+            path,
+            headers=BOOTSTRAP_HEADERS,
+            json=body("confirmed_not_delivered"),
+        )
+        assert response.status_code == 409, response.text
+        assert response.json()["detail"] == "resolution_outcome_conflict"
+    else:
+        response = await client.post(
+            path,
+            headers=BOOTSTRAP_HEADERS,
+            json=body("confirmed_not_delivered", refund=True),
+        )
+        assert response.status_code == 200, response.text
+        stored = await client.get(
+            f"/v1/receipts/{receipt.receipt_id}/resolution", headers=BOOTSTRAP_HEADERS
+        )
+        assert stored.status_code == 200, stored.text
+        assert stored.json()["resolution_id"] == response.json()["resolution_id"]
+        assert await _ledger_counts(seed.wallet_id) == (1, 1)
+    assert "Failed to audit operator receipt resolution" in caplog.text

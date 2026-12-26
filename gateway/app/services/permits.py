@@ -28,7 +28,6 @@ from app.db.models import (
     McpDispatchAttemptModel,
     PermitModel,
     ReceiptModel,
-    ReceiptResolutionModel,
     WalletModel,
 )
 from app.schemas.billing import AlertType
@@ -38,6 +37,10 @@ from app.services.ownership import (
     CallerIdentity,
     require_permit_issuer,
     require_permit_party,
+)
+from app.services.resolution_links import (
+    settlement_receipt_link,
+    settlement_resolution_link,
 )
 from app.services.wallet_hierarchy import wallet_strictly_governs
 import hashlib
@@ -1763,34 +1766,12 @@ class PermitService:
                     if attempt.state == "returned_error":
                         pass
                     elif attempt.state == "delivery_uncertain":
-                        receipt = (
-                            await session.execute(
-                                select(ReceiptModel).where(
-                                    cast(
-                                        ColumnElement[bool],
-                                        ReceiptModel.dispatch_attempt_id
-                                        == attempt.attempt_id,
-                                    )
-                                )
-                            )
-                        ).scalar_one_or_none()
-                        resolution = None
-                        if receipt is not None:
-                            resolution = (
-                                await session.execute(
-                                    select(ReceiptResolutionModel).where(
-                                        cast(
-                                            ColumnElement[bool],
-                                            ReceiptResolutionModel.receipt_id
-                                            == receipt.receipt_id,
-                                        )
-                                    )
-                                )
-                            ).scalar_one_or_none()
-                        if (
-                            resolution is None
-                            or resolution.outcome != "confirmed_not_delivered"
-                        ):
+                        # Local import avoids the receipt resolution service import cycle.
+                        from app.services.receipt_resolutions import (
+                            dispatch_settlement_authorized,
+                        )
+
+                        if not await dispatch_settlement_authorized(session, attempt):
                             raise PermitError("dispatch_budget_release_state_invalid")
                     else:
                         raise PermitError("dispatch_budget_release_state_invalid")
@@ -2139,15 +2120,9 @@ class PermitService:
                             == ReceiptModel.receipt_id,
                         ),
                     )
-                    .join(
-                        McpDispatchAttemptModel,
-                        cast(
-                            ColumnElement[bool],
-                            McpDispatchAttemptModel.attempt_id
-                            == ReceiptModel.dispatch_attempt_id,
-                        ),
-                    )
+                    .join(McpDispatchAttemptModel, settlement_receipt_link())
                     .where(
+                        settlement_resolution_link(),
                         cast(
                             ColumnElement[bool],
                             cast(Any, ReceiptModel.receipt_id).in_(

@@ -23,7 +23,12 @@ free text and provider-specific fields yourself. Canonical evidence is limited
 to 16 KiB. Use actual provider references, never invented evidence.
 
 Set `refund_credits` explicitly to true only to refund a confirmed non-delivery.
-It defaults to false. Success cannot refund. Before manually asserting
+It defaults to false. Success cannot refund. If the operator records
+`confirmed_not_delivered` without a refund, that decision is final:
+`POST /v1/receipts/{receipt_id}/resolution` returns HTTP 409 with
+`resolution_refund_conflict`, and background recovery leaves the charge and
+permit reservation in place. Background recovery can finish an interrupted
+refund that the operator did authorize. Before manually asserting
 non-delivery, stop every process that could hold the dispatch claim and ensure
 no worker can resume sending. Document how this was established in the note.
 A terminal database row alone does not fence a paused sender.

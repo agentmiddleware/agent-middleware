@@ -1,0 +1,16 @@
+{
+  "agent": "cursor",
+  "correction": "Use the same historical receipt linkage for operator refunds and their compensation checkpoints",
+  "date": "2026-12-26",
+  "id": "manual-2026-12-26-fa7892a2",
+  "path": "gateway/app/services/mcp_dispatch_attempts.py",
+  "pattern": "idempotency-or-replay",
+  "pr": 393,
+  "repo": "agentmiddleware/agent-middleware",
+  "resolved": false,
+  "reviewer": "bugbot",
+  "severity": "blocking",
+  "source": "manual",
+  "url": "https://github.com/agentmiddleware/agent-middleware/pull/393",
+  "wrong": "Compensation looked up receipts only by dispatch_attempt_id and failed for historical receipts linked through idempotency_record_id"
+}

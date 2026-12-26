@@ -533,17 +533,23 @@ async def resolve_uncertain_receipt(
         error = "resolution_failed"
         raise HTTPException(status_code=503, detail=error) from None
     finally:
-        await record_audit_event(
-            event="receipt.resolution.attempt",
-            endpoint=f"/v1/admin/receipts/{receipt_id}/resolution",
-            auth_source=auth.source,
-            key_id=auth.key_id,
-            ok=error is None,
-            error=error,
-            metadata={
-                "receipt_id": receipt_id,
-                "outcome": request.outcome,
-                "operator_id": auth.key_id or sha256_hex(auth.raw_key.encode("utf-8")),
-                "refund_credits": request.refund_credits,
-            },
-        )
+        try:
+            await record_audit_event(
+                event="receipt.resolution.attempt",
+                endpoint=f"/v1/admin/receipts/{receipt_id}/resolution",
+                auth_source=auth.source,
+                key_id=auth.key_id,
+                ok=error is None,
+                error=error,
+                metadata={
+                    "receipt_id": receipt_id,
+                    "outcome": request.outcome,
+                    "operator_id": auth.key_id
+                    or sha256_hex(auth.raw_key.encode("utf-8")),
+                    "refund_credits": request.refund_credits,
+                },
+            )
+        except Exception:
+            logger.exception(
+                "Failed to audit operator receipt resolution for %s", receipt_id
+            )

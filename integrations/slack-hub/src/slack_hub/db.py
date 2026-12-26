@@ -51,6 +51,7 @@ TASK_STATES = (
 TERMINAL_STATES = frozenset({"completed", "failed", "denied", "cancelled", "expired"})
 TURN_ROLES = ("requester", "coordinator", "worker", "system")
 DISPATCH_STATUSES = ("queued", "leased", "succeeded", "failed", "denied", "dead")
+PERMIT_INTENT_STATUSES = ("pending", "issuing", "issued", "held", "cancelled", "quarantined")
 APPROVAL_STATUSES = ("pending", "granted", "denied", "expired")
 INBOUND_OUTCOMES = ("accepted", "ignored", "denied")
 EVENT_PROCESSING_STATUSES = ("received", "processing", "processed", "denied", "failed")
@@ -203,6 +204,60 @@ class Dispatch(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
     task: Mapped[Task] = relationship(back_populates="dispatches")
+
+
+class PermitIntent(Base):
+    """Durable, one-per-task intent; a claim never proves a permit was issued.
+
+    The immutable application-owned request snapshot and hash bind the gateway
+    operation to its authorization. Only a matching gateway response may
+    supply a dispatchable permit_id. A quarantined row may retain a bounded
+    unverified permit reference for reconciliation. A held or quarantined row
+    is not dispatch authorization.
+    An expired issuing claim must not be interpreted as proof of non-delivery.
+    """
+
+    __tablename__ = "permit_intents"
+    __table_args__ = (
+        CheckConstraint(
+            _in_clause("status", PERMIT_INTENT_STATUSES), name="ck_permit_intents_status"
+        ),
+        UniqueConstraint("idempotency_key", name="uq_permit_intents_idempotency"),
+        CheckConstraint("length(request_hash) = 64", name="ck_permit_intents_request_hash"),
+        CheckConstraint("length(trim(idempotency_key)) > 0", name="ck_permit_intents_key"),
+        CheckConstraint("task_version >= 0", name="ck_permit_intents_task_version"),
+        CheckConstraint("attempts >= 0", name="ck_permit_intents_attempts"),
+        CheckConstraint(
+            "status <> 'issuing' OR "
+            "(claim_token IS NOT NULL AND length(trim(claim_token)) > 0 "
+            "AND claim_expires_at IS NOT NULL)",
+            name="ck_permit_intents_claim",
+        ),
+        CheckConstraint(
+            "status <> 'issued' OR (permit_id IS NOT NULL AND length(trim(permit_id)) > 0)",
+            name="ck_permit_intents_result",
+        ),
+        Index("ix_permit_intents_pending", "status", "created_at"),
+        Index("ix_permit_intents_expiry", "status", "claim_expires_at"),
+    )
+
+    task_id: Mapped[str] = mapped_column(
+        ForeignKey("tasks.task_id", ondelete="RESTRICT"), primary_key=True
+    )
+    idempotency_key: Mapped[str] = mapped_column(String, nullable=False)
+    request_json: Mapped[dict[str, Any]] = mapped_column(JSON(none_as_null=True), nullable=False)
+    request_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    task_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String, nullable=False)
+    claim_token: Mapped[str | None] = mapped_column(String, nullable=True)
+    claim_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    permit_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    last_error_code: Mapped[str | None] = mapped_column(String, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
 class Approval(Base):

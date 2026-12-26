@@ -22,7 +22,7 @@ Alembic, structlog, ruff line-length 100, mypy-friendly type hints, pytest + pyt
 ```
 integrations/slack-hub/
   SPEC.md  README.md  pyproject.toml  Dockerfile  Dockerfile.dockerignore  .env.example  alembic.ini
-  migrations/env.py  migrations/versions/{0001_hub_initial,0002_durable_persistence,0003_slack_hub_limiter_state,0004_slack_transcript_retry}.py
+  migrations/env.py  migrations/versions/{0001_hub_initial,0002_durable_persistence,0003_slack_hub_limiter_state,0004_slack_transcript_retry,0005_slack_permit_intents}.py
   src/slack_hub/
     __init__.py
     settings.py          # HubSettings (pydantic-settings), env contract §8, production guard
@@ -112,6 +112,13 @@ transcript_posts
 - post_id text PK ; task_id FK ; turn_id NULL ; status ('pending','posted','failed') ; attempts int ;
   slack_ts NULL ; last_error NULL ; retry_at timestamptz NULL ; created_at, updated_at
 
+permit_intents (production durable authorization handoff)
+- task_id PK/FK tasks; unique idempotency_key; immutable request_json and request_hash;
+  task_version; status (pending, issuing, issued, held, cancelled, quarantined)
+- claim_token; claim_expires_at; attempts; permit_id NULL; last_error_code NULL; created_at, updated_at
+- issuing requires a claim; issued requires a gateway-issued permit ID. A claim is not a permit.
+- pending/issuing/held/quarantined are not permission to dispatch.
+
 audit_events  (append-only; no UPDATE/DELETE in code; test asserts repo has no update path)
 - audit_id text PK ; task_id text NULL ; at timestamptz ; actor_type ('slack_user','bot','coordinator',
   'partner_gateway','system') ; actor_id ; action text (e.g. task.created, task.transition,
@@ -131,12 +138,12 @@ Transitions (anything else raises HubError `invalid_transition`, 409):
 | from | to | trigger |
 |---|---|---|
 | received | pending_approval | create, requires_approval=true |
-| received | queued | create, policy pre-check allow, no approval needed |
+| received | queued | policy pre-check allow, no approval needed; production permit durably recorded |
 | received | denied | policy pre-check deny |
-| pending_approval | queued | approval granted |
+| pending_approval | queued | approval granted; production permit durably recorded |
 | pending_approval | denied | approval denied |
 | pending_approval | expired | approval expires_at passed |
-| queued | dispatched | dispatcher leases job AND policy allow AND limiter allow |
+| queued | dispatched | dispatcher leases job AND policy allow AND limiter allow AND required permit recorded |
 | queued | denied | dispatch-time policy deny (reason recorded) |
 | queued | queued | limiter says retry_after (rate). Job rescheduled, no state change, audit limit.decision |
 | dispatched | awaiting_worker | provider confirmed a durable asynchronous handoff |
@@ -144,7 +151,7 @@ Transitions (anything else raises HubError `invalid_transition`, 409):
 | dispatched | queued | provider transient error, attempts < max_attempts |
 | dispatched | failed | provider permanent error or attempts exhausted |
 | awaiting_worker | queued | worker turn received and task needs another coordinator turn (follow-up) |
-| awaiting_worker | completed | worker posts final turn (`done`) |
+| awaiting_worker | completed | worker posts explicit final turn (`done` or `done: <summary>`, case-insensitive) |
 | any non-terminal | cancelled | requester or admin cancel |
 | any non-terminal | expired | now > deadline_at (sweeper), or turn_count >= max_turns → `failed` with reason `turn_limit_exceeded` |
 
@@ -165,7 +172,7 @@ DurableQueue protocol: `enqueue(task_id, available_at)`, `lease(owner, n, lease_
 re-leasable. InMemoryQueue for unit tests; a contract test runs the same cases against both InMemoryQueue
 and the SQLite-backed table queue (SKIP LOCKED omitted on sqlite).
 The HTTPS receiver only writes (inbound_events, tasks, dispatches) and returns 200 within Slack's 3s;
-no provider calls on the request path.
+no provider or production permit calls on the request path.
 
 The dispatcher locks the task and validates origin, current state, policy,
 task ceilings and shared limits. It commits a non-expiring claim with the
@@ -211,6 +218,9 @@ raw bytes BEFORE JSON parsing.
   deadline_seconds?, requires_approval?}` → 201 `TaskView`; same key+same body → 200 same TaskView;
   same key different body → 409 `idempotency_conflict`.
   The hub stores an HMAC of the tenant ID and request key using `HUB_IDEMPOTENCY_HMAC_KEY`.
+  In production a newly accepted task can remain `received`, or `pending_approval` after a
+  granted approval, until its asynchronously issued permit is durably attached. Poll GET and audit;
+  HTTP 201/200 and approval success alone do not mean the task is dispatchable.
 - `GET /v1/tasks/{task_id}` → TaskView `{task_id, state, org_id, channel_id, thread_ts, bot_id,
   budget_credits, spent_credits, turn_count, max_turns, deadline_at, permit_id, last_receipt_id,
   version, turns:[TurnView]}`.
@@ -307,8 +317,12 @@ has no tenant, organization or worker binding.
 
 ## 9. AMW reuse
 - Permits: `permits.py` wraps `amw.AgentMiddlewareClient.create_permit(PermitRequest(...),
-  idempotency_key=f"hub-task-{task_id}")` once per task at queued time, scopes `["slack-hub:dispatch"]`,
-  allowed_tools `[bot_id]`, max_credits = budget_credits, expires_at = deadline_at; store permit_id.
+  idempotency_key=f"hub-task-{task_id}")`, scopes `["slack-hub:dispatch", "billing:charge"]` (the latter is already added by the gateway),
+  allowed_tools `[bot_id]`, max_credits = budget_credits, expires_at = deadline_at. In production,
+  atomically persist an intent with the authorized task, claim and commit before gateway I/O,
+  then recheck task version, permit binding, current authorization and approval before committing
+  the permit and dispatch. A timeout or loss of ownership cannot justify minting again.
+  See [permit issuance recovery](docs/permit-issuance-recovery.md).
   Do NOT reimplement permit evaluation; the gateway evaluates permits on governed calls. FakePermitClient
   lives in the test package and reads a gateway permit fixture with `Permit.from_dict`.
 - Receipt IDs: when the provider call goes through the AMW gateway, store the gateway's `receipt_id`

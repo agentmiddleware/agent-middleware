@@ -542,21 +542,17 @@ async def lifespan(app: FastAPI):
     # The design-partner adapter is configuration-only and fail-closed. When
     # enabled, startup must complete MCP initialize + tools/list and register
     # the configured executable tools before the app advertises readiness.
+    # Every configured upstream (the legacy MCP_UPSTREAM_* slot plus any
+    # named MCP_UPSTREAMS entries) registers here, each under its own
+    # public tool ID namespace.
     startup_time = time.monotonic()
-    from .services.upstream_mcp import register_configured_upstream_mcp
+    from .services.upstream_mcp import register_configured_upstream_mcps
 
-    upstream_service = await register_configured_upstream_mcp(settings=settings)
-    upstream_services = (
-        upstream_service
-        if isinstance(upstream_service, list)
-        else [upstream_service]
-        if upstream_service
-        else []
-    )
+    upstream_services = await register_configured_upstream_mcps(settings=settings)
     logger.info(
         "app_startup",
         phase="mcp_upstream_registration_synced",
-        enabled=bool(settings.MCP_UPSTREAM_ENABLED),
+        enabled=bool(settings.MCP_UPSTREAM_ENABLED or settings.MCP_UPSTREAMS),
         public_tool_id=(
             settings.MCP_UPSTREAM_PUBLIC_TOOL_ID
             if settings.MCP_UPSTREAM_MULTI_TOOL_ENABLED and upstream_services

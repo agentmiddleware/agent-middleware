@@ -35,7 +35,7 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.types import CallToolResult
 from pydantic import SecretStr, ValidationError
 
-from ..core.config import Settings, get_settings
+from ..core.config import McpUpstreamSettings, Settings, get_settings
 from ..core.trust_mode import is_production_like_environment
 from ..core.url_guard import address_is_blocked, is_ambiguous_ipv4_literal
 from ..schemas.billing import ServiceCategory
@@ -227,20 +227,97 @@ class UpstreamMcpConfiguration:
     multi_tool_enabled: bool = False
     tool_allowlist: tuple[str, ...] = ()
     dedicated_demo_echo: bool = False
+    # Operator label for a named MCP_UPSTREAMS entry; empty for the legacy
+    # MCP_UPSTREAM_* slot. Used only in logs and configuration errors.
+    name: str = ""
+    # Bearer tokens of the OTHER configured upstreams. This upstream's
+    # discovery metadata and results are screened for them alongside its
+    # own token, so one upstream cannot reflect another upstream's
+    # credential through the gateway. Empty unless several upstreams are
+    # configured; attached by build_upstream_configurations().
+    peer_bearer_tokens: tuple[SecretStr, ...] = field(default=(), repr=False)
+
+    @property
+    def url_label(self) -> str:
+        """Field label for this upstream's URL in operator-facing errors."""
+        if not self.name:
+            return "MCP_UPSTREAM_URL"
+        return f"upstream '{self.name}' url"
 
     @classmethod
     def from_settings(cls, settings: Settings) -> UpstreamMcpConfiguration:
         """Build validated non-network configuration from application settings."""
+        return cls._from_values(
+            environment=settings.ENVIRONMENT,
+            url=settings.MCP_UPSTREAM_URL,
+            tool_name=settings.MCP_UPSTREAM_TOOL_NAME,
+            public_tool_id=settings.MCP_UPSTREAM_PUBLIC_TOOL_ID,
+            bearer_token=settings.MCP_UPSTREAM_BEARER_TOKEN,
+            credits_per_call=settings.MCP_UPSTREAM_CREDITS_PER_CALL,
+            connect_timeout_seconds=settings.MCP_UPSTREAM_CONNECT_TIMEOUT_SECONDS,
+            call_timeout_seconds=settings.MCP_UPSTREAM_CALL_TIMEOUT_SECONDS,
+            max_response_bytes=settings.MCP_UPSTREAM_MAX_RESPONSE_BYTES,
+            multi_tool_enabled=settings.MCP_UPSTREAM_MULTI_TOOL_ENABLED,
+            tool_allowlist=settings.MCP_UPSTREAM_TOOL_ALLOWLIST,
+            name="",
+            label=lambda field_name: f"MCP_UPSTREAM_{field_name}",
+        )
+
+    @classmethod
+    def from_named_settings(
+        cls, spec: McpUpstreamSettings, *, environment: str
+    ) -> UpstreamMcpConfiguration:
+        """Build validated non-network configuration for one named upstream."""
+        return cls._from_values(
+            environment=environment,
+            url=spec.url,
+            tool_name=spec.tool_name,
+            public_tool_id=spec.public_tool_id,
+            bearer_token=spec.bearer_token,
+            credits_per_call=spec.credits_per_call,
+            connect_timeout_seconds=spec.connect_timeout_seconds,
+            call_timeout_seconds=spec.call_timeout_seconds,
+            max_response_bytes=spec.max_response_bytes,
+            multi_tool_enabled=spec.multi_tool_enabled,
+            tool_allowlist=spec.tool_allowlist,
+            name=spec.name,
+            label=lambda field_name: f"upstream '{spec.name}' {field_name.lower()}",
+        )
+
+    @classmethod
+    def _from_values(
+        cls,
+        *,
+        environment: str,
+        url: str,
+        tool_name: str,
+        public_tool_id: str,
+        bearer_token: SecretStr,
+        credits_per_call: Decimal,
+        connect_timeout_seconds: float,
+        call_timeout_seconds: float,
+        max_response_bytes: int,
+        multi_tool_enabled: bool,
+        tool_allowlist: str,
+        name: str,
+        label: Callable[[str], str],
+    ) -> UpstreamMcpConfiguration:
+        """Validate one upstream's raw values into a configuration.
+
+        ``label`` renders a field's operator-facing name so the legacy slot
+        keeps its exact ``MCP_UPSTREAM_*`` error text while a named upstream
+        is identified by its ``MCP_UPSTREAMS`` name.
+        """
         required_strings = {
-            "MCP_UPSTREAM_URL": settings.MCP_UPSTREAM_URL,
-            "MCP_UPSTREAM_PUBLIC_TOOL_ID": settings.MCP_UPSTREAM_PUBLIC_TOOL_ID,
+            label("URL"): url,
+            label("PUBLIC_TOOL_ID"): public_tool_id,
         }
-        if not settings.MCP_UPSTREAM_MULTI_TOOL_ENABLED:
-            required_strings["MCP_UPSTREAM_TOOL_NAME"] = settings.MCP_UPSTREAM_TOOL_NAME
-        missing = sorted(name for name, value in required_strings.items() if not value)
-        token = settings.MCP_UPSTREAM_BEARER_TOKEN.get_secret_value()
+        if not multi_tool_enabled:
+            required_strings[label("TOOL_NAME")] = tool_name
+        missing = sorted(n for n, value in required_strings.items() if not value)
+        token = bearer_token.get_secret_value()
         if not token:
-            missing.append("MCP_UPSTREAM_BEARER_TOKEN")
+            missing.append(label("BEARER_TOKEN"))
         if missing:
             raise UpstreamMcpConfigurationError(
                 "missing required settings: " + ", ".join(missing)
@@ -248,75 +325,66 @@ class UpstreamMcpConfiguration:
 
         if token != token.strip() or any(ord(char) < 32 for char in token):
             raise UpstreamMcpConfigurationError(
-                "MCP_UPSTREAM_BEARER_TOKEN contains surrounding whitespace or control characters"
+                f"{label('BEARER_TOKEN')} contains surrounding whitespace or "
+                "control characters"
             )
 
         public_configuration = (
-            settings.MCP_UPSTREAM_URL,
-            settings.MCP_UPSTREAM_TOOL_NAME,
-            settings.MCP_UPSTREAM_PUBLIC_TOOL_ID,
-            settings.MCP_UPSTREAM_TOOL_ALLOWLIST,
+            url,
+            tool_name,
+            public_tool_id,
+            tool_allowlist,
             _GATEWAY_TOOL_DESCRIPTION,
         )
         if any(token in value for value in public_configuration):
             raise UpstreamMcpConfigurationError(
-                "MCP_UPSTREAM_BEARER_TOKEN must differ from public upstream configuration"
+                f"{label('BEARER_TOKEN')} must differ from public upstream "
+                "configuration"
             )
 
-        for setting_name, tool_id in (
-            *(
-                (("MCP_UPSTREAM_TOOL_NAME", settings.MCP_UPSTREAM_TOOL_NAME),)
-                if settings.MCP_UPSTREAM_TOOL_NAME
-                else ()
-            ),
-            ("MCP_UPSTREAM_PUBLIC_TOOL_ID", settings.MCP_UPSTREAM_PUBLIC_TOOL_ID),
+        for field_name, tool_id in (
+            *((("TOOL_NAME", tool_name),) if tool_name else ()),
+            ("PUBLIC_TOOL_ID", public_tool_id),
         ):
             if not _SAFE_TOOL_ID.fullmatch(tool_id):
                 raise UpstreamMcpConfigurationError(
-                    f"{setting_name} must use only the MCP tool-name characters A-Z, a-z, 0-9, _, -, and ."
+                    f"{label(field_name)} must use only the MCP tool-name "
+                    "characters A-Z, a-z, 0-9, _, -, and ."
                 )
-        if settings.MCP_UPSTREAM_MULTI_TOOL_ENABLED and settings.MCP_UPSTREAM_TOOL_NAME:
+        if multi_tool_enabled and tool_name:
             raise UpstreamMcpConfigurationError(
-                "MCP_UPSTREAM_TOOL_NAME must be empty in multi-tool mode"
+                f"{label('TOOL_NAME')} must be empty in multi-tool mode"
             )
-        if (
-            settings.MCP_UPSTREAM_MULTI_TOOL_ENABLED
-            and len(settings.MCP_UPSTREAM_PUBLIC_TOOL_ID) > 63
-        ):
+        if multi_tool_enabled and len(public_tool_id) > 63:
             raise UpstreamMcpConfigurationError(
-                "MCP_UPSTREAM_PUBLIC_TOOL_ID prefix must be at most 63 characters"
+                f"{label('PUBLIC_TOOL_ID')} prefix must be at most 63 characters"
             )
-        if (
-            not settings.MCP_UPSTREAM_MULTI_TOOL_ENABLED
-            and settings.MCP_UPSTREAM_TOOL_ALLOWLIST
-        ):
+        if not multi_tool_enabled and tool_allowlist:
             raise UpstreamMcpConfigurationError(
-                "MCP_UPSTREAM_TOOL_ALLOWLIST requires multi-tool mode"
+                f"{label('TOOL_ALLOWLIST')} requires multi-tool mode"
             )
         allowlist = tuple(
-            name.strip()
-            for name in settings.MCP_UPSTREAM_TOOL_ALLOWLIST.split(",")
-            if name.strip()
+            item.strip() for item in tool_allowlist.split(",") if item.strip()
         )
-        if settings.MCP_UPSTREAM_TOOL_ALLOWLIST and not allowlist:
+        if tool_allowlist and not allowlist:
             raise UpstreamMcpConfigurationError(
-                "MCP_UPSTREAM_TOOL_ALLOWLIST must name at least one tool when set"
+                f"{label('TOOL_ALLOWLIST')} must name at least one tool when set"
             )
         if len(allowlist) != len(set(allowlist)) or any(
-            any(ord(char) < 32 for char in name) for name in allowlist
+            any(ord(char) < 32 for char in item) for item in allowlist
         ):
             raise UpstreamMcpConfigurationError(
-                "MCP_UPSTREAM_TOOL_ALLOWLIST contains duplicate or invalid tool names"
+                f"{label('TOOL_ALLOWLIST')} contains duplicate or invalid tool names"
             )
 
-        credits = settings.MCP_UPSTREAM_CREDITS_PER_CALL
+        credits = credits_per_call
         if not credits.is_finite() or credits <= 0:
             raise UpstreamMcpConfigurationError(
-                "MCP_UPSTREAM_CREDITS_PER_CALL must be finite and greater than zero"
+                f"{label('CREDITS_PER_CALL')} must be finite and greater than zero"
             )
         if credits > _MAX_NUMERIC_20_8:
             raise UpstreamMcpConfigurationError(
-                "MCP_UPSTREAM_CREDITS_PER_CALL must fit NUMERIC(20,8)"
+                f"{label('CREDITS_PER_CALL')} must fit NUMERIC(20,8)"
             )
         try:
             with localcontext() as context:
@@ -324,82 +392,81 @@ class UpstreamMcpConfiguration:
                 quantized_credits = credits.quantize(_CREDITS_QUANTUM)
         except InvalidOperation:
             raise UpstreamMcpConfigurationError(
-                "MCP_UPSTREAM_CREDITS_PER_CALL must fit NUMERIC(20,8)"
+                f"{label('CREDITS_PER_CALL')} must fit NUMERIC(20,8)"
             ) from None
         if quantized_credits != credits:
             raise UpstreamMcpConfigurationError(
-                "MCP_UPSTREAM_CREDITS_PER_CALL must use at most 8 decimal places"
+                f"{label('CREDITS_PER_CALL')} must use at most 8 decimal places"
             )
         if (
-            not math.isfinite(settings.MCP_UPSTREAM_CONNECT_TIMEOUT_SECONDS)
-            or settings.MCP_UPSTREAM_CONNECT_TIMEOUT_SECONDS <= 0
-            or settings.MCP_UPSTREAM_CONNECT_TIMEOUT_SECONDS
-            > MAX_UPSTREAM_CONNECT_TIMEOUT_SECONDS
+            not math.isfinite(connect_timeout_seconds)
+            or connect_timeout_seconds <= 0
+            or connect_timeout_seconds > MAX_UPSTREAM_CONNECT_TIMEOUT_SECONDS
         ):
             raise UpstreamMcpConfigurationError(
-                "MCP_UPSTREAM_CONNECT_TIMEOUT_SECONDS must be finite, greater than zero, "
-                f"and no greater than {MAX_UPSTREAM_CONNECT_TIMEOUT_SECONDS} seconds"
+                f"{label('CONNECT_TIMEOUT_SECONDS')} must be finite, greater "
+                f"than zero, and no greater than "
+                f"{MAX_UPSTREAM_CONNECT_TIMEOUT_SECONDS} seconds"
             )
         if (
-            not math.isfinite(settings.MCP_UPSTREAM_CALL_TIMEOUT_SECONDS)
-            or settings.MCP_UPSTREAM_CALL_TIMEOUT_SECONDS <= 0
-            or settings.MCP_UPSTREAM_CALL_TIMEOUT_SECONDS
-            > MAX_UPSTREAM_CALL_TIMEOUT_SECONDS
+            not math.isfinite(call_timeout_seconds)
+            or call_timeout_seconds <= 0
+            or call_timeout_seconds > MAX_UPSTREAM_CALL_TIMEOUT_SECONDS
         ):
             raise UpstreamMcpConfigurationError(
-                "MCP_UPSTREAM_CALL_TIMEOUT_SECONDS must be finite, greater than zero, "
-                f"and no greater than {MAX_UPSTREAM_CALL_TIMEOUT_SECONDS} seconds"
+                f"{label('CALL_TIMEOUT_SECONDS')} must be finite, greater "
+                f"than zero, and no greater than "
+                f"{MAX_UPSTREAM_CALL_TIMEOUT_SECONDS} seconds"
             )
-        if settings.MCP_UPSTREAM_MAX_RESPONSE_BYTES <= 0:
+        if max_response_bytes <= 0:
             raise UpstreamMcpConfigurationError(
-                "MCP_UPSTREAM_MAX_RESPONSE_BYTES must be greater than zero"
+                f"{label('MAX_RESPONSE_BYTES')} must be greater than zero"
             )
         if not math.isfinite(float(credits)):
             raise UpstreamMcpConfigurationError(
-                "MCP_UPSTREAM_CREDITS_PER_CALL is too large"
+                f"{label('CREDITS_PER_CALL')} is too large"
             )
 
-        parts = _parse_url_shape(settings.MCP_UPSTREAM_URL)
+        parts = _parse_url_shape(url, label=label("URL"))
         return cls(
-            url=settings.MCP_UPSTREAM_URL,
+            url=url,
             origin=_sanitized_origin(parts),
-            tool_name=settings.MCP_UPSTREAM_TOOL_NAME,
-            public_tool_id=settings.MCP_UPSTREAM_PUBLIC_TOOL_ID,
-            bearer_token=settings.MCP_UPSTREAM_BEARER_TOKEN,
+            tool_name=tool_name,
+            public_tool_id=public_tool_id,
+            bearer_token=bearer_token,
             credits_per_call=quantized_credits,
-            connect_timeout_seconds=settings.MCP_UPSTREAM_CONNECT_TIMEOUT_SECONDS,
-            call_timeout_seconds=settings.MCP_UPSTREAM_CALL_TIMEOUT_SECONDS,
-            max_response_bytes=settings.MCP_UPSTREAM_MAX_RESPONSE_BYTES,
-            environment=settings.ENVIRONMENT,
-            multi_tool_enabled=settings.MCP_UPSTREAM_MULTI_TOOL_ENABLED,
+            connect_timeout_seconds=connect_timeout_seconds,
+            call_timeout_seconds=call_timeout_seconds,
+            max_response_bytes=max_response_bytes,
+            environment=environment,
+            multi_tool_enabled=multi_tool_enabled,
             tool_allowlist=allowlist,
+            name=name,
         )
 
 
-def _parse_url_shape(url: str) -> SplitResult:
+def _parse_url_shape(url: str, *, label: str = "MCP_UPSTREAM_URL") -> SplitResult:
     if not url or url != url.strip() or any(ord(char) < 32 for char in url):
         raise UpstreamMcpConfigurationError(
-            "MCP_UPSTREAM_URL must be a non-empty URL without whitespace or control characters"
+            f"{label} must be a non-empty URL without whitespace or control characters"
         )
     if "?" in url:
-        raise UpstreamMcpConfigurationError("MCP_UPSTREAM_URL must not contain a query")
+        raise UpstreamMcpConfigurationError(f"{label} must not contain a query")
     if "#" in url:
-        raise UpstreamMcpConfigurationError(
-            "MCP_UPSTREAM_URL must not contain a fragment"
-        )
+        raise UpstreamMcpConfigurationError(f"{label} must not contain a fragment")
     try:
         parts = urlsplit(url)
         # Accessing ``port`` validates malformed/out-of-range port text.
         _ = parts.port
     except ValueError as exc:
-        raise UpstreamMcpConfigurationError("MCP_UPSTREAM_URL is malformed") from exc
+        raise UpstreamMcpConfigurationError(f"{label} is malformed") from exc
     if parts.scheme.lower() not in {"http", "https"}:
-        raise UpstreamMcpConfigurationError("MCP_UPSTREAM_URL must use http or https")
+        raise UpstreamMcpConfigurationError(f"{label} must use http or https")
     if not parts.hostname:
-        raise UpstreamMcpConfigurationError("MCP_UPSTREAM_URL must include a host")
+        raise UpstreamMcpConfigurationError(f"{label} must include a host")
     if parts.username is not None or parts.password is not None:
         raise UpstreamMcpConfigurationError(
-            "MCP_UPSTREAM_URL must not contain embedded credentials"
+            f"{label} must not contain embedded credentials"
         )
     return parts
 
@@ -433,11 +500,12 @@ async def validate_upstream_url(
     resolver: Resolver | None = None,
 ) -> str:
     """Validate the destination and return the address to pin for connection."""
-    parts = _parse_url_shape(configuration.url)
+    label = configuration.url_label
+    parts = _parse_url_shape(configuration.url, label=label)
     host = (parts.hostname or "").strip("[]").rstrip(".").lower()
     if host in _BLOCKED_HOSTNAMES or host.endswith(_BLOCKED_HOST_SUFFIXES):
         raise UpstreamMcpConfigurationError(
-            "MCP_UPSTREAM_URL host is reserved for internal infrastructure"
+            f"{label} host is reserved for internal infrastructure"
         )
 
     literal: ipaddress.IPv4Address | ipaddress.IPv6Address | None
@@ -447,7 +515,7 @@ async def validate_upstream_url(
         literal = None
         if is_ambiguous_ipv4_literal(host):
             raise UpstreamMcpConfigurationError(
-                "MCP_UPSTREAM_URL must not use an ambiguous numeric host"
+                f"{label} must not use an ambiguous numeric host"
             )
 
     explicit_loopback = host == "localhost" or host.endswith(".localhost")
@@ -463,17 +531,21 @@ async def validate_upstream_url(
                 addresses = tuple(
                     await (resolver or _default_resolver)(host, parts.port)
                 )
-        except UpstreamMcpConfigurationError:
+        except UpstreamMcpConfigurationError as exc:
+            if exc.detail == "MCP_UPSTREAM_URL host could not be resolved":
+                # The default resolver only knows the legacy label; restate
+                # its failure under this configuration's own label.
+                raise UpstreamMcpConfigurationError(
+                    f"{label} host could not be resolved"
+                ) from None
             raise
         except Exception:
             raise UpstreamMcpConfigurationError(
-                "MCP_UPSTREAM_URL host could not be resolved"
+                f"{label} host could not be resolved"
             ) from None
 
     if not addresses:
-        raise UpstreamMcpConfigurationError(
-            "MCP_UPSTREAM_URL host resolved to no addresses"
-        )
+        raise UpstreamMcpConfigurationError(f"{label} host resolved to no addresses")
 
     parsed_addresses: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
     for address in addresses:
@@ -481,7 +553,7 @@ async def validate_upstream_url(
             parsed_addresses.append(ipaddress.ip_address(address))
         except ValueError as exc:
             raise UpstreamMcpConfigurationError(
-                "MCP_UPSTREAM_URL resolution returned an invalid address"
+                f"{label} resolution returned an invalid address"
             ) from exc
 
     local_environment = not is_production_like_environment(configuration.environment)
@@ -492,7 +564,7 @@ async def validate_upstream_url(
     )
     if parts.scheme.lower() == "http" and not loopback_exception:
         raise UpstreamMcpConfigurationError(
-            "MCP_UPSTREAM_URL must use https except for loopback local/test servers"
+            f"{label} must use https except for loopback local/test servers"
         )
     # is_global alone admits multicast, site-local fec0::/10, and IPv6
     # literals that embed a private IPv4 (compatible, translated, NAT64).
@@ -501,7 +573,7 @@ async def validate_upstream_url(
         address_is_blocked(address) for address in parsed_addresses
     ):
         raise UpstreamMcpConfigurationError(
-            "MCP_UPSTREAM_URL must not resolve to private, loopback, link-local, "
+            f"{label} must not resolve to private, loopback, link-local, "
             "metadata, multicast, or reserved addresses"
         )
     return str(parsed_addresses[0])
@@ -596,7 +668,7 @@ class _PinnedAsyncTransport(httpx.AsyncBaseTransport):
         response_guard: _ResponseGuardState,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
-        parts = _parse_url_shape(configuration.url)
+        parts = _parse_url_shape(configuration.url, label=configuration.url_label)
         self._expected_url = httpx.URL(configuration.url)
         self._expected_host_header = self._expected_url.netloc.decode("ascii")
         self._server_name = (parts.hostname or "").strip("[]").rstrip(".").lower()
@@ -959,6 +1031,19 @@ class UpstreamMcpAdapter:
                 response_guard=response_guard,
             )
 
+    def _screened_secrets(self) -> tuple[str, ...]:
+        """Tokens screened out of this upstream's payloads.
+
+        The adapter's own bearer token plus every peer upstream's token:
+        a payload from one upstream must never surface another upstream's
+        credential through the gateway.
+        """
+        configuration = self.configuration
+        return (
+            configuration.bearer_token.get_secret_value(),
+            *(token.get_secret_value() for token in configuration.peer_bearer_tokens),
+        )
+
     async def discover_tools(self) -> list[DiscoveredUpstreamTool]:
         """Initialize once and validate every selected upstream tool schema."""
         matches: list[Any] = []
@@ -966,7 +1051,7 @@ class UpstreamMcpAdapter:
         discovered_tool_count = 0
         cursor: str | None = None
         seen_cursors: set[str] = set()
-        secret = self.configuration.bearer_token.get_secret_value()
+        secrets = self._screened_secrets()
         response_guard = _ResponseGuardState()
         try:
             async with self._session(response_guard=response_guard) as session:
@@ -985,7 +1070,10 @@ class UpstreamMcpAdapter:
                         by_alias=True,
                         exclude_none=True,
                     )
-                    if _contains_exact_secret(page_payload, secret):
+                    if any(
+                        _contains_exact_secret(page_payload, secret)
+                        for secret in secrets
+                    ):
                         raise UpstreamMcpConfigurationError(
                             "upstream MCP discovery metadata is unsafe"
                         )
@@ -1113,9 +1201,9 @@ class UpstreamMcpAdapter:
             raise UpstreamMcpResponseRejectedError("upstream_response_invalid")
         try:
             dumped = result.model_dump(mode="json", by_alias=True, exclude_none=True)
-            if _contains_exact_secret(
-                dumped,
-                self.configuration.bearer_token.get_secret_value(),
+            if any(
+                _contains_exact_secret(dumped, secret)
+                for secret in self._screened_secrets()
             ):
                 raise UpstreamMcpResponseRejectedError()
             payload: dict[str, Any] = {
@@ -1540,6 +1628,145 @@ async def is_demo_echo_available(*, settings: Settings) -> bool:
     return ready and registry.get_executor(DEMO_TOOL) is executor
 
 
+_UPSTREAM_NAME = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+
+
+@dataclass(frozen=True)
+class ConfiguredUpstream:
+    """Operator-facing identity of one configured upstream, without secrets."""
+
+    name: str
+    public_tool_id: str
+    multi_tool_enabled: bool
+
+
+def configured_upstreams(settings: Settings) -> list[ConfiguredUpstream]:
+    """List every configured upstream's identity, legacy slot first.
+
+    Reads settings only; no validation, network, or registry access, so
+    health reporting can use it even if a configuration would not validate.
+    """
+    upstreams: list[ConfiguredUpstream] = []
+    if settings.MCP_UPSTREAM_ENABLED:
+        upstreams.append(
+            ConfiguredUpstream(
+                name="",
+                public_tool_id=settings.MCP_UPSTREAM_PUBLIC_TOOL_ID,
+                multi_tool_enabled=settings.MCP_UPSTREAM_MULTI_TOOL_ENABLED,
+            )
+        )
+    upstreams.extend(
+        ConfiguredUpstream(
+            name=spec.name,
+            public_tool_id=spec.public_tool_id,
+            multi_tool_enabled=spec.multi_tool_enabled,
+        )
+        for spec in settings.MCP_UPSTREAMS
+    )
+    return upstreams
+
+
+@dataclass(frozen=True)
+class UpstreamConfigurationFailure:
+    """One named upstream that failed validation, with the reason."""
+
+    name: str
+    detail: str
+
+
+def build_upstream_configurations(
+    settings: Settings,
+) -> tuple[list[UpstreamMcpConfiguration], list[UpstreamConfigurationFailure]]:
+    """Build every configured upstream, isolating named-upstream failures.
+
+    The legacy ``MCP_UPSTREAM_*`` slot is validated first and raises on any
+    problem (fail closed, as startup always has). Each ``MCP_UPSTREAMS``
+    entry is then validated the same way and cross-checked against the
+    upstreams accepted before it: unique name, unique public tool ID
+    (that ID, or its prefix in multi-tool mode, is the namespace that
+    keeps registered tool IDs apart), and a unique sanitized origin
+    (dispatch status lookups are keyed by origin, so two upstreams must
+    never share one). A failing entry is collected as a failure and
+    skipped instead of aborting the set. Accepted configurations carry
+    every other upstream's bearer token as a peer secret, so discovery
+    and result screening reject cross-upstream token echoes.
+    """
+    configurations: list[UpstreamMcpConfiguration] = []
+    failures: list[UpstreamConfigurationFailure] = []
+    if settings.MCP_UPSTREAM_ENABLED:
+        configurations.append(UpstreamMcpConfiguration.from_settings(settings))
+    public_id_owners: dict[str, str] = {}
+    origin_owners: dict[str, str] = {}
+    if configurations:
+        public_id_owners[configurations[0].public_tool_id] = (
+            "the legacy MCP_UPSTREAM_* slot"
+        )
+        origin_owners[configurations[0].origin] = "the legacy MCP_UPSTREAM_* slot"
+    seen_names: set[str] = set()
+    for spec in settings.MCP_UPSTREAMS:
+        try:
+            if not _UPSTREAM_NAME.fullmatch(spec.name):
+                raise UpstreamMcpConfigurationError(
+                    "MCP_UPSTREAMS names must start with a lowercase letter and "
+                    "use only a-z, 0-9, _ and - (at most 32 characters)"
+                )
+            if spec.name in seen_names:
+                raise UpstreamMcpConfigurationError(
+                    f"MCP_UPSTREAMS contains a duplicate upstream name: {spec.name}"
+                )
+            configuration = UpstreamMcpConfiguration.from_named_settings(
+                spec, environment=settings.ENVIRONMENT
+            )
+            owner = public_id_owners.get(configuration.public_tool_id)
+            if owner is not None:
+                raise UpstreamMcpConfigurationError(
+                    f"upstream '{spec.name}' public_tool_id "
+                    f"{configuration.public_tool_id} is already used by {owner}"
+                )
+            origin_owner = origin_owners.get(configuration.origin)
+            if origin_owner is not None:
+                raise UpstreamMcpConfigurationError(
+                    f"upstream '{spec.name}' origin {configuration.origin} "
+                    f"is already used by {origin_owner}"
+                )
+        except UpstreamMcpConfigurationError as exc:
+            failures.append(
+                UpstreamConfigurationFailure(name=spec.name, detail=exc.detail)
+            )
+            continue
+        seen_names.add(spec.name)
+        public_id_owners[configuration.public_tool_id] = f"upstream '{spec.name}'"
+        origin_owners[configuration.origin] = f"upstream '{spec.name}'"
+        configurations.append(configuration)
+    if len(configurations) > 1:
+        tokens = [configuration.bearer_token for configuration in configurations]
+        configurations = [
+            replace(
+                configuration,
+                peer_bearer_tokens=tuple(
+                    token for index, token in enumerate(tokens) if index != position
+                ),
+            )
+            for position, configuration in enumerate(configurations)
+        ]
+    return configurations, failures
+
+
+def configured_upstream_configurations(
+    settings: Settings,
+) -> list[UpstreamMcpConfiguration]:
+    """Build and cross-validate every configured upstream (no network).
+
+    Strict variant of :func:`build_upstream_configurations`: the first
+    named-upstream failure raises, for callers that want the whole set
+    validated or nothing.
+    """
+    configurations, failures = build_upstream_configurations(settings)
+    if failures:
+        raise UpstreamMcpConfigurationError(failures[0].detail)
+    return configurations
+
+
 def _register_tool(
     registry: ServiceRegistry,
     adapter: UpstreamMcpAdapter,
@@ -1559,6 +1786,106 @@ def _register_tool(
         upstream_origin=config.origin,
         credits_per_unit_exact=format(config.credits_per_call, "f"),
     )
+
+
+async def _discover_and_register_upstream(
+    configuration: UpstreamMcpConfiguration,
+    *,
+    registry: ServiceRegistry,
+    http_client: httpx.AsyncClient | None,
+    resolver: Resolver | None,
+) -> list[dict[str, Any]]:
+    """Discover one upstream's tools and register each under its namespace."""
+    adapter = UpstreamMcpAdapter(
+        configuration,
+        http_client=http_client,
+        resolver=resolver,
+    )
+    if configuration.multi_tool_enabled:
+        discovered_tools = await adapter.discover_tools()
+    else:
+        discovered_tools = [await adapter.discover_tool()]
+    bindings = []
+    public_ids: set[str] = set()
+    for discovered in discovered_tools:
+        public_tool_id = (
+            configuration.public_tool_id
+            + "."
+            + hashlib.sha256(discovered.name.encode("utf-8")).hexdigest()
+            if configuration.multi_tool_enabled
+            else configuration.public_tool_id
+        )
+        if (
+            public_tool_id in public_ids
+            or registry.get_local(public_tool_id) is not None
+        ):
+            raise UpstreamMcpConfigurationError(
+                "generated upstream public tool ID conflicts with an existing service"
+            )
+        public_ids.add(public_tool_id)
+        tool_adapter = (
+            UpstreamMcpAdapter(
+                replace(
+                    configuration,
+                    tool_name=discovered.name,
+                    public_tool_id=public_tool_id,
+                ),
+                http_client=http_client,
+                resolver=resolver,
+            )
+            if configuration.multi_tool_enabled
+            else adapter
+        )
+        tool_adapter._discovered_tool = discovered
+        bindings.append((tool_adapter, discovered))
+    return [_register_tool(registry, executor, tool) for executor, tool in bindings]
+
+
+async def _register_demo_echo(
+    active_settings: Settings,
+    primary: UpstreamMcpConfiguration,
+    *,
+    registry: ServiceRegistry,
+    echo_http_client: httpx.AsyncClient | None,
+    resolver: Resolver | None,
+) -> None:
+    """Register the optional demo echo tool bound to the primary upstream.
+
+    A demo outage must not remove the primary integration or delay startup
+    indefinitely, so every failure is logged and swallowed here.
+    """
+    failure_reason = DemoEchoFailureReason.INVALID_CONFIGURATION
+    try:
+        if registry.get_local(DEMO_TOOL) is not None:
+            raise _DemoEchoConfigurationError(DemoEchoFailureReason.TOOL_ID_CONFLICT)
+        echo = UpstreamMcpAdapter(
+            _demo_echo_configuration(active_settings, primary),
+            http_client=echo_http_client,
+            resolver=resolver,
+        )
+        failure_reason = DemoEchoFailureReason.DISCOVERY_FAILED
+        async with asyncio.timeout(_DEMO_STARTUP_TIMEOUT_SECONDS):
+            tool = await echo.discover_tool()
+        failure_reason = DemoEchoFailureReason.REGISTRATION_FAILED
+        _register_tool(registry, echo, tool)
+    except (
+        UpstreamMcpConfigurationError,
+        InvalidOperation,
+        ValueError,
+        httpx.HTTPError,
+        OSError,  # Includes TimeoutError from the startup deadline.
+    ) as exc:
+        if isinstance(exc, _DemoEchoConfigurationError):
+            failure_reason = exc.reason
+        elif isinstance(exc, TimeoutError):
+            failure_reason = DemoEchoFailureReason.STARTUP_TIMEOUT
+        elif isinstance(exc, httpx.TimeoutException):
+            failure_reason = DemoEchoFailureReason.DISCOVERY_TIMEOUT
+        logger.warning(
+            "optional demo echo registration unavailable: %s",
+            failure_reason.value,
+            extra={"reason_code": failure_reason.value},
+        )
 
 
 async def register_configured_upstream_mcp(
@@ -1585,87 +1912,218 @@ async def register_configured_upstream_mcp(
         return None
 
     configuration = UpstreamMcpConfiguration.from_settings(active_settings)
-    adapter = UpstreamMcpAdapter(
+    registered = await _discover_and_register_upstream(
         configuration,
+        registry=active_registry,
         http_client=http_client,
         resolver=resolver,
     )
-    if configuration.multi_tool_enabled:
-        discovered_tools = await adapter.discover_tools()
-    else:
-        discovered_tools = [await adapter.discover_tool()]
-    bindings = []
-    public_ids: set[str] = set()
-    for discovered in discovered_tools:
-        public_tool_id = (
-            configuration.public_tool_id
-            + "."
-            + hashlib.sha256(discovered.name.encode("utf-8")).hexdigest()
-            if configuration.multi_tool_enabled
-            else configuration.public_tool_id
-        )
-        if (
-            public_tool_id in public_ids
-            or active_registry.get_local(public_tool_id) is not None
-        ):
-            raise UpstreamMcpConfigurationError(
-                "generated upstream public tool ID conflicts with an existing service"
-            )
-        public_ids.add(public_tool_id)
-        tool_adapter = (
-            UpstreamMcpAdapter(
-                replace(
-                    configuration,
-                    tool_name=discovered.name,
-                    public_tool_id=public_tool_id,
-                ),
-                http_client=http_client,
-                resolver=resolver,
-            )
-            if configuration.multi_tool_enabled
-            else adapter
-        )
-        tool_adapter._discovered_tool = discovered
-        bindings.append((tool_adapter, discovered))
-    registered = [
-        _register_tool(active_registry, executor, tool) for executor, tool in bindings
-    ]
 
-    # A demo outage must not remove the primary integration or delay startup
-    # indefinitely. Preserve the primary return shape and startup diagnostics.
+    # Preserve the primary return shape and startup diagnostics.
     if active_settings.MCP_DEMO_ECHO_ENABLED:
-        failure_reason = DemoEchoFailureReason.INVALID_CONFIGURATION
-        try:
-            if active_registry.get_local(DEMO_TOOL) is not None:
-                raise _DemoEchoConfigurationError(
-                    DemoEchoFailureReason.TOOL_ID_CONFLICT
+        await _register_demo_echo(
+            active_settings,
+            configuration,
+            registry=active_registry,
+            echo_http_client=echo_http_client,
+            resolver=resolver,
+        )
+    return registered if configuration.multi_tool_enabled else registered[0]
+
+
+def _is_own_upstream_service(
+    registry: ServiceRegistry,
+    service: dict[str, Any],
+    configuration: UpstreamMcpConfiguration,
+) -> bool:
+    """Whether a registered service belongs to this upstream.
+
+    Ownership is read from the registered executor's adapter: a service is
+    this upstream's only when its adapter was built for the same upstream
+    name and public tool ID. Namespace shape alone is not proof of
+    ownership: a misconfigured upstream whose verbatim public tool ID
+    happens to equal another upstream's derived tool ID must not be able
+    to deregister that tool; its registration then fails on the binding
+    conflict check instead, leaving the other upstream untouched.
+    """
+    executor = registry.get_executor(str(service.get("service_id", "")))
+    if not isinstance(executor, UpstreamMcpAdapter):
+        return False
+    owner = executor.configuration
+    if owner.name != configuration.name:
+        return False
+    if owner.public_tool_id == configuration.public_tool_id:
+        return True
+    # Per-tool adapters carry the derived tool ID (public prefix plus the
+    # sha256 of the upstream tool name), not the upstream's base prefix.
+    return configuration.multi_tool_enabled and owner.public_tool_id.startswith(
+        configuration.public_tool_id + "."
+    )
+
+
+async def _unregister_upstream_services(
+    registry: ServiceRegistry,
+    configuration: UpstreamMcpConfiguration,
+) -> int:
+    """Remove only this upstream's prior registrations from the registry.
+
+    Scoped by the upstream's own namespace (its verbatim public tool ID in
+    single-tool mode, or IDs under its ``public_tool_id + "."`` prefix in
+    multi-tool mode) AND by ownership: only services whose registered
+    adapter belongs to this same upstream are removed. Other upstreams'
+    services are never touched; the demo echo record is managed by the
+    demo path and is excluded here.
+    """
+    removed = 0
+    for service in await registry.list_local():
+        if service.get("execution_backend") != "upstream_mcp":
+            continue
+        service_id = str(service.get("service_id", ""))
+        if service_id == DEMO_TOOL:
+            continue
+        if configuration.multi_tool_enabled:
+            in_namespace = service_id.startswith(configuration.public_tool_id + ".")
+        else:
+            in_namespace = service_id == configuration.public_tool_id
+        if (
+            in_namespace
+            and _is_own_upstream_service(registry, service, configuration)
+            and registry.unregister_local(service_id)
+        ):
+            removed += 1
+    return removed
+
+
+def _unregister_demo_echo_service(registry: ServiceRegistry) -> None:
+    """Remove a prior demo echo registration so it can be re-registered."""
+    record = registry.get_local(DEMO_TOOL)
+    if (
+        record is not None
+        and record.get("execution_backend") == "upstream_mcp"
+        and record.get("upstream_tool_name") in (DEMO_TOOL, "echo")
+    ):
+        registry.unregister_local(DEMO_TOOL)
+
+
+async def register_upstream_mcp(
+    configuration: UpstreamMcpConfiguration,
+    *,
+    registry: ServiceRegistry | None = None,
+    http_client: httpx.AsyncClient | None = None,
+    resolver: Resolver | None = None,
+) -> list[dict[str, Any]]:
+    """(Re)register one upstream under its own namespace.
+
+    Only that upstream's prior registrations are removed first; every
+    other upstream's tools and executors stay exactly as they were.
+    """
+    active_registry = registry or get_service_registry()
+    await _unregister_upstream_services(active_registry, configuration)
+    return await _discover_and_register_upstream(
+        configuration,
+        registry=active_registry,
+        http_client=http_client,
+        resolver=resolver,
+    )
+
+
+async def register_configured_upstream_mcps(
+    *,
+    settings: Settings | None = None,
+    registry: ServiceRegistry | None = None,
+    http_client: httpx.AsyncClient | None = None,
+    echo_http_client: httpx.AsyncClient | None = None,
+    resolver: Resolver | None = None,
+) -> list[dict[str, Any]]:
+    """Discover and register every configured upstream, legacy slot first.
+
+    Each upstream is (re)registered under its own public tool ID namespace
+    with a deregistration sweep scoped to that namespace, so one upstream's
+    pass never removes another upstream's tools. Failure semantics differ
+    by slot, deliberately:
+
+    - The legacy ``MCP_UPSTREAM_*`` slot keeps today's fail-closed boot
+      semantics: a configuration or discovery failure raises and aborts
+      startup.
+    - A named ``MCP_UPSTREAMS`` entry is optional, like the demo echo: a
+      configuration, discovery, or registration failure is logged and that
+      upstream is skipped (left unregistered), without affecting the
+      legacy upstream or any other named upstream.
+
+    The optional demo echo stays bound to the legacy primary, exactly as
+    in the single-upstream registrar.
+    """
+    active_settings = settings or get_settings()
+    active_registry = registry or get_service_registry()
+    configurations, failures = build_upstream_configurations(active_settings)
+    for failure in failures:
+        logger.warning(
+            "optional upstream registration unavailable: upstream '%s': %s",
+            failure.name,
+            failure.detail,
+            extra={
+                "upstream_name": failure.name,
+                "reason_code": "upstream_configuration_invalid",
+            },
+        )
+    registered: list[dict[str, Any]] = []
+    for configuration in configurations:
+        if not configuration.name:
+            # The legacy slot keeps fail-closed boot semantics.
+            registered.extend(
+                await register_upstream_mcp(
+                    configuration,
+                    registry=active_registry,
+                    http_client=http_client,
+                    resolver=resolver,
                 )
-            echo = UpstreamMcpAdapter(
-                _demo_echo_configuration(active_settings, configuration),
-                http_client=echo_http_client,
-                resolver=resolver,
             )
-            failure_reason = DemoEchoFailureReason.DISCOVERY_FAILED
-            async with asyncio.timeout(_DEMO_STARTUP_TIMEOUT_SECONDS):
-                tool = await echo.discover_tool()
-            failure_reason = DemoEchoFailureReason.REGISTRATION_FAILED
-            _register_tool(active_registry, echo, tool)
+            continue
+        try:
+            registered.extend(
+                await register_upstream_mcp(
+                    configuration,
+                    registry=active_registry,
+                    http_client=http_client,
+                    resolver=resolver,
+                )
+            )
         except (
             UpstreamMcpConfigurationError,
-            InvalidOperation,
-            ValueError,
             httpx.HTTPError,
-            OSError,  # Includes TimeoutError from the startup deadline.
+            OSError,
+            TimeoutError,
         ) as exc:
-            if isinstance(exc, _DemoEchoConfigurationError):
-                failure_reason = exc.reason
-            elif isinstance(exc, TimeoutError):
-                failure_reason = DemoEchoFailureReason.STARTUP_TIMEOUT
-            elif isinstance(exc, httpx.TimeoutException):
-                failure_reason = DemoEchoFailureReason.DISCOVERY_TIMEOUT
+            detail = (
+                exc.detail
+                if isinstance(exc, UpstreamMcpConfigurationError)
+                else type(exc).__name__
+            )
+            logger.warning(
+                "optional upstream registration unavailable: upstream '%s': %s",
+                configuration.name,
+                detail,
+                extra={
+                    "upstream_name": configuration.name,
+                    "reason_code": "upstream_registration_failed",
+                },
+            )
+    if active_settings.MCP_DEMO_ECHO_ENABLED:
+        if active_settings.MCP_UPSTREAM_ENABLED:
+            _unregister_demo_echo_service(active_registry)
+            await _register_demo_echo(
+                active_settings,
+                configurations[0],
+                registry=active_registry,
+                echo_http_client=echo_http_client,
+                resolver=resolver,
+            )
+        else:
             logger.warning(
                 "optional demo echo registration unavailable: %s",
-                failure_reason.value,
-                extra={"reason_code": failure_reason.value},
+                DemoEchoFailureReason.PRIMARY_UPSTREAM_DISABLED.value,
+                extra={
+                    "reason_code": DemoEchoFailureReason.PRIMARY_UPSTREAM_DISABLED.value
+                },
             )
-    return registered if configuration.multi_tool_enabled else registered[0]
+    return registered

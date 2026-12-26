@@ -124,6 +124,7 @@ from app.routers.mcp import (
     _intent_header,
     _internal_error,
     _json_nesting_depth_exceeds,
+    _mcp_body_limit,
     _loads_strict_json,
     _public_jsonrpc_message,
     _terminal_record_contended_data,
@@ -1298,6 +1299,20 @@ class _SdkTransportResponse(Response):
             if message["type"] != "http.request":
                 break
             body.extend(message.get("body", b""))
+            if len(body) > _mcp_body_limit():
+                too_large = JSONResponse(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {
+                            "code": -32600,
+                            "message": "Request body too large",
+                        },
+                    },
+                    status_code=413,
+                )
+                await too_large(scope, receive, send)
+                return
             if not message.get("more_body", False):
                 break
 

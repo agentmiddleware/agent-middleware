@@ -618,7 +618,9 @@ the shared design system directly, including the accessibility controls.
 
 ## Analytics
 
-AMW uses PostHog project 317650, chosen by C.Lee, on the US ingestion host.
+AMW uses PostHog org **Agent Middleware**, project **844468**, on the US
+ingestion host (`https://us.i.posthog.com`). Site analytics were never live
+before this retarget: no PostHog keys were set in the deployment environment.
 PostHog stays off until configured. Set these values in the deployment's build
 environment, never in tracked files:
 
@@ -634,10 +636,9 @@ browser loads no PostHog client or analytics requests. The host is ignored
 until a key is set. No key or token is committed. Generated
 `dist/` output is ignored by git and must not be committed.
 
-Project 317650's **Discard client IP data** setting is currently off and must
-be turned on under **Settings > Project > IP data capture configuration**
-(`anonymize_ips` in the API). This is a separate project configuration step
-requiring C.Lee's yes; this code change does not change the remote setting.
+Project 844468 has **Discard client IP data** on under **Settings > Project >
+IP data capture configuration** (`anonymize_ips` in the API). Keep that setting
+on; this documentation does not change the remote project configuration.
 The client also sends `$geoip_disable: true` on every event.
 
 `analytics.js` loads the same-origin `posthog.js` capture API client only when

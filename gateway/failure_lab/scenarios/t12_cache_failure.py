@@ -636,6 +636,13 @@ class CacheFailure(Scenario):
         self, gateway: Any, log: EventLog, target: Target, *, stage: str
     ) -> tuple[Any, int]:
         """Read the operator dependency surface and record what it said."""
+        from app.core.health import reset_public_dependency_report_cache
+
+        # The public report is reused for HEALTH_DEPENDENCIES_CACHE_SECONDS.
+        # This scenario changes the cache backend between reads within that
+        # window, so expire the reused report: each read must probe the state
+        # the scenario just set, as a read after the TTL would.
+        reset_public_dependency_report_cache()
         response = await gateway.client.get(HEALTH_PATH)
         try:
             document = response.json()

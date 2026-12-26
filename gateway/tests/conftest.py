@@ -582,3 +582,13 @@ def _clear_verified_api_key_cache():
     clear_verified_key_cache()
     yield
     clear_verified_key_cache()
+
+
+@pytest.fixture(autouse=True)
+def _clear_public_dependency_report_cache():
+    """Keep the cached /health/dependencies report from leaking across tests."""
+    from app.core.health import reset_public_dependency_report_cache
+
+    reset_public_dependency_report_cache()
+    yield
+    reset_public_dependency_report_cache()

@@ -9,6 +9,7 @@ from unittest.mock import patch
 import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select, update as sa_update
+from sqlalchemy.exc import OperationalError
 
 from app.core.config import DuplicateGuardMode, get_settings
 from app.core.time import utc_now
@@ -25,6 +26,7 @@ from app.services.mcp_dispatch_attempts import (
     DispatchClaimUnavailableError,
     find_blocking_duplicate,
     get_mcp_dispatch_attempt_service,
+    is_persistence_unavailable,
 )
 from app.services.mcp_dispatch_reconciliation import (
     McpDispatchReconciliationService,
@@ -533,6 +535,77 @@ async def test_authorize_wire_send_clears_stamp_when_second_fence_cancelled(
     after = await _attempt(seed.attempt_id)
     assert after.state == "dispatch_claimed"
     assert after.wire_send_started_at is None
+    assert calls["n"] == 2
+
+
+def test_is_persistence_unavailable_classifies_outage_not_lock() -> None:
+    """Fence fail-open must match hard outages, not SQLite write conflicts."""
+    outage = OperationalError(
+        "failure_lab_database_outage", None, RuntimeError("simulated outage")
+    )
+    wrapped = RuntimeError("session failed")
+    wrapped.__cause__ = outage
+    locked = OperationalError("SELECT 1", {}, Exception("database is locked"))
+
+    assert is_persistence_unavailable(outage) is True
+    assert is_persistence_unavailable(wrapped) is True
+    assert is_persistence_unavailable(locked) is False
+    assert is_persistence_unavailable(RuntimeError("fence_db_blip")) is False
+
+
+@pytest.mark.anyio
+async def test_authorize_wire_send_persistence_outage_after_claim_proceeds(
+    client, clean_database, monkeypatch
+):
+    """After claim, a DB outage on the send fence must not abort the wire call.
+
+    T11 holds at after_claim, takes the database away, then resumes. The dual
+    fence cannot re-check or stamp without persistence; failing closed skips
+    call_tool and still parks a charged claim as delivery_uncertain.
+    """
+    seed = await _seed_claimed(client, "copilot-fence-outage")
+    service = get_mcp_dispatch_attempt_service()
+
+    async def outage_assert(attempt_id: str) -> None:
+        raise OperationalError(
+            "failure_lab_database_outage", None, RuntimeError("simulated outage")
+        )
+
+    monkeypatch.setattr(service, "assert_dispatch_send_authorized", outage_assert)
+
+    await service.authorize_wire_send(seed.attempt_id)
+
+    after = await _attempt(seed.attempt_id)
+    assert after.state == "dispatch_claimed"
+    assert after.wire_send_started_at is None
+
+
+@pytest.mark.anyio
+async def test_authorize_wire_send_persistence_outage_after_stamp_keeps_stamp(
+    client, clean_database, monkeypatch
+):
+    """If the first fence stamped, a second-fence outage still proceeds to send."""
+    seed = await _seed_claimed(client, "copilot-fence-outage-stamped")
+    service = get_mcp_dispatch_attempt_service()
+    real_assert = service.assert_dispatch_send_authorized
+    calls = {"n": 0}
+
+    async def outage_on_second(attempt_id: str) -> None:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            await real_assert(attempt_id)
+            return
+        raise OperationalError(
+            "failure_lab_database_outage", None, RuntimeError("simulated outage")
+        )
+
+    monkeypatch.setattr(service, "assert_dispatch_send_authorized", outage_on_second)
+
+    await service.authorize_wire_send(seed.attempt_id)
+
+    after = await _attempt(seed.attempt_id)
+    assert after.state == "dispatch_claimed"
+    assert after.wire_send_started_at is not None
     assert calls["n"] == 2
 
 

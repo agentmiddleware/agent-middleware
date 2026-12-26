@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 
 from anyio import CancelScope
 from sqlalchemy import and_, exists, func, not_, or_, select, update as sa_update
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import col
@@ -28,6 +28,7 @@ from app.core.config import (
     get_settings,
 )
 from app.core.resilience import (
+    is_retryable_write_conflict,
     run_with_write_conflict_retry,
     WRITE_CONFLICT_MAX_ATTEMPTS,
 )
@@ -69,6 +70,28 @@ from app.services.refund_ownership import UNSIGNED_RECEIPT_KEY
 logger = logging.getLogger(__name__)
 
 INTENT_ID_REUSED_REASON_CODE = "intent_id_reused"
+
+
+def is_persistence_unavailable(exc: BaseException) -> bool:
+    """Whether a fence failure means the database is unreachable.
+
+    After a durable ``dispatch_claimed`` commit, the pre-``call_tool`` send
+    fence must re-read and stamp the attempt. When persistence is down that
+    re-check cannot observe park or settlement either (those writes need the
+    database too). Treating the outage as ``delivery_uncertain`` without
+    sending leaves a charged claim that never crossed the wire. Soft SQLite
+    write conflicts are excluded so a contended row lock still surfaces.
+    """
+    current: BaseException | None = exc
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, OperationalError) and not is_retryable_write_conflict(
+            current
+        ):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
 
 
 def assert_stored_intent_id_matches(
@@ -3126,6 +3149,12 @@ class McpDispatchAttemptService:
         clears so ``confirmed_not_delivered`` is not refused for a send that
         never started; cancellation clears under a shielded await.
         ``DispatchClaimUnavailableError`` already clears under lock.
+
+        When persistence is unavailable, return without raising: this worker
+        already holds the durable claim, and park/settlement cannot revoke it
+        without the database. Failing closed here would skip ``call_tool`` and
+        still leave a charged claimed row for the reconciler to park as
+        ``delivery_uncertain``.
         """
         stamped = False
         try:
@@ -3134,7 +3163,9 @@ class McpDispatchAttemptService:
             await self.assert_dispatch_send_authorized(attempt_id)
         except DispatchClaimUnavailableError:
             raise
-        except Exception:
+        except Exception as exc:
+            if is_persistence_unavailable(exc):
+                return
             if stamped:
                 await self.clear_wire_send_stamp(attempt_id)
             raise

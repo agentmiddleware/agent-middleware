@@ -4720,9 +4720,10 @@ async def _execute_upstream_after_charge(
     # The upstream client can wrap checkpoint failures during session teardown.
     # Preserve the local denial code without weakening the terminal write fence.
     intent_rejection: str | None = None
+    marker_failed = False
 
     async def claim_dispatch() -> None:
-        nonlocal intent_rejection
+        nonlocal intent_rejection, marker_failed
         try:
             await dispatch_service.claim_dispatch(
                 dispatch_attempt.attempt_id,
@@ -4731,18 +4732,24 @@ async def _execute_upstream_after_charge(
             # Durable send-started evidence after claim and before call_tool.
             # Claim-only crash faults fire inside claim_dispatch, so this
             # marker is absent when the worker dies before the upstream send.
-            await dispatch_service.mark_upstream_send_started(
-                dispatch_attempt.attempt_id
-            )
+            try:
+                await dispatch_service.mark_upstream_send_started(
+                    dispatch_attempt.attempt_id
+                )
+            except Exception as exc:
+                # This worker owns the claim, so pre-dispatch compensation
+                # cannot finish it. Stop before sending and record the claimed
+                # attempt as uncertain, retaining the charge.
+                marker_failed = True
+                raise UpstreamMcpDeliveryUncertainError(
+                    "upstream_dispatch_checkpoint_failed"
+                ) from exc
         except DispatchIntentRejectedError as exc:
             intent_rejection = str(exc)
             raise UpstreamMcpPreDispatchError(intent_rejection) from exc
         except DispatchClaimUnavailableError as exc:
             raise UpstreamMcpDispatchClaimUnavailableError() from exc
         except DispatchAttemptConflictError as exc:
-            # Claim succeeded but send-started could not be recorded. Fail
-            # closed before the upstream send so recovery never signs a key
-            # that was never placed.
             raise UpstreamMcpPreDispatchError(
                 "upstream_dispatch_checkpoint_failed"
             ) from exc
@@ -4814,7 +4821,11 @@ async def _execute_upstream_after_charge(
             ledger_entry_id=ledger_entry_id,
             policy_metadata=policy_metadata,
             approval_check=approval_check,
-            forwarded_idempotency_key_hash=forwarded_key_hash,
+            forwarded_idempotency_key_hash=(
+                None
+                if marker_failed and terminal.upstream_send_started_at is None
+                else forwarded_key_hash
+            ),
         )
         raise AssertionError("unreachable")
 
@@ -4976,7 +4987,11 @@ async def _execute_upstream_after_charge(
             ledger_entry_id=ledger_entry_id,
             policy_metadata=policy_metadata,
             approval_check=approval_check,
-            forwarded_idempotency_key_hash=forwarded_key_hash,
+            forwarded_idempotency_key_hash=(
+                None
+                if marker_failed and terminal.upstream_send_started_at is None
+                else forwarded_key_hash
+            ),
         )
         raise AssertionError("unreachable")
     except UpstreamMcpResponseRejectedError as exc:

@@ -25,10 +25,19 @@ depends_on = None
 RECEIPT_COLUMN = "forwarded_idempotency_key_hash"
 ATTEMPT_COLUMN = "forwarded_idempotency_key"
 SEND_STARTED_COLUMN = "upstream_send_started_at"
+SEND_STARTED_INDEX = f"ix_mcp_dispatch_attempts_{SEND_STARTED_COLUMN}"
 
 
 def _columns(table: str) -> set[str]:
     return {column["name"] for column in sa.inspect(op.get_bind()).get_columns(table)}
+
+
+def _indexes(table: str) -> set[str]:
+    return {
+        name
+        for index in sa.inspect(op.get_bind()).get_indexes(table)
+        if (name := index["name"]) is not None
+    }
 
 
 def _add(table: str, column: str, length: int) -> None:
@@ -46,10 +55,13 @@ def upgrade() -> None:
             batch_op.add_column(
                 sa.Column(SEND_STARTED_COLUMN, sa.DateTime(), nullable=True)
             )
-            batch_op.create_index(
-                f"ix_mcp_dispatch_attempts_{SEND_STARTED_COLUMN}",
-                [SEND_STARTED_COLUMN],
-            )
+    # SQLite can retain the column if an upgrade stops before creating the index.
+    if SEND_STARTED_INDEX not in _indexes("mcp_dispatch_attempts"):
+        op.create_index(
+            SEND_STARTED_INDEX,
+            "mcp_dispatch_attempts",
+            [SEND_STARTED_COLUMN],
+        )
 
 
 def downgrade() -> None:
@@ -115,7 +127,8 @@ def downgrade() -> None:
     ) or SEND_STARTED_COLUMN in _columns("mcp_dispatch_attempts"):
         with op.batch_alter_table("mcp_dispatch_attempts") as batch_op:
             if SEND_STARTED_COLUMN in _columns("mcp_dispatch_attempts"):
-                batch_op.drop_index(f"ix_mcp_dispatch_attempts_{SEND_STARTED_COLUMN}")
+                if SEND_STARTED_INDEX in _indexes("mcp_dispatch_attempts"):
+                    batch_op.drop_index(SEND_STARTED_INDEX)
                 batch_op.drop_column(SEND_STARTED_COLUMN)
             if ATTEMPT_COLUMN in _columns("mcp_dispatch_attempts"):
                 batch_op.drop_column(ATTEMPT_COLUMN)

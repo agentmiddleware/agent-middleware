@@ -15,10 +15,14 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from alembic import command
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import create_engine, event, inspect, select
+from sqlalchemy.engine import Engine
 
 from app.db.database import get_session_factory
 from app.db.models import (
+    LedgerEntryModel,
     McpDispatchAttemptModel,
     ReceiptModel,
 )
@@ -32,12 +36,20 @@ from app.services.forwarded_idempotency_key import (
 )
 from app.services.idempotency import ACTION_MCP_IDEMPOTENCY_ENDPOINT
 from app.services.mcp_dispatch_attempts import (
+    DispatchAttemptConflictError,
     DispatchAttemptError,
     get_mcp_dispatch_attempt_service,
 )
 from app.services.mcp_dispatch_reconciliation import McpDispatchReconciliationService
 from app.services.receipts import get_receipt_service
 from app.services.signing_keys import sha256_hex
+from app.services.upstream_mcp import UpstreamMcpAdapter
+from tests.test_mcp_dispatch_breaks import (
+    _configuration,
+    _global_resolver,
+    _mark_discovered,
+    _scripted_upstream,
+)
 from tests.test_mcp_upstream_governed import (
     FakeUpstreamExecutor,
     _call_body,
@@ -997,3 +1009,155 @@ async def test_status_proven_recovery_signs_persisted_forwarded_key_hash(
     assert signing is not None
     assert forwarded_idempotency_key_hash(sent) in signing
     assert sent not in signing
+
+
+@pytest.mark.parametrize("recovery", ["retry_upgrade", "downgrade"])
+def test_migration_067_recovers_when_send_started_index_is_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recovery: str
+) -> None:
+    db_path = tmp_path / "fwd-key-partial-migration.db"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{db_path}")
+    config = _alembic_config()
+    index_name = "ix_mcp_dispatch_attempts_upstream_send_started_at"
+    command.upgrade(config, "066_wire_send_started_at")
+
+    def interrupt_index(conn, cursor, statement, parameters, context, executemany):
+        if (
+            statement.lstrip().upper().startswith("CREATE INDEX")
+            and index_name in statement
+        ):
+            raise RuntimeError("injected index creation failure")
+
+    event.listen(Engine, "before_cursor_execute", interrupt_index)
+    try:
+        with pytest.raises(RuntimeError, match="injected index creation failure"):
+            command.upgrade(config, "067_receipt_forwarded_key_hash")
+    finally:
+        event.remove(Engine, "before_cursor_execute", interrupt_index)
+
+    engine = create_engine(f"sqlite:///{db_path}")
+    try:
+        assert "upstream_send_started_at" in {
+            c["name"] for c in inspect(engine).get_columns("mcp_dispatch_attempts")
+        }
+        assert index_name not in {
+            i["name"] for i in inspect(engine).get_indexes("mcp_dispatch_attempts")
+        }
+        if recovery == "retry_upgrade":
+            command.upgrade(config, "067_receipt_forwarded_key_hash")
+            assert index_name in {
+                i["name"] for i in inspect(engine).get_indexes("mcp_dispatch_attempts")
+            }
+        else:
+            # Represent a database recorded at 067 whose index is absent.
+            command.stamp(config, "067_receipt_forwarded_key_hash")
+        command.downgrade(config, "066_wire_send_started_at")
+        assert "upstream_send_started_at" not in {
+            c["name"] for c in inspect(engine).get_columns("mcp_dispatch_attempts")
+        }
+        assert "forwarded_idempotency_key" not in {
+            c["name"] for c in inspect(engine).get_columns("mcp_dispatch_attempts")
+        }
+        assert "forwarded_idempotency_key_hash" not in {
+            c["name"] for c in inspect(engine).get_columns("receipts")
+        }
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("failure", ["database", "conflict"])
+async def test_marker_failure_after_claim_records_uncertain_without_sending(
+    client: AsyncClient,
+    clean_database: None,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    provisioned = await provision_agent_wallet(client)
+    tool_name = "partner-fwd-marker-failure"
+    http_client, seen = _scripted_upstream("unknown_method")
+    adapter = UpstreamMcpAdapter(
+        _configuration(), http_client=http_client, resolver=_global_resolver
+    )
+    _mark_discovered(adapter, output_schema=None)
+    _register_upstream(tool_name, adapter)
+    permit = await create_tool_permit(
+        client,
+        wallet_id=provisioned["agent_wallet_id"],
+        key_id=provisioned["key_id"],
+        tool_name=tool_name,
+        idem_key="permit-fwd-marker-failure",
+    )
+    body = _call_body(
+        tool_name=tool_name,
+        wallet_id=provisioned["agent_wallet_id"],
+        permit_id=permit["permit_id"],
+        idempotency_key="caller-fwd-marker-failure",
+    )
+
+    def fail_marker(conn, cursor, statement, parameters, context, executemany):
+        normalized = " ".join(statement.lower().split())
+        if normalized.startswith("update mcp_dispatch_attempts set"):
+            assignments = normalized.split(" where ", 1)[0]
+            if "upstream_send_started_at=" in assignments.replace(" ", ""):
+                raise RuntimeError("injected marker write failure")
+
+    async def reject_marker(self, attempt_id: str):
+        raise DispatchAttemptConflictError("dispatch_send_started_state_invalid")
+
+    if failure == "database":
+        event.listen(Engine, "before_cursor_execute", fail_marker)
+    else:
+        service = get_mcp_dispatch_attempt_service()
+        monkeypatch.setattr(type(service), "mark_upstream_send_started", reject_marker)
+    try:
+        resp = await client.post(
+            "/mcp/messages", json=body, headers=provisioned["agent_headers"]
+        )
+    finally:
+        if failure == "database":
+            event.remove(Engine, "before_cursor_execute", fail_marker)
+        await http_client.aclose()
+
+    assert "tools/call" not in [entry["method"] for entry in seen]
+    assert "delivery_uncertain" in resp.text, resp.text
+    assert "idempotency_in_progress" not in resp.text, resp.text
+
+    factory = get_session_factory()
+    async with factory() as session:
+        attempt = (
+            await session.execute(
+                select(McpDispatchAttemptModel).where(
+                    McpDispatchAttemptModel.wallet_id == provisioned["agent_wallet_id"]
+                )
+            )
+        ).scalar_one()
+        assert attempt.state == "delivery_uncertain"
+        assert attempt.upstream_send_started_at is None
+        assert attempt.forwarded_idempotency_key is not None
+        ledger = list(
+            (
+                await session.execute(
+                    select(LedgerEntryModel).where(
+                        LedgerEntryModel.operation_key == attempt.idempotency_record_id
+                    )
+                )
+            ).scalars()
+        )
+        assert [entry.action for entry in ledger] == ["debit"]
+        record_id = attempt.idempotency_record_id
+
+    receipt = await get_receipt_service().get_receipt_by_idempotency_record_id(
+        record_id
+    )
+    assert receipt is not None
+    assert receipt.outcome == "delivery_uncertain"
+    assert receipt.forwarded_idempotency_key_hash is None
+    valid, reason, _ = await get_receipt_service().verify_receipt(receipt.receipt_id)
+    assert (valid, reason) == (True, None)
+
+    replay = await client.post(
+        "/mcp/messages", json=body, headers=provisioned["agent_headers"]
+    )
+    assert "delivery_uncertain" in replay.text, replay.text
+    assert "tools/call" not in [entry["method"] for entry in seen]

@@ -17,8 +17,8 @@ A 200 JSON object carries string ``invocation_id`` and ``status``
 (``completed``, ``not_found``, ``in_progress``, or ``unknown``). Optional
 ``tool`` and ``idempotency_key`` echoes are checked when present. The
 idempotency echo is compared only when the query's
-``forwarded_idempotency_key`` is not None, because action-permit calls do not
-record the native key. ``completed`` requires an object ``result`` (the MCP
+``forwarded_idempotency_key`` is not None. Legacy action-permit calls without a
+stored native key leave this query field unset. ``completed`` requires an object ``result`` (the MCP
 ``CallToolResult``). HTTP 404 and status ``not_found`` map to
 ``delivered=False``, which the reconciler keeps as ``delivery_uncertain``
 with no refund and never auto-appends ``confirmed_not_delivered``. A later

@@ -32,6 +32,22 @@ a 066-packaged image cannot restart after 067 is applied. Qualify a
 067-capable image against a disposable PostgreSQL upgrade from 066 first.
 These release checks have not been run against staging or production.
 
+Stop and drain all running 066 API processes and background workers before any
+067 process signs receipts. An already-running 066 API can load a receipt that
+contains `forwarded_idempotency_key_hash`, but it reconstructs the signing bytes
+without that member and reports an invalid signature. If this happens, route
+verification to a 067-capable process. The stored signed receipt remains intact.
+
+## Reference Status Lookup
+
+For new action-permit attempts, Reference Status Lookup checks an optional
+`idempotency_key` echo against the exact `act1-` native key stored by the claim.
+Before enabling 067, make sure status endpoints either omit this echo or return
+that native key. A different echo prevents the response from proving completion,
+even when the invocation and tool match. Existing action-permit attempts with a
+NULL forwarded key continue to match on the invocation without checking the
+idempotency echo.
+
 ## Rollback boundary
 
 Downgrade drops the new columns only when every receipt hash, every attempt

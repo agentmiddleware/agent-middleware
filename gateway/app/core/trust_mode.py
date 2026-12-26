@@ -152,6 +152,8 @@ def validate_trust_mode_config(
     cors_origins: str = "",
     enable_dogfood_tool: bool = False,
     enable_dogfood_second_tool: bool = False,
+    demo_allowed_tools: str = "",
+    demo_limits: Mapping[str, object] | None = None,
 ) -> None:
     """Refuse unsafe deploy postures in production-like environments.
 
@@ -215,6 +217,24 @@ def validate_trust_mode_config(
                 "production-like environments (self-serve dev key minting "
                 "is local-only — see docs/static-dev-api-keys.md)"
             )
+        if enable_demo_tenant and not [
+            t for t in (demo_allowed_tools or "").split(",") if t.strip()
+        ]:
+            violations.append(
+                "DEMO_ALLOWED_TOOLS must name at least one tool when "
+                "ENABLE_DEMO_TENANT is true in production-like environments "
+                "(an empty list denies every demo tool call)"
+            )
+        if enable_demo_tenant:
+            unset = sorted(
+                name for name, value in (demo_limits or {}).items() if value is None
+            )
+            if unset:
+                violations.append(
+                    "demo limits must be set when ENABLE_DEMO_TENANT is true in "
+                    "production-like environments (unset means no limit): "
+                    + ", ".join(unset)
+                )
         if enable_demo_tenant and not (redis_url or "").strip():
             violations.append(
                 "REDIS_URL is required when ENABLE_DEMO_TENANT is true in "
@@ -332,6 +352,14 @@ def validate_trust_mode_guardrails(settings: Settings) -> None:
         enable_dogfood_tool=settings.ENABLE_DOGFOOD_TOOL,
         enable_dogfood_second_tool=settings.ENABLE_DOGFOOD_SECOND_TOOL,
         cors_origins=settings.CORS_ORIGINS,
+        demo_allowed_tools=settings.DEMO_ALLOWED_TOOLS,
+        demo_limits={
+            "DEMO_KEY_TTL_DAYS": settings.DEMO_KEY_TTL_DAYS,
+            "DEMO_KEY_MAX_USES": settings.DEMO_KEY_MAX_USES,
+            "DEMO_MAX_PERMIT_CREDITS": settings.DEMO_MAX_PERMIT_CREDITS,
+            "DEMO_MAX_PERMIT_TTL_MINUTES": settings.DEMO_MAX_PERMIT_TTL_MINUTES,
+            "DEMO_WALLET_DAILY_LIMIT": settings.DEMO_WALLET_DAILY_LIMIT,
+        },
     )
 
 

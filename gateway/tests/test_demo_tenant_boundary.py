@@ -133,6 +133,9 @@ def test_demo_permit_rejects_cross_tenant_and_caps() -> None:
         {"max_credits": Decimal("6")},
         {"expires_at": now + timedelta(minutes=31)},
         {"expires_at": now + timedelta(hours=2)},
+        # Fail closed: an empty allow-list denies, it does not switch off.
+        {"demo_allowed_tools": []},
+        {"demo_allowed_tools": [], "allowed_tools": []},
     ):
         with pytest.raises(DemoPermitDenied):
             check_demo_permit_bounds(**(kwargs | changed))
@@ -395,6 +398,8 @@ async def test_demo_key_permit_invoke_replay_and_receipt(
     clean_database: None, demo_enabled
 ) -> None:
     tool = "demo-boundary-echo"
+    # An empty allow-list now denies every demo tool, so name this one.
+    demo_enabled.DEMO_ALLOWED_TOOLS = tool
     registry = get_service_registry()
     registry.register_local(
         service_id=tool,

@@ -324,6 +324,15 @@ class Settings(BaseSettings):
     # Default false: only enable in test/CI environments.
     ENABLE_DOGFOOD_SECOND_TOOL: bool = False
 
+    # --- Partner echo tool (opt-in executable partner.echo) ---
+    # When true, registers the harmless stateless echo tool from
+    # app.partner_mcp as an in-process local MCP tool. For deployments
+    # whose single governed-upstream slot already serves another catalog
+    # and so cannot point MCP_UPSTREAM_* at the isolated pilot server.
+    # Default false: no stub pollution. Independent of
+    # ENABLE_PROOF_SURFACES and the dogfood tools.
+    ENABLE_PARTNER_ECHO_TOOL: bool = False
+
     # --- Governed upstream MCP partner tool ---
     # One explicitly configured Streamable HTTP server, with one or more tools, for the
     # design-partner pilot. The adapter fails closed at startup when enabled

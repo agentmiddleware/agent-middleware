@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>AI agent retried a refund after a timeout and refunded twice? How to prevent it | AMW</title>
+    <meta
+      name="description"
+      content="A timeout leaves the outcome unknown, so a retry can refund twice. Keep one request key per refund, return the original receipt on retry, and reconcile unknown outcomes. How AMW handles refund retries on an MCP tool."
+    />
+    <meta name="robots" content="index, follow" />
+    <meta name="theme-color" content="#fcfcfa" />
+    <link rel="canonical" href="https://www.agentmiddleware.dev/guides/agent-refunded-twice-after-timeout/" />
+    <link rel="alternate" hreflang="en" href="https://www.agentmiddleware.dev/guides/agent-refunded-twice-after-timeout/" />
+    <link rel="alternate" hreflang="x-default" href="https://www.agentmiddleware.dev/guides/agent-refunded-twice-after-timeout/" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="alternate" type="application/json" title="Agent manifest" href="/.well-known/agent.json" />
+    <link rel="alternate" type="text/plain" title="Instructions for autonomous agents" href="/llms.txt" />
+    <link rel="alternate" type="text/plain" title="Extended briefing for autonomous agents" href="/llms-full.txt" />
+    <meta property="og:type" content="website" />
+    <meta property="og:locale" content="en_US" />
+    <meta property="og:site_name" content="AMW" />
+    <meta property="og:title" content="AI agent retried a refund after a timeout and refunded twice? How to prevent it" />
+    <meta
+      property="og:description"
+      content="A timeout leaves the outcome unknown, so a retry can refund twice. Keep one request key per refund, return the original receipt on retry, and reconcile unknown outcomes."
+    />
+    <meta property="og:url" content="https://www.agentmiddleware.dev/guides/agent-refunded-twice-after-timeout/" />
+    <meta property="og:image" content="https://www.agentmiddleware.dev/social-card.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="AI agent retried a refund after a timeout and refunded twice? How to prevent it" />
+    <meta
+      name="twitter:description"
+      content="A timeout leaves the outcome unknown, so a retry can refund twice. Keep one request key per refund and return the original receipt on retry."
+    />
+    <meta name="twitter:image" content="https://www.agentmiddleware.dev/social-card.png" />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "WebPage",
+            "@id": "https://www.agentmiddleware.dev/guides/agent-refunded-twice-after-timeout/#webpage",
+            "name": "My AI agent retried a refund after a timeout and the customer got refunded twice. How do I prevent that?",
+            "url": "https://www.agentmiddleware.dev/guides/agent-refunded-twice-after-timeout/",
+            "description": "A timeout leaves the outcome unknown, so a retry can refund twice. Keep one request key per refund, return the original receipt on retry, and reconcile unknown outcomes.",
+            "inLanguage": "en",
+            "isPartOf": { "@id": "https://www.agentmiddleware.dev/#website" },
+            "about": { "@id": "https://www.agentmiddleware.dev/#software" },
+            "breadcrumb": { "@id": "https://www.agentmiddleware.dev/guides/agent-refunded-twice-after-timeout/#breadcrumb" }
+          },
+          {
+            "@type": "BreadcrumbList",
+            "@id": "https://www.agentmiddleware.dev/guides/agent-refunded-twice-after-timeout/#breadcrumb",
+            "itemListElement": [
+              { "@type": "ListItem", "position": 1, "name": "AMW", "item": "https://www.agentmiddleware.dev/" },
+              {
+                "@type": "ListItem",
+                "position": 2,
+                "name": "Prevent a double refund after timeout",
+                "item": "https://www.agentmiddleware.dev/guides/agent-refunded-twice-after-timeout/"
+              }
+            ]
+          }
+        ]
+      }
+    </script>
+    @@FONT_PRELOADS@@
+    <link rel="stylesheet" href="/fonts.css?v=@@FONTS_CSS_VERSION@@" />
+    <link rel="stylesheet" href="/styles.css?v=@@STYLES_CSS_VERSION@@" />
+    <link rel="stylesheet" href="/article.css" />
+    <script src="/a11y-preload.js?v=gateway-19"></script>
+    @@POSTHOG_CONFIG@@
+    <script defer src="/analytics.js?v=posthog-2"></script>
+    <script defer src="/utm-capture.js?v=utm-2"></script>
+    <script defer src="/a11y.js?v=gateway-19"></script>
+  </head>
+  <body class="site-light">
+    <a class="skip-link" href="#main">Skip to content</a>
+    @@SITE_NAV@@
+
+    <main id="main" class="article-page">
+      <div class="ledger-masthead">
+        <p class="ledger-masthead-row">
+          <span>AMW</span>
+          <span class="ledger-masthead-center">Guide: refund retries</span>
+          <span>Preview</span>
+        </p>
+      </div>
+      <p class="section-kicker">Refunds</p>
+      <h1>My AI agent retried a refund after a timeout and the customer got refunded twice. How do I prevent that?</h1>
+      <p class="article-lead">
+        <strong>Make the retry reuse the same request key as the first attempt, and make the refund path return the original result for that key instead of issuing a new refund.</strong> A timeout does not tell you whether the refund ran, so an unknown outcome should be parked for reconciliation, not retried as a new refund.
+      </p>
+      <p>AMW (agentmiddleware.dev), also called Agent Middleware, is a gateway you can put in front of a refund tool exposed over MCP.</p>
+
+      <h2>Why it happens</h2>
+      <p>The first refund call succeeds, but the reply is lost or times out. The agent sees an error and retries. If the retry looks like a new request, the refund runs again.</p>
+
+      <h2>What to put in place</h2>
+      <ol>
+        <li><strong>One request key per refund intent.</strong> Pick it before the first attempt and keep it across retries. Don't build it from arguments the model might regenerate.</li>
+        <li><strong>Return the original result on retry.</strong> With AMW, for a finalized Call, a retry with the same key returns the original receipt instead of dispatching again. A new key is a new request.</li>
+        <li><strong>Limit who can call the tool and how much.</strong> A permit limits the tool, scope, credits and time available to the caller.</li>
+        <li><strong>Park unknown outcomes.</strong> A <code>delivery_uncertain</code> outcome needs reconciliation with the upstream before anyone decides whether the refund happened. AMW never resends it on its own.</li>
+        <li><strong>Keep a record someone else can check.</strong> The receipt is signed and can be checked offline. It does not prove the downstream effect.</li>
+      </ol>
+
+      <h2>Setting it up</h2>
+      <p>
+        AMW connects to one exact upstream tool and exposes it under a public tool ID. The refund guide lists the settings: <code>MCP_UPSTREAM_URL</code>, <code>MCP_UPSTREAM_TOOL_NAME</code>, <code>MCP_UPSTREAM_PUBLIC_TOOL_ID</code> and <code>MCP_UPSTREAM_CREDITS_PER_CALL</code>. See <a href="/docs/put-a-refund-tool-behind-amw/">Put a refund tool behind AMW</a>. The <code>partner.refund</code> tool in the gateway checkout is a synthetic staging fixture, not a refund processor.
+      </p>
+
+      <h2>Limits, stated plainly</h2>
+      <ul>
+        <li>The upstream must honor the forwarded key to prevent duplicate downstream effects. If the refund processor ignores the key, AMW cannot stop it from refunding twice.</li>
+        <li>A gateway dispatch record does not prove that the upstream tool executed.</li>
+        <li>The supported pilot uses synthetic or redacted data. PHI, PCI data, and regulated production records are out of scope.</li>
+        <li>Preview, one tool per pilot.</li>
+      </ul>
+
+      <p class="article-meta">
+        Related: <a href="/guides/idempotent-agent-tool-calls/">Idempotent agent tool calls</a>,
+        <a href="/guides/prove-ai-agent-refund-ran/">Prove an agent refund ran</a>,
+        <a href="/guides/ai-agent-tool-call-timeout-retry/">Timeout and retry after a tool call</a>,
+        <a href="/docs/calls-and-request-keys/">Calls and request keys</a>,
+        <a href="/docs/limits/">Limits</a>,
+        <a href="/docs/put-a-refund-tool-behind-amw/">Put a refund tool behind AMW</a>.
+      </p>
+    </main>
+
+    @@SITE_FOOTER@@
+  </body>
+</html>

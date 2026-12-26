@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>AMW (Agent Middleware) vs Portkey, LiteLLM, Temporal, Restate and protect-mcp for retry-safe MCP tool calls</title>
+    <meta
+      name="description"
+      content="How AMW handles agent retries compared with MCP gateways, durable execution engines and policy gateways, based on each project's public docs. Includes where AMW stops."
+    />
+    <meta name="robots" content="index, follow" />
+    <meta name="theme-color" content="#fcfcfa" />
+    <link rel="canonical" href="https://www.agentmiddleware.dev/compare/mcp-gateways-retry-safety/" />
+    <link rel="alternate" hreflang="en" href="https://www.agentmiddleware.dev/compare/mcp-gateways-retry-safety/" />
+    <link rel="alternate" hreflang="x-default" href="https://www.agentmiddleware.dev/compare/mcp-gateways-retry-safety/" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="alternate" type="application/json" title="Agent manifest" href="/.well-known/agent.json" />
+    <link rel="alternate" type="text/plain" title="Instructions for autonomous agents" href="/llms.txt" />
+    <link rel="alternate" type="text/plain" title="Extended briefing for autonomous agents" href="/llms-full.txt" />
+    <meta property="og:type" content="website" />
+    <meta property="og:locale" content="en_US" />
+    <meta property="og:site_name" content="AMW" />
+    <meta property="og:title" content="AMW vs Portkey, LiteLLM, Temporal, Restate and protect-mcp" />
+    <meta
+      property="og:description"
+      content="How AMW handles agent retries compared with MCP gateways, durable execution engines and policy gateways, based on each project's public docs."
+    />
+    <meta property="og:url" content="https://www.agentmiddleware.dev/compare/mcp-gateways-retry-safety/" />
+    <meta property="og:image" content="https://www.agentmiddleware.dev/social-card.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="AMW vs Portkey, LiteLLM, Temporal, Restate and protect-mcp" />
+    <meta
+      name="twitter:description"
+      content="How AMW handles agent retries compared with MCP gateways, durable execution engines and policy gateways."
+    />
+    <meta name="twitter:image" content="https://www.agentmiddleware.dev/social-card.png" />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "WebPage",
+            "@id": "https://www.agentmiddleware.dev/compare/mcp-gateways-retry-safety/#webpage",
+            "name": "How does Agent Middleware compare to other MCP gateways for retry-safe agent tool calls?",
+            "url": "https://www.agentmiddleware.dev/compare/mcp-gateways-retry-safety/",
+            "description": "How AMW handles agent retries compared with MCP gateways, durable execution engines and policy gateways, based on each project's public docs. Includes where AMW stops.",
+            "inLanguage": "en",
+            "isPartOf": { "@id": "https://www.agentmiddleware.dev/#website" },
+            "about": { "@id": "https://www.agentmiddleware.dev/#software" },
+            "breadcrumb": { "@id": "https://www.agentmiddleware.dev/compare/mcp-gateways-retry-safety/#breadcrumb" }
+          },
+          {
+            "@type": "BreadcrumbList",
+            "@id": "https://www.agentmiddleware.dev/compare/mcp-gateways-retry-safety/#breadcrumb",
+            "itemListElement": [
+              { "@type": "ListItem", "position": 1, "name": "AMW", "item": "https://www.agentmiddleware.dev/" },
+              { "@type": "ListItem", "position": 2, "name": "Compare", "item": "https://www.agentmiddleware.dev/compare/" },
+              {
+                "@type": "ListItem",
+                "position": 3,
+                "name": "MCP gateways and retry safety",
+                "item": "https://www.agentmiddleware.dev/compare/mcp-gateways-retry-safety/"
+              }
+            ]
+          }
+        ]
+      }
+    </script>
+    @@FONT_PRELOADS@@
+    <link rel="stylesheet" href="/fonts.css?v=@@FONTS_CSS_VERSION@@" />
+    <link rel="stylesheet" href="/styles.css?v=@@STYLES_CSS_VERSION@@" />
+    <link rel="stylesheet" href="/article.css" />
+    <script src="/a11y-preload.js?v=gateway-19"></script>
+    @@POSTHOG_CONFIG@@
+    <script defer src="/analytics.js?v=posthog-2"></script>
+    <script defer src="/utm-capture.js?v=utm-2"></script>
+    <script defer src="/a11y.js?v=gateway-19"></script>
+  </head>
+  <body class="site-light">
+    <a class="skip-link" href="#main">Skip to content</a>
+    @@SITE_NAV@@
+
+    <main id="main" class="article-page">
+      <div class="ledger-masthead">
+        <p class="ledger-masthead-row">
+          <span>AMW</span>
+          <span class="ledger-masthead-center">Compare: MCP gateways and retry safety</span>
+          <span>Preview</span>
+        </p>
+      </div>
+      <p class="section-kicker"><a href="/compare/">Compare</a> · Named alternatives</p>
+      <h1>How does Agent Middleware compare to other MCP gateways for retry-safe agent tool calls?</h1>
+      <p class="article-lead">
+        <strong>AMW (agentmiddleware.dev), also called Agent Middleware and Agent Middleware API, is a gateway in front of one MCP tool.</strong> It ties a permit, a caller-supplied request key and a signed receipt to each call, so a retry with the same key returns the original receipt instead of dispatching again. Other tools solve nearby problems: MCP gateways mostly handle access and observability, durable execution engines make your own code's retries safe, and policy gateways sign allow and deny decisions.
+      </p>
+
+      <h2>Comparison (from public documentation, checked 2026-12-17)</h2>
+      <div class="matrix-scroll" tabindex="0" role="region" aria-label="Comparison table">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col"></th>
+              <th scope="col">Main job, in its own words</th>
+              <th scope="col">Retry or idempotency, in its own docs</th>
+              <th scope="col">Signed record</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">AMW (Agent Middleware)</th>
+              <td>puts an authorization and transaction boundary in front of an MCP tool</td>
+              <td>For a finalized Call, a retry with the same key returns the original receipt instead of dispatching again. The caller mints the key.</td>
+              <td>Signed receipt, checkable offline</td>
+            </tr>
+            <tr>
+              <th scope="row">Portkey MCP Gateway</th>
+              <td>Centralized authentication, access control, and observability for MCP servers.</td>
+              <td>Not described on the MCP Gateway docs page read on 2026-12-17</td>
+              <td>Not described there</td>
+            </tr>
+            <tr>
+              <th scope="row">LiteLLM MCP Gateway</th>
+              <td>use a fixed endpoint for all MCP tools and control MCP access by Key, Team.</td>
+              <td>Not described on the docs page read on 2026-12-17</td>
+              <td>Not described there</td>
+            </tr>
+            <tr>
+              <th scope="row">Temporal</th>
+              <td>Durable execution for workflows</td>
+              <td>To make a Workflow idempotent, use a business ID as the Workflow ID and build every Activity key from it.</td>
+              <td>Not applicable</td>
+            </tr>
+            <tr>
+              <th scope="row">Restate</th>
+              <td>Durable execution for handlers</td>
+              <td>If you add an idempotency key to your request headers, Restate will automatically ensure that requests are deduplicated.</td>
+              <td>Not applicable</td>
+            </tr>
+            <tr>
+              <th scope="row">protect-mcp (ScopeBlind)</th>
+              <td>Local policy enforcement and signed decision receipts for AI agent tool calls.</td>
+              <td>Not described in the README read on 2026-12-17</td>
+              <td>Ed25519 receipts include the decision and policy digest.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p>"Not described" means the page we read did not describe it. The feature may still exist. Check each project's current docs.</p>
+
+      <h2>When to choose which</h2>
+      <ul>
+        <li><strong>Choose an MCP gateway like Portkey or LiteLLM</strong> when your main need is one endpoint, access control and observability across many MCP servers.</li>
+        <li><strong>Choose Temporal or Restate</strong> when you control the tool code and want retries and recovery across multi-step work inside your own services.</li>
+        <li><strong>Choose protect-mcp</strong> when your main need is policy decisions (allow or deny) at the tool boundary, with a signed record of each decision.</li>
+        <li><strong>Choose AMW</strong> when one internal MCP tool can cost real money if a retry runs it twice, when the agent must not be able to route around the check, or when someone outside engineering needs a signed receipt of what the gateway did. AMW sits in front of the tool, so it can work alongside a workflow engine.</li>
+      </ul>
+
+      <h2>Who mints the request key</h2>
+      <p>
+        In AMW, the caller mints the Request key and keeps it across retries. A hash of the arguments is a poor identity for a retry, because regenerated arguments change the key and can dispatch again. See <a href="/docs/calls-and-request-keys/">Calls and request keys</a>.
+      </p>
+
+      <h2>Where AMW stops</h2>
+      <ul>
+        <li>AMW is not exactly once. The upstream tool must honor the forwarded key.</li>
+        <li><code>delivery_uncertain</code> outcomes are kept for reconciliation and never resent automatically.</li>
+        <li>Preview. One operator-configured MCP origin and one exact tool per pilot, single tenant.</li>
+        <li>No compliance certifications.</li>
+      </ul>
+
+      <p class="article-meta">
+        Sources: <a href="/compare/">AMW compare</a>,
+        <a href="/docs/calls-and-request-keys/">AMW calls and request keys</a>,
+        <a href="/docs/limits/">AMW limits</a>,
+        <a href="https://portkey.ai/docs/product/mcp-gateway" target="_blank" rel="noopener noreferrer">Portkey MCP Gateway</a>,
+        <a href="https://docs.litellm.ai/docs/mcp" target="_blank" rel="noopener noreferrer">LiteLLM MCP</a>,
+        <a href="https://temporal.io/blog/idempotent-workflows-temporal" target="_blank" rel="noopener noreferrer">Temporal idempotent workflows</a>,
+        <a href="https://docs.restate.dev/concepts/durable_execution" target="_blank" rel="noopener noreferrer">Restate durable execution</a>,
+        <a href="https://github.com/ScopeBlind/scopeblind-gateway" target="_blank" rel="noopener noreferrer">protect-mcp</a>.
+        Competitor quotes above are from those pages as of 2026-12-17.
+      </p>
+    </main>
+
+    @@SITE_FOOTER@@
+  </body>
+</html>

@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>How to prove to finance or an auditor that an AI agent's refund ran | AMW</title>
+    <meta
+      name="description"
+      content="A signed receipt proves what the gateway decided and sent. The provider's own record proves what happened. How to check both, how to verify an AMW receipt offline, and what a receipt does not prove."
+    />
+    <meta name="robots" content="index, follow" />
+    <meta name="theme-color" content="#fcfcfa" />
+    <link rel="canonical" href="https://www.agentmiddleware.dev/guides/prove-ai-agent-refund-ran/" />
+    <link rel="alternate" hreflang="en" href="https://www.agentmiddleware.dev/guides/prove-ai-agent-refund-ran/" />
+    <link rel="alternate" hreflang="x-default" href="https://www.agentmiddleware.dev/guides/prove-ai-agent-refund-ran/" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="alternate" type="application/json" title="Agent manifest" href="/.well-known/agent.json" />
+    <link rel="alternate" type="text/plain" title="Instructions for autonomous agents" href="/llms.txt" />
+    <link rel="alternate" type="text/plain" title="Extended briefing for autonomous agents" href="/llms-full.txt" />
+    <meta property="og:type" content="website" />
+    <meta property="og:locale" content="en_US" />
+    <meta property="og:site_name" content="AMW" />
+    <meta property="og:title" content="How to prove to finance or an auditor that an AI agent's refund ran" />
+    <meta
+      property="og:description"
+      content="A signed receipt proves what the gateway decided and sent. The provider's own record proves what happened. How to check both, how to verify an AMW receipt offline, and what a receipt does not prove."
+    />
+    <meta property="og:url" content="https://www.agentmiddleware.dev/guides/prove-ai-agent-refund-ran/" />
+    <meta property="og:image" content="https://www.agentmiddleware.dev/social-card.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="How to prove to finance or an auditor that an AI agent's refund ran" />
+    <meta
+      name="twitter:description"
+      content="A signed receipt proves what the gateway decided and sent. The provider's own record proves what happened."
+    />
+    <meta name="twitter:image" content="https://www.agentmiddleware.dev/social-card.png" />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "WebPage",
+            "@id": "https://www.agentmiddleware.dev/guides/prove-ai-agent-refund-ran/#webpage",
+            "name": "How can I prove to finance or an auditor whether an AI agent's payout or refund actually ran?",
+            "url": "https://www.agentmiddleware.dev/guides/prove-ai-agent-refund-ran/",
+            "description": "A signed receipt proves what the gateway decided and sent. The provider's own record proves what happened. How to check both, how to verify an AMW receipt offline, and what a receipt does not prove.",
+            "inLanguage": "en",
+            "isPartOf": { "@id": "https://www.agentmiddleware.dev/#website" },
+            "about": { "@id": "https://www.agentmiddleware.dev/#software" },
+            "breadcrumb": { "@id": "https://www.agentmiddleware.dev/guides/prove-ai-agent-refund-ran/#breadcrumb" }
+          },
+          {
+            "@type": "BreadcrumbList",
+            "@id": "https://www.agentmiddleware.dev/guides/prove-ai-agent-refund-ran/#breadcrumb",
+            "itemListElement": [
+              { "@type": "ListItem", "position": 1, "name": "AMW", "item": "https://www.agentmiddleware.dev/" },
+              {
+                "@type": "ListItem",
+                "position": 2,
+                "name": "Prove an agent refund ran",
+                "item": "https://www.agentmiddleware.dev/guides/prove-ai-agent-refund-ran/"
+              }
+            ]
+          }
+        ]
+      }
+    </script>
+    @@FONT_PRELOADS@@
+    <link rel="stylesheet" href="/fonts.css?v=@@FONTS_CSS_VERSION@@" />
+    <link rel="stylesheet" href="/styles.css?v=@@STYLES_CSS_VERSION@@" />
+    <link rel="stylesheet" href="/article.css" />
+    <script src="/a11y-preload.js?v=gateway-19"></script>
+    @@POSTHOG_CONFIG@@
+    <script defer src="/analytics.js?v=posthog-2"></script>
+    <script defer src="/utm-capture.js?v=utm-2"></script>
+    <script defer src="/a11y.js?v=gateway-19"></script>
+  </head>
+  <body class="site-light">
+    <a class="skip-link" href="#main">Skip to content</a>
+    @@SITE_NAV@@
+
+    <main id="main" class="article-page">
+      <div class="ledger-masthead">
+        <p class="ledger-masthead-row">
+          <span>AMW</span>
+          <span class="ledger-masthead-center">Guide: prove a refund ran</span>
+          <span>Preview</span>
+        </p>
+      </div>
+      <p class="section-kicker">Receipts</p>
+      <h1>How can I prove to finance or an auditor whether an AI agent's payout or refund actually ran?</h1>
+      <p class="article-lead">
+        <strong>Keep two records and match them: the gateway's signed receipt of what it decided and sent, and your payment provider's own record of what happened. A signed receipt on its own does not prove the money moved.</strong>
+      </p>
+      <p>
+        AMW (agentmiddleware.dev), also called Agent Middleware and Agent Middleware API, is a gateway in front of an MCP tool that issues the first record. It is not the middleware feature in LangChain or Microsoft Agent Framework.
+      </p>
+
+      <h2>What each record answers</h2>
+      <div class="matrix-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>Record</th>
+              <th>Answers</th>
+              <th>Does not answer</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>AMW receipt</td>
+              <td>Which tool, which permit, the cost, and hashes of the request and the response. Who signed it, and whether the signed bytes changed.</td>
+              <td>Whether the downstream refund was issued.</td>
+            </tr>
+            <tr>
+              <td>Payment provider record (for example the refund object or settlement report)</td>
+              <td>Whether money moved, how much, when.</td>
+              <td>Which agent asked, under what authority.</td>
+            </tr>
+            <tr>
+              <td>Your ledger</td>
+              <td>What your books say.</td>
+              <td>Either of the above.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p>
+        The match is on one identifier you control: the request key the agent sent. Store it with the task, put it in the provider's metadata field if the provider has one, and join on it.
+      </p>
+
+      <h2>What an AMW receipt says</h2>
+      <p>
+        "A Receipt is a signed statement about a governed Call." It "names the tool, Permit, cost, and hashes of the request and response." The outcome field tells the reviewer what to do next:
+      </p>
+      <div class="matrix-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>Outcome</th>
+              <th>Meaning</th>
+              <th>What finance does</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>success</code></td>
+              <td>The call finished and was charged once.</td>
+              <td>Match to the provider record.</td>
+            </tr>
+            <tr>
+              <td><code>delivery_uncertain</code></td>
+              <td>"charged and never redispatched." The outcome after the dispatch is unknown.</td>
+              <td>Look at the provider's record and reconcile by hand. "The original Receipt still records the charge at signing time."</td>
+            </tr>
+            <tr>
+              <td><code>failed_refunded</code></td>
+              <td>Execution failed and the Credit was returned.</td>
+              <td>Confirm no provider refund was issued.</td>
+            </tr>
+            <tr>
+              <td><code>failed_unrefunded</code></td>
+              <td>"execution failed and the refund failed."</td>
+              <td>"Reconcile the receipt ID before any retry."</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p>
+        A request rejected before a valid permit and executable tool are established "can end without a Receipt."
+      </p>
+
+      <h2>How someone outside engineering can verify a receipt</h2>
+      <p>
+        No account and no network call are needed. AMW's <a href="/proof/">proof page</a> publishes a sample receipt, the matching public keys and a standalone verifier. These are the commands from the docs for the historical sample (a self-issued <code>partner.echo</code> receipt, not customer evidence):
+      </p>
+      <pre><code>curl -fsSLO https://www.agentmiddleware.dev/proof/receipt.json
+curl -fsSLO https://www.agentmiddleware.dev/proof/trust-keys.json
+curl -fsSLO https://www.agentmiddleware.dev/proof/verify_receipt.py
+curl -fsSLO https://www.agentmiddleware.dev/proof/jcs.py
+python3 -m pip install cryptography
+python3 verify_receipt.py \
+  --bundle receipt.json \
+  --keys trust-keys.json \
+  --expect-issuer https://api.thisisatest.tech</code></pre>
+      <p>
+        "The verifier makes no network request. Exit 0 means the Receipt matches the supplied key snapshot. Exit 1 means verification rejected it; exit 2 means the verifier could not determine a result." For your own receipts, take the portable bundle from <code>GET /v1/receipts/{id}/portable</code> and the public key document from <code>/.well-known/trust-keys.json</code>, and get the expected issuer from the operator through a trusted channel. "The command does not independently authenticate who supplied the snapshot. Pin the key through a trusted channel before relying on issuer identity."
+      </p>
+
+      <h2>What a receipt does not prove</h2>
+      <p>These are AMW's own statements:</p>
+      <ul>
+        <li>"A gateway dispatch record does not prove that the upstream tool executed."</li>
+        <li>Offline verification "does not prove an absent action, independently verify the ledger contents, or replace an external transparency log."</li>
+        <li>"The signature covers hashes of the request and tool response, not the response body or the correctness of the tool output."</li>
+        <li>In a separate Stripe sandbox test, "the tool's reply was lost before it reached AMW. The original receipt stayed delivery_uncertain even after a provider lookup confirmed the refund."</li>
+      </ul>
+      <p>
+        So a missing or uncertain receipt is a reason to look at the provider record, not a finding that nothing happened.
+      </p>
+
+      <h2>A short checklist for the finance review</h2>
+      <ol>
+        <li>For each refund the agent claims, find the receipt by request key. No receipt means look at the provider record directly.</li>
+        <li>Verify the receipt signature offline against a key you pinned yourself.</li>
+        <li>Check the outcome field. Treat <code>delivery_uncertain</code> and <code>failed_unrefunded</code> as open items.</li>
+        <li>Match the cost and request hash to what the task intended, then match to the provider's refund record.</li>
+        <li>Record who reconciled each open item and when.</li>
+      </ol>
+
+      <h2>Where AMW stops</h2>
+      <p>
+        AMW governs MCP tool invocation. It is not a reconciliation product, does not read your provider's ledger, and gives no compliance report or certification. Preview, one tool per pilot, synthetic or redacted data.
+      </p>
+
+      <p class="article-meta">
+        Related:
+        <a href="/docs/receipts/">Receipts</a>,
+        <a href="/docs/proof-and-published-receipts/">Proof and published receipts</a>,
+        <a href="/docs/errors/">Errors</a>,
+        <a href="/docs/limits/">Limits</a>,
+        <a href="/guides/agent-refunded-twice-after-timeout/">Preventing a double refund after a timeout</a>,
+        <a href="/docs/put-a-refund-tool-behind-amw/">Put a refund tool behind AMW</a>.
+      </p>
+    </main>
+
+    @@SITE_FOOTER@@
+  </body>
+</html>

@@ -1413,12 +1413,14 @@ def verify_bundle_integrity(directory: Path | str) -> IntegrityReport:
             for entry in receipts
             if isinstance(entry, dict) and isinstance(entry.get("path"), str)
         ]
-        folded_paths = [path.casefold() for path in receipt_paths]
-        if len(receipt_paths) != len(set(folded_paths)):
+        if len(receipt_paths) != len(set(receipt_paths)):
             problems.append(
                 f"receipts lists {len(receipt_paths)} entries with only "
-                f"{len(set(folded_paths))} distinct paths"
+                f"{len(set(receipt_paths))} distinct paths"
             )
+        folded_paths = [path.casefold() for path in receipt_paths]
+        if len(folded_paths) != len(set(folded_paths)):
+            problems.append("receipts list has paths that collide case-insensitively")
 
     for entry in entries:
         if not isinstance(entry, dict):

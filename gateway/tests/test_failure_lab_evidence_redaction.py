@@ -582,4 +582,123 @@ def test_integrity_check_rejects_casefold_duplicate_receipt_paths(
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     integrity = verify_bundle_integrity(result.directory)
     assert not integrity.ok
-    assert any("distinct paths" in problem for problem in integrity.problems)
+    assert any(
+        "collide case-insensitively" in problem for problem in integrity.problems
+    )
+
+
+def test_three_colliding_receipts_keep_every_payload(tmp_path: Path) -> None:
+    """A collision must keep every payload, not merely a suffix spelling.
+
+    These ids overwrite on 35bee39e: the third write lands on
+    ``redacted_credential-0002.json`` and the first receipt is lost. The
+    assertion is recovered markers and path count, not ``-0002`` vs ``-3``.
+    """
+    markers = {
+        "redacted_credential-0002": "payload-literal-0002",
+        "amw_aaaaaaaaaaaa": "payload-redacted-a",
+        "amw_bbbbbbbbbbbb": "payload-redacted-b",
+    }
+    document = _result_document(
+        tmp_path,
+        observation="three-id receipt payload survival probe",
+        event_detail="no credential in event",
+    )
+    result = build_evidence_bundle(
+        tmp_path / "bundle-payloads",
+        [document],
+        receipts={
+            receipt_id: {"receipt_id": receipt_id, "marker": marker}
+            for receipt_id, marker in markers.items()
+        },
+        secret_values=(),
+        include_environment_secrets=False,
+        overwrite=True,
+    )
+    written = _bundle_bytes(result.directory)
+    manifest = json.loads(written["manifest.json"])
+    receipt_rows = manifest["receipts"]
+    paths = [row["path"] for row in receipt_rows]
+    assert len(paths) == len(markers)
+    recovered = [json.loads(written[path])["marker"] for path in paths]
+    assert set(recovered) == set(markers.values())
+    assert len(set(paths)) == len(markers)
+    assert len({row["path"] for row in receipt_rows}) == len(markers)
+
+
+def _build_marker_bundle(tmp_path: Path, name: str, markers: dict[str, str]) -> Path:
+    document = _result_document(
+        tmp_path,
+        observation=f"{name} receipt filename probe",
+        event_detail="no credential in event",
+    )
+    result = build_evidence_bundle(
+        tmp_path / name,
+        [document],
+        receipts={
+            receipt_id: {"receipt_id": receipt_id, "marker": marker}
+            for receipt_id, marker in markers.items()
+        },
+        secret_values=(),
+        include_environment_secrets=False,
+        overwrite=True,
+    )
+    return result.directory
+
+
+def test_case_only_colliding_receipt_ids_keep_distinct_paths(
+    tmp_path: Path,
+) -> None:
+    """Ids that differ only by case must keep distinct casefolded paths.
+
+    On a case-insensitive volume, ``Receipt-A.json`` and ``receipt-a.json``
+    are the same file. A case-sensitive allocator keeps both manifest rows,
+    the second write overwrites the first payload, and integrity still
+    returns ok. The on-disk name of the first claimant keeps its original
+    case.
+    """
+    cases = (
+        {"Receipt-A": "payload-upper", "receipt-a": "payload-lower"},
+        {
+            "Alpha": "payload-alpha",
+            "alpha": "payload-lower-alpha",
+            "ALPHA": "payload-caps-alpha",
+        },
+    )
+    for index, markers in enumerate(cases):
+        directory = _build_marker_bundle(tmp_path, f"bundle-case-{index}", markers)
+        written = _bundle_bytes(directory)
+        manifest = json.loads(written["manifest.json"])
+        receipt_rows = manifest["receipts"]
+        paths = [row["path"] for row in receipt_rows]
+        assert len(paths) == len(markers)
+        assert len({path.casefold() for path in paths}) == len(markers)
+        first_id = next(iter(markers))
+        assert f"receipts/{first_id}.json" in paths
+        for row in receipt_rows:
+            payload = json.loads(written[row["path"]])
+            assert payload["marker"] == markers[row["receipt_id"]]
+        integrity = verify_bundle_integrity(directory)
+        assert integrity.ok, integrity.problems
+
+
+def test_integrity_check_rejects_case_insensitive_duplicate_paths(
+    tmp_path: Path,
+) -> None:
+    """Case-aliased receipts[] paths collide on a case-insensitive volume."""
+    markers = {
+        "Receipt-A": "payload-upper",
+        "receipt-a": "payload-lower",
+    }
+    directory = _build_marker_bundle(tmp_path, "bundle-case-dup", markers)
+    manifest_path = directory / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert len(manifest["receipts"]) == 2
+    # Point the second row at a case-aliased copy of the first path.
+    manifest["receipts"][1]["path"] = manifest["receipts"][0]["path"].swapcase()
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    integrity = verify_bundle_integrity(directory)
+    assert not integrity.ok
+    assert any(
+        "collide case-insensitively" in problem for problem in integrity.problems
+    )

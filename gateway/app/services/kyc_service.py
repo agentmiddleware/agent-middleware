@@ -34,9 +34,6 @@ logger = logging.getLogger(__name__)
 # statuses. handle_rejected and handle_expired below suspend the wallet, so
 # re-verifying is the documented way out and must stay reachable.
 _KYC_OWNED_SUSPENSION_REASONS = ("rejected", "expired")
-settings = get_settings()
-
-stripe.api_key = settings.STRIPE_SECRET_KEY
 
 
 class KYCNotRequiredError(Exception):
@@ -132,12 +129,22 @@ class KYCService:
             metadata["document_type"] = document_type
             document_options["allowed_types"] = [document_type]
 
+        # Resolve the Stripe key at call time so a rotated STRIPE_SECRET_KEY
+        # is picked up without process restart (do not bind stripe.api_key at
+        # import). Stripe treats an empty per-request key as a request to use
+        # leftover global stripe.api_key, so refuse before the SDK call.
+        api_key = get_settings().STRIPE_SECRET_KEY
+        if not api_key:
+            raise KYCVerificationError(
+                "Failed to create verification session: Stripe is not configured"
+            )
         try:
             verification_session = stripe.identity.VerificationSession.create(
                 type=self.VERIFICATION_TYPE,
                 metadata=metadata,
                 options=cast(Any, {"document": document_options}),
                 return_url=return_url,
+                api_key=api_key,
             )
         except stripe.error.StripeError as e:
             logger.error(f"Failed to create Stripe Identity session: {e}")

@@ -23,6 +23,7 @@ from typing import Any
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from app.core.config import get_settings
 from app.main import app
 from app.schemas.acp import ACPCheckoutRequest
 from app.services.acp_bridge import (
@@ -49,6 +50,16 @@ async def client():
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as c:
         yield c
+
+
+@pytest.fixture(autouse=True)
+def _configured_stripe_secret(monkeypatch):
+    """Mark Stripe as configured for tests that call the real charge/cancel helpers.
+
+    Those helpers refuse when STRIPE_SECRET_KEY is empty so an empty
+    per-request key cannot fall back to leftover global ``stripe.api_key``.
+    """
+    monkeypatch.setattr(get_settings(), "STRIPE_SECRET_KEY", "configured-in-tests")
 
 
 @pytest.fixture
@@ -1008,13 +1019,17 @@ async def test_cancel_payment_intent_runs_stripe_io_off_the_event_loop(
         "status": "canceled",
     }
     assert seen["payment_intent_id"] == "pi_cancel_offload_1"
-    assert seen["kwargs"] == {"idempotency_key": "acp-intent-x:agt-1:cancel"}
+    assert seen["kwargs"] == {
+        "api_key": get_settings().STRIPE_SECRET_KEY,
+        "idempotency_key": "acp-intent-x:agt-1:cancel",
+    }
     assert seen["thread"] is not threading.current_thread()
 
     # No idempotency key -> none is sent (Stripe treats absence as "no key").
+    # api_key is still resolved per call from settings.
     seen.clear()
     await StripeIntegration().cancel_payment_intent("pi_cancel_offload_2")
-    assert seen["kwargs"] == {}
+    assert seen["kwargs"] == {"api_key": get_settings().STRIPE_SECRET_KEY}
 
     # Best-effort or not, an empty id is a caller bug, refused outright.
     with pytest.raises(ValueError, match="missing_payment_intent_id"):

@@ -46,9 +46,6 @@ from .idempotency import (
 from .signing_keys import sha256_hex
 
 logger = logging.getLogger(__name__)
-settings = get_settings()
-
-stripe.api_key = settings.STRIPE_SECRET_KEY
 
 # Explicit HTTP timeout on the shared Stripe client (the SDK's RequestsClient
 # default, stated here so it is a contract rather than an accident). The ACP
@@ -75,6 +72,19 @@ class PaymentsNotConfiguredError(RuntimeError):
 
     def __init__(self):
         super().__init__("payments_not_configured")
+
+
+def _configured_stripe_api_key() -> str:
+    """Return the current Stripe secret, or refuse before the SDK call.
+
+    Stripe treats a missing or empty per-request ``api_key`` as a request to
+    use process-global ``stripe.api_key``. The health probe still writes that
+    global, so an empty ``STRIPE_SECRET_KEY`` must not reach the SDK.
+    """
+    api_key = get_settings().STRIPE_SECRET_KEY
+    if not api_key:
+        raise PaymentsNotConfiguredError()
+    return api_key
 
 
 class StripeSettlementError(ValueError):
@@ -162,7 +172,7 @@ class StripeIntegration:
             if wallet.wallet_type != "sponsor":
                 raise ValueError("top_up_wallet_must_be_sponsor")
 
-        credits = Decimal(amount_cents) * settings.EXCHANGE_RATE / Decimal("100")
+        credits = Decimal(amount_cents) * get_settings().EXCHANGE_RATE / Decimal("100")
         if not credits.is_finite() or credits <= 0:
             raise ValueError("invalid_top_up_exchange_rate")
         credits_metadata = (
@@ -183,9 +193,9 @@ class StripeIntegration:
         # Refuse before an idempotency record exists. Without a key the Stripe
         # SDK raises locally, after the record was opened and before it could
         # be completed, which left the client's key stuck in progress. Same
-        # truth as /health/dependencies and discovery.
-        if not get_settings().STRIPE_SECRET_KEY:
-            raise PaymentsNotConfiguredError()
+        # truth as /health/dependencies and discovery. An empty per-request
+        # key would also fall back to leftover global stripe.api_key.
+        api_key = _configured_stripe_api_key()
 
         replay_service = (
             get_idempotency_service() if validated_key is not None else None
@@ -261,6 +271,8 @@ class StripeIntegration:
                     await session.commit()
 
         def _create_top_up_payment_intent() -> Any:
+            # Pass api_key per call so a rotated STRIPE_SECRET_KEY is used
+            # without binding stripe.api_key at import time.
             metadata = {
                 "wallet_id": wallet_id,
                 "credits": credits_metadata,
@@ -275,11 +287,13 @@ class StripeIntegration:
                     metadata=metadata,
                     idempotency_key="top-up:"
                     + sha256_hex({"wallet_id": wallet_id, "client_key": validated_key}),
+                    api_key=api_key,
                 )
             return stripe.PaymentIntent.create(
                 amount=amount_cents,
                 currency=SUPPORTED_TOP_UP_CURRENCY,
                 metadata=metadata,
+                api_key=api_key,
             )
 
         # The Stripe SDK call is synchronous network I/O; run it on a worker
@@ -318,8 +332,9 @@ class StripeIntegration:
         replay = {k: v for k, v in stored.items() if k not in _SECRET_FIELDS}
         intent_id = replay.get("payment_intent_id")
         if intent_id:
+            api_key = _configured_stripe_api_key()
             intent = await to_thread.run_sync(
-                lambda: stripe.PaymentIntent.retrieve(intent_id)
+                lambda: stripe.PaymentIntent.retrieve(intent_id, api_key=api_key)
             )
             replay["client_secret"] = intent.client_secret
         return replay
@@ -354,6 +369,8 @@ class StripeIntegration:
         if not spt_token:
             raise ValueError("missing_shared_payment_token")
 
+        api_key = _configured_stripe_api_key()
+
         def _create_payment_intent() -> Any:
             return stripe.PaymentIntent.create(
                 amount=amount_minor,
@@ -361,6 +378,7 @@ class StripeIntegration:
                 payment_method=spt_token,
                 confirm=True,
                 idempotency_key=idempotency_key,
+                api_key=api_key,
             )
 
         # The Stripe SDK call is synchronous network I/O; run it on a worker
@@ -400,8 +418,12 @@ class StripeIntegration:
         if not payment_intent_id:
             raise ValueError("missing_payment_intent_id")
 
+        api_key = _configured_stripe_api_key()
+
         def _cancel_payment_intent() -> Any:
-            kwargs: dict[str, Any] = {}
+            kwargs: dict[str, Any] = {
+                "api_key": api_key,
+            }
             if idempotency_key is not None:
                 kwargs["idempotency_key"] = idempotency_key
             return stripe.PaymentIntent.cancel(payment_intent_id, **kwargs)
@@ -521,7 +543,9 @@ class StripeIntegration:
         ):
             raise StripeSettlementError("payment_intent_amount_mismatch")
 
-        credits = Decimal(amount_received) * settings.EXCHANGE_RATE / Decimal("100")
+        credits = (
+            Decimal(amount_received) * get_settings().EXCHANGE_RATE / Decimal("100")
+        )
         if not credits.is_finite() or credits <= 0:
             raise StripeSettlementError("invalid_settled_credit_amount")
 

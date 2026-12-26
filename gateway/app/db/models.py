@@ -953,6 +953,11 @@ class ReceiptModel(SQLModel, table=True):
     # SHA-256 of the previous receipt's exact signing_input UTF-8 bytes under
     # the same permit. Omitted when sequence is 0 or unset.
     prev_receipt_digest: Optional[str] = Field(default=None, max_length=64)
+    # SHA-256 of the UTF-8 bytes of the exact string placed in
+    # _meta["io.agentmiddleware/idempotency_key"] for a dispatched call.
+    # Signed only when set so pre-067 receipts keep verifying. The raw caller
+    # key and the forwarded key itself are never stored here.
+    forwarded_idempotency_key_hash: Optional[str] = Field(default=None, max_length=64)
     # Permit schema v2: snapshot of constraints that were evaluated at invoke time
     constraints_evaluated_json: Optional[str] = Field(default=None)
     # Upstream capability (063 / SEL-863): signed only when known so older
@@ -1283,6 +1288,17 @@ class McpDispatchAttemptModel(SQLModel, table=True):
     # Hash of the process-local dispatch claim. The raw claim is never stored.
     # NULL preserves attempts created before claim fencing was introduced.
     dispatch_claim_hash: Optional[str] = Field(default=None, max_length=64)
+    # Exact fwd1- or act1- digest placed in upstream _meta for this claim.
+    # NULL is a pre-067 attempt: reconciliation must not invent a key for it.
+    # The raw caller key is never stored here.
+    forwarded_idempotency_key: Optional[str] = Field(default=None, max_length=69)
+    # Set after claim_dispatch succeeds and immediately before session.call_tool.
+    # Distinguishes claim-only crashes (key stored, send never started) from
+    # post-send crashes that still look like dispatch_claimed. NULL means the
+    # worker never crossed that boundary for this claim.
+    upstream_send_started_at: Optional[datetime] = Field(
+        sa_type=NaiveUTCDateTime, default=None, index=True
+    )
     # Tracks whether this attempt holds a per-tool call slot from the permit's
     # max_calls_per_tool cap. The slot is reserved atomically with budget at
     # preparation and released only when compensated before dispatch.

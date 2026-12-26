@@ -11,6 +11,7 @@ import asyncio
 import logging
 import multiprocessing
 import os
+import re
 from collections.abc import Iterator
 from typing import Any
 from urllib.parse import parse_qs
@@ -138,12 +139,28 @@ def test_retry_returns_same_receipt_one_debit_and_skips_stripe(
     monkeypatch.setattr(example, "stripe_transport", httpx.MockTransport(fake.handler))
     original_run = example.run
     captured: dict[str, example.RetryEvidence] = {}
+    forwarded_keys: list[str] = []
+    original_refund = example.StripeRefundServer.refund
+
+    async def recording_refund(
+        self: example.StripeRefundServer,
+        payment_intent: str,
+        amount: int,
+        currency: str,
+        ctx: Any,
+    ) -> dict[str, Any]:
+        metadata = ctx.request_context.meta.model_dump(
+            mode="json", by_alias=True, exclude_none=True
+        )
+        forwarded_keys.append(metadata[example.IDEMPOTENCY_META_KEY])
+        return await original_refund(self, payment_intent, amount, currency, ctx)
 
     async def recording_run(*args: Any, **kwargs: Any) -> example.RetryEvidence:
         captured["evidence"] = await original_run(*args, **kwargs)
         return captured["evidence"]
 
     monkeypatch.setattr(example, "run", recording_run)
+    monkeypatch.setattr(example.StripeRefundServer, "refund", recording_refund)
     caplog.set_level(logging.DEBUG)
 
     exit_code = example.main({"STRIPE_SECRET_KEY": TEST_KEY})
@@ -165,8 +182,11 @@ def test_retry_returns_same_receipt_one_debit_and_skips_stripe(
     assert len(fake.refunds) == 1
     assert evidence.stripe_refunds_before == 0
     assert evidence.stripe_refunds_after == 1
+    assert len(forwarded_keys) == 1
+    assert re.fullmatch(r"fwd1-[0-9a-f]{64}", forwarded_keys[0])
+    assert forwarded_keys[0] != evidence.idempotency_key
     assert fake.refund_posts[0].headers["Idempotency-Key"] == (
-        f"amw-refund-{evidence.idempotency_key}"
+        f"amw-refund-{forwarded_keys[0]}"
     )
     # Tool 1 (partner.echo) still routes through the gateway.
     assert evidence.echo_receipt_id

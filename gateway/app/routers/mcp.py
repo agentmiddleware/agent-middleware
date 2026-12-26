@@ -121,6 +121,10 @@ from ..services.mcp_dispatch_attempts import (
 from ..services.mcp_dispatch_reconciliation import (
     get_mcp_dispatch_reconciliation_service,
 )
+from ..services.forwarded_idempotency_key import (
+    derive_forwarded_idempotency_key,
+    forwarded_idempotency_key_hash,
+)
 from ..services.upstream_mcp import (
     UpstreamMcpDeliveryUncertainError,
     UpstreamMcpDispatchClaimUnavailableError,
@@ -3835,6 +3839,7 @@ async def _execute_registered_tool_inner(
             transport=transport,
             idempotency_key=idempotency_key,
             idempotency_record_id=idem_begin.record_id,
+            request_hash=idem_begin.request_hash,
             native_idempotency_key=(
                 action_identity.native_idempotency_key if action_identity else None
             ),
@@ -4684,6 +4689,7 @@ async def _execute_upstream_after_charge(
     transport: str,
     idempotency_key: str,
     idempotency_record_id: str,
+    request_hash: str,
     tool_name: str,
     request_payload: dict[str, Any],
     arguments: dict[str, Any],
@@ -4696,6 +4702,20 @@ async def _execute_upstream_after_charge(
     native_idempotency_key: str | None = None,
 ) -> dict[str, Any]:
     """Dispatch once and durably classify every post-charge remote outcome."""
+    # Action permits keep their act1- native key byte for byte. Non-action
+    # calls forward a wallet-scoped, payload-bound fwd1- key instead of the
+    # caller's raw Idempotency-Key (or derived mcp-retry- key).
+    forwarded_key = (
+        native_idempotency_key
+        if native_idempotency_key is not None
+        else derive_forwarded_idempotency_key(
+            wallet_id=wallet_id,
+            endpoint=idempotency_endpoint,
+            idempotency_key=idempotency_key,
+            request_hash=request_hash,
+        )
+    )
+    forwarded_key_hash = forwarded_idempotency_key_hash(forwarded_key)
 
     # The upstream client can wrap checkpoint failures during session teardown.
     # Preserve the local denial code without weakening the terminal write fence.
@@ -4704,12 +4724,28 @@ async def _execute_upstream_after_charge(
     async def claim_dispatch() -> None:
         nonlocal intent_rejection
         try:
-            await dispatch_service.claim_dispatch(dispatch_attempt.attempt_id)
+            await dispatch_service.claim_dispatch(
+                dispatch_attempt.attempt_id,
+                forwarded_idempotency_key=forwarded_key,
+            )
+            # Durable send-started evidence after claim and before call_tool.
+            # Claim-only crash faults fire inside claim_dispatch, so this
+            # marker is absent when the worker dies before the upstream send.
+            await dispatch_service.mark_upstream_send_started(
+                dispatch_attempt.attempt_id
+            )
         except DispatchIntentRejectedError as exc:
             intent_rejection = str(exc)
             raise UpstreamMcpPreDispatchError(intent_rejection) from exc
         except DispatchClaimUnavailableError as exc:
             raise UpstreamMcpDispatchClaimUnavailableError() from exc
+        except DispatchAttemptConflictError as exc:
+            # Claim succeeded but send-started could not be recorded. Fail
+            # closed before the upstream send so recovery never signs a key
+            # that was never placed.
+            raise UpstreamMcpPreDispatchError(
+                "upstream_dispatch_checkpoint_failed"
+            ) from exc
 
     async def fence_send() -> None:
         # Dual fence + clear stranded stamp before call_tool. See
@@ -4778,6 +4814,7 @@ async def _execute_upstream_after_charge(
             ledger_entry_id=ledger_entry_id,
             policy_metadata=policy_metadata,
             approval_check=approval_check,
+            forwarded_idempotency_key_hash=forwarded_key_hash,
         )
         raise AssertionError("unreachable")
 
@@ -4796,7 +4833,7 @@ async def _execute_upstream_after_charge(
             upstream_arguments(dispatch_attempt, arguments),
             **references,
             invocation_id=idempotency_record_id,
-            idempotency_key=native_idempotency_key or idempotency_key,
+            idempotency_key=forwarded_key,
             before_dispatch=claim_dispatch,
             before_send=fence_send,
         )
@@ -4841,6 +4878,7 @@ async def _execute_upstream_after_charge(
             description=description,
             policy_metadata=policy_metadata,
             approval_check=approval_check,
+            forwarded_idempotency_key_hash=forwarded_key_hash,
         )
         raise AssertionError("unreachable")
     except UpstreamMcpDispatchClaimUnavailableError:
@@ -4938,6 +4976,7 @@ async def _execute_upstream_after_charge(
             ledger_entry_id=ledger_entry_id,
             policy_metadata=policy_metadata,
             approval_check=approval_check,
+            forwarded_idempotency_key_hash=forwarded_key_hash,
         )
         raise AssertionError("unreachable")
     except UpstreamMcpResponseRejectedError as exc:
@@ -5000,6 +5039,7 @@ async def _execute_upstream_after_charge(
             approval_id=(approval_check.approval_id if approval_check else None),
             counterparty=extract_recipient_identity(terminal.upstream_origin),
             constraints_evaluated=_permit_constraints_snapshot(permit_model),
+            forwarded_idempotency_key_hash=forwarded_key_hash,
         )
     except ReceiptWriteContendedError as exc:
         # Post-charge: the tool ran and the wallet moved, so a lost receipt
@@ -5044,6 +5084,7 @@ async def _raise_refunded_upstream_failure(
     description: str,
     policy_metadata: dict[str, Any],
     approval_check: Any | None,
+    forwarded_idempotency_key_hash: str | None = None,
 ) -> None:
     """Compensate a confirmed failure and sign its terminal evidence."""
     try:
@@ -5108,6 +5149,7 @@ async def _raise_refunded_upstream_failure(
             response_hash_override=dispatch_attempt.response_hash,
             approval_id=(approval_check.approval_id if approval_check else None),
             counterparty=extract_recipient_identity(dispatch_attempt.upstream_origin),
+            forwarded_idempotency_key_hash=forwarded_idempotency_key_hash,
         )
         raise GovernedToolError(
             error,
@@ -5195,6 +5237,7 @@ async def _raise_refunded_upstream_failure(
         response_extra_data=response_extra_data,
         approval_id=(approval_check.approval_id if approval_check else None),
         counterparty=extract_recipient_identity(dispatch_attempt.upstream_origin),
+        forwarded_idempotency_key_hash=forwarded_idempotency_key_hash,
     )
     raise GovernedToolError(
         reason,
@@ -5230,6 +5273,7 @@ async def _raise_charged_upstream_failure(
     ledger_entry_id: str,
     policy_metadata: dict[str, Any],
     approval_check: Any | None,
+    forwarded_idempotency_key_hash: str | None = None,
 ) -> None:
     """Sign an ambiguous/rejected response without refunding or releasing budget."""
     audit_event = await _audit_mcp_invocation(
@@ -5275,6 +5319,7 @@ async def _raise_charged_upstream_failure(
             approval_id=(approval_check.approval_id if approval_check else None),
             counterparty=extract_recipient_identity(dispatch_attempt.upstream_origin),
             constraints_evaluated=_permit_constraints_snapshot(permit_model),
+            forwarded_idempotency_key_hash=forwarded_idempotency_key_hash,
         )
     except ReceiptWriteContendedError as exc:
         # Post-charge: the tool ran and the wallet moved, so a lost receipt
@@ -5599,6 +5644,7 @@ async def _finalize_governed_denial(
     response_extra_data: dict[str, Any] | None = None,
     approval_id: str | None = None,
     counterparty: str | None = None,
+    forwarded_idempotency_key_hash: str | None = None,
 ) -> dict[str, Any]:
     """Sign a non-success governed receipt and record the idempotent outcome.
 
@@ -5675,6 +5721,7 @@ async def _finalize_governed_denial(
                 if dispatch_attempt_id is not None
                 else None
             ),
+            forwarded_idempotency_key_hash=forwarded_idempotency_key_hash,
         )
     except ReceiptWriteContendedError as exc:
         if effects_committed:
@@ -5761,6 +5808,7 @@ async def _finalize_unrefunded_failure(
     response_hash_override: str | None = None,
     approval_id: str | None = None,
     counterparty: str | None = None,
+    forwarded_idempotency_key_hash: str | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     """Persist the signed failure and its exact-once operator work item.
 
@@ -5803,6 +5851,7 @@ async def _finalize_unrefunded_failure(
             response_hash_override=response_hash_override,
             approval_id=approval_id,
             counterparty=counterparty,
+            forwarded_idempotency_key_hash=forwarded_idempotency_key_hash,
         )
     except RefundReconciliationContendedError as exc:
         # The receipt and the operator work item were lost together, so nobody

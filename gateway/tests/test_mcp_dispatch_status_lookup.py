@@ -34,6 +34,7 @@ from app.db.models import (
 )
 from app.services import mcp_dispatch_reconciliation as reconciliation_module
 from app.services.agent_money import get_agent_money
+from app.services.forwarded_idempotency_key import derive_forwarded_idempotency_key
 from app.services.idempotency import ACTION_MCP_IDEMPOTENCY_ENDPOINT
 from app.services.mcp_dispatch_attempts import (
     DISPATCH_CLAIMED,
@@ -202,7 +203,16 @@ async def test_provider_done_resolves_to_success_once_and_keeps_charge(
     assert query.attempt_id == seed.attempt_id
     assert query.invocation_id == attempt.idempotency_record_id
     assert query.idempotency_key == seed.idempotency_key
-    assert query.forwarded_idempotency_key == seed.idempotency_key
+    from app.services.forwarded_idempotency_key import derive_forwarded_idempotency_key
+
+    context = await get_mcp_dispatch_attempt_service().get_context(seed.attempt_id)
+    assert context is not None
+    assert query.forwarded_idempotency_key == derive_forwarded_idempotency_key(
+        wallet_id=attempt.wallet_id,
+        endpoint=context.endpoint,
+        idempotency_key=seed.idempotency_key,
+        request_hash=attempt.request_hash,
+    )
     assert query.upstream_origin == ORIGIN
     assert query.upstream_tool_name == "partner_lookup"
     assert query.request_hash == attempt.request_hash
@@ -470,7 +480,7 @@ async def test_done_without_a_live_executor_to_validate_stays_uncertain(
 
 
 @pytest.mark.anyio
-async def test_action_call_does_not_claim_a_forwarded_key(
+async def test_lookup_uses_persisted_forwarded_key_even_for_action_endpoint(
     client: AsyncClient,
     clean_database,
 ) -> None:
@@ -481,14 +491,22 @@ async def test_action_call_does_not_claim_a_forwarded_key(
     reconciler = _reconciler(lookup)
 
     assert await reconciler._lookup_status(context) is None
-    assert lookup.queries[-1].forwarded_idempotency_key == seed.idempotency_key
+    expected_fwd = derive_forwarded_idempotency_key(
+        wallet_id=context.attempt.wallet_id,
+        endpoint=context.endpoint,
+        idempotency_key=context.idempotency_key,
+        request_hash=context.attempt.request_hash,
+    )
+    assert lookup.queries[-1].forwarded_idempotency_key == expected_fwd
 
     action_context = dataclasses.replace(
         context, endpoint=ACTION_MCP_IDEMPOTENCY_ENDPOINT
     )
     assert await reconciler._lookup_status(action_context) is None
     query = lookup.queries[-1]
-    assert query.forwarded_idempotency_key is None
+    # The claim stored the digest actually forwarded. Relabeling the endpoint
+    # must not drop it or rebuild a key from the current registry.
+    assert query.forwarded_idempotency_key == expected_fwd
     assert query.invocation_id == context.attempt.idempotency_record_id
 
 

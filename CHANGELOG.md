@@ -43,6 +43,14 @@ This repository starts with a fresh history. Releases are listed here once tagge
   Incomplete settlement recovery bumps `updated_at` on failure so a sticky
   row rotates instead of starving the batch. Migration
   `066_wire_send_started_at`.
+- Upstream MCP: non-action calls forward a derived wallet-scoped
+  `fwd1-` idempotency key in `_meta["io.agentmiddleware/idempotency_key"]`
+  instead of the caller's raw key (or `mcp-retry-` key). Action-permit
+  calls still forward their `act1-` native key unchanged. Receipts for
+  dispatched calls sign additive `forwarded_idempotency_key_hash` (SHA-256
+  of the exact forwarded string); the raw and forwarded keys are never
+  stored on the receipt. Spec: `spec/forwarded-key-v1/`. Migration
+  `067_receipt_forwarded_key_hash`.
 - MCP: optional caller `intent_id` binds at most one dispatch for
   `(wallet, permit, intent_id)` across request keys on upstream MCP tools.
   Pass it as `mcpContext.intent_id` or

@@ -46,13 +46,13 @@ def test_resolution_evidence_migration_roundtrip(monkeypatch):
     assert sql("SELECT tablename FROM pg_tables WHERE schemaname='public'") == [], (
         "refuse reused database"
     )
-    command.upgrade(config, "064_caller_intent_id")
+    command.upgrade(config, "067_receipt_forwarded_key_hash")
     for _ in range(2):
-        command.upgrade(config, "065_resolution_evidence")
+        command.upgrade(config, "068_resolution_evidence")
         assert sql(
             "SELECT column_name, is_nullable FROM information_schema.columns WHERE table_name='receipt_resolutions' AND column_name IN ('evidence','evidence_hash') ORDER BY column_name"
         ) == [("evidence", "YES"), ("evidence_hash", "YES")]
-        command.downgrade(config, "064_caller_intent_id")
+        command.downgrade(config, "067_receipt_forwarded_key_hash")
         assert (
             sql(
                 "SELECT column_name FROM information_schema.columns WHERE table_name='receipt_resolutions' AND column_name IN ('evidence','evidence_hash')"

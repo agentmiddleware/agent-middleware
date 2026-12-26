@@ -2147,8 +2147,13 @@ async def test_trace_id_absent_when_tracing_unconfigured(
         result = await adapter.invoke(request)
         assert result.receipt is not None
         assert result.trace_id is None
+        # The second call carries a distinct payload: under the cross-key
+        # duplicate guard, an identical payload on the same permit under a
+        # fresh key is a duplicate of the invoke above and is denied by
+        # design. This test asserts trace behaviour, not dedup, so it varies
+        # the payload to stay off the guard's path.
         response = await _handle_tools_call(
-            params,
+            {**params, "arguments": {"message": "hi again"}},
             auth=auth,
             money=money,
             transport="jsonrpc",

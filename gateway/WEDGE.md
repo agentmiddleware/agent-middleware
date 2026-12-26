@@ -18,7 +18,9 @@ evaluation, integration, SDK, security, and pilot paths.
 duplicate debit — not a promise that every accepted call results in a charge.
 Two paths produce no net debit at all: a crash before dispatch reconciles to a
 refund, and an out-of-scope or over-budget call is denied before money moves.
-The enforceable claim is **never a duplicate charge, not always a charge.**
+The enforceable claim is **per accepted request key: at most one gateway
+dispatch and one credit debit** (never a duplicate charge, not always a
+charge).
 Every precise statement of the guarantee below says "at most one" for that
 reason. See [`docs/failure-semantics.md`](docs/failure-semantics.md).
 

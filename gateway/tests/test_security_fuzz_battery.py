@@ -294,6 +294,9 @@ async def test_signature_from_different_receipt_fails(client, clean_database):
             wallet_id,
             permit["permit_id"],
             tool_name,
+            # A distinct payload, so the second call is a second operation
+            # rather than a cross-key duplicate of the first.
+            arguments={"input": "second"},
             headers=agent_headers,
             idem_key="sig-3b",
         )

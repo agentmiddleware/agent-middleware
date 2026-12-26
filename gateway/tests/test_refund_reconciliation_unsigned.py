@@ -365,6 +365,10 @@ async def test_a_receipt_signed_later_carries_the_fields_the_signed_path_writes(
         tool_name=TOOL_NAME,
         max_credits=10,
         idem_key="refund-unsigned-fields-permit",
+        # The two calls below are distinct operations with identical
+        # (empty) arguments; the permit declares identical repeats allowed
+        # so the cross-key duplicate guard does not refuse the second one.
+        allow_identical_repeats=True,
     )
     state["key_id"] = (await get_signing_key_service().ensure_active_key()).key_id
 

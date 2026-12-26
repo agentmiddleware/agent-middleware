@@ -21,7 +21,6 @@ from app.db.models import (
     LedgerEntryModel,
     McpDispatchAttemptModel,
     ReceiptModel,
-    McpDispatchAttemptModel,
     ReceiptResolutionModel,
     ResolutionChainHeadModel,
 )

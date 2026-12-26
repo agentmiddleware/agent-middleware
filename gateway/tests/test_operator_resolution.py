@@ -14,8 +14,13 @@ from sqlalchemy import func, select
 from tests.support import db_gate
 from app.main import app
 from app.db.database import get_session_factory
-from app.db.models import ControlPlaneAuditEventModel, ReceiptResolutionModel
+from app.db.models import (
+    ControlPlaneAuditEventModel,
+    McpDispatchAttemptModel,
+    ReceiptResolutionModel,
+)
 from app.services import operator_resolution as service
+from app.services.forwarded_idempotency_key import derive_forwarded_idempotency_key
 from app.services.agent_money import get_agent_money
 from app.services.mcp_dispatch_reconciliation import (
     get_mcp_dispatch_reconciliation_service,
@@ -253,17 +258,43 @@ async def test_inconclusive_writes_no_resolution(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    "origin", ["https://partner.example", "HTTPS://PARTNER.EXAMPLE:443/"]
+    ("origin", "legacy"),
+    [
+        ("https://partner.example", False),
+        ("HTTPS://PARTNER.EXAMPLE:443/", False),
+        ("https://partner.example", True),
+    ],
 )
-async def test_fixture_lookup_success_and_stable_retry(client, clean_database, origin):
+async def test_fixture_lookup_success_and_stable_retry(
+    client, clean_database, origin, legacy
+):
     seed, receipt = await uncertain(client, "operator-lookup")
+    attempt = await _attempt(seed.attempt_id)
+    forwarded = derive_forwarded_idempotency_key(
+        wallet_id=seed.wallet_id,
+        endpoint=seed.idempotency_endpoint,
+        idempotency_key=seed.idempotency_key,
+        request_hash=attempt.request_hash,
+    )
+    assert attempt.forwarded_idempotency_key == forwarded
+    if legacy:
+        async with get_session_factory()() as session:
+            stored = await session.get(McpDispatchAttemptModel, seed.attempt_id)
+            assert stored is not None
+            stored.forwarded_idempotency_key = None
+            session.add(stored)
+            await session.commit()
+    expected_key = seed.idempotency_key if legacy else forwarded
     calls = []
 
     def handler(request):
         assert request.url.path == "/status"
         assert request.headers["authorization"] == "Bearer test-token"
         calls.append(json.loads(request.content))
-        return httpx.Response(200, json={"status": "executed", "token": "test-token"})
+        status = (
+            "executed" if calls[-1]["idempotency_key"] == expected_key else "unknown"
+        )
+        return httpx.Response(200, json={"status": status, "token": "test-token"})
 
     service.register_receipt_status_lookup(
         origin,
@@ -282,7 +313,7 @@ async def test_fixture_lookup_success_and_stable_retry(client, clean_database, o
         assert "test-token" not in response.text
         assert response.json()["evidence"]["lookup_status"] == "executed"
     assert len(calls) == 1
-    assert calls[0]["idempotency_key"] == seed.idempotency_key
+    assert calls[0]["idempotency_key"] == expected_key
     assert (
         calls[0]["invocation_id"]
         == (await _attempt(seed.attempt_id)).idempotency_record_id

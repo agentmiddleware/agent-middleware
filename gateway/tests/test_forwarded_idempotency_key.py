@@ -424,7 +424,7 @@ def test_migration_067_up_down(tmp_path, monkeypatch: pytest.MonkeyPatch) -> Non
     engine.dispose()
 
     script = ScriptDirectory.from_config(config)
-    assert script.get_current_head() == "067_receipt_forwarded_key_hash"
+    assert script.get_heads() == ["068_resolution_evidence"]
 
 
 def test_migration_067_populated_columns_refuse_downgrade(

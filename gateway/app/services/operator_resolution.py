@@ -21,13 +21,13 @@ from app.db.models import (
 )
 from app.schemas.resolutions import ResolutionRequest
 from app.services.agent_money import get_agent_money
-from app.services.idempotency import ACTION_MCP_IDEMPOTENCY_ENDPOINT
 from app.services.mcp_dispatch_attempts import (
     DispatchAttemptConflictError,
     get_mcp_dispatch_attempt_service,
 )
 from app.services.mcp_dispatch_reconciliation import (
     STATUS_LOOKUP_TIMEOUT_SECONDS,
+    McpDispatchReconciliationService,
     UpstreamDispatchStatusQuery,
     _require_async_lookup,
 )
@@ -217,9 +217,9 @@ async def resolve_receipt(
             attempt_id=attempt.attempt_id,
             invocation_id=attempt.idempotency_record_id,
             idempotency_key=context.idempotency_key,
-            forwarded_idempotency_key=None
-            if context.endpoint == ACTION_MCP_IDEMPOTENCY_ENDPOINT
-            else context.idempotency_key,
+            forwarded_idempotency_key=McpDispatchReconciliationService._status_forwarded_key(
+                context
+            ),
             upstream_origin=attempt.upstream_origin,
             upstream_tool_name=attempt.upstream_tool_name,
             request_hash=attempt.request_hash,

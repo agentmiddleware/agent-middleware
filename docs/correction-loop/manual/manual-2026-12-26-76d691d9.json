@@ -1,0 +1,16 @@
+{
+  "agent": "cursor",
+  "correction": "Run the stacked base branch migration tests after adding a migration and assert the new single head",
+  "date": "2026-12-26",
+  "id": "manual-2026-12-26-76d691d9",
+  "path": "gateway/tests/test_forwarded_idempotency_key.py",
+  "pattern": "alembic-single-head",
+  "pr": 393,
+  "repo": "agentmiddleware/agent-middleware",
+  "resolved": false,
+  "reviewer": "grok",
+  "severity": "blocking",
+  "source": "manual",
+  "url": "https://github.com/agentmiddleware/agent-middleware/pull/393",
+  "wrong": "Renumbering the evidence migration left the forwarded key test asserting the previous Alembic head"
+}

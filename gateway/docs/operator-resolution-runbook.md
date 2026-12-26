@@ -51,8 +51,10 @@ with `register_receipt_status_lookup` in `app.services.operator_resolution`
 during startup. Nothing is registered by default. Supply the bearer token from
 the deployment's configuration without logging it. Set `use_lookup` to true
 in the reviewed request file. The adapter sends `POST {origin}/status` with
-`tool`, `invocation_id`, and the forwarded `idempotency_key`. For action-permit
-calls that key is unavailable and null; the fixture must match invocation id.
+`tool`, `invocation_id`, and the forwarded `idempotency_key`. The lookup sends
+the `fwd1-` or `act1-` key stored when the dispatch was claimed. For older
+attempts without a stored key, non-action calls send the caller's key, and
+action-permit calls send null; the fixture must then match the invocation id.
 Redirects are disabled, response bytes are bounded, and the lookup has a
 five-second bound. Only the status enum is retained as evidence, so credentials
 reflected in the raw provider response are discarded.

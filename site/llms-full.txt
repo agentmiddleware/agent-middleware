@@ -1,4 +1,4 @@
-# Agent Middleware: full machine brief
+# AMW: full machine brief
 
 The long-form companion to /llms.txt on this host. Read /llms.txt first for the
 bootstrap sequence; read this when you need the product boundary, the
@@ -14,7 +14,18 @@ Origin roles:
 
 Do not treat the marketing origin as an API base URL.
 
-## What the product is
+## What AMW is
+
+AMW is a gateway that sits in front of an MCP tool. A signed permit says which
+tool an agent may use, how much it may spend, and when that ends. For each
+accepted request key, the gateway calls the configured upstream tool at most
+once and debits at most once. Finalized or reconciled calls have a signed
+receipt that anyone can check offline.
+
+AMW is the product at https://www.agentmiddleware.dev. It is also called
+"Agent Middleware" and "Agent Middleware API". It is not the middleware feature
+in LangChain or in Microsoft Agent Framework. Those are hooks inside an agent's
+loop. AMW is a separate gateway outside the agent, in front of an MCP tool.
 
 A transaction-integrity boundary for one consequential, autonomous,
 retry-sensitive action on the configured upstream-MCP path. One logical action
@@ -24,6 +35,44 @@ for required external reconciliation.
 
 It is not an agent runtime, an LLM provider, an IAM replacement, a marketplace,
 one distributed ACID transaction, or proof of the downstream effect.
+
+## Questions buyers ask
+
+How do I make AI agent tool calls idempotent so retries don't run twice?
+Give each logical action one stable request key before the first attempt, keep
+the key and payload unchanged on every retry, and enforce the key at a boundary
+outside the agent. When a retry arrives with a key that already finished,
+return the original result instead of running the tool again. AMW does this in
+front of an MCP tool.
+https://www.agentmiddleware.dev/guides/idempotent-agent-tool-calls/
+
+My AI agent retried a refund after a timeout and the customer got refunded
+twice. How do I prevent that?
+Make the retry reuse the same request key as the first attempt, and make the
+refund path return the original result for that key instead of issuing a new
+refund. Park unknown outcomes for reconciliation instead of retrying them as a
+new refund.
+https://www.agentmiddleware.dev/guides/agent-refunded-twice-after-timeout/
+
+An agent tool call timed out and I don't know if it went through. Should the
+agent retry?
+Treat the outcome as unknown. A timeout after the dispatch checkpoint can
+produce a charged `delivery_uncertain` receipt. AMW never resends it
+automatically; reconcile with the upstream before deciding.
+https://www.agentmiddleware.dev/docs/limits/
+
+How do I keep idempotency keys stable across agent retries?
+The caller mints the Request key and keeps it across retries. Do not hash the
+arguments for the key: if the agent regenerates arguments, that hash changes
+and the retry becomes a new request.
+https://www.agentmiddleware.dev/docs/calls-and-request-keys/
+
+How does AMW compare to other MCP gateways?
+AMW is a gateway in front of one MCP tool that ties a permit, a caller-supplied
+request key and a signed receipt to each call. Portkey and LiteLLM MCP gateways
+focus on access and observability. Temporal and Restate make retries safe inside
+your own code. protect-mcp signs allow and deny decisions.
+https://www.agentmiddleware.dev/compare/mcp-gateways-retry-safety/
 
 Protected calls use `X-API-Key`. Request a free sandbox demo key at
 https://www.agentmiddleware.dev/ with no account needed. The /demo-key/ page is
@@ -63,11 +112,20 @@ logical action -> authorize -> reserve allowance -> debit -> claim dispatch
 - permit: a signed, scoped, expiring grant for one tool and one wallet.
 - wallet: the budget an action is charged against. Sponsor and agent wallets
   are distinct.
+- request key: the Idempotency-Key header that identifies a request for retry
+  handling. The caller mints it and keeps it across retries.
+- call: a governed MCP tool invocation under a permit.
 - receipt: the signed record of a terminal gateway outcome.
 - amw-sdk: the Python SDK published on PyPI. Import `amw` in new applications.
   Install `amw-sdk[verify]` to use the offline verifier.
 - transaction-integrity boundary: the product category. Legacy identifiers that
   contain "trust plane" remain compatibility aliases, not current positioning.
+
+## Integrations and SDKs
+
+MCP over standard POST /mcp, including Claude Code. Wrappers and guides for
+LangChain, CrewAI, AutoGen and OpenAI Agents. Python SDK amw-sdk on PyPI.
+TypeScript verifier (not on npm).
 
 ## Published proof
 
@@ -162,6 +220,10 @@ Pilot details: https://www.agentmiddleware.dev/pilot/
 Offline receipt verification: https://www.agentmiddleware.dev/proof/
 Comparison with named alternatives, including the rows this loses:
 https://www.agentmiddleware.dev/compare/
+Portkey, LiteLLM, Temporal, Restate and protect-mcp:
+https://www.agentmiddleware.dev/compare/mcp-gateways-retry-safety/
+What is Agent Middleware (disambiguation):
+https://www.agentmiddleware.dev/what-is-agent-middleware/
 Source repository: https://github.com/agentmiddleware/agent-middleware (public)
 Security contact: https://www.agentmiddleware.dev/.well-known/security.txt
 

@@ -3,10 +3,10 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Let agents retry safely | Agent Middleware</title>
+    <title>AMW (Agent Middleware): MCP gateway for safe agent retries</title>
     <meta
       name="description"
-      content="Reuse the same request key and payload to retrieve a finalized call’s receipt without another gateway dispatch."
+      content="AMW, also called Agent Middleware, is a gateway in front of MCP tools. A permit sets the tool, budget and expiry; one request key allows at most one dispatch and debit; receipts can be checked offline."
     />
     <meta name="robots" content="index, follow" />
     <meta name="theme-color" content="#fcfcfa" />
@@ -30,7 +30,7 @@
     />
     <meta
       property="og:description"
-      content="Reuse the same request key and payload to retrieve a finalized call’s receipt without another gateway dispatch."
+      content="AMW, also called Agent Middleware, is a gateway in front of MCP tools. A permit sets the tool, budget and expiry; one request key allows at most one dispatch and debit; receipts can be checked offline."
     />
     <meta property="og:url" content="https://www.agentmiddleware.dev/" />
     <meta
@@ -50,7 +50,7 @@
     />
     <meta
       name="twitter:description"
-      content="Reuse the same request key and payload to retrieve a finalized call’s receipt without another gateway dispatch."
+      content="AMW, also called Agent Middleware, is a gateway in front of MCP tools. A permit sets the tool, budget and expiry; one request key allows at most one dispatch and debit; receipts can be checked offline."
     />
     <meta
       name="twitter:image"
@@ -68,12 +68,16 @@
           {
             "@type": "Organization",
             "@id": "https://www.agentmiddleware.dev/#organization",
-            "name": "Agent Middleware",
+            "name": "AMW",
+            "alternateName": ["Agent Middleware", "Agent Middleware API"],
             "url": "https://www.agentmiddleware.dev/",
             "sameAs": [
-              "https://github.com/agentmiddleware"
+              "https://github.com/agentmiddleware",
+              "https://pypi.org/project/amw-sdk/",
+              "https://glama.ai/mcp/connectors/io.github.agentmiddleware/agent-middleware",
+              "https://dev.to/chrissellers"
             ],
-            "description": "A single accountable operator building transaction integrity for consequential autonomous actions.",
+            "description": "AMW, also called Agent Middleware and Agent Middleware API, builds a gateway that sits in front of an MCP tool. It is not the middleware feature in LangChain or Microsoft Agent Framework. Signed permits, request keys that allow at most one dispatch and debit per accepted key, and signed receipts that can be checked offline.",
             "logo": {
               "@type": "ImageObject",
               "@id": "https://www.agentmiddleware.dev/#logo",
@@ -81,7 +85,7 @@
               "contentUrl": "https://www.agentmiddleware.dev/social-card.png",
               "width": 1200,
               "height": 630,
-              "caption": "Agent Middleware"
+              "caption": "AMW"
             },
             "image": { "@id": "https://www.agentmiddleware.dev/#logo" },
             "knowsLanguage": "en"
@@ -89,21 +93,25 @@
           {
             "@type": "WebSite",
             "@id": "https://www.agentmiddleware.dev/#website",
-            "name": "Agent Middleware",
+            "name": "AMW",
+            "alternateName": ["Agent Middleware", "Agent Middleware API"],
             "url": "https://www.agentmiddleware.dev/",
-            "description": "A gateway for risky agent tools with permits, safe retries, and receipts that can be checked offline.",
+            "description": "AMW is a gateway in front of MCP tools with permits, safe retries, and receipts that can be checked offline.",
             "inLanguage": "en",
             "publisher": { "@id": "https://www.agentmiddleware.dev/#organization" }
           },
           {
             "@type": "SoftwareApplication",
             "@id": "https://www.agentmiddleware.dev/#software",
-            "name": "Agent Middleware",
+            "name": "AMW",
+            "alternateName": ["Agent Middleware", "Agent Middleware API"],
+            "disambiguatingDescription": "A gateway product at agentmiddleware.dev that sits in front of MCP tools. Not the middleware hooks feature in LangChain or Microsoft Agent Framework.",
             "applicationCategory": "DeveloperApplication",
-            "applicationSubCategory": "Transaction integrity for consequential autonomous actions",
+            "applicationSubCategory": "MCP gateway for retry-safe agent tool calls",
             "operatingSystem": "Linux, macOS, Windows (Docker or Python 3.11+)",
             "url": "https://www.agentmiddleware.dev/",
-            "description": "On the configured upstream-MCP path, a durable gateway state machine binds scoped authority and configured consumption to one logical action, permits at most one gateway dispatch and debit, and preserves ambiguous delivery for required external reconciliation.",
+            "downloadUrl": "https://github.com/agentmiddleware/agent-middleware",
+            "description": "AMW, also called Agent Middleware and Agent Middleware API, puts an authorization and transaction boundary in front of an MCP tool. It is not the middleware feature in LangChain or Microsoft Agent Framework. A permit limits the tool, scope, credits and time. For each accepted request key, the gateway calls the configured upstream tool at most once and debits at most once. Finalized or reconciled calls have a signed receipt that can be checked offline.",
             "featureList": [
               "Stable logical-action identity bound to an immutable payload",
               "Bounded delegated-authority consumption",
@@ -112,12 +120,12 @@
               "Linked gateway receipt and audit evidence for reconciliation",
               "Explicit boundary: no claim to prove the downstream effect"
             ],
-            "keywords": "agent transaction integrity, consequential autonomous actions, Model Context Protocol, delegated authority, idempotency, delivery uncertainty, replay protection, gateway evidence",
+            "keywords": "AMW, Agent Middleware, MCP gateway, agent transaction integrity, consequential autonomous actions, Model Context Protocol, delegated authority, idempotency, delivery uncertainty, replay protection, gateway evidence",
             "publisher": { "@id": "https://www.agentmiddleware.dev/#organization" },
             "softwareHelp": {
               "@type": "CreativeWork",
-              "url": "https://www.agentmiddleware.dev/proof/",
-              "name": "Verify an agent-action receipt yourself"
+              "url": "https://www.agentmiddleware.dev/docs/what-is-amw/",
+              "name": "What is AMW"
             }
           },
           {
@@ -125,14 +133,17 @@
             "@id": "https://www.agentmiddleware.dev/#webpage",
             "url": "https://www.agentmiddleware.dev/",
             "name": "Let agents retry safely.",
-            "description": "Reuse the same request key and payload to retrieve a finalized call’s receipt without another gateway dispatch.",
+            "description": "AMW, also called Agent Middleware, is a gateway in front of MCP tools. A permit sets the tool, budget and expiry; one request key allows at most one dispatch and debit; receipts can be checked offline.",
             "inLanguage": "en",
             "isPartOf": { "@id": "https://www.agentmiddleware.dev/#website" },
             "about": { "@id": "https://www.agentmiddleware.dev/#software" },
             "primaryImageOfPage": { "@id": "https://www.agentmiddleware.dev/#logo" },
             "significantLink": [
               "https://www.agentmiddleware.dev/proof/",
-              "https://www.agentmiddleware.dev/compare/"
+              "https://www.agentmiddleware.dev/compare/",
+              "https://www.agentmiddleware.dev/what-is-agent-middleware/",
+              "https://www.agentmiddleware.dev/guides/idempotent-agent-tool-calls/",
+              "https://www.agentmiddleware.dev/guides/agent-refunded-twice-after-timeout/"
             ]
           }
         ]
@@ -196,12 +207,10 @@
 
           <div class="ledger-head">
             <div class="ledger-head-main">
-              <h1>Every retry,<br />
-              <em>accounted for.</em>
-              </h1>
-              <p class="ledger-lede">Agent Middleware sits between AI agents and the tools they use. It checks what an agent is allowed to do, limits what it can spend, and records what the gateway knows.</p>
-              <p class="hero-v2-boundary">For each accepted request key, the gateway calls the configured upstream tool at most once and debits at most once. When the gateway issues a signed receipt, you can verify it offline.</p>
-              <p class="hero-v2-audience">Retry a completed call with the same key and payload to recover its receipt without another tool call or AMW debit.</p>
+              <h1>Let agents retry safely.</h1>
+              <p class="ledger-lede"><strong>AMW is a gateway that sits in front of an MCP tool.</strong> AMW is also called Agent Middleware and Agent Middleware API. It is not the middleware feature in LangChain or Microsoft Agent Framework.</p>
+              <p class="hero-v2-boundary">For developers whose AI agents call real tools and APIs, and who need every call permitted, logged and safe to retry.</p>
+              <p class="hero-v2-audience">For each accepted request key, the gateway calls the configured upstream tool at most once and debits at most once. When the gateway issues a signed receipt, you can verify it offline. Retry a completed call with the same key and payload to recover its receipt without another tool call or AMW debit.</p>
               <div class="hero-v2-actions">
                 <a class="hero-v2-action hero-v2-action-primary" href="#retry-demo" id="see-retry" aria-describedby="demo-options">See a retry</a>
                 <button class="hero-v2-action hero-v2-action-secondary" id="home-key-trigger" type="button" aria-describedby="demo-options" aria-haspopup="dialog" aria-controls="home-key-panel" data-analytics-event="demo_key_click" data-cta-id="home-key-trigger" hidden>Get a demo key</button>

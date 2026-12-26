@@ -193,11 +193,13 @@ adversarial-battery-live:
 # is reported as exactly that. See docs/failure-lab.md.                         #
 # --------------------------------------------------------------------------- #
 
-# Fast tier: cheap enough for every pull request.
+# Fast tier: cheap enough for every pull request. CI runs it in the Python 3.12
+# gateway job (docs/failure-lab-suite.md, section 5).
 failure-lab-suite:
 	uv run --with-requirements requirements.txt --with-editable "../sdk/python[verify]" python -m failure_lab run --tier fast --source ci_run
 
-# Everything, including the concurrency and crash scenarios. Main, nightly, RC.
+# Everything, including the concurrency and crash scenarios. CI runs the slow
+# tier on pushes to main (docs/failure-lab-suite.md, section 5).
 failure-lab-all:
 	uv run --with-requirements requirements.txt --with-editable "../sdk/python[verify]" python -m failure_lab run --source ci_run
 

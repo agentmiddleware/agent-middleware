@@ -79,32 +79,7 @@ Keep these out of the wedge until a design partner requires them:
 - Multi-protocol governed adapters beyond MCP are not implemented (MCP only).
 - A timeout or disconnect after the durable dispatch checkpoint is inherently
   ambiguous. The gateway retains the debit, signs `delivery_uncertain`, never
-  redispatches automatically, and requires operator or upstream reconciliation.
-  Bootstrap admins settle via `POST /v1/receipts/{receipt_id}/resolution`
-  (`confirmed_success` keeps the debit; `confirmed_not_delivered` refunds it
-  and releases reserved permit budget). Before `call_tool`, send is refused
-  once the attempt has left a claimed state, and a still-claimed attempt
-  stamps `wire_send_started_at` so `confirmed_not_delivered` cannot refund
-  while send is in flight; terminal completion, exact terminal replay, and an
-  aborting send fence clear the stamp. Reconciler parking to
-  `delivery_uncertain` keeps the stamp so a paused worker that already
-  passed the fence cannot be refunded mid-send; a second fence call
-  immediately before `call_tool` refuses and clears that stamp. A generic
-  failure or cancellation of that second fence also clears the stamp
-  (cancellation clears under a shielded await) so settlement is not stuck
-  when the wire call never started. After claim, a generic fence failure is
-  parked as `delivery_uncertain` rather than pre-dispatch compensation, so
-  the claimed attempt can settle without a false `idempotency_in_progress`
-  conflict. Stamp age alone never unlocks settlement. A process that dies
-  after the fence and never resumes leaves the stamp set until a bootstrap
-  admin settles `confirmed_not_delivered` with
-  `abandon_in_flight_send=true` after the attempt is parked as
-  `delivery_uncertain` (audited). The stamp clears only after the signed
-  resolution commits, so a failed append cannot unlock refunds. Abandon
-  while still claimed is refused.
-  A registered
-  status lookup may later append `confirmed_success` when delivery is proven;
-  a bare not-delivered answer never auto-refunds.
+  redispatches automatically, and requires operator/upstream reconciliation.
 - The gateway's at-most-once dispatch and debit per key does not make a
   remote side effect happen only once unless the upstream honors the forwarded
   idempotency key. Operators may declare `honors_idempotency_key` on a tool;

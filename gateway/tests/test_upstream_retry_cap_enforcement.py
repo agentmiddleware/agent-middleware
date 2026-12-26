@@ -93,8 +93,6 @@ class FakeUpstreamExecutor:
         invocation_id: str,
         idempotency_key: str,
         before_dispatch: Callable[[], Awaitable[None]],
-        before_send: Callable[[], Awaitable[None]] | None = None,
-        **_kwargs: Any,
     ) -> UpstreamMcpResult:
         self.calls.append(
             {
@@ -108,8 +106,6 @@ class FakeUpstreamExecutor:
             raise UpstreamMcpPreDispatchError("upstream_connection_failed")
 
         await before_dispatch()
-        if before_send is not None:
-            await before_send()
         self.dispatch_count += 1
 
         if self.mode == "returned_error":

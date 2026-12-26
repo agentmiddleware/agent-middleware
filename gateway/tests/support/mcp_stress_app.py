@@ -324,15 +324,11 @@ class _StressUpstreamExecutor:
         invocation_id: str,
         idempotency_key: str,
         before_dispatch: Callable[[], Awaitable[None]],
-        before_send=None,
-        **_kwargs,
     ) -> UpstreamMcpResult:
         call_token = str(arguments.get("call_token", ""))
 
         # Durable pre-dispatch checkpoint: prepared -> dispatch_claimed.
         await before_dispatch()
-        if before_send is not None:
-            await before_send()
         # The legacy fault-point label remains stable for existing harness users.
         _fault(
             "after_mark_dispatched",

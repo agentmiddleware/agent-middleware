@@ -796,8 +796,6 @@ class _FakeUpstreamExecutor:
         invocation_id: str | None = None,
         idempotency_key: str | None = None,
         before_dispatch: Any | None = None,
-        before_send=None,
-        **_kwargs,
     ) -> Any:
         self.calls.append(
             {

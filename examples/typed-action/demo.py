@@ -78,13 +78,10 @@ class FixtureOutbox:
         invocation_id: str,
         idempotency_key: str,
         before_dispatch: Callable[[], Awaitable[None]],
-        before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> Any:
         from app.services.upstream_mcp import UpstreamMcpResult
 
         await before_dispatch()
-        if before_send is not None:
-            await before_send()
         self.forwarded_keys.append(idempotency_key)
         with self.path.open("a", encoding="utf-8") as outbox:
             outbox.write(json.dumps(arguments, sort_keys=True) + "\n")

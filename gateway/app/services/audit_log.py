@@ -123,17 +123,12 @@ async def record_audit_event(
     )
     from app.services.signing_keys import SigningKeyError
 
-    # Effects that commit before this audit write must stay visible when a
-    # replica cannot sign: leave an unsigned row for a later signer rather
-    # than failing closed after the money or settlement already moved.
-    # See retry_refund_reconciliation and create_receipt_resolution.
-    _unsigned_after_commit = frozenset(
-        {
-            "mcp.refund_reconciliation.resolved",
-            "mcp.receipt_resolution.settled",
-        }
-    )
-    if event in _unsigned_after_commit:
+    # The operator refund retry commits the ledger credit before it records
+    # this event. See retry_refund_reconciliation. A replica that cannot sign
+    # must keep that committed refund visible and leave the event for a later
+    # signer. Other events still fail closed when signing is unavailable:
+    # their callers have not committed an effect that the response must admit.
+    if event == "mcp.refund_reconciliation.resolved":
         try:
             await sign_pending_audit_events(wallet_id=wallet_id)
         except SigningKeyError:
@@ -146,7 +141,7 @@ async def record_audit_event(
     try:
         persisted = await append_chained_audit_event(model)
     except SigningKeyError:
-        if event not in _unsigned_after_commit:
+        if event != "mcp.refund_reconciliation.resolved":
             raise
         persisted = await persist_unsigned_audit_event(model)
     return _to_event(persisted)

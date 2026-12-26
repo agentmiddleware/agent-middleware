@@ -1159,23 +1159,15 @@ class UpstreamMcpAdapter:
         invocation_id: str,
         idempotency_key: str,
         before_dispatch: BeforeDispatch,
-        before_send: BeforeDispatch | None = None,
         business_operation_id: str | None = None,
         intent_ref: str | None = None,
     ) -> UpstreamMcpResult:
         """Call the cached tool once, with an explicit durable dispatch boundary.
 
         ``before_dispatch`` runs after HTTP connection + MCP initialization and
-        claims the one-shot send authority. ``before_send``, when provided,
-        runs immediately before ``ClientSession.call_tool`` so a paused worker
-        can still be fenced after an operator
-        ``confirmed_not_delivered`` settlement (dual fence with stamp clear on
-        abort or generic fence failure). No automatic retry is performed. A
-        transport failure after ``before_dispatch`` is conservatively
-        classified as delivery-uncertain. When ``before_send`` revokes the
-        claim, the adapter treats that as pre-dispatch so the live path can
-        compensate. A generic ``before_send`` failure after claim raises
-        delivery-uncertain (the send stamp is cleared by the fence helper).
+        immediately before ``ClientSession.call_tool``. No automatic retry is
+        performed. A transport failure after that callback is conservatively
+        classified as delivery-uncertain.
         """
         if self._discovered_tool is None:
             raise UpstreamMcpPreDispatchError("upstream_tool_not_initialized")
@@ -1219,28 +1211,6 @@ class UpstreamMcpAdapter:
                         "upstream_dispatch_checkpoint_failed"
                     ) from None
                 dispatch_started = True
-                if before_send is not None:
-                    try:
-                        # Router before_send dual-fences and clears the send
-                        # stamp on a generic abort so settlement is not stuck
-                        # when the wire call never starts.
-                        await before_send()
-                    except UpstreamMcpDispatchClaimUnavailableError as exc:
-                        # Settlement revoked send authority before the wire
-                        # call. Treat as pre-dispatch so the live path can
-                        # compensate without classifying as uncertain.
-                        dispatch_started = False
-                        dispatch_claim_unavailable = exc
-                        raise
-                    except Exception:
-                        # Already claimed; pre-dispatch compensation only
-                        # accepts prepared attempts. Stamp clear happens in
-                        # authorize_wire_send. Park as uncertain so the
-                        # claimed row can settle later without a false
-                        # idempotency_in_progress conflict.
-                        raise UpstreamMcpDeliveryUncertainError(
-                            "upstream_dispatch_send_fence_failed"
-                        ) from None
                 try:
                     async with asyncio.timeout(self.configuration.call_timeout_seconds):
                         result = await _await_guarded_response(
@@ -1379,7 +1349,6 @@ class UpstreamMcpAdapter:
         invocation_id: str,
         idempotency_key: str,
         before_dispatch: BeforeDispatch,
-        before_send: BeforeDispatch | None = None,
         business_operation_id: str | None = None,
         intent_ref: str | None = None,
     ) -> UpstreamMcpResult:
@@ -1392,9 +1361,12 @@ class UpstreamMcpAdapter:
                 invocation_id=invocation_id,
                 idempotency_key=idempotency_key,
                 before_dispatch=before_dispatch,
-                before_send=before_send,
-                business_operation_id=business_operation_id,
-                intent_ref=intent_ref,
+                **({"intent_ref": intent_ref} if intent_ref else {}),
+                **(
+                    {"business_operation_id": business_operation_id}
+                    if business_operation_id
+                    else {}
+                ),
             )
         except UpstreamMcpReturnedError:
             outcome = "returned_error"

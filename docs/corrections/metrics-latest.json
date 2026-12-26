@@ -1,0 +1,87 @@
+{
+  "generated_at": "2026-12-13T03:39:31Z",
+  "repeat_violations_vs_baseline": [
+    {
+      "rule_id": "amw-comment-justification",
+      "baseline": 273,
+      "current": 273,
+      "delta": 0
+    },
+    {
+      "rule_id": "amw-layer-boundary",
+      "baseline": 1,
+      "current": 1,
+      "delta": 0
+    },
+    {
+      "rule_id": "amw-no-em-dash",
+      "baseline": 442,
+      "current": 442,
+      "delta": 0
+    },
+    {
+      "rule_id": "amw-proof-section",
+      "baseline": 0,
+      "current": 0,
+      "delta": 0
+    }
+  ],
+  "revert_rate_by_week": [
+    {
+      "week_ending": "2026-10-25",
+      "merged_prs": 0,
+      "revert_commits": 0,
+      "revert_rate": 0.0
+    },
+    {
+      "week_ending": "2026-11-01",
+      "merged_prs": 0,
+      "revert_commits": 0,
+      "revert_rate": 0.0
+    },
+    {
+      "week_ending": "2026-11-08",
+      "merged_prs": 19,
+      "revert_commits": 0,
+      "revert_rate": 0.0
+    },
+    {
+      "week_ending": "2026-11-15",
+      "merged_prs": 1,
+      "revert_commits": 0,
+      "revert_rate": 0.0
+    },
+    {
+      "week_ending": "2026-11-22",
+      "merged_prs": 10,
+      "revert_commits": 0,
+      "revert_rate": 0.0
+    },
+    {
+      "week_ending": "2026-11-29",
+      "merged_prs": 19,
+      "revert_commits": 0,
+      "revert_rate": 0.0
+    },
+    {
+      "week_ending": "2026-12-06",
+      "merged_prs": 20,
+      "revert_commits": 0,
+      "revert_rate": 0.0
+    },
+    {
+      "week_ending": "2026-12-13",
+      "merged_prs": 31,
+      "revert_commits": 0,
+      "revert_rate": 0.0
+    }
+  ],
+  "proof_share": {
+    "agent_prs_sampled": 57,
+    "agent_prs_with_proof": 0,
+    "proof_share": 0.0,
+    "note": "Proof section was added with the correction-to-check loop; historical PRs are expected to score near zero until agents adopt it."
+  },
+  "revert_commits_detected": [],
+  "errors": {}
+}

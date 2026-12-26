@@ -1,0 +1,179 @@
+{
+  "version": "1.0",
+  "name": "Agent Middleware MCP Trust Plane",
+  "description": "Agent Middleware is a gateway for an agent's configured upstream tools. For governed calls, it checks a signed permit and sends each accepted upstream request at most once per key; its signed receipts can be verified offline.",
+  "details": "Transaction-integrity boundary for consequential autonomous actions on the configured upstream-MCP path: one logical action binds scoped authority and configured consumption to at most one gateway dispatch and debit, records delivery_uncertain instead of automatically redispatching, and links gateway evidence for required external reconciliation. Tools listed here are executable local, configured upstream, or dogfood endpoints \u2014 not a metadata-only service catalog.",
+  "positioning": {
+    "schema_version": "1.0",
+    "effective_date": "2026-08-28",
+    "id": "transaction_integrity_for_consequential_autonomous_actions",
+    "label": "Transaction integrity for consequential autonomous actions",
+    "tagline": "Make consequential agent actions transactional.",
+    "legacy_aliases": [
+      "governed_mcp_trust_plane"
+    ],
+    "legacy_protocol_identifiers": {
+      "mcp_server_name": "Agent Middleware MCP Trust Plane"
+    },
+    "supersedes": [
+      "product_wedge",
+      "product_loop"
+    ],
+    "scope": {
+      "transaction_state_machine": "configured_upstream_mcp_tool_only",
+      "local_and_dogfood_tools": "not_covered_by_dispatch_uncertainty_semantics"
+    },
+    "semantics": [
+      "logical_action_identity",
+      "bounded_authority_consumption",
+      "at_most_one_gateway_dispatch_and_debit",
+      "delivery_uncertain_no_automatic_redispatch",
+      "linked_gateway_evidence",
+      "authoritative_external_reconciliation_required"
+    ],
+    "canonical_loop": [
+      "logical_action_identity",
+      "authorize",
+      "reserve_configured_allowance",
+      "debit",
+      "claim_gateway_dispatch",
+      "confirmed_outcome_or_delivery_uncertain",
+      "linked_receipt_and_audit",
+      "authoritative_external_reconciliation_required"
+    ],
+    "claim_boundary": "gateway_state_machine_not_distributed_acid_or_downstream_effect_proof"
+  },
+  "tools": [
+    {
+      "name": "finance.5751e048eb6fee3eb9bb4ea70f107f19c35863766bee5100044e52ab60d9edcf",
+      "description": "Configured remote MCP tool dispatched through the Agent Middleware transaction-integrity boundary.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "account_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "account_id"
+        ]
+      },
+      "annotations": {
+        "creditsPerCall": 1.0,
+        "unitName": "call",
+        "category": "platform_fee",
+        "simulation": false,
+        "integrationStatus": "platform",
+        "governed": true,
+        "receiptProvided": true,
+        "supportsIdempotency": true,
+        "economicAction": true,
+        "approvalMayBeRequired": true,
+        "replay": {
+          "sameKey": "replay_recorded_result_after_access_check",
+          "changedRequest": "idempotency_key_reused",
+          "newKey": "new_request",
+          "charge": "after_reservation_before_execution",
+          "missingPermitReleasesKey": true,
+          "releaseEffectFreeDenials": false,
+          "uncertainDelivery": "reconcile_without_resend",
+          "duplicateGuard": "enforce",
+          "defaultWindowSeconds": 86400,
+          "permitMayOverrideWindow": true,
+          "upstreamHonorsKey": null,
+          "preflight": "/v1/tools/preflight",
+          "diagnosticsHeader": {
+            "X-AMW-Diagnostics": "1"
+          }
+        },
+        "creditsPerCallExact": "1.00000000",
+        "requirePermit": true
+      }
+    },
+    {
+      "name": "finance.27f576cafbb263ed44be8bd094f66114da26877706f96c4c31d5a97ffebf2e29",
+      "description": "Configured remote MCP tool dispatched through the Agent Middleware transaction-integrity boundary.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "amount": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "amount"
+        ]
+      },
+      "annotations": {
+        "creditsPerCall": 1.0,
+        "unitName": "call",
+        "category": "platform_fee",
+        "simulation": false,
+        "integrationStatus": "platform",
+        "governed": true,
+        "receiptProvided": true,
+        "supportsIdempotency": true,
+        "economicAction": true,
+        "approvalMayBeRequired": true,
+        "replay": {
+          "sameKey": "replay_recorded_result_after_access_check",
+          "changedRequest": "idempotency_key_reused",
+          "newKey": "new_request",
+          "charge": "after_reservation_before_execution",
+          "missingPermitReleasesKey": true,
+          "releaseEffectFreeDenials": false,
+          "uncertainDelivery": "reconcile_without_resend",
+          "duplicateGuard": "enforce",
+          "defaultWindowSeconds": 86400,
+          "permitMayOverrideWindow": true,
+          "upstreamHonorsKey": null,
+          "preflight": "/v1/tools/preflight",
+          "diagnosticsHeader": {
+            "X-AMW-Diagnostics": "1"
+          }
+        },
+        "creditsPerCallExact": "1.00000000",
+        "requirePermit": true,
+        "hasOutputSchema": true
+      }
+    },
+    {
+      "name": "finance.1d630127108f1feaf1f7beee59b66dd679daf712a441f3d0a39ee9ea0f2b7a95",
+      "description": "Configured remote MCP tool dispatched through the Agent Middleware transaction-integrity boundary.",
+      "inputSchema": {
+        "type": "object"
+      },
+      "annotations": {
+        "creditsPerCall": 1.0,
+        "unitName": "call",
+        "category": "platform_fee",
+        "simulation": false,
+        "integrationStatus": "platform",
+        "governed": true,
+        "receiptProvided": true,
+        "supportsIdempotency": true,
+        "economicAction": true,
+        "approvalMayBeRequired": true,
+        "replay": {
+          "sameKey": "replay_recorded_result_after_access_check",
+          "changedRequest": "idempotency_key_reused",
+          "newKey": "new_request",
+          "charge": "after_reservation_before_execution",
+          "missingPermitReleasesKey": true,
+          "releaseEffectFreeDenials": false,
+          "uncertainDelivery": "reconcile_without_resend",
+          "duplicateGuard": "enforce",
+          "defaultWindowSeconds": 86400,
+          "permitMayOverrideWindow": true,
+          "upstreamHonorsKey": null,
+          "preflight": "/v1/tools/preflight",
+          "diagnosticsHeader": {
+            "X-AMW-Diagnostics": "1"
+          }
+        },
+        "creditsPerCallExact": "1.00000000",
+        "requirePermit": true
+      }
+    }
+  ]
+}

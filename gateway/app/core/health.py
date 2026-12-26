@@ -364,7 +364,10 @@ async def _check_upstream_mcp() -> dict[str, Any]:
     """Report the fail-closed startup registration without exposing secrets."""
     from ..services.demo_tenant import DEMO_TOOL
     from ..services.service_registry import get_service_registry
-    from ..services.upstream_mcp import demo_echo_registration_issue
+    from ..services.upstream_mcp import (
+        configured_upstreams,
+        demo_echo_registration_issue,
+    )
 
     settings = get_settings()
     registry = get_service_registry()
@@ -394,7 +397,8 @@ async def _check_upstream_mcp() -> dict[str, Any]:
         }
         if enabled and issue is not None:
             optional[name]["reason"] = issue.value
-    if not settings.MCP_UPSTREAM_ENABLED:
+    descriptors = configured_upstreams(settings)
+    if not descriptors:
         return {"status": "not_configured", "enabled": False, **optional}
 
     from ..services.mcp_dispatch_attempts import (
@@ -404,43 +408,72 @@ async def _check_upstream_mcp() -> dict[str, Any]:
     )
     from ..services.upstream_mcp import get_upstream_mcp_metrics_snapshot
 
-    # Additive field: multi tool discovery is a Preview feature, so health
-    # says so whenever it is on. Existing fields keep their meaning.
-    tool_mode = (
-        "multi_tool_preview"
-        if settings.MCP_UPSTREAM_MULTI_TOOL_ENABLED
-        else "single_tool"
-    )
-    if settings.MCP_UPSTREAM_MULTI_TOOL_ENABLED:
-        services = [
-            service
-            for service in await registry.list_local()
-            if service.get("execution_backend") == "upstream_mcp"
-            # The exact demo ID is never a primary prefix plus a digest.
-            and not (
-                settings.MCP_DEMO_ECHO_ENABLED
-                and service.get("service_id") == DEMO_TOOL
-            )
-            and str(service.get("service_id", "")).startswith(
-                settings.MCP_UPSTREAM_PUBLIC_TOOL_ID + "."
-            )
-        ]
-    else:
-        service = registry.get_local(settings.MCP_UPSTREAM_PUBLIC_TOOL_ID)
-        services = [service] if service else []
-    if not services or any(
-        service.get("execution_backend") != "upstream_mcp"
-        or registry.get_executor(service["service_id"]) is None
-        for service in services
-    ):
+    async def _upstream_services(descriptor) -> list[dict[str, Any]]:
+        if descriptor.multi_tool_enabled:
+            return [
+                service
+                for service in await registry.list_local()
+                if service.get("execution_backend") == "upstream_mcp"
+                # The exact demo ID is never a primary prefix plus a digest.
+                and not (
+                    settings.MCP_DEMO_ECHO_ENABLED
+                    and service.get("service_id") == DEMO_TOOL
+                )
+                and str(service.get("service_id", "")).startswith(
+                    descriptor.public_tool_id + "."
+                )
+            ]
+        service = registry.get_local(descriptor.public_tool_id)
+        return [service] if service else []
+
+    # Every configured upstream is checked under its own namespace. With a
+    # single (legacy) upstream the payload below is exactly what it was
+    # before named upstreams existed; with more, an additive "upstreams"
+    # list reports each one and the top-level fields describe the first.
+    per_upstream: list[dict[str, Any]] = []
+    services: list[dict[str, Any]] = []
+    for descriptor in descriptors:
+        found = await _upstream_services(descriptor)
+        healthy = bool(found) and all(
+            service.get("execution_backend") == "upstream_mcp"
+            and registry.get_executor(service["service_id"]) is not None
+            for service in found
+        )
+        per_upstream.append(
+            {
+                "name": descriptor.name or "legacy",
+                "public_tool_id": descriptor.public_tool_id,
+                # Additive field: multi tool discovery is a Preview feature,
+                # so health says so whenever it is on.
+                "upstream_tool_mode": (
+                    "multi_tool_preview"
+                    if descriptor.multi_tool_enabled
+                    else "single_tool"
+                ),
+                "upstream_tool_count": len(found),
+                "upstream_origin": found[0].get("upstream_origin") if found else None,
+                "status": "up" if healthy else "down",
+            }
+        )
+        services.extend(found)
+    primary = per_upstream[0]
+    multi = len(descriptors) > 1
+    # The top-level status follows the primary (first configured) upstream,
+    # which is the legacy slot whenever it is enabled: only the primary
+    # being down reports "down". A named upstream that is down degrades
+    # its own entry in the "upstreams" list and the overall status, but
+    # never flips the legacy health signal to down.
+    if primary["status"] != "up":
         return {
             **optional,
             "status": "down",
             "enabled": True,
-            "public_tool_id": settings.MCP_UPSTREAM_PUBLIC_TOOL_ID,
-            "upstream_tool_mode": tool_mode,
+            "public_tool_id": primary["public_tool_id"],
+            "upstream_tool_mode": primary["upstream_tool_mode"],
             "error": "configured upstream tool is not registered",
+            **({"upstreams": per_upstream} if multi else {}),
         }
+    secondary_down = any(entry["status"] != "up" for entry in per_upstream[1:])
     service = services[0]
     dispatch_metrics = await get_mcp_dispatch_attempt_service().summarize(
         idle_seconds=dispatch_reconciliation_idle_seconds(
@@ -454,21 +487,22 @@ async def _check_upstream_mcp() -> dict[str, Any]:
     uncertainty_count = dispatch_metrics.unresolved_delivery_count
     return {
         **optional,
-        "status": "up",
+        "status": "degraded" if secondary_down else "up",
         "enabled": True,
         "public_tool_id": (
-            settings.MCP_UPSTREAM_PUBLIC_TOOL_ID
-            if settings.MCP_UPSTREAM_MULTI_TOOL_ENABLED
+            primary["public_tool_id"]
+            if primary["upstream_tool_mode"] == "multi_tool_preview"
             else service.get("service_id")
         ),
-        "upstream_tool_mode": tool_mode,
+        "upstream_tool_mode": primary["upstream_tool_mode"],
         "upstream_tool_count": len(services),
         "upstream_tool_name": (
             None
-            if settings.MCP_UPSTREAM_MULTI_TOOL_ENABLED
+            if primary["upstream_tool_mode"] == "multi_tool_preview"
             else service.get("upstream_tool_name")
         ),
         "upstream_origin": service.get("upstream_origin"),
+        **({"upstreams": per_upstream} if multi else {}),
         "call_metrics": get_upstream_mcp_metrics_snapshot(),
         "dispatch_metrics": {
             "state_counts": dispatch_metrics.state_counts,

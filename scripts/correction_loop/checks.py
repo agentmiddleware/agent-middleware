@@ -139,7 +139,9 @@ RULES: dict[str, Rule] = {
                 "Run the changed code or its tests with "
                 "`python3 scripts/correction_loop/evidence.py -- <command>` and paste "
                 "the block it prints under the Validation heading. A sentence such as "
-                "'22 passed' is a claim, not evidence. Run it again after you push."
+                "'22 passed' is a claim, not evidence. Run it again after you push. "
+                "A docs or chore only change needs no evidence. For any other skip, put "
+                "`AMW005-SKIP: <reason>` under Validation with a non-empty reason."
             ),
         ),
         Rule(
@@ -227,6 +229,45 @@ SIGN_OFF_MISPLACED = (
 EVIDENCE = re.compile(
     r" {0,3}<!--\s*amw-evidence\s+commit=([0-9a-f]{7,40})\s+exit=(-?\d+)"
     r"(?:\s+tree=(clean|dirty))?\s*-->[ \t\r\n]*\Z"
+)
+# A documented skip under Validation. Group 1 is whatever follows the colon.
+EVIDENCE_SKIP = re.compile(r" {0,3}AMW005-SKIP\s*:(.*)$", re.IGNORECASE)
+# Paths that need no run evidence: documentation and ordinary chore files.
+# Normative spec/ files are excluded, matching the CI docs-only detector.
+DOC_CHORE_SUFFIXES = (
+    ".md",
+    ".markdown",
+    ".mdown",
+    ".mdx",
+    ".rst",
+    ".adoc",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".svg",
+    ".webp",
+    ".ico",
+)
+DOC_CHORE_NAMES = frozenset(
+    {
+        ".editorconfig",
+        ".gitattributes",
+        ".gitignore",
+        "agents.md",
+        "changelog.md",
+        "code_of_conduct.md",
+        "contributing.md",
+        "license",
+        "license.md",
+        "license.txt",
+        "license-apache",
+        "license-apache.txt",
+        "license-mit",
+        "license-mit.txt",
+        "notice",
+        "security.md",
+    }
 )
 
 
@@ -745,13 +786,110 @@ def evidence_blocks(section: str) -> list[tuple[str, str, str]]:
     return [marker.groups(default="") for marker in found if marker]
 
 
-def scan_pr_evidence(body: str, pr_commits: list[str]) -> list[Finding]:
-    """Check that the body carries an evidence block for a commit in the pull request."""
+def is_docs_chore_path(path: str) -> bool:
+    """Say whether a changed path is documentation or ordinary chore only.
+
+    Normative files under `spec/` are never exempt: they drive contract tests.
+    """
+    normalized = path.replace("\\", "/")
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    if normalized == "spec" or normalized.startswith("spec/"):
+        return False
+    name = normalized.rsplit("/", 1)[-1]
+    if name.lower() in DOC_CHORE_NAMES:
+        return True
+    return normalized.lower().endswith(DOC_CHORE_SUFFIXES)
+
+
+def docs_chore_only(paths: Iterable[str]) -> bool:
+    """True when every changed path is docs or chore, and at least one path is given."""
+    listed = list(paths)
+    return bool(listed) and all(is_docs_chore_path(path) for path in listed)
+
+
+def evidence_skip_reason(section: str) -> str | None:
+    """Return the first non-empty AMW005-SKIP reason outside fences and comments.
+
+    A line with no reason after the colon, or only whitespace, is not a skip. A skip
+    inside a fence or an HTML comment is an example, not a documented skip.
+    """
+    for line, in_fence, in_comment in markdown_lines(section):
+        if in_fence or in_comment:
+            continue
+        match = EVIDENCE_SKIP.match(line)
+        if match:
+            reason = match.group(1).strip()
+            if reason:
+                return reason
+    return None
+
+
+def empty_evidence_skip(section: str) -> bool:
+    """True when Validation has an AMW005-SKIP line whose reason is empty or blank."""
+    for line, in_fence, in_comment in markdown_lines(section):
+        if in_fence or in_comment:
+            continue
+        match = EVIDENCE_SKIP.match(line)
+        if match and not match.group(1).strip():
+            return True
+    return False
+
+
+def paths_changed_in_range(root: Path, base: str, head: str = "HEAD") -> list[str]:
+    """Return every path touched on head since it diverged from base (three-dot diff).
+
+    Renames and copies contribute both the old and new path, so moving code or a
+    `spec/` file onto a documentation name cannot look like a docs-only change.
+    """
+    out = git(root, "diff", "--name-status", "-M", "-z", f"{base}...{head}")
+    fields = [field for field in out.split("\0") if field]
+    paths: list[str] = []
+    index = 0
+    while index < len(fields):
+        status = fields[index]
+        if status.startswith(("R", "C")):
+            paths.extend((fields[index + 1], fields[index + 2]))
+            index += 3
+        else:
+            paths.append(fields[index + 1])
+            index += 2
+    return paths
+
+
+def scan_pr_evidence(
+    body: str,
+    pr_commits: list[str],
+    changed_paths: Iterable[str] | None = None,
+) -> list[Finding]:
+    """Check that the body carries an evidence block for a commit in the pull request.
+
+    A docs or chore only change needs no evidence. A Validation line of the form
+    `AMW005-SKIP: <reason>` with a non-empty reason is a documented skip for any
+    change. Empty or whitespace-only skip reasons are rejected.
+    """
+    paths = None if changed_paths is None else list(changed_paths)
+    if paths is not None and docs_chore_only(paths):
+        return []
+
     section = validation_section(body)
+    if evidence_skip_reason(section) is not None:
+        return []
+
     blocks = evidence_blocks(section)
     if not section.strip():
         return [Finding("AMW005", "pull request body", 0, 0, "no Validation section")]
     if not blocks:
+        if empty_evidence_skip(section):
+            return [
+                Finding(
+                    "AMW005",
+                    "pull request body",
+                    0,
+                    0,
+                    "AMW005-SKIP has no reason",
+                )
+            ]
         return [
             Finding(
                 "AMW005", "pull request body", 0, 0, "Validation has no evidence block"
@@ -1074,7 +1212,8 @@ def main(argv: list[str] | None = None) -> int:
         body = args.pr_body_file.read_text(encoding="utf-8")
         in_range = commits_in_range(root, args.base, args.head, merges=True)
         shas = [commit.sha for commit in in_range]
-        missing = scan_pr_evidence(body, shas)
+        changed = paths_changed_in_range(root, args.base, args.head)
+        missing = scan_pr_evidence(body, shas, changed)
         report("AMW005", missing, args.github, sys.stdout)
         failures += len(missing)
 

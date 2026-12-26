@@ -137,6 +137,7 @@ COPY_ASSETS = (
     "analytics.js",
     "posthog.js",
     "demo-client.js",
+    "live-demo.js",
     "home-key.js",
     "experience.css",
     "retry-demo.js",

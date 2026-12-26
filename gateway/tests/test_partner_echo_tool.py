@@ -7,6 +7,7 @@ import os
 import pytest
 
 from app.core.config import get_settings
+from app.schemas.billing import ServiceCategory
 from app.services.partner_echo_tool import (
     PARTNER_ECHO_MAX_MESSAGE_CHARS,
     PARTNER_ECHO_TOOL_ID,
@@ -82,6 +83,35 @@ def test_partner_echo_yields_to_dedicated_demo_echo(echo_flag, monkeypatch):
     monkeypatch.setattr(settings, "MCP_DEMO_ECHO_ENABLED", True)
     sync_partner_echo_tool_registration()
     assert get_service_registry().get_local(PARTNER_ECHO_TOOL_ID) is None
+
+
+def test_dedicated_demo_echo_unregisters_an_already_registered_local_echo(
+    echo_flag, monkeypatch
+):
+    echo_flag(True)
+    assert get_service_registry().get_local(PARTNER_ECHO_TOOL_ID) is not None
+    settings = get_settings()
+    monkeypatch.setattr(settings, "ENABLE_PARTNER_ECHO_TOOL", True)
+    monkeypatch.setattr(settings, "MCP_DEMO_ECHO_ENABLED", True)
+    sync_partner_echo_tool_registration()
+    assert get_service_registry().get_local(PARTNER_ECHO_TOOL_ID) is None
+
+
+def test_flag_off_leaves_an_independently_registered_partner_echo(echo_flag):
+    echo_flag(False)
+    registry = get_service_registry()
+    registry.register_local(
+        service_id=PARTNER_ECHO_TOOL_ID,
+        name="partner.echo",
+        description="Independent test registration",
+        category=ServiceCategory.AGENT_COMMS,
+        func=lambda message: message,
+    )
+    try:
+        sync_partner_echo_tool_registration()
+        assert registry.get_local(PARTNER_ECHO_TOOL_ID) is not None
+    finally:
+        registry.unregister_local(PARTNER_ECHO_TOOL_ID)
 
 
 def test_partner_echo_single_tool_conflict_names_both_settings(echo_flag, monkeypatch):

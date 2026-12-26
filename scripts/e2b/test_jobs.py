@@ -183,6 +183,46 @@ class JobInputs(unittest.TestCase):
             ):
                 self.assertIsNone(seen.get(name), name)
 
+    def test_lab_forwards_scenario_selection(self):
+        root = Path(__file__).resolve().parents[2]
+        layout = jobs.LAB["resolve_layout"](root)
+        scenarios = jobs.LAB["discover_scenarios"](layout)
+        for selection in (["T01"], ["T15"], ["T16"], ["T15", "T16"], []):
+            with (
+                self.subTest(selection=selection),
+                patch("sys.argv", ["jobs.py", "--rev", "HEAD", "lab", *selection]),
+                patch.object(jobs, "credential", return_value="placeholder"),
+                patch.object(jobs, "lab", return_value=0) as lab,
+            ):
+                self.assertEqual(jobs.main(), 0)
+                self.assertEqual(lab.call_args.args[2], selection)
+                chosen = jobs.LAB["select_scenarios"](
+                    scenarios, tests=selection or None, tier=None
+                )
+                self.assertEqual(
+                    [scenario.test_id for scenario in chosen],
+                    selection or [scenario.test_id for scenario in scenarios],
+                )
+
+        with (
+            self.assertRaises(SystemExit) as raised,
+            patch("sys.stderr", io.StringIO()),
+        ):
+            jobs.LAB["select_scenarios"](scenarios, tests=["T15", "T99"], tier=None)
+        self.assertEqual(raised.exception.code, 2)
+
+        for invalid in ("T00", "--base", "T15,T16", "T15\n"):
+            with (
+                self.subTest(invalid=invalid),
+                patch("sys.argv", ["jobs.py", "lab", "--", invalid]),
+                patch.object(jobs, "lab") as lab,
+                patch("sys.stderr", io.StringIO()),
+                self.assertRaises(SystemExit) as raised,
+            ):
+                jobs.main()
+            self.assertEqual(raised.exception.code, 2)
+            lab.assert_not_called()
+
     def test_missing_checkout_raises_input_error(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, HOME=tmp):
             previous = os.getcwd()

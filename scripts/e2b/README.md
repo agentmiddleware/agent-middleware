@@ -27,7 +27,7 @@ AMW checkout.
 | `integrations` | Agent framework wrappers, including LangChain tool creation. |
 | `site` | Build pages and check the E2B sponsor badge and the public receipt verifier. |
 | `lint` | Pinned Ruff checks and formatting for the gateway, Python SDK and E2B scripts. Runs the offline runner unit tests when present at the chosen revision. |
-| `lab` | Existing failure lab. Supply scenario IDs or omit them to run all 14, with at most four concurrent sandboxes. |
+| `lab` | Existing failure lab. Supply scenario IDs or omit them to run all scenarios in the selected revision, with at most four concurrent sandboxes. |
 | `agent` | A standalone Python, Node or Bash snippet supplied on standard input. |
 
 ## Private dependency template

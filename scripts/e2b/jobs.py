@@ -442,8 +442,9 @@ def main() -> int:
         )
     if items and job not in ("gateway", "lab"):
         parser.error("Only gateway and lab take test names.")
-    if job == "lab" and not all(re.fullmatch("T(0[1-9]|1[0-4])", i) for i in items):
-        parser.error("Use lab IDs T01 through T14.")
+    # The delegated runner checks each ID against the selected revision.
+    if job == "lab" and not all(re.fullmatch("T(0[1-9]|[1-9][0-9])", i) for i in items):
+        parser.error("Use lab IDs such as T01 or T02.")
     try:
         root = Path(git(Path.cwd(), "rev-parse", "--show-toplevel").decode().strip())
     except subprocess.CalledProcessError as error:

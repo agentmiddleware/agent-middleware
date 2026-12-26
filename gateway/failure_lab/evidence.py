@@ -1028,16 +1028,18 @@ def build_evidence_bundle(
             safe_receipt_id = redact_text(str(receipt_id))
             filename = _receipt_filename(safe_receipt_id, index)
             # Two receipt ids that differ only in characters the filename rules
-            # strip, or that redact to the same marker, would otherwise
-            # overwrite each other. A one-shot ``-2`` suffix can itself collide
-            # with an id already written (SEL-831). Loop with deterministic
-            # ``-2``, ``-3``, ... until the name is unused.
+            # strip, that redact to the same marker, or that differ only by
+            # case, would otherwise overwrite each other. A case-insensitive
+            # volume treats ``Receipt-A.json`` and ``receipt-a.json`` as one
+            # file. A one-shot ``-2`` suffix can itself collide with an id
+            # already written (SEL-831). Loop with deterministic ``-2``,
+            # ``-3``, ... until the casefolded name is unused.
             stem = filename[:-5]
             suffix = 2
-            while filename in used_filenames:
+            while filename.casefold() in used_filenames:
                 filename = f"{stem}-{suffix}.json"
                 suffix += 1
-            used_filenames.add(filename)
+            used_filenames.add(filename.casefold())
             exported = isinstance(bundle, Mapping)
             if exported:
                 payload: Any = redact(dict(bundle))
@@ -1401,8 +1403,9 @@ def verify_bundle_integrity(directory: Path | str) -> IntegrityReport:
     checked = 0
     listed: set[str] = set()
 
-    # Count every receipts[] input. Duplicate paths mean a write overwrote an
-    # earlier receipt; hashing files[] alone would still pass on the survivor.
+    # Count every receipts[] input. Duplicate paths, including names that
+    # differ only by case, mean a write overwrote an earlier receipt;
+    # hashing files[] alone would still pass on the survivor.
     receipts = manifest.get("receipts")
     if isinstance(receipts, list):
         receipt_paths = [
@@ -1410,10 +1413,11 @@ def verify_bundle_integrity(directory: Path | str) -> IntegrityReport:
             for entry in receipts
             if isinstance(entry, dict) and isinstance(entry.get("path"), str)
         ]
-        if len(receipt_paths) != len(set(receipt_paths)):
+        folded_paths = [path.casefold() for path in receipt_paths]
+        if len(receipt_paths) != len(set(folded_paths)):
             problems.append(
                 f"receipts lists {len(receipt_paths)} entries with only "
-                f"{len(set(receipt_paths))} distinct paths"
+                f"{len(set(folded_paths))} distinct paths"
             )
 
     for entry in entries:

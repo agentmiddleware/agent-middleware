@@ -1027,17 +1027,16 @@ def build_evidence_bundle(
             # manifest after write — that rewrote paths while leaving files alone.
             safe_receipt_id = redact_text(str(receipt_id))
             filename = _receipt_filename(safe_receipt_id, index)
-            if filename in used_filenames:
-                # Two receipt ids that differ only in characters the filename
-                # rules strip would otherwise silently overwrite each other.
-                # Keep trying suffixes until the name is unused: a one-shot
-                # suffix can itself collide with an id already written
-                # (SEL-831).
-                stem = filename[:-5]
-                suffix = index
-                while filename in used_filenames:
-                    filename = f"{stem}-{suffix:04d}.json"
-                    suffix += 1
+            # Two receipt ids that differ only in characters the filename rules
+            # strip, or that redact to the same marker, would otherwise
+            # overwrite each other. A one-shot ``-2`` suffix can itself collide
+            # with an id already written (SEL-831). Loop with deterministic
+            # ``-2``, ``-3``, ... until the name is unused.
+            stem = filename[:-5]
+            suffix = 2
+            while filename in used_filenames:
+                filename = f"{stem}-{suffix}.json"
+                suffix += 1
             used_filenames.add(filename)
             exported = isinstance(bundle, Mapping)
             if exported:
@@ -1063,6 +1062,12 @@ def build_evidence_bundle(
                     "path": f"{RECEIPTS_DIRECTORY}/{filename}",
                     "exported_portable_bundle": exported,
                 }
+            )
+        if len(used_filenames) != len(receipt_pairs):
+            raise RuntimeError(
+                "receipt filename assignment lost an input: "
+                f"{len(used_filenames)} distinct names for "
+                f"{len(receipt_pairs)} receipts"
             )
         if not receipt_pairs:
             (staging / RECEIPTS_DIRECTORY).mkdir(exist_ok=True)
@@ -1395,6 +1400,21 @@ def verify_bundle_integrity(directory: Path | str) -> IntegrityReport:
     problems: list[str] = []
     checked = 0
     listed: set[str] = set()
+
+    # Count every receipts[] input. Duplicate paths mean a write overwrote an
+    # earlier receipt; hashing files[] alone would still pass on the survivor.
+    receipts = manifest.get("receipts")
+    if isinstance(receipts, list):
+        receipt_paths = [
+            entry["path"]
+            for entry in receipts
+            if isinstance(entry, dict) and isinstance(entry.get("path"), str)
+        ]
+        if len(receipt_paths) != len(set(receipt_paths)):
+            problems.append(
+                f"receipts lists {len(receipt_paths)} entries with only "
+                f"{len(set(receipt_paths))} distinct paths"
+            )
 
     for entry in entries:
         if not isinstance(entry, dict):

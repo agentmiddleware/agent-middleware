@@ -209,7 +209,7 @@ def test_no_evidence_bundle_file_contains_an_unredacted_secret(
             },
             # Non-mapping value forces a note that embeds the receipt id.
             # Both receipt keys redact to the same marker, so filenames collide
-            # and must take a deterministic -000N suffix.
+            # and must take a deterministic -2, -3, … suffix.
             NOTE_RECEIPT_ID_SECRET: "not a mapping",
         },
         verification_results=[
@@ -287,7 +287,7 @@ def test_no_evidence_bundle_file_contains_an_unredacted_secret(
     receipt_paths = [entry["path"] for entry in manifest.get("receipts", [])]
     assert len(receipt_paths) == 2
     assert len(set(receipt_paths)) == 2
-    assert any("-0001.json" in path for path in receipt_paths)
+    assert any(path.endswith("-2.json") for path in receipt_paths)
     # Manifest paths must still name the files that exist on disk.
     integrity = verify_bundle_integrity(result.directory)
     assert integrity.ok, integrity.problems
@@ -363,30 +363,62 @@ def test_string_seed_is_redacted_and_integer_seed_is_kept(
     assert verify_bundle_integrity(int_result.directory).ok
 
 
-def test_redacted_receipt_filename_suffix_is_rechecked_until_unused(
-    tmp_path: Path,
-) -> None:
-    """A one-shot suffix can reuse a name a later id already claimed.
+def _colliding_receipt_markers(count: int) -> dict[str, str]:
+    """Build count receipt ids that collapse onto the same redacted filename.
 
-    Order: a literal ``redacted_credential-0002``, then two credential-shaped
-    ids that both redact to the same marker. The third receipt must not
-    overwrite the first; each payload stays on its own path.
+    The first id is the literal stem that a ``-2`` collision suffix would claim.
+    The rest are credential-shaped ids that redact to the same marker, so a
+    one-shot ``-2`` suffix overwrites the first receipt and leaves integrity
+    green unless the writer loops and the checker counts every input.
     """
-    first_id = "redacted_credential-0002"
-    second_id = "amw_aaaaaaaaaaaa"
-    third_id = "amw_bbbbbbbbbbbb"
-    markers = {
-        first_id: "payload-first",
-        second_id: "payload-second",
-        third_id: "payload-third",
+    if count < 2:
+        raise ValueError("need at least two receipts to collide")
+    markers: dict[str, str] = {
+        "redacted_credential-2": "payload-literal-stem",
     }
+    for index in range(count - 1):
+        # Twelve trailing chars so the credential shape rule fires.
+        receipt_id = f"amw_{'abcdefghijkl'[index % 12] * 12}"
+        markers[receipt_id] = f"payload-{index}"
+    return markers
+
+
+def _assert_all_receipts_survive(directory: Path, markers: dict[str, str]) -> None:
+    written = _bundle_bytes(directory)
+    manifest = json.loads(written["manifest.json"])
+    receipt_rows = manifest["receipts"]
+    paths = [row["path"] for row in receipt_rows]
+    assert len(paths) == len(markers)
+    assert len(set(paths)) == len(markers)
+    recovered = {json.loads(written[path])["marker"] for path in paths}
+    assert recovered == set(markers.values())
+    for relative in paths:
+        assert relative in written
+    integrity = verify_bundle_integrity(directory)
+    assert integrity.ok, integrity.problems
+    # Every input receipt is counted: distinct receipts[] paths match inputs.
+    assert len(receipt_rows) == len(markers)
+    assert len({row["path"] for row in receipt_rows}) == len(markers)
+
+
+def test_three_colliding_receipt_ids_keep_distinct_paths(tmp_path: Path) -> None:
+    """Three ids that share one redacted filename must all survive.
+
+    Order: literal ``redacted_credential-2``, then two ``amw_…`` ids that both
+    redact to ``redacted_credential``. A one-shot ``-2`` suffix reuses the
+    first path, overwrites its payload, and used to leave integrity ok.
+    """
+    markers = _colliding_receipt_markers(3)
     document = _result_document(
         tmp_path,
-        observation="receipt filename collision probe",
+        observation="three-id receipt filename collision probe",
         event_detail="no credential in event",
     )
+    credential_ids = [
+        receipt_id for receipt_id in markers if receipt_id.startswith("amw_")
+    ]
     result = build_evidence_bundle(
-        tmp_path / "bundle",
+        tmp_path / "bundle-three",
         [document],
         receipts={
             receipt_id: {"receipt_id": receipt_id, "marker": marker}
@@ -396,23 +428,80 @@ def test_redacted_receipt_filename_suffix_is_rechecked_until_unused(
         include_environment_secrets=False,
         overwrite=True,
     )
-
+    _assert_all_receipts_survive(result.directory, markers)
     written = _bundle_bytes(result.directory)
     manifest = json.loads(written["manifest.json"])
-    receipt_rows = manifest["receipts"]
-    paths = [row["path"] for row in receipt_rows]
-    assert len(paths) == 3
-    assert len(set(paths)) == 3
-    for relative in paths:
-        assert relative in written
-        payload = json.loads(written[relative])
-        assert payload["marker"] in markers.values()
-    recovered = {json.loads(written[path])["marker"] for path in paths}
-    assert recovered == set(markers.values())
-    assert second_id not in json.dumps(manifest)
-    assert third_id not in json.dumps(manifest)
+    paths = [row["path"] for row in manifest["receipts"]]
+    assert "receipts/redacted_credential.json" in paths
+    assert "receipts/redacted_credential-2.json" in paths
+    assert "receipts/redacted_credential-3.json" in paths
+    dumped = json.dumps(manifest)
+    assert all(receipt_id not in dumped for receipt_id in credential_ids)
     assert all(
-        second_id not in relative and third_id not in relative for relative in written
+        all(receipt_id not in relative for receipt_id in credential_ids)
+        for relative in written
     )
+
+
+@pytest.mark.parametrize("count", [4, 5, 8])
+def test_n_colliding_receipt_ids_keep_distinct_paths(
+    tmp_path: Path, count: int
+) -> None:
+    """N colliding redacted ids keep distinct -2, -3, … paths; integrity counts all."""
+    markers = _colliding_receipt_markers(count)
+    document = _result_document(
+        tmp_path,
+        observation=f"{count}-id receipt filename collision probe",
+        event_detail="no credential in event",
+    )
+    result = build_evidence_bundle(
+        tmp_path / f"bundle-n-{count}",
+        [document],
+        receipts={
+            receipt_id: {"receipt_id": receipt_id, "marker": marker}
+            for receipt_id, marker in markers.items()
+        },
+        secret_values=(),
+        include_environment_secrets=False,
+        overwrite=True,
+    )
+    _assert_all_receipts_survive(result.directory, markers)
+    path_set = {
+        row["path"]
+        for row in json.loads(_bundle_bytes(result.directory)["manifest.json"])[
+            "receipts"
+        ]
+    }
+    assert "receipts/redacted_credential.json" in path_set
+    for suffix in range(2, count + 1):
+        assert f"receipts/redacted_credential-{suffix}.json" in path_set
+
+
+def test_integrity_check_rejects_duplicate_receipt_paths(tmp_path: Path) -> None:
+    """Duplicate receipts[] paths mean a receipt was lost; integrity must fail."""
+    markers = _colliding_receipt_markers(3)
+    document = _result_document(
+        tmp_path,
+        observation="integrity duplicate receipt path probe",
+        event_detail="no credential in event",
+    )
+    result = build_evidence_bundle(
+        tmp_path / "bundle-dup",
+        [document],
+        receipts={
+            receipt_id: {"receipt_id": receipt_id, "marker": marker}
+            for receipt_id, marker in markers.items()
+        },
+        secret_values=(),
+        include_environment_secrets=False,
+        overwrite=True,
+    )
+    manifest_path = result.directory / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    # Simulate the one-shot overwrite index: two receipts claim the same path.
+    assert len(manifest["receipts"]) >= 2
+    manifest["receipts"][0]["path"] = manifest["receipts"][1]["path"]
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     integrity = verify_bundle_integrity(result.directory)
-    assert integrity.ok, integrity.problems
+    assert not integrity.ok
+    assert any("distinct paths" in problem for problem in integrity.problems)

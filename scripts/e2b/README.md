@@ -1,4 +1,101 @@
-# E2B failure lab runner
+# Run AMW jobs on E2B
+
+Use `jobs.py` for authorized testing of committed AMW code. From the root of a
+trusted checkout with `uv`, set `E2B_API_KEY` in the host environment or a
+gitignored, owner-only `.env`. Keep the key out of commands, prompts and commits.
+Use the approved sponsor workspace when configured. The default runs the
+focused gateway regression suite. Each job consumes E2B credits.
+
+```sh
+uv run --no-env-file --locked --python 3.12 scripts/e2b/jobs.py
+uv run --no-env-file --locked --python 3.12 scripts/e2b/jobs.py sdk
+uv run --no-env-file --locked --python 3.12 scripts/e2b/jobs.py gateway tests/test_packaging_deps.py
+uv run --no-env-file --locked --python 3.12 scripts/e2b/jobs.py --rev HEAD lab T04 T06
+```
+
+Where the `amw-e2b` launcher is installed, use it in place of the entire
+command through `jobs.py`. The launcher uses its installed runner, even when
+testing another branch. The source revision always comes from the calling
+AMW checkout.
+
+| Job | Coverage |
+| --- | --- |
+| `gateway` | Packaging, duplicate protection, restart, uncertain delivery and failure runner tests. Optional gateway-relative test paths replace the default selection. |
+| `pilot` | The gateway's `make test-innovation-pilot` using test doubles. |
+| `sdk` | Python SDK tests, published receipt vectors, source distribution and wheel build. Build outputs stay in the disposable sandbox. |
+| `typescript` | Install with the npm lockfile, lint, type-check, build and test the TypeScript SDK on Node 22. |
+| `integrations` | Agent framework wrappers, including LangChain tool creation. |
+| `site` | Build pages and check the E2B sponsor badge and the public receipt verifier. |
+| `lint` | Pinned Ruff checks and formatting for the gateway, Python SDK and E2B scripts. Runs the offline runner unit tests when present at the chosen revision. |
+| `lab` | Existing failure lab. Supply scenario IDs or omit them to run all scenarios in the selected revision, with at most four concurrent sandboxes. |
+| `agent` | A standalone Python, Node or Bash snippet supplied on standard input. |
+
+## Private dependency template
+
+A trusted maintainer can build a private E2B template for the seven project
+jobs. Review the committed dependency files first. Building and running
+sandboxes consume E2B resources. From a trusted checkout, run
+
+```sh
+uv run --no-env-file --locked --python 3.12 scripts/e2b/jobs.py build-template
+```
+
+The builder reads the committed gateway requirements and dev requirements,
+the Python SDK's `pyproject.toml` and the TypeScript SDK's `package-lock.json`.
+It uses an empty build context and sends only public dependency coordinates,
+installation commands and a dependency fingerprint. It keeps the AMW checkout
+and host credentials out of the image. It refuses to replace an existing
+template. The image contains Python 3.12, uv, a gateway environment, Node 22
+and caches for offline Python and npm installs. Dependencies with version
+ranges resolve at build time. Pin the resulting build for repeatable checks.
+
+Verify the printed private template ID and set the printed
+`AMW_E2B_TEMPLATE` value in the trusted runner environment. It includes the
+build UUID. A branch cannot select a template via a checked-in file. The
+installed launcher can pin this value directly. Verify a candidate with
+`amw-e2b gateway tests/test_packaging_deps.py` once configured. Check the
+commit, build, test results, skips and teardown. Compare with
+`amw-e2b --base gateway tests/test_packaging_deps.py` only when online
+dependency preparation is authorized. Readiness measures time from the
+sandbox create request through setup. It excludes host preparation and
+the provider's template lookup.
+
+The pinned path checks the dependency fingerprint, template privacy,
+sandbox identity and disabled internet access before uploading source.
+The SDK comes from the selected commit. A changed manifest, missing package
+or failed check stops the job. Review dependency changes and build a new
+image before updating the pin. There is no automatic online retry.
+`agent` and `lab` keep their separate environments.
+
+## Scope and cleanup
+
+- Jobs take regular files only from the Git commit shown in the output. The
+  launcher rejects dirty inputs by default. `--rev HEAD` deliberately tests
+  the last commit. `--rev <sha>` can select a locally available PR commit.
+  The result says nothing about later changes. Review committed inputs before
+  upload. Path filters cannot recognize every embedded secret.
+- Pinned jobs start offline. With no pin, or an explicit `--base`, project
+  jobs prepare trusted dependencies online and disable internet access
+  before running checks. The separate failure lab
+  retains its own network, retry and shutdown behavior. See below for how
+  to interpret an expected failure. No production or live provider checks run
+  by default.
+- For an isolated agent task, pipe only reviewed, nonsensitive source (UTF-8,
+  64 KiB maximum) into `amw-e2b agent python`, `amw-e2b agent node` or
+  `amw-e2b agent sh`. The sandbox starts with internet disabled, no checkout
+  and no host environment. The built-in input check is only a backstop.
+  Never include credentials, personal data, logs or customer payloads.
+- Each new job requests a fresh sandbox and stops it on exit, including
+  failures. Project sandboxes expire after ten minutes at most and snippets
+  after 90 seconds. A nonzero exit, interruption or unconfirmed cleanup
+  requires checking the sandbox status before retrying. There is no local
+  fallback. Treat remote output as untrusted text.
+- These checks supplement required CI, independent review and explicit
+  approvals. No agent gains permission to spend, send, deploy or merge.
+
+Run `python3 -B -m unittest discover -s scripts/e2b` for the offline launcher tests.
+
+## Failure lab runner
 
 Runs the sixteen AMW Preview `failure_lab` scenarios (T01 through T16), each
 in its own [E2B](https://e2b.dev) cloud sandbox, in parallel.
@@ -9,6 +106,20 @@ timeouts, crashes before and after dispatch, budget and revocation races,
 receipt tampering, and related failure modes. The same package also exists in
 `agentmiddleware/agent-middleware-api` (flat layout). This harness accepts either
 checkout via `--repo-root`.
+
+## Run one command
+
+From the repository root, set `E2B_API_KEY` in your shell or in the gitignored
+`.env` file. Use the secret beginning with `e2b_`. The shell value takes
+precedence. Keep the secret out of commits and logs.
+
+```bash
+uv run --locked --python 3.12 scripts/e2b/hello.py
+```
+
+The example creates one sandbox, prints its ID, runs `echo "Hello from E2B"`
+and prints stdout and the exit code. It lets the sandbox expire on E2B's
+default timeout. The failure lab below still shuts down its own sandboxes.
 
 ## Local dry run (no E2B key)
 

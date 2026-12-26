@@ -105,10 +105,19 @@ async def _run(connection, settings) -> None:
         kill_during_dispatch = False
 
         async def call_tool(
-            self, arguments, *, invocation_id, idempotency_key, before_dispatch
+            self,
+            arguments,
+            *,
+            invocation_id,
+            idempotency_key,
+            before_dispatch,
+            before_send=None,
+            **_kwargs,
         ):
             """Record dispatch and return the canonical echo result."""
             await before_dispatch()
+            if before_send is not None:
+                await before_send()
             self.dispatches += 1
             if self.kill_during_dispatch:
                 # The checkpoint committed. Keep the invocation in flight until

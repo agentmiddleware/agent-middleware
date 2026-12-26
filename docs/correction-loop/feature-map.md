@@ -18,7 +18,7 @@ The Auth column repeats what the OpenAPI document declares. `not declared` means
 - Auth scheme `APIKeyHeader`: `X-API-Key` header
 - Auth scheme `HTTPBearer`: HTTP bearer
 
-## Routes (85 operations in 19 areas)
+## Routes (86 operations in 19 areas)
 
 ### Control Plane Audit (3)
 
@@ -65,12 +65,13 @@ The Auth column repeats what the OpenAPI document declares. `not declared` means
 | POST | `/v1/quotes` | Create Quote | APIKeyHeader or HTTPBearer | 201 | 422 |
 | GET | `/v1/quotes/{quote_id}` | Get Quote | APIKeyHeader or HTTPBearer | 200 | 422 |
 
-### Trust Receipts (10)
+### Trust Receipts (11)
 
 | Method | Path | What the caller gets | Auth | Success | Documented errors |
 | --- | --- | --- | --- | --- | --- |
 | GET | `/v1/receipts/resolutions/wallet/{wallet_id}` | Get Wallet Resolution Chain | APIKeyHeader or HTTPBearer | 200 | 422 |
 | GET | `/v1/receipts/{receipt_id}/resolution` | Get Receipt Resolution | APIKeyHeader or HTTPBearer | 200 | 422 |
+| POST | `/v1/receipts/{receipt_id}/resolution` | Create Receipt Resolution | APIKeyHeader or HTTPBearer | 200 | 403, 404, 409, 422 |
 | GET | `/v1/receipts` | List Receipts | APIKeyHeader or HTTPBearer | 200 | 422 |
 | GET | `/v1/receipts/permit/{permit_id}` | List Receipts For Permit | APIKeyHeader or HTTPBearer | 200 | 422 |
 | GET | `/v1/receipts/reconciliation/refunds` | List Refund Reconciliations | APIKeyHeader or HTTPBearer | 200 | 422 |

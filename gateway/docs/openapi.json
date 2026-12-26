@@ -2462,6 +2462,90 @@
             }
           }
         }
+      },
+      "post": {
+        "tags": [
+          "Trust Receipts"
+        ],
+        "summary": "Create Receipt Resolution",
+        "description": "Resolve a delivery_uncertain receipt and settle its debit.\n\nBootstrap admin only. Appends a signed resolution-v0.1 record. On\nconfirmed_not_delivered, refunds the linked debit and releases the\nreserved permit budget. Same-outcome replays are idempotent. Set\n``abandon_in_flight_send`` with ``confirmed_not_delivered`` to clear a\nstranded send stamp after the attempt is parked as delivery_uncertain\n(dead worker); stamp age alone never unlocks.",
+        "operationId": "create_receipt_resolution_v1_receipts__receipt_id__resolution_post",
+        "security": [
+          {
+            "APIKeyHeader": []
+          },
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "receipt_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Receipt Id"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResolutionCreateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResolutionResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Bootstrap administrator access required"
+          },
+          "404": {
+            "description": "Receipt not found"
+          },
+          "409": {
+            "description": "Conflicting outcome, receipt not delivery_uncertain, settlement unsupported for this receipt, dispatch send still in flight, or abandon requested before park"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/v1/receipts": {
@@ -10550,6 +10634,28 @@
           "replayed"
         ],
         "title": "RefundReconciliationRetryResponse"
+      },
+      "ResolutionCreateRequest": {
+        "properties": {
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "confirmed_success",
+              "confirmed_not_delivered"
+            ],
+            "title": "Outcome"
+          },
+          "abandon_in_flight_send": {
+            "type": "boolean",
+            "title": "Abandon In Flight Send",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "outcome"
+        ],
+        "title": "ResolutionCreateRequest"
       },
       "ResolutionListResponse": {
         "properties": {

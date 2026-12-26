@@ -16,9 +16,11 @@ from app.core.time import utc_now
 from app.db.database import get_session_factory
 from app.db.models import (
     ControlPlaneAuditEventModel,
+    LedgerEntryModel,
     McpDispatchAttemptModel,
     PermitModel,
     ReceiptModel,
+    WalletModel,
 )
 from app.main import app
 from app.services.audit_chain import is_pending_unsigned_audit_event
@@ -26,7 +28,6 @@ from app.services.mcp_dispatch_attempts import (
     DispatchClaimUnavailableError,
     find_blocking_duplicate,
     get_mcp_dispatch_attempt_service,
-    is_persistence_unavailable,
 )
 from app.services.mcp_dispatch_reconciliation import (
     McpDispatchReconciliationService,
@@ -41,7 +42,16 @@ from app.services.receipt_resolutions import (
     resolve_and_settle,
 )
 from app.services.signing_keys import SigningKeyError, SigningKeyService
-from tests.test_mcp_dispatch_reconciliation import CREDITS, _attempt, _ledger_counts
+from app.services.upstream_mcp import (
+    UpstreamMcpAdapter,
+    UpstreamMcpDeliveryUncertainError,
+)
+from tests.test_mcp_dispatch_reconciliation import (
+    CREDITS,
+    _attempt,
+    _ledger_counts,
+    _seed_attempt,
+)
 from tests.test_mcp_dispatch_status_lookup import (
     ORIGIN,
     UPSTREAM_RESULT,
@@ -50,6 +60,12 @@ from tests.test_mcp_dispatch_status_lookup import (
 )
 from tests.test_receipt_resolution_settlement import _uncertain_with_debit
 from tests.test_trust_helpers import BOOTSTRAP_HEADERS
+from tests.test_upstream_mcp import (
+    FakeSession,
+    _bind_session,
+    _configuration,
+    _mark_discovered,
+)
 
 
 @pytest.fixture
@@ -538,75 +554,198 @@ async def test_authorize_wire_send_clears_stamp_when_second_fence_cancelled(
     assert calls["n"] == 2
 
 
-def test_is_persistence_unavailable_classifies_outage_not_lock() -> None:
-    """Fence fail-open must match hard outages, not SQLite write conflicts."""
-    outage = OperationalError(
-        "failure_lab_database_outage", None, RuntimeError("simulated outage")
-    )
-    wrapped = RuntimeError("session failed")
-    wrapped.__cause__ = outage
-    locked = OperationalError("SELECT 1", {}, Exception("database is locked"))
+@pytest.mark.anyio
+async def test_fence_outage_then_refund_prevents_resumed_worker_send(
+    client, clean_database, monkeypatch
+):
+    """A worker must not send after an unstamped fence failure and a refund."""
+    seed = await _seed_attempt(client, suffix="fence-outage-refund", state="prepared")
+    service = get_mcp_dispatch_attempt_service()
+    real_assert = service.assert_dispatch_send_authorized
+    factory = get_session_factory()
+    database_down = False
+    fence_failed = asyncio.Event()
+    resume_worker = asyncio.Event()
+    fence_calls = 0
 
-    assert is_persistence_unavailable(outage) is True
-    assert is_persistence_unavailable(wrapped) is True
-    assert is_persistence_unavailable(locked) is False
-    assert is_persistence_unavailable(RuntimeError("fence_db_blip")) is False
+    async def outage_on_first_fence(attempt_id: str) -> None:
+        nonlocal database_down, fence_calls
+        fence_calls += 1
+        if fence_calls == 1:
+            assert (await _attempt(attempt_id)).state == "dispatch_claimed"
+            database_down = True
+        if database_down:
+            raise OperationalError(
+                "fence", None, ConnectionRefusedError("database connection refused")
+            )
+        await real_assert(attempt_id)
+
+    monkeypatch.setattr(
+        service, "assert_dispatch_send_authorized", outage_on_first_fence
+    )
+
+    async def claim() -> None:
+        await service.claim_dispatch(seed.attempt_id)
+
+    async def fence() -> None:
+        try:
+            await service.authorize_wire_send(seed.attempt_id)
+        finally:
+            # Pause the worker after the fence, whether or not it authorized
+            # the send, while the database recovers and the attempt is settled.
+            fence_failed.set()
+            await resume_worker.wait()
+
+    adapter = UpstreamMcpAdapter(_configuration())
+    _mark_discovered(adapter)
+    upstream = FakeSession()
+    _bind_session(adapter, upstream)
+
+    worker = asyncio.create_task(
+        adapter.call_tool(
+            {},
+            invocation_id="fence-outage-refund",
+            idempotency_key=seed.idempotency_key,
+            before_dispatch=claim,
+            before_send=fence,
+        )
+    )
+    try:
+        paused = asyncio.create_task(fence_failed.wait())
+        done, _ = await asyncio.wait(
+            {paused, worker}, timeout=30, return_when=asyncio.FIRST_COMPLETED
+        )
+        if paused not in done:
+            paused.cancel()
+            if worker.done():
+                worker.result()
+            pytest.fail("worker did not reach the send fence")
+
+        database_down = False
+        claimed = await _attempt(seed.attempt_id)
+        assert claimed.state == "dispatch_claimed"
+        assert claimed.credits_charged > 0
+        assert claimed.wire_send_started_at is None
+        assert await _ledger_counts(seed.wallet_id) == (1, 0)
+
+        await McpDispatchReconciliationService(
+            max_result_bytes=4096, status_lookups={}
+        ).reconcile(idle_seconds=0)
+        async with factory() as session:
+            receipt_id = (
+                await session.execute(
+                    select(ReceiptModel.receipt_id).where(
+                        ReceiptModel.dispatch_attempt_id == seed.attempt_id
+                    )
+                )
+            ).scalar_one()
+        await resolve_and_settle(receipt_id, "confirmed_not_delivered")
+        assert await _ledger_counts(seed.wallet_id) == (1, 1)
+        async with factory() as session:
+            wallet = await session.get(WalletModel, seed.wallet_id)
+            assert wallet is not None
+            refunded_balance = wallet.balance
+            entries = (
+                (
+                    await session.execute(
+                        select(LedgerEntryModel).where(
+                            LedgerEntryModel.wallet_id == seed.wallet_id,
+                            LedgerEntryModel.action.in_(["debit", "refund"]),
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            refund_entries = sorted(
+                (entry.entry_id, entry.action, entry.amount) for entry in entries
+            )
+        assert sum(amount for _, _, amount in refund_entries) == 0
+
+        resume_worker.set()
+        outcome = (
+            await asyncio.wait_for(
+                asyncio.gather(worker, return_exceptions=True), timeout=30
+            )
+        )[0]
+    finally:
+        resume_worker.set()
+        if not worker.done():
+            worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+    assert "call_tool" not in upstream.events
+    assert isinstance(outcome, UpstreamMcpDeliveryUncertainError)
+    assert outcome.http_error_code == "upstream_dispatch_send_fence_failed"
+
+    await McpDispatchReconciliationService(
+        max_result_bytes=4096, status_lookups={}
+    ).reconcile(idle_seconds=0)
+    with pytest.raises(DispatchClaimUnavailableError):
+        await service.authorize_wire_send(seed.attempt_id)
+
+    settled = await _attempt(seed.attempt_id)
+    assert settled.state == "delivery_uncertain"
+    assert settled.wire_send_started_at is None
+    assert settled.debit_refunded_at is not None
+    assert settled.budget_released_at is not None
+    resolution = await get_resolution(receipt_id)
+    assert resolution is not None
+    assert resolution.outcome == "confirmed_not_delivered"
+    assert await _ledger_counts(seed.wallet_id) == (1, 1)
+    async with factory() as session:
+        wallet = await session.get(WalletModel, seed.wallet_id)
+        assert wallet is not None
+        assert wallet.balance == refunded_balance
+        entries = (
+            (
+                await session.execute(
+                    select(LedgerEntryModel).where(
+                        LedgerEntryModel.wallet_id == seed.wallet_id,
+                        LedgerEntryModel.action.in_(["debit", "refund"]),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert (
+            sorted((entry.entry_id, entry.action, entry.amount) for entry in entries)
+            == refund_entries
+        )
+    permit = await get_permit_service().get_permit(seed.permit_id)
+    assert permit is not None and permit.spent_credits == 0
 
 
 @pytest.mark.anyio
-async def test_authorize_wire_send_persistence_outage_after_claim_proceeds(
-    client, clean_database, monkeypatch
+@pytest.mark.parametrize("failing_call", [1, 2])
+async def test_authorize_wire_send_fails_closed_on_database_outage(
+    client, clean_database, monkeypatch, failing_call
 ):
-    """After claim, a DB outage on the send fence must not abort the wire call.
-
-    T11 holds at after_claim, takes the database away, then resumes. The dual
-    fence cannot re-check or stamp without persistence; failing closed skips
-    call_tool and still parks a charged claim as delivery_uncertain.
-    """
-    seed = await _seed_claimed(client, "copilot-fence-outage")
+    seed = await _seed_claimed(client, f"fence-outage-{failing_call}")
     service = get_mcp_dispatch_attempt_service()
+    real_assert = service.assert_dispatch_send_authorized
+    calls = 0
 
-    async def outage_assert(attempt_id: str) -> None:
-        raise OperationalError(
-            "failure_lab_database_outage", None, RuntimeError("simulated outage")
-        )
+    async def outage(attempt_id: str) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == failing_call:
+            raise OperationalError(
+                "fence", None, ConnectionRefusedError("database connection refused")
+            )
+        await real_assert(attempt_id)
 
-    monkeypatch.setattr(service, "assert_dispatch_send_authorized", outage_assert)
+    monkeypatch.setattr(service, "assert_dispatch_send_authorized", outage)
 
-    await service.authorize_wire_send(seed.attempt_id)
+    with pytest.raises(OperationalError, match="database connection refused"):
+        await service.authorize_wire_send(seed.attempt_id)
 
     after = await _attempt(seed.attempt_id)
     assert after.state == "dispatch_claimed"
     assert after.wire_send_started_at is None
-
-
-@pytest.mark.anyio
-async def test_authorize_wire_send_persistence_outage_after_stamp_keeps_stamp(
-    client, clean_database, monkeypatch
-):
-    """If the first fence stamped, a second-fence outage still proceeds to send."""
-    seed = await _seed_claimed(client, "copilot-fence-outage-stamped")
-    service = get_mcp_dispatch_attempt_service()
-    real_assert = service.assert_dispatch_send_authorized
-    calls = {"n": 0}
-
-    async def outage_on_second(attempt_id: str) -> None:
-        calls["n"] += 1
-        if calls["n"] == 1:
-            await real_assert(attempt_id)
-            return
-        raise OperationalError(
-            "failure_lab_database_outage", None, RuntimeError("simulated outage")
-        )
-
-    monkeypatch.setattr(service, "assert_dispatch_send_authorized", outage_on_second)
-
-    await service.authorize_wire_send(seed.attempt_id)
-
-    after = await _attempt(seed.attempt_id)
-    assert after.state == "dispatch_claimed"
-    assert after.wire_send_started_at is not None
-    assert calls["n"] == 2
+    assert calls == failing_call
+    assert await _ledger_counts(seed.wallet_id) == (1, 0)
 
 
 @pytest.mark.anyio

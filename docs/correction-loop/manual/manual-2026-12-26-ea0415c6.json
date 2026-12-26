@@ -1,0 +1,16 @@
+{
+  "agent": "cursor",
+  "correction": "Send only after wire_send_started_at is durably recorded, so settlement can see an in-flight send before refunding.",
+  "date": "2026-12-26",
+  "id": "manual-2026-12-26-ea0415c6",
+  "path": "gateway/app/services/mcp_dispatch_attempts.py",
+  "pattern": "race-or-concurrency",
+  "pr": 679,
+  "repo": "agentmiddleware/agent-middleware",
+  "resolved": false,
+  "reviewer": "Security",
+  "severity": "blocking",
+  "source": "manual",
+  "url": "https://github.com/agentmiddleware/agent-middleware/pull/679",
+  "wrong": "The send fence failed open during a database outage without writing wire_send_started_at."
+}

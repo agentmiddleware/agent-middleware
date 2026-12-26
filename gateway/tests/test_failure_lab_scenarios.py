@@ -60,8 +60,8 @@ def strict_trust_mode(monkeypatch):
 
 
 def test_the_suite_covers_the_p0_test_plan():
-    """Sixteen tests, no gaps, no duplicates."""
-    assert ALL_IDS == [f"T{index:02d}" for index in range(1, 17)]
+    """Eighteen tests, no gaps, no duplicates."""
+    assert ALL_IDS == [f"T{index:02d}" for index in range(1, 19)]
     assert len(set(ALL_IDS)) == len(ALL_IDS)
     assert set(FAST_SCENARIO_IDS) | set(SLOW_SCENARIO_IDS) == set(ALL_IDS)
     assert not set(FAST_SCENARIO_IDS) & set(SLOW_SCENARIO_IDS)
@@ -176,6 +176,35 @@ def test_the_expected_map_records_the_restart_duplicate_refusal():
     assert scenario.expected["D_gateway_naive_downstream"] == Verdict.PASS.value
     assert scenario.expected["B_direct_native_idempotency"] == Verdict.PASS.value
     assert scenario.expected["A_direct_naive"] == Verdict.OBSERVED.value
+
+
+def test_the_expected_maps_record_the_restart_gaps_the_guard_leaves():
+    """T17 and T18 keep a measured gateway FAIL for restarts T06 does not cover.
+
+    The duplicate guard matches a new key on permit and request hash. A
+    restarted agent that comes back under a new permit (T17), or that
+    regenerates its operation_id (T18), matches on neither, and the gateway
+    executes or charges the replan again. Under T18 the direct native baseline
+    fails too. The expectations and the documentation (docs/failure-lab-suite.md,
+    "T17, T18 and the restarts the guard does not match") move together.
+    """
+    new_permit = get_scenario("T17")
+    assert new_permit.expected == {
+        "A_direct_naive": Verdict.OBSERVED.value,
+        "B_direct_native_idempotency": Verdict.PASS.value,
+        "C_gateway_with_native_idempotency": Verdict.FAIL.value,
+        "D_gateway_naive_downstream": Verdict.FAIL.value,
+    }
+    new_operation_id = get_scenario("T18")
+    assert new_operation_id.expected == {
+        "A_direct_naive": Verdict.OBSERVED.value,
+        "B_direct_native_idempotency": Verdict.FAIL.value,
+        "C_gateway_with_native_idempotency": Verdict.FAIL.value,
+        "D_gateway_naive_downstream": Verdict.FAIL.value,
+    }
+    assert new_permit.tier == new_operation_id.tier == "fast"
+    # One procedure, so both definitions hash the shared body.
+    assert type(new_permit).__mro__[1] is type(new_operation_id).__mro__[1]
 
 
 @pytest.mark.anyio

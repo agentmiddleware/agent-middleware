@@ -1,6 +1,6 @@
 # E2B failure lab runner
 
-Runs the sixteen AMW Preview `failure_lab` scenarios (T01 through T16), each
+Runs the eighteen AMW Preview `failure_lab` scenarios (T01 through T18), each
 in its own [E2B](https://e2b.dev) cloud sandbox, in parallel.
 
 The scenarios live in this repository under `gateway/failure_lab/scenarios/`.
@@ -34,9 +34,9 @@ List mode needs no sandbox credentials. Payloads read regular files and director
 
 `VERDICT` shows whether the scenario's claim held. `MATCHED EXPECTATION`
 compares that observation with the documented behavior. `RUNNER` can show
-`PASS` when the verdict is `FAIL`. T04 deliberately checks a claim that goes
-beyond the gateway's guarantees, and T06 did until the duplicate guard became
-the default.
+`PASS` when the verdict is `FAIL`. T04, T17 and T18 deliberately check claims
+that go beyond the gateway's guarantees, and T06 did until the duplicate guard
+became the default.
 
 - **T04, crash before dispatch.** If the gateway crashes just after recording
   the key, nothing has been reserved, charged or sent. Recovery can release the
@@ -49,6 +49,11 @@ the default.
   with changed arguments, or with the guard set to `log` or `off`, the gateway
   treats a fresh key as a new operation and can charge twice. Keep the original
   key when retrying the same business operation.
+- **T17, agent restart under a new permit, and T18, agent restart with a
+  regenerated operation id.** The duplicate guard matches on the permit and a
+  request hash that covers every argument, so it misses both replans, and the
+  gateway executes or charges the refund again. Both normally show `FAIL`,
+  `yes`, `PASS`.
 
 An unexpected result, a missing report or a failed command fails the runner
 and makes it exit nonzero.
@@ -111,7 +116,7 @@ does not spend sandbox credits.
 E2B bills per second of running sandbox time. On the default base template
 (2 vCPU, 0.5 GiB RAM) that is about `$0.00003025` per second.
 
-A full run of sixteen scenarios with a concurrency cap of 10 creates sixteen
+A full run of eighteen scenarios with a concurrency cap of 10 creates eighteen
 sandboxes. Most of the bill is install and boot, not the scenario itself. A
 realistic full run is often on the order of `$0.10` to `$0.50` of usage,
 depending on how long `uv` install takes in each sandbox. The runner prints a

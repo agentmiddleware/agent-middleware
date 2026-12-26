@@ -62,8 +62,10 @@ async def pilot(client, clean_database, monkeypatch):
     )
 
     class PilotExecutor(FakeUpstreamExecutor):
+        expected_operation = operation
+
         async def call_tool(self, arguments, *, business_operation_id=None, **kwargs):
-            assert business_operation_id == operation
+            assert business_operation_id == self.expected_operation
             return await super().call_tool(arguments, **kwargs)
 
     executor = PilotExecutor("success")
@@ -174,6 +176,9 @@ async def test_bad_effect_and_disabled_pilot_fail_closed_before_dispatch(
         assert not executor.calls
 
     await denied({**args, "metadata": {"business_operation_id": uuid4().hex}})
+    metadata = {"business_operation_id": request.business_operation_id, "note": "ok"}
+    for value in (uuid4().hex, None):
+        await denied({**args, "metadata": {**metadata, "amw_invocation_id": value}})
     monkeypatch.setattr(get_settings(), "OUTCOMES_ENABLED", False)
     await denied(args)
     with pytest.raises(APIError, match="outcome_contract_invalid"):
@@ -187,11 +192,35 @@ async def test_bad_effect_and_disabled_pilot_fail_closed_before_dispatch(
 
     # Once re-enabled, the signed zero-effect denials leave the same key available.
     monkeypatch.setattr(get_settings(), "OUTCOMES_ENABLED", True)
+    args["metadata"] = metadata
     assert (await sdk.preflight_tool(tool, args, **call))[
         "decision"
     ] == "would_dispatch"
     await sdk.invoke_tool(tool, args, **call)
     assert executor.dispatch_count == 1
+    assert executor.calls[0]["arguments"] == args
+
+
+@pytest.mark.anyio
+async def test_plain_permit_keeps_tool_metadata_outside_stripe_contract(pilot):
+    sdk, request, executor = pilot
+    (tool,) = request.allowed_tools
+    executor.expected_operation = None
+    permit = await sdk.create_permit(
+        replace(request, business_operation_id=None, outcome_contract=None),
+        idempotency_key=uuid4().hex,
+    )
+    call = dict(
+        wallet_id=request.subject_wallet_id,
+        permit_id=permit.permit_id,
+        idempotency_key=uuid4().hex,
+    )
+    args = {"metadata": {"amw_invocation_id": uuid4().hex}}
+    preview = await sdk.preflight_tool(tool, args, **call)
+    assert preview["decision"] == "would_dispatch"
+    await sdk.invoke_tool(tool, args, **call)
+    assert executor.dispatch_count == 1
+    assert executor.calls[0]["arguments"] == args
 
 
 @pytest.mark.anyio

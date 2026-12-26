@@ -4,6 +4,36 @@ This repository starts with a fresh history. Releases are listed here once tagge
 
 ## [Unreleased]
 
+- Receipts: bootstrap admins can settle a `delivery_uncertain` receipt with
+  `POST /v1/receipts/{receipt_id}/resolution` (`confirmed_success` keeps the
+  debit; `confirmed_not_delivered` refunds it and releases reserved permit
+  budget). The original receipt stays signed as `delivery_uncertain`; the
+  settlement is a separate signed resolution-v0.1 record. A registered status
+  lookup may later append `confirmed_success` when delivery is proven; a bare
+  not-delivered answer never auto-refunds. Same-outcome replays are
+  idempotent; conflicting outcomes return 409. Before `call_tool`, send is
+  refused once the attempt has left a claimed state (including after
+  reconciliation parks `delivery_uncertain`), and a still-claimed attempt
+  stamps `wire_send_started_at` under a row lock so `confirmed_not_delivered`
+  cannot refund while send is in flight (`resolution_dispatch_in_flight`).
+  Worker terminal completion, exact terminal replay, and an aborting send
+  fence clear the stamp; reconciler parking to `delivery_uncertain` keeps it
+  so a refund cannot race a resumed `call_tool`. A second fence call
+  immediately before `call_tool` refuses after park and clears the stamp.
+  A generic failure or cancellation of that second fence also clears the
+  stamp (cancellation clears under a shielded await) so settlement is not
+  stuck when the wire call never started. After claim, a generic fence
+  failure parks as `delivery_uncertain` so the claimed attempt can settle
+  without a false `idempotency_in_progress` conflict. Stamp age alone never
+  unlocks settlement. A dead worker that leaves the stamp set after park is
+  cleared only when a bootstrap admin posts `confirmed_not_delivered` with
+  `abandon_in_flight_send=true` (audited), and only after the signed
+  resolution commits so a failed append cannot unlock refunds; abandon
+  while still claimed is refused. A complete conflict continues
+  money handling only when the durable terminal matches the observed outcome.
+  Incomplete settlement recovery bumps `updated_at` on failure so a sticky
+  row rotates instead of starving the batch. Migration
+  `066_wire_send_started_at`.
 - MCP: optional caller `intent_id` binds at most one dispatch for
   `(wallet, permit, intent_id)` across request keys on upstream MCP tools.
   Pass it as `mcpContext.intent_id` or
@@ -83,12 +113,12 @@ This repository starts with a fresh history. Releases are listed here once tagge
   opt-in and registers nothing on import. The request sends `Accept-Encoding:
   identity` and refuses any other `Content-Encoding`. The byte cap applies to
   the raw body. A completed result whose serialized JSON contains the status
-  bearer token is refused. The lookup is asked only about a stale
-  `dispatch_claimed` attempt, before `delivery_uncertain` is written, so a
-  signed `delivery_uncertain` receipt that already exists is never rewritten.
-  `completed` supplies the MCP result; HTTP 404 or `not_found` stays
-  `delivery_uncertain` with no refund. The partner must honor the forwarded
-  idempotency key.
+  bearer token is refused. The lookup is asked about a stale
+  `dispatch_claimed` attempt before `delivery_uncertain` is written, and may
+  later re-check an already signed `delivery_uncertain` receipt to append
+  `confirmed_success` without rewriting that receipt. `completed` supplies the
+  MCP result; HTTP 404 or `not_found` stays `delivery_uncertain` with no
+  refund. The partner must honor the forwarded idempotency key.
 - Breaking: `POST /mcp` no longer mints a self-issued single-tool permit for
   non-demo tenants unless the caller opts in. The default
   `MCP_AUTO_MINT_SELF_ISSUED_PERMIT` is false. Opt in for the whole gateway

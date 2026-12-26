@@ -15,6 +15,7 @@ from decimal import Decimal
 from typing import Any, cast
 from urllib.parse import urlsplit
 
+from anyio import CancelScope
 from sqlalchemy import and_, exists, func, not_, or_, select, update as sa_update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -39,6 +40,7 @@ from app.db.models import (
     McpDispatchAttemptModel,
     PermitModel,
     ReceiptModel,
+    ReceiptResolutionModel,
 )
 from app.services.intents import (
     IntentError,
@@ -409,7 +411,10 @@ async def find_blocking_duplicate(
     """Read the same candidate set for advisory preflight and atomic admission.
 
     A prepared attempt can still run. An error returned before dispatch cannot
-    block an older effectful attempt in the same window.
+    block an older effectful attempt in the same window. When ``pending_only``
+    is set, a ``delivery_uncertain`` attempt that already has a final signed
+    resolution is not pending: protect_pending must allow a fresh intentional
+    call after confirmed_success (or confirmed_not_delivered).
     """
 
     window = permit.repeat_window_seconds
@@ -439,6 +444,31 @@ async def find_blocking_duplicate(
         .order_by(col(attempt.created_at).desc())
         .limit(1)
     )
+    if pending_only:
+        # Keep unresolved delivery_uncertain protected; drop rows whose
+        # receipt already carries a final resolution.
+        stmt = (
+            stmt.outerjoin(
+                ReceiptModel,
+                cast(
+                    ColumnElement[bool],
+                    ReceiptModel.dispatch_attempt_id == attempt.attempt_id,
+                ),
+            )
+            .outerjoin(
+                ReceiptResolutionModel,
+                cast(
+                    ColumnElement[bool],
+                    ReceiptResolutionModel.receipt_id == ReceiptModel.receipt_id,
+                ),
+            )
+            .where(
+                or_(
+                    col(attempt.state) != "delivery_uncertain",
+                    cast(Any, ReceiptResolutionModel.resolution_id).is_(None),
+                )
+            )
+        )
     return (await session.execute(stmt)).scalar_one_or_none()
 
 
@@ -518,6 +548,7 @@ class DispatchAttemptMetrics:
     budget_only: int
     active_idle_seconds: int
     terminal_idle_seconds: int
+    incomplete_settlement_count: int = 0
 
     @property
     def reconciliation_backlog(self) -> int:
@@ -526,6 +557,7 @@ class DispatchAttemptMetrics:
             + self.unfinalized_terminal
             + self.terminal_idempotency_incomplete
             + self.budget_only
+            + self.incomplete_settlement_count
         )
 
 
@@ -2337,7 +2369,44 @@ class McpDispatchAttemptService:
                     raise DispatchAttemptConflictError(
                         "dispatch_refund_ledger_conflict"
                     )
-                if attempt.state != "returned_error":
+                # returned_error: live/reconciler compensation.
+                # delivery_uncertain: only after a signed
+                # confirmed_not_delivered resolution (settlement).
+                if attempt.state == "returned_error":
+                    pass
+                elif attempt.state == "delivery_uncertain":
+                    receipt = (
+                        await session.execute(
+                            select(ReceiptModel).where(
+                                cast(
+                                    ColumnElement[bool],
+                                    ReceiptModel.dispatch_attempt_id
+                                    == attempt.attempt_id,
+                                )
+                            )
+                        )
+                    ).scalar_one_or_none()
+                    resolution = None
+                    if receipt is not None:
+                        resolution = (
+                            await session.execute(
+                                select(ReceiptResolutionModel).where(
+                                    cast(
+                                        ColumnElement[bool],
+                                        ReceiptResolutionModel.receipt_id
+                                        == receipt.receipt_id,
+                                    )
+                                )
+                            )
+                        ).scalar_one_or_none()
+                    if (
+                        resolution is None
+                        or resolution.outcome != "confirmed_not_delivered"
+                    ):
+                        raise DispatchAttemptConflictError(
+                            "dispatch_refund_state_invalid"
+                        )
+                else:
                     raise DispatchAttemptConflictError("dispatch_refund_state_invalid")
                 refund = (
                     await session.execute(
@@ -2374,6 +2443,7 @@ class McpDispatchAttemptService:
         result_payload: dict[str, Any] | None,
         error_code: str | None,
         max_result_bytes: int,
+        clear_wire_send_stamp: bool = True,
     ) -> McpDispatchAttemptModel:
         result_json, result_size_bytes, response_hash = _validated_terminal_result(
             state=state,
@@ -2418,6 +2488,17 @@ class McpDispatchAttemptService:
                         or attempt.error_code != error_code
                     ):
                         raise DispatchAttemptConflictError("dispatch_terminal_conflict")
+                    # Exact replay (reconciler parked first; worker finishes with
+                    # the same uncertain payload) must still clear an open send
+                    # fence when the caller asks, or confirmed_not_delivered stays
+                    # blocked with no conflict path to run.
+                    if (
+                        clear_wire_send_stamp
+                        and attempt.wire_send_started_at is not None
+                    ):
+                        attempt.wire_send_started_at = None
+                        attempt.updated_at = utc_now()
+                        session.add(attempt)
                     return attempt
 
                 if attempt.state == DISPATCH_CLAIMED:
@@ -2457,10 +2538,46 @@ class McpDispatchAttemptService:
                 attempt.result_size_bytes = result_size_bytes
                 attempt.response_hash = response_hash
                 attempt.error_code = error_code
+                # Worker finalizers clear the send fence. Reconciler parking to
+                # delivery_uncertain keeps it so confirmed_not_delivered cannot
+                # refund while a resumed call_tool may still run.
+                if clear_wire_send_stamp:
+                    attempt.wire_send_started_at = None
                 attempt.updated_at = now
                 attempt.completed_at = now
                 session.add(attempt)
                 return attempt
+
+    async def clear_wire_send_stamp(self, attempt_id: str) -> bool:
+        """Clear ``wire_send_started_at`` after the wire attempt has finished.
+
+        Used when terminal ``complete`` raced (reconciler already parked) so
+        settlement is not blocked by a stamp the worker can no longer clear
+        through ``complete``.
+        """
+        if not attempt_id:
+            raise DispatchAttemptError("dispatch_attempt_invalid")
+        factory = get_session_factory()
+        async with factory() as session:
+            async with session.begin():
+                result = await session.execute(
+                    sa_update(McpDispatchAttemptModel)
+                    .where(
+                        cast(
+                            ColumnElement[bool],
+                            McpDispatchAttemptModel.attempt_id == attempt_id,
+                        ),
+                        cast(
+                            ColumnElement[bool],
+                            cast(
+                                Any, McpDispatchAttemptModel.wire_send_started_at
+                            ).isnot(None),
+                        ),
+                    )
+                    .values(wire_send_started_at=None)
+                    .execution_options(synchronize_session=False)
+                )
+                return cast(Any, result).rowcount == 1
 
     async def get_context(self, attempt_id: str) -> DispatchAttemptContext | None:
         factory = get_session_factory()
@@ -2682,6 +2799,391 @@ class McpDispatchAttemptService:
             for attempt, record in rows
         ]
 
+    async def list_unresolved_uncertain_contexts(
+        self,
+        *,
+        idle_seconds: int = 300,
+        limit: int = 100,
+        upstream_origins: frozenset[str] | None = None,
+    ) -> list[DispatchAttemptContext]:
+        """Return delivery_uncertain attempts with a receipt and no resolution.
+
+        Used by the reconciler to re-probe registered status lookups and, when
+        the upstream proves delivery, append a signed confirmed_success
+        resolution without moving money. Attempts that already have a
+        resolution are excluded.
+
+        When ``upstream_origins`` is provided, only those origins are selected
+        and the filter runs before ``limit`` so rows without a registered
+        lookup cannot consume the batch. An empty frozenset returns no rows.
+
+        Rows are lowest ``resolution_probe_count`` first, then oldest
+        ``updated_at``. An inconclusive probe must call
+        ``touch_uncertain_after_probe`` so the row moves to the back of the
+        queue; otherwise a bounded ``limit`` of stuck older rows would starve
+        newer receipts whose lookup could prove delivery. Probes bump only
+        ``resolution_probe_count``, not ``updated_at`` or
+        ``reconcile_probe_count``, so terminal recovery and outcomes pilot
+        backoff stay independent of resolution-queue rotation.
+        """
+        if idle_seconds < 0 or not 1 <= limit <= 500:
+            raise DispatchAttemptError("dispatch_reconciliation_query_invalid")
+        if upstream_origins is not None and not upstream_origins:
+            return []
+        cutoff = utc_now() - timedelta(seconds=idle_seconds)
+        factory = get_session_factory()
+        async with factory() as session:
+            filters: list[ColumnElement[bool]] = [
+                cast(
+                    ColumnElement[bool],
+                    McpDispatchAttemptModel.state == "delivery_uncertain",
+                ),
+                cast(
+                    ColumnElement[bool],
+                    ReceiptModel.outcome == "delivery_uncertain",
+                ),
+                cast(
+                    ColumnElement[bool],
+                    McpDispatchAttemptModel.updated_at < cutoff,
+                ),
+                cast(
+                    ColumnElement[bool],
+                    cast(Any, ReceiptResolutionModel.resolution_id).is_(None),
+                ),
+            ]
+            if upstream_origins is not None:
+                filters.append(
+                    cast(
+                        ColumnElement[bool],
+                        cast(Any, McpDispatchAttemptModel.upstream_origin).in_(
+                            list(upstream_origins)
+                        ),
+                    )
+                )
+            rows = (
+                await session.execute(
+                    select(McpDispatchAttemptModel, IdempotencyRecordModel)
+                    .join(
+                        IdempotencyRecordModel,
+                        cast(
+                            ColumnElement[bool],
+                            IdempotencyRecordModel.record_id
+                            == McpDispatchAttemptModel.idempotency_record_id,
+                        ),
+                    )
+                    .join(
+                        ReceiptModel,
+                        cast(
+                            ColumnElement[bool],
+                            ReceiptModel.dispatch_attempt_id
+                            == McpDispatchAttemptModel.attempt_id,
+                        ),
+                    )
+                    .outerjoin(
+                        ReceiptResolutionModel,
+                        cast(
+                            ColumnElement[bool],
+                            ReceiptResolutionModel.receipt_id
+                            == ReceiptModel.receipt_id,
+                        ),
+                    )
+                    .where(*filters)
+                    .order_by(
+                        cast(
+                            ColumnElement[Any],
+                            McpDispatchAttemptModel.resolution_probe_count,
+                        ),
+                        cast(ColumnElement[Any], McpDispatchAttemptModel.updated_at),
+                    )
+                    .limit(limit)
+                )
+            ).all()
+        return [
+            DispatchAttemptContext(
+                attempt=attempt,
+                endpoint=record.endpoint,
+                idempotency_key=record.idempotency_key,
+            )
+            for attempt, record in rows
+        ]
+
+    async def touch_uncertain_after_probe(
+        self,
+        *,
+        attempt_id: str,
+        expected_resolution_probe_count: int,
+    ) -> bool:
+        """Bump ``resolution_probe_count`` after an inconclusive uncertain probe.
+
+        Leaves ``updated_at`` and ``reconcile_probe_count`` unchanged so
+        terminal-recovery idle clocks and outcomes pilot backoff stay on their
+        own schedules. Returns True when this call moved the row. Uses a
+        conditional UPDATE matching state and expected count so concurrent
+        sweepers cannot both accept the same count or overwrite newer progress.
+        """
+        if not attempt_id:
+            raise DispatchAttemptError("dispatch_attempt_invalid")
+        if expected_resolution_probe_count < 0:
+            raise DispatchAttemptError("dispatch_attempt_invalid")
+        factory = get_session_factory()
+        async with factory() as session:
+            async with session.begin():
+                result = await session.execute(
+                    sa_update(McpDispatchAttemptModel)
+                    .where(
+                        cast(
+                            ColumnElement[bool],
+                            McpDispatchAttemptModel.attempt_id == attempt_id,
+                        ),
+                        cast(
+                            ColumnElement[bool],
+                            McpDispatchAttemptModel.state == "delivery_uncertain",
+                        ),
+                        cast(
+                            ColumnElement[bool],
+                            McpDispatchAttemptModel.resolution_probe_count
+                            == expected_resolution_probe_count,
+                        ),
+                    )
+                    .values(
+                        resolution_probe_count=expected_resolution_probe_count + 1,
+                    )
+                    .execution_options(synchronize_session=False)
+                )
+                return cast(Any, result).rowcount == 1
+
+    async def list_incomplete_not_delivered_settlements(
+        self,
+        *,
+        idle_seconds: int = 300,
+        limit: int = 100,
+    ) -> list[tuple[McpDispatchAttemptModel, str]]:
+        """Return confirmed_not_delivered attempts missing refund or release.
+
+        A crash after ``append_resolution`` can leave a durable
+        ``confirmed_not_delivered`` row while the debit or reservation is still
+        held. Uncertain probes skip resolved receipts, and the unreleased-budget
+        sweep only selects ``returned_error``, so this backlog is invisible
+        without an explicit recovery query. Each row is ``(attempt, receipt_id)``.
+        """
+        if idle_seconds < 0 or not 1 <= limit <= 500:
+            raise DispatchAttemptError("dispatch_reconciliation_query_invalid")
+        cutoff = utc_now() - timedelta(seconds=idle_seconds)
+        factory = get_session_factory()
+        async with factory() as session:
+            rows = (
+                await session.execute(
+                    select(
+                        McpDispatchAttemptModel,
+                        col(ReceiptModel.receipt_id),
+                    )
+                    .join(
+                        ReceiptModel,
+                        cast(
+                            ColumnElement[bool],
+                            ReceiptModel.dispatch_attempt_id
+                            == McpDispatchAttemptModel.attempt_id,
+                        ),
+                    )
+                    .join(
+                        ReceiptResolutionModel,
+                        cast(
+                            ColumnElement[bool],
+                            ReceiptResolutionModel.receipt_id
+                            == ReceiptModel.receipt_id,
+                        ),
+                    )
+                    .where(
+                        cast(
+                            ColumnElement[bool],
+                            McpDispatchAttemptModel.state == "delivery_uncertain",
+                        ),
+                        cast(
+                            ColumnElement[bool],
+                            ReceiptModel.outcome == "delivery_uncertain",
+                        ),
+                        cast(
+                            ColumnElement[bool],
+                            ReceiptResolutionModel.outcome == "confirmed_not_delivered",
+                        ),
+                        cast(
+                            ColumnElement[bool],
+                            McpDispatchAttemptModel.updated_at < cutoff,
+                        ),
+                        or_(
+                            cast(
+                                ColumnElement[bool],
+                                cast(
+                                    Any, McpDispatchAttemptModel.debit_refunded_at
+                                ).is_(None),
+                            ),
+                            cast(
+                                ColumnElement[bool],
+                                cast(
+                                    Any, McpDispatchAttemptModel.budget_released_at
+                                ).is_(None),
+                            ),
+                        ),
+                    )
+                    .order_by(
+                        cast(ColumnElement[Any], McpDispatchAttemptModel.updated_at)
+                    )
+                    .limit(limit)
+                )
+            ).all()
+        return [(attempt, str(receipt_id)) for attempt, receipt_id in rows]
+
+    async def assert_dispatch_send_authorized(self, attempt_id: str) -> None:
+        """Refuse send when the attempt left the claim window or was settled.
+
+        Called immediately before ``session.call_tool`` so a worker that claimed
+        dispatch, paused, and then resumed cannot deliver after reconciliation
+        parked the attempt as ``delivery_uncertain`` or after an operator
+        refund. Checks the durable resolution and refund checkpoint under a
+        row lock, refuses when the attempt is no longer in a sent state, then
+        stamps ``wire_send_started_at`` in the same transaction so settlement
+        cannot refund in the gap before the wire call. Raises
+        ``DispatchClaimUnavailableError`` when send authority is gone. Terminal
+        ``complete`` clears the stamp.
+        """
+        if not attempt_id:
+            raise DispatchAttemptError("dispatch_attempt_invalid")
+        factory = get_session_factory()
+        abort_reason: str | None = None
+        async with factory() as session:
+            async with session.begin():
+                attempt = await session.get(
+                    McpDispatchAttemptModel,
+                    attempt_id,
+                    with_for_update=True,
+                )
+                if attempt is None:
+                    raise DispatchAttemptError("dispatch_attempt_not_found")
+                now = utc_now()
+                if attempt.debit_refunded_at is not None:
+                    abort_reason = "dispatch_send_revoked_by_settlement"
+                else:
+                    receipt = (
+                        await session.execute(
+                            select(ReceiptModel).where(
+                                cast(
+                                    ColumnElement[bool],
+                                    ReceiptModel.dispatch_attempt_id == attempt_id,
+                                )
+                            )
+                        )
+                    ).scalar_one_or_none()
+                    if receipt is not None:
+                        resolution = (
+                            await session.execute(
+                                select(ReceiptResolutionModel).where(
+                                    cast(
+                                        ColumnElement[bool],
+                                        ReceiptResolutionModel.receipt_id
+                                        == receipt.receipt_id,
+                                    )
+                                )
+                            )
+                        ).scalar_one_or_none()
+                        if (
+                            resolution is not None
+                            and resolution.outcome == "confirmed_not_delivered"
+                        ):
+                            abort_reason = "dispatch_send_revoked_by_settlement"
+                    # Finding 2: a worker paused after claim can resume after
+                    # reconciliation parks the attempt as delivery_uncertain.
+                    # Send is only open while still claimed (or legacy
+                    # dispatched). A second fence call after park clears the
+                    # stamp and aborts.
+                    if (
+                        abort_reason is None
+                        and attempt.state not in DISPATCH_SENT_STATES
+                    ):
+                        abort_reason = "dispatch_attempt_advanced"
+                if abort_reason is not None:
+                    # Commit the stamp clear before raising so settlement is
+                    # not blocked after this worker gives up without sending.
+                    if attempt.wire_send_started_at is not None:
+                        attempt.wire_send_started_at = None
+                        attempt.updated_at = now
+                        session.add(attempt)
+                else:
+                    # Stamp before releasing the lock so confirmed_not_delivered
+                    # settlement sees an in-flight send and refuses the refund.
+                    attempt.wire_send_started_at = now
+                    attempt.updated_at = now
+                    session.add(attempt)
+        if abort_reason is not None:
+            raise DispatchClaimUnavailableError(abort_reason)
+
+    async def authorize_wire_send(self, attempt_id: str) -> None:
+        """Dual send fence that clears a stranded stamp on generic failure.
+
+        The first ``assert_dispatch_send_authorized`` stamps
+        ``wire_send_started_at``. The second call, still before the wire send,
+        aborts and clears when reconciliation parked or settlement refunded in
+        between. A generic failure or cancellation after the first stamp also
+        clears so ``confirmed_not_delivered`` is not refused for a send that
+        never started; cancellation clears under a shielded await.
+        ``DispatchClaimUnavailableError`` already clears under lock.
+        """
+        stamped = False
+        try:
+            await self.assert_dispatch_send_authorized(attempt_id)
+            stamped = True
+            await self.assert_dispatch_send_authorized(attempt_id)
+        except DispatchClaimUnavailableError:
+            raise
+        except Exception:
+            if stamped:
+                await self.clear_wire_send_stamp(attempt_id)
+            raise
+        except BaseException:
+            # Cancellation must still clear the stamp: an await under an
+            # active cancel scope is cancelled again unless shielded.
+            if stamped:
+                with CancelScope(shield=True):
+                    try:
+                        await self.clear_wire_send_stamp(attempt_id)
+                    except Exception:
+                        pass
+            raise
+
+    async def touch_incomplete_settlement_after_failure(
+        self,
+        *,
+        attempt_id: str,
+        expected_updated_at: datetime,
+    ) -> bool:
+        """Bump ``updated_at`` so a sticky incomplete settlement rotates.
+
+        Incomplete ``confirmed_not_delivered`` recovery orders by
+        ``updated_at``. When ``resolve_and_settle`` fails before writing, the
+        row would otherwise stay at the front of every batch. Returns True
+        when the expected ``updated_at`` still matched.
+        """
+        if not attempt_id:
+            raise DispatchAttemptError("dispatch_attempt_invalid")
+        factory = get_session_factory()
+        async with factory() as session:
+            async with session.begin():
+                result = await session.execute(
+                    sa_update(McpDispatchAttemptModel)
+                    .where(
+                        cast(
+                            ColumnElement[bool],
+                            McpDispatchAttemptModel.attempt_id == attempt_id,
+                        ),
+                        cast(
+                            ColumnElement[bool],
+                            McpDispatchAttemptModel.updated_at == expected_updated_at,
+                        ),
+                    )
+                    .values(updated_at=utc_now())
+                    .execution_options(synchronize_session=False)
+                )
+                return cast(Any, result).rowcount == 1
+
     async def list_unreleased_budget_attempts(
         self,
         *,
@@ -2701,9 +3203,11 @@ class McpDispatchAttemptService:
         idempotency-incomplete. Without this query the reservation stayed held
         until the permit expired.
 
-        Only ``returned_error`` is selected. It is the sole state with a
-        reservation to give back. A succeeded dispatch spent its budget, and
-        ``release_dispatch_budget_once`` accepts only ``returned_error``.
+        Only ``returned_error`` is selected here. Operator settlement of
+        ``delivery_uncertain`` releases budget through
+        ``resolve_and_settle`` after a signed ``confirmed_not_delivered``
+        resolution, not through this sweep. A succeeded dispatch spent its
+        budget.
 
         Releasable means the debit was already refunded, or no operation debit
         exists because the call was refused before it was charged. Attempts
@@ -2820,6 +3324,53 @@ class McpDispatchAttemptService:
                     )
                 )
             ).one()
+            incomplete_settlement = await session.scalar(
+                select(func.count())
+                .select_from(McpDispatchAttemptModel)
+                .join(
+                    ReceiptModel,
+                    cast(
+                        ColumnElement[bool],
+                        ReceiptModel.dispatch_attempt_id
+                        == McpDispatchAttemptModel.attempt_id,
+                    ),
+                )
+                .join(
+                    ReceiptResolutionModel,
+                    cast(
+                        ColumnElement[bool],
+                        ReceiptResolutionModel.receipt_id == ReceiptModel.receipt_id,
+                    ),
+                )
+                .where(
+                    cast(
+                        ColumnElement[bool],
+                        McpDispatchAttemptModel.state == "delivery_uncertain",
+                    ),
+                    cast(
+                        ColumnElement[bool],
+                        ReceiptModel.outcome == "delivery_uncertain",
+                    ),
+                    cast(
+                        ColumnElement[bool],
+                        ReceiptResolutionModel.outcome == "confirmed_not_delivered",
+                    ),
+                    or_(
+                        cast(
+                            ColumnElement[bool],
+                            cast(Any, McpDispatchAttemptModel.debit_refunded_at).is_(
+                                None
+                            ),
+                        ),
+                        cast(
+                            ColumnElement[bool],
+                            cast(Any, McpDispatchAttemptModel.budget_released_at).is_(
+                                None
+                            ),
+                        ),
+                    ),
+                )
+            )
         return DispatchAttemptMetrics(
             state_counts={str(state): int(count) for state, count, _ in state_rows},
             unresolved_delivery_count=sum(
@@ -2832,6 +3383,7 @@ class McpDispatchAttemptService:
             budget_only=int(budget_only),
             unfinalized_terminal=int(unfinalized_terminal or 0),
             terminal_idempotency_incomplete=int(terminal_idempotency_incomplete or 0),
+            incomplete_settlement_count=int(incomplete_settlement or 0),
         )
 
 

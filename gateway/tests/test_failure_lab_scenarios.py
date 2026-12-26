@@ -1,6 +1,7 @@
 """Contract guards for the failure-lab scenario suite.
 
-The expensive part of the suite runs in its own CI job
+The expensive part of the suite runs as its own CI step, in the Python 3.12
+gateway job of ``.github/workflows/ci.yml``
 (``python -m failure_lab run --tier fast``). What belongs here is the set of
 properties a contributor must not be able to break without noticing:
 
@@ -59,8 +60,8 @@ def strict_trust_mode(monkeypatch):
 
 
 def test_the_suite_covers_the_p0_test_plan():
-    """Fourteen P0 tests, no gaps, no duplicates."""
-    assert ALL_IDS == [f"T{index:02d}" for index in range(1, 15)]
+    """Sixteen tests, no gaps, no duplicates."""
+    assert ALL_IDS == [f"T{index:02d}" for index in range(1, 17)]
     assert len(set(ALL_IDS)) == len(ALL_IDS)
     assert set(FAST_SCENARIO_IDS) | set(SLOW_SCENARIO_IDS) == set(ALL_IDS)
     assert not set(FAST_SCENARIO_IDS) & set(SLOW_SCENARIO_IDS)
@@ -158,18 +159,23 @@ def test_every_scenario_is_actually_implemented(test_id):
     )
 
 
-def test_the_expected_map_records_the_known_business_level_gap():
-    """T06 is the test the PRD says must exist even though it fails today.
+def test_the_expected_map_records_the_restart_duplicate_refusal():
+    """T06 is the test the PRD says must exist.
 
     An agent that restarts and mints a fresh idempotency key for the same
-    business operation is not covered by a guarantee keyed on that key. If a
-    future change makes this pass, that is good news — and it must be
-    accompanied by a documentation change, which is why this assertion exists.
+    business operation is not covered by a guarantee keyed on that key. It
+    failed in the gateway configurations until #563 turned the upstream
+    duplicate guard on by default; the guard now refuses the replanned attempt
+    because its permit, tool and request hash match the first. That change came
+    with a documentation change (docs/failure-lab-suite.md, "T06 and the
+    duplicate guard"). If the expectation moves again, the documentation must
+    move with it, which is why this assertion exists.
     """
     scenario = get_scenario("T06")
-    assert scenario.expected["C_gateway_with_native_idempotency"] == Verdict.FAIL.value
-    assert scenario.expected["D_gateway_naive_downstream"] == Verdict.FAIL.value
+    assert scenario.expected["C_gateway_with_native_idempotency"] == Verdict.PASS.value
+    assert scenario.expected["D_gateway_naive_downstream"] == Verdict.PASS.value
     assert scenario.expected["B_direct_native_idempotency"] == Verdict.PASS.value
+    assert scenario.expected["A_direct_naive"] == Verdict.OBSERVED.value
 
 
 @pytest.mark.anyio

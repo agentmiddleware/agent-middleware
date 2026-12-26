@@ -200,6 +200,10 @@ class GovernedResult:
     ledger_entry_id: str | None = None
     error: dict[str, Any] | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    # The trace id minted by the invoke's tracing scope, when tracing is
+    # configured. Carried out so transports can surface it in the invoke
+    # response; minting and emission are unchanged.
+    trace_id: str | None = None
 
 
 def _receipt_fields(receipt: Any) -> dict[str, Any]:
@@ -460,6 +464,7 @@ class McpGovernedAdapter(GovernedInvocationAdapter):
             receipt=receipt,
             outcome=(receipt or {}).get("outcome"),
             ledger_entry_id=(receipt or {}).get("ledger_entry_id"),
+            trace_id=trace_id,
         )
 
     async def normalize_response(self, result: GovernedResult) -> dict[str, Any]:

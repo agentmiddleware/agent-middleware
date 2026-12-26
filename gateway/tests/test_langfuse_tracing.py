@@ -26,6 +26,7 @@ from decimal import Decimal
 
 import httpx
 import pytest
+from fastapi import Request, Response
 from httpx import ASGITransport, AsyncClient
 
 from app.core import langfuse_tracing
@@ -42,8 +43,13 @@ from app.core.langfuse_tracing import (
 from app.main import app
 from app.routers.mcp import (
     HumanApprovalPendingSignal,
+    McpContext,
     OriginDenied,
+    ToolCallRequest,
+    ToolCallResponse,
     ToolPermissionDenied,
+    _handle_tools_call,
+    _invoke_tool_response,
 )
 from app.schemas.billing import ServiceCategory
 from app.services.agent_money import get_agent_money
@@ -2355,3 +2361,170 @@ async def test_adapter_emits_instance_identity_on_all_outcome_paths(
             == "deployment-adapter-test"
         )
         assert root_attributes["langfuse.trace.metadata.instance_source"] == "railway"
+
+
+# --- trace id in the invoke response -----------------------------------------
+#
+# The Self-Improving Loop harness captures the scope-minted trace id from
+# the invoke response at invoke time and compares it with the id the trace
+# was emitted under (dataset assertion (d)). The scope tests above pin the
+# in-process half of that link; these tests pin the response half: the
+# adapter result carries the id out of the scope, _handle_tools_call puts
+# it on the response dict beside permit_id, and the legacy HTTP route's
+# response model keeps it. When tracing is unconfigured the id is absent,
+# so those responses stay byte-identical.
+
+
+async def _trace_id_scenario(client, *, service_id, idempotency_key):
+    """Provision a wallet + permit and build the invoke inputs for a tool."""
+    provisioned = await provision_agent_wallet(client)
+    wallet_id = provisioned["agent_wallet_id"]
+    registry = get_service_registry()
+    registry.register_local(
+        service_id=service_id,
+        name=service_id,
+        description="Governed tool for trace id response tests",
+        category=ServiceCategory.AGENT_COMMS,
+        func=lambda message="ok": {"message": message},
+        credits_per_unit=2.0,
+        unit_name="call",
+    )
+    permit = await create_tool_permit(
+        client,
+        wallet_id=wallet_id,
+        key_id=provisioned["key_id"],
+        tool_name=service_id,
+    )
+    auth = await get_auth_context(provisioned["agent_headers"]["X-API-Key"])
+    money = get_agent_money()
+    params = {
+        "name": service_id,
+        "arguments": {"message": "hi"},
+        "mcpContext": {
+            "wallet_id": wallet_id,
+            "permit_id": permit["permit_id"],
+            "idempotency_key": idempotency_key,
+        },
+    }
+    adapter = McpGovernedAdapter()
+    request = await adapter.normalize_request(
+        {"params": params}, auth=auth, money=money
+    )
+    return adapter, request, params, auth, money
+
+
+@pytest.mark.anyio
+async def test_invoke_result_carries_scope_minted_trace_id(
+    client, clean_database, local_collector
+):
+    adapter, request, _params, _auth, _money = await _trace_id_scenario(
+        client, service_id="langfuse-trace-id", idempotency_key="trace-id-1"
+    )
+    try:
+        result = await adapter.invoke(request)
+        await langfuse_tracing.drain_pending()
+        assert result.receipt is not None
+        assert result.trace_id is not None
+        assert len(result.trace_id) == 32
+        assert all(char in "0123456789abcdef" for char in result.trace_id)
+        # The returned id is the id the trace was actually emitted under:
+        # the root span of the captured OTLP payload carries it unchanged.
+        assert len(local_collector) == 1
+        root_span, _child_span = _spans(local_collector[0])
+        assert root_span["traceId"] == result.trace_id
+    finally:
+        get_service_registry().unregister_local("langfuse-trace-id")
+
+
+@pytest.mark.anyio
+async def test_handle_tools_call_surfaces_trace_id(
+    client, clean_database, local_collector
+):
+    _adapter, _request, params, auth, money = await _trace_id_scenario(
+        client, service_id="langfuse-trace-id-rpc", idempotency_key="trace-id-2"
+    )
+    try:
+        response = await _handle_tools_call(
+            params,
+            auth=auth,
+            money=money,
+            transport="jsonrpc",
+            endpoint="/mcp/messages",
+            request_id=None,
+        )
+        await langfuse_tracing.drain_pending()
+        assert len(local_collector) == 1
+        root_span, _child_span = _spans(local_collector[0])
+        assert response["trace_id"] == root_span["traceId"]
+    finally:
+        get_service_registry().unregister_local("langfuse-trace-id-rpc")
+
+
+@pytest.mark.anyio
+async def test_trace_id_absent_when_tracing_unconfigured(
+    client, clean_database, monkeypatch
+):
+    monkeypatch.delenv("LANGFUSE_PUBLIC_KEY", raising=False)
+    monkeypatch.delenv("LANGFUSE_SECRET_KEY", raising=False)
+    monkeypatch.delenv("LANGFUSE_HOST", raising=False)
+    assert load_config() is None
+    adapter, request, params, auth, money = await _trace_id_scenario(
+        client, service_id="langfuse-trace-id-off", idempotency_key="trace-id-3"
+    )
+    try:
+        result = await adapter.invoke(request)
+        assert result.receipt is not None
+        assert result.trace_id is None
+        response = await _handle_tools_call(
+            params,
+            auth=auth,
+            money=money,
+            transport="jsonrpc",
+            endpoint="/mcp/messages",
+            request_id=None,
+            idempotency_key="trace-id-4",
+        )
+        assert "trace_id" not in response
+    finally:
+        get_service_registry().unregister_local("langfuse-trace-id-off")
+
+
+@pytest.mark.anyio
+async def test_legacy_http_invoke_surfaces_trace_id(
+    client, clean_database, local_collector
+):
+    _adapter, _request, params, auth, money = await _trace_id_scenario(
+        client, service_id="langfuse-trace-id-legacy", idempotency_key="trace-id-5"
+    )
+    try:
+        context = params["mcpContext"]
+        response = await _invoke_tool_response(
+            "langfuse-trace-id-legacy",
+            ToolCallRequest(
+                name="langfuse-trace-id-legacy",
+                arguments=params["arguments"],
+                mcp_context=McpContext(
+                    wallet_id=context["wallet_id"],
+                    permit_id=context["permit_id"],
+                    idempotency_key=context["idempotency_key"],
+                ),
+            ),
+            Request({"type": "http", "headers": []}),
+            Response(),
+            auth,
+            money,
+        )
+        await langfuse_tracing.drain_pending()
+        assert len(local_collector) == 1
+        root_span, _child_span = _spans(local_collector[0])
+        assert response.trace_id == root_span["traceId"]
+        assert response.model_dump()["trace_id"] == root_span["traceId"]
+    finally:
+        get_service_registry().unregister_local("langfuse-trace-id-legacy")
+
+
+def test_tool_call_response_omits_trace_id_when_none():
+    unconfigured = ToolCallResponse(content=[], trace_id=None)
+    assert "trace_id" not in unconfigured.model_dump()
+    traced = ToolCallResponse(content=[], trace_id=_TRACE_ID)
+    assert traced.model_dump()["trace_id"] == _TRACE_ID

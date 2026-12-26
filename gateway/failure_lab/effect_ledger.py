@@ -57,6 +57,22 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
 
+#: ``effect_fate`` values for :meth:`EffectLedger.execute`. Only the fault
+#: layer passes them; a normal call leaves the fate unset.
+#:
+#: ``uncommitted``: the tool builds its normal success result, then the whole
+#: transaction rolls back. No effect row and no stored result survive, so the
+#: caller is told "succeeded" about an effect that does not exist.
+EFFECT_FATE_UNCOMMITTED = "uncommitted"
+#: ``result_only``: the tool stores its success result in ``native_results``
+#: but never writes the effect row. A later same payload call replays that
+#: stored success, so a replay vouches for an original that never landed.
+#: Without native idempotency there is no store, and this behaves like
+#: ``uncommitted``.
+EFFECT_FATE_RESULT_ONLY = "result_only"
+EFFECT_FATES = frozenset({EFFECT_FATE_UNCOMMITTED, EFFECT_FATE_RESULT_ONLY})
+
+
 class NativeConflictError(Exception):
     """The same business operation was presented with a different payload."""
 
@@ -71,7 +87,8 @@ class NativeConflictError(Exception):
 class ExecutionOutcome:
     """What one call to :meth:`EffectLedger.execute` did."""
 
-    #: The committed effect row, or ``None`` when a prior result was replayed.
+    #: The committed effect row, or ``None`` when a prior result was replayed
+    #: or an injected ``effect_fate`` kept the row from being written.
     record: EffectRecord | None
     replayed: bool
     result: dict[str, Any]
@@ -145,6 +162,7 @@ class EffectLedger:
         configuration: str,
         native_fingerprint: str | None = None,
         make_result: Callable[[EffectRecord], dict[str, Any]] | None = None,
+        effect_fate: str | None = None,
     ) -> ExecutionOutcome:
         """Execute one business operation and commit the effect row.
 
@@ -155,7 +173,15 @@ class EffectLedger:
         A prior result with a different fingerprint is a conflict, never a
         silent second execution. Without it the tool is naive: every request
         is a new effect.
+
+        ``effect_fate`` is set only by an injected fault (see
+        :data:`EFFECT_FATES`). It changes what is durable, never what the
+        caller is told: the result is built exactly as for a real execution.
         """
+        if effect_fate is not None and effect_fate not in EFFECT_FATES:
+            raise ValueError(f"unknown effect_fate {effect_fate!r}")
+        write_effect = effect_fate is None
+        keep_result = effect_fate != EFFECT_FATE_UNCOMMITTED
         effect_id = f"effect_{uuid.uuid4().hex[:12]}"
         executed_at = _utc_now_iso()
         pid = os.getpid()
@@ -177,32 +203,37 @@ class EffectLedger:
                             replayed=True,
                             result=json.loads(prior["result_json"]),
                         )
-                connection.execute(
-                    """
+                if write_effect:
+                    connection.execute(
+                        """
                     INSERT INTO effects (
                         effect_id, operation_id, request_id, idempotency_key,
                         amount, currency, customer_id, payment_id, executed_at,
                         worker_pid, configuration
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (
-                        effect_id,
-                        operation_id,
-                        request_id,
-                        idempotency_key,
-                        amount,
-                        currency,
-                        customer_id,
-                        payment_id,
-                        executed_at,
-                        pid,
-                        configuration,
-                    ),
-                )
+                        (
+                            effect_id,
+                            operation_id,
+                            request_id,
+                            idempotency_key,
+                            amount,
+                            currency,
+                            customer_id,
+                            payment_id,
+                            executed_at,
+                            pid,
+                            configuration,
+                        ),
+                    )
                 ordinal = connection.execute(
                     "SELECT COUNT(*) FROM effects WHERE operation_id = ?",
                     (operation_id,),
                 ).fetchone()[0]
+                if not write_effect:
+                    # The ordinal this execution would have had, so the
+                    # result looks exactly like a real first execution.
+                    ordinal += 1
                 record = EffectRecord(
                     effect_id=effect_id,
                     operation_id=operation_id,
@@ -218,7 +249,7 @@ class EffectLedger:
                     execution_ordinal=int(ordinal),
                 )
                 result = make_result(record) if make_result else record.as_dict()
-                if native_fingerprint is not None:
+                if native_fingerprint is not None and keep_result:
                     connection.execute(
                         "INSERT INTO native_results "
                         "(operation_id, request_fingerprint, result_json, created_at) "
@@ -230,11 +261,15 @@ class EffectLedger:
                             executed_at,
                         ),
                     )
-                connection.execute("COMMIT")
+                connection.execute("COMMIT" if keep_result else "ROLLBACK")
             except BaseException:
                 connection.execute("ROLLBACK")
                 raise
-        return ExecutionOutcome(record=record, replayed=False, result=result)
+        return ExecutionOutcome(
+            record=record if write_effect else None,
+            replayed=False,
+            result=result,
+        )
 
     def effects(self, operation_id: str | None = None) -> list[EffectRecord]:
         sql = (

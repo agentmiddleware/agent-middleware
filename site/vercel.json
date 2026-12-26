@@ -343,6 +343,41 @@
       "permanent": true
     },
     {
+      "source": "/compare/mcp-gateways-retry-safety",
+      "destination": "/compare/mcp-gateways-retry-safety/",
+      "permanent": true
+    },
+    {
+      "source": "/what-is-agent-middleware",
+      "destination": "/what-is-agent-middleware/",
+      "permanent": true
+    },
+    {
+      "source": "/guides/idempotent-agent-tool-calls",
+      "destination": "/guides/idempotent-agent-tool-calls/",
+      "permanent": true
+    },
+    {
+      "source": "/guides/agent-refunded-twice-after-timeout",
+      "destination": "/guides/agent-refunded-twice-after-timeout/",
+      "permanent": true
+    },
+    {
+      "source": "/guides/ai-agent-spending-cap-and-expiry",
+      "destination": "/guides/ai-agent-spending-cap-and-expiry/",
+      "permanent": true
+    },
+    {
+      "source": "/guides/prove-ai-agent-refund-ran",
+      "destination": "/guides/prove-ai-agent-refund-ran/",
+      "permanent": true
+    },
+    {
+      "source": "/guides/ai-agent-tool-call-timeout-retry",
+      "destination": "/guides/ai-agent-tool-call-timeout-retry/",
+      "permanent": true
+    },
+    {
       "source": "/demo-key",
       "destination": "/demo-key/",
       "permanent": true

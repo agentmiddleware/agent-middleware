@@ -178,6 +178,21 @@ def _is_public_integer_seed(key: str, value: Any) -> bool:
     )
 
 
+def _manifest_seed_value(value: Any) -> Any:
+    """Keep an integer random seed; redact a string (signing-seed shape).
+
+    The PRD requires the seed in the manifest. An integer carries no key
+    material. A string under ``seed`` / ``random_seed`` is the shape a
+    signing seed has and must go through the same key rule as the rest of
+    the bundle (SEL-831).
+    """
+    if value is None:
+        return None
+    if _is_public_integer_seed("random_seed", value):
+        return value
+    return redact({"random_seed": value})["random_seed"]
+
+
 def redact_text(value: str) -> str:
     """Apply the value-shape rules to one string.
 
@@ -1006,12 +1021,25 @@ def build_evidence_bundle(
         receipt_index: list[dict[str, str]] = []
         used_filenames: set[str] = set()
         for index, (receipt_id, bundle) in enumerate(receipt_pairs):
-            filename = _receipt_filename(receipt_id, index)
-            if filename in used_filenames:
-                # Two receipt ids that differ only in characters the filename
-                # rules strip would otherwise silently overwrite each other.
-                filename = f"{filename[:-5]}-{index:04d}.json"
-            used_filenames.add(filename)
+            # Shape-redact before deriving the on-disk name so receipts/<id>.json,
+            # receipts[].receipt_id, and receipts[].path stay consistent and never
+            # publish a credential-shaped id (SEL-831). Do not redact() the whole
+            # manifest after write — that rewrote paths while leaving files alone.
+            safe_receipt_id = redact_text(str(receipt_id))
+            filename = _receipt_filename(safe_receipt_id, index)
+            # Two receipt ids that differ only in characters the filename rules
+            # strip, that redact to the same marker, or that differ only by
+            # case, would otherwise overwrite each other. A case-insensitive
+            # volume treats ``Receipt-A.json`` and ``receipt-a.json`` as one
+            # file. A one-shot ``-2`` suffix can itself collide with an id
+            # already written (SEL-831). Loop with deterministic ``-2``,
+            # ``-3``, ... until the casefolded name is unused.
+            stem = filename[:-5]
+            suffix = 2
+            while filename.casefold() in used_filenames:
+                filename = f"{stem}-{suffix}.json"
+                suffix += 1
+            used_filenames.add(filename.casefold())
             exported = isinstance(bundle, Mapping)
             if exported:
                 payload: Any = redact(dict(bundle))
@@ -1025,17 +1053,23 @@ def build_evidence_bundle(
                     "value": redact_text(str(bundle)),
                 }
                 notes.append(
-                    f"receipt {receipt_id!r} was supplied as "
+                    f"receipt {safe_receipt_id!r} was supplied as "
                     f"{type(bundle).__name__}, not a portable receipt document; "
                     "its file records that rather than a receipt"
                 )
             write_bytes(f"{RECEIPTS_DIRECTORY}/{filename}", _json_bytes(payload))
             receipt_index.append(
                 {
-                    "receipt_id": receipt_id,
+                    "receipt_id": safe_receipt_id,
                     "path": f"{RECEIPTS_DIRECTORY}/{filename}",
                     "exported_portable_bundle": exported,
                 }
+            )
+        if len(used_filenames) != len(receipt_pairs):
+            raise RuntimeError(
+                "receipt filename assignment lost an input: "
+                f"{len(used_filenames)} distinct names for "
+                f"{len(receipt_pairs)} receipts"
             )
         if not receipt_pairs:
             (staging / RECEIPTS_DIRECTORY).mkdir(exist_ok=True)
@@ -1108,9 +1142,11 @@ def build_evidence_bundle(
             "software": _software_versions(),
             "runtime": _runtime_facts(),
             "test_configuration": redact(dict(test_configuration or {})),
-            "random_seed": random_seed
-            if random_seed is not None
-            else caller_environment.get("seed"),
+            "random_seed": _manifest_seed_value(
+                random_seed
+                if random_seed is not None
+                else caller_environment.get("seed")
+            ),
             "fault_injection_points": redact(injection_points),
             "scenarios": redact(_scenario_manifest_entries(documents, notes)),
             "receipts": receipt_index,
@@ -1175,12 +1211,20 @@ def build_evidence_bundle(
                 ),
             },
             "reproduction": {
-                "command": report_environment["reproduction_command"],
+                # Use the already-redacted run document. The raw
+                # report_environment["reproduction_command"] historically
+                # bypassed redact() and landed clear-text in manifest.json
+                # (SEL-831 / py/clear-text-storage-sensitive-data).
+                "command": redacted_report_environment["reproduction_command"],
                 "test_definition_version": TEST_DEFINITION_VERSION,
-                "scenario_ids": [str(d.get("test_id", "")) for d in documents],
-                "random_seed": random_seed
-                if random_seed is not None
-                else caller_environment.get("seed"),
+                "scenario_ids": [
+                    redact_text(str(d.get("test_id", ""))) for d in documents
+                ],
+                "random_seed": _manifest_seed_value(
+                    random_seed
+                    if random_seed is not None
+                    else caller_environment.get("seed")
+                ),
                 "python_version": sys.version.split()[0],
                 "note": (
                     "The command is recorded as the run supplied it. The bundle "
@@ -1191,7 +1235,9 @@ def build_evidence_bundle(
                 ),
             },
             "files": file_entries,
-            "notes": notes,
+            # Notes can embed caller-supplied receipt ids; shape-redact each
+            # string. Do not redact() the whole manifest (path/integrity bug).
+            "notes": [redact_text(str(note)) for note in notes],
         }
         write_bytes(MANIFEST_NAME, _json_bytes(manifest))
 
@@ -1356,6 +1402,25 @@ def verify_bundle_integrity(directory: Path | str) -> IntegrityReport:
     problems: list[str] = []
     checked = 0
     listed: set[str] = set()
+
+    # Count every receipts[] input. Duplicate paths, including names that
+    # differ only by case, mean a write overwrote an earlier receipt;
+    # hashing files[] alone would still pass on the survivor.
+    receipts = manifest.get("receipts")
+    if isinstance(receipts, list):
+        receipt_paths = [
+            entry["path"]
+            for entry in receipts
+            if isinstance(entry, dict) and isinstance(entry.get("path"), str)
+        ]
+        if len(receipt_paths) != len(set(receipt_paths)):
+            problems.append(
+                f"receipts lists {len(receipt_paths)} entries with only "
+                f"{len(set(receipt_paths))} distinct paths"
+            )
+        folded_paths = [path.casefold() for path in receipt_paths]
+        if len(folded_paths) != len(set(folded_paths)):
+            problems.append("receipts list has paths that collide case-insensitively")
 
     for entry in entries:
         if not isinstance(entry, dict):

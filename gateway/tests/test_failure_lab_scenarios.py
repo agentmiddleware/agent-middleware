@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import pytest
 
-from failure_lab.configurations import ALL_CONFIGURATIONS, LabEnvironment
+from failure_lab.configurations import ALL_CONFIGURATIONS, Configuration, LabEnvironment
 from failure_lab.scenarios import (
     FAST_SCENARIO_IDS,
     SCENARIO_CLASSES,
@@ -60,8 +60,8 @@ def strict_trust_mode(monkeypatch):
 
 
 def test_the_suite_covers_the_p0_test_plan():
-    """Eighteen tests, no gaps, no duplicates."""
-    assert ALL_IDS == [f"T{index:02d}" for index in range(1, 19)]
+    """Nineteen tests, no gaps, no duplicates."""
+    assert ALL_IDS == [f"T{index:02d}" for index in range(1, 20)]
     assert len(set(ALL_IDS)) == len(ALL_IDS)
     assert set(FAST_SCENARIO_IDS) | set(SLOW_SCENARIO_IDS) == set(ALL_IDS)
     assert not set(FAST_SCENARIO_IDS) & set(SLOW_SCENARIO_IDS)
@@ -205,6 +205,37 @@ def test_the_expected_maps_record_the_restart_gaps_the_guard_leaves():
     assert new_permit.tier == new_operation_id.tier == "fast"
     # One procedure, so both definitions hash the shared body.
     assert type(new_permit).__mro__[1] is type(new_operation_id).__mro__[1]
+
+
+def test_the_expected_map_records_the_gateway_beating_a_provider_shaped_baseline():
+    """T19 reruns T06's restart against a downstream shaped like a provider.
+
+    Idempotency scoped to the request key, as Stripe documents for API v1, sees
+    the restart's new key as a new request, so the direct baseline (B) executes
+    twice. The gateway's duplicate guard refuses the replan (C, D). The
+    expectation and the documentation (docs/failure-lab-suite.md, "T19 and a
+    provider-shaped downstream") move together; B in every other scenario
+    stays the best case.
+    """
+    scenario = get_scenario("T19")
+    assert scenario.expected == {
+        "A_direct_naive": Verdict.OBSERVED.value,
+        "B_direct_native_idempotency": Verdict.FAIL.value,
+        "C_gateway_with_native_idempotency": Verdict.PASS.value,
+        "D_gateway_naive_downstream": Verdict.PASS.value,
+    }
+    assert scenario.tier == "fast"
+    assert type(scenario).__mro__[1] is type(get_scenario("T17")).__mro__[1]
+    # Its reshaped columns are not labelled as the best case.
+    for configuration in (Configuration.DIRECT_NATIVE, Configuration.GATEWAY_NATIVE):
+        label = scenario.label_for(configuration)
+        assert label.startswith("Provider-shaped"), label
+        assert "operation_id" not in label
+    assert (
+        get_scenario("T06")
+        .label_for(Configuration.DIRECT_NATIVE)
+        .startswith("Correct native baseline")
+    )
 
 
 @pytest.mark.anyio

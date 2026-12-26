@@ -11,11 +11,22 @@ One consequential operation, modelled two ways:
 * **naive** -- every request executes. This is what an integration looks like
   when nobody has thought about retries yet, and it is the baseline the PRD
   forbids treating as a strawman: it is measured, not assumed.
-* **native idempotency** -- the tool honors the business ``operation_id`` as a
-  durable idempotency key (the way payment processors do): a repeat with the
-  same payload returns the stored result without executing again, and a
-  repeat with a different payload is refused as a conflict. This is the
-  "correct native baseline" every gateway result is compared against.
+* **native idempotency** -- the tool honors the business ``operation_id``
+  carried in the request body as a durable, never-expiring idempotency key: a
+  repeat with the same payload returns the stored result without executing
+  again, and a repeat with a different payload is refused as a conflict. This
+  is the best-case "correct native baseline" every scenario except T19 is
+  compared against. It is stronger than what payment processors document: Stripe's API
+  v1 scopes idempotency to the request key the caller sends and removes keys
+  after at least 24 hours (https://docs.stripe.com/api/idempotent_requests).
+
+The ``request_key`` native scope models the documented key scope instead
+(not key removal, which no scenario here waits long enough to reach): the
+forwarded request key is the native key, and a request without one is not
+deduplicated. A per-payment captured amount models the processor's
+balance invariant: a refund can return at most the unrefunded part of the
+charge (https://docs.stripe.com/api/refunds/create). Both are opt-in, off by
+default, and used only by the scenarios that say so (T19).
 
 The tool is served two ways from one ASGI app: as a Streamable HTTP MCP server
 (``POST /mcp``, tool ``refund.create``) for the gateway path, and as a plain
@@ -41,7 +52,12 @@ from mcp.server.transport_security import TransportSecuritySettings
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from failure_lab.effect_ledger import EffectLedger, EffectRecord, NativeConflictError
+from failure_lab.effect_ledger import (
+    CapturedAmountExceededError,
+    EffectLedger,
+    EffectRecord,
+    NativeConflictError,
+)
 from failure_lab.faults import (
     MCP_PATH,
     REST_PATH,
@@ -56,6 +72,14 @@ _IDEMPOTENCY_META_KEY = "io.agentmiddleware/idempotency_key"
 _INVOCATION_META_KEY = "io.agentmiddleware/invocation_id"
 _SUPPORTED_CURRENCIES = frozenset({"USD", "EUR", "GBP"})
 _MAX_AMOUNT_MINOR_UNITS = 10_000_000
+
+#: The native key is the business ``operation_id`` in the request body. The
+#: default, and the best case: durable and independent of the request key.
+NATIVE_SCOPE_OPERATION_ID = "operation_id"
+#: The native key is the request key the caller forwards, as a payment
+#: processor's documented API scopes idempotency. No key, no deduplication.
+NATIVE_SCOPE_REQUEST_KEY = "request_key"
+NATIVE_SCOPES = frozenset({NATIVE_SCOPE_OPERATION_ID, NATIVE_SCOPE_REQUEST_KEY})
 
 
 class RefundValidationError(ValueError):
@@ -159,10 +183,47 @@ class SimulatedRefundService:
         self.ledger = ledger
         self.native_idempotency = native_idempotency
         self.configuration = configuration
+        #: What a native repeat is recognised by; see :data:`NATIVE_SCOPES`.
+        #: Meaningless without ``native_idempotency``.
+        self.native_scope = NATIVE_SCOPE_OPERATION_ID
+        #: Captured amount per ``payment_id``, in minor units. A payment with
+        #: an entry can be refunded at most that much in total; one without is
+        #: uncapped, as before.
+        self.captured_amounts: dict[str, int] = {}
         #: Set by :func:`build_downstream_app` to the fault injector's
         #: ``take_fate``. Returns the effect fate an armed fault staged for an
         #: operation, or ``None`` for a normal execution.
         self.fate_source: Callable[[str], str | None] | None = None
+
+    def shape_like_provider(
+        self,
+        *,
+        native_scope: str = NATIVE_SCOPE_REQUEST_KEY,
+        captured_amounts: dict[str, int] | None = None,
+    ) -> None:
+        """Make the tool behave the way a payment processor documents it.
+
+        Called by a scenario before its first request. Validates eagerly, so
+        a typo fails the configuration instead of silently keeping the
+        best-case baseline.
+        """
+        if native_scope not in NATIVE_SCOPES:
+            raise ValueError(f"unknown native_scope {native_scope!r}")
+        for payment_id, amount in (captured_amounts or {}).items():
+            if isinstance(amount, bool) or not isinstance(amount, int) or amount <= 0:
+                raise ValueError(f"captured amount for {payment_id!r} must be > 0")
+        self.native_scope = native_scope
+        self.captured_amounts = dict(captured_amounts or {})
+
+    def native_key_for(
+        self, request: RefundRequest, idempotency_key: str
+    ) -> str | None:
+        """The key a native repeat is recognised by, or None for no dedupe."""
+        if not self.native_idempotency:
+            return None
+        if self.native_scope == NATIVE_SCOPE_REQUEST_KEY:
+            return idempotency_key or None
+        return request.operation_id
 
     def execute(
         self,
@@ -171,6 +232,7 @@ class SimulatedRefundService:
         request_id: str,
         idempotency_key: str,
     ) -> RefundResult:
+        native_key = self.native_key_for(request, idempotency_key)
         outcome = self.ledger.execute(
             operation_id=request.operation_id,
             request_id=request_id,
@@ -181,12 +243,19 @@ class SimulatedRefundService:
             payment_id=request.payment_id,
             configuration=self.configuration,
             native_fingerprint=request.fingerprint()
-            if self.native_idempotency
+            if native_key is not None
             else None,
             make_result=_result_from_record,
             effect_fate=self.fate_source(request.operation_id)
             if self.fate_source is not None
             else None,
+            native_key=native_key,
+            native_conflict_code=(
+                "idempotency_key_reused_with_different_payload"
+                if self.native_scope == NATIVE_SCOPE_REQUEST_KEY
+                else None
+            ),
+            captured_amount=self.captured_amounts.get(request.payment_id),
         )
         result = dict(outcome.result)
         result["replayed"] = outcome.replayed
@@ -311,7 +380,7 @@ def build_downstream_app(
                 request_id=request_id,
                 idempotency_key=idempotency_key,
             )
-        except NativeConflictError as exc:
+        except (NativeConflictError, CapturedAmountExceededError) as exc:
             raise ValueError(exc.code) from exc
         payload = result.as_dict()
         payload["forwarded_invocation_id"] = meta_payload.get(_INVOCATION_META_KEY)
@@ -357,6 +426,8 @@ def build_downstream_app(
             )
         except NativeConflictError as exc:
             return JSONResponse({"error": exc.code}, status_code=409)
+        except CapturedAmountExceededError as exc:
+            return JSONResponse({"error": exc.code}, status_code=400)
         return JSONResponse(result.as_dict(), status_code=201)
 
     @server.custom_route(REST_PATH, methods=["GET"], include_in_schema=False)
@@ -405,6 +476,9 @@ def build_downstream_app(
                 "status": "ok",
                 "tool": REFUND_TOOL_NAME,
                 "native_idempotency": service.native_idempotency,
+                "native_scope": (
+                    service.native_scope if service.native_idempotency else None
+                ),
                 "execution_count": await asyncio.to_thread(
                     service.ledger.execution_count
                 ),
@@ -483,6 +557,9 @@ def build_downstream_app(
 __all__ = [
     "CONTROL_HEADER",
     "DownstreamApp",
+    "NATIVE_SCOPES",
+    "NATIVE_SCOPE_OPERATION_ID",
+    "NATIVE_SCOPE_REQUEST_KEY",
     "REFUND_TOOL_NAME",
     "RefundRequest",
     "RefundResult",

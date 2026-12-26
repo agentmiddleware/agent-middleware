@@ -12,9 +12,11 @@ the lab runs each workload against:
 
 ``B_direct_native_idempotency``
     The agent calls the tool directly; the tool honors the business
-    ``operation_id`` as a durable idempotency key, the way payment processors
-    do. This is the correct native baseline. When it handles a scenario, the
-    report says the gateway added nothing for that scenario.
+    ``operation_id`` carried in the request body as a durable, never-expiring
+    idempotency key and refuses a changed payload. This is the best-case
+    native baseline, stronger than what payment processors document (T19
+    measures a provider-shaped one). When it handles a scenario, the report
+    says the gateway added nothing for that scenario.
 
 ``C_gateway_with_native_idempotency``
     The same native-idempotent tool behind the gateway. Measures what the

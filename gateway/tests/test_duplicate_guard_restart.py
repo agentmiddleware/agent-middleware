@@ -1,4 +1,4 @@
-"""Exercise T06, T17 and T18 under the duplicate guard policies.
+"""Exercise T06, T17, T18 and T19 under the duplicate guard policies.
 
 ``auto`` is the configured default, so its result is the one T06's documented
 expectation records; ``log`` shows the gap the guard closes. T17 and T18
@@ -165,6 +165,74 @@ async def test_restart_under_a_new_permit_or_operation_id_escapes_the_guard(
         assert extra["duplicate_executions"] == entry.counters.downstream_executions - 1
         assert entry.verdict is Verdict.FAIL
         assert entry.verdict.value == scenario.expected[entry.configuration]
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("strict_trust_mode")
+async def test_the_guard_stops_a_restart_a_provider_shaped_downstream_executes(
+    tmp_path, clean_database
+):
+    """T19: the gateway refuses a replan the documented provider model runs.
+
+    The downstream dedupes on the forwarded request key, so the restart's new
+    key reaches it as a new request on the direct path. Behind the gateway the
+    guard matches permit and request hash and refuses before dispatch.
+    """
+    get_settings().MCP_UPSTREAM_DUPLICATE_GUARD = DuplicateGuardMode.AUTO
+    env = LabEnvironment(
+        run_dir=tmp_path, app=app, admin_api_key=BOOTSTRAP_HEADERS["X-API-Key"]
+    )
+    scenario = get_scenario("T19")
+    result = await scenario.run(
+        env,
+        configurations=(Configuration.DIRECT_NATIVE, *GATEWAY_CONFIGURATIONS),
+    )
+    by_configuration = {entry.configuration: entry for entry in result.configurations}
+    for entry in by_configuration.values():
+        assert not entry.error, entry.error
+        extra = entry.extra
+        assert extra["premise_established"] is True
+        assert extra["first_attempt_fault_applied"]
+        assert extra["effect_ledger_executions_before_restart"] == 1
+        assert extra["idempotency_key_changed"]
+        assert not extra["permit_changed"] and not extra["operation_id_changed"]
+        assert extra["captured_amount_minor_units"] == 10_000
+        assert extra["refund_amount_minor_units"] == 5000
+        assert entry.verdict.value == scenario.expected[entry.configuration]
+
+    baseline = by_configuration[Configuration.DIRECT_NATIVE.value]
+    # The reshaped columns are labelled as such on the real result rows.
+    assert baseline.label.startswith("Provider-shaped"), baseline.label
+    assert by_configuration[Configuration.GATEWAY_NATIVE.value].label.startswith(
+        "Provider-shaped"
+    )
+    assert baseline.extra["native_scope"] == "request_key"
+    assert baseline.counters.downstream_executions == 2
+    assert baseline.extra["deduplicated_by"] == "nothing"
+    assert baseline.verdict is Verdict.FAIL
+
+    for configuration in GATEWAY_CONFIGURATIONS:
+        entry = by_configuration[configuration.value]
+        extra = entry.extra
+        native = configuration is Configuration.GATEWAY_NATIVE
+        assert extra["native_scope"] == ("request_key" if native else None)
+        assert extra["restart_attempt_status"] == "denied"
+        assert extra["restart_attempt_reason"] == "duplicate_request_new_key"
+        assert extra["refused_by_duplicate_guard"] is True
+        assert extra["deduplicated_by"] == "gateway"
+        assert extra["fault_layer_requests_after_restart"] == 0
+        assert entry.counters.downstream_executions == 1
+        assert entry.counters.gateway_debits == 1
+        assert entry.counters.gateway_sent_attempts == 1
+        receipts = {r["receipt_id"]: r for r in entry.receipts}
+        repeated = receipts[extra["restart_attempt_receipt_id"]]
+        assert repeated["outcome"] == "denied"
+        assert Decimal(repeated["credits_charged"]) == 0
+        assert entry.verdict is Verdict.PASS
+        # The denial receipt names the replan a duplicate, so the report must
+        # not call the two receipts silent about it.
+        assert not any("collectively silent" in r for r in entry.remaining_risks)
+        assert "gateway regression" in extra["gateway_guarantee_scope"]
 
 
 def test_auto_is_the_configured_default():

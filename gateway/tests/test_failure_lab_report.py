@@ -473,6 +473,63 @@ def test_a_confirmed_replan_charge_is_not_labelled_uncertain():
     assert not any(line.startswith("2 charge(s) are retained") for line in costs)
 
 
+def _provider_shaped_result() -> ScenarioResult:
+    """T19-shaped: the baseline executed the restart twice, the gateway once."""
+    baseline = _entry(
+        Configuration.DIRECT_NATIVE,
+        verdict=Verdict.FAIL,
+        executions=2,
+        downstream_requests=2,
+        known=1,
+        unresolved=1,
+    )
+    governed = _entry(
+        Configuration.GATEWAY_NATIVE,
+        verdict=Verdict.PASS,
+        executions=1,
+        dispatches=1,
+        downstream_requests=1,
+        known=1,
+        uncertain=1,
+        receipts=2,
+        debits=1,
+    )
+    return _result([baseline, governed], verdict=Verdict.FAIL)
+
+
+def test_an_absorbed_duplicate_is_not_also_credited_as_load_shielding():
+    """When the baseline executed more, the absorbed request is the duplicate.
+
+    The load-shielding line says the baseline reached the same effect count
+    inside the tool; that is false when it executed twice, and the prevented
+    duplicate is already counted in the conclusion.
+    """
+    conclusion = build_comparison(_provider_shaped_result()).conclusion
+
+    assert conclusion.kind is ConclusionKind.GATEWAY_PREVENTED_DUPLICATES
+    assert conclusion.duplicates_prevented_vs_native == 1
+    joined = " ".join(conclusion.non_prevention_differences)
+    assert "absorbed before reaching the tool" not in joined
+    assert "same effect count" not in joined
+
+
+def test_a_relabelled_baseline_is_named_in_the_conclusion():
+    """A scenario that reshapes B must not be reported as the best case."""
+    result = _provider_shaped_result()
+    label = (
+        "Provider-shaped native baseline (direct, downstream honors the request key)"
+    )
+    result.configurations[0].label = label
+    conclusion = build_comparison(result).conclusion
+
+    assert f'the "{label}" column' in conclusion.text
+    assert "correct native baseline" not in conclusion.text
+
+    # The default label keeps the existing wording.
+    default = build_comparison(_provider_shaped_result()).conclusion
+    assert "occurred in the correct native baseline" in default.text
+
+
 def test_load_shielding_is_credited_when_it_happens():
     result = _result(
         [

@@ -313,6 +313,7 @@ def _trace_attempt(
             ended_at=datetime.now(timezone.utc),
             error_type=error_type,
             trace_id=trace_id,
+            identity=langfuse_tracing.gateway_instance_identity(),
         )
     except (asyncio.CancelledError, Exception) as exc:
         logger.warning(

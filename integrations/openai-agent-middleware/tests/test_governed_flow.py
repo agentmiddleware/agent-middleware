@@ -593,6 +593,33 @@ async def test_credentials_in_approved_arguments_never_reach_the_store(tmp_path,
     assert not path.exists() and not plane.permit_requests and not plane.invoke_requests
 
 
+async def test_unfinished_approval_without_retry_reason_can_advance(tmp_path):
+    path = tmp_path / "operations.json"
+    plane = FakeTrustPlane()
+    operation = _approval()
+    runner = _approved_runner(plane, JsonFileOperationKeyStore(path))
+    pending = await runner.run_approved(
+        _approved_call(operation), operation=operation, get_intent=AsyncMock(return_value=None)
+    )
+    assert pending.reason == "grant_required"
+    saved = json.loads(path.read_text())
+    del saved["approved_operations"][operation.business_operation_id]["retry_reason"]
+    path.write_text(json.dumps(saved))
+
+    store = JsonFileOperationKeyStore(path)
+    resumed = _approved_runner(plane, store)
+    result = await resumed.run_approved(
+        _approved_call(operation, "call_resumed"), operation=operation, get_intent=_get_intent
+    )
+    assert isinstance(result, GovernedToolResult)
+    assert result.idempotency_key == pending.record.idempotency_key
+    assert result.receipt.permit_id == pending.record.permit_id
+    assert (
+        store.get_approved(operation.business_operation_id).receipt_id == result.receipt.receipt_id
+    )
+    assert len(plane.permit_requests) == len(plane.invoke_requests) == 1
+
+
 async def test_inconsistent_progress_cannot_reopen_a_completed_approval(tmp_path):
     path = tmp_path / "operations.json"
     plane = FakeTrustPlane()

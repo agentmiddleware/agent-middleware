@@ -455,7 +455,8 @@ class JsonFileOperationKeyStore:
             data = self._load()
             records = data["approved_operations"]
             key = expected.business_operation_id
-            if records.get(key) != asdict(expected):
+            # Apply the same field defaults on both sides of the comparison.
+            if key not in records or ApprovedRecord(**records[key]) != expected:
                 return False
             records[key] = asdict(updated)
             self._save(data)

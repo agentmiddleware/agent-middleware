@@ -1,0 +1,16 @@
+{
+  "agent": "codex",
+  "correction": "Refresh an expired or consumed quote within the approved price and retain the original invocation key on an otherwise identical retry.",
+  "date": "2026-12-27",
+  "id": "manual-2026-12-27-6309089b",
+  "path": "gateway/docs/refund-operation-contract.md",
+  "pattern": "idempotency-or-replay",
+  "pr": 713,
+  "repo": "agentmiddleware/agent-middleware",
+  "resolved": false,
+  "reviewer": "coderabbitai",
+  "severity": "blocking",
+  "source": "manual",
+  "url": "https://github.com/agentmiddleware/agent-middleware/pull/713",
+  "wrong": "The lost acknowledgement guidance omitted quote validation before receipt replay."
+}

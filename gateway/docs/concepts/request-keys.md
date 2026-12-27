@@ -4,6 +4,21 @@ A request key names one action. At most one dispatch per request key. When the
 full request is identical and the first call completed, a retry with the same
 key returns the original receipt instead of dispatching again.
 
+## Three scopes for refund retries
+
+| Identifier | Scope and recovery |
+|---|---|
+| Invocation request key | One wallet in the governed MCP scope shared by REST and JSON-RPC. Save the key, tool, arguments, wallet and permit before sending. A retry needs the same request. Persist a separate key for permit issuance. |
+| Optional caller `intent_id` | One wallet and permit for upstream MCP. It can link a retry under a different request key within that scope. It does not follow a replacement permit. |
+| Signed `business_operation_id` | One approved installment within a principal and provider target. With signed intent enabled, the gateway enforces the binding across grants and wallets sharing its database. |
+
+The SDK's `business_id` argument influences key generation only. A model can
+change its tool-call ID on a fresh plan. Recover the persisted request from
+the approved installment instead of deriving a new key from that call.
+Keep provider idempotency separate. See the
+[refund retry decision table](../refund-operation-contract.md#decide-what-to-do-next)
+before changing a permit or acting on an unknown result.
+
 ## Optional caller intent_id
 
 Supply an optional `intent_id` when a logical action must stay at most once

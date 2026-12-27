@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from failure_lab.configurations import (
@@ -14,8 +15,8 @@ from failure_lab.configurations import (
     Target,
 )
 from failure_lab.gateway import GATEWAY_TOOL_ID
+from failure_lab.identity import OperationIdentity
 from failure_lab.intent import IntentPilot, intent_hash
-from failure_lab.refund_tool import RefundRequest
 from failure_lab.scenarios.base import (
     ConfigurationResult,
     EventLog,
@@ -54,12 +55,9 @@ class AgentRestartIntentPilot(AgentRestartNewIdentity):
     VERDICT RULES
     -------------
     The shared procedure's rules apply (one execution and one debit to PASS),
-    plus a premise of its own: the pilot must be what was exercised. If the
-    replan was stopped before dispatch for any reason other than the pilot's
-    ``intent_already_used``, or no consumed binding names the first permit's
-    attempt, the verdict is ERROR, so a misconfigured pilot cannot read as a
-    PASS. A replan the pilot let through, with its first binding intact, is a
-    FAIL.
+    plus proof of the pilot's own ``intent_already_used`` refusal and a
+    consumed binding for the first grant and dispatch. Missing proof is an
+    ERROR. A repeat execution or charge with the first binding intact is a FAIL.
     """
 
     test_id = "T20"
@@ -122,20 +120,15 @@ class AgentRestartIntentPilot(AgentRestartNewIdentity):
         "names a new business_operation_id is a new operation to the pilot."
     )
     limitations = (
-        "The pilot is opt-in and off by default. With the default "
-        "configuration this restart is T17's, which the gateway does not "
-        "stop. Read T20 as 'with the pilot enabled', never as the default.",
+        "The pilot is opt-in and off by default. T20 measures only the "
+        "configuration with the pilot enabled.",
         "The lab plays the authorizer, the executor and the agent, with "
         "ephemeral keys it mints per configuration. Who names the business "
         "operation is the remaining gap: a grant for a new "
         "business_operation_id is a new operation to the pilot, and that case "
         "is not exercised here.",
-        "The direct configurations are not run: the pilot is a gateway "
-        "extension. T17's direct native baseline, which dedupes on the "
-        "business operation_id and never forgets it, also stops this restart. "
-        "With the pilot on, the gateway configurations stop it too, removing "
-        "T17's second charge in C and both its second execution and its "
-        "second charge in D.",
+        "T17 exercises the direct baselines separately. T20 checks whether "
+        "the pilot refuses a second dispatch in each gateway configuration.",
         "One process, one SQLite database, the schema from create_all rather "
         "than the Alembic migrations, and the gateway's own JCS module for "
         "signing. A restart after the first grant has expired, PostgreSQL, "
@@ -164,7 +157,7 @@ class AgentRestartIntentPilot(AgentRestartNewIdentity):
 
     # -- the pilot's callers ---------------------------------------------------
 
-    def _signer(self, target: Target, refund: RefundRequest) -> IntentSigner:
+    def _signer(self, target: Target, identity: OperationIdentity) -> IntentSigner:
         _, tenant, _ = target.require_gateway()
         pilot = self._pilot
         if pilot is None:
@@ -177,49 +170,72 @@ class AgentRestartIntentPilot(AgentRestartNewIdentity):
                 wallet_id=tenant.wallet_id,
                 key_id=tenant.key_id,
                 permit_id=permit_id,
-                business_operation_id=refund.operation_id,
+                business_operation_id=identity.business_operation_id,
                 arguments=arguments,
             )
             self._secrets.extend(signed.secret_values())
+            # Validate the exact signed arguments, even when the second grant
+            # is expected to be refused before a new binding is written.
+            from app.services.intents import verify_intent
+
+            verified = verify_intent(
+                header=signed.header,
+                tool_name=pilot.tool,
+                wallet_id=tenant.wallet_id,
+                key_id=tenant.key_id,
+                permit_id=permit_id,
+                arguments=arguments,
+            )
+            if (
+                verified is None
+                or verified.business_operation_id != identity.business_operation_id
+                or verified.authorization_hash != signed.authorization_hash
+                or verified.intent_hash != signed.intent_hash
+            ):
+                raise ValueError("the grant does not match the attempted operation")
             self._grants.append(signed.evidence())
             return signed.header
 
         return sign
 
-    async def _operation_permit(self, target: Target, refund: RefundRequest) -> str:
+    async def _operation_permit(
+        self, target: Target, identity: OperationIdentity
+    ) -> str:
         gateway, tenant, _ = target.require_gateway()
         permit = await gateway.issue_permit(
             tenant,
             max_credits=self.restart_permit_max_credits,
-            business_operation_id=refund.operation_id,
+            business_operation_id=identity.business_operation_id,
         )
         return str(permit["permit_id"])
 
     async def first_caller(
-        self, target: Target, refund: RefundRequest
+        self, target: Target, identity: OperationIdentity
     ) -> tuple[Agent, str | None]:
-        permit_id = await self._operation_permit(target, refund)
+        permit_id = await self._operation_permit(target, identity)
         caller = target.gateway_agent(
-            permit_id, intent_signer=self._signer(target, refund)
+            permit_id, intent_signer=self._signer(target, identity)
         )
         return caller, permit_id
 
     async def restart_caller(
-        self, target: Target, refund: RefundRequest, previous_permit_id: str | None
+        self,
+        target: Target,
+        identity: OperationIdentity,
+        previous_permit_id: str | None,
     ) -> tuple[Agent, str | None]:
         # A permit issued after the restart, bound to the same operation, and
         # a fresh grant for it: everything the restarted agent holds is new.
-        permit_id = await self._operation_permit(target, refund)
+        permit_id = await self._operation_permit(target, identity)
         caller = target.gateway_agent(
-            permit_id, intent_signer=self._signer(target, refund)
+            permit_id, intent_signer=self._signer(target, identity)
         )
         return caller, permit_id
 
     # -- one configuration -----------------------------------------------------
 
-    async def run_configuration(
-        self, target: Target, log: EventLog
-    ) -> ConfigurationResult:
+    @contextmanager
+    def installed_pilot(self, target: Target, log: EventLog) -> Iterator[IntentPilot]:
         gateway, tenant, _ = target.require_gateway()
         if gateway.registration is None:
             raise RuntimeError("the lab's upstream tool is not registered")
@@ -246,18 +262,24 @@ class AgentRestartIntentPilot(AgentRestartNewIdentity):
             upstream_origin=pilot.policy["upstream_origin"],
             upstream_tool_name=pilot.policy["upstream_tool_name"],
         )
-        _, refund = self.refund(f"pay_{self.test_id.lower()}")
-        operation_hash = intent_hash(
-            pilot.policy["principal"],
-            pilot.policy["provider_target"],
-            refund.operation_id,
-        )
         try:
             with pilot.installed():
-                result = await super().run_configuration(target, log)
-                binding = await gateway.intent_binding(operation_hash)
+                yield pilot
         finally:
             self._pilot = None
+
+    async def run_configuration(
+        self, target: Target, log: EventLog
+    ) -> ConfigurationResult:
+        gateway, _, _ = target.require_gateway()
+        with self.installed_pilot(target, log) as pilot:
+            result = await super().run_configuration(target, log)
+            operation_hash = intent_hash(
+                pilot.policy["principal"],
+                pilot.policy["provider_target"],
+                result.attempts[0]["identity"]["business_operation_id"],
+            )
+            binding = await gateway.intent_binding(operation_hash)
         return self._judge_pilot(
             target.configuration, log, result, pilot, binding, operation_hash
         )
@@ -274,7 +296,22 @@ class AgentRestartIntentPilot(AgentRestartNewIdentity):
         """Apply T20's own premise: the pilot is what was exercised."""
         extra = result.extra
         first_permit = extra.get("first_permit_id")
+        restart_permit = extra.get("restart_permit_id")
+        receipts = {r["receipt_id"]: r for r in result.receipts}
+        first = receipts.get(extra.get("first_attempt_receipt_id"))
+        second = receipts.get(extra.get("restart_attempt_receipt_id"))
         failures: list[str] = []
+        if not (
+            len(self._grants) == 2
+            and self._grants[0]["permit_id"] == first_permit
+            and self._grants[1]["permit_id"] == restart_permit
+            and first_permit != restart_permit
+            and self._grants[0]["grant_sha256"] != self._grants[1]["grant_sha256"]
+            and all(g["intent_hash"] == operation_hash for g in self._grants)
+        ):
+            failures.append(
+                "two fresh grants for the same operation were not established"
+            )
         if binding is None:
             failures.append("no intent binding was reserved for the operation")
         else:
@@ -286,13 +323,36 @@ class AgentRestartIntentPilot(AgentRestartNewIdentity):
                 )
             if binding["policy_fingerprint"] != pilot.fingerprint():
                 failures.append("the intent binding names another policy")
-        stopped_elsewhere = (
+            if (
+                not self._grants
+                or binding["grant_sha256"] != self._grants[0]["grant_sha256"]
+                or binding["intent_hash"] != operation_hash
+            ):
+                failures.append("the binding does not match the first grant")
+            if not (
+                first
+                and first["permit_id"] == first_permit
+                and first["outcome"] == "delivery_uncertain"
+                and binding["attempt_id"]
+                and binding["attempt_id"] == first["dispatch_attempt_id"]
+            ):
+                failures.append("the binding does not match the first dispatch receipt")
+        refused = bool(
             extra.get("deduplicated_by") == "gateway"
-            and extra.get("refused_by") != PILOT
+            and extra.get("refused_by") == PILOT
+            and extra.get("restart_attempt_reason") == INTENT_ALREADY_USED
+            and second
+            and second["permit_id"] == restart_permit
+            and second["outcome"] == "denied"
+            and second["reason_code"] == INTENT_ALREADY_USED
+            and second["dispatch_attempt_id"] is None
+            and second["ledger_entry_id"] is None
         )
-        if stopped_elsewhere:
+        if not refused and (
+            result.verdict == Verdict.PASS or extra.get("deduplicated_by") == "gateway"
+        ):
             failures.append(
-                "the replan was stopped before dispatch, but not by the pilot "
+                "the pilot's pre-dispatch refusal was not established "
                 f"(reason {extra.get('restart_attempt_reason')})"
             )
         exercised = not failures
@@ -312,15 +372,15 @@ class AgentRestartIntentPilot(AgentRestartNewIdentity):
                 "intent_hash": operation_hash,
                 "intent_grants": list(self._grants),
                 "intent_binding": binding,
-                "refused_by_intent_pilot": extra.get("refused_by") == PILOT,
+                "refused_by_intent_pilot": refused,
             }
         )
         if not exercised and result.verdict in (Verdict.PASS, Verdict.FAIL):
             result.verdict = Verdict.ERROR
-            result.observation += (
-                " The signed intent pilot was not what this run exercised ("
-                + "; ".join(failures)
-                + "), so the verdict is ERROR rather than a reading of the pilot."
+            extra["premise_established"] = False
+            extra["business_property_held"] = None
+            result.observation = (
+                "The signed intent pilot verdict is ERROR. " + ". ".join(failures)
             )
         log.emit(
             "intent_pilot.verdict",

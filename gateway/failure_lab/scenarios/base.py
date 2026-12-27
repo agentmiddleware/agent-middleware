@@ -262,8 +262,7 @@ class ScenarioResult:
         """The scenario-level verdict: the worst verdict across all configurations.
 
         A direct baseline's FAIL counts too, so read the configuration rows
-        before attributing a scenario's FAIL to the gateway (T19's comes from
-        the provider-shaped direct baseline).
+        before attributing a scenario's FAIL to the gateway.
         """
         verdicts = [c.verdict for c in self.configurations]
         if Verdict.ERROR in verdicts:
@@ -385,8 +384,7 @@ class Scenario:
     def label_for(self, configuration: Configuration) -> str:
         """The column label for ``configuration`` in this scenario's results.
 
-        A scenario that reshapes a configuration (T19's provider-shaped native
-        downstream) names it in ``configuration_labels``, so its report never
+        A scenario that reshapes a configuration names it in ``configuration_labels``, so its report never
         prints another scenario's label over its own measurements.
         """
         return self.configuration_labels.get(

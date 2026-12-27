@@ -119,7 +119,6 @@ A `delivery_uncertain` receipt means the gateway **could not confirm delivery** 
 - The upstream tool may have received and executed the request, then failed to send a response.
 - The upstream tool may never have received the request at all (network partition, upstream crash, or gateway crash after claiming send authority but before `session.call_tool()`).
 - The gateway cannot distinguish these cases, so it retains the charge and marks the outcome `delivery_uncertain` (`gateway/app/services/mcp_dispatch_reconciliation.py:115-130`, `gateway/app/routers/mcp.py:3677-3699`).
-- Operators settle that charge with a signed resolution via `POST /v1/receipts/{receipt_id}/resolution` (`confirmed_success` keeps the debit; `confirmed_not_delivered` refunds it). A registered status lookup may append `confirmed_success` when delivery is proven; a bare not-delivered answer never auto-refunds. The original receipt bytes stay `delivery_uncertain`.
 
 **Code references:**
 - `gateway/app/services/upstream_mcp.py:UpstreamMcpDeliveryUncertainError`: raised when the response is lost after send

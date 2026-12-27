@@ -29,7 +29,6 @@ from sqlmodel import col
 from app.db.models import (
     McpDispatchAttemptModel as Attempt,
     ReceiptModel as Receipt,
-    ReceiptResolutionModel as Resolution,
     SigningKeyModel,
 )
 from app.db.outcome_models import ReceiptOutcomeModel as Revision
@@ -114,15 +113,7 @@ async def outcome_counts(
 
 
 def dispatch_state_counts(latest: ColumnElement[str]) -> Select[str, int, int]:
-    """Count original uncertain dispatches unless a resolution confirmed them.
-
-    Historical ``state_counts`` still include ``delivery_uncertain`` rows after
-    a signed settlement or pilot confirmation. The unresolved filter clears
-    both the outcomes pilot path and operator/status-lookup
-    ``receipt_resolutions`` so resolved non-pilot calls stop triggering
-    ``mcp_dispatch_operator_alert``. Incomplete settlements (refund or release
-    still pending) are counted separately in dispatch metrics backlog.
-    """
+    """Count original uncertain dispatches unless a pilot confirmed the effect."""
     # A trusted statement can coexist with an outstanding provider read. A
     # confirmed mismatch requires separate attention in pilot status. Missing
     # receipts, non-pilot attempts and operator reviews must still alert.
@@ -132,28 +123,11 @@ def dispatch_state_counts(latest: ColumnElement[str]) -> Select[str, int, int]:
             latest.is_not(None),
         )
     )
-    settlement_resolved = exists(
-        select(col(Resolution.resolution_id))
-        .select_from(Receipt)
-        .join(
-            Resolution,
-            col(Resolution.receipt_id) == col(Receipt.receipt_id),
-        )
-        .where(
-            col(Receipt.dispatch_attempt_id) == col(Attempt.attempt_id),
-            col(Resolution.outcome).in_(
-                ("confirmed_success", "confirmed_not_delivered")
-            ),
-        )
-    )
     unresolved = (col(Attempt.state) == "delivery_uncertain") & ~(
-        (
-            col(Attempt.outcome_contract).is_not(None)
-            & col(Attempt.reconcile_status).is_not(None)
-            & col(Attempt.reconcile_status).in_((*_CONFIRMED, "observing"))
-            & known
-        )
-        | settlement_resolved
+        col(Attempt.outcome_contract).is_not(None)
+        & col(Attempt.reconcile_status).is_not(None)
+        & col(Attempt.reconcile_status).in_((*_CONFIRMED, "observing"))
+        & known
     )
     return select(
         col(Attempt.state), func.count(), func.count().filter(unresolved)

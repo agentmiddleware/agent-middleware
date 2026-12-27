@@ -1570,7 +1570,9 @@ def is_demo_echo_registered(
 
 
 def _demo_echo_configuration(
-    settings: Settings, primary: UpstreamMcpConfiguration
+    settings: Settings,
+    primary: UpstreamMcpConfiguration,
+    governed: Sequence[UpstreamMcpConfiguration] | None = None,
 ) -> UpstreamMcpConfiguration:
     if not settings.ENABLE_DEMO_TENANT or settings.demo_allowed_tools_list != [
         DEMO_TOOL
@@ -1593,13 +1595,74 @@ def _demo_echo_configuration(
         }
     )
     echo = UpstreamMcpConfiguration.from_settings(dedicated)
-    if echo.origin == primary.origin or echo.bearer_token == primary.bearer_token:
-        raise _DemoEchoConfigurationError(
-            DemoEchoFailureReason.INVALID_DEDICATED_BINDING
-        )
+    # The demo binding must be dedicated against EVERY governed upstream,
+    # not just the legacy primary: governed upstreams are origin-unique
+    # among themselves (dispatch status lookups are keyed by origin), and
+    # the demo echo is one more governed destination. Callers that hold
+    # the configurations they registered pass them in; the availability
+    # probe rebuilds the same set from settings.
+    if governed is None:
+        governed_configurations, _ = build_upstream_configurations(settings)
+    else:
+        governed_configurations = list(governed)
+    if primary not in governed_configurations:
+        governed_configurations.insert(0, primary)
+    for configuration in governed_configurations:
+        if (
+            echo.origin == configuration.origin
+            or echo.bearer_token == configuration.bearer_token
+        ):
+            raise _DemoEchoConfigurationError(
+                DemoEchoFailureReason.INVALID_DEDICATED_BINDING
+            )
     if not _fits_demo_budget(settings, echo.credits_per_call):
         raise _DemoEchoConfigurationError(DemoEchoFailureReason.BUDGET_EXCEEDED)
-    return replace(echo, dedicated_demo_echo=True)
+    # Peer screening is symmetric: the demo adapter screens governed
+    # tokens out of its payloads, just as governed adapters screen the
+    # demo token out of theirs (see _attach_demo_peer_token).
+    peer_tokens: list[SecretStr] = []
+    seen_token_values: set[str] = set()
+    for configuration in governed_configurations:
+        value = configuration.bearer_token.get_secret_value()
+        if value not in seen_token_values:
+            seen_token_values.add(value)
+            peer_tokens.append(configuration.bearer_token)
+    return replace(
+        echo, dedicated_demo_echo=True, peer_bearer_tokens=tuple(peer_tokens)
+    )
+
+
+def _attach_demo_peer_token(
+    configurations: list[UpstreamMcpConfiguration], settings: Settings
+) -> list[UpstreamMcpConfiguration]:
+    """Add the demo echo token to each governed configuration's peer list.
+
+    Peer-token screening then rejects a governed result that echoes the
+    demo credential, matching the screening governed upstreams already
+    apply to each other's tokens.
+    """
+    token = settings.MCP_DEMO_ECHO_BEARER_TOKEN
+    value = token.get_secret_value()
+    if not value:
+        return configurations
+    updated: list[UpstreamMcpConfiguration] = []
+    for configuration in configurations:
+        peer_values = {
+            peer.get_secret_value() for peer in configuration.peer_bearer_tokens
+        }
+        if (
+            value == configuration.bearer_token.get_secret_value()
+            or value in peer_values
+        ):
+            updated.append(configuration)
+        else:
+            updated.append(
+                replace(
+                    configuration,
+                    peer_bearer_tokens=(*configuration.peer_bearer_tokens, token),
+                )
+            )
+    return updated
 
 
 async def is_demo_echo_available(*, settings: Settings) -> bool:
@@ -1631,6 +1694,90 @@ async def is_demo_echo_available(*, settings: Settings) -> bool:
 _UPSTREAM_NAME = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 
 
+class _UpstreamEntryError(ValueError):
+    """One raw ``MCP_UPSTREAMS`` entry failed schema validation.
+
+    The detail names the failing fields and error kinds only; it never
+    carries the entry's values, which may include a bearer token.
+    """
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(detail)
+        self.detail = detail
+
+
+def _validate_upstream_entry(raw: Any) -> McpUpstreamSettings:
+    """Validate one raw ``MCP_UPSTREAMS`` entry against the entry schema.
+
+    ``Settings`` stores entries raw so that one malformed entry cannot
+    abort settings construction; this is where each entry is checked, so
+    the failure can be scoped to that entry alone.
+    """
+    if isinstance(raw, McpUpstreamSettings):
+        return raw
+    if not isinstance(raw, Mapping):
+        raise _UpstreamEntryError(
+            "invalid MCP_UPSTREAMS entry: entry must be a JSON object"
+        )
+    try:
+        return McpUpstreamSettings.model_validate(dict(raw))
+    except ValidationError as exc:
+        parts = []
+        for error in exc.errors(include_input=False):
+            location = ".".join(str(part) for part in error["loc"]) or "entry"
+            parts.append(f"{location}: {error['msg']}")
+        raise _UpstreamEntryError(
+            "invalid MCP_UPSTREAMS entry: " + "; ".join(parts)
+        ) from None
+
+
+def _raw_entry_name(raw: Any, index: int) -> str:
+    """Best-effort label for a raw entry that failed schema validation.
+
+    Only a name that itself satisfies the upstream name rules is used;
+    anything else is reported by position so an arbitrary configured
+    string is never echoed into logs or failure records.
+    """
+    if isinstance(raw, Mapping):
+        name = raw.get("name")
+        if isinstance(name, str) and _UPSTREAM_NAME.fullmatch(name):
+            return name
+    return f"entry {index + 1}"
+
+
+def _configured_bearer_tokens(settings: Settings) -> list[str]:
+    """Every configured upstream bearer token value, for secret scrubbing."""
+    tokens: list[str] = []
+    for secret in (
+        settings.MCP_UPSTREAM_BEARER_TOKEN,
+        settings.MCP_DEMO_ECHO_BEARER_TOKEN,
+    ):
+        value = secret.get_secret_value()
+        if value:
+            tokens.append(value)
+    for raw in settings.MCP_UPSTREAMS:
+        value = ""
+        if isinstance(raw, McpUpstreamSettings):
+            value = raw.bearer_token.get_secret_value()
+        elif isinstance(raw, Mapping):
+            candidate = raw.get("bearer_token")
+            if isinstance(candidate, SecretStr):
+                value = candidate.get_secret_value()
+            elif isinstance(candidate, str):
+                value = candidate
+        if value:
+            tokens.append(value)
+    return tokens
+
+
+def _scrub_bearer_tokens(value: str, tokens: list[str]) -> str:
+    """Remove any configured bearer token value from an operator string."""
+    for token in tokens:
+        if token in value:
+            value = value.replace(token, "***")
+    return value
+
+
 @dataclass(frozen=True)
 class ConfiguredUpstream:
     """Operator-facing identity of one configured upstream, without secrets."""
@@ -1643,26 +1790,44 @@ class ConfiguredUpstream:
 def configured_upstreams(settings: Settings) -> list[ConfiguredUpstream]:
     """List every configured upstream's identity, legacy slot first.
 
-    Reads settings only; no validation, network, or registry access, so
-    health reporting can use it even if a configuration would not validate.
+    Reads settings only; no network or registry access, so health
+    reporting can use it even if a configuration would not validate.
+    These descriptors are served on the unauthenticated health endpoint,
+    so two safeguards apply: a schema-invalid entry degrades to a generic
+    descriptor carrying none of its raw fields, and every descriptor
+    field is scrubbed of any configured bearer token value (an operator
+    who pasted a token into a name or public tool ID must not publish it
+    anonymously).
     """
+    tokens = _configured_bearer_tokens(settings)
     upstreams: list[ConfiguredUpstream] = []
     if settings.MCP_UPSTREAM_ENABLED:
         upstreams.append(
             ConfiguredUpstream(
                 name="",
-                public_tool_id=settings.MCP_UPSTREAM_PUBLIC_TOOL_ID,
+                public_tool_id=_scrub_bearer_tokens(
+                    settings.MCP_UPSTREAM_PUBLIC_TOOL_ID, tokens
+                ),
                 multi_tool_enabled=settings.MCP_UPSTREAM_MULTI_TOOL_ENABLED,
             )
         )
-    upstreams.extend(
-        ConfiguredUpstream(
-            name=spec.name,
-            public_tool_id=spec.public_tool_id,
-            multi_tool_enabled=spec.multi_tool_enabled,
+    for raw in settings.MCP_UPSTREAMS:
+        try:
+            spec = _validate_upstream_entry(raw)
+        except _UpstreamEntryError:
+            upstreams.append(
+                ConfiguredUpstream(
+                    name="invalid", public_tool_id="", multi_tool_enabled=False
+                )
+            )
+            continue
+        upstreams.append(
+            ConfiguredUpstream(
+                name=_scrub_bearer_tokens(spec.name, tokens),
+                public_tool_id=_scrub_bearer_tokens(spec.public_tool_id, tokens),
+                multi_tool_enabled=spec.multi_tool_enabled,
+            )
         )
-        for spec in settings.MCP_UPSTREAMS
-    )
     return upstreams
 
 
@@ -1703,7 +1868,16 @@ def build_upstream_configurations(
         )
         origin_owners[configurations[0].origin] = "the legacy MCP_UPSTREAM_* slot"
     seen_names: set[str] = set()
-    for spec in settings.MCP_UPSTREAMS:
+    for index, raw in enumerate(settings.MCP_UPSTREAMS):
+        try:
+            spec = _validate_upstream_entry(raw)
+        except _UpstreamEntryError as exc:
+            failures.append(
+                UpstreamConfigurationFailure(
+                    name=_raw_entry_name(raw, index), detail=exc.detail
+                )
+            )
+            continue
         try:
             if not _UPSTREAM_NAME.fullmatch(spec.name):
                 raise UpstreamMcpConfigurationError(
@@ -1723,6 +1897,22 @@ def build_upstream_configurations(
                     f"upstream '{spec.name}' public_tool_id "
                     f"{configuration.public_tool_id} is already used by {owner}"
                 )
+            # Namespace separation is stronger than exact equality: an ID
+            # inside an accepted owner's "prefix." namespace (or one that
+            # is itself the prefix of an accepted owner's ID) would be
+            # swept up by that owner's prefix consumers (health lookups,
+            # scoped deregistration) even though it is not equal to any
+            # registered ID, so reject dot-prefix relations in either
+            # direction.
+            for owner_id, owner in public_id_owners.items():
+                if configuration.public_tool_id.startswith(
+                    owner_id + "."
+                ) or owner_id.startswith(configuration.public_tool_id + "."):
+                    raise UpstreamMcpConfigurationError(
+                        f"upstream '{spec.name}' public_tool_id "
+                        f"{configuration.public_tool_id} conflicts with the "
+                        f"public_tool_id namespace of {owner}"
+                    )
             origin_owner = origin_owners.get(configuration.origin)
             if origin_owner is not None:
                 raise UpstreamMcpConfigurationError(
@@ -1848,6 +2038,7 @@ async def _register_demo_echo(
     registry: ServiceRegistry,
     echo_http_client: httpx.AsyncClient | None,
     resolver: Resolver | None,
+    governed_configurations: Sequence[UpstreamMcpConfiguration] | None = None,
 ) -> None:
     """Register the optional demo echo tool bound to the primary upstream.
 
@@ -1859,7 +2050,7 @@ async def _register_demo_echo(
         if registry.get_local(DEMO_TOOL) is not None:
             raise _DemoEchoConfigurationError(DemoEchoFailureReason.TOOL_ID_CONFLICT)
         echo = UpstreamMcpAdapter(
-            _demo_echo_configuration(active_settings, primary),
+            _demo_echo_configuration(active_settings, primary, governed_configurations),
             http_client=echo_http_client,
             resolver=resolver,
         )
@@ -1912,6 +2103,8 @@ async def register_configured_upstream_mcp(
         return None
 
     configuration = UpstreamMcpConfiguration.from_settings(active_settings)
+    if active_settings.MCP_DEMO_ECHO_ENABLED:
+        configuration = _attach_demo_peer_token([configuration], active_settings)[0]
     registered = await _discover_and_register_upstream(
         configuration,
         registry=active_registry,
@@ -1927,6 +2120,7 @@ async def register_configured_upstream_mcp(
             registry=active_registry,
             echo_http_client=echo_http_client,
             resolver=resolver,
+            governed_configurations=[configuration],
         )
     return registered if configuration.multi_tool_enabled else registered[0]
 
@@ -1979,7 +2173,11 @@ async def _unregister_upstream_services(
         if service.get("execution_backend") != "upstream_mcp":
             continue
         service_id = str(service.get("service_id", ""))
-        if service_id == DEMO_TOOL:
+        if service_id == DEMO_TOOL and _is_dedicated_demo_service(registry, service_id):
+            # The demo echo record is managed by the demo path. Only the
+            # dedicated demo adapter's record is excluded: an ordinary
+            # operator upstream registered at the same public tool ID is
+            # this registrar's business and must stay replaceable.
             continue
         if configuration.multi_tool_enabled:
             in_namespace = service_id.startswith(configuration.public_tool_id + ".")
@@ -1994,13 +2192,34 @@ async def _unregister_upstream_services(
     return removed
 
 
+def _is_dedicated_demo_service(registry: ServiceRegistry, service_id: str) -> bool:
+    """Whether the record's executor is the dedicated demo echo adapter.
+
+    Ownership is read from the executor, never from the service ID alone:
+    ``partner.echo`` is also a supported ordinary upstream public tool ID,
+    and an ordinary operator upstream registered there is not the demo
+    echo and must never be removed or skipped over as if it were.
+    """
+    executor = registry.get_executor(service_id)
+    return (
+        isinstance(executor, UpstreamMcpAdapter)
+        and executor.configuration.dedicated_demo_echo
+    )
+
+
 def _unregister_demo_echo_service(registry: ServiceRegistry) -> None:
-    """Remove a prior demo echo registration so it can be re-registered."""
+    """Remove a prior demo echo registration so it can be re-registered.
+
+    Only the dedicated demo adapter's own record is removed; an ordinary
+    operator upstream at the same public tool ID is preserved (the demo
+    registration then reports its tool ID conflict, exactly as the
+    singular registrar does).
+    """
     record = registry.get_local(DEMO_TOOL)
     if (
         record is not None
         and record.get("execution_backend") == "upstream_mcp"
-        and record.get("upstream_tool_name") in (DEMO_TOOL, "echo")
+        and _is_dedicated_demo_service(registry, DEMO_TOOL)
     ):
         registry.unregister_local(DEMO_TOOL)
 
@@ -2056,6 +2275,8 @@ async def register_configured_upstream_mcps(
     active_settings = settings or get_settings()
     active_registry = registry or get_service_registry()
     configurations, failures = build_upstream_configurations(active_settings)
+    if active_settings.MCP_DEMO_ECHO_ENABLED and configurations:
+        configurations = _attach_demo_peer_token(configurations, active_settings)
     for failure in failures:
         logger.warning(
             "optional upstream registration unavailable: upstream '%s': %s",
@@ -2117,6 +2338,7 @@ async def register_configured_upstream_mcps(
                 registry=active_registry,
                 echo_http_client=echo_http_client,
                 resolver=resolver,
+                governed_configurations=configurations,
             )
         else:
             logger.warning(

@@ -1429,7 +1429,18 @@ def demo_echo_registration_issue(
         and not is_production_like_environment(settings.ENVIRONMENT)
     )
     if record.get("execution_backend") == "local":
-        if not allow_local:
+        # The ENABLE_PARTNER_ECHO_TOOL opt-in is a deliberate, harmless
+        # in-process registration, so it stays usable for the demo in
+        # production-like (staging) environments where arbitrary local
+        # executors are refused. Price/executor checks below still apply.
+        allow_opt_in_partner_echo = False
+        if not settings.MCP_DEMO_ECHO_ENABLED and (settings.ENABLE_PARTNER_ECHO_TOOL):
+            from .partner_echo_tool import is_partner_echo_local_registration
+
+            allow_opt_in_partner_echo = is_partner_echo_local_registration(
+                record, active.get_local_func(DEMO_TOOL)
+            )
+        if not allow_local and not allow_opt_in_partner_echo:
             return DemoEchoFailureReason.LOCAL_EXECUTOR_NOT_ALLOWED
         if not callable(active.get_local_func(DEMO_TOOL)):
             return DemoEchoFailureReason.EXECUTOR_MISSING

@@ -68,3 +68,45 @@ async def test_shutdown_closes_resources_without_a_fixed_drain_sleep(monkeypatch
     assert not any(
         isinstance(item, tuple) and item[0] == "sleep" for item in after_close
     )
+
+
+@pytest.mark.anyio
+async def test_startup_warns_about_unmatched_key_required_tools(monkeypatch):
+    import app.main as main_module
+
+    warnings: list[tuple[str, dict[str, object]]] = []
+
+    class _Logger:
+        def __getattr__(self, _name):
+            return lambda *args, **kwargs: None
+
+        def warning(self, event, *args, **kwargs):
+            warnings.append((event, kwargs))
+
+    async def noop(*args, **kwargs):
+        return None
+
+    class _State:
+        async def health_report(self) -> dict[str, object]:
+            return {"backend": "memory", "enabled": False}
+
+    monkeypatch.setattr(main_module, "logger", _Logger())
+    for name in ("init_db", "close_db", "close_durable_state"):
+        monkeypatch.setattr(main_module, name, noop)
+    monkeypatch.setattr(main_module, "get_durable_state", lambda: _State())
+    monkeypatch.setattr(
+        "app.services.upstream_mcp.register_configured_upstream_mcp", noop
+    )
+    monkeypatch.setattr(
+        main_module.get_settings(),
+        "MCP_IDEMPOTENCY_KEY_REQUIRED_TOOLS",
+        "partner.typo",
+    )
+
+    async with main_module.lifespan(main_module.app):
+        pass
+
+    assert (
+        "mcp_idempotency_key_required_tools_unmatched",
+        {"tool_names": ["partner.typo"]},
+    ) in warnings

@@ -96,6 +96,7 @@ async def create_tool_permit(
     max_credits: float | None = None,
     idem_key: str = "permit-create-1",
     requires_human_approval: bool = False,
+    allow_identical_repeats: bool = False,
 ) -> dict[str, Any]:
     """Issue a tool permit; default max_credits is the live wallet balance."""
     if max_credits is None:
@@ -118,6 +119,7 @@ async def create_tool_permit(
             "scopes": [f"tool:{tool_name}:invoke", "billing:charge"],
             "max_credits": max_credits,
             "requires_human_approval": requires_human_approval,
+            "allow_identical_repeats": allow_identical_repeats,
             "expires_at": (
                 datetime.now(timezone.utc) + timedelta(minutes=30)
             ).isoformat(),

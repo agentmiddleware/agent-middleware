@@ -319,12 +319,14 @@ result. If the state is unclear, keep the case open for operator review.
 Before authorizing a replacement, rule out delayed execution and confirm
 from fresh provider evidence that the original had no effect. A missing
 record alone cannot establish either condition. A fresh key starts a new
-request. The default `auto` mode blocks identical writes and unknown tool
-calls on the same permit within the repeat window, subject to overrides.
-A replacement permit falls outside this check. Neither explicit `log` mode
-nor `protect_pending` blocks a new key solely because a tool returned an
-error. See the
-[duplicate guard limits](POLICY_ENFORCEMENT.md#cross-key-duplicate-detection-remote-tools-only).
+request. For upstream writes and tools with unknown effects, the default
+`auto` mode blocks identical calls on the same permit within the repeat
+window, subject to overrides. For local tools, two calls with different
+keys can both run if the second reserves the permit before AMW links the
+first debit to its request. A replacement permit falls outside this check.
+Neither explicit `log` mode nor `protect_pending` blocks a new key solely
+because a tool returned an error. See the
+[duplicate guard limits](POLICY_ENFORCEMENT.md#cross-key-duplicate-detection-remote-and-local-tools).
 
 | Reason code | Meaning | Remediation |
 |-------------|---------|-------------|

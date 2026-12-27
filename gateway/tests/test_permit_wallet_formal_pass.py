@@ -6,11 +6,9 @@ machines. The BFS model below is a bounded, executable abstraction of the
 semantics on ``main`` as of this PR's base; it is not a proof of the full
 SQLAlchemy/SQLite/Postgres stack.
 
-Disjoint-file scope: this module and ``gateway/docs/permit-wallet-formal-model.md``
-only. It does not edit ``permits.py``, ``mcp.py``, or other files owned by
-open PR #635 (SEL-1000). Counter-examples that require those edits are kept as
-``xfail(strict=True)`` repros so CI stays green while preserving the failing
-schedule.
+The model found one counter-example: the same request under a new idempotency
+key was debited twice on local tools. PR #635 (SEL-1000) fixed it. The schedule
+stays here as a regression test.
 """
 
 from __future__ import annotations
@@ -28,6 +26,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 from sqlalchemy.sql.elements import ColumnElement
 
+from app.core.config import DuplicateGuardMode, get_settings
 from app.db.database import get_session_factory
 from app.db.models import LedgerEntryModel, PermitModel, WalletModel
 from app.main import app
@@ -63,7 +62,7 @@ class ModelState:
     # op_key (idem record id stand-in) -> debit amount still on the ledger
     debits: frozenset[tuple[str, int]]
     # Logical request hash -> first completing idem key (models receipt-backed
-    # cross-key identity). Empty under main's local-path semantics until #635.
+    # cross-key identity). Empty when the cross-key guard is off.
     cross_key_seen: frozenset[tuple[str, str]]
 
 
@@ -290,7 +289,7 @@ def inv_daily_spent_le_limit(state: ModelState) -> bool:
 def inv_cross_key_at_most_one_debit_per_hash(state: ModelState) -> bool:
     """Product claim: one logical request → at most one debit, even across keys.
 
-    Main's local path does not enforce this today (#635). The model with
+    Local tools enforce this since #635. The model with
     ``cross_key_guard=False`` is expected to violate it.
     """
     # Count completed ops per request hash.
@@ -821,26 +820,18 @@ async def test_same_idempotency_key_replay_does_not_double_debit(
 
 
 @pytest.mark.anyio
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "cross-key duplicate debit on local-backend tools; fix lives in "
-        "authorize_and_reserve / mcp router (PR #635 / SEL-1000). Sequenced "
-        "after #635 — do not edit those files in SEL-1015."
-    ),
-)
 async def test_distinct_idempotency_keys_same_payload_must_not_double_debit(
     client, clean_database, monkeypatch
 ):
-    """Failing repro of the formal counter-example on the real local path.
+    """The formal counter-example, on the real local path.
 
     Two sequential governed invokes, identical tool/args/wallet/permit, distinct
-    idempotency keys. On main today both dispatch and debit. After #635 the
-    second must be a zero-debit ``duplicate_request_new_key`` denial.
+    idempotency keys. Before #635 both dispatched and debited. The second is now
+    a zero-debit ``duplicate_request_new_key`` denial.
     """
-    # Pin the duplicate guard off only if an env flag exists; on main without
-    # #635 the local path has no guard regardless of upstream mode.
-    monkeypatch.setenv("AMW_DUPLICATE_GUARD_MODE", "enforce")
+    monkeypatch.setattr(
+        get_settings(), "MCP_UPSTREAM_DUPLICATE_GUARD", DuplicateGuardMode.ENFORCE
+    )
 
     provisioned = await provision_agent_wallet(client)
     wallet_id = provisioned["agent_wallet_id"]
@@ -892,12 +883,9 @@ async def test_distinct_idempotency_keys_same_payload_must_not_double_debit(
     assert first.status_code == 200, first.text
     assert second.status_code == 200, second.text
 
-    # Desired post-#635: exactly one debit. Today on main this asserts False,
-    # which is what xfail(strict=True) records.
-    assert await _debit_total(wallet_id) == Decimal("1"), (
-        f"cross-key local path debited {await _debit_total(wallet_id)}; "
-        "expected 1 after #635"
-    )
+    assert "error" not in first.json(), first.text
+    assert second.json()["error"]["message"] == "duplicate_request_new_key"
+    assert await _debit_total(wallet_id) == Decimal("1")
 
 
 @pytest.mark.anyio

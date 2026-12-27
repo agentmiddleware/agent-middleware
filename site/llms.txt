@@ -40,6 +40,9 @@ Not a fit: governance across every tool and framework at once; tool calls that a
 - [Calls and request keys](https://www.agentmiddleware.dev/docs/calls-and-request-keys/): how retries and keys work
 - [Idempotent agent tool calls](https://www.agentmiddleware.dev/guides/idempotent-agent-tool-calls/): how to stop retries from running twice
 - [Prevent a double refund after timeout](https://www.agentmiddleware.dev/guides/agent-refunded-twice-after-timeout/): refund retry safety
+- [Spending cap and expiry for one tool](https://www.agentmiddleware.dev/guides/ai-agent-spending-cap-and-expiry/)
+- [Prove an AI agent refund ran (offline receipt verification)](https://www.agentmiddleware.dev/guides/prove-ai-agent-refund-ran/)
+- [AI agent tool call timeout and retry rules](https://www.agentmiddleware.dev/guides/ai-agent-tool-call-timeout-retry/)
 - [Put a refund tool behind AMW](https://www.agentmiddleware.dev/docs/put-a-refund-tool-behind-amw/): configuring one refund MCP tool
 - [Compare](https://www.agentmiddleware.dev/compare/): AMW against policy gateways, audit layers and reliability libraries
 - [MCP gateways and retry safety](https://www.agentmiddleware.dev/compare/mcp-gateways-retry-safety/): Portkey, LiteLLM, Temporal, Restate, protect-mcp

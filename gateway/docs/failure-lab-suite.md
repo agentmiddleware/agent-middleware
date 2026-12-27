@@ -1,12 +1,13 @@
 # What happens when an agent's tool executes but its response disappears?
 
 Run this failure against your own agent. The harness, the failure injection,
-and the measurements are all in this repository.
+and the measurements are all in this repository. From the repository root,
+choose one of these commands.
 
 ```bash
-make failure-lab-suite      # the fast tier
-make failure-lab-all        # every scenario, including the crash and concurrency tests
-make failure-lab-recovery   # offline provider and signed operation regressions
+make -C gateway failure-lab-suite      # the fast tier
+make -C gateway failure-lab-all        # every scenario, including crash and concurrency tests
+make -C gateway failure-lab-recovery   # offline provider and signed operation regressions
 ```
 
 The [recovery tests](provider-recovery.md) run separately from the numbered
@@ -546,6 +547,8 @@ not own.
 ---
 
 ## 8. Running it yourself
+
+Run the following commands from the `gateway/` directory.
 
 ```bash
 make failure-lab-list                        # the suite, with claims and expectations

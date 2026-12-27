@@ -1,0 +1,16 @@
+{
+  "agent": "codex",
+  "correction": "Run the Makefile targets from the repository root with make -C gateway.",
+  "date": "2026-12-27",
+  "id": "manual-2026-12-27-953431c0",
+  "path": "gateway/docs/failure-lab-suite.md",
+  "pattern": null,
+  "pr": 579,
+  "repo": "agentmiddleware/agent-middleware",
+  "resolved": false,
+  "reviewer": "coderabbitai[bot]",
+  "severity": "blocking",
+  "source": "manual",
+  "url": "https://github.com/agentmiddleware/agent-middleware/pull/579",
+  "wrong": "The opening example assumed the gateway directory."
+}

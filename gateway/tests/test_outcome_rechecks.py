@@ -454,6 +454,47 @@ async def test_retiring_a_tool_does_not_authorize_probes_or_flag_clean_leases(
     assert len(reads) > count
 
 
+@pytest.mark.parametrize("mapping", ["unchanged", "removed", "replaced"])
+async def test_rollback_drains_only_matching_rechecks_without_reading_again(
+    clean_database, case, monkeypatch, mapping
+):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "OUTCOME_RECHECK_SUCCESSES", True)
+    reads = _install_stripe_observer(case, [_refund(case)])
+    assert await outcomes.reconcile_outcomes() == 1
+    receipt = case["row"].receipt
+    first = await outcomes.get_outcome(receipt.receipt_id)
+    assert first.outcome == "confirmed_success"
+    queued = await _attempt(case)
+    assert queued.reconcile_status == "rechecking"
+    count = len(reads)
+    monkeypatch.setattr(settings, "OUTCOME_RECHECK_SUCCESSES", False)
+    assert await outcomes.reconcile_outcomes() == 0
+    _advance(monkeypatch, queued.reconcile_next_probe_at)
+    if mapping != "unchanged":
+        tools = (
+            {}
+            if mapping == "removed"
+            else {receipt.tool: outcomes.adapters.CALENDAR_CONTRACT}
+        )
+        with monkeypatch.context() as patch:
+            patch.setattr(settings, "OUTCOME_TOOLS", tools)
+            assert await outcomes.reconcile_outcomes() == 0
+            assert (await _attempt(case)).reconcile_status == "rechecking"
+            assert (await pilot_status())["outcomes"]["open"] == 1
+    # The original mapping is present for the drain, even after early retirement.
+    assert await outcomes.reconcile_outcomes() == 1
+    drained = await _attempt(case)
+    assert drained.reconcile_status == "confirmed_success"
+    assert drained.reconcile_lease_owner is None
+    assert drained.reconcile_next_probe_at is None
+    assert (await pilot_status())["outcomes"]["open"] == 0
+    monkeypatch.setattr(settings, "OUTCOME_TOOLS", {})
+    assert await outcomes.reconcile_outcomes() == 0
+    assert await outcomes.get_outcome(receipt.receipt_id) == first
+    assert len(reads) == count
+
+
 async def test_cutoff_fallback_cannot_close_a_successor_lease(
     clean_database, case, monkeypatch
 ):

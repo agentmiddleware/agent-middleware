@@ -284,6 +284,9 @@ gateway retry behavior and error shapes.
 
 ### Recover the same request key after a restart
 
+The `request_key.for_operation()` helper is new in 0.6.1. Use this checkout
+until that version is released.
+
 For a new operation, use the principal and provider target from trusted
 configuration and allocate one durable `business_operation_id` per action.
 Keep those three values in your workflow record before sending. A restarted

@@ -160,15 +160,40 @@ can send an expired, interrupted follow-up to review. It cannot start a
 provider read for a retired mapping. Other probes for that mapping stay
 paused until it is restored.
 
-When retiring the last Stripe mapping, unset `OUTCOME_STRIPE_TEST_KEY`
-and `OUTCOME_STRIPE_TEST_WALLET_ID` before restarting. A configured Stripe
-observer with no matching tool prevents worker startup. Keep
-`OUTCOMES_ENABLED=true` until abandoned follow-ups have reached review.
+### Drain follow-ups before retiring a mapping or rolling back
 
-Turning the switch off closes cleanly scheduled follow-ups on their next sweep
-without another provider read. Drain follow-ups this way before reverting
-to workers that do not recognize `rechecking`. A cutoff limits the cost
-of polling. It cannot establish historical uniqueness or catch effects
+1. Keep the current worker version, `OUTCOMES_ENABLED=true` and the original
+   tool-to-contract mappings. Set `OUTCOME_RECHECK_SUCCESSES=false` on every
+   worker. Wait for all workers using the old setting to stop.
+2. Let each clean follow-up reach its next due sweep. The worker closes it
+   without another provider read. An interrupted follow-up goes to review
+   after lease expiry. First observations can still call the provider.
+3. Check each pilot database with read-only access. Wait for zero before
+   removing or changing mappings, stopping the worker or reverting to a
+   version that cannot process `rechecking`. The aggregate open count also
+   includes first observations, so use the specific count below.
+
+   ```sql
+   SELECT count(*) AS remaining_rechecks
+   FROM mcp_dispatch_attempts
+   WHERE reconcile_status = 'rechecking';
+   ```
+
+If a mapping is already gone or changed, disabling rechecks alone leaves
+clean follow-ups paused. Restore the original mapping with rechecks off
+and repeat the drain. If restoration is unsafe, keep the compatible worker
+version and refer the remaining rows for operator review. Restoring the
+mapping cannot recover missed observation time.
+
+If you retire the last Stripe mapping after the drain, unset
+`OUTCOME_STRIPE_TEST_KEY` and `OUTCOME_STRIPE_TEST_WALLET_ID` before
+restarting. A configured Stripe observer with no matching tool prevents
+worker startup.
+
+### Observation limits
+
+A cutoff limits the cost of polling. It cannot establish historical
+uniqueness or catch effects
 that become visible after the last read. See the
 [provider contract checklist](provider-recovery.md) and
 [aggregate report](outcome-metrics.md).

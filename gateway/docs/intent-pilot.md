@@ -74,7 +74,8 @@ another dispatch. Changing the operation ID names a new operation. Use the
 same identity across retries.
 
 The Python SDK's `request_key.for_operation` derives a stable caller key
-from those three logical identity fields. Persist the identity before
+from those three logical identity fields. Use the SDK from this checkout
+until 0.6.1 is released. Persist the identity before
 dispatch. Retain the original key for in-flight calls made with another
 derivation. A replacement grant cannot restore a consumed intent. A
 different wallet needs its own authority and cannot use the derived key

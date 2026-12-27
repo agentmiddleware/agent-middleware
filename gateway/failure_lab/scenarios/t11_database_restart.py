@@ -34,6 +34,7 @@ CASES: tuple[tuple[str, str | None], ...] = (
     ("outage_before_request", None),
     ("outage_after_prepare", "after_prepare"),
     ("outage_after_claim", "after_claim"),
+    ("outage_after_send_started", "after_send_started"),
 )
 
 #: What the call has durably achieved when the outage starts.
@@ -45,7 +46,11 @@ CASE_MEANING: dict[str, str] = {
         "budget reserved and attempt row prepared; no debit, no dispatch claim"
     ),
     "outage_after_claim": (
-        "one-shot dispatch claim committed; the send and the terminal write "
+        "one-shot dispatch claim committed; the send-started marker cannot "
+        "be written with no database"
+    ),
+    "outage_after_send_started": (
+        "send-started marker committed; the send and the terminal write "
         "both happen with no database"
     ),
 }
@@ -392,11 +397,23 @@ def _evaluate(case: dict[str, Any]) -> tuple[str, list[str], dict[str, int]]:
             "fault layer while the call was held before the one-shot claim, "
             "so the gateway sent without a committed claim"
         )
-    #: ``after_claim`` pauses after the claim, so the send is supposed to
-    #: happen and the TERMINAL WRITE is what the outage breaks. If nothing
-    #: crossed the fault layer the sub-case never exercised that, and its
-    #: zeros are vacuous rather than reassuring.
-    if case["boundary"] == "after_claim" and case["dispatches_during_outage"] < 1:
+    #: Before the durable send-started marker, an unavailable database must
+    #: prevent the upstream send, including on a retry with the same key.
+    if case["boundary"] == "after_claim" and (
+        case["dispatches_total"] != 0 or case["executions_total"] != 0
+    ):
+        problems.append(
+            "the call reached the downstream even though the database was "
+            "gone before the send-started marker was committed"
+        )
+    #: ``after_send_started`` pauses after the last pre-send write, so the send
+    #: is supposed to happen and the TERMINAL WRITE is what the outage breaks.
+    #: If nothing crossed the fault layer the sub-case never exercised that,
+    #: and its zeros are vacuous rather than reassuring.
+    if (
+        case["boundary"] == "after_send_started"
+        and case["dispatches_during_outage"] < 1
+    ):
         problems.append(
             "nothing crossed the fault layer while the database was gone, so "
             "this sub-case did not exercise the failed terminal write it "
@@ -474,7 +491,10 @@ class DatabaseRestart(Scenario):
                                enter the outage while paused, release inside
                                it, exit the outage, then reconcile and retry.
     ``outage_after_claim``     the same, held after the dispatch claim, so the
-                               terminal write is what the outage breaks.
+                               send-started marker cannot be written and the
+                               gateway must not send.
+    ``outage_after_send_started`` the same, held after the send-started marker,
+                               so the terminal write is what the outage breaks.
 
     After each sub-case, exit the outage, run ``gateway.backdate_attempts``
     and ``gateway.reconcile(idle_seconds=0)``, then retry the same key.

@@ -38,7 +38,7 @@ scenarios under test, not failures of the run.
 
 > A second, larger harness now lives alongside this one:
 > [`failure-lab-suite.md`](failure-lab-suite.md) documents the
-> `failure_lab/` package, which runs sixteen scenarios and produces a
+> `failure_lab/` package, which runs eighteen scenarios and produces a
 > signed evidence bundle. It covers this document's scenario too, and
 > reaches the same conclusion on it. This document describes the single
 > focused run that `make failure-lab` still executes.

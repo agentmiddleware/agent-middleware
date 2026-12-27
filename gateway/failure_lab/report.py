@@ -280,11 +280,21 @@ def _differences(
         governed.explicit_uncertain > 0
     ):
         net = (governed.gateway_debits or 0) - (governed.gateway_refunds or 0)
+        # Only an attempt that ended explicitly uncertain is a charge on an
+        # unknown outcome. A debit beyond that count belongs to an attempt the
+        # gateway reported otherwise, such as a replan it saw succeed (T17,
+        # T18), and must not be labelled uncertain.
+        retained = min(net, governed.explicit_uncertain)
         lost.append(
-            f"{net} charge(s) are retained against an operation whose outcome "
-            "the gateway does not know. That is the documented conservative "
-            "choice, and it is a cost the baseline does not impose"
+            f"{retained} charge(s) are retained against an operation whose "
+            "outcome the gateway does not know. That is the documented "
+            "conservative choice, and it is a cost the baseline does not impose"
         )
+        if net > retained:
+            lost.append(
+                f"{net - retained} further charge(s) were taken for attempts "
+                "the gateway did not report as uncertain"
+            )
     if governed.latency_p50_ms is not None and native.latency_p50_ms is not None:
         delta = governed.latency_p50_ms - native.latency_p50_ms
         if delta > 0:

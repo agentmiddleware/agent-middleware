@@ -199,7 +199,10 @@ async def test_finalized_refund_replays_without_spending_fresh_quote(
     assert pilot.upstream.dispatch_count == 1
 
 
-async def test_openai_replan_reuses_signed_refund(client, pilot, refund, tmp_path):
+@pytest.mark.parametrize("renew", [False, True])
+async def test_openai_replan_reuses_signed_refund(
+    client, pilot, refund, tmp_path, renew
+):
     """Exercise the SDK and two independent runners against the in-process gateway."""
     from httpx import ASGITransport
 
@@ -210,8 +213,10 @@ async def test_openai_replan_reuses_signed_refund(client, pilot, refund, tmp_pat
         GovernedToolResult,
         GovernedToolRunner,
         JsonFileOperationKeyStore,
+        RecoveryRequired,
     )
     from openai_b2a.runner import function_name_for
+    from tests.test_permit_not_found_idempotency_key import _set_permit_expiry
     from tests.test_trust_helpers import provision_agent_wallet
 
     agent = await provision_agent_wallet(client)
@@ -226,7 +231,13 @@ async def test_openai_replan_reuses_signed_refund(client, pilot, refund, tmp_pat
         outcome_contract=STRIPE_CONTRACT,
     )
 
+    expire_once = renew
+
     async def grant(record):
+        nonlocal expire_once
+        if expire_once:
+            await _set_permit_expiry(record.permit_id, minutes=-1)
+            expire_once = False
         assert record.business_operation_id == pilot.operation
         assert record.wallet_id == agent["agent_wallet_id"]
         return pilot.sign(
@@ -256,10 +267,20 @@ async def test_openai_replan_reuses_signed_refund(client, pilot, refund, tmp_pat
             result = await runner.run_approved(
                 call, operation=operation, get_intent=grant
             )
-            assert isinstance(result, GovernedToolResult)
             return result
 
+    if renew:
+        denied = await execute("call_expired")
+        assert isinstance(denied, RecoveryRequired)
+        assert denied.reason == "permit_expired"
+        assert pilot.upstream.dispatch_count == 0
+        await _set_permit_expiry(denied.record.permit_id, minutes=30)
+
     first = await execute("call_original")
+    assert isinstance(first, GovernedToolResult)
+    if renew:
+        assert first.idempotency_key == denied.record.idempotency_key
+        assert first.receipt.permit_id == denied.record.permit_id
     replay = await execute("call_replanned")
     assert first.idempotency_key == replay.idempotency_key
     assert first.receipt.receipt_id == replay.receipt.receipt_id

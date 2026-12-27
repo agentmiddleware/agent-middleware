@@ -57,6 +57,7 @@ from .client import B2AClient
 #: ``b2a_sdk`` enforces the same bound before sending. Checked here so a
 #: pathological tool-call id fails before any record is written.
 MAX_IDEMPOTENCY_KEY_LENGTH = 128
+_APPROVAL_PAUSES = ("human_approval_pending", "human_approval_unavailable")
 _OPERATION_KEY_PREFIX = "oai-"
 _PERMIT_KEY_PREFIX = "oai-permit-"
 _FUNCTION_NAME_INVALID = re.compile(r"[^a-zA-Z0-9_-]")
@@ -286,6 +287,7 @@ class ApprovedRecord:
     dispatch_started: bool
     receipt_id: str | None
     outcome: str | None
+    retry_reason: str | None = None
 
     def __post_init__(self) -> None:
         # Deserializing interrupted or malformed progress must never turn
@@ -298,11 +300,26 @@ class ApprovedRecord:
             or (self.dispatch_started and not self.permit_id)
             or (self.receipt_id is not None and not self.dispatch_started)
             or (self.receipt_id is None) != (self.outcome is None)
+            or (
+                self.retry_reason is not None
+                and (
+                    self.retry_reason not in (*_APPROVAL_PAUSES, "permit_expired")
+                    or self.receipt_id is not None
+                    or not self.dispatch_started
+                )
+            )
         ):
             raise ValueError("inconsistent approved operation progress")
 
     def initial(self) -> ApprovedRecord:
-        return replace(self, permit_id=None, dispatch_started=False, receipt_id=None, outcome=None)
+        return replace(
+            self,
+            permit_id=None,
+            dispatch_started=False,
+            receipt_id=None,
+            outcome=None,
+            retry_reason=None,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -592,6 +609,38 @@ def _approval_snapshot(
     )
 
 
+def _retryable_denial(error: APIError, record: ApprovedRecord) -> str | None:
+    """Recognize only correlated MCP responses that precede a possible send."""
+    envelope = error.payload
+    rpc_error = envelope.get("error")
+    if (
+        envelope.get("id") != record.idempotency_key
+        or not isinstance(rpc_error, dict)
+        or rpc_error.get("message") != error.detail
+    ):
+        return None
+    data = rpc_error.get("data", {})
+    if not isinstance(data, dict):
+        return None
+    receipt = data.get("receipt")
+    if rpc_error.get("code") == -32005 and error.detail in _APPROVAL_PAUSES and receipt is None:
+        return error.detail
+    # The SDK checked the receipt wallet, tool and permit. The gateway
+    # decides whether a stored denial can be released on same-key retry.
+    if (
+        rpc_error.get("code") == -32003
+        and isinstance(receipt, dict)
+        and receipt.get("outcome") == "denied"
+        and receipt.get("reason_code") == "permit_expired"
+        and not any(
+            receipt.get(k) for k in ("ledger_entry_id", "dispatch_attempt_id", "approval_id")
+        )
+        and Decimal(str(receipt["credits_charged"])).is_zero()
+    ):
+        return "permit_expired"
+    return None
+
+
 def _permit_from_payload(payload: Mapping[str, Any]) -> PermitRequest:
     values = dict(payload)
     values["max_credits"] = Decimal(values["max_credits"])
@@ -841,7 +890,11 @@ class GovernedToolRunner:
             return RecoveryRequired("invalid_snapshot")
         if record.initial() != expected:
             return RecoveryRequired("snapshot_conflict")
-        if record.dispatch_started and not (record.receipt_id and record.outcome == "success"):
+        if (
+            record.dispatch_started
+            and not record.retry_reason
+            and not (record.receipt_id and record.outcome == "success")
+        ):
             return RecoveryRequired("dispatch_unresolved", record)
 
         if record.permit_id is None:
@@ -873,10 +926,11 @@ class GovernedToolRunner:
         if not isinstance(grant, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,8192}", grant):
             return RecoveryRequired("grant_required", record)
 
-        if not record.dispatch_started:
+        if not record.dispatch_started or record.retry_reason:
+            # Consume any confirmed pause atomically before the next attempt.
             # A crash after this write could mean a send. Never infer failure
             # from a missing receipt, or let a second worker race the send.
-            started = replace(record, dispatch_started=True)
+            started = replace(record, dispatch_started=True, retry_reason=None)
             if not store.advance_approved(record, started):
                 return RecoveryRequired("concurrent_update", record)
             record = started
@@ -897,7 +951,14 @@ class GovernedToolRunner:
                 if store.advance_approved(record, uncertain):
                     record = uncertain
             return RecoveryRequired("dispatch_unresolved", record)
-        except (APIError, TransportError):
+        except APIError as exc:
+            reason = _retryable_denial(exc, record)
+            if reason is not None and record.receipt_id is None:
+                paused = replace(record, retry_reason=reason)
+                if store.advance_approved(record, paused):
+                    return RecoveryRequired(reason, paused)
+            return RecoveryRequired("dispatch_unresolved", record)
+        except TransportError:
             return RecoveryRequired("dispatch_unresolved", record)
 
         # The SDK checks the receipt wallet, permit and tool. A replay must

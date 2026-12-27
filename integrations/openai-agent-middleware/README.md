@@ -176,8 +176,14 @@ Equal partial refunds with distinct approval IDs get distinct keys.
 Handle `RecoveryRequired` outside the model loop. A changed wallet, target,
 tool, caller ID or payload blocks execution. After a lost permit response,
 retry only the saved request under its issuance key. Reconcile persistent
-issuance conflicts. If dispatch may have started without a confirmed success,
-the runner holds the operation even after restart. Use `store.get_approved(id)`
+issuance conflicts. For `human_approval_pending` or `human_approval_unavailable`,
+back off before retrying the same operation. After a `permit_expired` denial
+with no recorded effect, retry only once the original permit is active again.
+The gateway decides whether to release the denial. The runner never renews
+or replaces the permit. It clears the retry authorization before each attempt
+so a later timeout still blocks further sends, even after restart.
+
+Use `store.get_approved(id)`
 to recover the original keys, payload, permit and any receipt for read-only
 reconciliation. Never allocate a replacement ID or fall back to `run`.
 When disabling this path, retain existing records until reconciled.

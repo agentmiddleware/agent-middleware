@@ -408,6 +408,49 @@ async def test_equal_partial_refunds_get_distinct_issuance_and_invocation_keys(t
         assert len({r.headers["idempotency-key"] for r in requests}) == 2
 
 
+@pytest.mark.parametrize("reason", ["human_approval_pending", "human_approval_unavailable"])
+async def test_paused_approval_can_resume_but_a_later_timeout_stays_held(tmp_path, reason):
+    operation = _approval()
+    path = tmp_path / "operations.json"
+
+    class PausedPlane(FakeTrustPlane):
+        def __call__(self, request):
+            if request.url.path == "/mcp/messages" and not self.invoke_requests:
+                self.invoke_requests.append(request)
+                return httpx.Response(
+                    200,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": json.loads(request.content)["id"],
+                        "error": {"code": -32005, "message": reason},
+                    },
+                )
+            response = super().__call__(request)
+            if request.url.path == "/mcp/messages" and reason == "human_approval_unavailable":
+                raise httpx.ReadTimeout("lost acknowledgement", request=request)
+            return response
+
+    plane = PausedPlane()
+
+    async def attempt(call_id):
+        runner = _approved_runner(plane, JsonFileOperationKeyStore(path))
+        return await runner.run_approved(
+            _approved_call(operation, call_id), operation=operation, get_intent=_get_intent
+        )
+
+    paused = await attempt("call_original")
+    assert paused.reason == paused.record.retry_reason == reason
+    resumed = await attempt("call_resumed")
+    if reason == "human_approval_pending":
+        assert resumed.receipt.outcome == "success"
+    else:
+        assert resumed.reason == "dispatch_unresolved"
+        assert (await attempt("call_held")).reason == "dispatch_unresolved"
+    assert len(plane.permit_requests) == 1
+    original, retried = plane.invoke_requests
+    assert original.content == retried.content
+
+
 @pytest.mark.parametrize("stage", ["before_permit", "lost_permit", "lost_reply", "uncertain"])
 async def test_approved_restart_uses_saved_request_and_holds_ambiguous_dispatch(tmp_path, stage):
     path = tmp_path / "operations.json"

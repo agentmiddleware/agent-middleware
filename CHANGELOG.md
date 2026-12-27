@@ -4,6 +4,12 @@ This repository starts with a fresh history. Releases are listed here once tagge
 
 ## [Unreleased]
 
+- Gateway: `/health/dependencies` no longer reports the upstream MCP origin, the
+  upstream's own tool name, or call and dispatch counters. The upstream entry
+  keeps its status, public tool ID, mode, tool count, demo state, error and
+  latency. Dispatch backlog is available to bootstrap administrators at
+  `/v1/pilot/status` when a governance pilot feature is enabled, and in periodic
+  `mcp_dispatch_operator_alert` cleanup warnings.
 - Gateway: a gateway running on SQLite no longer hangs at shutdown when
   uvicorn's `--timeout-graceful-shutdown` cancels a request that is waiting
   for a database lock. It exits once SQLite stops waiting, within the 30 second

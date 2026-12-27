@@ -14,8 +14,7 @@ the lab runs each workload against:
     The agent calls the tool directly; the tool honors the business
     ``operation_id`` carried in the request body as a durable, never-expiring
     idempotency key and refuses a changed payload. This is the best-case
-    native baseline, stronger than what payment processors document (T19
-    measures a provider-shaped one). When it handles a scenario, the report
+    native baseline, stronger than what payment processors document. When it handles a scenario, the report
     says the gateway added nothing for that scenario.
 
 ``C_gateway_with_native_idempotency``
@@ -351,7 +350,7 @@ class GatewayAgent(Agent):
         self.permit_id = permit_id
         self.transport = transport
         #: Signs an ``X-AMW-Intent`` header for each call (the signed intent
-        #: pilot, T20). ``None`` sends no header, as every other scenario does.
+        #: pilot). Other scenarios send no such header.
         self.intent_signer = intent_signer
 
     def with_permit(self, permit_id: str | None) -> GatewayAgent:

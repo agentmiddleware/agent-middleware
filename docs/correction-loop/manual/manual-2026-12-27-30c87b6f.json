@@ -1,0 +1,16 @@
+{
+  "agent": "codex",
+  "correction": "Escalate persistent issuance in progress and reconcile the original record and permit before any replacement or invocation.",
+  "date": "2026-12-27",
+  "id": "manual-2026-12-27-30c87b6f",
+  "path": "gateway/docs/refund-operation-contract.md",
+  "pattern": "idempotency-or-replay",
+  "pr": 713,
+  "repo": "agentmiddleware/agent-middleware",
+  "resolved": false,
+  "reviewer": "coderabbitai",
+  "severity": "blocking",
+  "source": "manual",
+  "url": "https://github.com/agentmiddleware/agent-middleware/pull/713",
+  "wrong": "The permit retry row omitted a crash after permit commit but before replay completion."
+}

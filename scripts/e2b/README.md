@@ -97,8 +97,9 @@ Run `python3 -B -m unittest discover -s scripts/e2b` for the offline launcher te
 
 ## Failure lab runner
 
-Runs the twenty-three AMW Preview `failure_lab` scenarios (T01 through T23), each
-in its own [E2B](https://e2b.dev) cloud sandbox, in parallel.
+Runs each registered AMW Preview `failure_lab` scenario in its own
+[E2B](https://e2b.dev) cloud sandbox. The 26 scenarios are T01 through T26.
+Use `--list` for the IDs and tiers in your checkout.
 
 The scenarios live in this repository under `gateway/failure_lab/scenarios/`.
 They cover concurrent retries with the same request key, lost responses and
@@ -145,7 +146,7 @@ List mode needs no sandbox credentials. Payloads read regular files and director
 
 `VERDICT` shows whether the scenario's claim held. `MATCHED EXPECTATION`
 compares that observation with the documented behavior. `RUNNER` can show
-`PASS` when the verdict is `FAIL`. T04, T17 and T18 deliberately check claims
+`PASS` when the verdict is `FAIL`. T04, T17, T18 and T26 check claims
 that go beyond the gateway's guarantees, and T06 did until the duplicate guard
 became the default.
 
@@ -169,6 +170,12 @@ became the default.
   the direct baseline's: a downstream whose idempotency is scoped to the
   request key, as payment processors document it, executes the restart twice.
   The gateway refuses the replan. It normally shows `FAIL`, `yes`, `PASS`.
+- **T20 and T24 through T26, signed refund controls.** T20 preserves the
+  approved operation across a new permit. T24 also changes the tool's
+  `operation_id`. T25 checks that an independently approved equal installment
+  can execute. In T26 the issuer gives a replan a new `business_operation_id`.
+  The second effect falls outside the pilot's guarantee and the expected
+  output is `FAIL`, `yes`, `PASS`.
 
 An unexpected result, a missing report or a failed command fails the runner
 and makes it exit nonzero.
@@ -231,10 +238,8 @@ does not spend sandbox credits.
 E2B bills per second of running sandbox time. On the default base template
 (2 vCPU, 0.5 GiB RAM) that is about `$0.00003025` per second.
 
-A full run of twenty-three scenarios with a concurrency cap of 10 creates
-twenty-three sandboxes. Most of the bill is install and boot, not the scenario itself. A
-realistic full run is often on the order of `$0.10` to `$0.50` of usage,
-depending on how long `uv` install takes in each sandbox. The runner prints a
-usage estimate from summed sandbox durations after each E2B run.
+A full run creates one sandbox per scenario, with up to 10 running at a
+time by default. Installation and startup count toward usage. The runner
+prints a cost estimate from summed sandbox durations after each E2B run.
 
 Keep this workflow manual so E2B credits last.

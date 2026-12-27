@@ -1,0 +1,14 @@
+{
+  "generated_at": "2026-12-13T03:39:30Z",
+  "repo": "agentmiddleware/agent-middleware",
+  "counts": {
+    "amw-comment-justification": 273,
+    "amw-layer-boundary": 1,
+    "amw-no-em-dash": 442,
+    "amw-proof-section": 0
+  },
+  "notes": {
+    "amw-proof-section": "Tree baseline is always 0; the check runs against the PR body in CI.",
+    "amw-layer-boundary": "Includes relative imports such as gateway/app/services/demo_tenant.py -> app.routers.*"
+  }
+}

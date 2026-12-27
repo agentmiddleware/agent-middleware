@@ -1,0 +1,5 @@
+# Owner-approved required correction rules (one RULE_ID per line).
+# Empty means every rule stays warn-only even if AMW_CORRECTION_CHECKS_REQUIRED=1
+# is set without AMW_CORRECTION_REQUIRED_RULES.
+# Example after owner approval:
+# amw-no-em-dash

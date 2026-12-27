@@ -6,7 +6,7 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 if __package__:
     from . import jobs
@@ -184,32 +184,48 @@ class JobInputs(unittest.TestCase):
                 self.assertIsNone(seen.get(name), name)
 
     def test_lab_forwards_scenario_selection(self):
-        root = Path(__file__).resolve().parents[2]
-        layout = jobs.LAB["resolve_layout"](root)
-        scenarios = jobs.LAB["discover_scenarios"](layout)
-        for selection in (["T01"], ["T15"], ["T16"], ["T15", "T16"], []):
-            with (
-                self.subTest(selection=selection),
-                patch("sys.argv", ["jobs.py", "--rev", "HEAD", "lab", *selection]),
-                patch.object(jobs, "credential", return_value="placeholder"),
-                patch.object(jobs, "lab", return_value=0) as lab,
-            ):
-                self.assertEqual(jobs.main(), 0)
-                self.assertEqual(lab.call_args.args[2], selection)
-                chosen = jobs.LAB["select_scenarios"](
-                    scenarios, tests=selection or None, tier=None
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, HOME=tmp):
+            root = Path(tmp) / "selected"
+            self._fixture_repo(root, b"selected-commit")
+            for number in (1, 15, 16):
+                (root / f"gateway/failure_lab/scenarios/t{number:02}.py").write_text(
+                    f'test_id = "T{number:02}"\ntitle = "Scenario"\n'
                 )
-                self.assertEqual(
-                    [scenario.test_id for scenario in chosen],
-                    selection or [scenario.test_id for scenario in scenarios],
-                )
+            jobs.git(root, "add", ".")
+            jobs.git(root, "commit", "-qm", "scenarios")
+            layout = jobs.LAB["resolve_layout"](root)
+            scenarios = jobs.LAB["discover_scenarios"](layout)
+            previous = os.getcwd()
+            try:
+                os.chdir(root)
+                for selection in (["T01"], ["T15"], ["T16"], ["T15", "T16"], []):
+                    with (
+                        self.subTest(selection=selection),
+                        patch(
+                            "sys.argv",
+                            ["jobs.py", "--rev", "HEAD", "lab", *selection],
+                        ),
+                        patch.object(jobs, "credential", return_value="placeholder"),
+                        patch.object(jobs, "lab", return_value=0) as lab,
+                    ):
+                        self.assertEqual(jobs.main(), 0)
+                        self.assertEqual(lab.call_args.args[2], selection)
+                        chosen = jobs.LAB["select_scenarios"](
+                            scenarios, tests=selection or None, tier=None
+                        )
+                        self.assertEqual(
+                            [scenario.test_id for scenario in chosen],
+                            selection or ["T01", "T15", "T16"],
+                        )
+            finally:
+                os.chdir(previous)
 
-        with (
-            self.assertRaises(SystemExit) as raised,
-            patch("sys.stderr", io.StringIO()),
-        ):
-            jobs.LAB["select_scenarios"](scenarios, tests=["T15", "T99"], tier=None)
-        self.assertEqual(raised.exception.code, 2)
+            with (
+                self.assertRaises(SystemExit) as raised,
+                patch("sys.stderr", io.StringIO()),
+            ):
+                jobs.LAB["select_scenarios"](scenarios, tests=["T15", "T99"], tier=None)
+            self.assertEqual(raised.exception.code, 2)
 
         for invalid in ("T00", "--base", "T15,T16", "T15\n"):
             with (
@@ -222,6 +238,34 @@ class JobInputs(unittest.TestCase):
                 jobs.main()
             self.assertEqual(raised.exception.code, 2)
             lab.assert_not_called()
+
+    def test_lab_rejects_symlinks_before_host_discovery(self):
+        for relative in (
+            "gateway/failure_lab/scenarios/t01.py",
+            "sdk/python/pyproject.toml",
+        ):
+            with (
+                self.subTest(relative=relative),
+                tempfile.TemporaryDirectory() as tmp,
+                patch.dict(os.environ, HOME=tmp),
+            ):
+                root = Path(tmp) / "selected"
+                self._fixture_repo(root, b"selected-commit")
+                outside = Path(tmp) / "outside"
+                outside.write_text('test_id = "T01"\ntitle = "Outside"\n')
+                link = root / relative
+                link.unlink(missing_ok=True)
+                link.symlink_to(outside)
+                jobs.git(root, "add", ".")
+                jobs.git(root, "commit", "-qm", "symlink")
+                sha = jobs.git(root, "rev-parse", "HEAD").decode().strip()
+                delegated = Mock(return_value=0)
+                with (
+                    patch.dict(jobs.LAB, main=delegated),
+                    self.assertRaisesRegex(jobs.InputError, "regular files"),
+                ):
+                    jobs.lab(root, sha, [], "placeholder")
+                delegated.assert_not_called()
 
     def test_missing_checkout_raises_input_error(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, HOME=tmp):

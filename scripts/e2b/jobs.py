@@ -240,14 +240,24 @@ def lab(root: Path, sha: str, cases: list[str], key: str) -> int:
         snapshot = Path(folder)
         git(root, "clone", "--shared", "--no-checkout", "--quiet", str(root), folder)
         git(snapshot, "update-ref", "--no-deref", "HEAD", sha)
+        restored = ("gateway/failure_lab/scenarios", "sdk/python/pyproject.toml")
+        entries = git(snapshot, "ls-tree", "-r", "-t", "-z", sha, "--", *restored)
+        for entry in entries.split(b"\0"):
+            if entry and entry.split(b" ", 1)[0] not in (
+                b"040000",
+                b"100644",
+                b"100755",
+            ):
+                raise InputError(
+                    "Failure lab discovery requires regular files and directories."
+                )
         git(
             snapshot,
             "restore",
             "--source=HEAD",
             "--worktree",
             "--",
-            "gateway/failure_lab/scenarios",
-            "sdk/python/pyproject.toml",
+            *restored,
         )
         # LAB["main"] inherits os.environ and archives via unscoped Git helpers.
         cleared = {

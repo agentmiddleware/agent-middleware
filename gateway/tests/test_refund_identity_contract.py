@@ -201,7 +201,7 @@ async def test_finalized_refund_replays_without_spending_fresh_quote(
 
 @pytest.mark.parametrize("renew", [False, True])
 async def test_openai_replan_reuses_signed_refund(
-    client, pilot, refund, tmp_path, renew
+    clean_database, client, pilot, refund, tmp_path, renew
 ):
     """Exercise the SDK and two independent runners against the in-process gateway."""
     from httpx import ASGITransport

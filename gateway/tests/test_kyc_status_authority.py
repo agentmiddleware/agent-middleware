@@ -24,6 +24,7 @@ import pytest_asyncio
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
+from app.core.config import get_settings
 from app.db.database import get_engine, get_session_factory
 from app.db.models import WalletModel
 from app.services.kyc_service import KYCService
@@ -75,6 +76,12 @@ async def _start_kyc(wallet_id: str) -> None:
         await KYCService().create_verification_session(
             wallet_id, "https://example.test/return"
         )
+
+
+@pytest.fixture(autouse=True)
+def _configured_stripe_secret(monkeypatch):
+    """Mark Stripe as configured for mocked Identity session tests."""
+    monkeypatch.setattr(get_settings(), "STRIPE_SECRET_KEY", "configured-in-tests")
 
 
 @pytest_asyncio.fixture(autouse=True)

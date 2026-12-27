@@ -17,7 +17,7 @@ from failure_lab.scenarios.t17_agent_restart_new_permit import AgentRestartNewId
 from failure_lab.scenarios.t20_agent_restart_intent_pilot import (
     AgentRestartIntentPilot,
 )
-from tests.test_failure_lab_scenarios import strict_trust_mode  # noqa: F401
+from tests.test_failure_lab_scenarios import strict_trust_mode as strict_trust_mode
 from tests.test_trust_helpers import BOOTSTRAP_HEADERS
 
 

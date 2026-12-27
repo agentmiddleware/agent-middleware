@@ -125,8 +125,6 @@ class FakeUpstreamExecutor:
         invocation_id: str,
         idempotency_key: str,
         before_dispatch: Callable[[], Awaitable[None]],
-        before_send: Callable[[], Awaitable[None]] | None = None,
-        **_kwargs: Any,
     ) -> UpstreamMcpResult:
         self.calls.append(
             {
@@ -139,8 +137,6 @@ class FakeUpstreamExecutor:
             raise UpstreamMcpPreDispatchError("upstream_connection_failed")
 
         await before_dispatch()
-        if before_send is not None:
-            await before_send()
         self.dispatch_count += 1
         if self.mode == "returned_error":
             raise UpstreamMcpReturnedError(
@@ -655,13 +651,9 @@ async def test_configured_multi_tool_calls_keep_per_tool_governance(
         invocation_id: str,
         idempotency_key: str,
         before_dispatch: Callable[[], Awaitable[None]],
-        before_send: Callable[[], Awaitable[None]] | None = None,
-        **_kwargs: Any,
     ) -> UpstreamMcpResult:
         assert invocation_id and idempotency_key
         await before_dispatch()
-        if before_send is not None:
-            await before_send()
         dispatched.append(self.configuration.tool_name)
         return _upstream_result(
             {

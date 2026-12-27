@@ -21,10 +21,8 @@ idempotency echo is compared only when the query's
 record the native key. ``completed`` requires an object ``result`` (the MCP
 ``CallToolResult``). HTTP 404 and status ``not_found`` map to
 ``delivered=False``, which the reconciler keeps as ``delivery_uncertain``
-with no refund and never auto-appends ``confirmed_not_delivered``. A later
-sweep over an already signed ``delivery_uncertain`` receipt may append
-``confirmed_success`` when ``completed`` proves delivery. Every other outcome
-returns None. The partner must honor the forwarded idempotency key.
+with no refund. Every other outcome returns None, so the attempt stays
+``delivery_uncertain``. The partner must honor the forwarded idempotency key.
 """
 
 from __future__ import annotations

@@ -50,18 +50,9 @@ class FakeUpstreamExecutor:
         self.calls = []
 
     async def call_tool(
-        self,
-        arguments,
-        *,
-        invocation_id,
-        idempotency_key,
-        before_dispatch,
-        before_send=None,
-        **_kwargs,
+        self, arguments, *, invocation_id, idempotency_key, before_dispatch
     ):
         await before_dispatch()
-        if before_send is not None:
-            await before_send()
         self.dispatch_count += 1
         self.calls.append(
             {

@@ -149,16 +149,12 @@ class AdversarialUpstream:
         invocation_id: str,
         idempotency_key: str,
         before_dispatch: Callable[[], Awaitable[None]],
-        before_send=None,
-        **_kwargs,
     ) -> UpstreamMcpResult:
         self.calls.append({"arguments": arguments, "idempotency_key": idempotency_key})
         if self.mode == "pre_dispatch_failure":
             raise UpstreamMcpPreDispatchError("upstream_connection_failed")
 
         await before_dispatch()
-        if before_send is not None:
-            await before_send()
         self.dispatch_count += 1
         if self.mode == "delivery_uncertain":
             raise UpstreamMcpDeliveryUncertainError()

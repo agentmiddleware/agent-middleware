@@ -4,6 +4,7 @@ import json
 import logging
 import re
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -525,24 +526,6 @@ class PermitService:
             scopes = [*scopes, "billing:charge"]
 
         factory = get_session_factory()
-        async with factory() as session:
-            # Recheck funding here, independently of the earlier tenant check.
-            wallet_id = col(WalletModel.wallet_id)
-            rows = await session.execute(
-                select(wallet_id, col(WalletModel.balance)).where(
-                    wallet_id.in_((request.issuer_wallet_id, request.subject_wallet_id))
-                )
-            )
-            balances = dict(rows.all())
-            if request.issuer_wallet_id not in balances:
-                raise PermitCreationRejectedError("issuer_wallet_not_found")
-            if request.subject_wallet_id not in balances:
-                raise PermitCreationRejectedError("subject_wallet_not_found")
-            if balances[request.subject_wallet_id] < request.max_credits:
-                raise PermitCreationRejectedError(
-                    "permit_budget_exceeds_wallet_balance"
-                )
-
         permit_id = permit_id or f"permit-{uuid.uuid4().hex[:16]}"
         nonce = request.nonce or uuid.uuid4().hex
         # Prefer the explicitly-passed key_id (from auth context) over the
@@ -583,19 +566,57 @@ class PermitService:
             action_public_tool_id=request.action_public_tool_id,
             action_upstream_binding_hash=request.action_upstream_binding_hash,
         )
-        # Sign the same dict verify reconstructs. Building it twice let a
-        # field added on one path only keep verifying in tests that never
-        # round-tripped a freshly minted permit.
-        try:
-            signature, key_id, _ = await get_signing_key_service().sign_payload(
-                self._unsigned_payload(model)
-            )
-        except (CanonicalizationError, TypeError, ValueError) as exc:
-            # New signatures are JCS-only; non-I-JSON values must not 500.
-            raise PermitError("permit_canonicalization_invalid") from exc
-        model.signature = signature
-        model.key_id = key_id
+
         async with factory() as session:
+            signer = get_signing_key_service()
+            key = None
+            if not refresh_after_commit:
+                key = await signer.configured_key_for_signing(
+                    session=session, hold_for_mint=True
+                )
+                if key is None:
+                    # Bootstrap needs a connection of its own. Finish it before
+                    # reading funding and revalidate in the mint transaction.
+                    await session.rollback()
+                    registered = await signer.ensure_active_key()
+                    key = await signer.validate_prepared_signing_key(
+                        registered.key_id, session=session
+                    )
+
+            # Recheck funding here, independently of the earlier tenant check.
+            wallet_id = col(WalletModel.wallet_id)
+            query = select(wallet_id, col(WalletModel.balance)).where(
+                wallet_id.in_((request.issuer_wallet_id, request.subject_wallet_id))
+            )
+            if not refresh_after_commit:
+                # Hold PostgreSQL wallet balances stable through checkout mint.
+                query = query.with_for_update(read=True)
+            rows = await session.execute(query)
+            balances = dict(rows.all())
+            if request.issuer_wallet_id not in balances:
+                raise PermitCreationRejectedError("issuer_wallet_not_found")
+            if request.subject_wallet_id not in balances:
+                raise PermitCreationRejectedError("subject_wallet_not_found")
+            if balances[request.subject_wallet_id] < request.max_credits:
+                raise PermitCreationRejectedError(
+                    "permit_budget_exceeds_wallet_balance"
+                )
+
+            if key is None:
+                # Ordinary issuance resolves its own signer connection.
+                await session.rollback()
+            try:
+                payload = self._unsigned_payload(model)
+                if key is None:
+                    signature, key_id, _ = await signer.sign_payload(payload)
+                else:
+                    signature, key_id, _ = signer.sign_payload_with_key_id(
+                        payload, key.key_id
+                    )
+            except (CanonicalizationError, TypeError, ValueError) as exc:
+                raise PermitError("permit_canonicalization_invalid") from exc
+            model.signature = signature
+            model.key_id = key_id
             session.add(model)
             await session.commit()
             if refresh_after_commit:
@@ -741,6 +762,7 @@ class PermitService:
         estimated_credits: Decimal,
         key_id: str | None = None,
         arguments: dict[str, Any] | None = None,
+        on_reserved: Callable[[AsyncSession], Awaitable[None]] | None = None,
     ) -> PermitValidation:
         """Atomically authorize an action and reserve its permit budget.
 
@@ -748,6 +770,8 @@ class PermitService:
         through the ``spent_credits`` update. A revocation, expiry, scope
         change, key mismatch, signature failure, or concurrent reservation
         therefore cannot slip between a stale read and the budget mutation.
+        An optional database-only checkpoint shares the same transaction and
+        retry boundary. A failed checkpoint rolls the reservation back.
         """
         factory = get_session_factory()
 
@@ -1013,6 +1037,8 @@ class PermitService:
                         # authority remains. Restart the whole reservation;
                         # no debit or invocation has occurred at this boundary.
                         raise PermitWriteContendedError()
+                    if on_reserved is not None:
+                        await on_reserved(session)
                 return validation
 
         return await self._run_with_write_retry(_once)
@@ -1507,8 +1533,14 @@ class PermitService:
         await self._run_with_write_retry(_once)
 
     async def release_budget(
-        self, permit_id: str, amount: Decimal, *, caller: CallerIdentity
+        self,
+        permit_id: str,
+        amount: Decimal,
+        *,
+        caller: CallerIdentity,
+        on_released: Callable[[AsyncSession], Awaitable[None]] | None = None,
     ) -> None:
+        """Release budget together with an optional database-only checkpoint."""
         if not _storable_reservation_amount(amount):
             raise PermitError("permit_credits_invalid")
         factory = get_session_factory()
@@ -1524,6 +1556,8 @@ class PermitService:
                         PermitModel, permit_id, with_for_update=True
                     )
                     if owner is None:
+                        if on_released is not None:
+                            raise PermitError("permit_not_found")
                         return
                     require_permit_party(
                         caller,
@@ -1535,7 +1569,7 @@ class PermitService:
                     # Atomic clamped decrement: a single UPDATE so a concurrent
                     # reservation on the same permit cannot be lost to a
                     # read-modify-write refund. A missing permit is a no-op.
-                    await session.execute(
+                    released = await session.execute(
                         sa_update(PermitModel)
                         .where(
                             cast(
@@ -1559,6 +1593,11 @@ class PermitService:
                         )
                         .execution_options(synchronize_session=False)
                     )
+
+                    if on_released is not None:
+                        if cast(Any, released).rowcount != 1:
+                            raise PermitWriteContendedError()
+                        await on_released(session)
 
         await self._run_with_write_retry(_once)
 
@@ -2146,6 +2185,30 @@ class PermitService:
         committed so no lock outlives the write it protected. It changes
         nothing and is not counted; see the comment at the pass itself.
         """
+        from app.db.models import IdempotencyRecordModel
+        from app.services.idempotency import (
+            ACP_CHECKOUT_ENDPOINT,
+            ACP_DISPATCHED,
+            ACP_LOST_SETTLEMENT_ENDPOINT,
+        )
+
+        # A missing receipt can mean a lost acknowledgement after Stripe
+        # charged. Preserve this reservation through expiry and operator review.
+        pending_checkout = (
+            select(col(IdempotencyRecordModel.record_id))
+            .where(
+                col(IdempotencyRecordModel.endpoint).in_(
+                    [ACP_CHECKOUT_ENDPOINT, ACP_LOST_SETTLEMENT_ENDPOINT]
+                ),
+                col(IdempotencyRecordModel.operation_kind) == ACP_DISPATCHED,
+                col(IdempotencyRecordModel.wallet_id)
+                == col(PermitModel.subject_wallet_id),
+                col(IdempotencyRecordModel.response_reference)
+                == col(PermitModel.permit_id),
+                col(IdempotencyRecordModel.response_json).is_(None),
+            )
+            .exists()
+        )
         # Persisted datetimes in this codebase are naive UTC (see
         # app.core.time.utc_now); the reconcile columns (expires_at,
         # updated_at, issued_at) are naive DateTime. Build the comparison
@@ -2164,6 +2227,7 @@ class PermitService:
                         await session.execute(
                             select(PermitModel)
                             .where(
+                                ~pending_checkout,
                                 or_(
                                     cast(
                                         ColumnElement[bool],
@@ -2206,6 +2270,7 @@ class PermitService:
                         repaired = await session.execute(
                             sa_update(PermitModel)
                             .where(
+                                ~pending_checkout,
                                 cast(
                                     ColumnElement[bool],
                                     PermitModel.permit_id == permit.permit_id,
@@ -2265,6 +2330,7 @@ class PermitService:
                 (
                     await session.execute(
                         select(PermitModel).where(
+                            ~pending_checkout,
                             cast(
                                 ColumnElement[bool],
                                 PermitModel.status == "active",

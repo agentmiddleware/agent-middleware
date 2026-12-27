@@ -176,8 +176,12 @@ CI runs these in two jobs of `.github/workflows/ci.yml`, `postgres-concurrency`
 and `postgres-proofs`, each against its own disposable PostgreSQL service. The
 **16** crash/reconciliation cases plus **one** fixture-saturation guard in
 `tests/test_mcp_postgres_multiprocess.py` (17 tests) run in the `postgres-proofs`
-step "Run multiprocess crash proofs". The **21** row-lock concurrency tests in
-`tests/test_permit_postgres_concurrency.py` run in both jobs. Both jobs install
+step "Run multiprocess crash proofs". The **23** row-lock concurrency tests in
+`tests/test_permit_postgres_concurrency.py` run in both jobs. They include
+the checkout mint test that permits concurrent readers of a provisioned
+signing key while blocking its retirement until commit. The checkout sweep
+also counts a locked owner and its guard as one pending payment without
+waiting for the writer to release its locks. Both jobs install
 dependencies with `uv pip install`; the Make target is the operator-facing
 equivalent, not a literal copy of the CI steps. On pull requests both jobs run
 only when the change touches any path under `gateway/`, a project gateway

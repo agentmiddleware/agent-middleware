@@ -4,6 +4,10 @@ This repository starts with a fresh history. Releases are listed here once tagge
 
 ## [Unreleased]
 
+- Gateway: a gateway running on SQLite no longer hangs at shutdown when
+  uvicorn's `--timeout-graceful-shutdown` cancels a request that is waiting
+  for a database lock. It exits once SQLite stops waiting, within the 30 second
+  lock timeout. Gateways on PostgreSQL were not affected.
 - MCP: optional caller `intent_id` binds at most one dispatch for
   `(wallet, permit, intent_id)` across request keys on upstream MCP tools.
   Pass it as `mcpContext.intent_id` or

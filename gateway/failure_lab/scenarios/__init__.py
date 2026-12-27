@@ -44,6 +44,8 @@ from failure_lab.scenarios.t18_agent_restart_new_operation_id import (
     AgentRestartNewOperationId,
 )
 
+from failure_lab.scenarios.t20_agent_restart_intent_pilot import AgentRestartIntentPilot
+
 SCENARIO_CLASSES: tuple[type[Scenario], ...] = (
     ConcurrentIdenticalRetry,
     SameKeyDifferentArguments,
@@ -63,6 +65,7 @@ SCENARIO_CLASSES: tuple[type[Scenario], ...] = (
     ReplayedSuccessWithoutEffect,
     AgentRestartNewPermit,
     AgentRestartNewOperationId,
+    AgentRestartIntentPilot,
 )
 
 SCENARIOS_BY_ID: dict[str, type[Scenario]] = {

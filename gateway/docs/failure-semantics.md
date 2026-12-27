@@ -134,6 +134,26 @@ states this limit. What they leave behind differs by reason:
   applies to idempotency records, so a same-key retry answers
   `idempotency_in_progress` until an operator clears the row. Retrying under
   a new key is unaffected.
+- A fault inside a local tool's permit reservation, raised before that
+  reservation's commit is issued and not a write conflict the gateway
+  replays, records nothing. The reservation rolled back, so nothing is
+  reserved or charged and the governed idempotency claim is released. The
+  call answers `internal_error` and a same-key retry executes normally
+  (`test_a_lookup_fault_leaves_the_same_key_retryable`). As in the previous
+  item, this holds when the release runs: if the release fails or the
+  process dies first, the row stays behind and the same key answers
+  `idempotency_in_progress` until an operator clears it. If a human approval
+  was consumed first, it stays consumed and the retry is refused with a
+  signed `human_approval_consumed` denial
+  (`test_a_lookup_fault_after_a_consumed_approval_resolves_the_key`). Two
+  further cases keep the claim, and the same key then answers
+  `idempotency_in_progress`. The first is a request that is cancelled while
+  its reservation is in flight after a human approval was consumed: nothing
+  is reserved, charged or run, but the claim is not released
+  (`test_a_cancelled_approval_gated_request_whose_lookup_faults_keeps_its_key_held`).
+  The second is a fault reported by the commit itself, because the
+  reservation may have been applied
+  (`test_a_reservation_that_committed_keeps_its_key_held`).
 - Arguments to a local tool that do not match its advertised `inputSchema`
   record nothing. The call answers JSON-RPC `-32602` (REST `400`) with
   `invalid_arguments` and a `violations` list of failing paths and JSON

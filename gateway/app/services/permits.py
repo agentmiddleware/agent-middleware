@@ -168,14 +168,23 @@ async def _fault_before_commit_is_rolled_back() -> AsyncIterator[None]:
 
     Enter it inside ``session.begin()`` so it exits first: it sees the body's
     exceptions and never the COMMIT's. A ``PermitError`` keeps its type, and
-    so does a write conflict the restart helper replays. Cancellation is not
-    an ``Exception`` and passes through untouched.
+    so does a write conflict the restart helper replays. So does the
+    ``IdempotencyInProgressError`` an ``on_reserved`` checkpoint raises when
+    another request owns the operation: it is a verdict its caller answers,
+    not a fault. Cancellation is not an ``Exception`` and passes through
+    untouched.
     """
     try:
         yield
     except PermitError:
         raise
     except Exception as exc:
+        # Late import: idempotency imports action_permits, which imports this
+        # module.
+        from app.services.idempotency import IdempotencyInProgressError
+
+        if isinstance(exc, IdempotencyInProgressError):
+            raise
         if isinstance(exc, OperationalError) and is_retryable_write_conflict(exc):
             raise
         raise PermitReservationRolledBackError() from exc

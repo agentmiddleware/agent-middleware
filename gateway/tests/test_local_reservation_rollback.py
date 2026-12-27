@@ -24,6 +24,7 @@ from sqlalchemy.exc import OperationalError
 import app.services.permits as permits_module
 from app.core.config import get_settings
 from app.main import app
+from app.services.idempotency import IdempotencyInProgressError
 from app.services.permits import (
     PermitReservationRolledBackError,
     get_permit_service,
@@ -485,5 +486,37 @@ async def test_the_reservation_names_only_a_fault_before_commit_as_rolled_back(
         assert not isinstance(lost.value, PermitReservationRolledBackError)
         _, spent = await _permit_slot_state(permit_id)
         assert spent == COST
+    finally:
+        get_service_registry().unregister_local(tool_name)
+
+
+@pytest.mark.anyio
+async def test_a_checkpoint_that_lost_its_operation_keeps_its_verdict(
+    client, clean_database, monkeypatch
+):
+    """The checkpoint's refusal reaches its caller and reserves nothing."""
+    _use_default_guard(monkeypatch)
+    tool_name = "guard.local.checkpoint.verdict"
+    provisioned, _runs = await _setup(client, tool_name)
+    permit_id = provisioned["permit_id"]
+    refusals = 0
+
+    async def lost_operation(_session: Any) -> None:
+        nonlocal refusals
+        refusals += 1
+        raise IdempotencyInProgressError("idempotency_in_progress")
+
+    try:
+        with pytest.raises(IdempotencyInProgressError, match="in_progress"):
+            await get_permit_service().authorize_and_reserve(
+                permit_id=permit_id,
+                wallet_id=provisioned["agent_wallet_id"],
+                tool_name=tool_name,
+                estimated_credits=COST,
+                key_id=provisioned["key_id"],
+                on_reserved=lost_operation,
+            )
+        assert refusals == 1
+        assert await _permit_slot_state(permit_id) == ({}, Decimal("0"))
     finally:
         get_service_registry().unregister_local(tool_name)

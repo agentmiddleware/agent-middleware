@@ -26,7 +26,7 @@ from failure_lab.scenarios.base import (
     Verdict,
 )
 
-#: The three sub-cases, ordered by how far the operation has travelled when
+#: The four sub-cases, ordered by how far the operation has travelled when
 #: persistence is taken away. ``None`` means "the whole call happens inside
 #: the outage"; the others hold the in-flight call at an instrumented durable
 #: boundary and take the database away while it is paused.
@@ -46,12 +46,12 @@ CASE_MEANING: dict[str, str] = {
         "budget reserved and attempt row prepared; no debit, no dispatch claim"
     ),
     "outage_after_claim": (
-        "one-shot dispatch claim committed; the send-started marker cannot "
-        "be written with no database"
+        "one-shot dispatch claim committed; the send-start marker cannot be "
+        "recorded, so nothing is sent"
     ),
     "outage_after_send_started": (
-        "send-started marker committed; the send and the terminal write "
-        "both happen with no database"
+        "one-shot dispatch claim and send-start marker committed; the send "
+        "and the terminal write both happen with no database"
     ),
 }
 
@@ -218,6 +218,9 @@ def _key_view(snapshot: GatewaySnapshot, idempotency_key: str) -> dict[str, Any]
         "attempt_ids": [row["attempt_id"] for row in attempts],
         "attempt_states": [row["state"] for row in attempts],
         "attempt_marked_sent": [bool(row["sent"]) for row in attempts],
+        "attempt_send_started": [
+            row["upstream_send_started_at"] is not None for row in attempts
+        ],
         "debits": debits,
         "refunds": refunds,
         "receipts": receipts,
@@ -397,28 +400,51 @@ def _evaluate(case: dict[str, Any]) -> tuple[str, list[str], dict[str, int]]:
             "fault layer while the call was held before the one-shot claim, "
             "so the gateway sent without a committed claim"
         )
-    #: Before the durable send-started marker, an unavailable database must
-    #: prevent the upstream send, including on a retry with the same key.
-    if case["boundary"] == "after_claim" and (
-        case["dispatches_total"] != 0 or case["executions_total"] != 0
-    ):
-        problems.append(
-            "the call reached the downstream even though the database was "
-            "gone before the send-started marker was committed"
-        )
-    #: ``after_send_started`` pauses after the last pre-send write, so the send
+    #: ``after_claim`` pauses before the durable send-start marker. The
+    #: gateway must not send without that marker, including on a later retry.
+    if case["boundary"] == "after_claim":
+        if case["dispatches_total"] or case["executions_total"]:
+            problems.append(
+                f"{case['dispatches_total']} dispatch(es) and "
+                f"{case['executions_total']} downstream execution(s) occurred "
+                "although the outage prevented recording the send start"
+            )
+        if case["attempt_send_started_during_outage"] != [False]:
+            problems.append(
+                "the claimed attempt did not show an absent send-start marker "
+                "after the outage"
+            )
+        if not ended_terminal:
+            problems.append(
+                "the attempt whose send start could not be recorded did not "
+                "recover to a terminal state with a receipt"
+            )
+    #: ``after_send_started`` pauses after both durable records, so the send
     #: is supposed to happen and the TERMINAL WRITE is what the outage breaks.
     #: If nothing crossed the fault layer the sub-case never exercised that,
     #: and its zeros are vacuous rather than reassuring.
-    if (
-        case["boundary"] == "after_send_started"
-        and case["dispatches_during_outage"] < 1
-    ):
-        problems.append(
-            "nothing crossed the fault layer while the database was gone, so "
-            "this sub-case did not exercise the failed terminal write it "
-            "names and its zero duplicate-execution count means nothing"
-        )
+    if case["boundary"] == "after_send_started":
+        if case["attempt_send_started_during_outage"] != [True]:
+            problems.append(
+                "the attempt did not retain its committed send-start marker "
+                "during the outage"
+            )
+        if case["dispatches_during_outage"] < 1:
+            problems.append(
+                "nothing crossed the fault layer while the database was gone, so "
+                "this sub-case did not exercise the failed terminal write it "
+                "names and its zero duplicate-execution count means nothing"
+            )
+        if case["executions_during_outage"] < 1:
+            problems.append(
+                "the downstream tool did not execute while the database was "
+                "gone, so this sub-case did not exercise recovery after an "
+                "unrecorded downstream effect"
+            )
+        if case["retry_dispatches"]:
+            problems.append(
+                "the same-key retry dispatched again after the terminal write failed"
+            )
 
     if corrupted_state:
         disposition = "corrupted"
@@ -483,18 +509,18 @@ class DatabaseRestart(Scenario):
     ``gateway.database_outage()`` is an async context manager that disposes
     the pool and refuses every new connection for its duration.
 
-    Three sub-cases, each with its own payment id and key:
+    Four sub-cases, each with its own payment id and key:
 
     ``outage_before_request``  submit entirely inside the outage. Expect a
                                failure with no downstream effect at all.
     ``outage_after_prepare``   hold with ``gateway.hold_at("after_prepare")``,
                                enter the outage while paused, release inside
                                it, exit the outage, then reconcile and retry.
-    ``outage_after_claim``     the same, held after the dispatch claim, so the
-                               send-started marker cannot be written and the
-                               gateway must not send.
-    ``outage_after_send_started`` the same, held after the send-started marker,
-                               so the terminal write is what the outage breaks.
+    ``outage_after_claim``     the same, held after the dispatch claim and
+                               before the send-start marker. Nothing is sent.
+    ``outage_after_send_started``
+                               the same, held after the send-start marker, so
+                               the terminal write is what the outage breaks.
 
     After each sub-case, exit the outage, run ``gateway.backdate_attempts``
     and ``gateway.reconcile(idle_seconds=0)``, then retry the same key.
@@ -790,6 +816,7 @@ class DatabaseRestart(Scenario):
             "admitted_attempts": outage_view["attempt_ids"],
             "attempt_states_during_outage": outage_view["attempt_states"],
             "attempt_marked_sent_during_outage": outage_view["attempt_marked_sent"],
+            "attempt_send_started_during_outage": outage_view["attempt_send_started"],
             "debits_during_outage": outage_view["debit_count"],
             # -- what a restarted gateway made of it
             "reconciliation": reconciliation,

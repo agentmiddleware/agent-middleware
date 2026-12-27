@@ -9,6 +9,7 @@ from app.core.config import get_settings
 from app.services.intents import IntentError, intent_in_use, logical_intent_hash
 from app.services.jcs import dumps
 from app.services.outcome_adapters import STRIPE_CONTRACT
+from app.services.quotes import get_quote_service
 from tests.test_intent_binding import (
     _TOOL,
     _invoke,
@@ -16,6 +17,8 @@ from tests.test_intent_binding import (
     client as client,
     pilot as pilot,
 )
+from tests.test_mcp_upstream_governed import _call_body
+from tests.test_quote_vertical_slice import _balance, _quote
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
 
@@ -73,6 +76,11 @@ async def test_refund_namespace_cannot_be_rebound(
 ):
     original = await _authorize(client, pilot, refund)
     verified = _verify(original, arguments=refund)
+    first = await _invoke(client, original, arguments=refund)
+    assert first["result"]["receipt"]["outcome"] == "success"
+    assert await intent_in_use(verified)
+
+    # Deliberately change the namespace to show why aliases must be pinned.
     monkeypatch.setitem(pilot.policy, field, uuid4().hex)
     with pytest.raises(IntentError, match="intent_binding_mismatch"):
         _verify(original, arguments=refund)
@@ -80,6 +88,11 @@ async def test_refund_namespace_cannot_be_rebound(
     current = _verify(other, arguments=refund)
     assert current.business_operation_id == verified.business_operation_id
     assert current.intent_hash != verified.intent_hash
+    assert not await intent_in_use(current)
+    second = await _invoke(client, other, arguments=refund)
+    assert second["result"]["receipt"]["outcome"] == "success"
+    assert await intent_in_use(current)
+    assert pilot.upstream.dispatch_count == 2
 
 
 async def test_amount_drift_cannot_turn_a_retry_into_a_second_refund(
@@ -138,3 +151,48 @@ async def test_missing_source_id_cannot_authorize_from_refund_arguments(
     assert denied["error"]["message"] == "intent_invalid"
     assert not await intent_in_use(original)
     assert not pilot.upstream.calls
+
+
+async def test_finalized_refund_replays_without_spending_fresh_quote(
+    client, pilot, refund
+):
+    agent = await _authorize(client, pilot, refund)
+    wallet = agent["agent_wallet_id"]
+    headers = agent["agent_headers"]
+    body = _call_body(
+        tool_name=_TOOL,
+        wallet_id=wallet,
+        permit_id=agent["permit_id"],
+        idempotency_key=uuid4().hex,
+    )
+    body["params"]["arguments"] = refund
+
+    async def invoke_with(quote_id):
+        body["params"]["mcpContext"]["quote_id"] = quote_id
+        response = await client.post(
+            "/mcp/messages",
+            json=body,
+            headers={**headers, "X-AMW-Intent": agent["header"]},
+        )
+        assert response.status_code == 200
+        return response.json()
+
+    original = await _quote(client, headers, wallet, _TOOL)
+    assert original.status_code == 201
+    quote_id = original.json()["quote_id"]
+    first = await invoke_with(quote_id)
+    receipt = first["result"]["receipt"]
+    assert receipt["outcome"] == "success"
+    balance = await _balance(wallet)
+    denied = await invoke_with(quote_id)
+    assert denied["error"]["message"] == "quote_already_consumed"
+
+    fresh = await _quote(client, headers, wallet, _TOOL)
+    assert fresh.status_code == 201
+    fresh_id = fresh.json()["quote_id"]
+    assert fresh_id != quote_id
+    replay = await invoke_with(fresh_id)
+    assert replay["result"]["receipt"] == receipt
+    assert (await get_quote_service().get_quote(fresh_id)).status == "active"
+    assert await _balance(wallet) == balance
+    assert pilot.upstream.dispatch_count == 1

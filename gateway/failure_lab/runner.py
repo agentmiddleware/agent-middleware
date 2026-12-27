@@ -1112,11 +1112,11 @@ def summary_lines(run: LabRun) -> list[str]:
     else:
         lines.append(f"{'TEST':<6}{'VERDICT':<16}{'CONCLUSION':<34}TITLE")
         for row in rows:
-            flag = (
-                ""
-                if row["matches_expectation"]
-                else "  <- differs from documented expectation"
-            )
+            flag = ""
+            if not row["matches_expectation"]:
+                flag = "  <- differs from documented expectation"
+            elif row["verdict"] == "FAIL":
+                flag = " (expected failure)"
             lines.append(
                 f"{row['test_id']:<6}{row['verdict']:<16}{row['conclusion_kind']:<34}"
                 f"{row['title']}{flag}"

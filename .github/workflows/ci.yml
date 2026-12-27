@@ -323,6 +323,47 @@ jobs:
         run: |
           uv run --no-sync python -m failure_lab run --tier fast --source ci_run \
             --no-telemetry --output "$RUNNER_TEMP/failure-lab-fast"
+          # Check coverage in the same run. An omitted scenario cannot diverge
+          # from its own expected verdict, and an expected FAIL must be measured.
+          python3 - "$RUNNER_TEMP/failure-lab-fast/run.json" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          results = json.loads(Path(sys.argv[1]).read_text())["results"]
+          arms = (
+              "A_direct_naive", "B_direct_native_idempotency",
+              "C_gateway_with_native_idempotency", "D_gateway_naive_downstream",
+          )
+          # Verdict, independent effects, gross gateway debits in A/B/C/D order.
+          na = ("NOT_APPLICABLE", 0, None)
+          expected = {
+              "T17": (("OBSERVED", 2, None), ("PASS", 1, None), ("FAIL", 1, 2), ("FAIL", 2, 2)),
+              "T18": (("OBSERVED", 2, None), ("FAIL", 2, None), ("FAIL", 2, 2), ("FAIL", 2, 2)),
+              "T20": (na, na, ("PASS", 1, 1), ("PASS", 1, 1)),
+              "T24": (na, na, ("PASS", 1, 1), ("PASS", 1, 1)),
+              "T25": (na, na, ("PASS", 2, 2), ("PASS", 2, 2)),
+              "T26": (na, na, ("FAIL", 2, 2), ("FAIL", 2, 2)),
+          }
+          for test_id, matrix in expected.items():
+              matches = [r for r in results if r["test_id"] == test_id]
+              if len(matches) != 1:
+                  sys.exit(f"{test_id}: expected one result, found {len(matches)}")
+              rows = matches[0]["configurations"]
+              by_arm = {row["configuration"]: row for row in rows}
+              if len(rows) != len(arms) or by_arm.keys() != set(arms):
+                  sys.exit(f"{test_id}: expected one row per configuration A through D")
+              for arm, want in zip(arms, matrix, strict=True):
+                  row = by_arm[arm]
+                  counts = row["counters"]
+                  got = (row["verdict"], counts["downstream_executions"], counts["gateway_debits"])
+                  if got != want:
+                      sys.exit(f"{test_id} {arm}: expected {want}, got {got}")
+                  if want != na and (
+                      len(row["attempts"]) != 2 or row["extra"]["first_attempt_fault_applied"] is not True
+                  ):
+                      sys.exit(f"{test_id} {arm}: missing restart or lost reply")
+          PY
       - name: Failure lab slow tier
         if: >-
           matrix.project == 'gateway' && matrix.python-version == '3.12' &&

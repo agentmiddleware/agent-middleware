@@ -9,7 +9,11 @@ one-tool MCP path before adopting a framework wrapper. This wrapper has not
 been exercised against a live OpenAI model in this repository's CI; its tests
 drive the governed loop with recorded tool-call shapes.
 
-## The one idea: the model's `tool_call.id` is the operation identity
+Use `run` for retries of one transcript item. Use
+[`run_approved`](#resume-an-approved-refund-after-a-model-replan) when the
+application owns the operation and a new plan can change the call ID.
+
+## Retry a transcript item with `run`
 
 Every tool call OpenAI emits carries an id (`call_…`) that is assigned once
 and lives in the conversation transcript your application already persists.
@@ -108,7 +112,94 @@ outcome = await runner.run(item)  # item.type == "function_call"
 input_items.append(outcome.as_function_call_output())
 ```
 
-## Resuming after a crash
+## Resume an approved refund after a model replan
+
+Use `run_approved` with the SDK from this checkout for a tool configured for
+[signed intent](../../gateway/docs/intent-pilot.md). First commit the
+[issuer's approval](../../gateway/docs/refund-operation-contract.md) and
+the exact approved arguments. The application supplies the principal, canonical
+provider account and environment, and a unique `business_operation_id` for
+each approved installment. The model supplies only a proposed tool call.
+
+This example takes the authenticated SDK client, your approval service and a
+local file path from the application. Each call opens a new runner. After a
+restart, pass the same approval reference and path with the new model item.
+The approval service must look up that reference independently of the item.
+
+```python
+from openai_b2a import (
+    ApprovedOperation,
+    GovernedToolRunner,
+    JsonFileOperationKeyStore,
+    RecoveryRequired,
+)
+
+
+async def process_item(client, issuer, approval_ref, path, run_id, item):
+    saved = await issuer.lookup(approval_ref)
+    if saved is None:
+        return RecoveryRequired("missing_approval")
+
+    operation = ApprovedOperation(
+        principal=saved.principal,
+        provider_target=saved.provider_target,
+        business_operation_id=saved.business_operation_id,
+        wallet_id=saved.wallet_id,
+        tool_name=saved.tool_name,
+        arguments=saved.arguments,
+        intent_id=saved.intent_id,
+        outcome_contract=saved.outcome_contract,
+    )
+    runner = GovernedToolRunner(
+        client,
+        wallet_id=saved.wallet_id,
+        run_id=run_id,
+        key_store=JsonFileOperationKeyStore(path),
+    )
+    runner.register_tool(saved.tool_name, description=saved.description)
+
+    async def get_intent(record):
+        # The issuer verifies the saved terms, credential and bound permit.
+        # Return None if a signed grant is unavailable.
+        return await issuer.grant_for(approval_ref, record)
+
+    return await runner.run_approved(item, operation=operation, get_intent=get_intent)
+```
+
+`request_key.for_operation` derives the invocation key from the three issuer
+identity fields. Each operation gets its own permit. The optional caller
+`intent_id` goes into `params.mcpContext` verbatim. The callback supplies
+`X-AMW-Intent` for each invocation, including a completed replay. The runner
+does no signing. A changed run or call ID can receive the original receipt.
+Equal partial refunds with distinct approval IDs get distinct keys.
+
+Handle `RecoveryRequired` outside the model loop. A changed wallet, target,
+tool, caller ID or payload blocks execution. After a lost permit response,
+retry only the saved request under its issuance key. Reconcile persistent
+issuance conflicts. For `human_approval_pending` or `human_approval_unavailable`,
+back off before retrying the same operation. After a `permit_expired` denial
+with no recorded effect, retry only once the original permit is active again.
+The gateway decides whether to release the denial. The runner never renews
+or replaces the permit. It clears the retry authorization before each attempt
+so a later timeout still blocks further sends, even after restart.
+
+Use `store.get_approved(id)`
+to recover the original keys, payload, permit and any receipt for read-only
+reconciliation. Never allocate a replacement ID or fall back to `run`.
+When disabling this path, retain existing records until reconciled.
+
+Use one protected file per issuer on a single host. IDs must be unique within
+the file, including across principals. The file contains plaintext approval
+data. Supply only non-secret identifiers and business arguments. Keep private
+keys and credentials in the application. The store saves neither the signed
+grant nor response bodies. Back up the file with the approval records and
+stop if either source is lost. The default memory store cannot run this path.
+For multiple hosts implement `ApprovedOperationStore` with a transactional
+database, a unique constraint on the issuer and operation ID, atomic
+insert-or-read and conditional progress updates. Do not share a JSON file
+across hosts.
+
+## Resume a transcript after a crash
 
 Keep `operations.json` (or your own `OperationKeyStore` implementation) with
 the run's transcript. Construct a new runner with the **same `run_id` and
@@ -136,7 +227,7 @@ argument snapshots existed can still resume, but this runner cannot tell
 locally if the arguments changed. Keep those stores with the original
 transcript.
 
-## What is refused client-side
+## What the transcript path refuses client-side
 
 | Input | Why |
 | --- | --- |

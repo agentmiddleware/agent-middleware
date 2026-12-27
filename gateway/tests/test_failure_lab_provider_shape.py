@@ -1,4 +1,4 @@
-"""The provider-shaped downstream modes T19 uses.
+"""Request-key idempotency and captured balances in the simulated downstream.
 
 Both are opt-in. The default tool, which every other scenario compares the
 gateway against, keeps deduplicating on the business operation_id forever.

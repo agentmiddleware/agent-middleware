@@ -60,6 +60,22 @@ precision, nullable evidence reference and calendar identity are local
 test choices. Confirm the contract and marker round trip with the partner
 before live integration.
 
+## Correlate a refund with the original invocation
+
+Start from the [approved installment](refund-operation-contract.md) and its
+original receipt. Check the wallet and provider account, then match the
+test-mode payment, amount in minor units and currency. The refund's
+`metadata.business_operation_id` must identify that installment and
+`metadata.amw_invocation_id` must equal the receipt's `idempotency_record_id`.
+The request key, permit ID and receipt ID cannot substitute for the invocation
+ID. Only the upstream tool stamps that reserved field.
+
+Another invocation alone cannot confirm this receipt. Multiple successful
+refunds for the operation, including one for this invocation, indicate a
+mismatch. If the receipt is missing, reconcile the original dispatch first.
+Keep an uncertain installment on hold when a provider read is unavailable
+or inconclusive.
+
 ## Submit provider evidence
 
 Use `POST /v1/receipts/{receipt_id}/evidence` or the Python SDK's

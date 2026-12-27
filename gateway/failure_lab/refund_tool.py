@@ -15,8 +15,7 @@ One consequential operation, modelled two ways:
   carried in the request body as a durable, never-expiring idempotency key: a
   repeat with the same payload returns the stored result without executing
   again, and a repeat with a different payload is refused as a conflict. This
-  is the best-case "correct native baseline" every scenario except T19 is
-  compared against. It is stronger than what payment processors document: Stripe's API
+  is the best-case "correct native baseline" unless a scenario opts into request-key scope. It is stronger than what payment processors document: Stripe's API
   v1 scopes idempotency to the request key the caller sends and removes keys
   after at least 24 hours (https://docs.stripe.com/api/idempotent_requests).
 
@@ -26,7 +25,7 @@ forwarded request key is the native key, and a request without one is not
 deduplicated. A per-payment captured amount models the processor's
 balance invariant: a refund can return at most the unrefunded part of the
 charge (https://docs.stripe.com/api/refunds/create). Both are opt-in, off by
-default, and used only by the scenarios that say so (T19).
+default, and used only by the scenarios that say so.
 
 The tool is served two ways from one ASGI app: as a Streamable HTTP MCP server
 (``POST /mcp``, tool ``refund.create``) for the gateway path, and as a plain

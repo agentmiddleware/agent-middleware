@@ -97,8 +97,9 @@ repository is outside this checkout; partner evaluation guidance is here.
 
 ## Failure lab on E2B
 
-AMW Preview can run the nineteen `failure_lab` scenarios (timeouts, same-key
-retries, crashes mid-dispatch, and related cases) each in its own E2B sandbox.
+AMW Preview can run each registered `failure_lab` scenario in its own E2B
+sandbox. The suite covers timeouts, same-key retries, crashes during dispatch
+and signed refund recovery.
 See [scripts/e2b/README.md](scripts/e2b/README.md).
 
 ```bash

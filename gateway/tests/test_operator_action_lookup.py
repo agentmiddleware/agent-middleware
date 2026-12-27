@@ -18,7 +18,7 @@ from tests.test_trust_helpers import BOOTSTRAP_HEADERS
 @pytest.mark.anyio
 @pytest.mark.parametrize("legacy", [False, True])
 async def test_operator_action_lookup_uses_persisted_key(
-    action_runtime, monkeypatch, legacy
+    clean_database, action_runtime, monkeypatch, legacy
 ):
     client, _, _, executor = action_runtime
     executor.mode = "delivery_uncertain"

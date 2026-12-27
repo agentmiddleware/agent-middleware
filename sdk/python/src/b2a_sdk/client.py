@@ -288,6 +288,21 @@ class AgentMiddlewareClient:
         return key
 
     @staticmethod
+    def _validate_caller_intent_id(intent_id: str) -> None:
+        """Mirror the gateway's validate_caller_intent_id without trimming the JSON value."""
+        if not isinstance(intent_id, str):
+            raise ValueError("intent_id must be a string")
+        if not intent_id.strip():
+            raise ValueError("intent_id must not be blank")
+        if len(intent_id) > 128:
+            raise ValueError("intent_id must be at most 128 characters")
+        AgentMiddlewareClient._reject_header_controls(intent_id, "intent_id")
+        try:
+            intent_id.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError("intent_id must be valid UTF-8") from exc
+
+    @staticmethod
     def _error_detail(payload: dict[str, Any], fallback: str) -> str:
         detail = payload.get("detail")
         if isinstance(detail, str) and detail:
@@ -631,6 +646,7 @@ class AgentMiddlewareClient:
         permit_id: str,
         idempotency_key: str,
         intent: str | None = None,
+        intent_id: str | None = None,
     ) -> InvocationResult: ...
 
     @overload
@@ -643,6 +659,7 @@ class AgentMiddlewareClient:
         permit_id: str,
         idempotency_key: str,
         intent: str | None = None,
+        intent_id: str | None = None,
         business_id: str | None = None,
         include: list[str] | tuple[str, ...] | None = None,
         exclude: list[str] | tuple[str, ...] | None = None,
@@ -657,14 +674,22 @@ class AgentMiddlewareClient:
         permit_id: str,
         idempotency_key: str,
         intent: str | None = None,
+        intent_id: str | None = None,
         business_id: str | None = None,
         include: list[str] | tuple[str, ...] | None = None,
         exclude: list[str] | tuple[str, ...] | None = None,
     ) -> InvocationResult:
-        """Invoke one MCP tool through the governed permit and receipt loop."""
+        """Invoke one MCP tool through the governed permit and receipt loop.
+
+        For upstream tools, ``intent_id`` binds one operation across request keys
+        on the same wallet and permit. Preserve it verbatim on retries. The
+        optional ``intent`` carries a separate signed grant in X-AMW-Intent.
+        """
         for label, value in (("tool", name), ("wallet_id", wallet_id), ("permit_id", permit_id)):
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"{label} must not be blank")
+        if intent_id is not None:
+            self._validate_caller_intent_id(intent_id)
         key = self._validate_idempotency_key(
             request_key(
                 name,
@@ -688,6 +713,7 @@ class AgentMiddlewareClient:
                     "wallet_id": wallet_id,
                     "permit_id": permit_id,
                     "idempotency_key": key,
+                    **({"intent_id": intent_id} if intent_id is not None else {}),
                 },
             },
         }

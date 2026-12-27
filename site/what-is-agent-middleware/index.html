@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>What is AMW (agentmiddleware.dev)? | AMW, also called Agent Middleware</title>
+    <meta
+      name="description"
+      content="AMW, also called Agent Middleware, is a gateway in front of MCP tools: permits, request keys that stop a retry from dispatching twice, and signed receipts you can check offline."
+    />
+    <meta name="robots" content="index, follow" />
+    <meta name="theme-color" content="#fcfcfa" />
+    <link rel="canonical" href="https://www.agentmiddleware.dev/what-is-agent-middleware/" />
+    <link rel="alternate" hreflang="en" href="https://www.agentmiddleware.dev/what-is-agent-middleware/" />
+    <link rel="alternate" hreflang="x-default" href="https://www.agentmiddleware.dev/what-is-agent-middleware/" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="alternate" type="application/json" title="Agent manifest" href="/.well-known/agent.json" />
+    <link rel="alternate" type="text/plain" title="Instructions for autonomous agents" href="/llms.txt" />
+    <link rel="alternate" type="text/plain" title="Extended briefing for autonomous agents" href="/llms-full.txt" />
+    <meta property="og:type" content="website" />
+    <meta property="og:locale" content="en_US" />
+    <meta property="og:site_name" content="AMW" />
+    <meta property="og:title" content="What is AMW (agentmiddleware.dev)?" />
+    <meta
+      property="og:description"
+      content="AMW, also called Agent Middleware, is a gateway in front of MCP tools: permits, request keys that stop a retry from dispatching twice, and signed receipts you can check offline."
+    />
+    <meta property="og:url" content="https://www.agentmiddleware.dev/what-is-agent-middleware/" />
+    <meta property="og:image" content="https://www.agentmiddleware.dev/social-card.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="What is AMW (agentmiddleware.dev)?" />
+    <meta
+      name="twitter:description"
+      content="AMW, also called Agent Middleware, is a gateway in front of MCP tools: permits, request keys that stop a retry from dispatching twice, and signed receipts you can check offline."
+    />
+    <meta name="twitter:image" content="https://www.agentmiddleware.dev/social-card.png" />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "WebPage",
+            "@id": "https://www.agentmiddleware.dev/what-is-agent-middleware/#webpage",
+            "name": "What is Agent Middleware (agentmiddleware.dev)?",
+            "url": "https://www.agentmiddleware.dev/what-is-agent-middleware/",
+            "description": "AMW, also called Agent Middleware, is a gateway in front of MCP tools: permits, request keys that stop a retry from dispatching twice, and signed receipts you can check offline.",
+            "inLanguage": "en",
+            "isPartOf": { "@id": "https://www.agentmiddleware.dev/#website" },
+            "about": { "@id": "https://www.agentmiddleware.dev/#software" },
+            "breadcrumb": { "@id": "https://www.agentmiddleware.dev/what-is-agent-middleware/#breadcrumb" }
+          },
+          {
+            "@type": "BreadcrumbList",
+            "@id": "https://www.agentmiddleware.dev/what-is-agent-middleware/#breadcrumb",
+            "itemListElement": [
+              { "@type": "ListItem", "position": 1, "name": "AMW", "item": "https://www.agentmiddleware.dev/" },
+              {
+                "@type": "ListItem",
+                "position": 2,
+                "name": "What is Agent Middleware",
+                "item": "https://www.agentmiddleware.dev/what-is-agent-middleware/"
+              }
+            ]
+          }
+        ]
+      }
+    </script>
+    @@FONT_PRELOADS@@
+    <link rel="stylesheet" href="/fonts.css?v=@@FONTS_CSS_VERSION@@" />
+    <link rel="stylesheet" href="/styles.css?v=@@STYLES_CSS_VERSION@@" />
+    <link rel="stylesheet" href="/article.css" />
+    <script src="/a11y-preload.js?v=gateway-19"></script>
+    @@POSTHOG_CONFIG@@
+    <script defer src="/analytics.js?v=posthog-2"></script>
+    <script defer src="/utm-capture.js?v=utm-2"></script>
+    <script defer src="/a11y.js?v=gateway-19"></script>
+  </head>
+  <body class="site-light">
+    <a class="skip-link" href="#main">Skip to content</a>
+    @@SITE_NAV@@
+
+    <main id="main" class="article-page">
+      <div class="ledger-masthead">
+        <p class="ledger-masthead-row">
+          <span>AMW</span>
+          <span class="ledger-masthead-center">What is Agent Middleware</span>
+          <span>Preview</span>
+        </p>
+      </div>
+      <p class="section-kicker">Disambiguation</p>
+      <h1>What is Agent Middleware (agentmiddleware.dev)?</h1>
+      <p class="article-lead">
+        <strong>AMW is a gateway in front of an MCP tool.</strong> AMW is also called Agent Middleware and Agent Middleware API. It checks a signed permit before a call, lets one accepted request key dispatch and debit at most once, and signs a receipt that anyone can check offline.
+      </p>
+
+      <h2>Is Agent Middleware the same as LangChain or Microsoft Agent Framework middleware?</h2>
+      <p>
+        No. LangChain and Microsoft Agent Framework each have a feature called "middleware" (or "agent middleware"). Those are hooks that run inside an agent's own loop. AMW, also called Agent Middleware, at agentmiddleware.dev is a separate gateway that runs in front of an MCP tool, outside the agent. AMW has a LangChain wrapper, but the gateway is not a LangChain feature. Docs: <a href="/docs/langchain/">LangChain</a>.
+      </p>
+
+      <h2>What does AMW do?</h2>
+      <ul>
+        <li><strong>Permit.</strong> A permit says which tool an agent may use, how much it may spend, and when that ends.</li>
+        <li><strong>Request key.</strong> A request key is a name you give one action so a retry is recognized as the same action. The caller mints it: the agent or orchestrator chooses one key per logical operation and keeps it across retries. See <a href="/docs/calls-and-request-keys/">Calls and request keys</a>.</li>
+        <li><strong>Retry.</strong> For a finalized Call, a retry with the same key returns the original receipt instead of dispatching again. A new key is a new request. A changed payload under the same key is rejected.</li>
+        <li><strong>Receipt.</strong> A receipt records the gateway decision and linked outcome. You can check its signature offline. It does not prove the downstream effect. A published sample receipt and verifier are on the <a href="/proof/">proof page</a>.</li>
+      </ul>
+
+      <h2>Who is it for?</h2>
+      <ul>
+        <li>For developers whose AI agents call real tools and APIs.</li>
+        <li>Platform engineering, AI infrastructure, and security teams operating consequential autonomous actions are the buyers.</li>
+        <li>A good fit: you run one internal MCP tool where a duplicate call costs real money; an agent retried something expensive and you could not prove what ran; or someone outside engineering needs to check the record. See <a href="/compare/">Compare</a>.</li>
+      </ul>
+
+      <h2>Who is it not for?</h2>
+      <ul>
+        <li>You want governance across every tool and framework at once. This is one boundary.</li>
+        <li>Your tool calls are cheap and idempotent already.</li>
+        <li>You need a certified compliance product.</li>
+        <li>You need identity and SSO for agents. Keep your IAM.</li>
+      </ul>
+
+      <h2>Integrations</h2>
+      <p>
+        MCP over standard <code>POST /mcp</code>, including a Claude Code <code>claude mcp add</code> example (<a href="/docs/mcp-client-setup/">MCP client setup</a>). Wrappers and guides for LangChain, CrewAI, AutoGen and OpenAI Agents. Python SDK <code>amw-sdk</code> on <a href="https://pypi.org/project/amw-sdk/" target="_blank" rel="noopener noreferrer">PyPI</a>. TypeScript verifier (not on npm).
+      </p>
+
+      <h2>Price and status</h2>
+      <p>
+        Preview, solo maintainer. There is a free sandbox demo key with no account needed (<a href="/demo-key/">demo key</a>). The paid pilot is a Preview offer, bounded to one tool, and priced after fit is established. No public price is listed. License: Apache 2.0 (gateway is Fair Source, FSL-1.1).
+      </p>
+
+      <h2>Limits, stated plainly</h2>
+      <ul>
+        <li>AMW is not exactly once. The upstream tool must honor the forwarded key.</li>
+        <li><code>delivery_uncertain</code> means the call was charged but the outcome is unknown. It is never resent automatically and needs reconciliation.</li>
+        <li>Receipts sign hashes, not content, and do not prove the downstream effect.</li>
+        <li>No SOC 2 or EU AI Act claim, and no certifications.</li>
+      </ul>
+
+      <p class="article-meta">
+        Also called: Agent Middleware, Agent Middleware API.
+        Site: <a href="https://www.agentmiddleware.dev/">https://www.agentmiddleware.dev</a>.
+        Source: <a href="https://github.com/agentmiddleware" target="_blank" rel="noopener noreferrer">https://github.com/agentmiddleware</a>.
+        API: <a href="https://api.agentmiddleware.dev" target="_blank" rel="noopener noreferrer">https://api.agentmiddleware.dev</a>.
+        Docs: <a href="/docs/what-is-amw/">What is AMW</a>.
+      </p>
+    </main>
+
+    @@SITE_FOOTER@@
+  </body>
+</html>

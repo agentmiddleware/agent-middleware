@@ -1,0 +1,16 @@
+{
+  "agent": "codex",
+  "correction": "Deserialize the locked snapshot before comparing it to the expected approved record. Verify that an unfinished earlier record can advance with its original key and permit.",
+  "date": "2026-12-27",
+  "id": "manual-2026-12-27-23956312",
+  "path": "integrations/openai-agent-middleware/src/openai_b2a/runner.py",
+  "pattern": "race-or-concurrency",
+  "pr": 714,
+  "repo": "agentmiddleware/agent-middleware",
+  "resolved": false,
+  "reviewer": "cursor[bot]",
+  "severity": "blocking",
+  "source": "manual",
+  "url": "https://github.com/agentmiddleware/agent-middleware/pull/714",
+  "wrong": "A saved approval without the optional retry_reason field loaded with the correct default but failed the raw JSON comparison on every progress update."
+}

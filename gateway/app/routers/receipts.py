@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import logging
-import uuid
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -10,7 +9,6 @@ from app.core.auth import AuthContext, get_auth_context
 from app.core.config import receipt_issuer
 from app.core.wallet_resolution import resolve_wallet_id
 from app.schemas.resolutions import (
-    ResolutionCreateRequest,
     ResolutionListResponse,
     ResolutionResponse,
     resolution_to_response,
@@ -38,7 +36,6 @@ from app.services.receipt_resolutions import (
     ReceiptResolutionError,
     get_resolution,
     list_wallet_resolutions,
-    resolve_and_settle,
 )
 
 router = APIRouter(prefix="/v1/receipts", tags=["Trust Receipts"])
@@ -87,122 +84,6 @@ async def get_receipt_resolution(
         raise HTTPException(status_code=409, detail=exc.reason) from exc
     if model is None:
         raise HTTPException(status_code=404, detail="resolution_not_found")
-    return resolution_to_response(model)
-
-
-@router.post(
-    "/{receipt_id}/resolution",
-    response_model=ResolutionResponse,
-    responses={
-        403: {"description": "Bootstrap administrator access required"},
-        404: {"description": "Receipt not found"},
-        409: {
-            "description": (
-                "Conflicting outcome, receipt not delivery_uncertain, "
-                "settlement unsupported for this receipt, dispatch send "
-                "still in flight, or abandon requested before park"
-            )
-        },
-    },
-)
-async def create_receipt_resolution(
-    receipt_id: str,
-    body: ResolutionCreateRequest,
-    auth: AuthContext = Depends(get_auth_context),
-) -> ResolutionResponse:
-    """Resolve a delivery_uncertain receipt and settle its debit.
-
-    Bootstrap admin only. Appends a signed resolution-v0.1 record. On
-    confirmed_not_delivered, refunds the linked debit and releases the
-    reserved permit budget. Same-outcome replays are idempotent. Set
-    ``abandon_in_flight_send`` with ``confirmed_not_delivered`` to clear a
-    stranded send stamp after the attempt is parked as delivery_uncertain
-    (dead worker); stamp age alone never unlocks.
-    """
-    auth.require_bootstrap_admin()
-    receipt = await get_receipt_service().get_receipt(receipt_id)
-    if not receipt:
-        raise HTTPException(status_code=404, detail="receipt_not_found")
-    # Allocate the settled-audit id before settlement so a signing outage after
-    # commit still attributes the operation to this operator on replay.
-    settled_audit_event_id = f"audit-{uuid.uuid4().hex[:16]}"
-    try:
-        existing = await get_resolution(receipt_id)
-        model = await resolve_and_settle(
-            receipt_id,
-            body.outcome,
-            abandon_in_flight_send=body.abandon_in_flight_send,
-        )
-        replayed = (
-            existing is not None and existing.resolution_id == model.resolution_id
-        )
-    except ReceiptResolutionError as exc:
-        try:
-            await record_audit_event(
-                event="mcp.receipt_resolution.failed",
-                wallet_id=receipt.wallet_id,
-                endpoint=f"/v1/receipts/{receipt_id}/resolution",
-                auth_source=auth.source,
-                key_id=auth.key_id,
-                ok=False,
-                error=exc.reason,
-                metadata={
-                    "receipt_id": receipt_id,
-                    "outcome": body.outcome,
-                    "permit_id": receipt.permit_id,
-                    "abandon_in_flight_send": body.abandon_in_flight_send,
-                },
-            )
-        except Exception:
-            logger.exception(
-                "Failed to audit rejected receipt resolution for %s", receipt_id
-            )
-        status = 404 if exc.reason == "receipt_not_found" else 409
-        raise HTTPException(status_code=status, detail=exc.reason) from exc
-    except Exception as exc:
-        try:
-            await record_audit_event(
-                event="mcp.receipt_resolution.failed",
-                wallet_id=receipt.wallet_id,
-                endpoint=f"/v1/receipts/{receipt_id}/resolution",
-                auth_source=auth.source,
-                key_id=auth.key_id,
-                ok=False,
-                error="receipt_resolution_failed",
-                metadata={
-                    "receipt_id": receipt_id,
-                    "outcome": body.outcome,
-                    "permit_id": receipt.permit_id,
-                    "abandon_in_flight_send": body.abandon_in_flight_send,
-                },
-            )
-        except Exception:
-            logger.exception(
-                "Failed to audit errored receipt resolution for %s", receipt_id
-            )
-        logger.exception("Receipt resolution settlement failed for %s", receipt_id)
-        raise HTTPException(
-            status_code=503,
-            detail="receipt_resolution_failed",
-        ) from exc
-    await record_audit_event(
-        event="mcp.receipt_resolution.settled",
-        event_id=settled_audit_event_id,
-        wallet_id=receipt.wallet_id,
-        endpoint=f"/v1/receipts/{receipt_id}/resolution",
-        auth_source=auth.source,
-        key_id=auth.key_id,
-        ok=True,
-        metadata={
-            "receipt_id": receipt_id,
-            "resolution_id": model.resolution_id,
-            "outcome": model.outcome,
-            "permit_id": receipt.permit_id,
-            "ledger_entry_id": receipt.ledger_entry_id,
-            "replayed": replayed,
-            "abandon_in_flight_send": body.abandon_in_flight_send,
-        },
-    )
     return resolution_to_response(model)
 
 

@@ -186,15 +186,12 @@ class _Upstream(FakeUpstreamExecutor):
     async def call_tool(
         self, arguments, *, invocation_id, idempotency_key, before_dispatch, **context
     ):
-        self.context = {
-            key: value for key, value in context.items() if key != "before_send"
-        }
+        self.context = context
         return await super().call_tool(
             arguments,
             invocation_id=invocation_id,
             idempotency_key=idempotency_key,
             before_dispatch=before_dispatch,
-            before_send=context.get("before_send"),
         )
 
 

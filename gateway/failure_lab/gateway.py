@@ -812,6 +812,7 @@ class GatewayUnderTest:
                 "budget_released_at": _isoformat(a.budget_released_at),
                 "created_at": _isoformat(a.created_at),
                 "dispatched_at": _isoformat(a.dispatched_at),
+                "upstream_send_started_at": _isoformat(a.upstream_send_started_at),
                 "completed_at": _isoformat(a.completed_at),
             }
             for a in attempts
@@ -1086,7 +1087,12 @@ class GatewayUnderTest:
         (revoke the permit, take the database away), then sets
         ``hold.release`` and observes how the paused call proceeds.
         """
-        if boundary not in ("after_prepare", "after_attach_charge", "after_claim"):
+        if boundary not in (
+            "after_prepare",
+            "after_attach_charge",
+            "after_claim",
+            "after_send_started",
+        ):
             raise ValueError(f"hold_at does not support boundary {boundary!r}")
         from app.services.mcp_dispatch_attempts import McpDispatchAttemptService
 
@@ -1123,6 +1129,19 @@ class GatewayUnderTest:
                 return result
 
             patch(McpDispatchAttemptService, "attach_charge", attach)
+        elif boundary == "after_send_started":
+            original_mark = McpDispatchAttemptService.mark_upstream_send_started
+
+            async def mark_send_started(self: Any, *args: Any, **kwargs: Any) -> Any:
+                result = await original_mark(self, *args, **kwargs)
+                await pause()
+                return result
+
+            patch(
+                McpDispatchAttemptService,
+                "mark_upstream_send_started",
+                mark_send_started,
+            )
         else:
             original_claim = McpDispatchAttemptService.claim_dispatch
 

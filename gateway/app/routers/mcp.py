@@ -155,6 +155,7 @@ from ..trust import (
     PermitValidation,
     PermitWriteContendedError,
     PermitError,
+    PermitReservationRolledBackError,
     PolicyDecision,
     ReceiptWriteContendedError,
     SigningKeyUnavailableError,
@@ -402,28 +403,43 @@ def _context_idempotency_key_sources(
 _MAX_JSON_NESTING_DEPTH = 100
 
 
+# Matches a backslash and the byte after it. Inside a JSON string that pair is
+# one escape; outside a string a backslash is not valid JSON at all.
+_JSON_ESCAPE = re.compile(rb"\\.", re.DOTALL)
+# Deletion table for bytes.translate: every byte except the four brackets.
+_NOT_BRACKET = bytes(range(256)).translate(None, b"[]{}")
+
+
 def _json_nesting_depth_exceeds(body: bytes, limit: int) -> bool:
-    """True when raw JSON bytes nest deeper than ``limit`` outside strings."""
+    """True when raw JSON bytes nest deeper than ``limit`` outside strings.
+
+    Every step before the final loop runs in C and in linear time: escapes are
+    dropped with one ``re.sub`` (a fixed two-byte pattern, so no backtracking),
+    the body is split on double quotes so the odd pieces, which are string
+    contents, can be skipped, and ``bytes.translate`` keeps only bracket bytes.
+    Only those reach the Python loop, and a body with ``limit`` or fewer
+    openers returns at once. An unterminated string swallows the rest of the
+    body. A backslash outside a string is not valid JSON; such a body is
+    refused by the parser that runs next.
+    """
+    pieces = _JSON_ESCAPE.sub(b"", body).split(b'"')
+    structural = b"".join(pieces[0::2]).translate(None, _NOT_BRACKET)
+    if structural.count(b"[") + structural.count(b"{") <= limit:
+        return False
     depth = 0
-    in_string = False
-    escaped = False
-    for byte in body:
-        if in_string:
-            if escaped:
-                escaped = False
-            elif byte == 0x5C:  # backslash
-                escaped = True
-            elif byte == 0x22:  # double quote
-                in_string = False
-        elif byte == 0x22:
-            in_string = True
-        elif byte in (0x7B, 0x5B):  # { or [
+    for byte in structural:
+        if byte in (0x7B, 0x5B):  # { or [
             depth += 1
             if depth > limit:
                 return True
-        elif byte in (0x7D, 0x5D):  # } or ]
+        else:  # } or ]
             depth = max(0, depth - 1)
     return False
+
+
+def _mcp_body_limit() -> int:
+    """Largest MCP request body, in bytes, both transports accept."""
+    return int(get_settings().MCP_MAX_REQUEST_BODY_BYTES)
 
 
 def _reject_non_finite_constant(token: str) -> Any:
@@ -834,6 +850,8 @@ async def handle_messages(
     The request body is a JSON-RPC 2.0 request.
     """
     raw_body = await request.body()
+    if len(raw_body) > _mcp_body_limit():
+        raise HTTPException(status_code=413, detail="Request body too large")
     if _json_nesting_depth_exceeds(raw_body, _MAX_JSON_NESTING_DEPTH):
         # Python 3.11's parser raises RecursionError, not JSONDecodeError, on
         # deep nesting; the standard endpoint already pre-screens raw bytes.
@@ -1473,6 +1491,13 @@ async def _execute_registered_tool(
     record held would name a retry that meets ``idempotency_in_progress``
     forever.
 
+    A ``PermitReservationRolledBackError`` is the same case reached by a fault
+    instead of contention: the local reservation failed before its COMMIT was
+    issued, so nothing is reserved and the record is released the same way.
+    The caller is answered ``internal_error``, not -32005, and the key is free
+    for the retry. A fault raised by the COMMIT itself is not that type and
+    keeps the record, because the reservation may have been applied.
+
     Releasing it is what makes the retryable answer true rather than merely
     polite. Reconciliation deliberately does not delete uncharged local
     records, so a record left in progress would meet every retry of that key
@@ -1531,10 +1556,12 @@ async def _execute_registered_tool(
         raise
     except (Exception, asyncio.CancelledError) as exc:
         # The three contention types are provably pre-effect wherever they
-        # escape. Any other fault is only proven pre-charge while it is still in
-        # the span before the reserve: nothing there takes a reservation, a
-        # prepared attempt, a quote or a charge, so the owned record is all that
-        # is left holding. Past it, the inner branches own their cleanup.
+        # escape, and so is a local reservation that failed before its COMMIT
+        # was issued: its transaction rolled back, so it holds nothing. Any
+        # other fault is only proven pre-charge while it is still in the span
+        # before the reserve: nothing there takes a reservation, a prepared
+        # attempt, a quote or a charge, so the owned record is all that is
+        # left holding. Past it, the inner branches own their cleanup.
         # Deliberate typed outcomes keep their record on purpose and are never
         # swept up here.
         contended = isinstance(
@@ -1543,6 +1570,7 @@ async def _execute_registered_tool(
                 AuditChainContendedError,
                 ReceiptWriteContendedError,
                 PermitWriteContendedError,
+                PermitReservationRolledBackError,
             ),
         )
         if not contended and (
@@ -1553,7 +1581,7 @@ async def _execute_registered_tool(
         # A denied or rolled-back reserve has no hold. Other post-reserve
         # branches handle their own use unless this is an unaccepted action.
         precharge = not owned_record.get("past_precharge_span") or isinstance(
-            exc, PermitWriteContendedError
+            exc, (PermitWriteContendedError, PermitReservationRolledBackError)
         )
         record_id = owned_record.get("record_id")
         record_key = owned_record.get("key", idempotency_key)
@@ -1573,10 +1601,11 @@ async def _execute_registered_tool(
                     else {GOVERNED_MCP_IDEMPOTENCY_ENDPOINT, endpoint}
                 ):
                     try:
-                        # A retryable contention here proves no effect. The
-                        # approval stays consumed, but retrying the released key
-                        # can then obtain a signed human_approval_consumed denial.
-                        # An interrupted approval has no such rollback proof.
+                        # A retryable contention or a rolled-back reservation
+                        # here proves no effect. The approval stays consumed,
+                        # but retrying the released key can then obtain a
+                        # signed human_approval_consumed denial. An interrupted
+                        # approval has no such rollback proof.
                         if (
                             not contended
                             and approval is not None
@@ -2026,7 +2055,13 @@ async def _execute_registered_tool_inner(
     demo_replay = None
     demo_settings = get_settings()
     demo_tools = demo_settings.demo_allowed_tools_list
-    if demo_tools or demo_settings.MCP_DEMO_ECHO_ENABLED:
+    # Fail closed: with the demo tenant on, an empty allow-list must deny
+    # demo wallets every tool rather than skip this gate.
+    if (
+        demo_tools
+        or demo_settings.MCP_DEMO_ECHO_ENABLED
+        or demo_settings.ENABLE_DEMO_TENANT
+    ):
         demo_wallet = await _is_demo_wallet(wallet_id)
         dedicated_demo = demo_settings.MCP_DEMO_ECHO_ENABLED and (
             demo_wallet or auth.tenant == DEMO_TENANT_LABEL
@@ -2060,7 +2095,7 @@ async def _execute_registered_tool_inner(
                     status_code=stored.status_code,
                 ),
             )
-        elif demo_wallet and demo_tools and tool_name not in demo_tools:
+        elif demo_wallet and tool_name not in demo_tools:
             raise OriginDenied("demo_tool_not_allowed")
 
     _ensure_local_mcp_tools_registered()
@@ -3293,6 +3328,7 @@ async def _execute_registered_tool_inner(
         tool_name=tool_name,
         arguments=arguments,
         effective_request_payload=effective_request_payload,
+        effective_request_hash=effective_request_hash,
         wallet_id=wallet_id,
         key_id=auth.key_id,
         permit_id=permit_id,
@@ -3879,6 +3915,12 @@ class _InvocationContext:
     tool_name: str
     arguments: dict[str, Any]
     effective_request_payload: dict[str, Any]
+    # Hash of the admitted request, computed before execution. Receipts for
+    # local calls carry this hash, never a hash of the payload after the
+    # handler runs: a handler that mutates a nested argument would otherwise
+    # change the stored hash and defeat receipt-based lookups for its own
+    # call.
+    effective_request_hash: str
     wallet_id: str
     key_id: str | None
     permit_id: str | None
@@ -4096,16 +4138,21 @@ async def _reserve_governed_invocation(
                 estimated_credits=call.registered_cost,
                 key_id=call.key_id,
                 arguments=call.arguments,
+                request_hash=effective_request_hash,
             )
         )
         try:
+            # A PermitReservationRolledBackError from here reaches the
+            # governed wrapper, which releases the in-progress record so the
+            # same key can be retried. A fault raised by the reservation's
+            # COMMIT is not that type: the wrapper keeps the record.
             permit_validation = await asyncio.shield(reservation)
         except asyncio.CancelledError as exc:
 
             async def unwind_reservation() -> None:
                 try:
                     verdict = await reservation
-                except PermitWriteContendedError:
+                except (PermitWriteContendedError, PermitReservationRolledBackError):
                     # The counter transaction rolled back. Restore the
                     # wrapper's pre-reservation cleanup without decrementing
                     # any other caller's counters or freeing a spent approval.
@@ -4265,6 +4312,7 @@ async def _dispatch_local_after_charge(
                             request_payload=call.effective_request_payload,
                             arguments=call.arguments,
                             ledger_entry_id=charge_result.entry_id,
+                            request_hash=call.effective_request_hash,
                         ),
                         "refund_reconciliation_status": "pending",
                         **_approval_metadata(call.approval_check),
@@ -4286,7 +4334,8 @@ async def _dispatch_local_after_charge(
                     endpoint=call.idempotency_endpoint,
                     idempotency_key=call.idempotency_key,
                     tool_name=call.tool_name,
-                    request_payload=call.effective_request_payload,
+                    request_payload=None,
+                    request_hash=call.effective_request_hash,
                     arguments=call.arguments,
                     registered_cost=call.registered_cost,
                     credits_charged=credits_charged,
@@ -4418,6 +4467,7 @@ async def _dispatch_local_after_charge(
                     request_payload=call.effective_request_payload,
                     arguments=call.arguments,
                     ledger_entry_id=charge_result.entry_id,
+                    request_hash=call.effective_request_hash,
                 ),
                 **_approval_metadata(call.approval_check),
             },
@@ -4433,7 +4483,8 @@ async def _dispatch_local_after_charge(
                 endpoint=call.idempotency_endpoint,
                 idempotency_key=call.idempotency_key,
                 tool_name=call.tool_name,
-                request_payload=call.effective_request_payload,
+                request_payload=None,
+                request_hash=call.effective_request_hash,
                 arguments=call.arguments,
                 registered_cost=call.registered_cost,
                 audit_event_id=audit_event.event_id,
@@ -4506,6 +4557,7 @@ async def _finalize_local_success(
                             request_payload=call.effective_request_payload,
                             arguments=call.arguments,
                             ledger_entry_id=charge_result.entry_id,
+                            request_hash=call.effective_request_hash,
                         ),
                         **_approval_metadata(call.approval_check),
                     },
@@ -4518,7 +4570,8 @@ async def _finalize_local_success(
                             wallet_id=call.wallet_id,
                             key_id=call.key_id,
                             tool=call.tool_name,
-                            request_payload=call.effective_request_payload,
+                            request_payload=None,
+                            request_hash=call.effective_request_hash,
                             response_payload=response_payload,
                             ledger_entry_id=charge_result.entry_id,
                             credits_authorized=call.registered_cost,
@@ -4667,6 +4720,23 @@ async def _charge_and_checkpoint(
     return charge_result, credits_charged, dispatch_attempt
 
 
+def _dispatch_result_byte_limit(executor: Any) -> int:
+    """Byte bound for durably storing one upstream dispatch's result.
+
+    The executing adapter's own configuration wins: a named upstream may
+    allow larger results than the legacy slot, and a result its adapter
+    accepted must not be rejected at persistence time, after the dispatch
+    was charged. Executors without an upstream configuration (including
+    the legacy slot's adapter, whose configuration mirrors the setting)
+    fall back to the legacy ``MCP_UPSTREAM_MAX_RESPONSE_BYTES``.
+    """
+    configuration = getattr(executor, "configuration", None)
+    limit = getattr(configuration, "max_response_bytes", None)
+    if isinstance(limit, int) and limit > 0:
+        return limit
+    return settings.MCP_UPSTREAM_MAX_RESPONSE_BYTES
+
+
 async def _execute_upstream_after_charge(
     *,
     executor: Any,
@@ -4696,6 +4766,11 @@ async def _execute_upstream_after_charge(
 ) -> dict[str, Any]:
     """Dispatch once and durably classify every post-charge remote outcome."""
 
+    # Every durable completion below stores a result this executor
+    # produced or a terminal payload about it, so all of them use the
+    # executing adapter's own response byte limit, not the legacy slot's.
+    max_result_bytes = _dispatch_result_byte_limit(executor)
+
     # The upstream client can wrap checkpoint failures during session teardown.
     # Preserve the local denial code without weakening the terminal write fence.
     intent_rejection: str | None = None
@@ -4724,7 +4799,7 @@ async def _execute_upstream_after_charge(
             state="response_rejected",
             result_payload=(terminal_payload if persist_terminal_payload else None),
             error_code=error_code,
-            max_result_bytes=settings.MCP_UPSTREAM_MAX_RESPONSE_BYTES,
+            max_result_bytes=max_result_bytes,
         )
         await _raise_charged_upstream_failure(
             reason="response_rejected",
@@ -4778,7 +4853,7 @@ async def _execute_upstream_after_charge(
                 state="returned_error",
                 result_payload=exc.result.payload,
                 error_code="upstream_returned_error",
-                max_result_bytes=settings.MCP_UPSTREAM_MAX_RESPONSE_BYTES,
+                max_result_bytes=max_result_bytes,
             )
         except DispatchResultRejectedError as persistence_error:
             await raise_response_rejected(
@@ -4830,7 +4905,7 @@ async def _execute_upstream_after_charge(
                 credits_charged=credits_charged,
                 result_payload=terminal_payload,
                 error_code=intent_rejection or exc.http_error_code or exc.code,
-                max_result_bytes=settings.MCP_UPSTREAM_MAX_RESPONSE_BYTES,
+                max_result_bytes=max_result_bytes,
             )
         except DispatchAttemptConflictError:
             # Any dispatch conflict here means the durable row may have been
@@ -4870,7 +4945,7 @@ async def _execute_upstream_after_charge(
             state="delivery_uncertain",
             result_payload=terminal_payload,
             error_code=exc.http_error_code or "delivery_uncertain",
-            max_result_bytes=settings.MCP_UPSTREAM_MAX_RESPONSE_BYTES,
+            max_result_bytes=max_result_bytes,
         )
         logger.warning(
             "mcp_upstream_delivery_uncertain",
@@ -4916,7 +4991,7 @@ async def _execute_upstream_after_charge(
             state="succeeded",
             result_payload=upstream_result.payload,
             error_code=None,
-            max_result_bytes=settings.MCP_UPSTREAM_MAX_RESPONSE_BYTES,
+            max_result_bytes=max_result_bytes,
         )
     except DispatchResultRejectedError as persistence_error:
         await raise_response_rejected(
@@ -5563,6 +5638,7 @@ async def _finalize_governed_denial(
     response_extra_data: dict[str, Any] | None = None,
     approval_id: str | None = None,
     counterparty: str | None = None,
+    request_hash: str | None = None,
 ) -> dict[str, Any]:
     """Sign a non-success governed receipt and record the idempotent outcome.
 
@@ -5621,7 +5697,10 @@ async def _finalize_governed_denial(
             wallet_id=wallet_id,
             key_id=key_id,
             tool=tool_name,
-            request_payload=request_payload or arguments,
+            request_payload=(
+                (request_payload or arguments) if request_hash is None else None
+            ),
+            request_hash=request_hash,
             response_payload=response_payload or {"error": reason},
             ledger_entry_id=ledger_entry_id,
             credits_authorized=registered_cost,
@@ -5725,6 +5804,7 @@ async def _finalize_unrefunded_failure(
     response_hash_override: str | None = None,
     approval_id: str | None = None,
     counterparty: str | None = None,
+    request_hash: str | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     """Persist the signed failure and its exact-once operator work item.
 
@@ -5756,7 +5836,10 @@ async def _finalize_unrefunded_failure(
             permit_id=permit_model.permit_id,
             key_id=key_id,
             tool_name=tool_name,
-            request_payload=request_payload or arguments,
+            request_payload=(
+                (request_payload or arguments) if request_hash is None else None
+            ),
+            request_hash=request_hash,
             ledger_entry_id=ledger_entry_id,
             credits_authorized=registered_cost,
             credits_charged=credits_charged,
@@ -6072,9 +6155,17 @@ def _trust_metadata(
     request_payload: dict[str, Any] | None,
     arguments: dict[str, Any],
     ledger_entry_id: str | None = None,
+    request_hash: str | None = None,
 ) -> dict[str, Any]:
+    # Callers that already hashed the admitted request pass it in: the
+    # payload object can be mutated by a local handler after admission,
+    # and the audit hash must stay the admission hash the receipt carries.
     metadata: dict[str, Any] = {
-        "request_hash": sha256_hex(request_payload or arguments),
+        "request_hash": (
+            request_hash
+            if request_hash is not None
+            else sha256_hex(request_payload or arguments)
+        ),
     }
     if permit_id:
         metadata["permit_id"] = permit_id

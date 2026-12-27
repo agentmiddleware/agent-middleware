@@ -5,6 +5,20 @@ One operation can reach dispatch at most once across authorizations, keys,
 permits and wallets sharing the same AMW database. A matching replay still
 uses AMW's normal request-key lookup.
 
+## Issuing refund grants
+
+Follow the [refund operation contract](refund-operation-contract.md) when a
+refund can move between agents. Load the approved installment from durable
+storage before signing. Preserve its principal, provider account, payment,
+amount, currency and sequence. A missing or conflicting source record needs
+human review. Never let a model assign a replacement ID.
+
+Configure every public alias for the same account and resource namespace
+with the same `provider_target` and principal. Keep test and live accounts
+separate. Each grant still names the exact tool and upstream route. Changing
+the namespace changes the logical hash, so check the alias mapping before
+issuing a new grant. The gateway cannot discover equivalent accounts.
+
 ## Configuration
 
 Apply the Alembic migrations on every replica before enabling policies. Keep

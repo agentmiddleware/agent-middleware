@@ -407,7 +407,9 @@ python3 scripts/railway_restore_evidence.py \
 ```
 
 Use one private UTF-8 JSON file outside Git, at most 64 KiB, owned by the
-operator with mode 0400 or 0600. Use a regular file without a symlink.
+operator with mode 0400 or 0600. Use a regular file without symlinks or
+additional hard links. The validator checks the resolved parent directories
+for a `.git` directory or file, including linked worktree markers.
 Exclude credentials, URLs, row data, payloads, keys and signatures.
 Include exactly the following objects and fields with no duplicate keys.
 

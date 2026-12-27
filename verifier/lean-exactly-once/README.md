@@ -23,8 +23,10 @@ those tests consume has its full provenance in this repository.
 - `MyProofProject/ExactlyOnceV2.lean`: the v2 model. It extends the v1
   state with issued permits as (permit id, scope) pairs, a consumed
   permit set, ledger entries and receipts as (key, permit, scope)
-  triples, and a denial count. `invoke` replays a seen key with zero
-  state change, accepts under a valid unconsumed permit for the scope
+  triples, and a denial count. `invoke` replays a seen key under the
+  same permit and scope with zero state change, denies a seen key
+  under a different permit or scope (the permit is the payer),
+  accepts under a valid unconsumed permit for the scope
   (consuming the permit, appending exactly one entry and one receipt),
   and otherwise denies, touching only the denial count. It proves, over
   any operation sequence: entries per key at most one and entries equal
@@ -34,12 +36,13 @@ those tests consume has its full provenance in this repository.
 - `conformance/GenVectorsV2.lean`: the v2 generator. It executes the
   model over all operation sequences up to length 2 over a 7-operation
   alphabet (issues, accepts, retries, a shared-permit race, a
-  never-issued permit, a scope mismatch) plus 10 longer scenarios, and
+  never-issued permit, a scope mismatch) plus 12 longer scenarios
+  (including two P2 shapes), and
   prints the vectors (per-step accepted/replayed/denied outcomes, final
   entries, receipts, and consumed permits) as JSON.
 - `gateway/tests/fixtures/lean_exactly_once_vectors_v2.json` and
   `gateway/tests/test_lean_exactly_once_conformance_v2.py` (in the
-  gateway tree): the 67 generated vectors and the test that replays
+  gateway tree): the 69 generated vectors and the test that replays
   them against the real governed invoke route (POST /mcp/messages with
   real permits from POST /v1/permits), comparing per-step classification
   and final product state (ledger debits, success receipts, (key,
@@ -58,18 +61,21 @@ the fixed per-call price. The gateway also writes signed denial
 receipts; the model's receipts are success receipts only, so denial
 receipts are not compared.
 
-Known divergences (probes in the gateway test file, not vector
-failures): the gateway binds an idempotency key to its first attempt
-under a real permit. A key denied under a real permit and retried under
-a fresh valid permit is accepted by the model but errors
-`idempotency_key_reused` in the gateway (P1); a key accepted under one
-permit and retried under a different valid permit replays in the model
-but errors `idempotency_key_reused` in the gateway (P2). In both probes
-the exactly-once safety effect holds: no second dispatch, no second
-debit. A denial for a permit that does not exist does not bind the key;
-the binding is created only by denials under a real permit. The vectors
-avoid both shapes by construction: each key is bound to one fixed
-(permit, scope) pair and only retried identically.
+Divergence status (probes in the gateway test file): the gateway
+binds an idempotency key to its first attempt under a real permit.
+P2 is decided as policy (the permit is the payer): a key accepted
+under one permit and retried under a different permit now denies in
+the model exactly as the gateway errors `idempotency_key_reused`, and
+the two P2 shapes are gated vectors. P1 still diverges: a key denied
+under a real permit and retried under a fresh valid permit is
+accepted by the model but errors `idempotency_key_reused` in the
+gateway; it remains a probe, not a vector, for its own gateway-side
+track. In both shapes the exactly-once safety effect holds: no
+second dispatch, no second debit. A denial for a permit that does
+not exist does not bind the key; the binding is created only by
+denials under a real permit. Apart from the two P2 scenarios, each
+key is bound to one fixed (permit, scope) pair and only retried
+identically, so the P1 shape stays avoided by construction.
 
 The model proves properties of the model. The conformance tests are what
 tie it to the gateway implementation: they replay every vector against

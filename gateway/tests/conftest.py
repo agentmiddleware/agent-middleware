@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
 
+import aiosqlite
 import pytest
 import pytest_asyncio
 from sqlalchemy import DateTime, event, inspect as sa_inspect, text
@@ -135,6 +136,38 @@ def iter_routes(routes):
 _LANGFUSE_FIELDS = ("LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY", "LANGFUSE_HOST")
 for _name in _LANGFUSE_FIELDS:
     os.environ[_name] = ""
+
+
+def _return_the_first_stop_from_every_aiosqlite_stop() -> None:
+    """Keep event loop teardown from hanging on a half-closed connection.
+
+    When a request is cancelled while SQLAlchemy closes an invalidated
+    connection, SQLAlchemy calls ``Connection.stop()`` and also leaves
+    ``Connection.close()`` running, which calls ``stop()`` again. The worker
+    thread exits at the first stop, so in aiosqlite 0.22.1 the future of the
+    second is never resolved, and ``asyncio.Runner.close()`` can wait for it
+    forever. Waiting for the pending close in a fixture would hang the same
+    way, because that close cannot finish. The first future resolves when the
+    connection has closed, so every caller gets that one.
+
+    This applies to the whole test process, not to one fixture, because tests
+    also run their own loops through ``asyncio.run`` and ``TestClient``.
+    The gateway's own engine does not need it (see ``_SingleStopConnection``
+    in ``app/db/database.py``), but tests that build their own engine do.
+    Remove it once aiosqlite does this itself.
+    ``tests/test_sqlite_connection_stop.py`` fails without it.
+    """
+    original_stop = aiosqlite.Connection.stop
+
+    def stop(self):
+        if not hasattr(self, "_first_stop"):
+            self._first_stop = original_stop(self)
+        return self._first_stop
+
+    aiosqlite.Connection.stop = stop
+
+
+_return_the_first_stop_from_every_aiosqlite_stop()
 
 
 @pytest.fixture(autouse=True)
@@ -582,3 +615,13 @@ def _clear_verified_api_key_cache():
     clear_verified_key_cache()
     yield
     clear_verified_key_cache()
+
+
+@pytest.fixture(autouse=True)
+def _clear_public_dependency_report_cache():
+    """Keep the cached /health/dependencies report from leaking across tests."""
+    from app.core.health import reset_public_dependency_report_cache
+
+    reset_public_dependency_report_cache()
+    yield
+    reset_public_dependency_report_cache()

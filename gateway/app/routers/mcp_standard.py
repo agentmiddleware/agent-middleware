@@ -124,6 +124,7 @@ from app.routers.mcp import (
     _intent_header,
     _internal_error,
     _json_nesting_depth_exceeds,
+    _mcp_body_limit,
     _loads_strict_json,
     _public_jsonrpc_message,
     _terminal_record_contended_data,
@@ -449,6 +450,41 @@ def _effective_unkeyed_retry_window(
     return min(window, max(ttl_seconds, 0))
 
 
+def _client_key_required_tools() -> set[str]:
+    """Parsed ``MCP_IDEMPOTENCY_KEY_REQUIRED_TOOLS``."""
+    return {
+        item.strip()
+        for item in get_settings().MCP_IDEMPOTENCY_KEY_REQUIRED_TOOLS.split(",")
+        if item.strip()
+    }
+
+
+async def unmatched_client_key_required_tools() -> list[str]:
+    """Listed names that match no executable tool, so protect nothing."""
+    listed = _client_key_required_tools() - {"*"}
+    if not listed:
+        return []
+    services = await get_service_registry().list_executable()
+    return sorted(listed - {service["service_id"] for service in services})
+
+
+def _client_key_required(record: dict[str, Any] | None) -> bool:
+    """Whether this tool is listed in MCP_IDEMPOTENCY_KEY_REQUIRED_TOOLS.
+
+    A listed tool gets no derived retry key: the retry window only covers a
+    retry that arrives inside it, and a later one would dispatch and bill
+    again. ``*`` lists every upstream-backed tool.
+    """
+    if record is None:
+        return False
+    listed = _client_key_required_tools()
+    if not listed:
+        return False
+    if "*" in listed and record.get("execution_backend") == "upstream_mcp":
+        return True
+    return record.get("service_id") in listed
+
+
 async def _acquire_unkeyed_retry_lock(wallet_id: str, lock_key: str) -> str:
     """Serialize slot selection for one call identity; return the lock row id.
 
@@ -507,7 +543,8 @@ async def _resolve_unkeyed_retry(
 
     Returns ``(idempotency_key, permit_id)``, or None when no slot applies and
     the caller must refuse the unkeyed call (SEL-498): read-only tools (a replay would serve a
-    stale read), the window disabled, or an enterprise bearer that fails
+    stale read), the window disabled, a tool listed in
+    MCP_IDEMPOTENCY_KEY_REQUIRED_TOOLS, or an enterprise bearer that fails
     verification (the governed pipeline denies that call regardless).
 
     Under a per-identity lock:
@@ -526,6 +563,8 @@ async def _resolve_unkeyed_retry(
     )
     wallet_id = auth.wallet_id
     if window <= 0 or not wallet_id or (record is not None and record.get("read_only")):
+        return None
+    if _client_key_required(record):
         return None
     try:
         principal = _verified_enterprise_principal(auth.enterprise_bearer_token)
@@ -918,7 +957,8 @@ async def _governed_tools_call(
     else:
         if not client_idempotency_key:
             # No client key and no deterministic retry slot (read-only tool,
-            # window 0, or an unverifiable enterprise bearer). A random
+            # window 0, a tool listed in MCP_IDEMPOTENCY_KEY_REQUIRED_TOOLS,
+            # or an unverifiable enterprise bearer). A random
             # per-attempt key would let a lost-response retry dispatch and
             # bill twice, so refuse before any permit, dispatch, or charge
             # (SEL-498 / #208).
@@ -1298,6 +1338,20 @@ class _SdkTransportResponse(Response):
             if message["type"] != "http.request":
                 break
             body.extend(message.get("body", b""))
+            if len(body) > _mcp_body_limit():
+                too_large = JSONResponse(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {
+                            "code": -32600,
+                            "message": "Request body too large",
+                        },
+                    },
+                    status_code=413,
+                )
+                await too_large(scope, receive, send)
+                return
             if not message.get("more_body", False):
                 break
 

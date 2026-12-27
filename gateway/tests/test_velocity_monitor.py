@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import json
 import logging
-import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from unittest.mock import MagicMock
@@ -16,6 +15,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select
 
+from app.core.config import get_settings
 from app.core.time import to_naive_utc
 from app.db.database import get_session_factory
 from app.db.models import (
@@ -30,6 +30,7 @@ from app.services.velocity_monitor import (
     VelocityCheckResult,
     VelocityMonitor,
 )
+from tests.test_trust_helpers import provision_agent_wallet
 
 
 class TestVelocityCheckResult:
@@ -294,30 +295,26 @@ async def _seed_freeze_ready_wallet(
     hourly_spent: Decimal = Decimal("5"),
     hourly_limit: Decimal = Decimal("1"),
 ) -> str:
-    """Seed a wallet that trips the freeze branch on the next charge."""
-    from app.core.config import get_settings
-
+    """Provision a wallet and set conditions for the next velocity check."""
     if velocity_alerts_triggered is None:
         velocity_alerts_triggered = get_settings().VELOCITY_FREEZE_THRESHOLD
 
-    wallet_id = f"agt-vfa-{uuid.uuid4().hex[:12]}"
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        provisioned = await provision_agent_wallet(client)
+    wallet_id: str = provisioned["agent_wallet_id"]
+
     factory = get_session_factory()
     async with factory() as session:
         async with session.begin():
-            session.add(
-                WalletModel(
-                    wallet_id=wallet_id,
-                    wallet_type="agent",
-                    owner_name="velocity freeze observability probe",
-                    email=f"{wallet_id}@example.com",
-                    balance=Decimal("100"),
-                    status=status,
-                    hourly_limit=hourly_limit,
-                    daily_limit=Decimal("1000000"),
-                    hourly_spent=hourly_spent,
-                    velocity_alerts_triggered=velocity_alerts_triggered,
-                )
-            )
+            wallet = await session.get(WalletModel, wallet_id)
+            assert wallet is not None
+            assert wallet.status == "active"
+            wallet.status = status
+            wallet.hourly_limit = hourly_limit
+            wallet.daily_limit = Decimal("1000000")
+            wallet.hourly_spent = hourly_spent
+            wallet.velocity_alerts_triggered = velocity_alerts_triggered
     return wallet_id
 
 
@@ -433,7 +430,9 @@ async def test_auto_freeze_writes_audit_and_telemetry_after_commit(clean_databas
 
 
 @pytest.mark.anyio
-async def test_repeated_velocity_hits_on_frozen_wallet_do_not_add_rows(clean_database):
+async def test_repeated_velocity_hits_on_frozen_wallet_do_not_add_rows(
+    clean_database, caplog
+):
     wallet_id = await _seed_freeze_ready_wallet()
     monitor = VelocityMonitor()
     first = await monitor.check_and_record_charge(wallet_id, Decimal("1"))
@@ -449,8 +448,31 @@ async def test_repeated_velocity_hits_on_frozen_wallet_do_not_add_rows(clean_dat
     await monitor.notify_committed_freeze(wallet_id)
     assert await _table_counts(wallet_id) == (1, 1, 1)
 
-    await monitor.notify_committed_freeze(wallet_id, freeze=first.freeze_record)
+    factory = get_session_factory()
+    async with factory() as session:
+        original = await session.get(
+            ControlPlaneAuditEventModel, first.freeze_record.audit_event_id
+        )
+        assert original is not None
+        original_created_at = original.created_at
+        original_chain_hash = original.chain_hash
+
+    with caplog.at_level(logging.ERROR, logger="app.services.velocity_monitor"):
+        await monitor.notify_committed_freeze(wallet_id, freeze=first.freeze_record)
     assert await _table_counts(wallet_id) == (1, 1, 1)
+    assert not [
+        record
+        for record in caplog.records
+        if record.name == "app.services.velocity_monitor"
+        and record.levelno >= logging.ERROR
+    ]
+    async with factory() as session:
+        repeated = await session.get(
+            ControlPlaneAuditEventModel, first.freeze_record.audit_event_id
+        )
+        assert repeated is not None
+        assert repeated.created_at == original_created_at
+        assert repeated.chain_hash == original_chain_hash
 
 
 @pytest.mark.anyio

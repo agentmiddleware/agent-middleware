@@ -115,6 +115,7 @@ class FreezeRecord:
     billing_alert_id: str
     audit_event_id: str
     episode_key: str
+    frozen_at: datetime
 
 
 class VelocityCheckResult:
@@ -361,6 +362,7 @@ class VelocityMonitor:
                 billing_alert_id=alert_id,
                 audit_event_id=f"vfz-{episode_key}",
                 episode_key=episode_key,
+                frozen_at=to_naive_utc(now),
             )
 
             logger.warning(
@@ -420,6 +422,9 @@ class VelocityMonitor:
             await record_audit_event(
                 event="wallet.frozen.spend_velocity",
                 event_id=event_id,
+                # The audit chain compares timestamps when deduplicating, so
+                # every notification for this episode must use the same time.
+                created_at=freeze.frozen_at,
                 wallet_id=freeze.wallet_id,
                 auth_source="system",
                 ok=False,

@@ -720,8 +720,6 @@ class _HangingUpstreamExecutor:
         invocation_id: str,
         idempotency_key: str,
         before_dispatch: Callable[[], Awaitable[None]],
-        before_send=None,
-        **_kwargs,
     ) -> UpstreamMcpResult:
         self.calls.append(
             {
@@ -731,8 +729,6 @@ class _HangingUpstreamExecutor:
             }
         )
         await before_dispatch()
-        if before_send is not None:
-            await before_send()
         self.dispatch_count += 1
         self.started.set()
         await self.release.wait()

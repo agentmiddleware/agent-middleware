@@ -38,10 +38,7 @@ from app.services.ownership import (
     require_permit_issuer,
     require_permit_party,
 )
-from app.services.resolution_links import (
-    settlement_receipt_link,
-    settlement_resolution_link,
-)
+from app.services.resolution_links import settlement_receipt_link
 from app.services.wallet_hierarchy import wallet_strictly_governs
 import hashlib
 
@@ -62,7 +59,7 @@ def register_permit_upstream_status_lookup(
     """Register a read-only async action-permit lookup in the MCP registry.
 
     The origin must exactly match the stored dispatch origin. Lookups receive
-    the forwarded key persisted on the attempt at claim time. A pre-067 attempt
+    the forwarded key persisted on the attempt at claim time. A pre-065 attempt
     leaves that column NULL: action calls then match on invocation_id only, and
     non-action calls still pass the raw idempotency key they forwarded.
     Delegated registration validates async callables and replaces prior
@@ -1944,11 +1941,7 @@ class PermitService:
         ``failed_unrefunded`` receipt counts as consumed unless its refund
         is proven complete -- an exactly-matching refund ledger entry *and*
         an idempotency record carrying the resolved reconciliation state --
-        so a half-finished refund is never credited back twice. A
-        ``delivery_uncertain`` receipt with a signed
-        ``confirmed_not_delivered`` resolution is excluded only when both
-        ``debit_refunded_at`` and ``budget_released_at`` are set, so an
-        incomplete settlement is never credited back twice.
+        so a half-finished refund is never credited back twice.
 
         Read-only: it issues no writes and takes no locks, which is what
         lets ``reconcile_budgets`` reuse it to *report* drift on live
@@ -2122,7 +2115,12 @@ class PermitService:
                     )
                     .join(McpDispatchAttemptModel, settlement_receipt_link())
                     .where(
-                        settlement_resolution_link(),
+                        cast(
+                            ColumnElement[bool],
+                            cast(Any, ReceiptResolutionModel.evidence_hash).is_not(
+                                None
+                            ),
+                        ),
                         cast(
                             ColumnElement[bool],
                             cast(Any, ReceiptModel.receipt_id).in_(

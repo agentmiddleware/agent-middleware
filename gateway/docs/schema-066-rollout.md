@@ -1,24 +1,28 @@
-# Schema 066 for wire send fence
+# Schema 066: evidence for operator receipt resolutions
 
-`066_wire_send_started_at` follows `065_resolution_probe_count`. It adds a
-nullable `wire_send_started_at` column on `mcp_dispatch_attempts`. The
-pre-`call_tool` fence stamps this under a row lock so
-`confirmed_not_delivered` settlement cannot refund while a claimed worker
-is about to deliver. Terminal completion (including `delivery_uncertain`)
-clears the stamp. The change is additive and nullable.
+Migration `066_resolution_evidence` revises `065_receipt_forwarded_key_hash`.
+It adds nullable `evidence` (canonical JSON text) and `evidence_hash` (SHA-256)
+columns to `receipt_resolutions`. Existing rows remain unchanged and retain
+resolution-v0.1 signatures. Operator writes use resolution-v0.2 and sign the
+evidence hash. Application writes cap canonical evidence at 16 KiB.
 
 ## Compatibility release
 
-A 065 image cannot restart against 066. Qualify the candidate on disposable
-PostgreSQL first. Follow the [coordinated upgrade](schema-059-rollout.md)
-through `065_resolution_probe_count`, then apply `066_wire_send_started_at`.
-Verify that `alembic current` and the image's single `alembic heads` result
-both identify `066_wire_send_started_at`. Existing attempt rows keep a NULL
-stamp until a fence runs.
+Boot requires the packaged migration head. Qualify the 066 image and upgrade
+from 065 against disposable PostgreSQL before scheduling the production
+maintenance window. Apply migration 066 before starting the 066 image. No
+staging or production migration is part of this change.
 
 ## Rollback boundary
 
-Quiesce governed upstream dispatch and settlement. Downgrade drops
-`wire_send_started_at` and loses in-flight fence stamps. Prefer rolling
-forward with a 066-compatible image when operators already depend on that
-fence. Never invent stamps during recovery.
+Downgrading drops both evidence columns only while all rows are v0.1. The
+migration refuses downgrade if evidence is present, preserving signed v0.2
+evidence.
+Export resolutions, original portable receipts, and trusted public keys first.
+An older application cannot validate v0.2 signatures. Restore a database backup
+from before the first v0.2 append if an older image is required. Downgrade and
+re-upgrade are safe only while all rows are v0.1 (or the table is empty).
+
+Refund ledger entries survive downgrade. A schema rollback does not reverse
+credits or recover the signed refund intent. Never delete a resolution to
+retry a refund; repeat the original operator request on the 066 application.

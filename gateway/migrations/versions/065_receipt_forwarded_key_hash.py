@@ -1,13 +1,13 @@
 """Add forwarded-key provenance for receipts and dispatch attempts.
 
-Revision ID: 067_receipt_forwarded_key_hash
-Revises: 066_wire_send_started_at
+Revision ID: 065_receipt_forwarded_key_hash
+Revises: 064_caller_intent_id
 
 Adds nullable ``receipts.forwarded_idempotency_key_hash``,
 ``mcp_dispatch_attempts.forwarded_idempotency_key``, and
 ``mcp_dispatch_attempts.upstream_send_started_at``. Existing rows stay NULL.
 Receipt signatures do not cover the hash when it is absent, so receipts issued
-before 067 keep verifying. The attempt key column stores the exact ``fwd1-`` or
+before 065 keep verifying. The attempt key column stores the exact ``fwd1-`` or
 ``act1-`` digest claimed for the upstream send, never the raw caller key.
 ``upstream_send_started_at`` is set after claim and before ``session.call_tool``
 so crash recovery can tell claim-only from post-send. Columns are added only
@@ -17,18 +17,27 @@ when missing. No backfill.
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "067_receipt_forwarded_key_hash"
-down_revision: str = "066_wire_send_started_at"
+revision: str = "065_receipt_forwarded_key_hash"
+down_revision: str = "064_caller_intent_id"
 branch_labels = None
 depends_on = None
 
 RECEIPT_COLUMN = "forwarded_idempotency_key_hash"
 ATTEMPT_COLUMN = "forwarded_idempotency_key"
 SEND_STARTED_COLUMN = "upstream_send_started_at"
+SEND_STARTED_INDEX = f"ix_mcp_dispatch_attempts_{SEND_STARTED_COLUMN}"
 
 
 def _columns(table: str) -> set[str]:
     return {column["name"] for column in sa.inspect(op.get_bind()).get_columns(table)}
+
+
+def _indexes(table: str) -> set[str]:
+    return {
+        name
+        for index in sa.inspect(op.get_bind()).get_indexes(table)
+        if (name := index["name"]) is not None
+    }
 
 
 def _add(table: str, column: str, length: int) -> None:
@@ -46,10 +55,13 @@ def upgrade() -> None:
             batch_op.add_column(
                 sa.Column(SEND_STARTED_COLUMN, sa.DateTime(), nullable=True)
             )
-            batch_op.create_index(
-                f"ix_mcp_dispatch_attempts_{SEND_STARTED_COLUMN}",
-                [SEND_STARTED_COLUMN],
-            )
+    # SQLite can retain the column if an upgrade stops before creating the index.
+    if SEND_STARTED_INDEX not in _indexes("mcp_dispatch_attempts"):
+        op.create_index(
+            SEND_STARTED_INDEX,
+            "mcp_dispatch_attempts",
+            [SEND_STARTED_COLUMN],
+        )
 
 
 def downgrade() -> None:
@@ -103,9 +115,9 @@ def downgrade() -> None:
             )
     if reasons:
         raise RuntimeError(
-            "067 downgrade refused: "
+            "065 downgrade refused: "
             + "; ".join(reasons)
-            + " values that 066 cannot store"
+            + " values that 064 cannot store"
         )
     if RECEIPT_COLUMN in _columns("receipts"):
         with op.batch_alter_table("receipts") as batch_op:
@@ -115,7 +127,8 @@ def downgrade() -> None:
     ) or SEND_STARTED_COLUMN in _columns("mcp_dispatch_attempts"):
         with op.batch_alter_table("mcp_dispatch_attempts") as batch_op:
             if SEND_STARTED_COLUMN in _columns("mcp_dispatch_attempts"):
-                batch_op.drop_index(f"ix_mcp_dispatch_attempts_{SEND_STARTED_COLUMN}")
+                if SEND_STARTED_INDEX in _indexes("mcp_dispatch_attempts"):
+                    batch_op.drop_index(SEND_STARTED_INDEX)
                 batch_op.drop_column(SEND_STARTED_COLUMN)
             if ATTEMPT_COLUMN in _columns("mcp_dispatch_attempts"):
                 batch_op.drop_column(ATTEMPT_COLUMN)

@@ -102,7 +102,6 @@ from ..services.mcp_phase9_tools import sync_proof_surface_mcp_registration
 from ..services.partner_echo_tool import sync_partner_echo_tool_registration
 from ..services.tool_arguments import argument_violations
 from ..services.mcp_dispatch_attempts import (
-    DISPATCH_TERMINAL_STATES,
     INTENT_ID_REUSED_REASON_CODE,
     DispatchAttemptConflictError,
     DispatchClaimUnavailableError,
@@ -4720,9 +4719,10 @@ async def _execute_upstream_after_charge(
     # The upstream client can wrap checkpoint failures during session teardown.
     # Preserve the local denial code without weakening the terminal write fence.
     intent_rejection: str | None = None
+    marker_failed = False
 
     async def claim_dispatch() -> None:
-        nonlocal intent_rejection
+        nonlocal intent_rejection, marker_failed
         try:
             await dispatch_service.claim_dispatch(
                 dispatch_attempt.attempt_id,
@@ -4731,45 +4731,27 @@ async def _execute_upstream_after_charge(
             # Durable send-started evidence after claim and before call_tool.
             # Claim-only crash faults fire inside claim_dispatch, so this
             # marker is absent when the worker dies before the upstream send.
-            await dispatch_service.mark_upstream_send_started(
-                dispatch_attempt.attempt_id
-            )
+            try:
+                await dispatch_service.mark_upstream_send_started(
+                    dispatch_attempt.attempt_id
+                )
+            except Exception as exc:
+                # This worker owns the claim, so pre-dispatch compensation
+                # cannot finish it. Stop before sending and record the claimed
+                # attempt as uncertain, retaining the charge.
+                marker_failed = True
+                raise UpstreamMcpDeliveryUncertainError(
+                    "upstream_dispatch_checkpoint_failed"
+                ) from exc
         except DispatchIntentRejectedError as exc:
             intent_rejection = str(exc)
             raise UpstreamMcpPreDispatchError(intent_rejection) from exc
         except DispatchClaimUnavailableError as exc:
             raise UpstreamMcpDispatchClaimUnavailableError() from exc
         except DispatchAttemptConflictError as exc:
-            # Claim succeeded but send-started could not be recorded. Fail
-            # closed before the upstream send so recovery never signs a key
-            # that was never placed.
             raise UpstreamMcpPreDispatchError(
                 "upstream_dispatch_checkpoint_failed"
             ) from exc
-
-    async def fence_send() -> None:
-        # Dual fence + clear stranded stamp before call_tool. See
-        # authorize_wire_send for the park/settlement and generic-failure cases.
-        try:
-            await dispatch_service.authorize_wire_send(dispatch_attempt.attempt_id)
-        except DispatchClaimUnavailableError as exc:
-            raise UpstreamMcpDispatchClaimUnavailableError() from exc
-
-    async def terminal_after_complete_conflict(
-        expected_state: str,
-    ) -> Any:
-        # Reconciler may have parked first while preserving the send stamp.
-        # Clear it now that this worker's wire attempt has finished. Only
-        # continue this path's money/receipt handling when the durable
-        # terminal matches what we observed; a mismatched park or status
-        # resolution must not follow success/refund/uncertain handling.
-        await dispatch_service.clear_wire_send_stamp(dispatch_attempt.attempt_id)
-        context = await dispatch_service.get_context(dispatch_attempt.attempt_id)
-        if context is None or context.attempt.state not in DISPATCH_TERMINAL_STATES:
-            raise DispatchAttemptConflictError("dispatch_terminal_conflict")
-        if context.attempt.state != expected_state:
-            raise IdempotencyInProgressError("idempotency_in_progress")
-        return context.attempt
 
     async def raise_response_rejected(
         error_code: str,
@@ -4780,16 +4762,13 @@ async def _execute_upstream_after_charge(
             "error": "response_rejected",
             "error_code": error_code,
         }
-        try:
-            terminal = await dispatch_service.complete(
-                attempt_id=dispatch_attempt.attempt_id,
-                state="response_rejected",
-                result_payload=(terminal_payload if persist_terminal_payload else None),
-                error_code=error_code,
-                max_result_bytes=settings.MCP_UPSTREAM_MAX_RESPONSE_BYTES,
-            )
-        except DispatchAttemptConflictError:
-            terminal = await terminal_after_complete_conflict("response_rejected")
+        terminal = await dispatch_service.complete(
+            attempt_id=dispatch_attempt.attempt_id,
+            state="response_rejected",
+            result_payload=(terminal_payload if persist_terminal_payload else None),
+            error_code=error_code,
+            max_result_bytes=settings.MCP_UPSTREAM_MAX_RESPONSE_BYTES,
+        )
         await _raise_charged_upstream_failure(
             reason="response_rejected",
             outcome="response_rejected",
@@ -4814,7 +4793,11 @@ async def _execute_upstream_after_charge(
             ledger_entry_id=ledger_entry_id,
             policy_metadata=policy_metadata,
             approval_check=approval_check,
-            forwarded_idempotency_key_hash=forwarded_key_hash,
+            forwarded_idempotency_key_hash=(
+                None
+                if marker_failed and terminal.upstream_send_started_at is None
+                else forwarded_key_hash
+            ),
         )
         raise AssertionError("unreachable")
 
@@ -4835,7 +4818,6 @@ async def _execute_upstream_after_charge(
             invocation_id=idempotency_record_id,
             idempotency_key=forwarded_key,
             before_dispatch=claim_dispatch,
-            before_send=fence_send,
         )
     except UpstreamMcpReturnedError as exc:
         try:
@@ -4846,8 +4828,6 @@ async def _execute_upstream_after_charge(
                 error_code="upstream_returned_error",
                 max_result_bytes=settings.MCP_UPSTREAM_MAX_RESPONSE_BYTES,
             )
-        except DispatchAttemptConflictError:
-            terminal = await terminal_after_complete_conflict("returned_error")
         except DispatchResultRejectedError as persistence_error:
             await raise_response_rejected(
                 persistence_rejection_code(persistence_error),
@@ -4934,16 +4914,13 @@ async def _execute_upstream_after_charge(
         raise AssertionError("unreachable")
     except UpstreamMcpDeliveryUncertainError as exc:
         terminal_payload = {"error": "delivery_uncertain"}
-        try:
-            terminal = await dispatch_service.complete(
-                attempt_id=dispatch_attempt.attempt_id,
-                state="delivery_uncertain",
-                result_payload=terminal_payload,
-                error_code=exc.http_error_code or "delivery_uncertain",
-                max_result_bytes=settings.MCP_UPSTREAM_MAX_RESPONSE_BYTES,
-            )
-        except DispatchAttemptConflictError:
-            terminal = await terminal_after_complete_conflict("delivery_uncertain")
+        terminal = await dispatch_service.complete(
+            attempt_id=dispatch_attempt.attempt_id,
+            state="delivery_uncertain",
+            result_payload=terminal_payload,
+            error_code=exc.http_error_code or "delivery_uncertain",
+            max_result_bytes=settings.MCP_UPSTREAM_MAX_RESPONSE_BYTES,
+        )
         logger.warning(
             "mcp_upstream_delivery_uncertain",
             extra={
@@ -4976,7 +4953,11 @@ async def _execute_upstream_after_charge(
             ledger_entry_id=ledger_entry_id,
             policy_metadata=policy_metadata,
             approval_check=approval_check,
-            forwarded_idempotency_key_hash=forwarded_key_hash,
+            forwarded_idempotency_key_hash=(
+                None
+                if marker_failed and terminal.upstream_send_started_at is None
+                else forwarded_key_hash
+            ),
         )
         raise AssertionError("unreachable")
     except UpstreamMcpResponseRejectedError as exc:
@@ -4991,8 +4972,6 @@ async def _execute_upstream_after_charge(
             error_code=None,
             max_result_bytes=settings.MCP_UPSTREAM_MAX_RESPONSE_BYTES,
         )
-    except DispatchAttemptConflictError:
-        terminal = await terminal_after_complete_conflict("succeeded")
     except DispatchResultRejectedError as persistence_error:
         await raise_response_rejected(
             persistence_rejection_code(persistence_error),

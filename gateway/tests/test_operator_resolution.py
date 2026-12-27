@@ -702,12 +702,12 @@ async def test_operator_no_refund_decision_survives_settlement_and_recovery(
         spent = (await session.get(PermitModel, seed.permit_id)).spent_credits
 
     conflict = await client.post(
-        f"/v1/receipts/{receipt.receipt_id}/resolution",
+        path,
         headers=BOOTSTRAP_HEADERS,
-        json={"outcome": "confirmed_not_delivered", "abandon_in_flight_send": True},
+        json=body("confirmed_not_delivered", refund=True),
     )
     assert conflict.status_code == 409, conflict.text
-    assert conflict.json()["detail"] == "resolution_refund_conflict"
+    assert conflict.json()["detail"] == "resolution_evidence_conflict"
 
     dispatch = get_mcp_dispatch_attempt_service()
     with pytest.raises(
@@ -722,16 +722,9 @@ async def test_operator_no_refund_decision_survives_settlement_and_recovery(
         )
 
     await _age_attempt(seed.attempt_id)
-    assert (
-        await dispatch.list_incomplete_not_delivered_settlements(idle_seconds=1) == []
-    )
-    assert (await dispatch.summarize(idle_seconds=1)).incomplete_settlement_count == 0
-    recovered = await get_mcp_dispatch_reconciliation_service().reconcile(
-        idle_seconds=1
-    )
-    assert recovered.settlements_recovered == 0
+    await get_mcp_dispatch_reconciliation_service().reconcile(idle_seconds=1)
 
-    # An interrupted operator refund behind this decision must still be recovered.
+    # An interrupted operator refund is finished by replaying the original request.
     other_seed = await _seed_attempt(
         client, suffix="operator-refund-recovery", state="dispatched"
     )
@@ -757,14 +750,18 @@ async def test_operator_no_refund_decision_survives_settlement_and_recovery(
     monkeypatch.setattr(money, "refund_charge", original)
     await _age_attempt(other_seed.attempt_id)
 
-    pending = await dispatch.list_incomplete_not_delivered_settlements(
-        idle_seconds=1, limit=1
+    await reconciler.reconcile(idle_seconds=1, limit=1)
+    assert await _ledger_counts(other_seed.wallet_id) == (1, 0)
+    retried = await client.post(
+        f"/v1/admin/receipts/{other_receipt.receipt_id}/resolution",
+        headers=BOOTSTRAP_HEADERS,
+        json=body("confirmed_not_delivered", refund=True),
     )
-    assert [receipt_id for _, receipt_id in pending] == [other_receipt.receipt_id]
-    assert (await dispatch.summarize(idle_seconds=1)).incomplete_settlement_count == 1
-    recovered = await reconciler.reconcile(idle_seconds=1, limit=1)
-    assert recovered.settlements_recovered == 1
+    assert retried.status_code == 200, retried.text
     assert await _ledger_counts(other_seed.wallet_id) == (1, 1)
+    other_attempt = await _attempt(other_seed.attempt_id)
+    assert other_attempt.debit_refunded_at is not None
+    assert other_attempt.budget_released_at is not None
 
     assert await _ledger_counts(seed.wallet_id) == (1, 0)
     attempt = await _attempt(seed.attempt_id)
@@ -820,14 +817,8 @@ async def test_historical_receipt_operator_refund_completes(
 
     if recovery == "reconciler":
         await _age_attempt(seed.attempt_id)
-        pending = await dispatch.list_incomplete_not_delivered_settlements(
-            idle_seconds=1
-        )
-        assert [receipt_id for _, receipt_id in pending] == [receipt.receipt_id]
-        recovered = await get_mcp_dispatch_reconciliation_service().reconcile(
-            idle_seconds=1
-        )
-        assert recovered.settlements_recovered == 1
+        await get_mcp_dispatch_reconciliation_service().reconcile(idle_seconds=1)
+        assert await _ledger_counts(seed.wallet_id) == (1, 1)
 
     for _ in range(2):
         response = await client.post(path, headers=BOOTSTRAP_HEADERS, json=request)

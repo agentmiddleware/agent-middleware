@@ -33,17 +33,6 @@ def operator_refund_intent(
     )
 
 
-def settlement_allowed(
-    resolution: ReceiptResolutionModel, receipt: ReceiptModel
-) -> bool:
-    """v0.1 non-delivery refunds; v0.2 refunds only with signed refund intent."""
-    if resolution.outcome != "confirmed_not_delivered":
-        return False
-    if is_operator_resolution(resolution):
-        return operator_refund_intent(resolution, receipt)
-    return True
-
-
 def settlement_receipt_link() -> ColumnElement[bool]:
     """Prefer a direct dispatch link; historical receipts use the idempotency record."""
     direct = aliased(ReceiptModel)
@@ -61,14 +50,6 @@ def settlement_receipt_link() -> ColumnElement[bool]:
             == col(McpDispatchAttemptModel.idempotency_record_id),
             ~has_direct,
         ),
-    )
-
-
-def settlement_resolution_link() -> ColumnElement[bool]:
-    """Only operator resolutions settle historical receipts without a direct link."""
-    return or_(
-        col(ReceiptModel.dispatch_attempt_id).is_not(None),
-        col(ReceiptResolutionModel.evidence_hash).is_not(None),
     )
 
 

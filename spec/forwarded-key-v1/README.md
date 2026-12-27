@@ -7,7 +7,8 @@ existing `act1-` native key unchanged.
 
 ## Construction
 
-Input object (all values strings, all required, nonblank;
+Input object (all members required; `v` is the fixed integer `1`;
+all remaining values are nonblank strings;
 `request_hash` must be 64 lowercase hex):
 
 ```json

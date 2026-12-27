@@ -38,8 +38,7 @@ from .core.durable_state import (
 )
 from .core.health import (
     CHECK_TIMEOUT_SECONDS,
-    PUBLIC_DEPENDENCY_KEYS,
-    build_public_dependency_report,
+    get_public_dependency_report,
     check_redis_liveness,
     check_database_readiness,
     check_signing_key_readiness,
@@ -73,6 +72,7 @@ from .services.mcp_dispatch_attempts import (
 )
 from .services.dogfood_tool import sync_dogfood_tool_registration
 from .services.mcp_phase9_tools import sync_proof_surface_mcp_registration
+from .services.partner_echo_tool import sync_partner_echo_tool_registration
 from .services.demo_tenant_boundary import DemoRequestContextMiddleware
 from .services.signing_keys import (
     SigningKeyError,
@@ -530,6 +530,7 @@ async def lifespan(app: FastAPI):
     startup_time = time.monotonic()
     sync_proof_surface_mcp_registration()
     sync_dogfood_tool_registration()
+    sync_partner_echo_tool_registration()
     logger.info(
         "app_startup",
         phase="mcp_proof_surface_registration_synced",
@@ -568,6 +569,14 @@ async def lifespan(app: FastAPI):
         ),
         startup_time_s=time.monotonic() - startup_time,
     )
+
+    from .routers.mcp_standard import unmatched_client_key_required_tools
+
+    if unmatched := await unmatched_client_key_required_tools():
+        # A misspelled name would leave its tool on the retry window.
+        logger.warning(
+            "mcp_idempotency_key_required_tools_unmatched", tool_names=unmatched
+        )
 
     # Last startup step, so a failed boot never leaves the loop running.
     telemetry_pm = None
@@ -1475,8 +1484,9 @@ async def health_dependencies():
     # surfaces. Full truth stays in the startup log (phase="runtime_posture").
     # The other probes are not started: their verdicts would be discarded, and
     # an anonymous caller must not be able to trigger outbound calls for them.
-    report = await gather_dependency_report(only=PUBLIC_DEPENDENCY_KEYS)
-    return build_public_dependency_report(report)
+    # The report is reused for HEALTH_DEPENDENCIES_CACHE_SECONDS, so the
+    # probe rate does not follow the anonymous request rate.
+    return await get_public_dependency_report()
 
 
 @app.get(

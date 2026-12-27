@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.core.health import reset_public_dependency_report_cache
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from httpx import ASGITransport, AsyncClient
@@ -365,6 +366,9 @@ async def test_unreadable_signing_row_blocks_readiness_until_reads_recover(
         for record in caplog.records
     ), caplog.records
 
+    # /health/dependencies reuses its report for a short TTL; expire it so
+    # this read reflects the recovered row rather than the cached verdict.
+    reset_public_dependency_report_cache()
     ready = await client.get("/health/ready")
     report = (await client.get("/health/dependencies")).json()
     assert ready.status_code == 200, ready.text

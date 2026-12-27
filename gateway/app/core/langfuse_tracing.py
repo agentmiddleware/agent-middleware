@@ -140,6 +140,88 @@ def invoke_trace_scope() -> Iterator[str | None]:
 
 
 @dataclass(frozen=True)
+class InstanceIdentity:
+    """The emitting process's instance identity, carried in trace metadata.
+
+    Resolved once per process by :func:`gateway_instance_identity` and
+    emitted on the root span's trace metadata so dataset mining (rule
+    E1) can attest which deployment and process emitted a trace.
+    ``deployment_id`` is the externally checkable component (Railway's
+    deployment history lists deployment ids); ``instance_id`` groups
+    traces by process; ``instance_source`` labels how the identity was
+    obtained so a local or configured emitter can never present as a
+    platform one. Every component is self-reported by the emitting
+    process: this is attestation against accidental foreign emitters
+    (a local run sharing the Langfuse project), not authentication of
+    origin. ``replica_id`` is resolved when the platform provides one
+    so replicas of one deployment remain distinguishable to in-process
+    consumers; it is not emitted as trace metadata.
+    """
+
+    instance_id: str
+    deployment_id: str | None
+    instance_source: str
+    replica_id: str | None = None
+
+
+_instance_identity: InstanceIdentity | None = None
+_instance_identity_resolved: bool = False
+
+
+def _resolve_instance_identity(env: Mapping[str, str]) -> InstanceIdentity:
+    """Resolve the instance identity from an environment mapping.
+
+    Platform first: a Railway deployment id anchors the identity to a
+    deployment that mining can check against Railway's deployment
+    history. A configured ``AMW_INSTANCE_ID`` is the fallback for a
+    host with no platform identity and is labeled ``configured`` so it
+    can never present as a platform identity. Anything else is a local
+    run, labeled ``local``. Blank or whitespace values count as absent.
+    """
+    deployment_id = (env.get("RAILWAY_DEPLOYMENT_ID") or "").strip() or None
+    replica_id = (env.get("RAILWAY_REPLICA_ID") or "").strip() or None
+    configured_id = (env.get("AMW_INSTANCE_ID") or "").strip() or None
+    if deployment_id is not None:
+        return InstanceIdentity(
+            instance_id=uuid.uuid4().hex,
+            deployment_id=deployment_id,
+            instance_source="railway",
+            replica_id=replica_id,
+        )
+    if configured_id is not None:
+        return InstanceIdentity(
+            instance_id=configured_id,
+            deployment_id=None,
+            instance_source="configured",
+            replica_id=replica_id,
+        )
+    return InstanceIdentity(
+        instance_id=uuid.uuid4().hex,
+        deployment_id=None,
+        instance_source="local",
+        replica_id=replica_id,
+    )
+
+
+def gateway_instance_identity() -> InstanceIdentity | None:
+    """Return this process's instance identity, resolved once and cached.
+
+    Resolution happens here, never on the invoke path, and never
+    raises: a failure degrades to ``None``, which callers treat as
+    "emit no identity fields", exactly as an unconfigured Langfuse
+    emits no trace at all.
+    """
+    global _instance_identity, _instance_identity_resolved
+    if not _instance_identity_resolved:
+        try:
+            _instance_identity = _resolve_instance_identity(os.environ)
+        except Exception:
+            _instance_identity = None
+        _instance_identity_resolved = True
+    return _instance_identity
+
+
+@dataclass(frozen=True)
 class LangfuseConfig:
     """Langfuse OTEL endpoint and credentials, from the environment."""
 
@@ -254,6 +336,7 @@ def build_invoke_payload(
     started_at: datetime,
     ended_at: datetime,
     error_type: str | None = None,
+    identity: InstanceIdentity | None = None,
 ) -> dict[str, Any]:
     """Build the OTLP payload for one governed invoke: trace + one span.
 
@@ -272,6 +355,11 @@ def build_invoke_payload(
         metadata["receipt_id"] = receipt_id
     if error_type is not None:
         metadata["error_type"] = error_type
+    if identity is not None:
+        metadata["instance_id"] = identity.instance_id
+        if identity.deployment_id is not None:
+            metadata["deployment_id"] = identity.deployment_id
+        metadata["instance_source"] = identity.instance_source
 
     otlp_trace_id = trace_id
     root_span_id = uuid.uuid4().hex[:16]
@@ -404,6 +492,7 @@ async def emit_invoke_trace(
     ended_at: datetime,
     error_type: str | None = None,
     trace_id: str | None = None,
+    identity: InstanceIdentity | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> None:
     """POST one invoke trace to Langfuse. Never raises.
@@ -439,6 +528,7 @@ async def emit_invoke_trace(
                 started_at=started_at,
                 ended_at=ended_at,
                 error_type=error_type,
+                identity=identity,
             )
             if transport is not None:
                 async with _build_emit_client(config, transport=transport) as client:
@@ -468,6 +558,7 @@ def schedule_invoke_trace(
     ended_at: datetime,
     error_type: str | None = None,
     trace_id: str | None = None,
+    identity: InstanceIdentity | None = None,
 ) -> None:
     """Schedule a background emit for one governed invoke. Never raises.
 
@@ -503,6 +594,7 @@ def schedule_invoke_trace(
                 ended_at=ended_at,
                 error_type=error_type,
                 trace_id=trace_id,
+                identity=identity,
             )
         )
     except Exception:
@@ -619,11 +711,13 @@ async def shutdown() -> None:
 
 
 __all__ = [
+    "InstanceIdentity",
     "LangfuseConfig",
     "build_invoke_payload",
     "current_invoke_trace_id",
     "drain_pending",
     "emit_invoke_trace",
+    "gateway_instance_identity",
     "invoke_trace_scope",
     "load_config",
     "schedule_invoke_trace",

@@ -152,6 +152,8 @@ def _return_the_first_stop_from_every_aiosqlite_stop() -> None:
 
     This applies to the whole test process, not to one fixture, because tests
     also run their own loops through ``asyncio.run`` and ``TestClient``.
+    The gateway's own engine does not need it (see ``_SingleStopConnection``
+    in ``app/db/database.py``), but tests that build their own engine do.
     Remove it once aiosqlite does this itself.
     ``tests/test_sqlite_connection_stop.py`` fails without it.
     """
@@ -613,3 +615,13 @@ def _clear_verified_api_key_cache():
     clear_verified_key_cache()
     yield
     clear_verified_key_cache()
+
+
+@pytest.fixture(autouse=True)
+def _clear_public_dependency_report_cache():
+    """Keep the cached /health/dependencies report from leaking across tests."""
+    from app.core.health import reset_public_dependency_report_cache
+
+    reset_public_dependency_report_cache()
+    yield
+    reset_public_dependency_report_cache()

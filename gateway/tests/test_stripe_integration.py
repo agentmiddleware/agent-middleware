@@ -210,11 +210,13 @@ async def test_prepare_top_up_creates_payment_intent(
 @pytest.fixture(autouse=True)
 def fake_payment_intent_retrieve():
     """Replays re-fetch client_secret by id; never call real Stripe in tests."""
+
+    def _retrieve(intent_id, **_kwargs):
+        return MagicMock(id=intent_id, client_secret=f"{intent_id}_secret")
+
     with patch(
         "app.services.stripe_integration.stripe.PaymentIntent.retrieve",
-        side_effect=lambda intent_id: MagicMock(
-            id=intent_id, client_secret=f"{intent_id}_secret"
-        ),
+        side_effect=_retrieve,
     ) as mock_retrieve:
         yield mock_retrieve
 
@@ -247,7 +249,9 @@ async def test_prepare_top_up_never_persists_client_secret(
     assert first.json()["client_secret"] == "pi_no_secret_secret"
     assert second.json() == first.json()
     mock_create.assert_called_once()
-    fake_payment_intent_retrieve.assert_called_once_with("pi_no_secret")
+    fake_payment_intent_retrieve.assert_called_once_with(
+        "pi_no_secret", api_key="configured-in-tests"
+    )
 
     async with get_session_factory()() as session:
         rows = (
@@ -297,7 +301,9 @@ async def test_prepare_top_up_in_progress_fallback_rehydrates_client_secret(
     assert second.json()["client_secret"] == "pi_race_secret"
     assert second.json() == first.json()
     mock_create.assert_called_once()
-    fake_payment_intent_retrieve.assert_called_once_with("pi_race")
+    fake_payment_intent_retrieve.assert_called_once_with(
+        "pi_race", api_key="configured-in-tests"
+    )
 
 
 @pytest.mark.anyio
@@ -412,7 +418,7 @@ async def test_prepare_top_up_key_is_wallet_scoped(client, sponsor_wallet, api_h
 async def test_prepare_top_up_replays_first_quote_after_rate_change(
     client, sponsor_wallet, api_headers, monkeypatch
 ):
-    from app.services.stripe_integration import settings
+    from app.core.config import get_settings
 
     wallet_id = sponsor_wallet["wallet_id"]
     headers = {**api_headers, "Idempotency-Key": "delayed-retry-key"}
@@ -424,7 +430,7 @@ async def test_prepare_top_up_replays_first_quote_after_rate_change(
             id="pi_delayed", client_secret="pi_delayed_secret"
         )
         first = await client.post(url, headers=headers)
-        monkeypatch.setattr(settings, "EXCHANGE_RATE", Decimal("2000"))
+        monkeypatch.setattr(get_settings(), "EXCHANGE_RATE", Decimal("2000"))
         second = await client.post(url, headers=headers)
 
     assert first.status_code == 200
@@ -497,7 +503,7 @@ async def test_prepare_top_up_uncertain_stripe_result_does_not_create_again(
 async def test_prepare_top_up_recovers_uncertain_stripe_result_with_original_quote(
     sponsor_wallet, monkeypatch
 ):
-    from app.services.stripe_integration import settings
+    from app.core.config import get_settings
 
     wallet_id = sponsor_wallet["wallet_id"]
     integration = StripeIntegration()
@@ -521,7 +527,7 @@ async def test_prepare_top_up_recovers_uncertain_stripe_result_with_original_quo
                 .values(created_at=utc_now() - timedelta(minutes=6))
             )
             await session.commit()
-        monkeypatch.setattr(settings, "EXCHANGE_RATE", Decimal("2000"))
+        monkeypatch.setattr(get_settings(), "EXCHANGE_RATE", Decimal("2000"))
         recovered = await integration.create_top_up_intent(
             wallet_id=wallet_id,
             amount_fiat=Decimal("50"),

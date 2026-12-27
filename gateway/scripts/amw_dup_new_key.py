@@ -105,8 +105,10 @@ _LIMITS_BLOCK = """\
 - request_hash covers {tool_name, arguments, wallet_id, permit_id} and
   excludes the idempotency key, so the same call under a different permit
   is a different fingerprint and is NOT counted. That undercount is by
-  design: no argument re-hashing, no fallback key matching, and no dedup
-  logic in the gateway.
+  design: this script does no argument re-hashing and no fallback key
+  matching. The gateway's own duplicate guard is also keyed per permit
+  (see gateway/docs/POLICY_ENFORCEMENT.md), so cross-permit repeats are
+  outside both this measurement and the guard.
 - A pair is two consecutive calls of one fingerprint, ordered by
   created_at, whose idempotency keys differ with gap <= window.
 """

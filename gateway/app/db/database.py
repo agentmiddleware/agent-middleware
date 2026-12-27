@@ -14,6 +14,7 @@ tables and fails closed if they are missing.
 ``create_all`` is reserved for ephemeral non-production SQLite (local/dev/test).
 """
 
+import asyncio
 import logging
 import os
 import sqlite3
@@ -21,6 +22,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Any, AsyncGenerator
 
+import aiosqlite
 from sqlalchemy import event, inspect as sa_inspect
 from sqlalchemy.engine import Result
 from sqlalchemy.ext.asyncio import (
@@ -283,6 +285,40 @@ class _StatementReleasingConnection(sqlite3.Connection):
         return super().cursor(factory)
 
 
+class _SingleStopConnection(aiosqlite.Connection):
+    """aiosqlite connection whose repeated ``stop()`` calls share one future.
+
+    When a request is cancelled while SQLAlchemy closes its connection,
+    SQLAlchemy calls ``stop()`` and leaves ``close()`` running, which calls
+    ``stop()`` again and awaits the result. The worker thread exits at the
+    first stop, so in aiosqlite 0.22.1 the second future never resolves. A
+    gateway stopped by Ctrl+C with ``--timeout-graceful-shutdown`` set then
+    waited for it forever. The first future resolves when the connection has
+    closed, so every caller gets that one. Remove this once aiosqlite does it
+    itself.
+    """
+
+    _stop_requested = False
+    _stop_future: asyncio.Future | None = None
+
+    def stop(self) -> asyncio.Future | None:
+        if not self._stop_requested:
+            self._stop_requested = True
+            self._stop_future = super().stop()
+        return self._stop_future
+
+
+def _open_sqlite_connection(database: str, **kwargs: Any) -> aiosqlite.Connection:
+    """Create the connection SQLAlchemy awaits, as ``aiosqlite.connect`` would."""
+    connection = _SingleStopConnection(
+        lambda: sqlite3.connect(database, **kwargs), iter_chunk_size=64
+    )
+    # SQLAlchemy does this only for connections it creates itself. Without it,
+    # a connection nobody closed would keep the interpreter from exiting.
+    connection._thread.daemon = True
+    return connection
+
+
 def get_engine() -> AsyncEngine | None:
     """Get or create the async database engine.
 
@@ -309,10 +345,13 @@ def get_engine() -> AsyncEngine | None:
             # "database is locked". connect_args + WAL mode below solve it
             # for dev/test; production runs on PostgreSQL. The connection
             # factory keeps failed statements from being released on the
-            # event-loop thread (see _StatementReleasingCursor).
+            # event-loop thread (see _StatementReleasingCursor), and the
+            # creator keeps a cancelled close from hanging shutdown (see
+            # _SingleStopConnection).
             engine_kwargs["connect_args"] = {
                 "timeout": 30,
                 "factory": _StatementReleasingConnection,
+                "async_creator_fn": _open_sqlite_connection,
             }
         else:
             engine_kwargs["pool_size"] = get_settings().DB_POOL_SIZE

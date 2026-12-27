@@ -22,7 +22,8 @@ The uptime check performs the following validations:
    - JSON `status` field equals `"healthy"`
    - JSON `runtime_degradation.degraded` field is `false`
    - The primary upstream is enabled and up, with a positive whole tool count
-   - When present, the demo echo registration reports `registered`
+   - Enabled dedicated echo and advertised demo capability report `registered`
+   - Disabled registrations report `not_configured` with boolean `enabled: false`
 
 3. **Readiness** (`https://api.agentmiddleware.dev/health/ready`)
    - HTTP 200 with one JSON object and status `ready`
@@ -106,8 +107,14 @@ After the first round it waits 20 seconds and retries failed URLs once.
 For these hosted APIs, a healthy dependency summary alone is insufficient.
 The primary upstream must report `enabled: true`, status `up` and a positive
 whole tool count. A failed check returns `primary_upstream_unavailable`.
-When the API reports `demo_echo`, its status must be `registered` or the
-probe reports `demo_echo_unavailable`. Older releases omit the field.
+The API reports dedicated configuration in `demo_echo` and advertised demo
+capability in `demo_availability`. Each field must contain a boolean `enabled`.
+Enabled fields require status `registered`; disabled fields require
+`not_configured`. Both fields must be present for this contract. The probe
+reports `demo_echo_unavailable` or `demo_availability_unavailable` for a
+failed or malformed field. Older releases omit both fields or publish only
+the legacy `demo_echo.status`, which must be `registered` when present.
+Disabling dedicated echo does not hide an unavailable advertised demo.
 Passing this check does not prove that a demo call will succeed.
 
 The socket timeout is 10 seconds. A healthy API response that takes 10
@@ -115,6 +122,42 @@ seconds or longer counts as a timeout and follows the same retry rule.
 Slow failures retain their specific reason in the log. DNS resolution and
 slow transfers can exceed the socket timeout. The service caps the entire
 run at 180 seconds.
+
+### Roll out the demo echo health contract
+
+The VM runs an independently installed copy of `scripts/ops/uptime_probe.py`.
+Merging gateway changes does not update that copy. An older probe requires
+every present `demo_echo` to report `registered`, so it rejects the new valid
+disabled state.
+
+1. Select the reviewed gateway and monitoring release. Confirm the updated
+   probe accepts legacy responses before changing the gateway schema.
+2. Run the offline probe tests and shared contract tests from that checkout.
+   The shared test also needs `jq` and `.github/workflows/uptime-api.yml`.
+   Install the [test prerequisites](#test-and-install) before this command.
+
+   ```sh
+   python3 -m unittest discover -s scripts/ops -v
+   ```
+
+3. With monitoring-host approval, [install the updated probe](#test-and-install)
+   before deploying the gateway. Keep the previous files for rollback.
+   Do not discard the journal, heartbeat, or observer history.
+4. On an approved probe host, check the updated probe against the current
+   gateway. Record genuine failures rather than requiring an existing broken
+   demo to appear healthy. Manual checks do not establish scheduled coverage.
+5. After staging and separate production approval, apply the chosen
+   [demo configuration mode](../../gateway/docs/deployment-configuration.md#demo-echo-configuration)
+   and deploy the approved gateway release. Confirm the expected SHA on each
+   worker. Require registered enabled capabilities and `not_configured`
+   disabled capabilities, alongside the normal primary and readiness checks.
+6. Verify scheduled probe samples and heartbeat coverage before declaring
+   monitoring healthy. Registration checks do not prove that an invocation
+   succeeds; retain the separate staging invocation and replay evidence.
+
+If the gateway is rolled back, keep the updated probe while verifying its
+legacy-response compatibility. Do not restore the old probe first while a
+gateway still serves the split schema.
 
 ### Optional site checks
 
@@ -139,8 +182,18 @@ timeout to a component. Keep site samples separate from the API SLO.
 
 ### Test and install
 
-Use a Linux VM outside the API hosting environment. From the repository root
-run these checks first. Only the second command contacts the public API.
+Use a Linux VM outside the API hosting environment. The probe runtime needs
+only Python 3.11 or newer, but the checkout's shared offline tests also need
+the `jq` executable. With monitoring-host approval, install `jq` using the
+host's package manager before running those tests. On Debian or Ubuntu:
+
+```sh
+sudo apt-get update
+sudo apt-get install --no-install-recommends jq
+```
+
+From the repository root run these checks first. Only the second command
+contacts the public API.
 
 ```sh
 python3 -m unittest discover -s scripts/ops -v

@@ -44,4 +44,6 @@ Look for the same Receipt ID twice. The example retries the completed Call with 
 
 Read [Receipts](/docs/receipts/) for what that verification establishes.
 
+Ready to test your own workflow? [Bring one tool to the Preview](/pilot/#brief). Start with one staging MCP tool and what goes wrong when the agent retries. If you know how you check whether it ran, include that too. Use only synthetic or redacted examples.
+
 For the gateway checkout and local server, see [Run locally](/docs/run-locally/).

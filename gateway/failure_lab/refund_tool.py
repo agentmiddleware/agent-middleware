@@ -159,6 +159,10 @@ class SimulatedRefundService:
         self.ledger = ledger
         self.native_idempotency = native_idempotency
         self.configuration = configuration
+        #: Set by :func:`build_downstream_app` to the fault injector's
+        #: ``take_fate``. Returns the effect fate an armed fault staged for an
+        #: operation, or ``None`` for a normal execution.
+        self.fate_source: Callable[[str], str | None] | None = None
 
     def execute(
         self,
@@ -180,6 +184,9 @@ class SimulatedRefundService:
             if self.native_idempotency
             else None,
             make_result=_result_from_record,
+            effect_fate=self.fate_source(request.operation_id)
+            if self.fate_source is not None
+            else None,
         )
         result = dict(outcome.result)
         result["replayed"] = outcome.replayed
@@ -262,6 +269,7 @@ def build_downstream_app(
         json_response=True,
         transport_security=TransportSecuritySettings(allowed_hosts=list(allowed_hosts)),
     )
+    service.fate_source = injector.take_fate
 
     @server.tool(
         name=REFUND_TOOL_NAME,
@@ -350,6 +358,43 @@ def build_downstream_app(
         except NativeConflictError as exc:
             return JSONResponse({"error": exc.code}, status_code=409)
         return JSONResponse(result.as_dict(), status_code=201)
+
+    @server.custom_route(REST_PATH, methods=["GET"], include_in_schema=False)
+    async def refunds_list(request: Request) -> JSONResponse:
+        """Read only: the refunds recorded for one business operation.
+
+        Shaped like a payment provider's list refunds call, and behind the
+        tool's own bearer credential like the rest of its API. It never calls
+        the tool body, and it leaves out the lab's grading fields
+        (``execution_ordinal``, ``worker_pid``, ``configuration``), so a
+        caller can learn what the system of record holds but not how the lab
+        scores it. A downstream that is down answers 503 here as well.
+        """
+        if injector.crashed:
+            return JSONResponse({"error": "downstream_unavailable"}, status_code=503)
+        operation_id = request.query_params.get("operation_id")
+        if not operation_id:
+            return JSONResponse({"error": "operation_id_required"}, status_code=400)
+        effects = await asyncio.to_thread(service.ledger.effects, operation_id)
+        return JSONResponse(
+            {
+                "object": "list",
+                "operation_id": operation_id,
+                "data": [
+                    {
+                        "refund_id": "re_" + effect.effect_id.removeprefix("effect_"),
+                        "operation_id": effect.operation_id,
+                        "customer_id": effect.customer_id,
+                        "payment_id": effect.payment_id,
+                        "amount": effect.amount,
+                        "currency": effect.currency,
+                        "status": "succeeded",
+                        "created_at": effect.executed_at,
+                    }
+                    for effect in effects
+                ],
+            }
+        )
 
     @server.custom_route("/__lab/health", methods=["GET"], include_in_schema=False)
     async def lab_health(request: Request) -> JSONResponse:

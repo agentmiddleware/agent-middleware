@@ -76,9 +76,34 @@ def dry_run(monkeypatch, capsys):
     return invoke
 
 
+def test_discovery_agrees_with_the_scenario_registry():
+    """The runner reads each scenario file's own text, not the package.
+
+    A scenario that inherits its tier (T18 runs T17's procedure) must still
+    declare it in its own file, or the runner files it under ``slow`` and a
+    ``--tier fast`` run silently skips it.
+    """
+    from failure_lab.scenarios import SCENARIOS_BY_ID
+
+    runner = runpy.run_path(str(RUNNER))
+    layout = runner["resolve_layout"](RUNNER.parents[2])
+    discovered = {
+        scenario.test_id: (scenario.title, scenario.tier)
+        for scenario in runner["discover_scenarios"](layout)
+    }
+    assert discovered == {
+        test_id: (scenario.title, scenario.tier)
+        for test_id, scenario in SCENARIOS_BY_ID.items()
+    }
+
+
 @pytest.mark.parametrize(
     ("test_id", "explanation"),
-    [("T04", "same key safe to retry"), ("T06", "second charge")],
+    [
+        ("T04", "same key safe to retry"),
+        ("T17", "does not match a new permit or a regenerated operation id"),
+        ("T18", "does not match a new permit or a regenerated operation id"),
+    ],
 )
 def test_expected_failure_is_visible_even_when_runner_passes(
     dry_run, test_id, explanation
@@ -92,7 +117,9 @@ def test_expected_failure_is_visible_even_when_runner_passes(
     assert "1 passed, 0 failed" in output
 
 
-@pytest.mark.parametrize(("test_id", "verdict"), [("T03", "FAIL"), ("T06", "PASS")])
+# T06 is expected to PASS under the default duplicate guard, so a T06 FAIL is
+# a divergence like any other.
+@pytest.mark.parametrize(("test_id", "verdict"), [("T03", "FAIL"), ("T06", "FAIL")])
 @pytest.mark.parametrize("returncode", [0, 1])
 def test_divergence_keeps_verdict_and_fails_runner(
     dry_run, test_id, verdict, returncode
@@ -104,7 +131,7 @@ def test_divergence_keeps_verdict_and_fails_runner(
     assert code == 1
     assert fields == [verdict, "no", "FAIL"]
     assert "0 passed, 1 failed" in output
-    assert "second charge" not in output
+    assert "safe to retry" not in output
 
 
 def test_failed_process_cannot_turn_a_matching_report_into_a_pass(dry_run):

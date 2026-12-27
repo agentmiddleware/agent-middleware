@@ -10,11 +10,258 @@ full DOM/screenshots. This reduces bandwidth and processing time.
 
 import hashlib
 import json
+import re
 import uuid
 from datetime import datetime, timezone
+from html import unescape
+from html.parser import HTMLParser
 from typing import Any
 
 from ..schemas.awi import AWIRepresentationType
+
+
+# HTMLParser emits nested markup as character data inside these containers
+# (rawtext/RCDATA, plus plaintext). script/style are skipped separately.
+# Hardcoded so import does not touch HTMLParser.CDATA_CONTENT_ELEMENTS or
+# RCDATA_CONTENT_ELEMENTS, which older 3.11/3.12/3.13 patch releases lack.
+_RAWTEXT_OR_RCDATA_CONTAINERS = frozenset(
+    {"iframe", "noembed", "noframes", "plaintext", "textarea", "title", "xmp"}
+)
+# title/textarea are escapable RCDATA. The rest are rawtext (entities stay literal).
+_ESCAPABLE_CONTAINERS = frozenset({"textarea", "title"})
+# Each rawtext re-extract parses another container. A few hundred nested
+# iframes would otherwise hit the recursion limit and fail the whole extract.
+_MAX_RAWTEXT_REEXTRACT_DEPTH = 32
+_BOUNDED_SKIP_END = {
+    "script": re.compile(r"</script(?=[\t\n\r\f />])[^>]*>", re.IGNORECASE),
+    "style": re.compile(r"</style(?=[\t\n\r\f />])[^>]*>", re.IGNORECASE),
+}
+
+
+def _strip_markup_bounded(data: str) -> str:
+    """Drop script/style and other tags without starting another parser.
+
+    A bare ``<`` is text. Only a start tag opens a script or style region, so
+    ``</script>`` does not swallow the text that follows it.
+    """
+    parts: list[str] = []
+    index = 0
+    length = len(data)
+    while index < length:
+        if data[index] != "<":
+            parts.append(data[index])
+            index += 1
+            continue
+        parsed = _tag_at(data, index)
+        end = data.find(">", index + 1)
+        if parsed is None:
+            parts.append("<")
+            index += 1
+            continue
+        tag_name, is_end = parsed
+        if tag_name in _BOUNDED_SKIP_END and not is_end:
+            # An unclosed script/style has no safe tail. Drop the rest.
+            if end < 0:
+                break
+            match = _BOUNDED_SKIP_END[tag_name].search(data, end + 1)
+            if match is None:
+                break
+            parts.append(" ")
+            index = match.end()
+            continue
+        if end < 0:
+            parts.append(data[index:])
+            break
+        parts.append(" ")
+        index = end + 1
+    return "".join(parts)
+
+
+def _tag_at(data: str, index: int) -> tuple[str, bool] | None:
+    """Return ``(name, is_end)`` when ``data[index]`` starts a tag."""
+    cursor = index + 1
+    length = len(data)
+    if cursor >= length:
+        return None
+    is_end = False
+    if data[cursor] == "/":
+        is_end = True
+        cursor += 1
+        while cursor < length and data[cursor] in " \t\n\r\f":
+            cursor += 1
+    elif data[cursor] in "!?":
+        return ("", False)
+    if cursor >= length or not (data[cursor].isalnum() or data[cursor] in "-:"):
+        return None
+    start = cursor
+    while cursor < length and (data[cursor].isalnum() or data[cursor] in "-:"):
+        cursor += 1
+    return data[start:cursor].lower(), is_end
+
+
+class _ScriptStyleStrippingTextExtractor(HTMLParser):
+    """Collect readable text while dropping script/style element content.
+
+    Replaces the previous regex strip in ``_extract_text``, which missed end
+    tags such as ``</script >``, ``</script\\t...>``, and mixed-case forms
+    (CodeQL py/bad-tag-filter / SEL-830).
+    """
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._parts: list[str] = []
+        self._skip_depth = 0
+        self._skip_tag: str | None = None
+        self._rawtext_depth = 0
+        self._rawtext_tag: str | None = None
+        self._reextract_depth = 0
+        # True when the parent re-escaped ``&`` so one decoding pass restores
+        # the spelling. A nested rawtext container does not decode, so its
+        # body still has that extra escape.
+        self._entities_were_reescaped = False
+
+    def _set_cdata_mode(self, tag: str) -> None:
+        # title/textarea must stay escapable. set_cdata_mode defaults escapable
+        # to false, and older patch releases do not accept the keyword at all.
+        if tag in _ESCAPABLE_CONTAINERS:
+            try:
+                self.set_cdata_mode(tag, escapable=True)
+            except TypeError:
+                self.set_cdata_mode(tag)
+            return
+        self.set_cdata_mode(tag)
+
+    def _parser_delivered_unescaped(self) -> bool:
+        # convert_charrefs unescapes a chunk only in some modes, and the
+        # gate differs by patch: ``_escapable`` on the HTML5 parser, and
+        # "anything outside cdata" on 3.13.5.
+        if not self.convert_charrefs:
+            return False
+        if not hasattr(self, "_escapable"):
+            return self.cdata_elem is None
+        return bool(self._escapable) or self.cdata_elem is None
+
+    def _reextract(self, data: str, *, preserve_entities: bool) -> str:
+        if self._reextract_depth >= _MAX_RAWTEXT_REEXTRACT_DEPTH:
+            return _strip_markup_bounded(data)
+        # A second pass with convert_charrefs=True would decode surviving
+        # references. Re-escape ampersands so one unescape restores the
+        # spelling we already have, whether that is source text or one decode.
+        if preserve_entities:
+            data = data.replace("&", "&amp;")
+        nested = _ScriptStyleStrippingTextExtractor()
+        nested._reextract_depth = self._reextract_depth + 1
+        nested._entities_were_reescaped = preserve_entities
+        nested.feed(data)
+        nested.close()
+        return nested.text()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self._skip_depth:
+            # Script/style are CDATA in HTML; nested starts while skipping are
+            # ignored so a later matching end tag still closes the region.
+            return
+        if tag in ("script", "style"):
+            self._skip_tag = tag
+            self._skip_depth = 1
+            return
+        if tag in _RAWTEXT_OR_RCDATA_CONTAINERS and self._rawtext_depth == 0:
+            # HTMLParser already emits inner markup as data for these tags on
+            # current patch releases. Older 3.11/3.12/3.13 builds only do that
+            # for script/style, and otherwise decode entities in the body.
+            # Enter raw text here so the body stays source text on every
+            # supported patch, then re-extract script/style from that source.
+            self._rawtext_tag = tag
+            self._rawtext_depth = 1
+            self._set_cdata_mode(tag)
+        self._parts.append(" ")
+
+    def handle_endtag(self, tag: str) -> None:
+        if self._skip_depth:
+            if tag == self._skip_tag:
+                self._skip_depth = 0
+                self._skip_tag = None
+            return
+        if self._rawtext_depth and tag == self._rawtext_tag:
+            self._rawtext_depth = 0
+            self._rawtext_tag = None
+        self._parts.append(" ")
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        # A trailing slash does not self-close script/style in HTML; treat like
+        # a start tag so following content is suppressed until the real end tag
+        # (matches main's ``<script[^>]*>.*?</script>`` span for this shape).
+        # HTMLParser does not enter CDATA/raw-text mode for start-end tags, so
+        # set it here; otherwise markup like ``"<style>"`` inside a ``<script/>``
+        # body is parsed as real tags and the matching end tag never closes skip.
+        if self._skip_depth:
+            return
+        if tag in ("script", "style"):
+            self._skip_tag = tag
+            self._skip_depth = 1
+            self._set_cdata_mode(tag)
+            return
+        if tag in _RAWTEXT_OR_RCDATA_CONTAINERS and self._rawtext_depth == 0:
+            self._rawtext_tag = tag
+            self._rawtext_depth = 1
+            self._set_cdata_mode(tag)
+            return
+        self._parts.append(" ")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth:
+            # Parsers before the HTML5 end-tag backport leave ``</script\t foo>``
+            # inside the skipped data, so the matching handle_endtag never runs.
+            # Match the open element only. An earlier ``</style>`` inside a
+            # script (or the reverse) must not hide the real end tag in the
+            # same chunk, which is how 3.13.5 delivers attributed end tags.
+            match = re.search(
+                rf"</{re.escape(self._skip_tag or '')}(?=[\t\n\r\f />])[^>]*>",
+                data,
+                re.IGNORECASE,
+            )
+            if match is None:
+                return
+            self._skip_depth = 0
+            self._skip_tag = None
+            self.clear_cdata_mode()
+            tail = data[match.end() :]
+            if tail:
+                # This tail was held inside non-escapable script/style data, so
+                # it has not been unescaped yet.
+                text = self._reextract(tail, preserve_entities=False)
+                if text:
+                    self._parts.append(text)
+            return
+        # Only re-extract inside rawtext/RCDATA containers. Ordinary page text
+        # can contain decoded ``&lt;script&gt;`` (convert_charrefs=True); that
+        # must stay visible and must not be re-parsed as real markup.
+        if (
+            self._rawtext_depth
+            and self._entities_were_reescaped
+            and self._rawtext_tag not in _ESCAPABLE_CONTAINERS
+            and not self._parser_delivered_unescaped()
+        ):
+            # The parent already re-escaped this source. This container will
+            # not decode it, so drop that one extra ``amp;`` before looking
+            # for nested tags. Otherwise each iframe adds another ``amp;``.
+            data = data.replace("&amp;", "&")
+        if (
+            self._rawtext_depth
+            and self._rawtext_tag in _ESCAPABLE_CONTAINERS
+            and not self._parser_delivered_unescaped()
+        ):
+            # Self-closed title/textarea on parsers whose set_cdata_mode has
+            # no escapable flag leave the body encoded. Decode once here.
+            data = unescape(data)
+        if self._rawtext_depth and re.search(r"<[A-Za-z!?/]", data):
+            data = self._reextract(data, preserve_entities=True)
+            if not data:
+                return
+        self._parts.append(data)
+
+    def text(self) -> str:
+        return re.sub(r"\s+", " ", "".join(self._parts)).strip()
 
 
 class ProgressiveRepresentationEngine:
@@ -244,14 +491,11 @@ class ProgressiveRepresentationEngine:
         }
 
     def _extract_text(self, html: str) -> str:
-        """Extract readable text from HTML."""
-        import re
-
-        text = re.sub(r"<script[^>]*>.*?</script>", "", html, flags=re.DOTALL)
-        text = re.sub(r"<style[^>]*>.*?</style>", "", text, flags=re.DOTALL)
-        text = re.sub(r"<[^>]+>", " ", text)
-        text = re.sub(r"\s+", " ", text)
-        return text.strip()
+        """Extract readable text from HTML, dropping script/style content."""
+        extractor = _ScriptStyleStrippingTextExtractor()
+        extractor.feed(html)
+        extractor.close()
+        return extractor.text()
 
     def _estimate_size(self, content: Any) -> int:
         """Estimate the byte size of content."""

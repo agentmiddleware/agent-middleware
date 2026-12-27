@@ -11070,6 +11070,17 @@
             ],
             "title": "Permit Id"
           },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          },
           "diagnostics": {
             "anyOf": [
               {

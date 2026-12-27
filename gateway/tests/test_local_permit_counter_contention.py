@@ -154,14 +154,21 @@ async def test_concurrent_http_calls_and_replays_charge_once_per_key(
     _synchronize_reservation_reads(monkeypatch)
 
     async def invoke(key):
+        body = _call_body(
+            tool_name=tool,
+            wallet_id=ctx["agent_wallet_id"],
+            permit_id=permit_id,
+            idempotency_key=key,
+        )
+        # One payload per key. The caller that loses the counter comparison
+        # restarts its whole reservation, so with identical payloads it can
+        # find the winner's receipt and be refused duplicate_request_new_key.
+        # That is the cross-key duplicate guard working; this test covers
+        # per-key accounting under contention.
+        body["params"]["arguments"] = {"message": key}
         response = await client.post(
             "/mcp/messages",
-            json=_call_body(
-                tool_name=tool,
-                wallet_id=ctx["agent_wallet_id"],
-                permit_id=permit_id,
-                idempotency_key=key,
-            ),
+            json=body,
             headers=ctx["agent_headers"],
         )
         assert response.status_code == 200, response.text

@@ -1,8 +1,8 @@
-# Agent Middleware (AMW) Python SDK
+# AMW (Agent Middleware) Python SDK
 
-Typed async client for the governed MCP trust loop:
+Typed async client for AMW, also called Agent Middleware and Agent Middleware API: a gateway in front of an MCP tool. AMW is not the middleware feature in LangChain or Microsoft Agent Framework.
 
-`discover → authenticate → authorize → invoke → meter → receipt → audit → govern`
+A permit limits the tool, budget and expiry. A request key you supply makes a retry return the original receipt instead of dispatching again. Receipts are signed and can be verified offline with the `verify` extra. Docs: https://www.agentmiddleware.dev/docs/python-sdk/
 
 The `amw-sdk` distribution is published on PyPI. Tags matching `python-v*`
 trigger the PyPI release workflow.

@@ -148,7 +148,21 @@ def check(open_url, url):
         if not isinstance(upstream, dict):
             return "primary_upstream_unavailable"
         echo = upstream.get("demo_echo")
-        if "demo_echo" in upstream and (
+        if "demo_availability" in upstream or (
+            isinstance(echo, dict) and "enabled" in echo
+        ):
+            for name in ("demo_echo", "demo_availability"):
+                registration = upstream.get(name)
+                if not isinstance(registration, dict) or type(
+                    registration.get("enabled")
+                ) is not bool:
+                    return f"{name}_unavailable"
+                expected = (
+                    "registered" if registration["enabled"] else "not_configured"
+                )
+                if registration.get("status") != expected:
+                    return f"{name}_unavailable"
+        elif "demo_echo" in upstream and (
             not isinstance(echo, dict) or echo.get("status") != "registered"
         ):
             return "demo_echo_unavailable"

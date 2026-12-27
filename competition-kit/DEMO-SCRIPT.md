@@ -63,7 +63,7 @@ status instead of a Python `KeyError`. Stop there and do not run Step 3.
 - Response fields defined in code (`DemoKeyIssueResponse`): `api_key`,
   `key_id`, `key_prefix`, `wallet_id`, `sponsor_wallet_id`, `tenant`,
   `allowed_tools`, `expires_at`, `max_uses`, `budget_credits`, `base_url`,
-  `note`.
+  `note`, `permit_id`, `permit_expires_at`, `demo_tool`.
 - Per `gateway/app/services/demo_tenant.py` (`DEMO_TENANT_LABEL = "demo"`),
   the response should include `tenant` = `demo`.
 - Per `gateway/app/core/config.py` defaults
@@ -84,10 +84,10 @@ status instead of a Python `KeyError`. Stop there and do not run Step 3.
 - Issuance is rate limited per client; per
   `gateway/app/routers/demo_keys.py`, a 429 carries `Retry-After`.
 
-TODO(T-00): `permit_id`, a permit level `expires_at`, and `demo_tool` in the
-demo key response are not shipped. The response schema today has a key-level
-`expires_at` field, which may be null; it is not a permit expiry. Do not demo
-those fields until T-00 lands.
+- `permit_id`, `permit_expires_at`, and `demo_tool` describe a short-lived permit
+  scoped to `demo_tool` only (or `null` for `permit_id` and `permit_expires_at`
+  when `demo_tool` is not in the demo allowlist). The key-level `expires_at`
+  field is separate and may be `null`.
 
 ## Step 3: governed call and retry on the hosted gateway
 
@@ -232,6 +232,5 @@ from them.
 
 ## Install path
 
-Use `git clone` as above to run the gateway and the matching examples.
-The [Python package on PyPI](https://pypi.org/project/amw-sdk/0.5.0/)
-contains the client only.
+The Python SDK is available as [`amw-sdk` on PyPI](https://pypi.org/project/amw-sdk/).
+Use `git clone` as above to run the gateway and local examples from source.

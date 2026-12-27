@@ -187,9 +187,22 @@ test("full configured build adds only validated US PostHog metadata to every pag
         assert.equal(markup.match(/name="amw-posthog-key"/g)?.length, 1);
         assert.equal(markup.match(/name="amw-posthog-host"/g)?.length, 1);
         assert.ok(markup.includes(`content="${key}"`));
-        assert.ok(markup.includes(`content="${host}"`));
+                assert.ok(markup.includes(`content="${host}"`));
         assert.doesNotMatch(markup, /@@POSTHOG_CONFIG@@|va-init\.js|\/_vercel\/insights/);
-        assert.doesNotMatch(markup, /<script[^>]+src="https?:/);
+                // The homepage alone carries the approved Botpress webchat embed; every
+                        // other page must stay free of external scripts, and the homepage may
+                                // load exactly those two Botpress scripts and no others.
+                                        const externalScripts = [...markup.matchAll(/<script[^>]+src="(https?:[^"]+)"/g)].map(
+                                                  (match) => match[1],
+                                                          );
+                                                                  if (path === join(output, "index.html")) {
+                                                                            assert.deepEqual(externalScripts, [
+                                                                                        "https://cdn.botpress.cloud/webchat/v3.7/inject.js",
+                                                                                                    "https://files.bpcontent.cloud/2025/08/20/22/20250820224742-U4AVK59V.js",
+                                                                                                              ]);
+                                                                                                                      } else {
+                                                                                                                                assert.deepEqual(externalScripts, [], path);
+                                                                                                                                        }
       }
       for (const relative of ["analytics.js", "posthog.js", "utm-capture.js"]) {
         assert.equal(readFileSync(join(output, relative), "utf8").includes(key), false);

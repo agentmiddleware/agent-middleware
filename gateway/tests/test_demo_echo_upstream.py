@@ -23,9 +23,12 @@ from app.routers import demo_keys
 from app.schemas.billing import ServiceCategory
 from app.services import service_registry, upstream_mcp
 from app.services.service_registry import ServiceRegistry
+from app.services import partner_echo_tool
 from app.services.upstream_mcp import (
+    DemoEchoFailureReason,
     UpstreamMcpAdapter,
     UpstreamMcpConfigurationError,
+    demo_echo_registration_issue,
     is_demo_echo_available,
     is_demo_echo_registered,
     register_configured_upstream_mcp,
@@ -228,7 +231,8 @@ async def test_isolated_dispatch_and_registration_health(
     report = await health._check_upstream_mcp()
     assert report["status"] == "up"
     assert report["upstream_tool_count"] == 1
-    assert report["demo_echo"] == {"status": "registered"}
+    assert report["demo_echo"] == {"enabled": True, "status": "registered"}
+    assert report["demo_availability"] == {"enabled": True, "status": "registered"}
     assert "credential" not in json.dumps(report)
     assert ECHO not in json.dumps(report)
     claims = []
@@ -254,7 +258,11 @@ async def test_isolated_dispatch_and_registration_health(
     assert registry.get_executor(primary) is not None
     report = await health._check_upstream_mcp()
     assert report["status"] == "up"
-    assert report["demo_echo"] == {"status": "unavailable"}
+    assert report["demo_echo"] == {
+        "enabled": True,
+        "status": "unavailable",
+        "reason": "registration_missing",
+    }
 
 
 @pytest.mark.parametrize(
@@ -332,9 +340,16 @@ async def test_advertised_demo_without_optional_binding_reports_unavailable(
     await register(config)
     report = await health._check_upstream_mcp()
     assert report["status"] == "up"
-    assert report["demo_echo"] == {"status": "unavailable"}
+    assert report["demo_echo"] == {"enabled": False, "status": "not_configured"}
+    assert report["demo_availability"] == {
+        "enabled": True,
+        "status": "unavailable",
+        "reason": "registration_missing",
+    }
     config.ENABLE_DEMO_TENANT = False
-    assert "demo_echo" not in await health._check_upstream_mcp()
+    report = await health._check_upstream_mcp()
+    assert report["demo_echo"] == {"enabled": False, "status": "not_configured"}
+    assert report["demo_availability"] == {"enabled": False, "status": "not_configured"}
 
 
 async def test_optional_connection_error_does_not_disable_primary(caplog):
@@ -373,11 +388,89 @@ async def test_local_callable_only_qualifies_for_legacy_local_demo(monkeypatch):
     config = settings(MCP_UPSTREAM_ENABLED=False, MCP_DEMO_ECHO_ENABLED=False)
     monkeypatch.setattr(health, "get_settings", lambda: config)
     monkeypatch.setattr(service_registry, "get_service_registry", lambda: registry)
-    assert (await health._check_upstream_mcp())["demo_echo"]["status"] == "registered"
+    assert (await health._check_upstream_mcp())["demo_availability"] == {
+        "enabled": True,
+        "status": "registered",
+    }
     config.MCP_DEMO_ECHO_ENABLED = True
     assert not is_demo_echo_registered(registry, settings=config)
     config.MCP_DEMO_ECHO_ENABLED = False
     config.ENVIRONMENT = "staging"
+    assert not is_demo_echo_registered(registry, settings=config)
+
+
+def _register_opt_in_partner_echo(registry: ServiceRegistry) -> None:
+    registry.register_local(
+        service_id=TOOL,
+        name=partner_echo_tool.PARTNER_ECHO_TOOL_NAME,
+        description="Opt-in via ENABLE_PARTNER_ECHO_TOOL.",
+        category=ServiceCategory.AGENT_COMMS,
+        func=partner_echo_tool._echo,
+        input_model=partner_echo_tool.PartnerEchoInput,
+        credits_per_unit=partner_echo_tool.PARTNER_ECHO_CREDITS_PER_UNIT,
+        require_permit=True,
+    )
+
+
+def test_opt_in_partner_echo_qualifies_in_production_like_env():
+    registry = ServiceRegistry()
+    _register_opt_in_partner_echo(registry)
+    config = settings(
+        MCP_UPSTREAM_ENABLED=False,
+        MCP_DEMO_ECHO_ENABLED=False,
+        ENVIRONMENT="staging",
+        ENABLE_PARTNER_ECHO_TOOL=True,
+    )
+    assert is_demo_echo_registered(registry, settings=config)
+    assert demo_echo_registration_issue(registry, settings=config) is None
+
+
+def test_opt_in_partner_echo_still_checks_price_and_executor():
+    registry = ServiceRegistry()
+    _register_opt_in_partner_echo(registry)
+    config = settings(
+        MCP_UPSTREAM_ENABLED=False,
+        MCP_DEMO_ECHO_ENABLED=False,
+        ENVIRONMENT="staging",
+        ENABLE_PARTNER_ECHO_TOOL=True,
+        DEMO_MAX_PERMIT_CREDITS="0.5",
+    )
+    assert (
+        demo_echo_registration_issue(registry, settings=config)
+        == DemoEchoFailureReason.PRICE_OR_BUDGET_INVALID
+    )
+    config = settings(
+        MCP_UPSTREAM_ENABLED=False,
+        MCP_DEMO_ECHO_ENABLED=False,
+        ENVIRONMENT="staging",
+        ENABLE_PARTNER_ECHO_TOOL=True,
+    )
+    registry._func_registry.pop(TOOL)
+    assert (
+        demo_echo_registration_issue(registry, settings=config)
+        == DemoEchoFailureReason.EXECUTOR_MISSING
+    )
+
+
+def test_other_local_executor_still_rejected_in_production_like_env():
+    registry = ServiceRegistry()
+    registry.register_local(
+        service_id=TOOL,
+        name="echo",
+        description="local test",
+        category=ServiceCategory.PLATFORM_FEE,
+        func=lambda message: message,
+    )
+    config = settings(
+        MCP_UPSTREAM_ENABLED=False,
+        MCP_DEMO_ECHO_ENABLED=False,
+        ENVIRONMENT="staging",
+        ENABLE_PARTNER_ECHO_TOOL=True,
+    )
+    assert (
+        demo_echo_registration_issue(registry, settings=config)
+        == DemoEchoFailureReason.LOCAL_EXECUTOR_NOT_ALLOWED
+    )
     assert not is_demo_echo_registered(registry, settings=config)
 
 

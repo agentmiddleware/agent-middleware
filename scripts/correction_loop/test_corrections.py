@@ -241,7 +241,13 @@ class AgentTests(unittest.TestCase):
         )
 
     def test_a_prefix_the_gate_accepts_decides_and_any_other_is_declared(self) -> None:
-        for prefix in ("visual-designer", "product-designer", "oz", "dependabot"):
+        for prefix in (
+            "visual-designer",
+            "product-designer",
+            "oz",
+            "qwen",
+            "dependabot",
+        ):
             pr = pull_request(branch=f"{prefix}/x", body="Author-Engine: claude\n")
             self.assertEqual(corrections.agent_of(pr), prefix)
         # The gate lets ci/ stand as the author. It is not an engine, so the log reads
@@ -256,7 +262,7 @@ class AgentTests(unittest.TestCase):
         body = pull_request(branch="devin/x", body="Author-Engine: claude\n")
         self.assertEqual(corrections.agent_of(body), "claude")
         label = pull_request(
-            branch="qwen/x", labels={"nodes": [{"name": " Author-Engine:Grok "}]}
+            branch="deepseek/x", labels={"nodes": [{"name": " Author-Engine:Grok "}]}
         )
         self.assertEqual(corrections.agent_of(label), "grok")
         commit = pull_request(
@@ -268,7 +274,7 @@ class AgentTests(unittest.TestCase):
             self.assertEqual(
                 corrections.agent_of(pull_request(branch=f"{prefix}/x")), prefix
             )
-        self.assertEqual(corrections.OTHER_ENGINES, ("devin", "kilo", "qwen"))
+        self.assertEqual(corrections.OTHER_ENGINES, ("devin", "kilo", "deepseek"))
         # The gate rejects a branch with no prefix. The log reads what it declares.
         bare = pull_request(branch="retry-fix", body="Author-Engine: grok\n")
         self.assertEqual(corrections.agent_of(bare), "grok")

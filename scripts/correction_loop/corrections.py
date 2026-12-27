@@ -60,7 +60,7 @@ GATE_REVIEWER_ENGINES = (
     "muse",
     "kimi",
     "pi",
-    "deepseek",
+    "qwen",
     "hermes",
     "antigravity",
     "visual-designer",
@@ -72,7 +72,7 @@ GATE_BRANCH_PREFIXES = (*GATE_REVIEWER_ENGINES, "ci", "dependabot")
 # so the log does not take it for one.
 AUTHOR_PREFIXES = tuple(prefix for prefix in GATE_BRANCH_PREFIXES if prefix != "ci")
 # Engines the gate does not know. Their branch prefix is used when nothing is declared.
-OTHER_ENGINES = ("devin", "kilo", "qwen")
+OTHER_ENGINES = ("devin", "kilo", "deepseek")
 BOT_NAMES = {
     "coderabbitai": "coderabbit",
     "cursor": "bugbot",

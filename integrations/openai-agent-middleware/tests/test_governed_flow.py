@@ -1,29 +1,38 @@
-"""The OpenAI runner turns each tool call into exactly one governed action.
+"""Test transcript retries and application-approved operations on a mock transport.
 
-These tests pin the operation-identity contract: the key on the wire is
-derived from the model's ``tool_call.id``, it is persisted before any network
-call, a retry (same id, even from a fresh process) reuses it, and a tool call
-without an id is refused rather than given an invented key.
+The transcript path uses the model's tool call ID. An approved operation
+keeps its own identity when a new plan assigns a different tool call ID.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, localcontext
+from threading import Barrier
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import httpx
 import pytest
+from b2a_sdk import request_key
 from b2a_sdk.errors import APIError, TransportError
 
 from openai_b2a import (
+    ApprovedOperation,
     B2AClient,
+    GovernedToolResult,
     GovernedToolRunner,
     InMemoryOperationKeyStore,
     JsonFileOperationKeyStore,
     OperationRecord,
     PermitRecord,
+    RecoveryRequired,
     normalize_tool_call,
 )
 from openai_b2a.runner import function_name_for
@@ -90,7 +99,12 @@ class FakeTrustPlane:
     def __call__(self, request: httpx.Request) -> httpx.Response:
         if request.url.path == "/v1/permits":
             self.permit_requests.append(request)
-            return httpx.Response(201, json=_permit_payload())
+            body = json.loads(request.content)
+            permit = _permit_payload()
+            for field in ("business_operation_id", "outcome_contract"):
+                if field in body:
+                    permit[field] = body[field]
+            return httpx.Response(201, json=permit)
         if request.url.path == "/mcp/messages":
             self.invoke_requests.append(request)
             body = json.loads(request.content)
@@ -303,6 +317,281 @@ async def test_permit_retry_after_crash_resends_the_identical_body(tmp_path):
     assert len(calls) == 2
     assert calls[0] == calls[1], "the retried permit request must be byte-for-byte the same"
     assert json.loads(calls[1])["max_credits"] == "100"
+
+
+# Application-owned operation identity
+
+
+_REFUND = {"payment_intent": "pi_" + uuid4().hex, "amount": 1, "currency": "usd"}
+
+
+def _approval():
+    return ApprovedOperation(
+        principal="owner",
+        provider_target="target",
+        business_operation_id="installment.1",
+        wallet_id=WALLET,
+        tool_name=TOOL,
+        arguments=dict(_REFUND),
+        intent_id="caller-op",
+        outcome_contract="stripe:test-refund@1",
+    )
+
+
+def _approved_runner(plane, store, *, wallet=WALLET, run_id="run-1"):
+    runner = GovernedToolRunner(_client(plane), wallet_id=wallet, run_id=run_id, key_store=store)
+    runner.register_tool(TOOL, description="Record refund")
+    runner.register_tool("partner.notes.count", description="Count notes")
+    return runner
+
+
+def _approved_call(operation, call_id="call_original"):
+    call = _chat_tool_call(call_id, json.dumps(operation.arguments))
+    call.function.name = function_name_for(operation.tool_name)
+    return call
+
+
+async def _get_intent(record):
+    assert record.permit_id
+    # Same opaque transport input as the SDK wire test. No signing in this fixture.
+    return "separate-grant"
+
+
+async def test_approved_replan_preserves_original_request_and_transcript_records(tmp_path):
+    plane = FakeTrustPlane()
+    path = tmp_path / "operations.json"
+    operation = _approval()
+    runner = _approved_runner(plane, JsonFileOperationKeyStore(path))
+    legacy = await runner.run(_chat_tool_call())
+    get_intent = AsyncMock(side_effect=_get_intent)
+    first = await runner.run_approved(
+        _approved_call(operation), operation=operation, get_intent=get_intent
+    )
+    resumed = _approved_runner(plane, JsonFileOperationKeyStore(path), run_id="run-2")
+    replay = await resumed.run_approved(
+        _approved_call(operation, "call_replanned"), operation=operation, get_intent=get_intent
+    )
+    key = request_key.for_operation(
+        principal=operation.principal,
+        provider_target=operation.provider_target,
+        business_operation_id=operation.business_operation_id,
+    )
+    assert first.idempotency_key == replay.idempotency_key == key
+    assert first.receipt.receipt_id == replay.receipt.receipt_id
+    assert replay.tool_call_id == "call_replanned"
+    assert get_intent.await_count == 2
+    assert len(plane.permit_requests) == 2  # One legacy, one approved.
+    permit = json.loads(plane.permit_requests[-1].content)
+    assert permit["business_operation_id"] == operation.business_operation_id
+    assert permit["outcome_contract"] == operation.outcome_contract
+    assert len(plane.invoke_requests) == 3
+    original, retried = plane.invoke_requests[1:]
+    assert original.content == retried.content
+    assert retried.headers["X-AMW-Intent"] == "separate-grant"
+    assert json.loads(retried.content)["params"]["mcpContext"]["intent_id"] == operation.intent_id
+    assert "separate-grant" not in path.read_text() and "test-key" not in path.read_text()
+    restored = _approved_runner(plane, JsonFileOperationKeyStore(path))
+    assert (await restored.run(_chat_tool_call())).receipt.receipt_id == legacy.receipt.receipt_id
+
+
+async def test_equal_partial_refunds_get_distinct_issuance_and_invocation_keys(tmp_path):
+    plane = FakeTrustPlane()
+    runner = _approved_runner(plane, JsonFileOperationKeyStore(tmp_path / "operations.json"))
+    first = _approval()
+    second = replace(first, business_operation_id="installment.2", intent_id=None)
+    for approved in (first, second):
+        result = await runner.run_approved(
+            _approved_call(approved), operation=approved, get_intent=_get_intent
+        )
+        assert isinstance(result, GovernedToolResult)
+    for requests in (plane.permit_requests, plane.invoke_requests):
+        assert len({r.headers["idempotency-key"] for r in requests}) == 2
+
+
+@pytest.mark.parametrize("stage", ["before_permit", "lost_permit", "lost_reply", "uncertain"])
+async def test_approved_restart_uses_saved_request_and_holds_ambiguous_dispatch(tmp_path, stage):
+    path = tmp_path / "operations.json"
+    operation = _approval()
+    observed = []
+
+    class InterruptedPlane(FakeTrustPlane):
+        def __call__(self, request):
+            saved = JsonFileOperationKeyStore(path).get_approved(operation.business_operation_id)
+            assert json.loads(saved.arguments_json) == operation.arguments
+            if request.url.path == "/v1/permits":
+                observed.append(request)
+                assert json.loads(saved.permit_request_json) == json.loads(request.content)
+                assert request.headers["idempotency-key"] == saved.permit_idempotency_key
+                if stage == "before_permit" and len(observed) == 1:
+                    raise httpx.ConnectError("before send", request=request)
+            else:
+                assert saved.dispatch_started and saved.permit_id
+                assert request.headers["idempotency-key"] == saved.idempotency_key
+                if stage == "uncertain":
+                    return _response_with_receipt_field(
+                        super().__call__, "outcome", "delivery_uncertain"
+                    )(request)
+            response = super().__call__(request)
+            if (stage == "lost_permit" and len(observed) == 1) or (
+                stage == "lost_reply" and request.url.path == "/mcp/messages"
+            ):
+                raise httpx.ReadTimeout("lost response", request=request)
+            return response
+
+    plane = InterruptedPlane()
+    runner = _approved_runner(plane, JsonFileOperationKeyStore(path))
+    interrupted = await runner.run_approved(
+        _approved_call(operation), operation=operation, get_intent=_get_intent
+    )
+    assert isinstance(interrupted, RecoveryRequired)
+    saved = JsonFileOperationKeyStore(path).get_approved(operation.business_operation_id)
+    if stage == "uncertain":
+        assert saved.receipt_id and saved.outcome == "delivery_uncertain"
+    else:
+        assert saved.receipt_id is None
+    resumed = _approved_runner(plane, JsonFileOperationKeyStore(path), run_id="run-2")
+    result = await resumed.run_approved(
+        _approved_call(operation, "call_next"), operation=operation, get_intent=_get_intent
+    )
+    if stage in {"lost_reply", "uncertain"}:
+        assert isinstance(result, RecoveryRequired)
+        assert result.record == saved and saved.dispatch_started
+        assert len(observed) == 1
+    else:
+        assert isinstance(result, GovernedToolResult)
+        assert result.idempotency_key == saved.idempotency_key
+        assert len(observed) == 2
+        assert observed[0].content == observed[1].content
+        assert observed[0].headers["idempotency-key"] == observed[1].headers["idempotency-key"]
+    assert len(plane.invoke_requests) == 1
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"principal": "another"},
+        {"provider_target": "another"},
+        {"wallet_id": "wallet-other"},
+        {"tool_name": "partner.notes.count"},
+        {"intent_id": "different"},
+        {"outcome_contract": None},
+        {"arguments": {**_REFUND, "payment_intent": "pi_" + uuid4().hex}},
+        {"arguments": {**_REFUND, "amount": True}},
+    ],
+)
+async def test_approved_restart_refuses_changed_binding_before_network(tmp_path, change):
+    plane = FakeTrustPlane()
+    path = tmp_path / "operations.json"
+    runner = _approved_runner(plane, JsonFileOperationKeyStore(path))
+    original = _approval()
+    result = await runner.run_approved(
+        _approved_call(original), operation=original, get_intent=_get_intent
+    )
+    assert isinstance(result, GovernedToolResult)
+    before = path.read_bytes()
+    changed = replace(original, **change)
+    resumed = _approved_runner(plane, JsonFileOperationKeyStore(path), wallet=changed.wallet_id)
+    decision = await resumed.run_approved(
+        _approved_call(changed, "call_new"), operation=changed, get_intent=_get_intent
+    )
+    assert isinstance(decision, RecoveryRequired)
+    assert path.read_bytes() == before
+    assert len(plane.permit_requests) == len(plane.invoke_requests) == 1
+
+
+async def test_approval_requires_durable_identity_matching_arguments_and_a_grant(tmp_path):
+    plane = FakeTrustPlane()
+    operation = _approval()
+    path = tmp_path / "operations.json"
+    runner = _approved_runner(plane, JsonFileOperationKeyStore(path))
+    memory = _approved_runner(plane, InMemoryOperationKeyStore())
+    call = _approved_call(operation)
+    for candidate, message, approval in (
+        (runner, call, None),
+        (runner, call, replace(operation, business_operation_id="")),
+        (runner, call, replace(operation, principal=" ")),
+        (runner, call, replace(operation, intent_id="\t")),
+        (memory, call, operation),
+        (runner, _chat_tool_call(), operation),
+    ):
+        decision = await candidate.run_approved(message, operation=approval, get_intent=_get_intent)
+        assert isinstance(decision, RecoveryRequired)
+    assert not plane.permit_requests
+    decision = await runner.run_approved(
+        call, operation=operation, get_intent=AsyncMock(return_value=None)
+    )
+    assert isinstance(decision, RecoveryRequired)
+    assert not plane.invoke_requests
+    malformed = await runner.run_approved(
+        call, operation=operation, get_intent=AsyncMock(return_value="malformed grant")
+    )
+    assert isinstance(malformed, RecoveryRequired) and not malformed.record.dispatch_started
+    # The permit ID was saved before asking the application for the grant.
+    resumed = _approved_runner(plane, JsonFileOperationKeyStore(path), run_id="run-2")
+    unavailable = await resumed.run_approved(
+        call, operation=operation, get_intent=AsyncMock(side_effect=TimeoutError)
+    )
+    assert isinstance(unavailable, RecoveryRequired)
+    replay = await resumed.run_approved(call, operation=operation, get_intent=_get_intent)
+    assert replay.idempotency_key == decision.record.idempotency_key
+    assert len(plane.permit_requests) == len(plane.invoke_requests) == 1
+
+
+@pytest.mark.parametrize("name", ["Authorization", "X-AMW-Intent", "api_key", "private_key"])
+async def test_credentials_in_approved_arguments_never_reach_the_store(tmp_path, name):
+    path = tmp_path / "operations.json"
+    plane = FakeTrustPlane()
+    operation = replace(_approval(), arguments={"metadata": [{name: "forbidden"}]})
+    runner = _approved_runner(plane, JsonFileOperationKeyStore(path))
+    decision = await runner.run_approved(
+        _approved_call(operation), operation=operation, get_intent=_get_intent
+    )
+    assert isinstance(decision, RecoveryRequired)
+    assert not path.exists() and not plane.permit_requests and not plane.invoke_requests
+
+
+async def test_inconsistent_progress_cannot_reopen_a_completed_approval(tmp_path):
+    path = tmp_path / "operations.json"
+    plane = FakeTrustPlane()
+    operation = _approval()
+    runner = _approved_runner(plane, JsonFileOperationKeyStore(path))
+    call = _approved_call(operation)
+    await runner.run_approved(call, operation=operation, get_intent=_get_intent)
+    saved = json.loads(path.read_text())
+    saved["approved_operations"][operation.business_operation_id]["permit_id"] = None
+    path.write_text(json.dumps(saved))
+    decision = await runner.run_approved(call, operation=operation, get_intent=_get_intent)
+    assert isinstance(decision, RecoveryRequired)
+    assert len(plane.permit_requests) == len(plane.invoke_requests) == 1
+
+
+def test_two_approved_writers_cannot_commit_conflicting_first_snapshots(tmp_path):
+    path = tmp_path / "operations.json"
+    plane = FakeTrustPlane()
+    barrier = Barrier(2, timeout=10)
+
+    class RacingStore(JsonFileOperationKeyStore):
+        def reserve_approved(self, record):
+            barrier.wait()
+            return super().reserve_approved(record)
+
+    def submit(amount):
+        operation = replace(_approval(), arguments={**_REFUND, "amount": amount})
+        runner = _approved_runner(plane, RacingStore(path))
+        return asyncio.run(
+            runner.run_approved(
+                _approved_call(operation), operation=operation, get_intent=_get_intent
+            )
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(submit, (1, 2)))
+    assert sum(isinstance(r, GovernedToolResult) for r in results) == 1
+    assert sum(isinstance(r, RecoveryRequired) for r in results) == 1
+    assert len(plane.permit_requests) == len(plane.invoke_requests) == 1
+    saved = JsonFileOperationKeyStore(path).get_approved(_approval().business_operation_id)
+    sent = json.loads(plane.invoke_requests[0].content)["params"]["arguments"]
+    assert json.loads(saved.arguments_json) == sent
 
 
 # ── refusals ─────────────────────────────────────────────────────────────────
@@ -844,7 +1133,9 @@ async def test_unserializable_arguments_are_refused_before_persistence(tmp_path,
     assert plane.permit_requests == [] and plane.invoke_requests == []
 
 
-def _response_with_receipt_field(plane: FakeTrustPlane, field: str, value: str):
+def _response_with_receipt_field(
+    plane: Callable[[httpx.Request], httpx.Response], field: str, value: str
+):
     def handler(request: httpx.Request) -> httpx.Response:
         response = plane(request)
         if request.url.path != "/mcp/messages":

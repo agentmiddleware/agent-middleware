@@ -288,8 +288,10 @@ class AgentMiddlewareClient:
         return key
 
     @staticmethod
-    def _validate_caller_intent_id(intent_id: str) -> None:
+    def validate_caller_intent_id(intent_id: str | None) -> None:
         """Mirror the gateway's validate_caller_intent_id without trimming the JSON value."""
+        if intent_id is None:
+            return
         if not isinstance(intent_id, str):
             raise ValueError("intent_id must be a string")
         if not intent_id.strip():
@@ -688,8 +690,7 @@ class AgentMiddlewareClient:
         for label, value in (("tool", name), ("wallet_id", wallet_id), ("permit_id", permit_id)):
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"{label} must not be blank")
-        if intent_id is not None:
-            self._validate_caller_intent_id(intent_id)
+        self.validate_caller_intent_id(intent_id)
         key = self._validate_idempotency_key(
             request_key(
                 name,

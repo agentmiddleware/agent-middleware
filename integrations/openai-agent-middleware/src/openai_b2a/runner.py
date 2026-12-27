@@ -1,7 +1,12 @@
 """Governed execution of OpenAI tool calls through the trust plane.
 
-Operation identity
-------------------
+Application approvals
+---------------------
+Use run_approved for operations whose issuer owns the identity and payload.
+Only run and run_all treat the transcript as the source of identity.
+
+Transcript identity
+-------------------
 OpenAI assigns every tool call an id (``call_…``) once, and that id lives in
 the conversation transcript the application already persists. A retry of the
 same tool call — after a dropped connection, a crashed worker, a resumed run —
@@ -35,13 +40,14 @@ import json
 import os
 import re
 import tempfile
-from collections.abc import Iterable, Mapping
-from dataclasses import asdict, dataclass
+from collections.abc import Awaitable, Callable, Iterable, Mapping
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, runtime_checkable
 
+from b2a_sdk.errors import APIError, DeliveryUncertainError, TransportError
 from b2a_sdk.models import InvocationResult, PermitRequest, Receipt
 from filelock import FileLock
 
@@ -244,6 +250,84 @@ class OperationKeyStore(Protocol):
     def put_permit(self, record: PermitRecord) -> None: ...
 
 
+@dataclass(frozen=True, slots=True)
+class ApprovedOperation:
+    """Trusted application input. Capture the approved JSON before model execution."""
+
+    principal: str
+    provider_target: str
+    business_operation_id: str
+    wallet_id: str
+    tool_name: str
+    arguments: Mapping[str, Any] = field(repr=False, compare=False)
+    intent_id: str | None = None
+    outcome_contract: str | None = None
+    arguments_json: str = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "arguments_json", _canonical_arguments_json(self.arguments))
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovedRecord:
+    """Immutable request plus progress. No grant, credentials or response body."""
+
+    principal: str
+    provider_target: str
+    business_operation_id: str
+    wallet_id: str
+    tool_name: str
+    arguments_json: str = field(repr=False)
+    intent_id: str | None
+    permit_request_json: str
+    permit_idempotency_key: str
+    idempotency_key: str
+    permit_id: str | None
+    dispatch_started: bool
+    receipt_id: str | None
+    outcome: str | None
+
+    def __post_init__(self) -> None:
+        # Deserializing interrupted or malformed progress must never turn
+        # an attempted dispatch into a fresh permit or an unstarted call.
+        for value in (self.permit_id, self.receipt_id, self.outcome):
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                raise ValueError("invalid approved operation progress")
+        if (
+            type(self.dispatch_started) is not bool
+            or (self.dispatch_started and not self.permit_id)
+            or (self.receipt_id is not None and not self.dispatch_started)
+            or (self.receipt_id is None) != (self.outcome is None)
+        ):
+            raise ValueError("inconsistent approved operation progress")
+
+    def initial(self) -> ApprovedRecord:
+        return replace(self, permit_id=None, dispatch_started=False, receipt_id=None, outcome=None)
+
+
+@dataclass(frozen=True, slots=True)
+class RecoveryRequired:
+    """Stop execution. Reconcile the original operation outside the model loop."""
+
+    reason: str
+    record: ApprovedRecord | None = None
+
+
+@runtime_checkable
+class ApprovedOperationStore(OperationKeyStore, Protocol):
+    """Additional atomic operations required only for application-owned calls."""
+
+    def get_approved(self, business_operation_id: str) -> ApprovedRecord | None: ...
+
+    def reserve_approved(self, candidate: ApprovedRecord) -> ApprovedRecord:
+        """Insert if absent and return the winning snapshot in one transaction."""
+        ...
+
+    def advance_approved(self, expected: ApprovedRecord, updated: ApprovedRecord) -> bool:
+        """Compare and swap progress only. A stale writer must return False."""
+        ...
+
+
 class InMemoryOperationKeyStore:
     """Process-local store: fine for tests and for runs that never resume."""
 
@@ -295,6 +379,13 @@ class JsonFileOperationKeyStore:
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(tmp, self._path)
+            if os.name == "posix":
+                # Persist the directory entry as well as the new file.
+                parent = os.open(self._path.parent, os.O_RDONLY)
+                try:
+                    os.fsync(parent)
+                finally:
+                    os.close(parent)
         except BaseException:
             try:
                 os.unlink(tmp)
@@ -315,6 +406,43 @@ class JsonFileOperationKeyStore:
 
     def put_permit(self, record: PermitRecord) -> None:
         self._put("permits", record.permit_idempotency_key, record.to_dict())
+
+    def get_approved(self, business_operation_id: str) -> ApprovedRecord | None:
+        records = self._load().get("approved_operations", {})
+        if business_operation_id not in records:
+            return None
+        return ApprovedRecord(**records[business_operation_id])
+
+    def reserve_approved(self, candidate: ApprovedRecord) -> ApprovedRecord:
+        # Scope the file to one issuer. A changed principal or target must
+        # conflict with the saved approval even though it derives a new key.
+        with self._write_lock():
+            data = self._load()
+            records = data.setdefault("approved_operations", {})
+            key = candidate.business_operation_id
+            if key in records:
+                return ApprovedRecord(**records[key])
+            records[key] = asdict(candidate)
+            self._save(data)
+            return candidate
+
+    def advance_approved(self, expected: ApprovedRecord, updated: ApprovedRecord) -> bool:
+        if (
+            expected.initial() != updated.initial()
+            or (expected.permit_id and expected.permit_id != updated.permit_id)
+            or (expected.dispatch_started and not updated.dispatch_started)
+            or expected.receipt_id is not None
+        ):
+            raise ValueError("cannot change an approved request or reverse progress")
+        with self._write_lock():
+            data = self._load()
+            records = data["approved_operations"]
+            key = expected.business_operation_id
+            if records.get(key) != asdict(expected):
+                return False
+            records[key] = asdict(updated)
+            self._save(data)
+            return True
 
     def _put(self, section: str, key: str, snapshot: dict[str, Any]) -> None:
         with self._write_lock():
@@ -388,6 +516,87 @@ class GovernedToolResult:
 
 
 # ── Runner ───────────────────────────────────────────────────────────────────
+
+
+def _contains_credentials(value: Any) -> bool:
+    """Reject common secret fields even in nested tool arguments."""
+    if isinstance(value, dict):
+        return any(
+            re.sub(r"[-_]", "", key).lower()
+            in {
+                "authorization",
+                "xamwintent",
+                "apikey",
+                "xapikey",
+                "privatekey",
+                "password",
+                "secret",
+                "clientsecret",
+                "refreshtoken",
+                "apitoken",
+                "credentials",
+                "accesstoken",
+                "token",
+            }
+            or _contains_credentials(item)
+            for key, item in value.items()
+        )
+    if isinstance(value, list):
+        return any(_contains_credentials(item) for item in value)
+    return isinstance(value, str) and (
+        "PRIVATE KEY-----" in value or value.lstrip().lower().startswith("bearer ")
+    )
+
+
+def _approval_snapshot(
+    operation: ApprovedOperation, budget: Decimal, expires_at: datetime
+) -> ApprovedRecord:
+    from b2a_sdk import request_key
+
+    key = request_key.for_operation(
+        principal=operation.principal,
+        provider_target=operation.provider_target,
+        business_operation_id=operation.business_operation_id,
+    )
+    B2AClient.validate_caller_intent_id(operation.intent_id)
+    if operation.outcome_contract is not None:
+        _validate_identifier(operation.outcome_contract, "outcome contract")
+    operation.arguments_json.encode("utf-8")
+    if _contains_credentials(json.loads(operation.arguments_json)):
+        raise ValueError("credentials cannot be stored in approved arguments")
+    request = PermitRequest(
+        issuer_wallet_id=operation.wallet_id,
+        subject_wallet_id=operation.wallet_id,
+        max_credits=budget,
+        expires_at=expires_at,
+        allowed_tools=[operation.tool_name],
+        scopes=[f"tool:{operation.tool_name}:invoke", "billing:charge"],
+        business_operation_id=operation.business_operation_id,
+        outcome_contract=operation.outcome_contract,
+    )
+    return ApprovedRecord(
+        principal=operation.principal,
+        provider_target=operation.provider_target,
+        business_operation_id=operation.business_operation_id,
+        wallet_id=operation.wallet_id,
+        tool_name=operation.tool_name,
+        arguments_json=operation.arguments_json,
+        intent_id=operation.intent_id,
+        permit_request_json=_canonical_arguments_json(request.to_payload()),
+        permit_idempotency_key=f"permit-{key}",
+        idempotency_key=key,
+        permit_id=None,
+        dispatch_started=False,
+        receipt_id=None,
+        outcome=None,
+    )
+
+
+def _permit_from_payload(payload: Mapping[str, Any]) -> PermitRequest:
+    values = dict(payload)
+    values["max_credits"] = Decimal(values["max_credits"])
+    values["expires_at"] = datetime.fromisoformat(values["expires_at"])
+    return PermitRequest(**values)
 
 
 class GovernedToolRunner:
@@ -589,6 +798,129 @@ class GovernedToolRunner:
             result=result,
         )
 
+    async def run_approved(
+        self,
+        tool_call: Any,
+        *,
+        operation: ApprovedOperation | None,
+        get_intent: Callable[[ApprovedRecord], Awaitable[str | None]],
+    ) -> GovernedToolResult | RecoveryRequired:
+        """Execute only the issuer's saved approval, even across model replans.
+
+        The callback must verify the issuer's records and return a signed grant
+        bound to this permit. Only the current invocation sees the header.
+        """
+        store = self._key_store
+        if operation is None:
+            return RecoveryRequired("missing_approval")
+        if not isinstance(store, ApprovedOperationStore):
+            return RecoveryRequired("durable_store_required")
+        try:
+            call = normalize_tool_call(tool_call)
+            if (
+                operation.wallet_id != self._wallet_id
+                or operation.tool_name != self.tool_name_for(call.name)
+                or operation.arguments_json != _canonical_arguments_json(call.arguments)
+            ):
+                return RecoveryRequired("approval_mismatch")
+            candidate = _approval_snapshot(
+                operation, self._permit_budget, datetime.now(UTC) + self._permit_ttl
+            )
+        except (ValueError, TypeError):
+            return RecoveryRequired("invalid_approval")
+        except (ImportError, AttributeError):
+            return RecoveryRequired("sdk_upgrade_required")
+
+        # Both keys and the entire permit body are durable before issuance.
+        # Rebuild with the winning budget and expiry, never the new runner's.
+        try:
+            record = store.reserve_approved(candidate)
+            request = _permit_from_payload(json.loads(record.permit_request_json))
+            expected = _approval_snapshot(operation, request.max_credits, request.expires_at)
+        except (KeyError, TypeError, ValueError, InvalidOperation):
+            return RecoveryRequired("invalid_snapshot")
+        if record.initial() != expected:
+            return RecoveryRequired("snapshot_conflict")
+        if record.dispatch_started and not (record.receipt_id and record.outcome == "success"):
+            return RecoveryRequired("dispatch_unresolved", record)
+
+        if record.permit_id is None:
+            try:
+                permit = await self._client.create_permit(
+                    request, idempotency_key=record.permit_idempotency_key
+                )
+            except (APIError, TransportError):
+                return RecoveryRequired("permit_unresolved", record)
+            if (
+                permit.issuer_wallet_id != record.wallet_id
+                or permit.subject_wallet_id != record.wallet_id
+                or permit.allowed_tools != [record.tool_name]
+                or permit.business_operation_id != record.business_operation_id
+                or permit.outcome_contract != request.outcome_contract
+            ):
+                return RecoveryRequired("permit_mismatch", record)
+            issued = replace(record, permit_id=permit.permit_id)
+            if not store.advance_approved(record, issued):
+                return RecoveryRequired("concurrent_update", record)
+            record = issued
+
+        try:
+            grant = await get_intent(record)
+        except (APIError, TransportError, OSError):
+            # Issuer errors can contain credentials. Do not attach them to
+            # recovery records. Cancellation still propagates.
+            return RecoveryRequired("grant_unavailable", record)
+        if not isinstance(grant, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,8192}", grant):
+            return RecoveryRequired("grant_required", record)
+
+        if not record.dispatch_started:
+            # A crash after this write could mean a send. Never infer failure
+            # from a missing receipt, or let a second worker race the send.
+            started = replace(record, dispatch_started=True)
+            if not store.advance_approved(record, started):
+                return RecoveryRequired("concurrent_update", record)
+            record = started
+        assert record.permit_id is not None
+        try:
+            result = await self._client.invoke_tool(
+                record.tool_name,
+                json.loads(record.arguments_json),
+                wallet_id=record.wallet_id,
+                permit_id=record.permit_id,
+                idempotency_key=record.idempotency_key,
+                intent_id=record.intent_id,
+                intent=grant,
+            )
+        except DeliveryUncertainError as exc:
+            if record.receipt_id is None:
+                uncertain = replace(record, receipt_id=exc.receipt_id, outcome="delivery_uncertain")
+                if store.advance_approved(record, uncertain):
+                    record = uncertain
+            return RecoveryRequired("dispatch_unresolved", record)
+        except (APIError, TransportError):
+            return RecoveryRequired("dispatch_unresolved", record)
+
+        # The SDK checks the receipt wallet, permit and tool. A replay must
+        # additionally match the original receipt.
+        receipt = result.receipt
+        commitments = receipt.raw.get("constraints_evaluated", {})
+        if (
+            not isinstance(commitments, dict)
+            or commitments.get("business_operation_id", record.business_operation_id)
+            != record.business_operation_id
+            or (
+                record.receipt_id is not None
+                and (record.receipt_id != receipt.receipt_id or record.outcome != receipt.outcome)
+            )
+        ):
+            return RecoveryRequired("receipt_mismatch", record)
+        completed = replace(record, receipt_id=receipt.receipt_id, outcome=receipt.outcome)
+        if completed != record and not store.advance_approved(record, completed):
+            return RecoveryRequired("concurrent_update", record)
+        if receipt.outcome != "success":
+            return RecoveryRequired("dispatch_unresolved", completed)
+        return GovernedToolResult(call.id, record.tool_name, record.idempotency_key, result)
+
     async def run_all(self, tool_calls: Iterable[Any]) -> list[GovernedToolResult]:
         """Execute a message's tool calls in order; each is its own action."""
         return [await self.run(tool_call) for tool_call in tool_calls]
@@ -619,10 +951,7 @@ class GovernedToolRunner:
                 raise ValueError(
                     "incomplete legacy permit has no request snapshot; cannot safely resume"
                 )
-            payload = dict(permit.request_payload)
-            payload["max_credits"] = Decimal(payload["max_credits"])
-            payload["expires_at"] = datetime.fromisoformat(payload["expires_at"])
-            request = PermitRequest(**payload)
+            request = _permit_from_payload(permit.request_payload)
             created = await self._client.create_permit(
                 request, idempotency_key=permit.permit_idempotency_key
             )
@@ -635,6 +964,9 @@ class GovernedToolRunner:
 
 __all__ = [
     "MAX_IDEMPOTENCY_KEY_LENGTH",
+    "ApprovedOperation",
+    "ApprovedOperationStore",
+    "ApprovedRecord",
     "GovernedToolResult",
     "GovernedToolRunner",
     "InMemoryOperationKeyStore",
@@ -642,6 +974,7 @@ __all__ = [
     "OperationKeyStore",
     "OperationRecord",
     "PermitRecord",
+    "RecoveryRequired",
     "ToolCall",
     "function_name_for",
     "normalize_tool_call",

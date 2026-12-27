@@ -426,7 +426,9 @@ async def test_claim2_cumulative_spend_cannot_exceed_the_permit_cap(
     This is the case the live HTTP battery cannot reach: it needs a seeded
     permit with a known cap and a tool with a known per-call cost. Cap = 5,
     cost = 2: two calls land (spent 2, then 4); the third would reach 6 and is
-    denied. Distinct idempotency keys make each call a genuine new charge.
+    denied. Each call carries a distinct payload under its own idempotency
+    key, so each is a genuine new charge rather than a cross-key duplicate
+    of the previous one.
     """
     provisioned = await provision_agent_wallet(client)
     tool_name = "adv-claim2-cumulative"
@@ -455,6 +457,7 @@ async def test_claim2_cumulative_spend_cannot_exceed_the_permit_cap(
                     wallet_id=provisioned["agent_wallet_id"],
                     permit_id=permit["permit_id"],
                     idempotency_key=idem,
+                    message=f"charge-{idem}",
                 ),
                 headers=provisioned["agent_headers"],
             )
@@ -509,7 +512,8 @@ async def test_claim2_concurrent_race_never_exceeds_cap(
     This is the CI gate for the original attack-2 finding. ``authorize_and_reserve``
     guarded its check-and-reserve with ``SELECT ... FOR UPDATE``, which SQLAlchemy
     silently drops on SQLite; N concurrent invokes with DISTINCT idempotency keys
-    (so dedup cannot collapse them) all read the same pre-spend value and their
+    and distinct payloads (so neither per-key dedup nor the cross-key duplicate
+    guard can collapse them) all read the same pre-spend value and their
     increments clobbered each other, admitting far more than the cap. The guarded
     conditional UPDATE fixes it on every engine. ``tests/test_permits.py`` proves
     this at the service layer; this drives the FULL stack over HTTP
@@ -554,6 +558,13 @@ async def test_claim2_concurrent_race_never_exceeds_cap(
         concurrency = 8
 
         async def invoke(i: int) -> dict[str, Any]:
+            # Each racer carries a distinct payload: since the cross-key
+            # duplicate guard covers local-backend tools, an identical payload
+            # under a fresh key is a duplicate by design, and a racer whose
+            # authorization lands after the first racer's receipt commits
+            # would be denied duplicate_request_new_key. That denial is the
+            # guard working, not an overspend, so the race varies the
+            # payload to isolate cap containment, the property under test.
             resp = await client.post(
                 "/mcp/messages",
                 json=_call_body(
@@ -561,6 +572,7 @@ async def test_claim2_concurrent_race_never_exceeds_cap(
                     wallet_id=provisioned["agent_wallet_id"],
                     permit_id=permit["permit_id"],
                     idempotency_key=f"adv-claim2-race-{i}",
+                    message=f"race-{i}",
                 ),
                 headers=provisioned["agent_headers"],
             )

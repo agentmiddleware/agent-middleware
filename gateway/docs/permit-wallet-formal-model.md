@@ -4,13 +4,11 @@ Formal-methods pass on the gateway's permit spend-cap and wallet-debit state
 machines, following the model, counter-example, concurrent repro, fix loop
 (Boris Cherny, Sep 2026; research catalog item C3).
 
-**Status:** draft analysis against `main`. Executable model and tests live in
+**Status:** analysis of the current gateway. Executable model and tests live in
 [`../tests/test_permit_wallet_formal_pass.py`](../tests/test_permit_wallet_formal_pass.py).
 
-**Disjoint scope:** this document and that test module only. Open PR #635
-(SEL-1000) owns `gateway/app/services/permits.py` and
-`gateway/app/routers/mcp.py`. This pass does not edit those files. Open PR #625
-owns Lean conformance; this pass does not touch Lean.
+**Scope:** this document and that test module only. The one counter-example this
+pass found was fixed separately by PR #635 (SEL-1000).
 
 ## What was modeled
 
@@ -42,9 +40,9 @@ Bounds: amounts `{1}`, `max_credits=2`, `balance=5`, `max_calls=2`,
 
 ## Results (honest)
 
-### Holds on main (model + concurrent repro)
+### Holds with or without the cross-key guard (model + concurrent repro)
 
-Running the BFS with `cross_key_guard=False` (local-path semantics on main):
+Running the BFS with `cross_key_guard=False` (local tools before #635):
 
 - Invariants 1 through 5 hold across the explored state space.
 - Concurrent SQLite interleaves in the test module confirm:
@@ -61,7 +59,7 @@ These match the earlier budget-race fix documented in
 `spent_credits` UPDATE) and the wallet ledger integrity suite (balance and
 child `max_spend` in the debit WHERE).
 
-### Counter-example: cross-key double debit on the local path
+### Counter-example, now fixed: cross-key double debit on the local path
 
 Invariant 6 **fails** when `cross_key_guard=False`.
 
@@ -72,11 +70,11 @@ Concrete path found by BFS (shape):
 
 End state: two completed keys, two ledger debits, same request hash.
 
-This matches the problem statement of open PR #635: the upstream MCP duplicate
-guard never covered local-backend tools, so an identical operation under a
-fresh idempotency key dispatches and debits a second time.
+Before PR #635 the upstream MCP duplicate guard did not cover local-backend
+tools, so an identical operation under a fresh idempotency key was dispatched
+and debited a second time.
 
-With `cross_key_guard=True` (post-#635 local semantics), the same BFS finds
+With `cross_key_guard=True` (local tools since #635), the same BFS finds
 **no** counter-examples for any of the six invariants.
 
 ### Residual asymmetry (not an overspend bug)
@@ -90,21 +88,13 @@ pass does **not** change `billing_engine.py`: there is no failing overspend
 repro to fix. Hardening daily into the WHERE (parity with `max_spend`) is a
 follow-up, not a SEL-1015 root-cause fix.
 
-## Proposed minimal fix (sequenced after #635)
+## The fix
 
-Do **not** land in this PR (disjoint file ownership):
-
-1. In `PermitService.authorize_and_reserve`, accept the caller's effective
-   request hash and, after validation and before reservation, refuse repeats
-   of the same permit/tool/hash under a new idempotency key
-   (`duplicate_request_new_key`, zero debit), mirroring the upstream guard.
-2. Pass that hash from the MCP router on local governed invokes.
-
-Tracked by PR #635 / SEL-1000. This PR keeps
-`test_distinct_idempotency_keys_same_payload_must_not_double_debit` as
-`xfail(strict=True)` so CI stays green while preserving the exact failing
-repro. When #635 merges, that xfail should start failing the suite (strict)
-until the marker is removed.
+PR #635 refuses a repeat of the same permit, tool and request hash under a new
+idempotency key with `duplicate_request_new_key` and no debit, on local tools as
+well as upstream ones. `MCP_UPSTREAM_DUPLICATE_GUARD` sets the mode.
+`test_distinct_idempotency_keys_same_payload_must_not_double_debit` runs the
+failing schedule against the real gateway path with the guard set to `enforce`.
 
 ## How to re-run
 

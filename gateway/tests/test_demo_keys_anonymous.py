@@ -29,6 +29,7 @@ from app.services import service_registry
 from app.services.demo_tenant import _memory_counters, count_live_demo_keys
 from app.services.permits import PermitCreationRejectedError, get_permit_service
 from app.services.signing_keys import get_signing_key_service
+from app.services import partner_echo_tool
 from app.services.upstream_mcp import (
     DiscoveredUpstreamTool,
     UpstreamMcpAdapter,
@@ -263,6 +264,34 @@ async def test_missing_echo_keeps_disabled_origin_and_custom_scope_behavior(
         issued = await client.post("/v1/demo/keys", json={})
         assert issued.status_code == 201
         assert issued.json()["permit_id"] is None
+
+
+@pytest.mark.anyio
+async def test_staging_opt_in_partner_echo_allows_demo_key_issuance(
+    clean_database, demo_settings, demo_registry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    demo_registry.unregister_local("partner.echo")
+    demo_registry.register_local(
+        service_id="partner.echo",
+        name=partner_echo_tool.PARTNER_ECHO_TOOL_NAME,
+        description="Opt-in via ENABLE_PARTNER_ECHO_TOOL.",
+        category=ServiceCategory.AGENT_COMMS,
+        func=partner_echo_tool._echo,
+        input_model=partner_echo_tool.PartnerEchoInput,
+        credits_per_unit=partner_echo_tool.PARTNER_ECHO_CREDITS_PER_UNIT,
+        require_permit=True,
+    )
+    monkeypatch.setattr(demo_settings, "ENVIRONMENT", "staging")
+    monkeypatch.setattr(demo_settings, "ENABLE_PARTNER_ECHO_TOOL", True)
+    # Staging issuance counters require Redis in production-like envs; the
+    # readiness gate under test runs before quota, so stub only the quota.
+    monkeypatch.setattr(
+        demo_keys, "check_issuance_limits", AsyncMock(return_value=(None, None, None))
+    )
+    async with _client("203.0.113.239") as client:
+        response = await client.post("/v1/demo/keys", json={})
+    assert response.status_code == 201, response.text
+    assert response.json()["permit_id"]
 
 
 @pytest.mark.anyio

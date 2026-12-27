@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>How to give an AI agent one tool, a spending cap and an expiry | AMW</title>
+    <meta
+      name="description"
+      content="Give the agent a signed permit that names one tool, a credit budget and an expiry, and check it at a gateway in front of the tool. How AMW does this for MCP tools, and where it stops."
+    />
+    <meta name="robots" content="index, follow" />
+    <meta name="theme-color" content="#fcfcfa" />
+    <link rel="canonical" href="https://www.agentmiddleware.dev/guides/ai-agent-spending-cap-and-expiry/" />
+    <link rel="alternate" hreflang="en" href="https://www.agentmiddleware.dev/guides/ai-agent-spending-cap-and-expiry/" />
+    <link rel="alternate" hreflang="x-default" href="https://www.agentmiddleware.dev/guides/ai-agent-spending-cap-and-expiry/" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="alternate" type="application/json" title="Agent manifest" href="/.well-known/agent.json" />
+    <link rel="alternate" type="text/plain" title="Instructions for autonomous agents" href="/llms.txt" />
+    <link rel="alternate" type="text/plain" title="Extended briefing for autonomous agents" href="/llms-full.txt" />
+    <meta property="og:type" content="website" />
+    <meta property="og:locale" content="en_US" />
+    <meta property="og:site_name" content="AMW" />
+    <meta property="og:title" content="How to give an AI agent one tool, a spending cap and an expiry" />
+    <meta
+      property="og:description"
+      content="Give the agent a signed permit that names one tool, a credit budget and an expiry, and check it at a gateway in front of the tool. How AMW does this for MCP tools, and where it stops."
+    />
+    <meta property="og:url" content="https://www.agentmiddleware.dev/guides/ai-agent-spending-cap-and-expiry/" />
+    <meta property="og:image" content="https://www.agentmiddleware.dev/social-card.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="How to give an AI agent one tool, a spending cap and an expiry" />
+    <meta
+      name="twitter:description"
+      content="Give the agent a signed permit that names one tool, a credit budget and an expiry, and check it at a gateway in front of the tool."
+    />
+    <meta name="twitter:image" content="https://www.agentmiddleware.dev/social-card.png" />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "WebPage",
+            "@id": "https://www.agentmiddleware.dev/guides/ai-agent-spending-cap-and-expiry/#webpage",
+            "name": "How do I give an AI agent permission to use one tool with a spending cap and an expiry?",
+            "url": "https://www.agentmiddleware.dev/guides/ai-agent-spending-cap-and-expiry/",
+            "description": "Give the agent a signed permit that names one tool, a credit budget and an expiry, and check it at a gateway in front of the tool. How AMW does this for MCP tools, and where it stops.",
+            "inLanguage": "en",
+            "isPartOf": { "@id": "https://www.agentmiddleware.dev/#website" },
+            "about": { "@id": "https://www.agentmiddleware.dev/#software" },
+            "breadcrumb": { "@id": "https://www.agentmiddleware.dev/guides/ai-agent-spending-cap-and-expiry/#breadcrumb" }
+          },
+          {
+            "@type": "BreadcrumbList",
+            "@id": "https://www.agentmiddleware.dev/guides/ai-agent-spending-cap-and-expiry/#breadcrumb",
+            "itemListElement": [
+              { "@type": "ListItem", "position": 1, "name": "AMW", "item": "https://www.agentmiddleware.dev/" },
+              {
+                "@type": "ListItem",
+                "position": 2,
+                "name": "Spending cap and expiry",
+                "item": "https://www.agentmiddleware.dev/guides/ai-agent-spending-cap-and-expiry/"
+              }
+            ]
+          }
+        ]
+      }
+    </script>
+    @@FONT_PRELOADS@@
+    <link rel="stylesheet" href="/fonts.css?v=@@FONTS_CSS_VERSION@@" />
+    <link rel="stylesheet" href="/styles.css?v=@@STYLES_CSS_VERSION@@" />
+    <link rel="stylesheet" href="/article.css" />
+    <script src="/a11y-preload.js?v=gateway-19"></script>
+    @@POSTHOG_CONFIG@@
+    <script defer src="/analytics.js?v=posthog-2"></script>
+    <script defer src="/utm-capture.js?v=utm-2"></script>
+    <script defer src="/a11y.js?v=gateway-19"></script>
+  </head>
+  <body class="site-light">
+    <a class="skip-link" href="#main">Skip to content</a>
+    @@SITE_NAV@@
+
+    <main id="main" class="article-page">
+      <div class="ledger-masthead">
+        <p class="ledger-masthead-row">
+          <span>AMW</span>
+          <span class="ledger-masthead-center">Guide: spending cap and expiry</span>
+          <span>Preview</span>
+        </p>
+      </div>
+      <p class="section-kicker">Permits</p>
+      <h1>How do I give an AI agent permission to use one tool with a spending cap and an expiry?</h1>
+      <p class="article-lead">
+        <strong>Give the agent a permit instead of a credential: a signed grant that names the one tool, sets a maximum spend and ends at a set time. Then check the permit at a gateway in front of the tool on every call, so the agent cannot go around it.</strong>
+      </p>
+      <p>
+        AMW (agentmiddleware.dev), also called Agent Middleware and Agent Middleware API, is a gateway that does this in front of an MCP tool. It is not the middleware feature in LangChain or Microsoft Agent Framework.
+      </p>
+
+      <h2>One grant, three limits</h2>
+      <p>
+        An AMW Permit "is signed authority for a wallet scoped agent. It defines what a Call may do before the gateway considers a debit or tool invocation." A Permit binds:
+      </p>
+      <ul>
+        <li>an issuer wallet and a subject wallet, and optionally a subject API key</li>
+        <li>the allowed tools and scopes</li>
+        <li>a maximum amount of Credits (the cap)</li>
+        <li>an expiry and a revocation state (the end date)</li>
+      </ul>
+      <p>
+        "The gateway checks the wallet, key, tool, scope, budget, expiry, revocation, and signature before charging." A call that fails any of those checks is denied.
+      </p>
+
+      <h2>What creating one looks like</h2>
+      <p>
+        The shape below comes from AMW's sandbox walkthrough at <a href="/demo-key/">/demo-key/</a>, which uses the sample tool <code>partner.echo</code>. Replace the tool name and scope with your own tool's public ID. A <code>POST /v1/permits</code> call requires an <code>Idempotency-Key</code> header.
+      </p>
+      <pre><code>curl -fsS -X POST "https://api.agentmiddleware.dev/v1/permits" \
+  -H "X-API-Key: $KEY" -H "Idempotency-Key: $PERMIT_IDEM" \
+  -H 'Content-Type: application/json' \
+  -d '{"issuer_wallet_id":"WALLET","subject_wallet_id":"WALLET",
+       "allowed_tools":["partner.echo"],
+       "scopes":["tool:partner.echo:invoke","billing:charge"],
+       "max_credits":"5",
+       "expires_at":"2026-12-22T00:15:00+00:00"}'</code></pre>
+      <p>
+        That is one tool, a cap of 5 Credits and a fifteen-minute life in the walkthrough (it computes the time from now plus 15 minutes). Set your own.
+      </p>
+
+      <h2>What the gateway does at call time</h2>
+      <ul>
+        <li>It reads the price. "The tool catalog reports the configured price through annotations.creditsPerCall."</li>
+        <li>It reserves the price against the Permit's budget before the call runs. "The reservation uses an atomic guarded update, including for concurrent Calls."</li>
+        <li>"A denied Call is not charged."</li>
+        <li>A refusal comes back as a Permit, wallet or policy denial (JSON-RPC code -32003), or insufficient funds (-32004).</li>
+      </ul>
+      <p>
+        A retry with the same request key does not spend twice: "For a finalized Call, a retry with the same key returns the original receipt instead of dispatching again."
+      </p>
+
+      <h2>Two different budgets</h2>
+      <p>
+        A permit caps what an agent may do with a <strong>tool</strong>. It does not cap model tokens. If you also need a limit on LLM usage per key or team, that belongs in your model gateway. Most teams need both.
+      </p>
+
+      <h2>Where AMW stops</h2>
+      <ul>
+        <li>Credits are an internal unit. "Credits are the internal metering unit for a governed Call. ... They are not settlement, invoices, or payment rails." Decide what one Credit means for your tool and read <a href="/docs/limits/">Limits</a> before you use Credits to represent a business cost.</li>
+        <li>"Permits are reusable budget envelopes." The docs say a live single-action Permit issuance path is frozen in the current repository.</li>
+        <li>A new request key is a new call, and it spends from the budget again.</li>
+        <li>The upstream tool must honor the forwarded request key to prevent duplicate downstream effects.</li>
+        <li>AMW does not provide "settlement, dispute handling, or compliance reporting."</li>
+        <li>Preview. The supported pilot is one operator-configured HTTPS Streamable HTTP MCP origin and one exact tool, vendor managed, single tenant, on synthetic or redacted data.</li>
+      </ul>
+
+      <p class="article-meta">
+        Related:
+        <a href="/docs/permits/">Permits</a>,
+        <a href="/docs/credits/">Credits</a>,
+        <a href="/docs/calls-and-request-keys/">Calls and request keys</a>,
+        <a href="/docs/limits/">Limits</a>,
+        <a href="/guides/idempotent-agent-tool-calls/">Idempotent agent tool calls</a>,
+        <a href="/pilot/">Start a pilot</a>.
+      </p>
+    </main>
+
+    @@SITE_FOOTER@@
+  </body>
+</html>

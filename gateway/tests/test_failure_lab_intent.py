@@ -33,22 +33,28 @@ _ARGUMENTS = {
 
 
 @pytest.fixture
-async def native_target(tmp_path, clean_database):
+def native_gateway(tmp_path, clean_database):
     env = LabEnvironment(
         run_dir=tmp_path, app=app, admin_api_key=BOOTSTRAP_HEADERS["X-API-Key"]
     )
-    async with configured_target(env, Configuration.GATEWAY_NATIVE) as target:
-        yield target
+    # The task that enters the downstream lifespan must also exit it.
+    # An async yield fixture can run teardown in a different pytest task.
+    return configured_target(env, Configuration.GATEWAY_NATIVE)
 
 
 @pytest.fixture
-def grant_context(native_target):
-    gateway, tenant, permit = native_target.require_gateway()
+async def grant_context(native_gateway):
+    async with native_gateway as target:
+        return _grant_context(target)
+
+
+def _grant_context(target):
+    gateway, tenant, permit = target.require_gateway()
     pilot = IntentPilot.create(
         tool=GATEWAY_TOOL_ID,
         registration=gateway.registration,
         principal=tenant.sponsor_wallet_id,
-        provider_target=f"failure-lab-refund:{native_target.configuration.value}",
+        provider_target=f"failure-lab-refund:{target.configuration.value}",
     )
     return pilot, {
         "wallet_id": tenant.wallet_id,
@@ -94,19 +100,21 @@ async def test_a_lab_grant_passes_the_gateways_own_verifier(grant_context):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("changed", ["arguments", "permit_id", "wallet_id"])
-async def test_a_grant_binds_the_exact_call(native_target, grant_context, changed):
-    gateway, tenant, _ = native_target.require_gateway()
-    pilot, _ = grant_context
-    signed = _sign(grant_context)
-    if changed == "arguments":
-        value = {**_ARGUMENTS, "amount": 4000}
-    elif changed == "permit_id":
-        value = (await gateway.issue_permit(tenant))["permit_id"]
-    else:
-        value = tenant.sponsor_wallet_id
+async def test_a_grant_binds_the_exact_call(native_gateway, changed):
+    async with native_gateway as target:
+        gateway, tenant, _ = target.require_gateway()
+        context = _grant_context(target)
+        if changed == "arguments":
+            value = {**_ARGUMENTS, "amount": 4000}
+        elif changed == "permit_id":
+            value = (await gateway.issue_permit(tenant))["permit_id"]
+        else:
+            value = tenant.sponsor_wallet_id
+    pilot, _ = context
+    signed = _sign(context)
     with pilot.installed():
         with pytest.raises(IntentError) as refused:
-            _verify(grant_context, signed, **{changed: value})
+            _verify(context, signed, **{changed: value})
     assert str(refused.value) == "intent_binding_mismatch"
 
 
@@ -154,19 +162,20 @@ async def test_secrets_stay_out_of_reprs_and_evidence(grant_context):
 
 
 @pytest.mark.anyio
-async def test_pilot_grades_only_the_measured_refusal(native_target):
+async def test_pilot_grades_only_the_measured_refusal(native_gateway):
     """Run one restart, then inject one fault at a time into copies of its evidence."""
     scenario = AgentRestartIntentPilot()
     log = EventLog()
-    gateway, _, _ = native_target.require_gateway()
-    with scenario.installed_pilot(native_target, log) as pilot:
-        # Stop just before T20 grades the measured T17 restart.
-        baseline = await AgentRestartNewIdentity.run_configuration(
-            scenario, native_target, log
-        )
-        first_grant, restart_grant = scenario._grants
-        digest = first_grant["intent_hash"]
-        binding = await gateway.intent_binding(digest)
+    async with native_gateway as target:
+        gateway, _, _ = target.require_gateway()
+        with scenario.installed_pilot(target, log) as pilot:
+            # Stop just before T20 grades the measured T17 restart.
+            baseline = await AgentRestartNewIdentity.run_configuration(
+                scenario, target, log
+            )
+            first_grant, restart_grant = scenario._grants
+            digest = first_grant["intent_hash"]
+            binding = await gateway.intent_binding(digest)
     assert baseline.verdict is Verdict.PASS
     assert binding and binding["consumed"]
     receipts = {r["receipt_id"]: r for r in baseline.receipts}
@@ -182,7 +191,7 @@ async def test_pilot_grades_only_the_measured_refusal(native_target):
             retry.update(denial)
         observed = None if binding_changes is None else {**binding, **binding_changes}
         return scenario._judge_pilot(
-            native_target.configuration, EventLog(), row, pilot, observed, digest
+            target.configuration, EventLog(), row, pilot, observed, digest
         )
 
     passed = judge(binding_changes={})

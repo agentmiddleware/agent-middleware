@@ -14,6 +14,7 @@ import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +22,7 @@ import httpx
 import pytest
 from httpx import ASGITransport, AsyncClient
 from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 from pydantic_settings.exceptions import SettingsError
 
 from app.core.config import McpUpstreamSettings, Settings
@@ -34,6 +35,7 @@ from app.services.upstream_mcp import (
     UpstreamMcpConfigurationError,
     build_upstream_configurations,
     configured_upstream_configurations,
+    configured_upstreams,
     register_configured_upstream_mcp,
     register_configured_upstream_mcps,
     register_upstream_mcp,
@@ -165,15 +167,23 @@ def test_mcp_upstreams_defaults_to_empty_and_parses_env_json(
 
     monkeypatch.setenv("MCP_UPSTREAMS", json.dumps([_e2b_spec()]))
     settings = Settings(_env_file=None)
-    assert len(settings.MCP_UPSTREAMS) == 1
-    assert settings.MCP_UPSTREAMS[0].name == "e2b"
-    assert settings.MCP_UPSTREAMS[0].bearer_token.get_secret_value() == (
-        "secret-e2b-token"
-    )
+    # Entries are stored raw; per-entry schema validation happens in
+    # build_upstream_configurations, not at Settings construction.
+    assert settings.MCP_UPSTREAMS == [_e2b_spec()]
+    configurations, failures = build_upstream_configurations(settings)
+    assert failures == []
+    assert configurations[0].name == "e2b"
+    assert configurations[0].bearer_token.get_secret_value() == "secret-e2b-token"
 
+    # An unknown key no longer aborts Settings construction; the entry
+    # fails on its own when configurations are built.
     monkeypatch.setenv("MCP_UPSTREAMS", json.dumps([_e2b_spec(bearer_tokn="typo")]))
-    with pytest.raises(ValidationError):
-        Settings(_env_file=None)
+    settings = Settings(_env_file=None)
+    configurations, failures = build_upstream_configurations(settings)
+    assert configurations == []
+    assert len(failures) == 1
+    assert failures[0].name == "e2b"
+    assert "bearer_tokn" in failures[0].detail
 
 
 @pytest.mark.parametrize(
@@ -468,15 +478,32 @@ async def test_health_reports_each_configured_upstream(clean_database) -> None:
     registry = get_service_registry()
     registry.unregister_execution_backend("upstream_mcp")
 
-    def _register(service_id: str, name: str, origin: str) -> None:
+    def _register(service_id: str, name: str, origin: str, owner: str) -> None:
         from app.schemas.billing import ServiceCategory
 
+        # Health verifies registered-adapter ownership, so the executor
+        # must be a real adapter whose configuration names the owning
+        # upstream and carries the derived per-tool public ID.
+        configuration = UpstreamMcpConfiguration(
+            url=f"{origin}/mcp",
+            origin=origin,
+            tool_name=name,
+            public_tool_id=service_id,
+            bearer_token=SecretStr("health-test-token"),
+            credits_per_call=Decimal("1"),
+            connect_timeout_seconds=5.0,
+            call_timeout_seconds=30.0,
+            max_response_bytes=1024,
+            environment="local",
+            multi_tool_enabled=True,
+            name=owner,
+        )
         registry.register_upstream(
             service_id=service_id,
             name=name,
             description="Gateway-owned upstream tool",
             category=ServiceCategory.PLATFORM_FEE,
-            executor=object(),
+            executor=UpstreamMcpAdapter(configuration),
             input_schema={"type": "object"},
             output_schema=None,
             credits_per_unit=1.0,
@@ -489,19 +516,25 @@ async def test_health_reports_each_configured_upstream(clean_database) -> None:
         settings.MCP_UPSTREAM_MULTI_TOOL_ENABLED = True
         settings.MCP_UPSTREAM_PUBLIC_TOOL_ID = "finance"
         settings.MCP_UPSTREAMS = [McpUpstreamSettings(**_e2b_spec())]
-        _register("finance.balance", "balance", "http://localhost:9000")
-        _register("e2b.sandbox.create", "sandbox.create", "http://localhost:9100")
+        _register("finance.balance", "balance", "http://localhost:9000", "")
+        _register("finance.transfer", "transfer", "http://localhost:9000", "")
+        _register(
+            "e2b.sandbox.create", "sandbox.create", "http://localhost:9100", "e2b"
+        )
 
         result = await _check_upstream_mcp()
         assert result["status"] == "up"
+        # The top-level count describes the primary (legacy) upstream
+        # only; the aggregate lives in the per-upstream entries.
         assert result["upstream_tool_count"] == 2
         entries = {entry["name"]: entry for entry in result["upstreams"]}
-        assert entries["legacy"]["upstream_tool_count"] == 1
+        assert entries["legacy"]["upstream_tool_count"] == 2
+        assert entries["e2b"]["upstream_tool_count"] == 1
         assert entries["e2b"]["status"] == "up"
         assert entries["e2b"]["public_tool_id"] == "e2b"
 
         registry.unregister_execution_backend("upstream_mcp")
-        _register("finance.balance", "balance", "http://localhost:9000")
+        _register("finance.balance", "balance", "http://localhost:9000", "")
         result = await _check_upstream_mcp()
         # D6: a named upstream being down degrades the check but never
         # flips the legacy (primary) health signal to "down".
@@ -1053,3 +1086,563 @@ async def test_preissued_permit_survives_second_upstream_registration(
     finally:
         for service_id in [*finance_ids, e2b_id]:
             registry.unregister_local(service_id)
+
+
+# ---------------------------------------------------------------------------
+# PR #677 review-triage regression tests. Each test names the triage
+# finding it pins; the four findings triaged NOT-REAL (#3, #5, #14, #17)
+# are deliberate contract decisions and intentionally have no test here.
+# ---------------------------------------------------------------------------
+
+
+def test_schema_malformed_entries_fail_only_themselves(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Triage #1: a schema-malformed MCP_UPSTREAMS entry (missing field,
+    # wrong type, not an object) fails that entry only. Settings
+    # construction and the legacy upstream are unaffected.
+    monkeypatch.setenv(
+        "MCP_UPSTREAMS",
+        json.dumps(
+            [
+                {
+                    "name": "broken",
+                    "public_tool_id": "broken",
+                    "bearer_token": "tok-broken-value",
+                },
+                {
+                    "name": 42,
+                    "url": "http://localhost:9200/mcp",
+                    "public_tool_id": "wrong-type",
+                },
+                "not-an-object",
+                _e2b_spec(),
+            ]
+        ),
+    )
+    settings = _finance_settings()
+    configurations, failures = build_upstream_configurations(settings)
+    assert [configuration.name for configuration in configurations] == ["", "e2b"]
+    assert [failure.name for failure in failures] == ["broken", "entry 2", "entry 3"]
+    assert "url" in failures[0].detail
+    # Failure text names fields and error kinds only, never entry values.
+    for failure in failures:
+        assert "tok-broken-value" not in failure.detail
+    with pytest.raises(UpstreamMcpConfigurationError):
+        configured_upstream_configurations(settings)
+
+
+def test_settings_validation_errors_hide_input_values() -> None:
+    # Triage #10: a failed Settings validation must not embed the raw
+    # input (which may be a credential) in the error text.
+    with pytest.raises(ValidationError) as exc_info:
+        Settings(_env_file=None, PORT="not-a-port-value")
+    assert "not-a-port-value" not in str(exc_info.value)
+
+
+def test_build_rejects_dot_prefix_related_public_tool_ids() -> None:
+    # Triage #4: namespace separation covers dot-prefix relations in
+    # either direction, not just exact equality.
+    inside_legacy = _finance_settings(
+        MCP_UPSTREAMS=[_e2b_spec(public_tool_id="finance.balance")]
+    )
+    configurations, failures = build_upstream_configurations(inside_legacy)
+    assert [configuration.name for configuration in configurations] == [""]
+    assert len(failures) == 1
+    assert "namespace" in failures[0].detail
+
+    inside_named = _finance_settings(
+        MCP_UPSTREAMS=[
+            _e2b_spec(),
+            _e2b_spec(
+                name="extra",
+                url="http://localhost:9200/mcp",
+                public_tool_id="e2b.extra",
+            ),
+        ]
+    )
+    configurations, failures = build_upstream_configurations(inside_named)
+    assert [configuration.name for configuration in configurations] == ["", "e2b"]
+    assert len(failures) == 1
+    assert failures[0].name == "extra"
+
+    prefix_of_named = _finance_settings(
+        MCP_UPSTREAMS=[
+            _e2b_spec(
+                name="extra",
+                url="http://localhost:9200/mcp",
+                public_tool_id="e2b.extra",
+            ),
+            _e2b_spec(),
+        ]
+    )
+    configurations, failures = build_upstream_configurations(prefix_of_named)
+    assert [configuration.name for configuration in configurations] == ["", "extra"]
+    assert len(failures) == 1
+    assert failures[0].name == "e2b"
+
+    # A merely similar ID with no dot relation is not a namespace clash.
+    unrelated = _finance_settings(MCP_UPSTREAMS=[_e2b_spec(public_tool_id="e2")])
+    configurations, failures = build_upstream_configurations(unrelated)
+    assert failures == []
+
+
+def test_configured_upstreams_scrubs_bearer_tokens() -> None:
+    # Triage #13: descriptors are served on the unauthenticated health
+    # endpoint, so no configured bearer token value may appear in any
+    # descriptor field, whether the entry is accepted or rejected.
+    settings = _finance_settings(
+        MCP_UPSTREAMS=[
+            _e2b_spec(
+                name="e2b-secret-e2b-token",
+                public_tool_id="e2b.secret-e2b-token",
+            ),
+            {
+                "name": "broken",
+                "public_tool_id": "leak.secret-broken-token",
+                "bearer_token": "secret-broken-token",
+            },
+        ]
+    )
+    descriptors = configured_upstreams(settings)
+    for descriptor in descriptors:
+        assert "secret-e2b-token" not in descriptor.name
+        assert "secret-e2b-token" not in descriptor.public_tool_id
+        assert "secret-broken-token" not in descriptor.name
+        assert "secret-broken-token" not in descriptor.public_tool_id
+    assert descriptors[1].name == "e2b-***"
+    assert descriptors[1].public_tool_id == "e2b.***"
+    # The schema-invalid entry degrades to a generic descriptor with
+    # none of its raw fields.
+    assert descriptors[2].name == "invalid"
+    assert descriptors[2].public_tool_id == ""
+
+
+@pytest.mark.anyio
+async def test_health_rejected_upstream_does_not_borrow_legacy_status(
+    clean_database,
+) -> None:
+    # Triage #8/#11: a named entry rejected for reusing the legacy
+    # public_tool_id keeps its descriptor, but health must not attribute
+    # the legacy upstream's registrations to it.
+    from app.core.config import get_settings
+
+    settings = get_settings()
+    saved = {
+        field: getattr(settings, field)
+        for field in (
+            "MCP_UPSTREAM_ENABLED",
+            "MCP_UPSTREAM_MULTI_TOOL_ENABLED",
+            "MCP_UPSTREAM_PUBLIC_TOOL_ID",
+            "MCP_UPSTREAMS",
+        )
+    }
+    registry = get_service_registry()
+    registry.unregister_execution_backend("upstream_mcp")
+
+    def _register_legacy_tool() -> None:
+        from app.schemas.billing import ServiceCategory
+
+        configuration = UpstreamMcpConfiguration(
+            url="http://localhost:9000/mcp",
+            origin="http://localhost:9000",
+            tool_name="balance",
+            public_tool_id="finance.balance",
+            bearer_token=SecretStr("health-test-token"),
+            credits_per_call=Decimal("1"),
+            connect_timeout_seconds=5.0,
+            call_timeout_seconds=30.0,
+            max_response_bytes=1024,
+            environment="local",
+            multi_tool_enabled=True,
+            name="",
+        )
+        registry.register_upstream(
+            service_id="finance.balance",
+            name="balance",
+            description="Gateway-owned upstream tool",
+            category=ServiceCategory.PLATFORM_FEE,
+            executor=UpstreamMcpAdapter(configuration),
+            input_schema={"type": "object"},
+            output_schema=None,
+            credits_per_unit=1.0,
+            upstream_tool_name="balance",
+            upstream_origin="http://localhost:9000",
+        )
+
+    try:
+        settings.MCP_UPSTREAM_ENABLED = True
+        settings.MCP_UPSTREAM_MULTI_TOOL_ENABLED = True
+        settings.MCP_UPSTREAM_PUBLIC_TOOL_ID = "finance"
+        settings.MCP_UPSTREAMS = [_e2b_spec(public_tool_id="finance")]
+        _register_legacy_tool()
+
+        result = await _check_upstream_mcp()
+        assert result["status"] == "degraded"
+        entries = {entry["name"]: entry for entry in result["upstreams"]}
+        assert entries["legacy"]["status"] == "up"
+        assert entries["e2b"]["status"] == "down"
+        assert entries["e2b"]["upstream_tool_count"] == 0
+    finally:
+        registry.unregister_execution_backend("upstream_mcp")
+        for field, value in saved.items():
+            setattr(settings, field, value)
+
+
+class _CountingSession(FakeSession):
+    """FakeSession that records how often tools/list was requested."""
+
+    def __init__(self, *, tools: list[Tool]) -> None:
+        super().__init__(tools=tools)
+        self.list_calls = 0
+
+    async def list_tools(self, cursor: str | None = None) -> ListToolsResult:
+        self.list_calls += 1
+        return await super().list_tools(cursor)
+
+
+def _demo_settings(**overrides: Any) -> Settings:
+    values: dict[str, Any] = {
+        "ENABLE_DEMO_TENANT": True,
+        "DEMO_ALLOWED_TOOLS": "partner.echo",
+        "MCP_DEMO_ECHO_ENABLED": True,
+        "MCP_DEMO_ECHO_URL": "http://localhost:9001/mcp",
+        "MCP_DEMO_ECHO_BEARER_TOKEN": "secret-demo-token",
+        "MCP_DEMO_ECHO_CREDITS_PER_CALL": "0.25",
+    }
+    values.update(overrides)
+    return _finance_settings(**values)
+
+
+@pytest.mark.anyio
+async def test_plural_startup_preserves_ordinary_partner_echo_upstream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Triage #9/#15/#16: partner.echo is a supported ordinary upstream
+    # ID. With the demo echo also enabled, plural startup must not
+    # remove the ordinary upstream as if it were the demo record, must
+    # not skip over it on re-registration, and the demo registration
+    # reports its tool ID conflict instead of taking the ID over.
+    settings = _demo_settings(
+        MCP_UPSTREAM_URL="http://localhost:9000/mcp",
+        MCP_UPSTREAM_PUBLIC_TOOL_ID="partner.echo",
+        MCP_UPSTREAM_MULTI_TOOL_ENABLED=False,
+        MCP_UPSTREAM_TOOL_NAME="echo",
+    )
+    ordinary_session = _CountingSession(
+        tools=[Tool(name="echo", inputSchema={"type": "object"})]
+    )
+    demo_session = _CountingSession(
+        tools=[Tool(name="partner.echo", inputSchema={"type": "object"})]
+    )
+    _install_fake_sessions(
+        monkeypatch,
+        {
+            "http://localhost:9000/mcp": ordinary_session,
+            "http://localhost:9001/mcp": demo_session,
+        },
+    )
+    registry = ServiceRegistry()
+    await register_configured_upstream_mcps(settings=settings, registry=registry)
+    executor = registry.get_executor("partner.echo")
+    assert isinstance(executor, UpstreamMcpAdapter)
+    assert executor.configuration.dedicated_demo_echo is False
+    assert demo_session.list_calls == 0
+
+    # Re-registration replaces the ordinary upstream; it is never
+    # treated as the demo record and left stale.
+    await register_configured_upstream_mcps(settings=settings, registry=registry)
+    replacement = registry.get_executor("partner.echo")
+    assert isinstance(replacement, UpstreamMcpAdapter)
+    assert replacement is not executor
+    assert replacement.configuration.dedicated_demo_echo is False
+    assert demo_session.list_calls == 0
+
+
+@pytest.mark.anyio
+async def test_demo_echo_rejected_when_origin_matches_named_upstream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Triage #6: the demo echo's dedicated-binding check covers every
+    # governed upstream, not just the legacy primary. Here the demo URL
+    # shares the named e2b upstream's sanitized origin.
+    settings = _demo_settings(
+        MCP_UPSTREAMS=[_e2b_spec()],
+        MCP_DEMO_ECHO_URL="http://localhost:9100/demo",
+    )
+    finance_session = FakeSession(
+        tools=[Tool(name="balance", inputSchema={"type": "object"})]
+    )
+    e2b_session = FakeSession(
+        tools=[Tool(name="sandbox.create", inputSchema={"type": "object"})]
+    )
+    demo_session = _CountingSession(
+        tools=[Tool(name="partner.echo", inputSchema={"type": "object"})]
+    )
+    _install_fake_sessions(
+        monkeypatch,
+        {
+            "http://localhost:9000/mcp": finance_session,
+            "http://localhost:9100/mcp": e2b_session,
+            "http://localhost:9100/demo": demo_session,
+        },
+    )
+    registry = ServiceRegistry()
+    registered = await register_configured_upstream_mcps(
+        settings=settings, registry=registry
+    )
+    assert {item["service_id"] for item in registered} == {
+        _tool_id("finance", "balance"),
+        _tool_id("e2b", "sandbox.create"),
+    }
+    assert registry.get_local("partner.echo") is None
+    assert demo_session.list_calls == 0
+
+
+@pytest.mark.anyio
+async def test_demo_echo_peer_token_screening_is_symmetric(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Triage #7: with the demo echo enabled, governed adapters screen
+    # the demo token as a peer secret, and the demo adapter screens
+    # every governed token.
+    settings = _demo_settings(MCP_UPSTREAMS=[_e2b_spec()])
+    finance_session = FakeSession(
+        tools=[Tool(name="balance", inputSchema={"type": "object"})]
+    )
+    e2b_session = FakeSession(
+        tools=[Tool(name="sandbox.create", inputSchema={"type": "object"})]
+    )
+    demo_session = FakeSession(
+        tools=[Tool(name="partner.echo", inputSchema={"type": "object"})]
+    )
+    _install_fake_sessions(
+        monkeypatch,
+        {
+            "http://localhost:9000/mcp": finance_session,
+            "http://localhost:9100/mcp": e2b_session,
+            "http://localhost:9001/mcp": demo_session,
+        },
+    )
+    registry = ServiceRegistry()
+    await register_configured_upstream_mcps(settings=settings, registry=registry)
+
+    def peer_values(service_id: str) -> set[str]:
+        executor = registry.get_executor(service_id)
+        assert isinstance(executor, UpstreamMcpAdapter)
+        return {
+            token.get_secret_value()
+            for token in executor.configuration.peer_bearer_tokens
+        }
+
+    assert peer_values(_tool_id("finance", "balance")) == {
+        "secret-e2b-token",
+        "secret-demo-token",
+    }
+    assert peer_values(_tool_id("e2b", "sandbox.create")) == {
+        "secret-finance-token",
+        "secret-demo-token",
+    }
+    demo_executor = registry.get_executor("partner.echo")
+    assert isinstance(demo_executor, UpstreamMcpAdapter)
+    assert demo_executor.configuration.dedicated_demo_echo is True
+    assert peer_values("partner.echo") == {
+        "secret-finance-token",
+        "secret-e2b-token",
+    }
+
+
+class _ChargedFailureReached(RuntimeError):
+    pass
+
+
+def _router_dispatch_fakes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Any, list[dict[str, Any]]]:
+    """Fake the durable dispatch boundary for router completion tests."""
+    from app.routers import mcp as mcp_router
+    from app.services.mcp_dispatch_attempts import DispatchResultTooLargeError
+
+    completed: list[dict[str, Any]] = []
+
+    class DispatchService:
+        async def claim_dispatch(self, _attempt_id: str) -> None:
+            return None
+
+        async def complete(self, **kwargs: Any) -> Any:
+            from types import SimpleNamespace
+
+            result_payload = kwargs.get("result_payload")
+            size = (
+                len(json.dumps(result_payload).encode("utf-8"))
+                if result_payload is not None
+                else 0
+            )
+            if size > kwargs["max_result_bytes"]:
+                raise DispatchResultTooLargeError("dispatch_result_too_large")
+            completed.append(kwargs)
+            return SimpleNamespace(
+                attempt_id=kwargs["attempt_id"],
+                state=kwargs["state"],
+                upstream_tool_name="sandbox.create",
+                upstream_origin="http://localhost:9100",
+                response_hash="response-hash",
+            )
+
+    async def fake_audit(**_kwargs: Any) -> Any:
+        from types import SimpleNamespace
+
+        return SimpleNamespace(event_id="event-1")
+
+    class ReceiptService:
+        async def create_receipt(self, **_kwargs: Any) -> Any:
+            from types import SimpleNamespace
+
+            return SimpleNamespace(receipt_id="receipt-1")
+
+    monkeypatch.setattr(mcp_router, "_audit_mcp_invocation", fake_audit)
+    monkeypatch.setattr(mcp_router, "get_receipt_service", lambda: ReceiptService())
+    monkeypatch.setattr(
+        mcp_router,
+        "_receipt_response_payload",
+        lambda receipt: {"receipt_id": receipt.receipt_id},
+    )
+    monkeypatch.setattr(mcp_router, "_permit_constraints_snapshot", lambda _p: {})
+    return DispatchService(), completed
+
+
+async def _run_router_dispatch(executor: Any, dispatch_service: Any) -> dict[str, Any]:
+    from types import SimpleNamespace
+
+    from app.routers import mcp as mcp_router
+
+    class Idempotency:
+        async def complete(self, **_kwargs: Any) -> None:
+            return None
+
+    return await mcp_router._execute_upstream_after_charge(
+        executor=executor,
+        dispatch_service=dispatch_service,
+        dispatch_attempt=SimpleNamespace(
+            attempt_id="attempt-1",
+            updated_at=datetime(2026, 12, 27, tzinfo=timezone.utc),
+        ),
+        decision=object(),
+        money=object(),
+        idem=Idempotency(),
+        permit_model=SimpleNamespace(permit_id="permit-1"),
+        wallet_id="wallet-1",
+        key_id="key-1",
+        endpoint="/mcp/messages",
+        idempotency_endpoint="/mcp/messages",
+        transport="jsonrpc",
+        idempotency_key="idem-1",
+        idempotency_record_id="record-1",
+        tool_name="e2b.sandbox",
+        request_payload={"method": "tools/call"},
+        arguments={},
+        registered_cost=Decimal("1"),
+        credits_charged=Decimal("1"),
+        ledger_entry_id="ledger-1",
+        description="router byte limit test",
+        policy_metadata={},
+        approval_check=None,
+    )
+
+
+@pytest.mark.anyio
+async def test_dispatch_completion_uses_executing_adapter_byte_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Triage #2: durable dispatch completion bounds stored results by
+    # the executing adapter's own max_response_bytes. A result the named
+    # upstream's adapter accepted (larger than the legacy limit) must be
+    # stored, not rejected after the charged dispatch.
+    from app.routers import mcp as mcp_router
+    from app.services.upstream_mcp import UpstreamMcpResult
+
+    monkeypatch.setattr(mcp_router.settings, "MCP_UPSTREAM_MAX_RESPONSE_BYTES", 64)
+    payload = {"content": "x" * 200}
+    dispatch_service, completed = _router_dispatch_fakes(monkeypatch)
+
+    class AdapterExecutor:
+        configuration = UpstreamMcpConfiguration(
+            url="http://localhost:9100/mcp",
+            origin="http://localhost:9100",
+            tool_name="sandbox.create",
+            public_tool_id="e2b",
+            bearer_token=SecretStr("secret-e2b-token"),
+            credits_per_call=Decimal("1"),
+            connect_timeout_seconds=5.0,
+            call_timeout_seconds=30.0,
+            max_response_bytes=4096,
+            environment="local",
+            name="e2b",
+        )
+
+        async def call_tool(
+            self,
+            _arguments: dict[str, Any],
+            *,
+            before_dispatch: Any,
+            **_kwargs: Any,
+        ) -> UpstreamMcpResult:
+            await before_dispatch()
+            canonical = json.dumps(payload)
+            return UpstreamMcpResult(
+                payload=payload,
+                canonical_json=canonical,
+                response_hash="response-hash",
+                size_bytes=len(canonical.encode("utf-8")),
+                is_error=False,
+            )
+
+    result = await _run_router_dispatch(AdapterExecutor(), dispatch_service)
+    assert result["receipt"] == {"receipt_id": "receipt-1"}
+    assert len(completed) == 1
+    assert completed[0]["state"] == "succeeded"
+    assert completed[0]["max_result_bytes"] == 4096
+
+
+@pytest.mark.anyio
+async def test_dispatch_completion_falls_back_to_legacy_byte_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Triage #2 fallback: an executor without an upstream configuration
+    # keeps the legacy MCP_UPSTREAM_MAX_RESPONSE_BYTES bound, so an
+    # oversized result is still rejected at persistence time.
+    from app.routers import mcp as mcp_router
+    from app.services.upstream_mcp import UpstreamMcpResult
+
+    monkeypatch.setattr(mcp_router.settings, "MCP_UPSTREAM_MAX_RESPONSE_BYTES", 64)
+    payload = {"content": "x" * 200}
+    dispatch_service, completed = _router_dispatch_fakes(monkeypatch)
+
+    class BareExecutor:
+        async def call_tool(
+            self,
+            _arguments: dict[str, Any],
+            *,
+            before_dispatch: Any,
+            **_kwargs: Any,
+        ) -> UpstreamMcpResult:
+            await before_dispatch()
+            canonical = json.dumps(payload)
+            return UpstreamMcpResult(
+                payload=payload,
+                canonical_json=canonical,
+                response_hash="response-hash",
+                size_bytes=len(canonical.encode("utf-8")),
+                is_error=False,
+            )
+
+    async def charged_failure(**_kwargs: Any) -> None:
+        raise _ChargedFailureReached
+
+    monkeypatch.setattr(mcp_router, "_raise_charged_upstream_failure", charged_failure)
+    with pytest.raises(_ChargedFailureReached):
+        await _run_router_dispatch(BareExecutor(), dispatch_service)
+    # The only stored completion is the small response_rejected payload,
+    # bounded by the legacy limit.
+    assert [entry["state"] for entry in completed] == ["response_rejected"]
+    assert completed[0]["max_result_bytes"] == 64

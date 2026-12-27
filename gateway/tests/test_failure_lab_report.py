@@ -388,6 +388,63 @@ def test_a_gateway_that_did_not_hold_is_not_dressed_up():
     assert conclusion.kind is ConclusionKind.GATEWAY_DID_NOT_HOLD
 
 
+def test_a_second_approved_refund_is_neither_a_duplicate_nor_prevention():
+    rows = [
+        _entry(configuration, verdict=Verdict.PASS, executions=2)
+        for configuration in (Configuration.GATEWAY_NATIVE, Configuration.GATEWAY_NAIVE)
+    ]
+    for row in rows:
+        row.extra["intended_executions"] = 2
+    comparison = build_comparison(_result(rows))
+
+    assert [c.duplicate_effects for c in comparison.columns] == [0, 0]
+    assert comparison.conclusion.kind is ConclusionKind.NO_BASELINE_COMPARISON
+    assert comparison.conclusion.duplicates_prevented_vs_existing == 0
+    assert comparison.conclusion.duplicates_prevented_vs_native == 0
+    assert "(expected failure)" not in render_comparison_text(comparison)
+
+
+def test_replacing_a_lost_identity_reports_the_duplicate_outside_the_guarantee():
+    rows = [
+        _entry(configuration, verdict=Verdict.FAIL, executions=2)
+        for configuration in (Configuration.GATEWAY_NATIVE, Configuration.GATEWAY_NAIVE)
+    ]
+    for row in rows:
+        row.extra["trusted_identity_lost"] = True
+    comparison = build_comparison(_result(rows))
+
+    assert [c.duplicate_effects for c in comparison.columns] == [1, 1]
+    assert comparison.conclusion.kind is ConclusionKind.NO_BASELINE_COMPARISON
+    assert comparison.conclusion.duplicates_prevented_vs_existing == 0
+    assert comparison.conclusion.duplicates_prevented_vs_native == 0
+    assert "outside the signed guarantee" in comparison.conclusion.text
+    assert "FAIL (expected failure)" in render_comparison_text(comparison)
+    assert "(expected failure)" in render_run_html(
+        [comparison], environment=ENVIRONMENT
+    )
+
+
+@pytest.mark.parametrize("second", [None, Verdict.ERROR, Verdict.NOT_RUN, Verdict.FAIL])
+def test_one_passing_gateway_arm_cannot_cover_the_other(second):
+    result = _result(
+        [_entry(Configuration.GATEWAY_NATIVE, verdict=Verdict.PASS, executions=1)]
+    )
+    result.expected[Configuration.GATEWAY_NAIVE.value] = Verdict.PASS.value
+    if second is not None:
+        result.configurations.append(
+            _entry(Configuration.GATEWAY_NAIVE, verdict=second, executions=0)
+        )
+    comparison = build_comparison(result)
+    expected = (
+        ConclusionKind.GATEWAY_DID_NOT_HOLD
+        if second is Verdict.FAIL
+        else ConclusionKind.INCONCLUSIVE
+    )
+    assert comparison.conclusion.kind is expected
+    assert not comparison.matches_expectation
+    assert "(expected failure)" not in render_comparison_text(comparison)
+
+
 def test_the_cost_side_is_reported_not_only_the_benefit():
     """The baseline resolving an outcome the gateway could not is a cost."""
     result = _result(

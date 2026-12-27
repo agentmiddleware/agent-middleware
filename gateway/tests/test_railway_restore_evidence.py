@@ -261,6 +261,35 @@ def test_matching_empty_or_malformed_fingerprints_are_insufficient(drill, digest
     invoke()
 
 
+@pytest.mark.parametrize("marker", ["directory", "file"])
+def test_report_inside_git_checkout_is_rejected_even_via_parent_alias(drill, marker):
+    _, invoke, path = drill
+    invoke(blocked=False)
+    checkout = path.parent / "checkout"
+    reports = checkout / "reports"
+    reports.mkdir(parents=True)
+    git = checkout / ".git"
+    if marker == "directory":
+        git.mkdir()
+    else:
+        git.touch()  # Linked worktrees use a file instead of a directory.
+    moved = path.rename(reports / path.name)
+    invoke(file=moved)
+    alias = path.parent / "alias"
+    alias.symlink_to(reports, target_is_directory=True)
+    invoke(file=alias / path.name)
+
+
+def test_report_with_another_hard_link_is_rejected(drill):
+    _, invoke, path = drill
+    invoke(blocked=False)
+    second = path.with_suffix(".copy")
+    second.hardlink_to(path)
+    invoke(file=path)
+    second.unlink()
+    invoke(file=path, blocked=False)
+
+
 def test_duplicate_nested_keys_invalid_encoding_and_untrusted_files(drill):
     report, invoke, path = drill
     valid = json.dumps(report).encode()

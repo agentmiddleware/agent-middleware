@@ -3,9 +3,15 @@
 The gateway can send three product events to PostHog. It is off unless
 `POSTHOG_API_KEY` is set.
 
+AMW's PostHog org is **Agent Middleware**, project **844468**, on the US
+ingestion host (`https://us.i.posthog.com`), with **Discard client IP data**
+on. Site analytics were never live before the project retarget: no capture
+keys were set in the deployment environment. Never commit a real key; a
+project id and host in docs are fine.
+
 | Env var | Default | Meaning |
 | --- | --- | --- |
-| `POSTHOG_API_KEY` | empty (off) | PostHog project API key. Blank or unset: every tracking call is a no-op. |
+| `POSTHOG_API_KEY` | empty (off) | PostHog project capture key (`phc_…`). Blank or unset: every tracking call is a no-op. |
 | `POSTHOG_HOST` | `https://us.i.posthog.com` | PostHog ingestion host, e.g. `https://eu.i.posthog.com` or a self-hosted URL. |
 
 Each is read from the process environment first, then from `Settings`, so

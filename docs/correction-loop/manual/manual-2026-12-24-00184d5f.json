@@ -1,0 +1,16 @@
+{
+  "agent": "cursor",
+  "correction": "Create the sponsor wallet through AgentMoney.create_sponsor_wallet and use the returned id",
+  "date": "2026-12-24",
+  "id": "manual-2026-12-24-00184d5f",
+  "path": "gateway/tests/test_stripe_key_lifecycle.py",
+  "pattern": null,
+  "pr": 648,
+  "repo": "agentmiddleware/agent-middleware",
+  "resolved": false,
+  "reviewer": "chatgpt-codex-connector",
+  "severity": "blocking",
+  "source": "manual",
+  "url": "https://github.com/agentmiddleware/agent-middleware/pull/648",
+  "wrong": "Lifecycle test inserted a handcrafted wallet"
+}

@@ -76,9 +76,34 @@ def dry_run(monkeypatch, capsys):
     return invoke
 
 
+def test_discovery_agrees_with_the_scenario_registry():
+    """The runner reads each scenario file's own text, not the package.
+
+    A scenario that inherits its tier (T18 runs T17's procedure) must still
+    declare it in its own file, or the runner files it under ``slow`` and a
+    ``--tier fast`` run silently skips it.
+    """
+    from failure_lab.scenarios import SCENARIOS_BY_ID
+
+    runner = runpy.run_path(str(RUNNER))
+    layout = runner["resolve_layout"](RUNNER.parents[2])
+    discovered = {
+        scenario.test_id: (scenario.title, scenario.tier)
+        for scenario in runner["discover_scenarios"](layout)
+    }
+    assert discovered == {
+        test_id: (scenario.title, scenario.tier)
+        for test_id, scenario in SCENARIOS_BY_ID.items()
+    }
+
+
 @pytest.mark.parametrize(
     ("test_id", "explanation"),
-    [("T04", "same key safe to retry")],
+    [
+        ("T04", "same key safe to retry"),
+        ("T17", "does not match a new permit or a regenerated operation id"),
+        ("T18", "does not match a new permit or a regenerated operation id"),
+    ],
 )
 def test_expected_failure_is_visible_even_when_runner_passes(
     dry_run, test_id, explanation

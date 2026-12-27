@@ -41,6 +41,30 @@ pepper. The row is still read from the database on every request, so
 revocation, expiry and `max_uses` take effect immediately. Only the KDF is
 skipped.
 
+## Failed-verification budget
+
+A string that keeps a real key's 16-character head and changes the rest finds
+the row and reaches scrypt. Each process therefore limits failures per row:
+
+- `API_KEY_VERIFY_FAILURES_PER_WINDOW` (default 20) distinct wrong keys may
+  run scrypt per row in `API_KEY_VERIFY_FAILURE_WINDOW_SECONDS` (default 60).
+  `0` turns the budget off.
+- A wrong key repeated inside the window is refused without scrypt and is not
+  counted again.
+- When the budget is spent, a key that is still in the verified-key cache is
+  accepted even after its 60 s TTL. The cache drops the least recently used
+  key when full, so a key in use stays in it. The database row is still read
+  on every request, so revocation and expiry apply.
+- Any other key is refused with the usual `invalid_api_key`, and the gateway
+  logs `api_key_verify_failure_budget_exhausted` with the row's `key_id`. This
+  includes the real key if this process has not verified it yet, for example
+  after a restart. While new wrong keys for the same row keep arriving, this
+  can outlast one window. If you see the warning for a key you trust, issue a
+  new key: it has a different head and its own budget.
+
+The limit is not exact: requests already running scrypt are counted when they
+finish, and each worker process keeps its own budget.
+
 ## Pepper resolution
 
 1. `API_KEY_HASH_PEPPER` (env var or `Settings.API_KEY_HASH_PEPPER`, a

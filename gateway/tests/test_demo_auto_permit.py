@@ -593,6 +593,13 @@ async def test_dedicated_echo_restricts_existing_broad_demo_permits(
         },
         headers={"X-API-Key": demo["api_key"], "Idempotency-Key": "legacy-permit"},
     )
+    if not scope:
+        # Fail closed: an empty allow-list denies demo permits outright. It
+        # used to switch the list off, so this broad permit was issued.
+        assert permit.status_code == 403, permit.text
+        assert "DEMO_ALLOWED_TOOLS is empty" in permit.text
+        assert echo_tools == []
+        return
     assert permit.status_code == 201, permit.text
     call = dict(
         transport="jsonrpc",

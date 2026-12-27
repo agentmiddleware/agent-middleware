@@ -17,6 +17,11 @@ from failure_lab.scenarios.base import (
     ScenarioResult,
     Verdict,
 )
+from failure_lab.scenarios.signed_refund_controls import (
+    LostRefundApproval,
+    SeparateRefundInstallments,
+    SignedRefundReplan,
+)
 from failure_lab.scenarios.t01_concurrent_identical_retry import (
     ConcurrentIdenticalRetry,
 )
@@ -66,6 +71,9 @@ SCENARIO_CLASSES: tuple[type[Scenario], ...] = (
     AgentRestartNewPermit,
     AgentRestartNewOperationId,
     AgentRestartIntentPilot,
+    SignedRefundReplan,
+    SeparateRefundInstallments,
+    LostRefundApproval,
 )
 
 SCENARIOS_BY_ID: dict[str, type[Scenario]] = {

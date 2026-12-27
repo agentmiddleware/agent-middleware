@@ -140,6 +140,9 @@ def test_secrets_stay_out_of_reprs_and_evidence():
 def _result(**extra) -> ConfigurationResult:
     base = {
         "first_permit_id": "permit-1",
+        "restart_permit_id": "permit-2",
+        "first_attempt_receipt_id": "receipt-1",
+        "restart_attempt_receipt_id": "receipt-2",
         "deduplicated_by": "gateway",
         "refused_by": PILOT,
         "restart_attempt_reason": "intent_already_used",
@@ -151,6 +154,22 @@ def _result(**extra) -> ConfigurationResult:
         expectation=Verdict.PASS.value,
         observation="measured.",
         counters=Counters(),
+        receipts=[
+            {
+                "receipt_id": "receipt-1",
+                "permit_id": "permit-1",
+                "dispatch_attempt_id": "a",
+                "outcome": "delivery_uncertain",
+            },
+            {
+                "receipt_id": "receipt-2",
+                "permit_id": "permit-2",
+                "dispatch_attempt_id": None,
+                "ledger_entry_id": None,
+                "outcome": "denied",
+                "reason_code": "intent_already_used",
+            },
+        ],
         extra={**base, **extra},
     )
 
@@ -170,6 +189,10 @@ def _binding(pilot: IntentPilot, **changes):
 
 def _judged(result, pilot, binding):
     scenario = AgentRestartIntentPilot()
+    scenario._grants = [
+        {"permit_id": "permit-1", "intent_hash": "h", "grant_sha256": "x"},
+        {"permit_id": "permit-2", "intent_hash": "h", "grant_sha256": "y"},
+    ]
     return scenario._judge_pilot(
         Configuration.GATEWAY_NATIVE, EventLog(), result, pilot, binding, "h"
     )
@@ -189,17 +212,28 @@ def test_a_pilot_refusal_with_a_consumed_binding_keeps_its_pass():
         (
             {"refused_by": "the duplicate guard"},
             {},
-            "not by the pilot",
+            "pre-dispatch refusal",
         ),
         (
             {"refused_by": None, "restart_attempt_reason": "intent_required"},
             {},
-            "not by the pilot",
+            "pre-dispatch refusal",
         ),
+        (
+            {"deduplicated_by": "downstream", "refused_by": None},
+            {},
+            "pre-dispatch refusal",
+        ),
+        ({"restart_permit_id": "permit-1"}, {}, "two fresh grants"),
+        ({"first_attempt_receipt_id": "missing"}, {}, "first dispatch receipt"),
+        ({"restart_attempt_receipt_id": "missing"}, {}, "pre-dispatch refusal"),
         ({}, None, "no intent binding"),
         ({}, {"consumed": False}, "never consumed"),
         ({}, {"attempt_permit_id": "permit-2"}, "first permit's attempt"),
         ({}, {"policy_fingerprint": "0" * 64}, "another policy"),
+        ({}, {"grant_sha256": "y"}, "first grant"),
+        ({}, {"attempt_id": "other"}, "first dispatch receipt"),
+        ({}, {"intent_hash": "other"}, "first grant"),
     ],
 )
 def test_a_pass_the_pilot_did_not_earn_is_an_error(changes, binding_changes, reason):
@@ -208,8 +242,29 @@ def test_a_pass_the_pilot_did_not_earn_is_an_error(changes, binding_changes, rea
     judged = _judged(_result(**changes), pilot, binding)
     assert judged.verdict is Verdict.ERROR
     assert judged.extra["intent_pilot_exercised"] is False
+    assert judged.extra["premise_established"] is False
+    assert judged.extra["business_property_held"] is None
     assert any(reason in failure for failure in judged.extra["intent_pilot_failures"])
     assert "verdict is ERROR" in judged.observation
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"permit_id": "permit-1"},
+        {"reason_code": "permit_expired"},
+        {"outcome": "success"},
+        {"dispatch_attempt_id": "b"},
+        {"ledger_entry_id": "debit-2"},
+    ],
+)
+def test_a_pilot_refusal_requires_a_matching_pre_dispatch_receipt(change):
+    pilot = _pilot()
+    result = _result()
+    result.receipts[1].update(change)
+    judged = _judged(result, pilot, _binding(pilot))
+    assert judged.verdict is Verdict.ERROR
+    assert judged.extra["refused_by_intent_pilot"] is False
 
 
 def test_a_replan_the_pilot_let_through_stays_a_fail():

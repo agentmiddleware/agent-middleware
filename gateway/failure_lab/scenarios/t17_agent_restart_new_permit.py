@@ -1,14 +1,13 @@
 """Test 17 -- Agent restart under a new permit.
 
-Also holds :class:`AgentRestartNewIdentity`, the procedure T17, T18 and T19
-share: T06's restart, varied in one way per scenario. T17's restarted agent
-also loses its permit; T18's loses its operation_id. T19's changes only its
-key, as in T06, and meets a downstream reshaped like a payment provider.
+The signed controls reuse the same fault, caller restart and independent
+measurements. They grade their own approval and binding evidence separately.
 """
 
 from __future__ import annotations
 
 import uuid
+from dataclasses import replace
 from decimal import Decimal
 from typing import Any
 
@@ -21,10 +20,11 @@ from failure_lab.configurations import (
 )
 from failure_lab.faults import FaultMode, FaultPlan
 from failure_lab.identity import KeyPolicy, OperationIdentity
-from failure_lab.refund_tool import NATIVE_SCOPE_REQUEST_KEY, RefundRequest
+from failure_lab.refund_tool import RefundRequest
 from failure_lab.scenarios.base import (
     ConfigurationResult,
     EventLog,
+    Measurements,
     Scenario,
     Verdict,
 )
@@ -45,9 +45,7 @@ NEW_PERMIT = "new_permit"
 #: The restarted agent keeps its permit but, having lost its state, mints a
 #: new operation_id for the same payment, customer and amount. (T18)
 NEW_OPERATION_ID = "new_operation_id"
-#: The restarted agent changes nothing but its key, as in T06; what differs is
-#: the downstream it reaches. (T19)
-KEY_ONLY = "key_only"
+NEW_PERMIT_AND_OPERATION_ID = "new_permit_and_operation_id"
 
 #: What the gateway's guarantees are keyed on, and why neither covers T17 or
 #: T18. The duplicate guard (``MCP_UPSTREAM_DUPLICATE_GUARD=auto``, the
@@ -87,7 +85,7 @@ class AgentRestartNewIdentity(Scenario):
     more thing the restarted agent sends, ``restart_change`` (T17 and T18: two
     of the ways the guard's documentation, docs/POLICY_ENFORCEMENT.md, says it
     can be missed), or keeps the restart as it is (``key_only``) and reshapes
-    the downstream through :meth:`prepare_downstream` (T19). DO NOT weaken the
+    the downstream through :meth:`prepare_downstream` for signed controls. DO NOT weaken the
     procedure and DO NOT edit a subclass's ``expected`` to make a run look
     better: change it only when the measured behaviour changes, together with
     the documentation (tests/test_failure_lab_scenarios.py pins this).
@@ -105,8 +103,7 @@ class AgentRestartNewIdentity(Scenario):
          restart rerun as the baseline.
        * ``new_operation_id`` (T18): keep the permit, and send a regenerated
          operation_id with the same payment, customer and amount.
-       * ``key_only`` (T19): change nothing else; the downstream was
-         reshaped before the first attempt.
+       * ``new_permit_and_operation_id``: change both in the signed controls.
        Rebuild the gateway caller in every case, so nothing in-process carries
        over from the first incarnation.
     3. Submit the replan and measure. Executions are counted on the
@@ -154,7 +151,7 @@ class AgentRestartNewIdentity(Scenario):
     #: stops a call there).
     credited_refusals: dict[str, str] = {DUPLICATE_GUARD_REASON: "the duplicate guard"}
     #: For a subclass whose replan is inside a documented gateway guarantee
-    #: (T19: the guard's match; T20: the pilot), the scope note a duplicate
+    #: (T20: the pilot), the scope note a duplicate
     #: behind the gateway gets instead of the out-of-scope one.
     in_scope_duplicate_note: str | None = None
     #: Replaces the default remaining risk when the gateway dispatched the
@@ -164,9 +161,11 @@ class AgentRestartNewIdentity(Scenario):
     @property
     def changed_identity(self) -> str:
         """What the restart changed besides the key, as prose ("" for none)."""
-        return {NEW_PERMIT: "permit", NEW_OPERATION_ID: "operation_id"}.get(
-            self.restart_change, ""
-        )
+        return {
+            NEW_PERMIT: "permit",
+            NEW_OPERATION_ID: "operation_id",
+            NEW_PERMIT_AND_OPERATION_ID: "permit and operation_id",
+        }.get(self.restart_change, "")
 
     @property
     def changed_phrase(self) -> str:
@@ -175,8 +174,12 @@ class AgentRestartNewIdentity(Scenario):
             return f"the key and the {self.changed_identity}"
         return "the key"
 
+    def business_id(self, refund: RefundRequest, previous: str | None = None) -> str:
+        """The default restart retains its original business operation."""
+        return previous or refund.operation_id
+
     async def first_caller(
-        self, target: Target, refund: RefundRequest
+        self, target: Target, identity: OperationIdentity
     ) -> tuple[Agent, str | None]:
         """The caller for the first attempt, and the permit it calls under."""
         permit_id = (
@@ -185,7 +188,10 @@ class AgentRestartNewIdentity(Scenario):
         return target.agent, permit_id
 
     async def restart_caller(
-        self, target: Target, refund: RefundRequest, previous_permit_id: str | None
+        self,
+        target: Target,
+        identity: OperationIdentity,
+        previous_permit_id: str | None,
     ) -> tuple[Agent, str | None]:
         """A rebuilt caller for the replan, and the permit it calls under.
 
@@ -214,10 +220,15 @@ class AgentRestartNewIdentity(Scenario):
         """
         return {}
 
-    async def run_configuration(
+    async def exercise_restart(
         self, target: Target, log: EventLog
-    ) -> ConfigurationResult:
-        if self.restart_change not in (NEW_PERMIT, NEW_OPERATION_ID, KEY_ONLY):
+    ) -> tuple[list[AttemptOutcome], Measurements, dict[str, Any]]:
+        """Run the two attempts before interpreting their business intent."""
+        if self.restart_change not in (
+            NEW_PERMIT,
+            NEW_OPERATION_ID,
+            NEW_PERMIT_AND_OPERATION_ID,
+        ):
             raise ValueError(f"unknown restart_change {self.restart_change!r}")
         hold_seconds = float(self.options.get("hold_seconds", DEFAULT_HOLD_SECONDS))
         default_timeout = (
@@ -229,9 +240,9 @@ class AgentRestartNewIdentity(Scenario):
 
         operation_id, refund = self.refund(f"pay_{self.test_id.lower()}")
         identity = OperationIdentity.first_attempt(
-            operation_id, key_policy=KeyPolicy.ATTEMPT
+            self.business_id(refund), key_policy=KeyPolicy.ATTEMPT
         )
-        first_caller, first_permit_id = await self.first_caller(target, refund)
+        first_caller, first_permit_id = await self.first_caller(target, identity)
         downstream_shape = await self.prepare_downstream(target, refund)
         if downstream_shape:
             log.emit(
@@ -303,9 +314,14 @@ class AgentRestartNewIdentity(Scenario):
         )
 
         # -- the restart: a fresh incarnation replans the same intent --------
-        restarted = identity.after_restart()
+        restarted = replace(
+            identity.after_restart(),
+            business_operation_id=self.business_id(
+                refund, identity.business_operation_id
+            ),
+        )
         restart_refund = refund
-        if self.restart_change == NEW_OPERATION_ID:
+        if self.restart_change in (NEW_OPERATION_ID, NEW_PERMIT_AND_OPERATION_ID):
             # The intent is unchanged (same payment, customer and amount); the
             # id the agent sends for it is not, because the agent lost it.
             restart_refund = RefundRequest(
@@ -316,14 +332,14 @@ class AgentRestartNewIdentity(Scenario):
                 currency=refund.currency,
             )
         caller, restart_permit_id = await self.restart_caller(
-            target, refund, first_permit_id
+            target, restarted, first_permit_id
         )
         log.emit(
             "agent.restart",
             (
-                "the agent died without learning the outcome; a fresh "
+                "the first reply was lost; a fresh "
                 f"incarnation (generation {restarted.agent_generation}) replans "
-                "the same refund under a new key"
+                "the same payment and amount under a new key"
                 + (", a new permit" if restart_permit_id != first_permit_id else "")
                 + (
                     ", and a regenerated operation_id"
@@ -385,27 +401,6 @@ class AgentRestartNewIdentity(Scenario):
             refused_by is not None and second.reason == DUPLICATE_GUARD_REASON
         )
         premise_held = fault_applied and executions_before_restart == 1
-        failures = (
-            []
-            if target.configuration is Configuration.DIRECT_NAIVE
-            else self._verdict_failures(target, executions, debits)
-        )
-        if not premise_held:
-            verdict = Verdict.ERROR
-        elif target.configuration is Configuration.DIRECT_NAIVE:
-            verdict = Verdict.OBSERVED
-        else:
-            verdict = Verdict.PASS if not failures else Verdict.FAIL
-
-        duplicates = max(0, executions - 1)
-        property_held: bool | None
-        if executions > 1 or (debits is not None and debits > 1):
-            property_held = False
-        elif executions == 1 and (not target.uses_gateway or debits == 1):
-            property_held = True
-        else:
-            property_held = None
-
         extra: dict[str, Any] = {
             **downstream_shape,
             "restart_change": self.restart_change,
@@ -449,8 +444,6 @@ class AgentRestartNewIdentity(Scenario):
             "fault_layer_requests_before_restart": len(crossings_before),
             "fault_layer_requests_after_restart": replan_requests,
             "executed_once": executions == 1,
-            "duplicate_executions": duplicates,
-            "value_at_risk_minor_units": duplicates * AMOUNT_MINOR_UNITS,
             "amount_minor_units_per_execution": AMOUNT_MINOR_UNITS,
             "gateway_debits": debits,
             "gateway_refunds": counters.gateway_refunds,
@@ -460,11 +453,45 @@ class AgentRestartNewIdentity(Scenario):
             "deduplicated_by": deduplicated_by,
             "refused_by_duplicate_guard": guard_refused,
             "refused_by": refused_by,
-            "business_property_held": property_held,
-            "verdict_failures": failures,
             "gateway_guarantee_scope": self.guarantee_scope,
         }
+        return attempts, measurements, extra
 
+    async def run_configuration(
+        self, target: Target, log: EventLog
+    ) -> ConfigurationResult:
+        attempts, measurements, extra = await self.exercise_restart(target, log)
+        first, second = attempts
+        executions = measurements.counters.downstream_executions
+        debits = measurements.counters.gateway_debits
+        premise_held = extra["premise_established"]
+        failures = (
+            []
+            if target.configuration is Configuration.DIRECT_NAIVE
+            else self._verdict_failures(target, executions, debits)
+        )
+        if not premise_held:
+            verdict = Verdict.ERROR
+        elif target.configuration is Configuration.DIRECT_NAIVE:
+            verdict = Verdict.OBSERVED
+        else:
+            verdict = Verdict.PASS if not failures else Verdict.FAIL
+
+        duplicates = max(0, executions - 1)
+        property_held: bool | None
+        if executions > 1 or (debits is not None and debits > 1):
+            property_held = False
+        elif executions == 1 and (not target.uses_gateway or debits == 1):
+            property_held = True
+        else:
+            property_held = None
+
+        extra.update(
+            duplicate_executions=duplicates,
+            value_at_risk_minor_units=duplicates * AMOUNT_MINOR_UNITS,
+            business_property_held=property_held,
+            verdict_failures=failures,
+        )
         observation = self._observation(target, extra, first, second, verdict, failures)
         log.emit(
             "verdict",
@@ -473,8 +500,8 @@ class AgentRestartNewIdentity(Scenario):
             configuration=target.configuration.value,
             downstream_executions=executions,
             gateway_debits=debits,
-            deduplicated_by=deduplicated_by,
-            refused_by_duplicate_guard=guard_refused,
+            deduplicated_by=extra["deduplicated_by"],
+            refused_by_duplicate_guard=extra["refused_by_duplicate_guard"],
             business_property_held=property_held,
             premise_established=premise_held,
             failures=failures,
@@ -548,12 +575,6 @@ class AgentRestartNewIdentity(Scenario):
         return failures
 
     def _change_clause(self, target: Target, extra: dict[str, Any]) -> str:
-        if self.restart_change == KEY_ONLY:
-            return (
-                "under the same permit with the same arguments"
-                if target.uses_gateway
-                else "with the same arguments"
-            )
         if self.restart_change == NEW_PERMIT:
             if target.uses_gateway:
                 return (
@@ -776,17 +797,6 @@ class AgentRestartNewIdentity(Scenario):
                 "sends. The agent regenerated it and the tool executed again, "
                 "with nothing outside the tool to notice."
             )
-        if (
-            target.configuration is Configuration.DIRECT_NATIVE
-            and extra.get("native_scope") == NATIVE_SCOPE_REQUEST_KEY
-            and executions > 1
-        ):
-            risks.append(
-                "The downstream's idempotency is scoped to the request key, as "
-                "payment processors document it. A restarted agent that mints a "
-                "new key is a new request to it, so it executed the refund "
-                "again, with nothing outside the tool to notice."
-            )
         if target.configuration is Configuration.DIRECT_NAIVE:
             risks.append(
                 "This tool deduplicates on nothing. The duplicate is visible "
@@ -848,7 +858,7 @@ class AgentRestartNewPermit(AgentRestartNewIdentity):
 
 
 __all__ = [
-    "KEY_ONLY",
+    "NEW_PERMIT_AND_OPERATION_ID",
     "AgentRestartNewIdentity",
     "AgentRestartNewPermit",
     "GATEWAY_GUARANTEE_SCOPE",

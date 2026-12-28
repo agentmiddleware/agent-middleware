@@ -29,11 +29,24 @@ logger = logging.getLogger(__name__)
 REASON_RATE_LIMITER_MEMORY_FALLBACK = "rate_limiter_memory_fallback"
 REASON_RATE_LIMITER_REDIS_NOT_CONFIGURED = "rate_limiter_redis_not_configured"
 REASON_DURABLE_STATE_MEMORY_FALLBACK = "durable_state_memory_fallback"
+REASON_UPSTREAM_MCP_TOOL_UNAVAILABLE = "upstream_mcp_tool_unavailable"
 
 _rate_limiter_memory_fallback = False
 _memory_only_limiter_warned = False
 _durable_state_fell_back = False
 _durable_state_intended: str | None = None
+_upstream_mcp_tool_unavailable: str | None = None
+
+
+def mark_upstream_mcp_tool_unavailable(detail: str) -> None:
+    """Record that startup skipped a missing or duplicate upstream tool."""
+    global _upstream_mcp_tool_unavailable
+    _upstream_mcp_tool_unavailable = detail
+
+
+def clear_upstream_mcp_tool_unavailable() -> None:
+    global _upstream_mcp_tool_unavailable
+    _upstream_mcp_tool_unavailable = None
 
 
 def mark_rate_limiter_memory_fallback() -> None:
@@ -87,6 +100,8 @@ def reset_runtime_degradation() -> None:
     """Test helper: clear degradation flags between cases."""
     global _rate_limiter_memory_fallback, _durable_state_fell_back
     global _durable_state_intended, _memory_only_limiter_warned
+    global _upstream_mcp_tool_unavailable
+    _upstream_mcp_tool_unavailable = None
     _memory_only_limiter_warned = False
     _rate_limiter_memory_fallback = False
     _durable_state_fell_back = False
@@ -105,6 +120,8 @@ def get_runtime_degradation() -> dict[str, Any]:
         reasons.append(REASON_RATE_LIMITER_REDIS_NOT_CONFIGURED)
     if _durable_state_fell_back:
         reasons.append(REASON_DURABLE_STATE_MEMORY_FALLBACK)
+    if _upstream_mcp_tool_unavailable is not None:
+        reasons.append(REASON_UPSTREAM_MCP_TOOL_UNAVAILABLE)
     return {
         "degraded": bool(reasons),
         "reasons": reasons,
@@ -121,5 +138,9 @@ def get_runtime_degradation() -> dict[str, Any]:
         "durable_state": {
             "fell_back_to_memory": _durable_state_fell_back,
             "intended_backend": _durable_state_intended,
+        },
+        "upstream_mcp": {
+            "tool_unavailable": _upstream_mcp_tool_unavailable is not None,
+            "detail": _upstream_mcp_tool_unavailable,
         },
     }

@@ -338,6 +338,12 @@ class Settings(BaseSettings):
     # design-partner pilot. The adapter fails closed at startup when enabled
     # with incomplete or unsafe configuration.
     MCP_UPSTREAM_ENABLED: bool = False
+    # Whether startup fails when the configured upstream tool is missing from,
+    # or duplicated in, tools/list. Only 0, false, no or off make it optional:
+    # the gateway then starts without the tool and /health/dependencies reports
+    # degraded. /health/ready does not check the tool. Any other value,
+    # including an empty one, keeps startup fail-closed.
+    MCP_UPSTREAM_REQUIRED: bool = True
     MCP_UPSTREAM_URL: str = ""
     MCP_UPSTREAM_TOOL_NAME: str = ""
     MCP_UPSTREAM_PUBLIC_TOOL_ID: str = ""
@@ -371,6 +377,13 @@ class Settings(BaseSettings):
     # An upstream readOnlyHint is not consulted.
     MCP_UPSTREAM_DUPLICATE_GUARD: DuplicateGuardMode = DuplicateGuardMode.AUTO
     MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES: str = ""
+
+    @field_validator("MCP_UPSTREAM_REQUIRED", mode="before")
+    @classmethod
+    def _upstream_optional_only_when_explicit(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip().lower() not in {"0", "false", "no", "off"}
+        return value
 
     @field_validator("MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES")
     @classmethod

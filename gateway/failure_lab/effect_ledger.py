@@ -74,13 +74,41 @@ EFFECT_FATES = frozenset({EFFECT_FATE_UNCOMMITTED, EFFECT_FATE_RESULT_ONLY})
 
 
 class NativeConflictError(Exception):
-    """The same business operation was presented with a different payload."""
+    """The same native key was presented with a different payload.
+
+    The native key is the business ``operation_id`` by default, or the
+    forwarded request key under the ``request_key`` scope; ``code`` names
+    which, so a caller can tell the two refusals apart.
+    """
 
     code = "operation_id_reused_with_different_payload"
 
-    def __init__(self, operation_id: str) -> None:
-        super().__init__(f"{self.code}: {operation_id}")
-        self.operation_id = operation_id
+    def __init__(self, native_key: str, *, code: str | None = None) -> None:
+        if code is not None:
+            self.code = code
+        super().__init__(f"{self.code}: {native_key}")
+        self.operation_id = native_key
+
+
+class CapturedAmountExceededError(Exception):
+    """A refund would take the payment past the amount captured for it.
+
+    The balance invariant a payment processor enforces on its own: a refund
+    can return at most the unrefunded part of the charge. It is checked in the
+    same transaction as the effect insert, so two concurrent refunds cannot
+    both pass it.
+    """
+
+    code = "refund_exceeds_unrefunded_amount"
+
+    def __init__(self, payment_id: str, *, captured: int, refunded: int) -> None:
+        super().__init__(
+            f"{self.code}: {payment_id} captured {captured}, already refunded "
+            f"{refunded}"
+        )
+        self.payment_id = payment_id
+        self.captured = captured
+        self.refunded = refunded
 
 
 @dataclass(frozen=True)
@@ -163,6 +191,9 @@ class EffectLedger:
         native_fingerprint: str | None = None,
         make_result: Callable[[EffectRecord], dict[str, Any]] | None = None,
         effect_fate: str | None = None,
+        native_key: str | None = None,
+        native_conflict_code: str | None = None,
+        captured_amount: int | None = None,
     ) -> ExecutionOutcome:
         """Execute one business operation and commit the effect row.
 
@@ -173,6 +204,18 @@ class EffectLedger:
         A prior result with a different fingerprint is a conflict, never a
         silent second execution. Without it the tool is naive: every request
         is a new effect.
+
+        ``native_key`` is what the native lookup is keyed on: the
+        ``operation_id`` when it is not given, or, for a downstream shaped like
+        a payment provider's documented API, the forwarded request key. The
+        ``native_results`` column keeps its historical name, ``operation_id``,
+        but holds that native key.
+
+        ``captured_amount``, when set, is the processor's balance invariant for
+        ``payment_id``: a refund that would take the effects already committed
+        for the payment past it raises :class:`CapturedAmountExceededError`. A
+        native replay is answered first, as a processor answers a repeated key
+        before it looks at the balance.
 
         ``effect_fate`` is set only by an injected fault (see
         :data:`EFFECT_FATES`). It changes what is durable, never what the
@@ -185,6 +228,7 @@ class EffectLedger:
         effect_id = f"effect_{uuid.uuid4().hex[:12]}"
         executed_at = _utc_now_iso()
         pid = os.getpid()
+        lookup_key = native_key if native_key is not None else operation_id
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
@@ -192,16 +236,30 @@ class EffectLedger:
                     prior = connection.execute(
                         "SELECT request_fingerprint, result_json FROM native_results "
                         "WHERE operation_id = ?",
-                        (operation_id,),
+                        (lookup_key,),
                     ).fetchone()
                     if prior is not None:
                         if prior["request_fingerprint"] != native_fingerprint:
-                            raise NativeConflictError(operation_id)
+                            raise NativeConflictError(
+                                lookup_key, code=native_conflict_code
+                            )
                         connection.execute("COMMIT")
                         return ExecutionOutcome(
                             record=None,
                             replayed=True,
                             result=json.loads(prior["result_json"]),
+                        )
+                if captured_amount is not None:
+                    refunded = connection.execute(
+                        "SELECT COALESCE(SUM(amount), 0) FROM effects "
+                        "WHERE payment_id = ?",
+                        (payment_id,),
+                    ).fetchone()[0]
+                    if int(refunded) + amount > captured_amount:
+                        raise CapturedAmountExceededError(
+                            payment_id,
+                            captured=captured_amount,
+                            refunded=int(refunded),
                         )
                 if write_effect:
                     connection.execute(
@@ -255,7 +313,7 @@ class EffectLedger:
                         "(operation_id, request_fingerprint, result_json, created_at) "
                         "VALUES (?, ?, ?, ?)",
                         (
-                            operation_id,
+                            lookup_key,
                             native_fingerprint,
                             json.dumps(result, sort_keys=True),
                             executed_at,
@@ -349,4 +407,10 @@ class EffectLedger:
             connection.execute("DELETE FROM native_results")
 
 
-__all__ = ["EffectLedger", "EffectRecord", "ExecutionOutcome", "NativeConflictError"]
+__all__ = [
+    "CapturedAmountExceededError",
+    "EffectLedger",
+    "EffectRecord",
+    "ExecutionOutcome",
+    "NativeConflictError",
+]

@@ -12,6 +12,7 @@ from .auth import (
     AuthConfig,
     ConnectorPhase,
     assert_phase_allows_tool,
+    default_auth_config,
     scopes_for_phase,
 )
 from .errors import (
@@ -72,6 +73,7 @@ __all__ = [
     "ToolDefinition",
     "assert_phase_allows_tool",
     "check_create_targets",
+    "default_auth_config",
     "derive_client_uuid_v4",
     "extract_amw_meta",
     "list_tools",

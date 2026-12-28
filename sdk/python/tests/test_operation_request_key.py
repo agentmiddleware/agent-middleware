@@ -2,6 +2,9 @@
 
 import hashlib
 import json
+import subprocess
+import sys
+import textwrap
 
 import httpx
 import pytest
@@ -44,6 +47,38 @@ def test_reject_invalid_permit_operation_id(operation: str) -> None:
         request_key.for_operation(
             principal="owner", provider_target="target", business_operation_id=operation
         )
+
+
+def test_operation_key_survives_process_restart() -> None:
+    """A fresh interpreter recomputes the same key from durable identity fields."""
+    identity = {
+        "principal": "wallet:owner",
+        "provider_target": "stripe:test-refund",
+        "business_operation_id": "op.restart-1",
+    }
+    expected = request_key.for_operation(**identity)
+    script = textwrap.dedent(
+        f"""
+        from amw import request_key
+        print(
+            request_key.for_operation(
+                principal={identity["principal"]!r},
+                provider_target={identity["provider_target"]!r},
+                business_operation_id={identity["business_operation_id"]!r},
+            ),
+            end="",
+        )
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == expected
 
 
 @pytest.mark.asyncio

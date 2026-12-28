@@ -221,6 +221,27 @@ async def test_action_issuance_preserves_server_denial_and_exact_route() -> None
 
 
 @pytest.mark.asyncio
+async def test_action_permit_helper_surfaces_unmounted_route_without_implying_issuance() -> None:
+    """The helper posts the route; a missing mount must not look like a grant."""
+    seen: list[httpx.Request] = []
+
+    def handler(message: httpx.Request) -> httpx.Response:
+        seen.append(message)
+        assert message.url.path == "/v1/action-permits"
+        return httpx.Response(404, json={"detail": "Not Found"})
+
+    async with AgentMiddlewareClient("", transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(APIError, match="Not Found") as exc_info:
+            await client.create_action_permit(
+                request_input(), idempotency_key="caller-issuance-key"
+            )
+
+    assert exc_info.value.status_code == 404
+    assert len(seen) == 1
+    assert "Permit(" not in repr(exc_info.value)
+
+
+@pytest.mark.asyncio
 async def test_action_issuance_rejects_invalid_key_before_transport() -> None:
     def handler(message: httpx.Request) -> httpx.Response:
         pytest.fail("invalid key reached transport")

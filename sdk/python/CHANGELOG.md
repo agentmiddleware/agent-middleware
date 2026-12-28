@@ -2,6 +2,37 @@
 
 ## 0.6.1 (unreleased)
 
+Source and tags: this checkout is `0.6.1` and is not yet on PyPI. The last
+verified published wheel remains `amw-sdk==0.5.0` (`python-sdk-v0.5.0`).
+Gateway discovery stays pinned to that wheel until a new wheel is published
+and passes `verify-published`.
+
+### Shipped in this source (client API)
+
+These methods are present in the installed package and covered by release
+checks. Server support may still be gated (see below).
+
+- `request_key.for_operation(principal=..., provider_target=...,
+  business_operation_id=...)` derives a stable request key from durable
+  identity fields so a restarted worker can recover the same key without
+  re-hashing tool arguments.
+- `get_outcome(receipt_id, sequence=...)` and
+  `submit_evidence(receipt_id, evidence)` on both async and sync clients.
+  Offline checks use `verify_outcome(...)`.
+- `create_action_permit(...)` and `invoke_action(...)` remain available as
+  client helpers. They do not turn on live server issuance by themselves.
+- Intent support: pass a signed grant with `intent=` (sent as `X-AMW-Intent`)
+  and an optional caller `intent_id` in MCP context.
+
+### Server-gated (do not treat client helpers as enabled)
+
+- Outcome routes require `OUTCOMES_ENABLED=true` and a matching
+  `OUTCOME_TOOLS` entry. When the pilot is off, the gateway returns HTTP 404
+  with `outcomes_disabled`. The SDK surfaces that as `APIError`.
+- Live action-permit issuance remains frozen in this Preview. The normal
+  application does not mount `/v1/action-permits`. An unmounted route returns
+  HTTP 404; the client helper reports that error and does not invent a permit.
+
 ### Fixed
 
 - Python clients encode retry keys as UTF-8 in the HTTP header. A non-ASCII

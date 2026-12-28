@@ -282,6 +282,56 @@ use them only when those inputs uniquely identify one intended action.
 the [request keys guide](https://github.com/agentmiddleware/agent-middleware/blob/main/gateway/docs/concepts/request-keys.md) for
 gateway retry behavior and error shapes.
 
+### Recover the same request key after a restart
+
+`request_key.for_operation()` is in this 0.6.1 source. Use this checkout
+until that version is released on PyPI.
+
+For a new operation, take the principal and provider target from trusted
+configuration and allocate one durable `business_operation_id` per action.
+Keep those three values in your workflow record before sending. A restarted
+worker can derive the same key without asking a model to reproduce the
+arguments.
+
+```python
+from amw import request_key
+
+key = request_key.for_operation(
+    principal=principal,
+    provider_target=provider_target,
+    business_operation_id=business_operation_id,
+)
+```
+
+Pass `idempotency_key=key` to both `preflight_tool()` and `invoke_tool()`.
+Retry with the original tool, arguments, wallet, permit and key. Changing the
+arguments leaves this key unchanged so the gateway can detect a conflict.
+Keep the original key for operations already in flight, even if another
+method generated it.
+
+A request key grants no authority. For protection across wallets or
+replacement permits, configure the
+[signed intent pilot](https://github.com/agentmiddleware/agent-middleware/blob/main/gateway/docs/intent-pilot.md)
+on every tool alias in the same deployment. Bind the same operation ID into
+the permit and signed grant and pass the grant via `intent=`. If delivery is
+uncertain, reconcile the original attempt before considering another
+dispatch.
+
+### Client and server feature matrix
+
+| Capability | Client in this source (0.6.1) | Published PyPI wheel (0.5.0) | Server default |
+| --- | --- | --- | --- |
+| Governed invoke, permits, receipts, offline verify | Yes | Yes (timestamp edge case on naive `created_at`) | On |
+| `request_key.for_operation` | Yes | No | N/A (client-local) |
+| `intent=` / `X-AMW-Intent` | Yes | Limited; prefer this source | Intent pilot opt-in |
+| `get_outcome` / `submit_evidence` | Yes | No | Off until `OUTCOMES_ENABLED` |
+| `create_action_permit` / `invoke_action` | Yes (helpers only) | Partial / prefer this source | Live issuance frozen |
+
+When outcome routes are disabled, the client raises `APIError` with
+`outcomes_disabled` (HTTP 404). That response means the pilot is off, not
+that the receipt is missing. Client helpers never imply that typed issuance
+or outcomes are enabled on the server you called.
+
 The client defaults to `http://localhost:8000`, never a hosted server.
 Pass `base_url` explicitly for any other deployment.
 

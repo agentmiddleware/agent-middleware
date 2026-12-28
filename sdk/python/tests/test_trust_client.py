@@ -18,9 +18,23 @@ from b2a_sdk import (
     PermitDeniedError,
     PermitRequest,
     TransportError,
+    request_key,
 )
 from b2a_sdk.errors import APIError
 from b2a_sdk.x402 import X402Client
+
+
+def _outcome_payload(receipt_id: str = "receipt-success", *, sequence: int = 1) -> dict:
+    return {
+        "version": "outcome-v1",
+        "receipt_id": receipt_id,
+        "sequence": sequence,
+        "signing_input": '{"version":"outcome-v1"}',
+        "signature": "outcome-signature",
+        "outcome": "confirmed_success",
+        "observation_trust": "trusted_provider",
+        "kid": "signing-key-1",
+    }
 
 
 def _permit_payload() -> dict:
@@ -435,3 +449,98 @@ async def test_b2a_client_remains_a_deprecated_compatibility_name() -> None:
             base_url="https://gateway.example",
         )
     await client.close()
+
+
+@pytest.mark.asyncio
+async def test_stable_operation_across_restart_with_intent_outcome_and_evidence() -> None:
+    """Recover the operation key after a client restart, then read and evidence it."""
+    identity = {
+        "principal": "wallet:owner",
+        "provider_target": "stripe:test-refund",
+        "business_operation_id": "op.stable-1",
+    }
+    key = request_key.for_operation(**identity)
+    signed_intent = "signed-intent-grant"
+    evidence_body = {
+        "schema_version": "amw-evidence-v0.1",
+        "observation_source": "agent_self_report",
+        "verdict": "NO_EVIDENCE",
+    }
+    invoke_seen: list[httpx.Request] = []
+
+    async def invoke_handler(request: httpx.Request) -> httpx.Response:
+        invoke_seen.append(request)
+        assert request.url.path == "/mcp/messages"
+        assert request.headers["idempotency-key"] == key
+        assert request.headers["X-AMW-Intent"] == signed_intent
+        body = json.loads(request.content)
+        assert body["params"]["mcpContext"]["idempotency_key"] == key
+        assert "intent" not in body["params"]
+        return httpx.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": key,
+                "result": {
+                    "content": [{"type": "text", "text": '{"ok": true}'}],
+                    "structuredContent": {"ok": True},
+                    "isError": False,
+                    "receipt": _receipt_payload(),
+                },
+            },
+        )
+
+    async with _client(invoke_handler) as client:
+        first = await client.invoke_tool(
+            "partner.search",
+            {"query": "before-restart"},
+            wallet_id="wallet-1",
+            permit_id="permit-1",
+            idempotency_key=key,
+            intent=signed_intent,
+        )
+    assert first.receipt.receipt_id == "receipt-success"
+    assert len(invoke_seen) == 1
+
+    recovered = request_key.for_operation(**identity)
+    assert recovered == key
+    after_restart: list[tuple[str, str]] = []
+
+    async def recovery_handler(request: httpx.Request) -> httpx.Response:
+        after_restart.append((request.method, request.url.path))
+        if request.method == "GET" and request.url.path == "/v1/receipts/receipt-success/outcome":
+            return httpx.Response(200, json=_outcome_payload())
+        if request.method == "POST" and request.url.path == "/v1/receipts/receipt-success/evidence":
+            assert json.loads(request.content) == evidence_body
+            return httpx.Response(200, json=_outcome_payload(sequence=2))
+        raise AssertionError(f"unexpected request: {request.method} {request.url.path}")
+
+    async with _client(recovery_handler) as client:
+        outcome = await client.get_outcome("receipt-success")
+        revised = await client.submit_evidence("receipt-success", evidence_body)
+
+    assert outcome["outcome"] == "confirmed_success"
+    assert outcome["sequence"] == 1
+    assert revised["sequence"] == 2
+    assert after_restart == [
+        ("GET", "/v1/receipts/receipt-success/outcome"),
+        ("POST", "/v1/receipts/receipt-success/evidence"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_outcome_apis_report_feature_disabled() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, json={"detail": "outcomes_disabled"})
+
+    async with _client(handler) as client:
+        with pytest.raises(APIError, match="outcomes_disabled") as get_exc:
+            await client.get_outcome("receipt-success")
+        with pytest.raises(APIError, match="outcomes_disabled") as post_exc:
+            await client.submit_evidence(
+                "receipt-success",
+                {"schema_version": "amw-evidence-v0.1", "observation_source": "agent_self_report"},
+            )
+
+    assert get_exc.value.status_code == 404
+    assert post_exc.value.status_code == 404

@@ -62,14 +62,25 @@ Record these values for every candidate release before announcing it:
 | Field | Where it comes from |
 | --- | --- |
 | Package version | `sdk/python/pyproject.toml` `[project].version` |
-| Git tag | `python-v*` matching that version (immutable once pushed) |
-| Commit SHA | Tag target, and the workflow run that built the artifacts |
+| Git tag | `python-v<version>`, kept immutable once pushed |
+| Commit SHA | The commit the tag points to, which must match the head SHA of the release workflow run |
+| Workflow run | The `release-python.yml` run that built, published and verified the release |
 | Wheel / sdist names | `amw_sdk-<version>-py3-none-any.whl` and `amw_sdk-<version>.tar.gz` |
-| Digests | Workflow artifact checksums, then PyPI file digests after upload |
-| Required checks | `verify_installed_sdk.py` (including operation identity and outcome cases) and `verifier/check_vectors.py` with zero skips |
+| Digests | SHA-256 of each file in the run's `python-distributions` artifact, compared with the file digests PyPI reports after upload |
+| Required checks | `verify_installed_sdk.py`, including the operation identity and outcome cases, and `verifier/check_vectors.py`, with zero skips |
+| Feature matrix | Package version, gateway revision, feature switches (`OUTCOMES_ENABLED`, `OUTCOME_TOOLS`, `MCP_INTENT_POLICIES`) and deployment status |
 
-Do not rewrite an existing tag or overwrite a published artifact. A failed
-or incomplete publish needs a new patch version and a new tag.
+The `python-distributions` artifact is retained for 7 days, so record its
+digests during that window:
+
+```bash
+gh run download <run-id> --name python-distributions --dir release-dist
+sha256sum release-dist/*
+curl -s https://pypi.org/pypi/amw-sdk/<version>/json
+```
+
+The release approver for the `pypi` environment controls publication.
+Do not rewrite an existing tag or overwrite a published artifact.
 
 ## Fallback when verification fails
 
@@ -77,12 +88,15 @@ or incomplete publish needs a new patch version and a new tag.
    `gateway/static/llm.txt`) pinned to the last verified published wheel.
    Do not claim an unpublished or unverified wheel is live.
 2. Keep `gateway/tests/test_wedge_honesty.py` aligned with that pin.
-3. Investigate the existing release and the local artifacts. Prefer a patch
-   release from a reviewed commit over mutating history.
-4. Consumers can stay on the last verified pin
+3. If the `build` job failed, nothing was uploaded. Fix the cause in a
+   reviewed commit and release it under a new version and tag.
+4. If `publish` failed, check PyPI for that version before retrying. A
+   version that PyPI already accepted cannot be uploaded again.
+5. If `verify-published` failed, investigate the existing release. Rerun
+   only that job for an indexing delay. Fix a real regression in a patch
+   release from a reviewed commit.
+6. Consumers can stay on the last verified pin
    (`pip install amw-sdk==<last-verified>`) until the new wheel passes
    `verify-published`.
-5. Share the verified matrix (package version, server revision, feature
-   switches such as `OUTCOMES_ENABLED`, and deployment status) with the
-   documentation trackers that consume it (for example #394) only after the
-   public wheel checks pass.
+7. Share the verified feature matrix with the documentation trackers that
+   consume it, such as #394, only after the public wheel checks pass.

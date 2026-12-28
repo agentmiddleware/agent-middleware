@@ -284,8 +284,8 @@ gateway retry behavior and error shapes.
 
 ### Recover the same request key after a restart
 
-`request_key.for_operation()` is in this 0.6.1 source. Use this checkout
-until that version is released on PyPI.
+`request_key.for_operation()` requires `amw-sdk` 0.6.1 or later. If that
+version is not on PyPI yet, install it from a checkout of this source.
 
 For a new operation, take the principal and provider target from trusted
 configuration and allocate one durable `business_operation_id` per action.
@@ -319,18 +319,22 @@ dispatch.
 
 ### Client and server feature matrix
 
-| Capability | Client in this source (0.6.1) | Published PyPI wheel (0.5.0) | Server default |
+| Capability | `amw-sdk` 0.6.1 | `amw-sdk` 0.5.0 | Gateway default |
 | --- | --- | --- | --- |
-| Governed invoke, permits, receipts, offline verify | Yes | Yes (timestamp edge case on naive `created_at`) | On |
-| `request_key.for_operation` | Yes | No | N/A (client-local) |
-| `intent=` / `X-AMW-Intent` | Yes | Limited; prefer this source | Intent pilot opt-in |
-| `get_outcome` / `submit_evidence` | Yes | No | Off until `OUTCOMES_ENABLED` |
-| `create_action_permit` / `invoke_action` | Yes (helpers only) | Partial / prefer this source | Live issuance frozen |
+| Governed invoke, permits, receipts, offline verify | Yes | Yes, with the `created_at` verification issue noted above | On |
+| `preflight_tool` | Yes | No | On |
+| `request_key.for_operation` | Yes | No | Not applicable, computed locally |
+| `intent=` sent as `X-AMW-Intent` | Yes | No | Off until `MCP_INTENT_POLICIES` is set |
+| `get_outcome` / `submit_evidence` | Yes | No | Off until `OUTCOMES_ENABLED` and `OUTCOME_TOOLS` are set |
+| `create_action_permit` / `invoke_action` | Yes, client helpers only | No | Live issuance frozen |
 
 When outcome routes are disabled, the client raises `APIError` with
-`outcomes_disabled` (HTTP 404). That response means the pilot is off, not
-that the receipt is missing. Client helpers never imply that typed issuance
-or outcomes are enabled on the server you called.
+`outcomes_disabled` (HTTP 404). That response means the pilot is off.
+A missing receipt is reported separately as `receipt_not_found`. Send a
+complete `amw-evidence-v0.1` body to `submit_evidence`, because the gateway
+validates the body before it checks whether the pilot is on. The presence of
+a client helper does not mean that typed issuance, signed intents or outcomes
+are enabled on the gateway you call.
 
 The client defaults to `http://localhost:8000`, never a hosted server.
 Pass `base_url` explicitly for any other deployment.

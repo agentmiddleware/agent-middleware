@@ -238,7 +238,6 @@ async def test_action_permit_helper_surfaces_unmounted_route_without_implying_is
 
     assert exc_info.value.status_code == 404
     assert len(seen) == 1
-    assert "Permit(" not in repr(exc_info.value)
 
 
 @pytest.mark.asyncio

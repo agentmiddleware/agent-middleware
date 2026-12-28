@@ -7,25 +7,14 @@ import json
 import os
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
 
 import httpx
 import pytest
+from operation_restart import assert_operation_survives_restart, evidence_body
 
-from b2a_sdk import PermitRequest, SyncAgentMiddlewareClient, request_key
+from b2a_sdk import PermitRequest, SyncAgentMiddlewareClient
 from b2a_sdk.errors import APIError
-
-
-def _outcome_payload(receipt_id: str = "receipt-success", *, sequence: int = 1) -> dict:
-    return {
-        "version": "outcome-v1",
-        "receipt_id": receipt_id,
-        "sequence": sequence,
-        "signing_input": '{"version":"outcome-v1"}',
-        "signature": "outcome-signature",
-        "outcome": "confirmed_success",
-        "observation_trust": "trusted_provider",
-        "kid": "signing-key-1",
-    }
 
 
 def _permit_payload() -> dict:
@@ -287,69 +276,15 @@ def test_sync_preflight_and_audit_reject_unbound_responses() -> None:
     assert paths == ["/v1/tools/preflight", "/v1/audit/invocations/missing"]
 
 
-def test_sync_stable_operation_across_restart_with_intent_outcome_and_evidence() -> None:
+def test_sync_stable_operation_across_restart_with_intent_outcome_and_evidence(
+    tmp_path: Path,
+) -> None:
     identity = {
         "principal": "wallet:owner",
         "provider_target": "stripe:test-refund",
         "business_operation_id": "op.sync-stable-1",
     }
-    key = request_key.for_operation(**identity)
-    signed_intent = "signed-intent-grant"
-    evidence_body = {
-        "schema_version": "amw-evidence-v0.1",
-        "observation_source": "agent_self_report",
-        "verdict": "NO_EVIDENCE",
-    }
-
-    async def invoke_handler(request: httpx.Request) -> httpx.Response:
-        assert request.headers["idempotency-key"] == key
-        assert request.headers["X-AMW-Intent"] == signed_intent
-        return httpx.Response(
-            200,
-            json={
-                "jsonrpc": "2.0",
-                "id": key,
-                "result": {
-                    "content": [{"type": "text", "text": '{"ok": true}'}],
-                    "structuredContent": {"ok": True},
-                    "isError": False,
-                    "receipt": _receipt_payload(),
-                },
-            },
-        )
-
-    with SyncAgentMiddlewareClient(
-        api_key="test-key",
-        base_url="http://test",
-        transport=httpx.MockTransport(invoke_handler),
-    ) as client:
-        first = client.invoke_tool(
-            "partner.search",
-            {"query": "before-restart"},
-            wallet_id="wallet-1",
-            permit_id="permit-1",
-            idempotency_key=key,
-            intent=signed_intent,
-        )
-    assert first.receipt.receipt_id == "receipt-success"
-    assert request_key.for_operation(**identity) == key
-
-    async def recovery_handler(request: httpx.Request) -> httpx.Response:
-        if request.method == "GET":
-            return httpx.Response(200, json=_outcome_payload())
-        assert json.loads(request.content) == evidence_body
-        return httpx.Response(200, json=_outcome_payload(sequence=2))
-
-    with SyncAgentMiddlewareClient(
-        api_key="test-key",
-        base_url="http://test",
-        transport=httpx.MockTransport(recovery_handler),
-    ) as client:
-        outcome = client.get_outcome("receipt-success")
-        revised = client.submit_evidence("receipt-success", evidence_body)
-
-    assert outcome["sequence"] == 1
-    assert revised["sequence"] == 2
+    assert_operation_survives_restart("sync", tmp_path / "operation.json", identity)
 
 
 def test_sync_outcome_apis_report_feature_disabled() -> None:
@@ -364,10 +299,7 @@ def test_sync_outcome_apis_report_feature_disabled() -> None:
         with pytest.raises(APIError, match="outcomes_disabled") as get_exc:
             client.get_outcome("receipt-success")
         with pytest.raises(APIError, match="outcomes_disabled") as post_exc:
-            client.submit_evidence(
-                "receipt-success",
-                {"schema_version": "amw-evidence-v0.1", "observation_source": "agent_self_report"},
-            )
+            client.submit_evidence("receipt-success", evidence_body("op.sync-stable-1"))
 
     assert get_exc.value.status_code == 404
     assert post_exc.value.status_code == 404

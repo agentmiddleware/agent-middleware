@@ -2,33 +2,38 @@
 
 ## 0.6.1 (unreleased)
 
-Source and tags: this checkout is `0.6.1` and is not yet on PyPI. The last
-verified published wheel remains `amw-sdk==0.5.0` (`python-sdk-v0.5.0`).
-Gateway discovery stays pinned to that wheel until a new wheel is published
+The previously published wheel is `amw-sdk==0.5.0` (`python-sdk-v0.5.0`).
+Gateway discovery stays pinned to that wheel until a newer wheel is published
 and passes `verify-published`.
 
-### Shipped in this source (client API)
+### Shipped client methods
 
-These methods are present in the installed package and covered by release
-checks. Server support may still be gated (see below).
+These methods ship in this package. The operation identity, intent, outcome
+and evidence methods are new since 0.5.0. Some of them depend on gateway
+features that are off by default, listed under server-gated methods.
 
 - `request_key.for_operation(principal=..., provider_target=...,
   business_operation_id=...)` derives a stable request key from durable
   identity fields so a restarted worker can recover the same key without
   re-hashing tool arguments.
+- `preflight_tool(...)` estimates admission before a governed call.
 - `get_outcome(receipt_id, sequence=...)` and
   `submit_evidence(receipt_id, evidence)` on both async and sync clients.
   Offline checks use `verify_outcome(...)`.
-- `create_action_permit(...)` and `invoke_action(...)` remain available as
-  client helpers. They do not turn on live server issuance by themselves.
 - Intent support: pass a signed grant with `intent=` (sent as `X-AMW-Intent`)
   and an optional caller `intent_id` in MCP context.
+- `create_action_permit(...)` and `invoke_action(...)` remain available as
+  client helpers. They do not turn on live server issuance by themselves.
 
-### Server-gated (do not treat client helpers as enabled)
+### Server-gated methods
 
-- Outcome routes require `OUTCOMES_ENABLED=true` and a matching
-  `OUTCOME_TOOLS` entry. When the pilot is off, the gateway returns HTTP 404
-  with `outcomes_disabled`. The SDK surfaces that as `APIError`.
+- `intent=` requires a tool configured in `MCP_INTENT_POLICIES`. The signed
+  intent pilot is off by default, and the gateway rejects an intent sent for
+  an unconfigured tool with `intent_policy_invalid`.
+- Outcome routes require `OUTCOMES_ENABLED=true`. Issuing an outcome permit
+  and submitting evidence also require a matching `OUTCOME_TOOLS` entry.
+  When the pilot is off, the gateway returns HTTP 404 with
+  `outcomes_disabled`. The SDK surfaces that as `APIError`.
 - Live action-permit issuance remains frozen in this Preview. The normal
   application does not mount `/v1/action-permits`. An unmounted route returns
   HTTP 404; the client helper reports that error and does not invent a permit.

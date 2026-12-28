@@ -17,6 +17,7 @@ from httpx import ASGITransport, AsyncClient
 from app.db.database import get_session_factory
 from app.db.models import IdempotencyRecordModel, LedgerEntryModel
 from app.main import app
+from app.services import governance
 from app.services.agent_money import get_agent_money
 from app.services.audit_log import list_audit_events
 from app.services.idempotency import MAX_CLIENT_IDEMPOTENCY_KEY_LENGTH
@@ -568,3 +569,34 @@ async def test_historical_api_key_header_does_not_remint(
             .all()
         )
         assert len(records) == 1
+
+
+async def test_charge_replays_after_the_audit_write_fails(
+    api_headers, clean_database, monkeypatch
+):
+    """The debit is committed, so a failed audit write must not strand the key."""
+    transport = ASGITransport(app=app, raise_app_exceptions=False)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        sponsor = await _sponsor(client, api_headers, "audit-fails")
+        wallet_id = await _agent(client, api_headers, sponsor, "audit-fails-bot", 5000)
+        url = f"/v1/billing/charge?wallet_id={wallet_id}&service=iot_bridge&units=10"
+        headers = {**api_headers, "Idempotency-Key": "audit-fails-key"}
+
+        real_record = governance.record_audit_event
+        failures: list[str] = []
+
+        async def fail_once(**kwargs):
+            if kwargs.get("event") == "billing.charge" and not failures:
+                failures.append("raised")
+                raise RuntimeError("audit write failed")
+            return await real_record(**kwargs)
+
+        monkeypatch.setattr(governance, "record_audit_event", fail_once)
+
+        first = await client.post(url, headers=headers)
+        retry = await client.post(url, headers=headers)
+
+        assert failures == ["raised"]
+        assert first.status_code == 500, first.text
+        assert retry.status_code == 200, retry.text
+        assert await _debit_count(wallet_id) == 1

@@ -806,6 +806,8 @@ async def charge_wallet(
             )
             raise HTTPException(status_code=denial_status, detail=denial_detail)
 
+        # The debit is committed: store the reply before the audit write.
+        await _complete_idempotency(result.model_dump(mode="json"), 200)
         await _record_billing_governance(
             event="billing.charge",
             auth=auth,
@@ -826,7 +828,6 @@ async def charge_wallet(
                 "evaluated_constraints": evaluated_constraints,
             },
         )
-        await _complete_idempotency(result.model_dump(mode="json"), 200)
         return result
     except OwnershipDeniedError:
         # The route already authorized this wallet above; reaching here means

@@ -22,7 +22,7 @@ Failure semantics are "at most once" at the gateway boundary, not exactly-once f
 
 Prefer real verification over a green unit suite alone:
 
-1. Focused trust tests and the release gate from `gateway/`:
+1. Focused trust tests and the release gate, from the repository root:
 
    ```bash
    make -C gateway trust-release-gate
@@ -32,7 +32,7 @@ Prefer real verification over a green unit suite alone:
 
 2. For HTTP-surface proof of a code change under `gateway/app`, follow `.claude/skills/verify/SKILL.md` (quickstart on loopback, self-provision, permit, invoke, ledger/receipts). Do not treat the full pytest suite as that evidence.
 
-3. Wrap commands for the PR Validation section:
+3. Wrap commands for the PR Validation section, also from the repository root:
 
    ```bash
    python3 scripts/correction_loop/evidence.py -- make -C gateway trust-release-gate

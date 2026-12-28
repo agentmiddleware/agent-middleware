@@ -19,7 +19,6 @@ from app.services.upstream_mcp import (
     UpstreamMcpAdapter,
     UpstreamMcpConfigurationError,
     UpstreamMcpToolCardinalityError,
-    mcp_upstream_required,
     register_configured_upstream_mcp,
 )
 
@@ -56,7 +55,7 @@ def _reset_degradation_and_required_env(monkeypatch):
 
 
 def test_upstream_required_defaults_to_fail_closed() -> None:
-    assert mcp_upstream_required() is True
+    assert _settings().MCP_UPSTREAM_REQUIRED is True
 
 
 @pytest.mark.parametrize(
@@ -70,13 +69,19 @@ def test_unset_empty_or_garbage_upstream_required_stays_fail_closed(
         monkeypatch.setenv("MCP_UPSTREAM_REQUIRED", "")
     else:
         monkeypatch.setenv("MCP_UPSTREAM_REQUIRED", raw)
-    assert mcp_upstream_required() is True
+    assert _settings().MCP_UPSTREAM_REQUIRED is True
 
 
 @pytest.mark.parametrize("raw", ["0", "false", "no", "off", "FALSE", " Off "])
 def test_explicit_false_values_make_upstream_optional(monkeypatch, raw: str) -> None:
     monkeypatch.setenv("MCP_UPSTREAM_REQUIRED", raw)
-    assert mcp_upstream_required() is False
+    assert _settings().MCP_UPSTREAM_REQUIRED is False
+
+
+def test_upstream_required_can_be_set_in_a_dotenv_file(tmp_path) -> None:
+    dotenv = tmp_path / ".env"
+    dotenv.write_text("MCP_UPSTREAM_REQUIRED=false\n")
+    assert Settings(_env_file=dotenv).MCP_UPSTREAM_REQUIRED is False
 
 
 def test_cardinality_error_is_a_configuration_error() -> None:

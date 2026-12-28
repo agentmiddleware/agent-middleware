@@ -59,8 +59,10 @@ class ModelState:
     # idem_key -> request_hash for accepted begins; completed keys map to debit id
     idem_hashes: frozenset[tuple[str, str]]
     completed: frozenset[tuple[str, str]]  # (idem_key, op_debit_id)
-    # op_key (idem record id stand-in) -> debit amount still on the ledger
+    # op_key (idem record id stand-in) -> debit amount. A refund never removes
+    # the debit; it adds a separate ledger entry.
     debits: frozenset[tuple[str, int]]
+    refunded: frozenset[str]
     # Logical request hash -> first completing idem key (models receipt-backed
     # cross-key identity). Empty when the cross-key guard is off.
     cross_key_seen: frozenset[tuple[str, str]]
@@ -98,6 +100,7 @@ def initial_state(
         idem_hashes=frozenset(),
         completed=frozenset(),
         debits=frozenset(),
+        refunded=frozenset(),
         cross_key_seen=frozenset(),
     )
 
@@ -116,6 +119,7 @@ def _replace(state: ModelState, **kwargs: Any) -> ModelState:
         "idem_hashes": state.idem_hashes,
         "completed": state.completed,
         "debits": state.debits,
+        "refunded": state.refunded,
         "cross_key_seen": state.cross_key_seen,
     }
     data.update(kwargs)
@@ -201,15 +205,14 @@ def step_debit(
 
 def step_refund(state: ModelState, op_key: str) -> ModelState | None:
     debits = _debits_map(state)
-    if op_key not in debits:
+    if op_key not in debits or op_key in state.refunded:
         return None
     amount = debits[op_key]
-    remaining = {k: v for k, v in debits.items() if k != op_key}
     return _replace(
         state,
         balance=state.balance + amount,
         daily_spent=max(0, state.daily_spent - amount),
-        debits=frozenset(remaining.items()),
+        refunded=state.refunded | {op_key},
     )
 
 
@@ -380,10 +383,7 @@ def explore(
                     (f"debit({key},{amount})", step_debit(state, op, amount))
                 )
             for key in keys:
-                if any(k == f"op:{key}" for k, _ in state.debits):
-                    candidates.append(
-                        (f"refund({key})", step_refund(state, f"op:{key}"))
-                    )
+                candidates.append((f"refund({key})", step_refund(state, f"op:{key}")))
         candidates.append(("release_call", step_release_call(state)))
         for key in keys:
             for req_hash in hashes:
@@ -466,6 +466,18 @@ def test_formal_model_proves_cap_balance_and_daily_under_main_semantics():
     assert "balance_nonnegative" not in broken
     assert "one_debit_per_op_key" not in broken
     assert "daily_spent_le_limit" not in broken
+
+
+def test_formal_model_keeps_the_debit_after_a_refund():
+    """A refunded operation key cannot be debited or refunded a second time."""
+    debited = step_debit(initial_state(), "op:k1", 1)
+    assert debited is not None
+    refunded = step_refund(debited, "op:k1")
+    assert refunded is not None
+    assert refunded.balance == initial_state().balance
+    assert refunded.debits == debited.debits
+    assert step_debit(refunded, "op:k1", 1) == refunded
+    assert step_refund(refunded, "op:k1") is None
 
 
 def test_formal_model_finds_cross_key_double_debit_without_local_guard():

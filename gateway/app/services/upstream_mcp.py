@@ -14,7 +14,6 @@ import ipaddress
 import json
 import logging
 import math
-import os
 import re
 import socket
 import threading
@@ -154,17 +153,6 @@ class UpstreamMcpToolCardinalityError(UpstreamMcpConfigurationError):
     def __init__(self, detail: str, *, match_count: int) -> None:
         super().__init__(detail)
         self.match_count = match_count
-
-
-# Opt-in only: missing, empty, or unrecognized values stay fail-closed (required).
-# Move into Settings / .env.example once related config PRs land.
-_MCP_UPSTREAM_OPTIONAL_VALUES = frozenset({"0", "false", "no", "off"})
-
-
-def mcp_upstream_required() -> bool:
-    """Whether startup must fail when the configured upstream tool is absent or duplicated."""
-    raw = os.environ.get("MCP_UPSTREAM_REQUIRED", "true")
-    return raw.strip().lower() not in _MCP_UPSTREAM_OPTIONAL_VALUES
 
 
 class DemoEchoFailureReason(StrEnum):
@@ -1622,7 +1610,7 @@ async def register_configured_upstream_mcp(
         else:
             discovered_tools = [await adapter.discover_tool()]
     except UpstreamMcpToolCardinalityError as exc:
-        if mcp_upstream_required():
+        if active_settings.MCP_UPSTREAM_REQUIRED:
             raise
         # Opt-in degraded startup: keep serving, but make the gap loud and
         # visible. The tool stays unregistered, so calls to it fail closed.

@@ -1,23 +1,28 @@
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from unittest.mock import patch
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.core.config import get_settings
 from app.db.database import get_session_factory
 from app.db.models import (
+    BillingAlertModel,
+    ControlPlaneAuditEventModel,
     IdempotencyRecordModel,
     LedgerEntryModel,
     ReceiptModel,
+    TelemetryEventModel,
     WalletModel,
 )
 from app.main import app
 from app.schemas.billing import ServiceCategory
+from app.services.audit_chain import verify_audit_chain
 from app.services.idempotency import (
     GOVERNED_MCP_IDEMPOTENCY_ENDPOINT,
     IdempotencyInProgressError,
@@ -31,6 +36,50 @@ from tests.test_trust_helpers import (
     create_tool_permit,
     provision_agent_wallet,
 )
+
+
+async def _velocity_freeze_observability_counts(wallet_id: str) -> tuple[int, int, int]:
+    factory = get_session_factory()
+    async with factory() as session:
+        alerts = (
+            await session.execute(
+                select(func.count())
+                .select_from(BillingAlertModel)
+                .where(
+                    BillingAlertModel.wallet_id == wallet_id,
+                    BillingAlertModel.alert_type == "anomalous_spend",
+                )
+            )
+        ).scalar_one()
+        audits = (
+            await session.execute(
+                select(func.count())
+                .select_from(ControlPlaneAuditEventModel)
+                .where(
+                    ControlPlaneAuditEventModel.wallet_id == wallet_id,
+                    ControlPlaneAuditEventModel.event == "wallet.frozen.spend_velocity",
+                )
+            )
+        ).scalar_one()
+        telemetry_rows = (
+            (
+                await session.execute(
+                    select(TelemetryEventModel).where(
+                        TelemetryEventModel.source == "velocity_monitor"
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    telemetry = 0
+    for row in telemetry_rows:
+        if (
+            row.payload_json
+            and json.loads(row.payload_json).get("wallet_id") == wallet_id
+        ):
+            telemetry += 1
+    return int(alerts), int(audits), telemetry
 
 
 def _error_without_request_id(error: dict) -> dict:
@@ -483,6 +532,8 @@ async def test_velocity_auto_freeze_returns_receipted_denial_and_releases_budget
             json=body,
             headers=provisioned["agent_headers"],
         )
+        assert await _velocity_freeze_observability_counts(wallet_id) == (1, 1, 1)
+
         replay = await client.post(
             "/mcp/messages",
             json=body,
@@ -502,6 +553,29 @@ async def test_velocity_auto_freeze_returns_receipted_denial_and_releases_budget
             replay.json()["error"]
         ) == _error_without_request_id(first_error)
         assert calls["count"] == 0
+        assert await _velocity_freeze_observability_counts(wallet_id) == (1, 1, 1)
+
+        # A fresh idempotency key on an already-frozen wallet still denies and
+        # must not invent a second freeze observability episode.
+        second_body = {
+            **body,
+            "id": "auto-freeze-guard-call-2",
+            "params": {
+                **body["params"],
+                "mcpContext": {
+                    **body["params"]["mcpContext"],
+                    "idempotency_key": "auto-freeze-guard-invoke-2",
+                },
+            },
+        }
+        second = await client.post(
+            "/mcp/messages",
+            json=second_body,
+            headers=provisioned["agent_headers"],
+        )
+        assert second.status_code == 200
+        assert second.json()["error"]["message"] == "wallet_frozen"
+        assert await _velocity_freeze_observability_counts(wallet_id) == (1, 1, 1)
 
         stored_permit = await get_permit_service().get_permit(permit["permit_id"])
         assert stored_permit is not None
@@ -518,8 +592,84 @@ async def test_velocity_auto_freeze_returns_receipted_denial_and_releases_budget
             assert wallet.lifetime_debits == lifetime_debits_before
             assert wallet.hourly_spent == hourly_spent_before
             assert wallet.daily_spent == daily_spent_before
+            debit_count = (
+                await session.execute(
+                    select(func.count())
+                    .select_from(LedgerEntryModel)
+                    .where(
+                        LedgerEntryModel.wallet_id == wallet_id,
+                        LedgerEntryModel.action == "debit",
+                    )
+                )
+            ).scalar_one()
+            assert int(debit_count) == 0
     finally:
         registry.unregister_local("auto-freeze-guard-tool")
+
+
+@pytest.mark.anyio
+async def test_velocity_freeze_audit_row_is_chained(client, clean_database):
+    provisioned = await provision_agent_wallet(client)
+    wallet_id = provisioned["agent_wallet_id"]
+    registry = get_service_registry()
+
+    def chained_freeze_tool() -> dict:
+        return {"ran": True}
+
+    registry.register_local(
+        service_id="chained-freeze-tool",
+        name="Chained Freeze Tool",
+        description="Freeze path must leave a valid audit chain",
+        category=ServiceCategory.AGENT_COMMS,
+        func=chained_freeze_tool,
+        credits_per_unit=2.0,
+        unit_name="call",
+    )
+    try:
+        permit = await create_tool_permit(
+            client,
+            wallet_id=wallet_id,
+            key_id=provisioned["key_id"],
+            tool_name="chained-freeze-tool",
+            idem_key="chained-freeze-permit-1",
+        )
+
+        factory = get_session_factory()
+        async with factory() as session:
+            wallet = await session.get(WalletModel, wallet_id)
+            assert wallet is not None
+            wallet.hourly_limit = Decimal("1")
+            wallet.hourly_spent = Decimal("2")
+            wallet.velocity_alerts_triggered = get_settings().VELOCITY_FREEZE_THRESHOLD
+            await session.commit()
+
+        resp = await client.post(
+            "/mcp/messages",
+            json={
+                "jsonrpc": "2.0",
+                "id": "chained-freeze-call-1",
+                "method": "tools/call",
+                "params": {
+                    "name": "chained-freeze-tool",
+                    "arguments": {},
+                    "mcpContext": {
+                        "wallet_id": wallet_id,
+                        "permit_id": permit["permit_id"],
+                        "idempotency_key": "chained-freeze-invoke-1",
+                    },
+                },
+            },
+            headers=provisioned["agent_headers"],
+        )
+        assert resp.status_code == 200
+        assert resp.json()["error"]["message"] == "wallet_frozen"
+        assert await _velocity_freeze_observability_counts(wallet_id) == (1, 1, 1)
+
+        verdict = await verify_audit_chain(wallet_id=wallet_id)
+        assert verdict.valid is True
+        assert verdict.checked_events >= 1
+    finally:
+        registry.unregister_local("chained-freeze-tool")
 
 
 @pytest.mark.anyio

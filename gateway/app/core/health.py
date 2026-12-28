@@ -360,8 +360,12 @@ async def _check_llm(simulation_modes: dict[str, bool]) -> dict[str, Any]:
     }
 
 
-async def _check_upstream_mcp() -> dict[str, Any]:
-    """Report the fail-closed startup registration without exposing secrets."""
+async def _check_upstream_mcp(*, include_metrics: bool = True) -> dict[str, Any]:
+    """Report the fail-closed startup registration without exposing secrets.
+
+    ``include_metrics=False`` skips the call and dispatch counters, and the
+    database query behind them, for reports that would not serve them.
+    """
     from ..services.demo_tenant import DEMO_TOOL
     from ..services.service_registry import get_service_registry
     from ..services.upstream_mcp import (
@@ -401,15 +405,7 @@ async def _check_upstream_mcp() -> dict[str, Any]:
     if not descriptors:
         return {"status": "not_configured", "enabled": False, **optional}
 
-    from ..services.mcp_dispatch_attempts import (
-        DISPATCH_TERMINAL_IDLE_SECONDS,
-        dispatch_reconciliation_idle_seconds,
-        get_mcp_dispatch_attempt_service,
-    )
-    from ..services.upstream_mcp import (
-        UpstreamMcpAdapter,
-        get_upstream_mcp_metrics_snapshot,
-    )
+    from ..services.upstream_mcp import UpstreamMcpAdapter
 
     def _descriptor_owns(descriptor, service: dict[str, Any]) -> bool:
         """Whether a registered service actually belongs to this descriptor.
@@ -432,13 +428,18 @@ async def _check_upstream_mcp() -> dict[str, Any]:
         owner = executor.configuration
         if owner.dedicated_demo_echo:
             return False
-        if owner.name != descriptor.name:
+        # Matching uses the descriptor's raw identity, never the
+        # scrubbed display values: a configured identifier that contains
+        # another upstream's token is displayed redacted, but the
+        # registered adapter carries the raw configuration and must
+        # still be recognized as this descriptor's own.
+        if owner.name != descriptor.raw_name:
             return False
-        if owner.public_tool_id == descriptor.public_tool_id:
+        if owner.public_tool_id == descriptor.raw_public_tool_id:
             return True
         return bool(
             descriptor.multi_tool_enabled
-            and owner.public_tool_id.startswith(descriptor.public_tool_id + ".")
+            and owner.public_tool_id.startswith(descriptor.raw_public_tool_id + ".")
         )
 
     async def _upstream_services(descriptor) -> list[dict[str, Any]]:
@@ -453,11 +454,11 @@ async def _check_upstream_mcp() -> dict[str, Any]:
                     and service.get("service_id") == DEMO_TOOL
                 )
                 and str(service.get("service_id", "")).startswith(
-                    descriptor.public_tool_id + "."
+                    descriptor.raw_public_tool_id + "."
                 )
                 and _descriptor_owns(descriptor, service)
             ]
-        service = registry.get_local(descriptor.public_tool_id)
+        service = registry.get_local(descriptor.raw_public_tool_id)
         return [service] if service and _descriptor_owns(descriptor, service) else []
 
     # Every configured upstream is checked under its own namespace. With a
@@ -509,17 +510,7 @@ async def _check_upstream_mcp() -> dict[str, Any]:
         }
     secondary_down = any(entry["status"] != "up" for entry in per_upstream[1:])
     service = services[0]
-    dispatch_metrics = await get_mcp_dispatch_attempt_service().summarize(
-        idle_seconds=dispatch_reconciliation_idle_seconds(
-            connect_timeout_seconds=settings.MCP_UPSTREAM_CONNECT_TIMEOUT_SECONDS,
-            call_timeout_seconds=settings.MCP_UPSTREAM_CALL_TIMEOUT_SECONDS,
-        ),
-        terminal_idle_seconds=DISPATCH_TERMINAL_IDLE_SECONDS,
-    )
-    returned_errors = dispatch_metrics.state_counts.get("returned_error", 0)
-    rejected = dispatch_metrics.state_counts.get("response_rejected", 0)
-    uncertainty_count = dispatch_metrics.unresolved_delivery_count
-    return {
+    report: dict[str, Any] = {
         **optional,
         "status": "degraded" if secondary_down else "up",
         "enabled": True,
@@ -540,6 +531,29 @@ async def _check_upstream_mcp() -> dict[str, Any]:
         ),
         "upstream_origin": service.get("upstream_origin"),
         **({"upstreams": per_upstream} if multi else {}),
+    }
+    if not include_metrics:
+        return report
+
+    from ..services.mcp_dispatch_attempts import (
+        DISPATCH_TERMINAL_IDLE_SECONDS,
+        dispatch_reconciliation_idle_seconds,
+        get_mcp_dispatch_attempt_service,
+    )
+    from ..services.upstream_mcp import get_upstream_mcp_metrics_snapshot
+
+    dispatch_metrics = await get_mcp_dispatch_attempt_service().summarize(
+        idle_seconds=dispatch_reconciliation_idle_seconds(
+            connect_timeout_seconds=settings.MCP_UPSTREAM_CONNECT_TIMEOUT_SECONDS,
+            call_timeout_seconds=settings.MCP_UPSTREAM_CALL_TIMEOUT_SECONDS,
+        ),
+        terminal_idle_seconds=DISPATCH_TERMINAL_IDLE_SECONDS,
+    )
+    returned_errors = dispatch_metrics.state_counts.get("returned_error", 0)
+    rejected = dispatch_metrics.state_counts.get("response_rejected", 0)
+    uncertainty_count = dispatch_metrics.unresolved_delivery_count
+    return {
+        **report,
         "call_metrics": get_upstream_mcp_metrics_snapshot(),
         "dispatch_metrics": {
             "state_counts": dispatch_metrics.state_counts,
@@ -714,7 +728,7 @@ async def gather_dependency_report(
         "mqtt": lambda: _check_mqtt(sim_modes),
         "stripe": _check_stripe,
         "llm": lambda: _check_llm(sim_modes),
-        "upstream_mcp": _check_upstream_mcp,
+        "upstream_mcp": lambda: _check_upstream_mcp(include_metrics=False),
         "signing_key": _check_signing_key,
         "sentinel": lambda: _check_sentinel(sim_modes),
     }
@@ -727,6 +741,10 @@ async def gather_dependency_report(
         # The full report is served unauthenticated wherever proof surfaces
         # are mounted, so the broker address is projected out here too.
         dependencies["mqtt"] = _public_mqtt_probe(dependencies["mqtt"])
+    if "upstream_mcp" in dependencies:
+        dependencies["upstream_mcp"] = _public_upstream_mcp_entry(
+            dependencies["upstream_mcp"]
+        )
 
     unhealthy = [
         name for name, r in dependencies.items() if r.get("status") not in _OK_STATUSES
@@ -773,6 +791,35 @@ PUBLIC_DEPENDENCY_KEYS: frozenset[str] = frozenset(
 )
 
 
+# Fields of the upstream MCP probe that unauthenticated reports serve. The
+# uptime probe (.github/workflows/uptime-api.yml) needs ``enabled``, the tool
+# count and the demo entries; scripts/human_preflight.sh also compares the
+# public tool id and mode, which tools/list already serves. The upstream origin
+# (an internal address), the upstream's own tool name, and the call and
+# dispatch counters are left out.
+_PUBLIC_UPSTREAM_MCP_ENTRY_KEYS = frozenset(
+    {
+        "status",
+        "enabled",
+        "public_tool_id",
+        "upstream_tool_mode",
+        "upstream_tool_count",
+        "demo_echo",
+        "demo_availability",
+        "error",
+        "latency_ms",
+    }
+)
+
+
+def _public_upstream_mcp_entry(result: dict[str, Any]) -> dict[str, Any]:
+    return {
+        key: value
+        for key, value in result.items()
+        if key in _PUBLIC_UPSTREAM_MCP_ENTRY_KEYS
+    }
+
+
 def build_public_dependency_report(full_report: dict[str, Any]) -> dict[str, Any]:
     """Project the full dependency report onto the wedge's public surface.
 
@@ -788,13 +835,16 @@ def build_public_dependency_report(full_report: dict[str, Any]) -> dict[str, Any
     list are recomputed from the projected set so a hidden proof-surface
     dependency can never flip the public status.
 
+    Entries pass through whole except ``upstream_mcp``, which is reduced to
+    ``_PUBLIC_UPSTREAM_MCP_ENTRY_KEYS``.
+
     Simulation posture remains available to operators in the startup log
     (``phase="runtime_posture"``). The full report remains available on
     deployments that mount proof surfaces, where those flags and probes
     describe live, reachable routes.
     """
     dependencies = {
-        name: result
+        name: (_public_upstream_mcp_entry(result) if name == "upstream_mcp" else result)
         for name, result in full_report["dependencies"].items()
         if name in PUBLIC_DEPENDENCY_KEYS
     }

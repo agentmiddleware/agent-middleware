@@ -277,9 +277,10 @@ missing control.
   budgets and ignores credential headers, so traffic on other routes, anonymous
   or keyed, cannot consume the readiness budget. Readiness requests themselves
   can still exhaust the route-wide readiness bucket (ten times the per-client
-  limit), and probes then receive 429 until the window resets. It is limited
-  rather than exempt because it runs state store, MQTT, database and signing
-  key checks.
+  limit), and probes then receive 429 until the window resets. That route-wide
+  bucket is shared across workers and replicas only when `REDIS_URL` is set;
+  without it each process has its own. It is limited rather than exempt because
+  it runs state store, MQTT, database and signing key checks.
   `/health/dependencies` stays on the ordinary limits because it runs live
   Stripe and Sentinel probes.
 - **Namespaced buckets:** per-key and anonymous bucket names, and so their
@@ -344,9 +345,17 @@ missing control.
     flood can produce, not the work: a request over the ceiling still pays for
     the key lookup and verification before it is refused. It does not change
     how many guesses a caller can make, which is still bounded per address by
-    the per-client bucket and not at all across addresses. Key strength is the
-    defense against distributed guessing, and this ceiling adds none. The
-    per-client bucket also still answers `429` before authentication on an
+    the per-client bucket and not at all across addresses. **Key entropy is the
+    defense against distributed guessing, and this ceiling adds none.** Issued
+    API keys carry about 184 secret bits
+    ([api-key hashing](docs/api-key-hashing.md)); operators who set
+    `VALID_API_KEYS` must use the same class of high-entropy secrets. Short or
+    guessable bootstrap keys are not safe against a distributed validity probe.
+    Skipping the per-address pre-auth bucket for configured env keys was
+    considered and dropped for that reason (it creates an unbounded exact-match
+    validity oracle). The decision record is
+    [pre-auth rate-limit hardening](docs/pre-auth-rate-limit-hardening.md).
+    The per-client bucket also still answers `429` before authentication on an
     exhausted address, so the shared address case above is unchanged.
   - **Forwarded address contract.** The client address is the connection peer
     as the ASGI server reports it. `docker_entrypoint.sh` starts uvicorn

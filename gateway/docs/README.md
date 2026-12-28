@@ -19,6 +19,7 @@ consequential MCP tool behind a governed boundary. Start with the
 | Measure the lost-response fault against a correctly used native idempotency key | [Failure lab](failure-lab.md) |
 | Run the failure scenarios and get a signed evidence bundle | [Failure lab suite](failure-lab-suite.md) |
 | Review security claims and limits | [Security limitations](../SECURITY_LIMITATIONS.md) and [security review kit](security-review-kit.md) |
+| Understand pre-auth rate-limit decisions (#276) | [Pre-auth rate-limit hardening](pre-auth-rate-limit-hardening.md) |
 | Rotate or revoke API keys | [API key rotation](api-key-rotation.md) |
 | Configure API-key hashing (pepper) | [API key hashing](api-key-hashing.md) |
 | Plan a design-partner evaluation | [Design partner guide](../DESIGN_PARTNER_GUIDE.md) |

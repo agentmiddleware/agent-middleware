@@ -36,6 +36,10 @@ from mcp.types import CallToolResult
 from pydantic import SecretStr, ValidationError
 
 from ..core.config import McpUpstreamSettings, Settings, get_settings
+from ..core.runtime_degradation import (
+    clear_upstream_mcp_tool_unavailable,
+    mark_upstream_mcp_tool_unavailable,
+)
 from ..core.trust_mode import is_production_like_environment
 from ..core.url_guard import address_is_blocked, is_ambiguous_ipv4_literal
 from ..schemas.billing import ServiceCategory
@@ -141,6 +145,14 @@ class UpstreamMcpConfigurationError(UpstreamMcpPreDispatchError):
     def __init__(self, detail: str) -> None:
         super().__init__("upstream_mcp_configuration_invalid")
         self.detail = detail
+
+
+class UpstreamMcpToolCardinalityError(UpstreamMcpConfigurationError):
+    """The configured upstream tool is missing from or duplicated in tools/list."""
+
+    def __init__(self, detail: str, *, match_count: int) -> None:
+        super().__init__(detail)
+        self.match_count = match_count
 
 
 class DemoEchoFailureReason(StrEnum):
@@ -1141,8 +1153,9 @@ class UpstreamMcpAdapter:
             ) from None
 
         if not self.configuration.multi_tool_enabled and len(matches) != 1:
-            raise UpstreamMcpConfigurationError(
-                "configured upstream tool must appear exactly once in tools/list"
+            raise UpstreamMcpToolCardinalityError(
+                "configured upstream tool must appear exactly once in tools/list",
+                match_count=len(matches),
             )
         if self.configuration.multi_tool_enabled:
             names = [tool.name for tool in matches]
@@ -1771,8 +1784,13 @@ def _configured_bearer_tokens(settings: Settings) -> list[str]:
 
 
 def _scrub_bearer_tokens(value: str, tokens: list[str]) -> str:
-    """Remove any configured bearer token value from an operator string."""
-    for token in tokens:
+    """Remove any configured bearer token value from an operator string.
+
+    Longest tokens are replaced first: when one configured token is a
+    substring of another, replacing the shorter one first would leave
+    the longer credential's remaining suffix in the scrubbed value.
+    """
+    for token in sorted((item for item in tokens if item), key=len, reverse=True):
         if token in value:
             value = value.replace(token, "***")
     return value
@@ -1780,11 +1798,21 @@ def _scrub_bearer_tokens(value: str, tokens: list[str]) -> str:
 
 @dataclass(frozen=True)
 class ConfiguredUpstream:
-    """Operator-facing identity of one configured upstream, without secrets."""
+    """Operator-facing identity of one configured upstream, without secrets.
+
+    ``name`` and ``public_tool_id`` are the display values, scrubbed of
+    any configured bearer token value for the unauthenticated health
+    endpoint. ``raw_name`` and ``raw_public_tool_id`` carry the identity
+    exactly as configured, for internal matching only (health lookups
+    and ownership checks must match the registered adapter's raw
+    configuration); they are never rendered into a health response.
+    """
 
     name: str
     public_tool_id: str
     multi_tool_enabled: bool
+    raw_name: str = ""
+    raw_public_tool_id: str = ""
 
 
 def configured_upstreams(settings: Settings) -> list[ConfiguredUpstream]:
@@ -1797,10 +1825,21 @@ def configured_upstreams(settings: Settings) -> list[ConfiguredUpstream]:
     descriptor carrying none of its raw fields, and every descriptor
     field is scrubbed of any configured bearer token value (an operator
     who pasted a token into a name or public tool ID must not publish it
-    anonymously).
+    anonymously). An entry that duplicates an earlier entry's name is
+    rejected at registration time, so it degrades the same way.
     """
     tokens = _configured_bearer_tokens(settings)
     upstreams: list[ConfiguredUpstream] = []
+    # Mirror registration's duplicate handling: a later entry that
+    # reuses an accepted entry's name (or its exact name + public tool
+    # ID pair) is rejected by build_upstream_configurations, so its
+    # descriptor must not keep the winner's identity either - health
+    # ownership matching could not tell the two apart and the rejected
+    # entry would borrow the winner's registrations and report up.
+    # Such duplicates degrade to the generic descriptor, like
+    # schema-invalid entries.
+    seen_names: set[str] = set()
+    seen_pairs: set[tuple[str, str]] = set()
     if settings.MCP_UPSTREAM_ENABLED:
         upstreams.append(
             ConfiguredUpstream(
@@ -1809,8 +1848,12 @@ def configured_upstreams(settings: Settings) -> list[ConfiguredUpstream]:
                     settings.MCP_UPSTREAM_PUBLIC_TOOL_ID, tokens
                 ),
                 multi_tool_enabled=settings.MCP_UPSTREAM_MULTI_TOOL_ENABLED,
+                raw_name="",
+                raw_public_tool_id=settings.MCP_UPSTREAM_PUBLIC_TOOL_ID,
             )
         )
+        seen_names.add("")
+        seen_pairs.add(("", settings.MCP_UPSTREAM_PUBLIC_TOOL_ID))
     for raw in settings.MCP_UPSTREAMS:
         try:
             spec = _validate_upstream_entry(raw)
@@ -1821,11 +1864,22 @@ def configured_upstreams(settings: Settings) -> list[ConfiguredUpstream]:
                 )
             )
             continue
+        if spec.name in seen_names or (spec.name, spec.public_tool_id) in seen_pairs:
+            upstreams.append(
+                ConfiguredUpstream(
+                    name="invalid", public_tool_id="", multi_tool_enabled=False
+                )
+            )
+            continue
+        seen_names.add(spec.name)
+        seen_pairs.add((spec.name, spec.public_tool_id))
         upstreams.append(
             ConfiguredUpstream(
                 name=_scrub_bearer_tokens(spec.name, tokens),
                 public_tool_id=_scrub_bearer_tokens(spec.public_tool_id, tokens),
                 multi_tool_enabled=spec.multi_tool_enabled,
+                raw_name=spec.name,
+                raw_public_tool_id=spec.public_tool_id,
             )
         )
     return upstreams
@@ -1928,6 +1982,56 @@ def build_upstream_configurations(
         public_id_owners[configuration.public_tool_id] = f"upstream '{spec.name}'"
         origin_owners[configuration.origin] = f"upstream '{spec.name}'"
         configurations.append(configuration)
+    if len(configurations) > 1:
+        # Cross-token screening of public fields: per-configuration
+        # validation rejects an upstream's OWN bearer token inside its
+        # own public configuration, but one upstream's token can still
+        # sit inside ANOTHER upstream's public fields (name, URL, tool
+        # name, public tool ID, allowlist), and multi-tool public IDs
+        # publish that prefix in tool names. Reject the later of any two
+        # configurations whose public fields contain the other's token,
+        # in either direction, like the uniqueness rejections above.
+        accepted: list[UpstreamMcpConfiguration] = []
+        for configuration in configurations:
+            public_fields = (
+                configuration.name,
+                configuration.url,
+                configuration.tool_name,
+                configuration.public_tool_id,
+                *configuration.tool_allowlist,
+            )
+            token = configuration.bearer_token.get_secret_value()
+            conflict = any(
+                other.bearer_token.get_secret_value() in value
+                for other in accepted
+                for value in public_fields
+            ) or any(
+                token in value
+                for other in accepted
+                for value in (
+                    other.name,
+                    other.url,
+                    other.tool_name,
+                    other.public_tool_id,
+                    *other.tool_allowlist,
+                )
+            )
+            if conflict:
+                failures.append(
+                    UpstreamConfigurationFailure(
+                        name=configuration.name,
+                        detail=(
+                            f"upstream '{configuration.name}' public "
+                            "configuration contains another configured "
+                            "upstream's bearer token, or its bearer token "
+                            "appears in another configured upstream's "
+                            "public configuration"
+                        ),
+                    )
+                )
+                continue
+            accepted.append(configuration)
+        configurations = accepted
     if len(configurations) > 1:
         tokens = [configuration.bearer_token for configuration in configurations]
         configurations = [
@@ -2091,6 +2195,7 @@ async def register_configured_upstream_mcp(
     active_settings = settings or get_settings()
     active_registry = registry or get_service_registry()
     active_registry.unregister_execution_backend("upstream_mcp")
+    clear_upstream_mcp_tool_unavailable()
     if not active_settings.MCP_UPSTREAM_ENABLED:
         if active_settings.MCP_DEMO_ECHO_ENABLED:
             logger.warning(
@@ -2105,12 +2210,72 @@ async def register_configured_upstream_mcp(
     configuration = UpstreamMcpConfiguration.from_settings(active_settings)
     if active_settings.MCP_DEMO_ECHO_ENABLED:
         configuration = _attach_demo_peer_token([configuration], active_settings)[0]
-    registered = await _discover_and_register_upstream(
+    adapter = UpstreamMcpAdapter(
         configuration,
-        registry=active_registry,
         http_client=http_client,
         resolver=resolver,
     )
+    try:
+        if configuration.multi_tool_enabled:
+            discovered_tools = await adapter.discover_tools()
+        else:
+            discovered_tools = [await adapter.discover_tool()]
+    except UpstreamMcpToolCardinalityError as exc:
+        if active_settings.MCP_UPSTREAM_REQUIRED:
+            raise
+        # Opt-in degraded startup: keep serving, but make the gap loud and
+        # visible. The tool stays unregistered, so calls to it fail closed.
+        logger.error(
+            "upstream_mcp_configuration_invalid: %s "
+            "(configured tool %r matched %d tools/list entries); "
+            "MCP_UPSTREAM_REQUIRED=false, so startup continues with the "
+            "upstream tool unregistered and /health/dependencies degraded",
+            exc.detail,
+            configuration.tool_name,
+            exc.match_count,
+            extra={
+                "reason_code": "upstream_mcp_tool_unavailable",
+                "match_count": exc.match_count,
+            },
+        )
+        mark_upstream_mcp_tool_unavailable(exc.detail)
+        discovered_tools = []
+    bindings = []
+    public_ids: set[str] = set()
+    for discovered in discovered_tools:
+        public_tool_id = (
+            configuration.public_tool_id
+            + "."
+            + hashlib.sha256(discovered.name.encode("utf-8")).hexdigest()
+            if configuration.multi_tool_enabled
+            else configuration.public_tool_id
+        )
+        if (
+            public_tool_id in public_ids
+            or active_registry.get_local(public_tool_id) is not None
+        ):
+            raise UpstreamMcpConfigurationError(
+                "generated upstream public tool ID conflicts with an existing service"
+            )
+        public_ids.add(public_tool_id)
+        tool_adapter = (
+            UpstreamMcpAdapter(
+                replace(
+                    configuration,
+                    tool_name=discovered.name,
+                    public_tool_id=public_tool_id,
+                ),
+                http_client=http_client,
+                resolver=resolver,
+            )
+            if configuration.multi_tool_enabled
+            else adapter
+        )
+        tool_adapter._discovered_tool = discovered
+        bindings.append((tool_adapter, discovered))
+    registered = [
+        _register_tool(active_registry, executor, tool) for executor, tool in bindings
+    ]
 
     # Preserve the primary return shape and startup diagnostics.
     if active_settings.MCP_DEMO_ECHO_ENABLED:
@@ -2122,6 +2287,8 @@ async def register_configured_upstream_mcp(
             resolver=resolver,
             governed_configurations=[configuration],
         )
+    if not registered:
+        return None
     return registered if configuration.multi_tool_enabled else registered[0]
 
 

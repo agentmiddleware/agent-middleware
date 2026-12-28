@@ -181,17 +181,31 @@ async def test_completion_faults_are_bounded_and_preserve_committed_state(
     probe = CompletionSessions(get_session_factory(), error=error)
     with monkeypatch.context() as patch:
         _patch_factory(patch, probe)
-        with pytest.raises(OperationalError) as raised:
+        if prior_completed:
+            # The stored reply stands, so the later call writes nothing and
+            # has no commit that could fail.
             await service.complete(
                 **coordinates,
                 response_reference="r-new",
                 response_json={"error": "new-denial"},
                 status_code=402,
             )
-    assert raised.value is error
+        else:
+            with pytest.raises(OperationalError) as raised:
+                await service.complete(
+                    **coordinates,
+                    response_reference="r-new",
+                    response_json={"error": "new-denial"},
+                    status_code=402,
+                )
+            assert raised.value is error
     attempts = WRITE_CONFLICT_MAX_ATTEMPTS if message == "database is locked" else 1
-    assert probe.commits == attempts
-    assert len({id(session) for session in probe.sessions}) == attempts
+    if prior_completed:
+        assert probe.commits == 0
+        assert len(probe.sessions) == 1
+    else:
+        assert probe.commits == attempts
+        assert len({id(session) for session in probe.sessions}) == attempts
     after = await service.get_record(**coordinates)
     assert before is not None and after is not None
     assert after.model_dump() == before.model_dump()
@@ -202,15 +216,19 @@ async def test_completion_faults_are_bounded_and_preserve_committed_state(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("replacement", [{"reconciled": True}, None, {}])
-async def test_existing_completion_refresh_semantics_remain_unchanged(
-    clean_database, replacement
-):
+async def test_a_stored_reply_survives_a_later_completion(clean_database, replacement):
+    """BREAK-REPORT.md: the last writer used to replace the stored body.
+
+    An empty later body used to do more than replace it. It cleared the reply
+    and put a finished key back in progress.
+    """
     coordinates = await _begin_record()
     service = get_idempotency_service()
+    original = {"error": "original-denial"}
     await service.complete(
         **coordinates,
         response_reference="r-original",
-        response_json={"error": "original-denial"},
+        response_json=original,
         status_code=403,
     )
     await service.complete(
@@ -221,15 +239,41 @@ async def test_existing_completion_refresh_semantics_remain_unchanged(
     )
     record = await service.get_record(**coordinates)
     assert record is not None
-    assert record.response_reference is None
-    assert record.status_code == 200
-    if replacement:
-        replay = await service.begin(
-            **coordinates, request_payload={"message": "hello"}
-        )
-        assert replay is not None and replay.response_json == replacement
-    else:
-        assert record.response_json is None
+    assert record.response_reference == "r-original"
+    assert record.status_code == 403
+    replay = await service.begin(**coordinates, request_payload={"message": "hello"})
+    assert replay is not None
+    assert (replay.response_reference, replay.response_json, replay.status_code) == (
+        "r-original",
+        original,
+        403,
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("empty", [None, {}])
+async def test_an_empty_completion_leaves_the_key_open_for_its_reply(
+    clean_database, empty
+):
+    """A call with no body stores no reply, so the real one is still the first."""
+    coordinates = await _begin_record()
+    service = get_idempotency_service()
+    await service.complete(
+        **coordinates, response_reference=None, response_json=empty, status_code=200
+    )
+    with pytest.raises(IdempotencyInProgressError):
+        await service.begin(**coordinates, request_payload={"message": "hello"})
+    reply = {"error": "denied"}
+    await service.complete(
+        **coordinates, response_reference="r-1", response_json=reply, status_code=403
+    )
+    replay = await service.begin(**coordinates, request_payload={"message": "hello"})
+    assert replay is not None
+    assert (replay.response_reference, replay.response_json, replay.status_code) == (
+        "r-1",
+        reply,
+        403,
+    )
 
 
 @pytest.mark.anyio

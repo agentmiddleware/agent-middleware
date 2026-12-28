@@ -87,7 +87,7 @@ mark the direct arms inapplicable and make no direct comparison.
 | | Configuration | What it is |
 |---|---|---|
 | A | `A_direct_naive` | The agent calls the tool directly. The tool executes every request. What an integration looks like before anyone thought about retries. |
-| B | `B_direct_native_idempotency` | The agent calls the tool directly, and the tool honours the business `operation_id` as a durable idempotency key. This is the best-case native baseline. |
+| B | `B_direct_native_idempotency` | The agent calls the tool directly, and the tool honours the business `operation_id` as a durable idempotency key. This is the best-case native baseline. T19 uses the request-key scope described below. |
 | C | `C_gateway_with_native_idempotency` | The native tool behind the gateway. T19 and T24 to T26 use the request-key scope described below. Measures what the gateway adds *on top of* native controls. |
 | D | `D_gateway_naive_downstream` | The naive tool behind the gateway. Isolates the gateway's own guarantee from the downstream's. |
 
@@ -514,9 +514,10 @@ and a refund can return at most the unrefunded part of the charge
 T19 keeps T06's restart exactly (a new key, the same permit, the same
 arguments) and reshapes the downstream. Where the tool dedupes (B and C), the
 native key is the forwarded request key. In all four configurations the
-payment is captured for 10000 and the refund is a partial 5000, so the
-balance invariant allows the duplicate, as a processor would. The report
-labels B and C as provider-shaped, so they are not read as the best case.
+payment is captured for 10,000 minor units and the refund is a partial
+5,000, so the balance invariant allows the duplicate, as a processor would.
+The report labels B and C as provider-shaped, so they are not read as the
+best case.
 
 | | A (direct, naive) | B (direct, provider-shaped) | C (gateway, provider-shaped) | D (gateway, naive) |
 |---|---|---|---|---|
@@ -538,80 +539,6 @@ restart under a new permit (T17) or with a regenerated argument (T18) is not
 matched. T19 does not exercise a retry after the provider has dropped the key,
 a duplicated full refund (which the balance invariant would refuse), Stripe's
 API v2 (which keeps keys for 30 days), or other providers.
-
-### Signed refunds after a lost reply
-
-The question is whether a changed tool argument can bypass a consumed
-approval. A second question matters just as much. Can the issuer approve
-another installment of exactly the same size?
-
-These are **simulated refunds**. Each gateway row starts with an isolated
-wallet and a payment in the local lab. The downstream commits the first
-refund. The fault layer withholds the reply, and the gateway issues a
-`delivery_uncertain` receipt. The restarted caller sends a new transport
-key. Every signed attempt has a fresh grant for the actual arguments and
-its own eligible permit. The principal, provider target, payment, customer,
-currency and amount stay fixed within a row.
-
-| Test | Permit on restart | Tool `operation_id` | Issuer `business_operation_id` | Intended installments |
-| --- | --- | --- | --- | ---: |
-| T17 | New | Same | Unsigned | 1 |
-| T18 | Same | New | Unsigned | 1 |
-| T20 | New | Same | Same | 1 |
-| T24 | New | New | Same | 1 |
-| T25 | New | New | New, separately approved | 2 |
-| T26 | New | New | New, original mapping lost | 1 |
-
-T20 keeps T17's downstream. In T24 to T26 the simulated payment has
-10,000 captured minor units and each partial refund is 5,000. The native
-tool in C deduplicates on the forwarded request key. D has no downstream
-deduplication. Both can execute the second refund. A and B have no gateway
-to enforce a signed grant, so their signed rows are `NOT_APPLICABLE`.
-
-The following local results show **independent effects / gross gateway
-debits**. The two receipt outcomes are listed in attempt order. T17 and
-T18 retain the default guard and their original verdicts.
-
-| Test | C with native controls | D with naive tool | Receipt outcomes in C and D |
-| --- | --- | --- | --- |
-| T17 | FAIL 1 / 2 | FAIL 2 / 2 | `delivery_uncertain`, `success` |
-| T18 | FAIL 2 / 2 | FAIL 2 / 2 | `delivery_uncertain`, `success` |
-| T20 | PASS 1 / 1 | PASS 1 / 1 | `delivery_uncertain`, `denied` (`intent_already_used`) |
-| T24 | PASS 1 / 1 | PASS 1 / 1 | `delivery_uncertain`, `denied` (`intent_already_used`) |
-| T25 | PASS 2 / 2 | PASS 2 / 2 | `delivery_uncertain`, `success` |
-| T26 | Expected FAIL 2 / 2 | Expected FAIL 2 / 2 | `delivery_uncertain`, `success` |
-
-T20 and T24 credit the [signed pilot](intent-pilot.md) only when the
-second attempt is refused before dispatch and the first dispatch still
-owns the consumed binding. The effect ledger counts both argument IDs.
-The gateway reports the gross debit entries and receipts. The experiment
-rejects a missing fault, invalid grant, insufficient captured balance or
-unrelated denial as `ERROR`. The per-configuration pilot restores its
-settings on exit. The evidence scanner checks for ephemeral keys, signed
-headers and both signatures.
-
-T25 and T26 can look the same to the gateway. Only the trusted issuer knows
-whether there were two approvals. T25's second effect is legitimate. T26's
-second effect is a duplicate **outside the signed guarantee**. Its expected
-failure makes no prevention claim. An issuer that loses the mapping should
-[stop for reconciliation](refund-operation-contract.md), never substitute
-a new ID. T24 deliberately signs changed arguments to test the gateway
-boundary. A real issuer should refuse changes to an approved request.
-
-The registry keeps T20 from [#654](https://github.com/agentmiddleware/agent-middleware/pull/654)
-and uses the downstream controls from [#653](https://github.com/agentmiddleware/agent-middleware/pull/653).
-T23 remains reserved for the separate scenario stack in
-#669. The T06 comparison in #603 keeps its existing ID.
-From `gateway/`, reproduce the six rows with local transports only.
-
-```bash
-python -m failure_lab list
-python -m failure_lab run --test T17 --test T18 --test T20 --test T24 --test T25 --test T26 --no-telemetry
-```
-
-This lab uses one process, SQLite and simulated downstreams. It does not
-measure live provider settlement, issuer storage durability, key retention
-or cross-deployment deduplication. The pilot remains off by default.
 
 ### T21 and the unkeyed re-issue
 
@@ -744,6 +671,80 @@ Read T22 for what it measures:
 - The charge is kept by design, and a `delivery_uncertain` receipt is not
   evidence about the downstream effect; only the independent effect ledger
   speaks to that here.
+
+### Signed refunds after a lost reply
+
+The question is whether a changed tool argument can bypass a consumed
+approval. A second question matters just as much. Can the issuer approve
+another installment of exactly the same size?
+
+These are **simulated refunds**. Each gateway row starts with an isolated
+wallet and a payment in the local lab. The downstream commits the first
+refund. The fault layer withholds the reply, and the gateway issues a
+`delivery_uncertain` receipt. The restarted caller sends a new transport
+key. Every signed attempt has a fresh grant for the actual arguments and
+its own eligible permit. The principal, provider target, payment, customer,
+currency and amount stay fixed within a row.
+
+| Test | Permit on restart | Tool `operation_id` | Issuer `business_operation_id` | Intended installments |
+| --- | --- | --- | --- | ---: |
+| T17 | New | Same | Unsigned | 1 |
+| T18 | Same | New | Unsigned | 1 |
+| T20 | New | Same | Same | 1 |
+| T24 | New | New | Same | 1 |
+| T25 | New | New | New, separately approved | 2 |
+| T26 | New | New | New, original mapping lost | 1 |
+
+T20 keeps T17's downstream. In T24 to T26 the simulated payment has
+10,000 captured minor units and each partial refund is 5,000. The native
+tool in C deduplicates on the forwarded request key. D has no downstream
+deduplication. Both can execute the second refund. A and B have no gateway
+to enforce a signed grant, so their signed rows are `NOT_APPLICABLE`.
+
+The following local results show **independent effects / gross gateway
+debits**. The two receipt outcomes are listed in attempt order. T17 and
+T18 retain the default guard and their original verdicts.
+
+| Test | C with native controls | D with naive tool | Receipt outcomes in C and D |
+| --- | --- | --- | --- |
+| T17 | FAIL 1 / 2 | FAIL 2 / 2 | `delivery_uncertain`, `success` |
+| T18 | FAIL 2 / 2 | FAIL 2 / 2 | `delivery_uncertain`, `success` |
+| T20 | PASS 1 / 1 | PASS 1 / 1 | `delivery_uncertain`, `denied` (`intent_already_used`) |
+| T24 | PASS 1 / 1 | PASS 1 / 1 | `delivery_uncertain`, `denied` (`intent_already_used`) |
+| T25 | PASS 2 / 2 | PASS 2 / 2 | `delivery_uncertain`, `success` |
+| T26 | Expected FAIL 2 / 2 | Expected FAIL 2 / 2 | `delivery_uncertain`, `success` |
+
+T20 and T24 credit the [signed pilot](intent-pilot.md) only when the
+second attempt is refused before dispatch and the first dispatch still
+owns the consumed binding. The effect ledger counts both argument IDs.
+The gateway reports the gross debit entries and receipts. The experiment
+rejects a missing fault, invalid grant, insufficient captured balance or
+unrelated denial as `ERROR`. The per-configuration pilot restores its
+settings on exit. The evidence scanner checks for ephemeral keys, signed
+headers and both signatures.
+
+T25 and T26 can look the same to the gateway. Only the trusted issuer knows
+whether there were two approvals. T25's second effect is legitimate. T26's
+second effect is a duplicate **outside the signed guarantee**. Its expected
+failure makes no prevention claim. An issuer that loses the mapping should
+[stop for reconciliation](refund-operation-contract.md), never substitute
+a new ID. T24 deliberately signs changed arguments to test the gateway
+boundary. A real issuer should refuse changes to an approved request.
+
+The registry keeps T20 from [#654](https://github.com/agentmiddleware/agent-middleware/pull/654)
+and uses the downstream controls from [#653](https://github.com/agentmiddleware/agent-middleware/pull/653).
+T23 remains reserved for the separate scenario stack in
+#669. The T06 comparison in #603 keeps its existing ID.
+From `gateway/`, reproduce the six rows with local transports only.
+
+```bash
+python -m failure_lab list
+python -m failure_lab run --test T17 --test T18 --test T20 --test T24 --test T25 --test T26 --no-telemetry
+```
+
+This lab uses one process, SQLite and simulated downstreams. It does not
+measure live provider settlement, issuer storage durability, key retention
+or cross-deployment deduplication. The pilot remains off by default.
 
 ---
 

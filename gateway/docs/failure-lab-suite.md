@@ -87,7 +87,7 @@ mark the direct arms inapplicable and make no direct comparison.
 | | Configuration | What it is |
 |---|---|---|
 | A | `A_direct_naive` | The agent calls the tool directly. The tool executes every request. What an integration looks like before anyone thought about retries. |
-| B | `B_direct_native_idempotency` | The agent calls the tool directly, and the tool honours the business `operation_id` as a durable idempotency key. This is the best-case native baseline. |
+| B | `B_direct_native_idempotency` | The agent calls the tool directly, and the tool honours the business `operation_id` as a durable idempotency key. This is the best-case native baseline. T19 uses the request-key scope described below. |
 | C | `C_gateway_with_native_idempotency` | The native tool behind the gateway. T19 and T24 to T26 use the request-key scope described below. Measures what the gateway adds *on top of* native controls. |
 | D | `D_gateway_naive_downstream` | The naive tool behind the gateway. Isolates the gateway's own guarantee from the downstream's. |
 
@@ -512,9 +512,10 @@ and a refund can return at most the unrefunded part of the charge
 T19 keeps T06's restart exactly (a new key, the same permit, the same
 arguments) and reshapes the downstream. Where the tool dedupes (B and C), the
 native key is the forwarded request key. In all four configurations the
-payment is captured for 10000 and the refund is a partial 5000, so the
-balance invariant allows the duplicate, as a processor would. The report
-labels B and C as provider-shaped, so they are not read as the best case.
+payment is captured for 10,000 minor units and the refund is a partial
+5,000, so the balance invariant allows the duplicate, as a processor would.
+The report labels B and C as provider-shaped, so they are not read as the
+best case.
 
 | | A (direct, naive) | B (direct, provider-shaped) | C (gateway, provider-shaped) | D (gateway, naive) |
 |---|---|---|---|---|

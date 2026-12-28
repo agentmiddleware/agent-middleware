@@ -1646,3 +1646,157 @@ async def test_dispatch_completion_falls_back_to_legacy_byte_limit(
     # bounded by the legacy limit.
     assert [entry["state"] for entry in completed] == ["response_rejected"]
     assert completed[0]["max_result_bytes"] == 64
+
+
+def test_build_rejects_peer_token_in_public_fields() -> None:
+    # N1 (round 2): per-configuration validation rejects only an
+    # upstream's OWN token in its own public fields. A peer token inside
+    # a public field - here the legacy token inside a named entry's
+    # public_tool_id, which multi-tool mode would publish as a prefix -
+    # must reject the later configuration.
+    settings = _finance_settings(
+        MCP_UPSTREAMS=[_e2b_spec(public_tool_id="e2b.secret-finance-token")]
+    )
+    configurations, failures = build_upstream_configurations(settings)
+    assert [configuration.name for configuration in configurations] == [""]
+    assert len(failures) == 1
+    assert failures[0].name == "e2b"
+    assert "bearer token" in failures[0].detail
+    assert "secret-finance-token" not in failures[0].detail
+    assert "secret-e2b-token" not in failures[0].detail
+
+    # The other direction: the named entry's token inside the legacy
+    # slot's public fields rejects the named entry, not the legacy slot.
+    settings = _finance_settings(MCP_UPSTREAMS=[_e2b_spec(bearer_token="finance")])
+    configurations, failures = build_upstream_configurations(settings)
+    assert [configuration.name for configuration in configurations] == [""]
+    assert len(failures) == 1
+    assert failures[0].name == "e2b"
+
+
+def test_configured_upstreams_scrubs_longest_token_first() -> None:
+    # N3 (round 2): one configured token is a substring of another.
+    # Scrubbing in configuration order would replace the shorter legacy
+    # token first and leave the longer token's suffix ("-plus") in the
+    # descriptor; longest-first replacement removes it whole.
+    settings = _finance_settings(
+        MCP_UPSTREAM_BEARER_TOKEN="secret-e2b-token",
+        MCP_UPSTREAMS=[
+            _e2b_spec(
+                name="e2b-secret-e2b-token-plus",
+                bearer_token="secret-e2b-token-plus",
+            )
+        ],
+    )
+    descriptors = configured_upstreams(settings)
+    assert descriptors[1].name == "e2b-***"
+    assert "-plus" not in descriptors[1].name
+    assert "secret" not in descriptors[1].name
+
+
+def test_configured_upstreams_degrades_duplicate_entries() -> None:
+    # N4 (round 2): an exact duplicate entry is rejected at registration
+    # for reusing the winner's name, so its descriptor must not keep the
+    # winner's identity either - health ownership matching could not
+    # tell them apart and the duplicate would borrow the winner's
+    # registrations. It degrades to the generic descriptor instead.
+    settings = _finance_settings(MCP_UPSTREAMS=[_e2b_spec(), _e2b_spec()])
+    descriptors = configured_upstreams(settings)
+    assert descriptors[1].name == "e2b"
+    assert descriptors[1].public_tool_id == "e2b"
+    assert descriptors[2].name == "invalid"
+    assert descriptors[2].public_tool_id == ""
+    assert descriptors[2].raw_name == ""
+    assert descriptors[2].raw_public_tool_id == ""
+
+    # A duplicate name with a different public tool ID degrades too:
+    # registration rejects on the name alone.
+    settings = _finance_settings(
+        MCP_UPSTREAMS=[
+            _e2b_spec(),
+            _e2b_spec(url="http://localhost:9200/mcp", public_tool_id="e2b2"),
+        ]
+    )
+    descriptors = configured_upstreams(settings)
+    assert descriptors[2].name == "invalid"
+    assert descriptors[2].public_tool_id == ""
+
+
+@pytest.mark.anyio
+async def test_health_matches_raw_identity_for_token_bearing_tool_id(
+    clean_database,
+) -> None:
+    # N2 (round 2): a registered upstream whose raw public_tool_id
+    # contains another configured token is displayed scrubbed on the
+    # health endpoint, but health matching must use the raw identity -
+    # otherwise the entry reports down while registered and healthy.
+    from app.core.config import get_settings
+
+    settings = get_settings()
+    saved = {
+        field: getattr(settings, field)
+        for field in (
+            "MCP_UPSTREAM_ENABLED",
+            "MCP_UPSTREAM_MULTI_TOOL_ENABLED",
+            "MCP_UPSTREAM_PUBLIC_TOOL_ID",
+            "MCP_UPSTREAMS",
+        )
+    }
+    registry = get_service_registry()
+    registry.unregister_execution_backend("upstream_mcp")
+
+    def _register_tool(service_id: str, name: str, public_tool_id: str) -> None:
+        from app.schemas.billing import ServiceCategory
+
+        configuration = UpstreamMcpConfiguration(
+            url="http://localhost:9000/mcp",
+            origin="http://localhost:9000",
+            tool_name="balance",
+            public_tool_id=public_tool_id,
+            bearer_token=SecretStr("health-test-token"),
+            credits_per_call=Decimal("1"),
+            connect_timeout_seconds=5.0,
+            call_timeout_seconds=30.0,
+            max_response_bytes=1024,
+            environment="local",
+            multi_tool_enabled=False,
+            name=name,
+        )
+        registry.register_upstream(
+            service_id=service_id,
+            name="balance",
+            description="Gateway-owned upstream tool",
+            category=ServiceCategory.PLATFORM_FEE,
+            executor=UpstreamMcpAdapter(configuration),
+            input_schema={"type": "object"},
+            output_schema=None,
+            credits_per_unit=1.0,
+            upstream_tool_name="balance",
+            upstream_origin="http://localhost:9000",
+        )
+
+    try:
+        settings.MCP_UPSTREAM_ENABLED = True
+        settings.MCP_UPSTREAM_MULTI_TOOL_ENABLED = False
+        settings.MCP_UPSTREAM_PUBLIC_TOOL_ID = "finance"
+        settings.MCP_UPSTREAMS = [
+            _e2b_spec(
+                public_tool_id="e2b.secret-e2b-token",
+                multi_tool_enabled=False,
+                tool_name="balance",
+            )
+        ]
+        _register_tool("finance", "", "finance")
+        _register_tool("e2b.secret-e2b-token", "e2b", "e2b.secret-e2b-token")
+
+        result = await _check_upstream_mcp()
+        entries = {entry["name"]: entry for entry in result["upstreams"]}
+        # The token-bearing upstream is up, matched on its raw identity,
+        # while the rendered entry stays scrubbed.
+        assert entries["e2b"]["status"] == "up"
+        assert entries["e2b"]["public_tool_id"] == "e2b.***"
+        assert "secret-e2b-token" not in entries["e2b"]["public_tool_id"]
+    finally:
+        registry.unregister_execution_backend("upstream_mcp")
+        for field, value in saved.items():
+            setattr(settings, field, value)

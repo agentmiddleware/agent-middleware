@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agentmiddleware.dev/schemas/linear.issue.update.json",
+  "title": "linear.issue.update",
+  "description": "Phase 1 governed Linear issue update. Excludes stateId (Phase 2) and teamId (team moves not allowed).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id"],
+  "properties": {
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Issue UUID or identifier such as ENG-123."
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "description": {
+      "type": "string",
+      "maxLength": 50000
+    },
+    "assigneeId": {
+      "type": ["string", "null"]
+    },
+    "priority": {
+      "type": "integer",
+      "enum": [0, 1, 2, 3, 4]
+    },
+    "labelIds": {
+      "type": "array",
+      "items": { "type": "string" },
+      "maxItems": 50,
+      "uniqueItems": true
+    },
+    "projectId": {
+      "type": ["string", "null"]
+    },
+    "dueDate": {
+      "type": ["string", "null"],
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+    }
+  },
+  "anyOf": [
+    { "required": ["title"] },
+    { "required": ["description"] },
+    { "required": ["assigneeId"] },
+    { "required": ["priority"] },
+    { "required": ["labelIds"] },
+    { "required": ["projectId"] },
+    { "required": ["dueDate"] }
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agentmiddleware.dev/schemas/linear.comment.create.json",
+  "title": "linear.comment.create",
+  "description": "Phase 2 governed Linear comment create. Caller must not supply id; the adapter derives a UUID v4 from the AMW idempotency key.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["issueId", "body"],
+  "properties": {
+    "issueId": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Issue UUID or identifier such as ENG-123."
+    },
+    "body": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 50000,
+      "description": "Markdown."
+    },
+    "parentId": {
+      "type": "string",
+      "description": "Root comment UUID for a threaded reply."
+    }
+  }
+}

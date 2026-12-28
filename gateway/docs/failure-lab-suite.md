@@ -538,6 +538,76 @@ matched. T19 does not exercise a retry after the provider has dropped the key,
 a duplicated full refund (which the balance invariant would refuse), Stripe's
 API v2 (which keeps keys for 30 days), or other providers.
 
+### T21 and the unkeyed re-issue
+
+MCP revision 2026-07-28 says that "A broken response stream loses the
+in-flight request; clients **MUST** re-issue it as a new request with a new
+request ID" ([changelog](https://modelcontextprotocol.io/specification/2026-07-28/changelog)).
+A client that sends no idempotency key gives the gateway nothing to match that
+re-issue on except the call itself. For that case the gateway derives one: on
+the standard endpoint, an unkeyed call to a mutating tool gets a deterministic
+`mcp-retry-` key from the caller's wallet and API key, the verified enterprise
+principal when there is one, the tool and the canonical arguments. "The
+JSON-RPC id is not part of it, because retries carry fresh ids"
+([failure semantics](failure-semantics.md)). An identical call inside the
+effective window, 120 seconds by default, joins the first
+([request keys](concepts/request-keys.md)).
+
+T21 measures that path, in the gateway configurations only. The reference MCP
+SDK client opens one session to `POST /mcp` and sends the refund with no key.
+The downstream executes it and holds the answer for 1.2 seconds, inside the
+gateway's 2 second call timeout. The client stops waiting after 0.25 seconds
+through the SDK's read timeout, which abandons the wait without cancelling the
+request. Once the effect ledger shows the tool ran and the fault layer shows
+its answer still held, the client sends the same call again in the same
+session, so the SDK gives it a new JSON-RPC id. A control with different
+arguments follows, after the counters are taken.
+
+| | C (gateway, native) | D (gateway, naive) |
+|---|---|---|
+| T21 | PASS: 1 execution, 1 debit, the original receipt to both ids | PASS: 1 execution, 1 debit, the original receipt to both ids |
+
+Both ids resolve to one derived key and one auto permit. The gateway
+dispatches once, and the re-issue gets the original success receipt, as does
+the abandoned request's own late answer. The control executes once under its
+own derived key, so the join is scoped to the call, not to every unkeyed call.
+A run where a key, permit or intent went out on the wire, the original was
+answered with a result before the client gave up, the original was not in
+flight with its answer held, or the hold was cut short reads ERROR, and so does
+a refusal of the original that comes from the lab's posture rather than the
+derived key, so a broken harness cannot pass. A refusal of the original by the
+derived-key path (no key derived, its retry slot busy, or its key in
+conflict), or an internal error, reads FAIL. The direct configurations are not
+run:
+a direct integration has no JSON-RPC id here and the lab's direct client always
+sends a key, so T03's direct arms are the baseline for a lost response that is
+retried.
+
+Read T21 for what it measures:
+
+- The lost response is the client giving up, not a broken connection. The
+  session stays open until the abandoned request is answered, because leaving
+  it, or cancelling the task that owns the request, cancels the gateway in the
+  middle of the dispatch under the in-process transport, which would measure
+  the harness. MCP 2025-11-25 says "Disconnection **SHOULD NOT** be
+  interpreted as the client cancelling its request"
+  ([transports](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)).
+  Under 2026-07-28, closing the response stream is a cancellation the server
+  should stop work on
+  ([Streamable HTTP](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http)).
+  This gateway negotiates at most 2025-11-25 through the SDK it pins (below
+  version 2), and the cancellation path is not measured.
+- The scenario scripts the re-issue: that SDK never re-issues on its own.
+- The original settles as a success. A re-issue after the gateway recorded
+  `delivery_uncertain` is a separate case, in which the gateway's own answer
+  tells the model not to resend, and a re-issue after the window runs and
+  bills again by design. Neither is exercised here.
+- The derived key also merges two deliberately identical unkeyed calls inside
+  the window, so a client that means to repeat a call must send its own key.
+- That the re-issue waited for the original, rather than replaying a record
+  the original had just completed, is inferred from the time between them
+  (about one second in a measured run), not measured.
+
 ### Signed refunds after a lost reply
 
 The question is whether a changed tool argument can bypass a consumed
@@ -611,76 +681,6 @@ python -m failure_lab run --test T17 --test T18 --test T20 --test T24 --test T25
 This lab uses one process, SQLite and simulated downstreams. It does not
 measure live provider settlement, issuer storage durability, key retention
 or cross-deployment deduplication. The pilot remains off by default.
-
-### T21 and the unkeyed re-issue
-
-MCP revision 2026-07-28 says that "A broken response stream loses the
-in-flight request; clients **MUST** re-issue it as a new request with a new
-request ID" ([changelog](https://modelcontextprotocol.io/specification/2026-07-28/changelog)).
-A client that sends no idempotency key gives the gateway nothing to match that
-re-issue on except the call itself. For that case the gateway derives one: on
-the standard endpoint, an unkeyed call to a mutating tool gets a deterministic
-`mcp-retry-` key from the caller's wallet and API key, the verified enterprise
-principal when there is one, the tool and the canonical arguments. "The
-JSON-RPC id is not part of it, because retries carry fresh ids"
-([failure semantics](failure-semantics.md)). An identical call inside the
-effective window, 120 seconds by default, joins the first
-([request keys](concepts/request-keys.md)).
-
-T21 measures that path, in the gateway configurations only. The reference MCP
-SDK client opens one session to `POST /mcp` and sends the refund with no key.
-The downstream executes it and holds the answer for 1.2 seconds, inside the
-gateway's 2 second call timeout. The client stops waiting after 0.25 seconds
-through the SDK's read timeout, which abandons the wait without cancelling the
-request. Once the effect ledger shows the tool ran and the fault layer shows
-its answer still held, the client sends the same call again in the same
-session, so the SDK gives it a new JSON-RPC id. A control with different
-arguments follows, after the counters are taken.
-
-| | C (gateway, native) | D (gateway, naive) |
-|---|---|---|
-| T21 | PASS: 1 execution, 1 debit, the original receipt to both ids | PASS: 1 execution, 1 debit, the original receipt to both ids |
-
-Both ids resolve to one derived key and one auto permit. The gateway
-dispatches once, and the re-issue gets the original success receipt, as does
-the abandoned request's own late answer. The control executes once under its
-own derived key, so the join is scoped to the call, not to every unkeyed call.
-A run where a key, permit or intent went out on the wire, the original was
-answered with a result before the client gave up, the original was not in
-flight with its answer held, or the hold was cut short reads ERROR, and so does
-a refusal of the original that comes from the lab's posture rather than the
-derived key, so a broken harness cannot pass. A refusal of the original by the
-derived-key path (no key derived, its retry slot busy, or its key in
-conflict), or an internal error, reads FAIL. The direct configurations are not
-run:
-a direct integration has no JSON-RPC id here and the lab's direct client always
-sends a key, so T03's direct arms are the baseline for a lost response that is
-retried.
-
-Read T21 for what it measures:
-
-- The lost response is the client giving up, not a broken connection. The
-  session stays open until the abandoned request is answered, because leaving
-  it, or cancelling the task that owns the request, cancels the gateway in the
-  middle of the dispatch under the in-process transport, which would measure
-  the harness. MCP 2025-11-25 says "Disconnection **SHOULD NOT** be
-  interpreted as the client cancelling its request"
-  ([transports](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)).
-  Under 2026-07-28, closing the response stream is a cancellation the server
-  should stop work on
-  ([Streamable HTTP](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http)).
-  This gateway negotiates at most 2025-11-25 through the SDK it pins (below
-  version 2), and the cancellation path is not measured.
-- The scenario scripts the re-issue: that SDK never re-issues on its own.
-- The original settles as a success. A re-issue after the gateway recorded
-  `delivery_uncertain` is a separate case, in which the gateway's own answer
-  tells the model not to resend, and a re-issue after the window runs and
-  bills again by design. Neither is exercised here.
-- The derived key also merges two deliberately identical unkeyed calls inside
-  the window, so a client that means to repeat a call must send its own key.
-- That the re-issue waited for the original, rather than replaying a record
-  the original had just completed, is inferred from the time between them
-  (about one second in a measured run), not measured.
 
 ---
 

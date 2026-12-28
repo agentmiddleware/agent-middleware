@@ -4,6 +4,12 @@ This repository starts with a fresh history. Releases are listed here once tagge
 
 ## [Unreleased]
 
+- Gateway: `/health/dependencies` no longer reports the upstream MCP origin, the
+  upstream's own tool name, or call and dispatch counters. The upstream entry
+  keeps its status, public tool ID, mode, tool count, demo state, error and
+  latency. Dispatch backlog is available to bootstrap administrators at
+  `/v1/pilot/status` when a governance pilot feature is enabled, and in periodic
+  `mcp_dispatch_operator_alert` cleanup warnings.
 - Gateway: a gateway running on SQLite no longer hangs at shutdown when
   uvicorn's `--timeout-graceful-shutdown` cancels a request that is waiting
   for a database lock. It exits once SQLite stops waiting, within the 30 second
@@ -22,6 +28,12 @@ This repository starts with a fresh history. Releases are listed here once tagge
   `intent_id_unsupported_for_backend`. Omitting `intent_id` leaves today's
   per-key behavior unchanged. Distinct from the signed intent pilot
   (`intent_ref` / `intent_bindings`). Migration `064_caller_intent_id`.
+- Docs: site pages for permits and receipts describe reference gateway
+  auto-mint on `POST /mcp`. An unkeyed retry verifies an enterprise bearer
+  before a permit is minted, and a failed check is `idempotency_key_required`.
+  A demo wallet mismatch on `/mcp/messages` and
+  `/mcp/tools/{service_id}/invoke` writes no `mcp.invoke` audit. The normative
+  permit draft is unchanged because no RFC decision is linked.
 - Audit: `wallet_access_denied` events are appended to the authenticated
   caller's audit chain, or to the gateway stream when the caller has no
   wallet. The wallet named in the request is stored only as

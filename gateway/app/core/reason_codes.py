@@ -28,6 +28,7 @@ PERMIT_ISSUANCE_REASON_CODES: frozenset[str] = frozenset(
         "max_credits_not_storable",
         "permit_budget_exceeds_wallet_balance",
         "permit_expired_at_creation",
+        "permit_expires_at_not_in_future",
         "repeat_window_issuance_disabled",
         "subject_wallet_access_denied",
         "subject_wallet_not_found",

@@ -18,7 +18,7 @@ The Auth column repeats what the OpenAPI document declares. `not declared` means
 - Auth scheme `APIKeyHeader`: `X-API-Key` header
 - Auth scheme `HTTPBearer`: HTTP bearer
 
-## Routes (85 operations in 19 areas)
+## Routes (86 operations in 19 areas)
 
 ### Control Plane Audit (3)
 
@@ -49,7 +49,7 @@ The Auth column repeats what the OpenAPI document declares. `not declared` means
 | POST | `/v1/billing/charge` | Charge a wallet for API usage | APIKeyHeader or HTTPBearer | 200 | 401, 402, 403, 422 |
 | GET | `/v1/billing/pricing` | Get pricing table | APIKeyHeader | 200 | 401, 402 |
 
-### Trust Permits (11)
+### Trust Permits (12)
 
 | Method | Path | What the caller gets | Auth | Success | Documented errors |
 | --- | --- | --- | --- | --- | --- |
@@ -58,6 +58,7 @@ The Auth column repeats what the OpenAPI document declares. `not declared` means
 | GET | `/v1/permits/{permit_id}` | Get Permit | APIKeyHeader or HTTPBearer | 200 | 422 |
 | GET | `/v1/permits/{permit_id}/receipts` | List Permit Receipts | APIKeyHeader or HTTPBearer | 200 | 422 |
 | POST | `/v1/permits/{permit_id}/revoke` | Revoke Permit | APIKeyHeader or HTTPBearer | 200 | 422 |
+| POST | `/v1/permits/{permit_id}/renew` | Renew Permit | APIKeyHeader or HTTPBearer | 200 | 422 |
 | POST | `/v1/permits/verify` | Verify Permit | APIKeyHeader or HTTPBearer | 200 | 422 |
 | POST | `/v1/permit-requests` | Create Permit Request | APIKeyHeader or HTTPBearer | 202 | 422 |
 | GET | `/v1/permit-requests/{request_id}` | Get Permit Request | APIKeyHeader or HTTPBearer | 200 | 422 |

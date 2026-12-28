@@ -182,6 +182,65 @@ async def enforce_permit_bounds(request: Any, auth: Any | None) -> None:
     )
 
 
+async def enforce_permit_renewal_bounds(
+    *,
+    issuer_wallet_id: str,
+    subject_wallet_id: str,
+    allowed_tools: list[str],
+    max_credits: Decimal,
+    expires_at: datetime,
+    auth: Any | None,
+) -> None:
+    """Apply demo TTL / key-lifetime caps to a same-ID permit renewal.
+
+    Renewal cannot widen tools or budget, so the allow-list and credit caps
+    re-check the already-issued terms against the new expiry only. Non-demo
+    wallets return immediately.
+    """
+    from app.core.config import get_settings
+    from app.core.time import utc_now
+    from app.db.database import get_session_factory
+    from app.db.models import WalletModel
+    from app.services.api_key_service import get_api_key_service
+
+    wallet_id = col(WalletModel.wallet_id)
+    async with get_session_factory()() as session:
+        rows = await session.execute(
+            select(wallet_id, col(WalletModel.tenant)).where(
+                wallet_id.in_((issuer_wallet_id, subject_wallet_id))
+            )
+        )
+        tenants = dict(rows.all())
+    issuer_tenant = tenants.get(issuer_wallet_id)
+    subject_tenant = tenants.get(subject_wallet_id)
+    caller_tenant = getattr(auth, "tenant", None) if auth is not None else None
+    if DEMO_TENANT_LABEL not in (issuer_tenant, subject_tenant, caller_tenant):
+        return
+    caller_key_expires_at = None
+    key_id = getattr(auth, "key_id", None) if auth is not None else None
+    if key_id:
+        key_row = await get_api_key_service().get_key_record(key_id)
+        caller_key_expires_at = key_row.expires_at if key_row else None
+    settings = get_settings()
+    check_demo_permit_bounds(
+        issuer_tenant=issuer_tenant,
+        subject_tenant=subject_tenant,
+        caller_tenant=caller_tenant,
+        allowed_tools=list(allowed_tools or []),
+        max_credits=max_credits,
+        expires_at=expires_at,
+        caller_key_expires_at=caller_key_expires_at,
+        demo_allowed_tools=settings.demo_allowed_tools_list,
+        max_permit_credits=settings.DEMO_MAX_PERMIT_CREDITS,
+        max_permit_ttl=(
+            timedelta(minutes=settings.DEMO_MAX_PERMIT_TTL_MINUTES)
+            if settings.DEMO_MAX_PERMIT_TTL_MINUTES is not None
+            else None
+        ),
+        now=utc_now(),
+    )
+
+
 _DEMO_DENIED_PREFIXES = (
     "/v1/api-keys",
     "/v1/auth",

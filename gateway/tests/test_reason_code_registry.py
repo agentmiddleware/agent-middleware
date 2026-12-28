@@ -107,6 +107,7 @@ PINNED = frozenset(
         "permit_denied",
         "permit_expired",
         "permit_expired_at_creation",
+        "permit_expires_at_not_in_future",
         "permit_forbidden_field",
         "permit_key_mismatch",
         "permit_max_calls_exceeded",

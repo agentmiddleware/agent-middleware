@@ -18,6 +18,7 @@ from app.schemas.trust import (
     ActionPermitCreateRequest,
     PermitCreateRequest,
     PermitListResponse,
+    PermitRenewRequest,
     PermitResponse,
     PermitVerifyRequest,
     PermitVerifyResponse,
@@ -38,6 +39,7 @@ from app.trust import (
     PermitAccessDeniedError,
     PermitCreationRejectedError,
     PermitError,
+    PermitRenewalRejectedError,
     SigningKeyError,
     SigningKeyUnavailableError,
     get_agent_money,
@@ -347,6 +349,61 @@ async def revoke_permit(
     if via_ancestry:
         logger.warning(
             "permit %s revoked by ancestor wallet %s (key %s) for descendant "
+            "issuer wallet %s",
+            permit_id,
+            auth.wallet_id,
+            auth.key_id,
+            existing.issuer_wallet_id,
+        )
+    return permit
+
+
+@router.post("/{permit_id}/renew", response_model=PermitResponse)
+async def renew_permit(
+    permit_id: str,
+    request: PermitRenewRequest,
+    auth: AuthContext = Depends(get_auth_context),
+    money: AgentMoney = Depends(get_agent_money),
+) -> PermitResponse:
+    """Extend a permit under the same ID and re-sign its updated expiry.
+
+    Authorization matches revoke: the issuer wallet or a strict ancestor.
+    Revoked permits cannot be renewed. Immutable terms and spent credits are
+    preserved. Signing-key unreadiness answers a typed 503 with the row
+    unchanged so the caller may retry.
+    """
+    service = get_permit_service()
+    existing = await service.get_permit(permit_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="permit_not_found")
+    via_ancestry = await require_governing_wallet_access(
+        auth, existing.issuer_wallet_id, money
+    )
+    await _require_signing_key_ready()
+    try:
+        permit = await service.renew_permit(
+            permit_id,
+            expires_at=request.expires_at,
+            caller=CallerIdentity.from_auth(auth),
+            allow_ancestor=via_ancestry,
+            auth=auth,
+        )
+    except PermitAccessDeniedError as exc:
+        raise HTTPException(status_code=403, detail=exc.reason)
+    except PermitRenewalRejectedError as exc:
+        raise HTTPException(status_code=400, detail=exc.reason)
+    except SigningKeyError as exc:
+        # Signing runs before the durable write, so the row is unchanged.
+        logger.warning("permit_renew_signing_key_unavailable reason=%s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"error": SigningKeyUnavailableError.reason},
+        ) from exc
+    except PermitError as exc:
+        raise HTTPException(status_code=404, detail=exc.reason)
+    if via_ancestry:
+        logger.warning(
+            "permit %s renewed by ancestor wallet %s (key %s) for descendant "
             "issuer wallet %s",
             permit_id,
             auth.wallet_id,

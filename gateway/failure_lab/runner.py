@@ -78,7 +78,6 @@ from failure_lab.claims import (
 )
 from failure_lab.configurations import (
     ALL_CONFIGURATIONS,
-    CONFIGURATION_LABELS,
     Configuration,
     READBACK_KEY,
 )
@@ -316,7 +315,7 @@ def error_result(
     configurations = [
         ConfigurationResult(
             configuration=configuration.value,
-            label=CONFIGURATION_LABELS[configuration],
+            label=scenario.label_for(configuration),
             verdict=(
                 Verdict.NOT_RUN
                 if configuration in scenario.configurations
@@ -878,6 +877,7 @@ async def _execute(
             admin_api_key,
             environment.downstream_bearer_token,
             environment.control_token,
+            *environment.scenario_secrets,
         ],
         scenarios=scenarios,
         event_log=log,
@@ -960,6 +960,7 @@ async def _execute(
             admin_api_key,
             environment.downstream_bearer_token,
             environment.control_token,
+            *environment.scenario_secrets,
             *environment_secret_values(),
         ],
     )
@@ -1111,11 +1112,11 @@ def summary_lines(run: LabRun) -> list[str]:
     else:
         lines.append(f"{'TEST':<6}{'VERDICT':<16}{'CONCLUSION':<34}TITLE")
         for row in rows:
-            flag = (
-                ""
-                if row["matches_expectation"]
-                else "  <- differs from documented expectation"
-            )
+            flag = ""
+            if not row["matches_expectation"]:
+                flag = "  <- differs from documented expectation"
+            elif row["verdict"] == "FAIL":
+                flag = " (expected failure)"
             lines.append(
                 f"{row['test_id']:<6}{row['verdict']:<16}{row['conclusion_kind']:<34}"
                 f"{row['title']}{flag}"

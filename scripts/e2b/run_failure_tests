@@ -665,6 +665,35 @@ def _command_result(
     return status, matches, verdict, None
 
 
+def _terminate_local_process_tree(process: subprocess.Popen[str]) -> None:
+    """Stop the local command tree and reap without hanging on open pipes.
+
+    POSIX dry-run starts each command in its own session. Timeout and cancel
+    must SIGKILL that whole group: killing only the uv wrapper leaves the
+    failure_lab interpreter (and anything it spawned) alive. Descendants that
+    keep stdout or stderr open would otherwise make an unbounded drain hang
+    past --command-timeout. Close our pipe ends before a bounded wait so
+    communicate reader threads unblock even if a descendant somehow survives.
+    """
+    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+        if os.name == "posix":
+            os.killpg(process.pid, signal.SIGKILL)
+        else:
+            process.kill()
+    # Never drain here. Closing our ends unblocks timed communicate threads.
+    for stream in (process.stdout, process.stderr):
+        if stream is not None:
+            with contextlib.suppress(OSError, ValueError):
+                stream.close()
+    try:
+        process.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            process.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            process.wait(timeout=1)
+
+
 def _local_command(
     command: list[str], *, cwd: Path, timeout: int
 ) -> subprocess.CompletedProcess[str]:
@@ -704,13 +733,8 @@ def _local_command(
             raise InterruptedError("cancelled during local command")
         except BaseException:
             # An exited wrapper can still have children holding both pipes.
-            # Reap the wrapper after signalling the entire private group.
-            with contextlib.suppress(ProcessLookupError):
-                if os.name == "posix":
-                    os.killpg(process.pid, signal.SIGKILL)
-                else:
-                    process.kill()
-            process.wait()
+            # Signal the private group, close pipes, then reap with a bound.
+            _terminate_local_process_tree(process)
             raise
 
 

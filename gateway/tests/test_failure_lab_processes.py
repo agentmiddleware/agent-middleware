@@ -31,12 +31,89 @@ subprocess.run([sys.executable, "-c", {child!r}], check=True)
     return [sys.executable, "-c", parent]
 
 
+def _pipe_holding_tree_command(folder: Path) -> list[str]:
+    """Parent plus descendant that ignore SIGTERM and keep both pipes open.
+
+    Models the #502 hang: timeout kills only the wrapper, the descendant keeps
+    stdout/stderr open, and an unbounded drain blocks past --command-timeout.
+    """
+    child = f"""
+from pathlib import Path
+import os, signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+Path({str(folder / "child.pid")!r}).write_text(str(os.getpid()))
+Path({str(folder / "started")!r}).touch()
+# Keep writing so the parent's communicate readers stay interested in both pipes.
+for _ in range(600):
+    sys.stdout.write("out\\n")
+    sys.stdout.flush()
+    sys.stderr.write("err\\n")
+    sys.stderr.flush()
+    time.sleep(0.05)
+Path({str(folder / "orphan")!r}).touch()
+"""
+    parent = f"""
+from pathlib import Path
+import os, signal, subprocess, sys
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+Path({str(folder / "parent.pid")!r}).write_text(str(os.getpid()))
+subprocess.run([sys.executable, "-c", {child!r}], check=True)
+"""
+    return [sys.executable, "-c", parent]
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 def test_timeout_stops_process_tree(tmp_path):
     runner = runpy.run_path(str(RUNNER))
+    started = time.monotonic()
     with pytest.raises(subprocess.TimeoutExpired):
         runner["_local_command"](_tree_command(tmp_path), cwd=tmp_path, timeout=1)
+    # Cleanup must finish soon after the timeout, not hang on open pipes.
+    assert time.monotonic() - started < 3.5
     assert (tmp_path / "started").is_file()
     time.sleep(1.9)
+    assert not (tmp_path / "orphan").exists()
+
+
+def test_timeout_kills_descendant_holding_stdout_and_stderr(tmp_path, monkeypatch):
+    """Regression for #502: open descendant pipes must not hang past timeout."""
+    runner = runpy.run_path(str(RUNNER))
+    layout = runner["LabLayout"](tmp_path, tmp_path, "monorepo", ())
+    scenario = runner["Scenario"]("T01", "pipe-hold", "fast", RUNNER)
+    command = _pipe_holding_tree_command(tmp_path)
+    monkeypatch.setitem(
+        runner["run_local"].__globals__, "failure_lab_command", lambda *_: command
+    )
+    timeout_s = 1
+    started = time.monotonic()
+    result = runner["run_local"](layout, scenario, command_timeout_s=timeout_s)
+    elapsed = time.monotonic() - started
+
+    assert result.status == "TIMEOUT"
+    assert result.exit_code is None
+    assert "exceeded" in (result.error or "")
+    # Prompt return: timeout plus bounded process-group cleanup, not a pipe drain.
+    assert elapsed < timeout_s + 2.5
+    assert (tmp_path / "started").is_file()
+    parent_pid = int((tmp_path / "parent.pid").read_text())
+    child_pid = int((tmp_path / "child.pid").read_text())
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and (
+        _pid_alive(parent_pid) or _pid_alive(child_pid)
+    ):
+        time.sleep(0.05)
+    assert not _pid_alive(parent_pid), f"parent {parent_pid} still running"
+    assert not _pid_alive(child_pid), f"descendant {child_pid} still running"
+    time.sleep(1.0)
     assert not (tmp_path / "orphan").exists()
 
 

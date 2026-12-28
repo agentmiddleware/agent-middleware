@@ -51,6 +51,18 @@ _HOLD_RESPONSE_DIRECTORY = (
 if _HOLD_RESPONSE_DIRECTORY is not None and not _HOLD_RESPONSE_DIRECTORY.is_absolute():
     raise RuntimeError("MCP_REMOTE_PARTNER_HOLD_RESPONSE_DIR must be an absolute path")
 
+_fixed_delay_raw = os.environ.get("MCP_REMOTE_PARTNER_FIXED_DELAY_MS", "0").strip()
+try:
+    _FIXED_DELAY_MS = int(_fixed_delay_raw)
+except ValueError as exc:
+    raise RuntimeError(
+        "MCP_REMOTE_PARTNER_FIXED_DELAY_MS must be a non-negative integer"
+    ) from exc
+if _FIXED_DELAY_MS < 0:
+    raise RuntimeError(
+        "MCP_REMOTE_PARTNER_FIXED_DELAY_MS must be a non-negative integer"
+    )
+
 
 def _connect() -> sqlite3.Connection:
     connection = sqlite3.connect(_DATABASE_PATH, timeout=10)
@@ -182,6 +194,8 @@ async def partner_write(call_token: str, ctx: Context) -> dict[str, Any]:
         invocation_id=invocation_id,
         idempotency_key=idempotency_key,
     )
+    if _FIXED_DELAY_MS:
+        await asyncio.sleep(_FIXED_DELAY_MS / 1000)
     if _HOLD_RESPONSE_DIRECTORY is not None:
         # Only the exact token selected by the parent test loses its response.
         # Keep the control endpoints live so the committed effect is observable.
@@ -194,6 +208,60 @@ async def partner_write(call_token: str, ctx: Context) -> dict[str, Any]:
         "execution_id": execution_id,
         "partner_pid": os.getpid(),
     }
+
+
+@server.custom_route(
+    "/__load/direct",
+    methods=["POST"],
+    include_in_schema=False,
+)
+async def load_direct(request: Request) -> JSONResponse:
+    """Loopback provider baseline for load comparison (no gateway metadata)."""
+    if not _control_authorized(request):
+        return JSONResponse(
+            {"detail": "mcp_remote_partner_control_denied"},
+            status_code=403,
+        )
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse(
+            {"detail": "mcp_remote_partner_invalid_json"},
+            status_code=400,
+        )
+    if not isinstance(payload, dict):
+        return JSONResponse(
+            {"detail": "mcp_remote_partner_invalid_body"},
+            status_code=400,
+        )
+    call_token = payload.get("call_token")
+    if not isinstance(call_token, str) or not call_token or len(call_token) > 512:
+        return JSONResponse(
+            {"detail": "mcp_remote_partner_call_token_invalid"},
+            status_code=400,
+        )
+    invocation_id = payload.get("invocation_id")
+    idempotency_key = payload.get("idempotency_key")
+    if not isinstance(invocation_id, str) or not invocation_id:
+        invocation_id = f"direct-{call_token}"
+    if not isinstance(idempotency_key, str) or not idempotency_key:
+        idempotency_key = invocation_id
+    execution_id = await asyncio.to_thread(
+        _persist_execution,
+        call_token=call_token,
+        invocation_id=invocation_id,
+        idempotency_key=idempotency_key,
+    )
+    if _FIXED_DELAY_MS:
+        await asyncio.sleep(_FIXED_DELAY_MS / 1000)
+    return JSONResponse(
+        {
+            "call_token": call_token,
+            "execution_id": execution_id,
+            "partner_pid": os.getpid(),
+            "path": "direct",
+        }
+    )
 
 
 @server.custom_route(

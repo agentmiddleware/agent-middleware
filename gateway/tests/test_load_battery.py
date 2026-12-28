@@ -23,6 +23,88 @@ def battery(monkeypatch):
     return load_battery
 
 
+def test_wall_clock_throughput_counts_overlapping_requests_once(battery):
+    """Two requests finished during the same wall-clock second yield 2 req/s."""
+    result = battery.LoadResult(
+        concurrency=2,
+        total_requests=2,
+        success_count=2,
+        error_count=0,
+        denied_count=0,
+        total_credits_charged=Decimal("2"),
+        latencies_ms=[900.0, 950.0],
+        elapsed_seconds=1.0,
+    )
+    assert result.throughput_rps == 2.0
+    assert result.successful_ops_rps == 2.0
+    assert result.passed
+    assert result.measurement_errors() == []
+
+
+@pytest.mark.parametrize(
+    ("elapsed_seconds", "latencies_ms", "total_requests", "expect_substring"),
+    [
+        (0.0, [10.0], 1, "elapsed_seconds"),
+        (-1.0, [10.0], 1, "elapsed_seconds"),
+        (1.0, [], 1, "latencies_ms"),
+        (1.0, [10.0, 20.0], 1, "latencies_ms"),
+        (1.0, [10.0], 0, "total_requests"),
+    ],
+)
+def test_empty_or_invalid_elapsed_samples_fail_validation(
+    battery, elapsed_seconds, latencies_ms, total_requests, expect_substring
+):
+    result = battery.LoadResult(
+        concurrency=1,
+        total_requests=total_requests,
+        success_count=0,
+        error_count=total_requests,
+        denied_count=0,
+        total_credits_charged=Decimal("0"),
+        latencies_ms=list(latencies_ms),
+        elapsed_seconds=elapsed_seconds,
+    )
+    errors = result.measurement_errors()
+    assert errors
+    assert any(expect_substring in error for error in errors)
+    assert not result.passed
+    assert result.throughput_rps == 0.0
+    assert result.successful_ops_rps == 0.0
+
+
+def test_failed_batch_with_valid_elapsed_still_fails_passed(battery):
+    result = battery.LoadResult(
+        concurrency=10,
+        total_requests=10,
+        success_count=8,
+        error_count=2,
+        denied_count=0,
+        total_credits_charged=Decimal("8"),
+        latencies_ms=[50.0] * 10,
+        elapsed_seconds=0.5,
+        error_classes={"http_or_parse": 2},
+    )
+    assert result.measurement_errors() == []
+    assert result.throughput_rps == 20.0
+    assert result.successful_ops_rps == 16.0
+    assert not result.passed
+
+
+def test_zero_duration_sample_cannot_pass(battery):
+    result = battery.LoadResult(
+        concurrency=1,
+        total_requests=5,
+        success_count=5,
+        error_count=0,
+        denied_count=0,
+        total_credits_charged=Decimal("5"),
+        latencies_ms=[1.0] * 5,
+        elapsed_seconds=0.0,
+    )
+    assert not result.passed
+    assert "elapsed_seconds" in result.measurement_errors()[0]
+
+
 def test_caller_database_never_creates_or_stops_a_container(battery, monkeypatch):
     url = "postgresql+asyncpg://synthetic.invalid/disposable"
     monkeypatch.setenv("DATABASE_URL", url)
@@ -103,7 +185,14 @@ async def test_summary_report_and_exit_require_complete_success(
 
     async def run_battery(concurrency, total):
         result = battery.LoadResult(
-            concurrency, total, total, 0, 0, Decimal(total), [100.0] * total
+            concurrency,
+            total,
+            total,
+            0,
+            0,
+            Decimal(total),
+            [100.0] * total,
+            elapsed_seconds=1.0,
         )
         if mode == "all-errors":
             result.success_count, result.error_count = 0, total
@@ -137,4 +226,6 @@ async def test_summary_report_and_exit_require_complete_success(
 
 
 def test_empty_workload_cannot_pass(battery):
-    assert not battery.LoadResult(10, 0, 0, 0, 0, Decimal(0)).passed
+    assert not battery.LoadResult(
+        10, 0, 0, 0, 0, Decimal(0), elapsed_seconds=1.0
+    ).passed

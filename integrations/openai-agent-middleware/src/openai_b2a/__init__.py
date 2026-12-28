@@ -1,6 +1,7 @@
 """OpenAI integration for Agent Middleware API.
 
-The model's own ``tool_call.id`` is the operation identity: it is assigned
+Use run_approved with a trusted approval and durable store for work that
+survives replanning. For transcript-only runs, the model's own ``tool_call.id`` is the operation identity: it is assigned
 once per tool call, lives in the conversation transcript, and therefore
 survives every retry of that call. :class:`GovernedToolRunner` derives the
 trust plane's ``Idempotency-Key`` from it, persists that derivation and the
@@ -10,6 +11,9 @@ of its own.
 
 from .client import B2AClient
 from .runner import (
+    ApprovedOperation,
+    ApprovedOperationStore,
+    ApprovedRecord,
     GovernedToolResult,
     GovernedToolRunner,
     InMemoryOperationKeyStore,
@@ -17,11 +21,15 @@ from .runner import (
     OperationKeyStore,
     OperationRecord,
     PermitRecord,
+    RecoveryRequired,
     ToolCall,
     normalize_tool_call,
 )
 
 __all__ = [
+    "ApprovedOperation",
+    "ApprovedOperationStore",
+    "ApprovedRecord",
     "B2AClient",
     "GovernedToolResult",
     "GovernedToolRunner",
@@ -30,6 +38,7 @@ __all__ = [
     "OperationKeyStore",
     "OperationRecord",
     "PermitRecord",
+    "RecoveryRequired",
     "ToolCall",
     "normalize_tool_call",
 ]

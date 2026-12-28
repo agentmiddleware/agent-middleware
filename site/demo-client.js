@@ -40,9 +40,13 @@ const demoClient = (() => {
   }
 
   function waitMessage(seconds) {
-    const unit = seconds % 3600 === 0 ? "hour" : seconds % 60 === 0 ? "minute" : "second";
-    const count = seconds / (unit === "hour" ? 3600 : unit === "minute" ? 60 : 1);
-    return `Try again in ${count} ${unit}${count === 1 ? "" : "s"}.`;
+    if (seconds < 60) return `Try again in ${seconds} second${seconds === 1 ? "" : "s"}.`;
+    if (seconds === 60) return "Try again in 1 minute.";
+    const reset = new Date(Date.now() + seconds * 1000);
+    const localTime = reset.toLocaleString(undefined, {
+      month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short",
+    });
+    return `Try again around ${localTime}.`;
   }
 
   async function issue() {
@@ -61,7 +65,7 @@ const demoClient = (() => {
       if (code === 429 || code === 503) {
         const seconds = retryDelay(response.headers?.get("Retry-After"));
         const reason = code === 429 ? "Demo key requests are rate limited." :
-          "Demo key issuance is temporarily unavailable.";
+          "Demo key issuance is temporarily unavailable. You can verify the published sample offline.";
         const advice = seconds ? waitMessage(seconds) : "Please try again later.";
         return { code, message: reason + " " + advice, seconds };
       }
@@ -101,5 +105,9 @@ const demoClient = (() => {
       (_, field) => shellQuote(field === "YOUR_DEMO_KEY" ? key : wallet));
   }
 
-  return { issue, showFailure, shellQuote, fillCommands };
+  // The local walkthroughs can't issue hosted keys. Keep the terminal paths
+  // usable and send visitors to the public site for browser-based issuance.
+  const preview = ["127.0.0.1", "localhost"].includes(globalThis.location?.hostname) &&
+    ["8743", "8744"].includes(globalThis.location?.port);
+  return { issue, showFailure, shellQuote, fillCommands, preview };
 })();

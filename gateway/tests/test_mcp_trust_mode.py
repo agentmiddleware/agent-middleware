@@ -223,6 +223,7 @@ async def test_strict_mode_missing_permit_denial_leaves_no_idempotency_record(
     client,
     clean_database,
     strict_trust_mode,
+    monkeypatch,
 ):
     """``permit_required`` on a resolved tool records nothing (D2, pinned).
 
@@ -233,6 +234,12 @@ async def test_strict_mode_missing_permit_denial_leaves_no_idempotency_record(
     docs/authority-required-flow.md (D2) state this; change all three
     together.
     """
+    # Distinguish not acquiring an owner from acquiring and abandoning one.
+    # A request without a permit has no right to release a concurrent owner.
+    from unittest.mock import AsyncMock
+
+    begin = AsyncMock(wraps=mcp_router._begin_governed_mcp_idempotency)
+    monkeypatch.setattr(mcp_router, "_begin_governed_mcp_idempotency", begin)
     provisioned = await provision_agent_wallet(client)
     wallet_id = provisioned["agent_wallet_id"]
     idempotency_key = "strict-missing-permit-replay-idem"
@@ -275,6 +282,7 @@ async def test_strict_mode_missing_permit_denial_leaves_no_idempotency_record(
         assert first.json()["error"]["message"] == "permit_required"
         assert replay.status_code == 200
         assert replay.json()["error"]["message"] == "permit_required"
+        begin.assert_not_awaited()
         assert calls["count"] == 0
         await _assert_no_tool_debits(
             client=client,
@@ -309,6 +317,7 @@ async def test_strict_mode_missing_permit_denial_leaves_no_idempotency_record(
     finally:
         registry.unregister_local(tool_name)
 
+    begin.assert_awaited_once()
     assert granted.status_code == 200
     granted_payload = granted.json()
     assert "error" not in granted_payload, granted_payload

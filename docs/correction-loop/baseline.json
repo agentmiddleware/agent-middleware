@@ -327,11 +327,16 @@
       "sdk/python/src/b2a_sdk/verify_cli.py": 1,
       "sdk/python/tests/test_mcp_tool_schema.py": 5,
       "sdk/python/tests/test_sync_client.py": 1
+    },
+    "AMW006": {
+      "gateway/app/services/demo_tenant.py": 1,
+      "gateway/app/trust/adapters.py": 1
     }
   },
   "totals": {
     "AMW001": 1011,
     "AMW002": 0,
-    "AMW003": 418
+    "AMW003": 418,
+    "AMW006": 2
   }
 }

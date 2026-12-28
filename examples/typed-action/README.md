@@ -3,7 +3,8 @@
 AMW is a Preview. The gateway is Fair Source under FSL-1.1-ALv2.
 This example and the Python SDK are Apache-2.0.
 
-Run from the repository root with Python 3.12 and `uv`:
+Use the SDK in this checkout (0.6.0 or later). The 0.5.0 package lacks
+`ActionPermitRequest`. Run from the repository root with Python 3.12 and `uv`:
 
 ```bash
 bash examples/typed-action/run.sh

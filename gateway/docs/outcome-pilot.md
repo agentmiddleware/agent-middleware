@@ -24,11 +24,20 @@ charge. The pilot is off by default.
 
 The Stripe test observer needs `OUTCOME_STRIPE_TEST_WALLET_ID` and
 `OUTCOME_STRIPE_TEST_KEY`. Use a test-mode key with read access to payment
-intents and refunds on the intended account. The upstream tool must persist
-both `metadata.business_operation_id` and `metadata.amw_invocation_id`. The
-second value is AMW's invocation ID, available in the original receipt as
-`idempotency_record_id`. The observer checks the payment's test mode before
-reading refunds and looks for the exact correlated effect.
+intents and refunds on the intended account. The built-in reader observes
+only the configured wallet. Before issuing permits to another wallet, arrange
+independent evidence from a trusted signer scoped to that wallet, tool and
+contract. Adding a tool to `OUTCOME_TOOLS` alone does not provide a reader.
+
+The upstream Stripe tool must copy `io.agentmiddleware/business_operation_id`
+and `io.agentmiddleware/invocation_id` from AMW dispatch metadata into
+`metadata.business_operation_id` and `metadata.amw_invocation_id` on the
+refund. The latter must match the original receipt's `idempotency_record_id`.
+For a Stripe outcome permit, preflight and invocation reject caller-provided
+`metadata.amw_invocation_id`, including null, with `operation_binding_invalid`.
+Other metadata may pass through subject to permit restrictions. The observer
+checks the payment's test mode before reading refunds and looks for the exact
+correlated effect.
 
 Calendar read-back is restricted to an injected test transport pending
 partner agreement. The draft preserves the marker at
@@ -50,6 +59,22 @@ The draft assertion names, digest inputs, signing conventions, timestamp
 precision, nullable evidence reference and calendar identity are local
 test choices. Confirm the contract and marker round trip with the partner
 before live integration.
+
+## Correlate a refund with the original invocation
+
+Start from the [approved installment](refund-operation-contract.md) and its
+original receipt. Check the wallet and provider account, then match the
+test-mode payment, amount in minor units and currency. The refund's
+`metadata.business_operation_id` must identify that installment and
+`metadata.amw_invocation_id` must equal the receipt's `idempotency_record_id`.
+The request key, permit ID and receipt ID cannot substitute for the invocation
+ID. Only the upstream tool stamps that reserved field.
+
+Another invocation alone cannot confirm this receipt. Multiple successful
+refunds for the operation, including one for this invocation, indicate a
+mismatch. If the receipt is missing, reconcile the original dispatch first.
+Keep an uncertain installment on hold when a provider read is unavailable
+or inconclusive.
 
 ## Submit provider evidence
 
@@ -114,7 +139,14 @@ ends inconclusive polling with `operator_review`. Later trusted evidence can
 still resolve the case. Missing evidence never proves non-delivery.
 
 The worker prioritizes expired cases, then takes the oldest due checks
-across new dispatches and retries. If the gateway cannot authenticate a
+across new dispatches and retries. Each sweep checks at most 100 rows by
+default with up to four concurrent probes. It starts checks for 18 seconds,
+reserving another 12 seconds for the final provider reads. Individual reads
+stop after 12 seconds or when the receipt reaches 24 hours, whichever comes
+first. Database and signing work can add time. Unstarted checks stay due and
+unleased for the next sweep. The worker waits one minute between sweeps.
+
+If the gateway cannot authenticate a
 receipt, binding or prior revision, it flags the attempt for operator
 review without signing a new outcome. Check key history and record integrity
 before investigating the provider effect.
@@ -125,3 +157,52 @@ summaries. Use opaque evidence references and keep secrets, access tokens
 and personal content out of identifiers and references. Provider credentials
 stay with the observer. Disabling the pilot stops the worker and closes
 the outcome endpoints while preserving recorded evidence.
+
+## Choose the receipt API
+
+For new integrations tracking a permit's intended effect, use
+`GET /v1/receipts/{receipt_id}/outcome`. The contract and operation must be
+bound when the permit is issued. Both apparent successes and uncertain
+dispatches can have signed outcome revisions. Each receipt has its own
+sequence starting at one.
+
+Older verifiers can keep reading the separate
+[resolution chain](../../spec/resolution-v0.1.md). A
+`GET /v1/receipts/{receipt_id}/resolution` record applies only to an original
+`delivery_uncertain` receipt. It states `confirmed_success` or
+`confirmed_not_delivered`. Its sequence is the position in that wallet's
+chain, retrieved with `GET /v1/receipts/resolutions/wallet/{wallet_id}`.
+
+Writing an outcome never creates a resolution. Reading a resolution never
+substitutes for checking the pilot evidence. A `resolution_not_found` response
+can accompany a confirmed outcome. Likewise an `outcome_not_found` response
+can accompany a signed resolution. A missing record is no basis to replay an
+action or issue a refund.
+
+When migrating clients, retain the original receipt and each signed record
+under its own version. Verify each format separately and flag conflicting
+statements for review. Keep resolution readers available to historical
+clients. Before retiring either read path, inventory deployed consumers and
+check that they can still verify their historical records offline.
+
+## Read dispatch alerts
+
+Review dispatch backlog and outcome mismatches in `GET /v1/pilot/status`.
+It requires bootstrap-admin authentication and is available when at least
+one governance pilot feature is enabled. It reports overdue dispatches, stale
+active work, outcome totals, confirmed mismatches, and review-required records.
+For supplemental dispatch monitoring, watch `mcp_dispatch_operator_alert` in
+periodic cleanup logs. That warning reports unresolved deliveries and backlog,
+not outcome mismatches. The public `/health/dependencies` response reports
+whether the upstream tool is registered, not call or dispatch counters. A
+trusted confirmation clears delivery uncertainty even while an independent API
+check is pending. A mismatch still needs investigation. Operator review alone
+does not establish delivery.
+
+These counts check the latest revision's identity, evidence digest, trust
+label and key availability. Use the authenticated outcome endpoint for
+signature verification. An unreadable revision cannot clear an alert.
+On PostgreSQL versions before 16, one invalid JSON document can prevent
+the aggregate from identifying any confirmations. In that case the
+affected query reports all uncertain deliveries as unresolved or omits
+confirmations from pilot totals until the data is repaired.

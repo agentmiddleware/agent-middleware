@@ -51,3 +51,9 @@ docker-compose.prod.yml
 railway.json
 railway.toml
 .railway/
+.vercel
+.env*
+!/gateway/.env.example
+
+# Muse Code untrusted capture buffer
+.muse-state/

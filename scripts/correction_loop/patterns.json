@@ -73,6 +73,17 @@
       ]
     },
     {
+      "id": "module-imports-router",
+      "name": "Gateway module outside the routers imports from a router",
+      "status": "check",
+      "enforced_by": "AMW006",
+      "match": [
+        "\\b(?:service|core|trust|db|schema|middleware)s?(?: module| package| layer)? (?:should not |must not |cannot |now )?imports? (?:from )?(?:a |the )?(?:\\w+ )?router",
+        "imports? (?:a |the )?(?:private )?(?:helper|function)s? from (?:a |the )?(?:\\w+ )?router",
+        "import of (?:a |the )?router (?:module|helper|package)"
+      ]
+    },
+    {
       "id": "branch-not-current",
       "name": "Branch conflicts with main or is behind it",
       "status": "existing-check",

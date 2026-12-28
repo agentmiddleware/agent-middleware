@@ -1,0 +1,24 @@
+{
+  "tool": "sandbox.payout.send",
+  "request_key": "sandbox-invoice-4417",
+  "invoice": "INV-4417",
+  "amount_usd": "25.00",
+  "changed_amount_usd": "50.00",
+  "created_at": "2026-12-14T06:22:37.285408+00:00",
+  "credits_charged": "1",
+  "original": {
+    "receipt_id": "rcpt-f9b522e6eaa44f76",
+    "dispatches": 1,
+    "debits": 1
+  },
+  "retry": {
+    "receipt_id": "rcpt-f9b522e6eaa44f76",
+    "dispatches": 1,
+    "debits": 1
+  },
+  "conflict": {
+    "error": "idempotency_key_reused",
+    "dispatches": 1,
+    "debits": 1
+  }
+}

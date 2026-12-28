@@ -69,7 +69,10 @@ result = await tool.ainvoke(
 
 ## Idempotency and Replay Protection
 
-Both `idempotency_key` and `permit_idempotency_key` are **required** and must be supplied by the caller. Do not auto-generate keys.
+Supply both `idempotency_key` and `permit_idempotency_key`. Preserve each
+key exactly for retries. The wrapper refuses blank keys, leading or trailing
+whitespace, control characters and keys longer than 128 characters before
+requesting a permit.
 
 An identical replay with the same invocation key returns the original receipt
 without recharging. `idempotency_key` identifies one governed invocation, and
@@ -123,8 +126,10 @@ tools = get_mcp_tools(
 )
 ```
 
-`JsonFilePermitStore` suits one agent process. Processes that share permit keys
-should implement `PermitStore` (`get` and `put`) on their own database.
+The JSON store serializes writers on a local filesystem with an adjacent
+`.lock` file. Keep that file in place while workers are running. A conflicting
+first write for the same key fails before dispatch. Reload the saved request
+on retry. Use a transactional database for workers on multiple hosts.
 
 ## Permit Configuration
 

@@ -48,7 +48,7 @@ def test_guardrails_deny_before_dispatch_or_money(judge, attack):
         succeeded = 0
         for index in range(20):
             before = judge.snapshot()
-            response = judge.call(key=f"budget-{index}")
+            response = judge.call(key=f"budget-{index}", message=f"budget-{index}")
             if "error" in response["body"]:
                 break
             succeeded += 1

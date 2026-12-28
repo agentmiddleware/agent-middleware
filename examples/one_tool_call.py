@@ -4,6 +4,7 @@ This example shows the smallest real permit-governed MCP tool invocation:
 start a local gateway, create a permit for one tool with a budget, call the
 tool once, then verify the receipt offline with Receipt.verify().
 
+Use the SDK in this checkout (0.6.0 or later) for timestamp verification.
 Run from the repository root:
 
     cd agent-middleware/gateway

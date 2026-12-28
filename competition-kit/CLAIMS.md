@@ -69,12 +69,13 @@ Each claim points at where it is stated or implemented in this repository.
   ([gateway/app/core/config.py](../gateway/app/core/config.py)) and must stay
   false in production-like environments. Do not treat them as part of the
   default product.
-- **SDK distribution.** [amw-sdk 0.5.0](https://pypi.org/project/amw-sdk/0.5.0/)
-  is on PyPI. Use the repository checkout for this demo so the SDK,
-  gateway and examples come from the same revision.
-- **Demo key permit fields not shipped.** `permit_id`, a permit level
-  `expires_at`, and `demo_tool` in the demo key response: TODO(T-00).
-- **Stripe test mode demo not built.** No results exist: TODO(T-03). See
+- **Python SDK distribution.** [`amw-sdk` is on PyPI](https://pypi.org/project/amw-sdk/).
+  A checkout can contain changes not yet included in a published release.
+- **Demo key permits are scoped to `demo_tool` only.** `POST /v1/demo/keys`
+  (`gateway/app/routers/demo_keys.py`) returns `permit_id`, `permit_expires_at`
+  (or `null` when `demo_tool` is not in the allowlist), and `demo_tool`.
+  Key-level `expires_at` is separate and may be `null`.
+- **Stripe refund example is test mode only.** This kit does not report a provider-backed run. See
   [DUPLICATE-COST.md](DUPLICATE-COST.md).
 
 ## Phrasing guide

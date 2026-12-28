@@ -30,6 +30,12 @@ from app.schemas.trust import RefundReconciliationItem
 from app.schemas.trust import ReceiptResponse
 from app.services.permits import get_permit_service
 from app.services.receipts import get_receipt_service
+from app.services.refund_ownership import (
+    UNSIGNED_RECEIPT_KEY,
+    UNSIGNED_RECEIPT_VERSION,
+    _unsigned_marker,
+    lock_refund_checkpoint,
+)
 from app.services.signing_keys import (
     SigningKeyError,
     get_signing_key_service,
@@ -41,33 +47,6 @@ logger = logging.getLogger(__name__)
 
 RECONCILIATION_KIND = "mcp_failed_refund"
 RECONCILIATION_VERSION = 1
-
-# Top-level key of a stored response whose failed_unrefunded receipt could not
-# be signed yet. It holds the inputs a replica with a usable key needs to sign
-# that receipt later (``sign_unsigned_pending``). It is never replayed to a
-# caller: replay reads only named keys of the stored response.
-UNSIGNED_RECEIPT_KEY = "unsigned_receipt"
-UNSIGNED_RECEIPT_VERSION = 1
-
-
-def _unsigned_marker(record: IdempotencyRecordModel) -> dict[str, Any] | None:
-    """Return the unsigned-receipt marker of ``record``'s stored response."""
-    if record.response_json is None:
-        return None
-    try:
-        payload = json.loads(record.response_json)
-    except (json.JSONDecodeError, TypeError):
-        return None
-    if not isinstance(payload, dict):
-        return None
-    marker = payload.get(UNSIGNED_RECEIPT_KEY)
-    if (
-        not isinstance(marker, dict)
-        or marker.get("version") != UNSIGNED_RECEIPT_VERSION
-        or not isinstance(marker.get("inputs"), dict)
-    ):
-        return None
-    return marker
 
 
 class RefundReconciliationError(RuntimeError):
@@ -288,6 +267,30 @@ class RefundReconciliationService:
         async with factory() as preflight_session:
             await validated_checkpoint(preflight_session)
 
+        async def checkpoint_for_signature(
+            session: AsyncSession,
+        ) -> IdempotencyRecordModel:
+            record = await validated_checkpoint(session, lock=True)
+            if not _from_unsigned and dispatch_attempt_id:
+                # A competing dispatch can settle while the signer is unavailable.
+                # Fence fresh signed writes just like the unsigned fallback.
+                if session.get_bind().dialect.name == "sqlite":
+                    await lock_refund_checkpoint(session, record.record_id)
+                    record = await validated_checkpoint(session, lock=True)
+                landed, released = await self._refund_and_release_state(
+                    session,
+                    {
+                        "dispatch_attempt_id": dispatch_attempt_id,
+                        "ledger_entry_id": ledger_entry_id,
+                    },
+                    lock_attempt=True,
+                )
+                if landed and released:
+                    raise RefundReconciliationError(
+                        "refund_reconciliation_already_settled"
+                    )
+            return record
+
         async def attempt() -> tuple[ReceiptResponse, dict[str, Any]]:
             """One whole transaction: locked read, receipt, work item, record.
 
@@ -353,7 +356,7 @@ class RefundReconciliationService:
 
                 try:
                     async with session.begin():
-                        record = await validated_checkpoint(session, lock=True)
+                        record = await checkpoint_for_signature(session)
                         # Capture before create_receipt: SQLite IntegrityError adopt
                         # rolls back this begin() and expires the ORM record.
                         record_id = record.record_id
@@ -388,7 +391,7 @@ class RefundReconciliationService:
                         return receipt, reconciliation
                 except _AdoptedAfterCallerRollback as pending:
                     async with session.begin():
-                        record = await validated_checkpoint(session, lock=True)
+                        record = await checkpoint_for_signature(session)
                         if record.record_id != pending.record_id:
                             raise RefundReconciliationError(
                                 "refund_reconciliation_checkpoint_invalid"
@@ -454,7 +457,69 @@ class RefundReconciliationService:
                 response_hash=sha256_hex(effective_payload),
                 signing_error=str(exc),
             )
+            if reconciliation is None:
+                # Nothing is owed any more (see _record_unsigned_pending), so
+                # no work item is stored. The signing error stands as it did
+                # before unsigned items existed: the record stays open and the
+                # dispatch reconciler writes the failed_refunded receipt from
+                # a replica whose key can sign.
+                logger.warning(
+                    "refund_reconciliation_unsigned_not_recorded_already_refunded",
+                    extra={
+                        "ledger_entry_id": ledger_entry_id,
+                        "dispatch_attempt_id": dispatch_attempt_id,
+                    },
+                )
+                raise
             return None, reconciliation
+
+    @staticmethod
+    async def _refund_and_release_state(
+        session: AsyncSession,
+        inputs: dict[str, Any],
+        *,
+        lock_attempt: bool = False,
+    ) -> tuple[bool, bool]:
+        """``(refund landed, reservation released)`` for this charge.
+
+        The reservation counts as released when the dispatch attempt says so.
+        Without a dispatch attempt nothing but the operator retry releases it.
+        ``lock_attempt`` reads the attempt under a row lock, so that a caller
+        about to write on the strength of the answer does not race the
+        checkpoint and release writes, which take the same row.
+        """
+        # Lock before checking the ledger. A missing refund must not let the
+        # writer skip the attempt lock while another replica commits a release.
+        attempt_id = inputs.get("dispatch_attempt_id")
+        attempt = None
+        if attempt_id:
+            attempt = await session.get(
+                McpDispatchAttemptModel, attempt_id, with_for_update=lock_attempt
+            )
+        ledger_entry_id = inputs["ledger_entry_id"]
+        refund = (
+            await session.execute(
+                select(cast(Any, LedgerEntryModel.entry_id))
+                .where(
+                    cast(
+                        ColumnElement[bool],
+                        LedgerEntryModel.correlation_id == ledger_entry_id,
+                    ),
+                    cast(
+                        ColumnElement[bool],
+                        LedgerEntryModel.action == "refund",
+                    ),
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if (
+            refund is None
+            and (await session.get(LedgerEntryModel, f"refund-{ledger_entry_id}"))
+            is None
+        ):
+            return False, False
+        return True, attempt is not None and attempt.budget_released_at is not None
 
     @staticmethod
     async def _refund_landed_and_budget_released(inputs: dict[str, Any]) -> bool:
@@ -469,49 +534,20 @@ class RefundReconciliationService:
         while its debit stands), so the item is signed as usual and the
         operator retry, finding the refund row, releases the reservation once
         without refunding again.
-
-        The reservation counts as released when the dispatch attempt says so.
-        Without a dispatch attempt nothing but the operator retry releases it.
         """
-        ledger_entry_id = inputs["ledger_entry_id"]
         factory = get_session_factory()
         async with factory() as session:
-            refund = (
-                await session.execute(
-                    select(cast(Any, LedgerEntryModel.entry_id))
-                    .where(
-                        cast(
-                            ColumnElement[bool],
-                            LedgerEntryModel.correlation_id == ledger_entry_id,
-                        ),
-                        cast(
-                            ColumnElement[bool],
-                            LedgerEntryModel.action == "refund",
-                        ),
-                    )
-                    .limit(1)
-                )
-            ).scalar_one_or_none()
-            if (
-                refund is None
-                and (await session.get(LedgerEntryModel, f"refund-{ledger_entry_id}"))
-                is None
-            ):
-                return False
-            attempt_id = inputs.get("dispatch_attempt_id")
-            if not attempt_id:
-                return False
-            attempt = await session.get(McpDispatchAttemptModel, attempt_id)
-            released = attempt is not None and attempt.budget_released_at is not None
-            if not released:
-                logger.warning(
-                    "refund_reconciliation_unsigned_refund_unacknowledged",
-                    extra={
-                        "ledger_entry_id": ledger_entry_id,
-                        "dispatch_attempt_id": attempt_id,
-                    },
-                )
-            return released
+            state = RefundReconciliationService._refund_and_release_state
+            landed, released = await state(session, inputs)
+        if landed and not released and inputs.get("dispatch_attempt_id"):
+            logger.warning(
+                "refund_reconciliation_unsigned_refund_unacknowledged",
+                extra={
+                    "ledger_entry_id": inputs["ledger_entry_id"],
+                    "dispatch_attempt_id": inputs["dispatch_attempt_id"],
+                },
+            )
+        return landed and released
 
     async def _record_unsigned_pending(
         self,
@@ -520,7 +556,7 @@ class RefundReconciliationService:
         inputs: dict[str, Any],
         response_hash: str,
         signing_error: str,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | None:
         """Store the pending refund without a receipt, in one transaction.
 
         The work item names no receipt yet (``receipt_id`` ``None``) and the
@@ -530,13 +566,35 @@ class RefundReconciliationService:
         different hash. The record is completed with status 500, so a replay
         of the same key never runs the tool again; it is refused or given
         the stored answer (docs/failure-semantics.md).
+
+        Returns ``None`` and stores nothing when the charge was already
+        refunded and its reservation released (issue #435). The dispatch
+        reconciler can get to the attempt between the failed live refund and
+        this write, through a retry of the same key or through its sweep, and
+        give both back while the record is still open. An item stored after
+        that would list a debt that is gone: no receipt could ever be signed
+        for it, and it would keep the reconciler from writing the
+        ``failed_refunded`` receipt. The check runs inside the write's
+        transaction, after the record lock and with the attempt locked, so
+        each restart repeats it and a release that already committed is
+        always seen.
         """
         factory = get_session_factory()
 
-        async def attempt() -> dict[str, Any]:
+        async def attempt() -> dict[str, Any] | None:
             async with factory() as session:
                 async with session.begin():
                     record = await validated_checkpoint(session, lock=True)
+                    if session.get_bind().dialect.name == "sqlite":
+                        # SQLite ignores FOR UPDATE. Reserve the writer slot
+                        # before reading refund state and recheck the record.
+                        await lock_refund_checkpoint(session, record.record_id)
+                        record = await validated_checkpoint(session, lock=True)
+                    landed, released = await self._refund_and_release_state(
+                        session, inputs, lock_attempt=True
+                    )
+                    if landed and released:
+                        return None
                     reconciliation = build_pending_refund_reconciliation(
                         receipt_id=None,
                         wallet_id=inputs["wallet_id"],
@@ -656,39 +714,39 @@ class RefundReconciliationService:
                 break
             after = (records[-1].created_at, records[-1].record_id)
             for record in records:
-                marker = _unsigned_marker(record)
-                if marker is None:
-                    continue
-                inputs = dict(marker["inputs"])
-                if await self._refund_landed_and_budget_released(inputs):
-                    # The money already came back and the permit reservation was
-                    # already given back, by another path (for example a dispatch
-                    # reconciler pass that ran before it learned to leave these
-                    # items alone). A failed_unrefunded receipt would then claim a
-                    # debt that no longer exists, and the operator retry would
-                    # release the permit budget a second time. Leave it for an
-                    # operator, loudly.
-                    logger.error(
-                        "refund_reconciliation_unsigned_already_refunded",
-                        extra={
-                            "record_id": record.record_id,
-                            "ledger_entry_id": inputs["ledger_entry_id"],
-                        },
-                    )
-                    still_unsigned += 1
-                    continue
-                if sha256_hex(inputs["response_payload"]) != marker.get(
-                    "response_hash"
-                ):
-                    # The stored payload no longer hashes to what the caller's
-                    # response was; signing it would sign a different response.
-                    logger.error(
-                        "refund_reconciliation_unsigned_payload_mismatch",
-                        extra={"record_id": record.record_id},
-                    )
-                    still_unsigned += 1
-                    continue
                 try:
+                    marker = _unsigned_marker(record)
+                    if marker is None:
+                        continue
+                    inputs = dict(marker["inputs"])
+                    if await self._refund_landed_and_budget_released(inputs):
+                        # The money already came back and the permit reservation was
+                        # already given back, by another path (for example a dispatch
+                        # reconciler pass that ran before it learned to leave these
+                        # items alone). A failed_unrefunded receipt would then claim a
+                        # debt that no longer exists, and the operator retry would
+                        # release the permit budget a second time. Leave it for an
+                        # operator, loudly.
+                        logger.error(
+                            "refund_reconciliation_unsigned_already_refunded",
+                            extra={
+                                "record_id": record.record_id,
+                                "ledger_entry_id": inputs["ledger_entry_id"],
+                            },
+                        )
+                        still_unsigned += 1
+                        continue
+                    if sha256_hex(inputs["response_payload"]) != marker.get(
+                        "response_hash"
+                    ):
+                        # The stored payload no longer hashes to what the caller's
+                        # response was; signing it would sign a different response.
+                        logger.error(
+                            "refund_reconciliation_unsigned_payload_mismatch",
+                            extra={"record_id": record.record_id},
+                        )
+                        still_unsigned += 1
+                        continue
                     await self.create_pending(
                         wallet_id=inputs["wallet_id"],
                         endpoint=inputs["endpoint"],
@@ -720,6 +778,18 @@ class RefundReconciliationService:
                         "refund_reconciliation_unsigned_skipped",
                         extra={"record_id": record.record_id},
                         exc_info=True,
+                    )
+                    still_unsigned += 1
+                    continue
+                except Exception as exc:
+                    # One broken item must not block newer refunds. Exception
+                    # text may contain stored inputs, so log only its type.
+                    logger.error(
+                        "refund_reconciliation_unsigned_error",
+                        extra={
+                            "record_id": record.record_id,
+                            "error_type": type(exc).__name__,
+                        },
                     )
                     still_unsigned += 1
                     continue

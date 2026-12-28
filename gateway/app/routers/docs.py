@@ -132,9 +132,10 @@ _TRUST_PLANE_SERVICES = [
         "transport_note": (
             "Standards-compliant MCP Streamable HTTP on the official SDK, in "
             "stateless JSON mode. A caller presents a permit another issuer "
-            'granted in params._meta["io.agentmiddleware/permit_id"]; the '
-            "server mints a bounded single-tool permit from the caller's "
-            "wallet only when none is supplied."
+            'granted in params._meta["io.agentmiddleware/permit_id"] and '
+            "supplies a stable Idempotency-Key. The server mints a bounded "
+            "single-tool permit only when none is supplied and the caller "
+            "is a demo tenant or has explicitly enabled automatic issuance."
         ),
         "legacy_json_rpc_endpoint": "/mcp/messages",
         "legacy_json_rpc_note": (

@@ -39,4 +39,4 @@ async def main():
 asyncio.run(main())
 ```
 
-For an AutoGen chat, pass `tool.get_function_schemas()` to the assistant and use `register_b2a_tools` on the execution agent. Keep the same keys and arguments for a retry: a retry with the same key returns the original receipt instead of dispatching again. A new key is a new request. The wrapper keeps Permit request snapshots in process memory.
+For an AutoGen chat, pass `tool.get_function_schemas()` to the assistant and use `register_b2a_tools` on the execution agent. Keep the same keys and arguments for a retry. After the Call is finalized, a matching retry returns the original Receipt without another gateway dispatch. By default, a new key starts a separate request. The wrapper keeps Permit request snapshots in process memory.

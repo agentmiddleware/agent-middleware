@@ -14,11 +14,14 @@ address to prove the validated IP is the one connected to.
 
 from __future__ import annotations
 
+import asyncio
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
+import httpcore
 import httpx
 from fastapi import FastAPI
 
@@ -27,7 +30,7 @@ from app.core.auth import AuthContext, get_auth_context
 from app.core.config import get_settings
 from app.core.url_guard import check_outbound_url, pin_outbound_url
 from app.routers.awi_enhanced import router as awi_enhanced_router
-from app.services import awi_session
+from app.services import awi_session, behavioral_sandbox
 from app.services.awi_playwright_bridge import (
     AWIPlaywrightBridge,
     BridgeSession,
@@ -87,7 +90,7 @@ class _RecordingPage:
 
 class TestPinOutboundUrl:
     @pytest.mark.anyio
-    async def test_pin_returns_first_validated_address(self):
+    async def test_pin_returns_all_validated_addresses(self):
         async def resolver(_host):
             return (_PUBLIC, "93.184.216.35")
 
@@ -95,7 +98,20 @@ class TestPinOutboundUrl:
             "https://example.com/data", resolver=resolver
         )
         assert reason is None
-        assert pinned == _PUBLIC
+        assert pinned == (_PUBLIC, "93.184.216.35")
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("allow_private", [False, True])
+    async def test_fallback_pins_must_be_addresses(self, monkeypatch, allow_private):
+        monkeypatch.setattr(
+            get_settings(), "ALLOW_PRIVATE_NETWORK_TARGETS", allow_private
+        )
+        resolver = AsyncMock(return_value=(_PUBLIC, "other.example.com"))
+        reason, pinned = await pin_outbound_url(
+            "https://example.com/data", resolver=resolver
+        )
+        assert reason == "dns_resolution_failed"
+        assert pinned is None
 
     @pytest.mark.anyio
     async def test_pin_blocks_private_resolution(self):
@@ -112,7 +128,7 @@ class TestPinOutboundUrl:
     async def test_pin_returns_literal_for_literal_host(self):
         reason, pinned = await pin_outbound_url("https://93.184.216.34/data")
         assert reason is None
-        assert pinned == _PUBLIC
+        assert pinned == (_PUBLIC,)
 
     @pytest.mark.anyio
     async def test_check_outbound_url_still_reports_verdict_only(self, monkeypatch):
@@ -124,25 +140,28 @@ class TestPinOutboundUrl:
 
 
 class TestPrivateTargetsAllowed:
-    """``ALLOW_PRIVATE_NETWORK_TARGETS`` returns no pin; callers dial by name."""
+    """``ALLOW_PRIVATE_NETWORK_TARGETS`` skips private refusal but still pins."""
 
     @pytest.mark.anyio
-    async def test_pin_returns_no_address_when_private_targets_allowed(
+    async def test_pin_returns_private_address_when_private_targets_allowed(
         self, monkeypatch
     ):
         monkeypatch.setattr(get_settings(), "ALLOW_PRIVATE_NETWORK_TARGETS", True)
 
-        async def resolver(_host):
-            raise AssertionError("allowed private mode must not resolve")
-
-        result = await pin_outbound_url("http://localhost:9/mock", resolver=resolver)
-        assert result == (None, None)
+        reason, pinned = await pin_outbound_url("http://127.0.0.1:9/mock")
+        assert reason is None
+        assert pinned == ("127.0.0.1",)
 
     @pytest.mark.anyio
-    async def test_sandbox_reaches_local_mock_server_without_a_pin(
+    async def test_sandbox_reaches_local_mock_server_via_localhost(
         self, engine, monkeypatch
     ):
-        """The unpinned path still connects: a real localhost server answers."""
+        """Hostname localhost still works when the first pin is IPv6-only.
+
+        ``localhost`` often resolves to ``::1`` then ``127.0.0.1``. An
+        IPv4-only mock must stay reachable by falling through validated pins
+        without resolving the name again.
+        """
         import threading
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -154,7 +173,10 @@ class TestPrivateTargetsAllowed:
             def log_message(self, *args):
                 pass
 
+        resolver = AsyncMock(return_value=("::1", "127.0.0.1"))
+
         monkeypatch.setattr(get_settings(), "ALLOW_PRIVATE_NETWORK_TARGETS", True)
+        monkeypatch.setattr(url_guard, "_default_resolver", resolver)
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
@@ -171,6 +193,114 @@ class TestPrivateTargetsAllowed:
 
         assert result["success"] is True, result
         assert result["output"]["status_code"] == 204
+        resolver.assert_awaited_once_with("localhost")
+
+    @pytest.mark.anyio
+    async def test_pin_fallback_shares_one_connect_budget(self, engine, monkeypatch):
+        """Several slow pins must not stack a full connect timeout each."""
+
+        async def resolver(_host):
+            # Globally routable addresses so validation reaches the transport.
+            return (_PUBLIC, "93.184.216.35", "93.184.216.36")
+
+        monkeypatch.setattr(url_guard, "_default_resolver", resolver)
+        attempts: list[float | None] = []
+
+        class SlowFailTransport(httpx.AsyncBaseTransport):
+            async def handle_async_request(self, request: httpx.Request):
+                timeout = request.extensions.get("timeout")
+                if isinstance(timeout, dict):
+                    connect = timeout.get("connect")
+                elif isinstance(timeout, httpx.Timeout):
+                    connect = timeout.connect
+                else:
+                    connect = None
+                attempts.append(connect)
+                # Honour the per-attempt connect budget the pinned transport set.
+                await asyncio.sleep(connect if connect is not None else 10)
+                raise httpx.ConnectTimeout("unreachable", request=request)
+
+        started = time.monotonic()
+        result = await engine._execute_http_proxy(
+            "http_get",
+            {"url": "https://example.com/data", "method": "GET"},
+            False,
+            0.5,
+            network_access=True,
+            transport=SlowFailTransport(),
+        )
+        elapsed = time.monotonic() - started
+
+        assert result["success"] is False, result
+        assert attempts, "pinned transport must dial at least one address"
+        # Shared budget: total connect wait is about one timeout, not 3×.
+        assert elapsed < 1.2
+        assert sum(a or 0 for a in attempts) <= 0.6
+
+
+class TestPinnedConnectDeadline:
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("stall", ["tls", "read"])
+    async def test_tcp_and_tls_share_a_budget_but_reads_do_not(
+        self, monkeypatch, stall
+    ):
+        # Use the real HTTPX/httpcore handshake path with an in-memory backend.
+        # Advancing a fake clock makes the remaining budget exact on slow CI.
+        now = 0.0
+        attempts = []
+        monkeypatch.setattr(
+            behavioral_sandbox, "time", SimpleNamespace(monotonic=lambda: now)
+        )
+
+        class Stream(httpcore.AsyncNetworkStream):
+            async def start_tls(self, ssl_context, server_hostname, timeout):
+                nonlocal now
+                assert server_hostname == "example.com"
+                assert timeout == 1.0  # 5s minus 1s on the first pin and 3s on TCP.
+                if stall == "tls":
+                    now += timeout
+                    raise httpcore.ConnectTimeout("handshake timed out")
+                return self
+
+            async def write(self, buffer, timeout):
+                assert timeout == 5.0
+
+            async def read(self, max_bytes, timeout):
+                assert timeout == 5.0
+                raise httpcore.ReadTimeout("response timed out")
+
+            async def aclose(self):
+                pass
+
+        async def connect_tcp(self, host, port, *, timeout, **kwargs):
+            nonlocal now
+            attempts.append(host)
+            if len(attempts) == 1:
+                assert timeout == 5.0
+                now += 1.0
+                raise httpcore.ConnectError("first pin unavailable")
+            assert timeout == 4.0
+            now += 3.0
+            return Stream()
+
+        monkeypatch.setattr(httpcore.AnyIOBackend, "connect_tcp", connect_tcp)
+        transport = behavioral_sandbox._PinnedOutboundTransport(
+            server_name="example.com",
+            pinned_addresses=(_PUBLIC, "93.184.216.35", "93.184.216.36"),
+            deadline=5.0,
+        )
+        trace = AsyncMock()
+        async with httpx.AsyncClient(transport=transport, timeout=5.0) as client:
+            expected = httpx.ConnectTimeout if stall == "tls" else httpx.ReadTimeout
+            with pytest.raises(expected):
+                await client.get(
+                    "https://example.com/data", extensions={"trace": trace}
+                )
+        assert attempts == [_PUBLIC, "93.184.216.35"]
+        assert any(
+            call.args[0] == "connection.start_tls.started"
+            for call in trace.await_args_list
+        )
 
 
 class TestSandboxRebindingPinning:

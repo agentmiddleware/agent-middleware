@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from decimal import Decimal
 from importlib import import_module
 from typing import cast
@@ -10,7 +11,7 @@ import httpx
 import pytest
 
 from b2a_sdk.client import AgentMiddlewareClient
-from b2a_sdk.errors import APIError, InsufficientFundsError
+from b2a_sdk.errors import APIError, InsufficientFundsError, TransportError
 from b2a_sdk.models import ACPCheckoutRequest, ACPLineItem
 
 
@@ -49,6 +50,7 @@ async def test_unsafe_identifier_is_rejected_before_io(method: str, unsafe_id: s
         ("permit_id", " ", "must not be blank"),
         ("idempotency_key", " invoke-1", "leading or trailing whitespace"),
         ("idempotency_key", "invoke-1 ", "leading or trailing whitespace"),
+        ("idempotency_key", "call-\ud800", "valid UTF-8"),
     ],
 )
 @pytest.mark.asyncio
@@ -73,6 +75,34 @@ async def test_invalid_invoke_binding_is_rejected_before_io(
         with pytest.raises(ValueError, match=reason):
             await getattr(client, method)(arguments.pop("name"), {}, **arguments)
     assert seen == []
+
+
+@pytest.mark.parametrize("key", ["café", "cafe\u0301", "返" * 128])
+@pytest.mark.asyncio
+async def test_preflight_and_invoke_send_identical_utf8_key_bytes(key: str) -> None:
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        raw_keys = [v for k, v in request.headers.raw if k.lower() == b"idempotency-key"]
+        assert raw_keys == [key.encode("utf-8")]
+        if request.url.path == "/mcp/messages":
+            body = json.loads(request.content)
+            assert body["id"] == key
+            assert body["params"]["mcpContext"]["idempotency_key"] == key
+        raise httpx.ReadTimeout("lost response", request=request)
+
+    async with _client(handler) as client:
+        for method in (client.preflight_tool, client.invoke_tool):
+            with pytest.raises(TransportError):
+                await method(
+                    "partner.search",
+                    {},
+                    wallet_id="wallet-1",
+                    permit_id="permit-1",
+                    idempotency_key=key,
+                )
+    assert seen == ["/v1/tools/preflight", "/mcp/messages"]
 
 
 @pytest.mark.parametrize("bad_key", [None, 7, b"key", object()])

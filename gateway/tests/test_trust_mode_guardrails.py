@@ -362,6 +362,64 @@ def test_production_demo_issuance_requires_shared_redis_counter():
         database_url=VALID_PRODUCTION_DATABASE_URL,
         enable_demo_tenant=True,
         redis_url="redis://localhost:6379/0",
+        demo_allowed_tools="partner.echo",
+        demo_limits=_SET_DEMO_LIMITS,
+    )
+
+
+_SET_DEMO_LIMITS = {
+    "DEMO_KEY_TTL_DAYS": 3,
+    "DEMO_KEY_MAX_USES": 200,
+    "DEMO_MAX_PERMIT_CREDITS": 5,
+    "DEMO_MAX_PERMIT_TTL_MINUTES": 2,
+    "DEMO_WALLET_DAILY_LIMIT": 25,
+}
+
+
+def _production_demo_config(**overrides):
+    kwargs = dict(
+        environment="production",
+        trust_mode_enabled=True,
+        signing_private_key_b64=VALID_SIGNING_PRIVATE_KEY_B64,
+        allow_legacy_unpermitted_mcp=False,
+        enable_proof_surfaces=False,
+        database_url=VALID_PRODUCTION_DATABASE_URL,
+        enable_demo_tenant=True,
+        redis_url="redis://localhost:6379/0",
+        demo_allowed_tools="partner.echo",
+        demo_limits=dict(_SET_DEMO_LIMITS),
+    )
+    kwargs.update(overrides)
+    return kwargs
+
+
+@pytest.mark.parametrize("value", ["", "  ", " , "])
+def test_production_demo_tenant_refuses_empty_allowed_tools(value: str):
+    with pytest.raises(TrustModeGuardrailError, match="DEMO_ALLOWED_TOOLS must name"):
+        validate_trust_mode_config(**_production_demo_config(demo_allowed_tools=value))
+
+
+@pytest.mark.parametrize("name", sorted(_SET_DEMO_LIMITS))
+def test_production_demo_tenant_refuses_each_unset_limit(name: str):
+    limits = dict(_SET_DEMO_LIMITS)
+    limits[name] = None
+    with pytest.raises(TrustModeGuardrailError, match=name):
+        validate_trust_mode_config(**_production_demo_config(demo_limits=limits))
+
+
+def test_production_without_demo_tenant_ignores_demo_settings():
+    validate_trust_mode_config(
+        **_production_demo_config(
+            enable_demo_tenant=False, demo_allowed_tools="", demo_limits=None
+        )
+    )
+
+
+def test_local_demo_tenant_allows_empty_demo_settings():
+    validate_trust_mode_config(
+        **_production_demo_config(
+            environment="local", demo_allowed_tools="", demo_limits=None
+        )
     )
 
 

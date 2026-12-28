@@ -37,6 +37,11 @@ runs the checks the default SQLite suite skips: `TestPostgresTrustLoop`
 with `TEST_POSTGRES_URL` (asyncpg driver proof) and
 `test_rapid_fire_invokes_all_accounted` with `DATABASE_URL` and
 `RUN_POSTGRES_CONCURRENCY_TESTS=1` (concurrent-invoke accounting proof).
+It also runs `test_refund_reconciliation_unsigned.py` and
+`test_unsigned_pending_refund_followups.py` against a separate migrated
+database. Those suites exercise signing failures, ownership races and
+refund recovery with PostgreSQL row locks. Both pytest-asyncio loop scopes
+use the session so asyncpg connections stay on the loop that opened them.
 The job sets `CI_STRICT=1` and its final step fails if any proof logged a
 skip. `postgres-concurrency` is the row-lock job
 (`RUN_POSTGRES_CONCURRENCY_TESTS=1`). Neither job is the multi-process
@@ -206,10 +211,9 @@ rate limiting.
 | `make trust-release-gate` | The in-repo Railway deploy contract first (`Dockerfile`, `requirements.txt`, and an executable `scripts/docker_entrypoint.sh`; the hosted `.railway/railway.ts` graph is not in this repository), followed by the 20-file trust suite including the focused claim/migration/debit, schema-boot, Standard MCP, and `tests/test_adversarial_five_claims.py` regressions, coverage, demo, discovery-drift, committed-OpenAPI, and simulation-inventory gates |
 
 From `gateway/`, run `make trust-release-gate` for the full local release gate.
-CI runs `scripts/trust_release_gate.sh` in a separate, non-required
-`trust_release_gate` job. It is outside `CI result` until trust coverage and
-committed OpenAPI parity pass in CI and the required-check decision is made
-explicitly. The [active main ruleset](https://github.com/agentmiddleware/agent-middleware/rules/24444399)
+CI runs `scripts/trust_release_gate.sh` as part of `CI result`.
+On pull requests, gateway or shared changes trigger the gate. An unrelated
+pull request can skip it. A gate failure or cancellation fails `CI result`. The [active main ruleset](https://github.com/agentmiddleware/agent-middleware/rules/24444399)
 requires `CI result` and `gitleaks` with strict status checks, linear history,
 and resolved review threads.
 The [stranger test](stranger-test.md) is the human milestone that checks the

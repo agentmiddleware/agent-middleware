@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from b2a_sdk.models import PermitRequest
+from filelock import FileLock
 
 PermitRecord = dict[str, Any]
 
@@ -34,20 +35,20 @@ class PermitStore(Protocol):
 
 
 class JsonFilePermitStore:
-    """One JSON file, rewritten atomically on every put.
-
-    Enough for a single agent process that may crash and restart. Several
-    processes sharing one permit key need their own database behind
-    :class:`PermitStore`.
-    """
+    """Serialize local writers and atomically replace the JSON snapshot."""
 
     def __init__(self, path: str | os.PathLike[str]) -> None:
         self._path = Path(path)
 
+    def _write_lock(self) -> FileLock:
+        # Lock a stable sibling. The data file itself changes inode on replace.
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        return FileLock(f"{self._path}.lock", timeout=10, fallback_to_soft=False)
+
     def _load(self) -> dict[str, PermitRecord]:
         if not self._path.exists():
             return {}
-        data = json.loads(self._path.read_text(encoding="utf-8") or "{}")
+        data = json.loads(self._path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise TypeError(f"{self._path}: permit store must be a JSON object")
         return data
@@ -59,9 +60,18 @@ class JsonFilePermitStore:
         return record
 
     def put(self, permit_idempotency_key: str, record: PermitRecord) -> None:
-        data = self._load()
-        data[permit_idempotency_key] = record
-        self._path.parent.mkdir(parents=True, exist_ok=True)
+        with self._write_lock():
+            data = self._load()
+            if permit_idempotency_key in data:
+                if data[permit_idempotency_key] != record:
+                    raise ValueError(
+                        "permit snapshot changed concurrently; retry from the store"
+                    )
+                return
+            data[permit_idempotency_key] = record
+            self._save(data)
+
+    def _save(self, data: dict[str, PermitRecord]) -> None:
         fd, tmp = tempfile.mkstemp(
             dir=self._path.parent, prefix=self._path.name, suffix=".tmp"
         )

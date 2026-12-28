@@ -156,7 +156,7 @@ The Auth column repeats what the OpenAPI document declares. `not declared` means
 
 | Method | Path | What the caller gets | Auth | Success | Documented errors |
 | --- | --- | --- | --- | --- | --- |
-| GET | `/v1/discover` | Agent Discovery Manifest | not declared | 200 | none listed |
+| GET | `/v1/discover` | Agent Discovery Manifest | not declared | 200 | 401, 403 |
 | GET | `/v1/discover/tools` | List Available MCP Tools | APIKeyHeader | 200 | none listed |
 | GET | `/.well-known/agent.json` | Agent Discovery Manifest | not declared | 200 | none listed |
 | GET | `/.well-known/trust-keys.json` | Transaction-Evidence Public Signing Keys | not declared | 200 | none listed |

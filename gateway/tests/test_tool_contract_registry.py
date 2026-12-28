@@ -300,6 +300,33 @@ def test_mistyped_honors_idempotency_key_rejected(bad_key: object) -> None:
         )
 
 
+def test_status_endpoint_longer_than_512_rejected_at_registration() -> None:
+    """Reject oversized status_endpoint at registration, not at prepare."""
+    too_long = "x" * 513
+    with pytest.raises(ValueError, match="status_endpoint must be at most 512"):
+        ToolContract(status_endpoint=too_long)
+
+    registry = ServiceRegistry()
+    with pytest.raises(ValueError, match="status_endpoint must be at most 512"):
+        registry.register_upstream(
+            service_id="bad.endpoint.too-long",
+            name="Too Long Endpoint",
+            description="Reject at register",
+            category=ServiceCategory.AGENT_COMMS,
+            executor=object(),
+            input_schema={"type": "object"},
+            output_schema=None,
+            credits_per_unit=1.0,
+            upstream_tool_name="bad.tool",
+            upstream_origin="https://fixture.invalid",
+            status_endpoint=too_long,
+        )
+
+    ok = ToolContract(status_endpoint="y" * 512)
+    assert ok.status_endpoint is not None
+    assert len(ok.status_endpoint) == 512
+
+
 @pytest.mark.parametrize(
     "bad_endpoint",
     ["", "   ", 1, 123, True, False, []],

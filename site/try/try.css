@@ -58,6 +58,7 @@
 }
 
 #try-key-result {
+  container-type: inline-size;
   margin-top: 2rem;
 }
 
@@ -83,22 +84,6 @@
   font-weight: 600;
 }
 
-.try-page .copy-row {
-  display: flex;
-  gap: 0.6rem;
-}
-
-.try-page .copy-row input {
-  flex: 1;
-  min-width: 0;
-  padding: 0.7rem 0.8rem;
-  border: 1px solid var(--paper-line);
-  border-radius: var(--radius-sm);
-  background: var(--paper-shade);
-  color: var(--paper-ink);
-  font: 0.9rem var(--font-mono);
-}
-
 .try-page .copy-button {
   border-color: var(--paper-line);
   background: transparent;
@@ -116,14 +101,4 @@
   color: var(--paper-ink);
   font-weight: 700;
   text-decoration: underline;
-}
-
-@media (max-width: 32rem) {
-  .try-page .copy-row {
-    flex-wrap: wrap;
-  }
-
-  .try-page .copy-row input {
-    flex-basis: 100%;
-  }
 }

@@ -11,10 +11,34 @@
   const wallet = byId("home-wallet-value");
   const budget = byId("home-key-budget");
   const retry = byId("home-key-retry");
+  const demo = byId("home-key-demo");
   const email = byId("home-key-email");
   const heroQuickstart = byId("home-hero-python");
   const copyHeroQuickstart = byId("home-hero-python-copy");
+  const setupTrigger = byId("home-setup-key");
   const triggerLabel = trigger.textContent;
+  let opener = trigger;
+
+  const copyStatus = byId("home-hero-copy-status");
+  const curl = byId("home-hero-curl");
+  const curlCopy = byId("home-hero-curl-copy");
+  curlCopy.addEventListener("click", () =>
+    copy(curl.textContent, "Commands copied.", curl, copyStatus));
+  curlCopy.hidden = false;
+
+  // The local previews cannot issue hosted keys. Keep the commands open here
+  // while the visitor gets credentials on the hosted page in another tab.
+  if (typeof demoClient !== "undefined" && demoClient.preview) {
+    for (const link of [byId("home-key-fallback"), byId("home-setup-key-curl")]) {
+      link.href = "https://www.agentmiddleware.dev/demo-key/";
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.textContent = "Get a demo key ↗";
+      link.setAttribute("aria-label", "Get a demo key on the live site (opens in a new tab)");
+    }
+    return;
+  }
+
   if (typeof demoClient === "undefined" || typeof panel.showModal !== "function") return;
   const { shellQuote } = demoClient;
   let pending = false;
@@ -40,11 +64,12 @@
       error.hidden = false;
       email.hidden = outcome.code !== 403 && outcome.code !== 404;
       demoClient.showFailure(outcome, status, retry);
-      if (panel.open && !retry.disabled) retry.focus();
+      if (panel.open) (retry.disabled ? demo : retry).focus();
       return;
     }
 
     issued = true;
+    trigger.textContent = setupTrigger.textContent = "View demo key";
     key.value = outcome.data.api_key;
     wallet.value = outcome.data.wallet_id;
     budget.textContent = String(outcome.data.budget_credits);
@@ -79,12 +104,19 @@
     setRevealed(key, revealKey, "key", false);
     setRevealed(wallet, revealWallet, "wallet", false);
     panel.close();
-    trigger.focus();
+    opener.focus();
   }
 
-  trigger.addEventListener("click", requestKey);
+  for (const button of [trigger, setupTrigger]) {
+    button.addEventListener("click", () => {
+      opener = button;
+      return requestKey();
+    });
+  }
   retry.addEventListener("click", requestKey);
   close.addEventListener("click", closePanel);
+  demo.addEventListener("click", closePanel);
+  byId("home-key-next").addEventListener("click", closePanel);
   panel.addEventListener("cancel", (event) => {
     event.preventDefault();
     closePanel();
@@ -114,19 +146,16 @@
     copy(`export AMW_API_KEY=${shellQuote(key.value)}\nexport AMW_WALLET_ID=${shellQuote(wallet.value)}`,
       "Key and wallet commands copied.", key, status,
       "Copy was unavailable. Copy Key and Wallet separately."));
-  const copyStatus = byId("home-hero-copy-status");
   copyHeroQuickstart.addEventListener("click", () =>
     copy(demoClient.fillCommands(heroQuickstart.textContent, key.value, wallet.value),
       "Commands copied.", heroQuickstart, copyStatus,
       "Copy was unavailable. Copy the commands manually and replace the placeholders with your key and wallet ID."));
-  const curl = byId("home-hero-curl");
-  byId("home-hero-curl-copy").addEventListener("click", () =>
-    copy(curl.textContent, "Commands copied.", curl, copyStatus));
 
   // Keep the terminal path usable until the client and all handlers are ready.
   byId("home-key-fallback").hidden = true;
   trigger.hidden = false;
+  byId("home-setup-key-curl").hidden = true;
+  setupTrigger.hidden = false;
   copyHeroQuickstart.hidden = false;
-  byId("home-hero-curl-copy").hidden = false;
   byId("home-copy-help").hidden = false;
 })();

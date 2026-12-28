@@ -103,7 +103,7 @@ Branches whose first path segment is an engine name, `ci`, or `dependabot` (for 
 - a standalone PR body line
 - an `author-engine:<engine>` label
 
-If more than one Author-Engine source is present, they must name the same set of author engines or the check fails. That set may contain more than one engine (for example two different trailers on non-merge commits), and a REVIEW: PASS from any engine in the set is ignored. No declaration on such a branch also fails. Allowed engines: `claude`, `codex`, `cursor`, `gemini`, `grok`, `muse`, `kimi`, `pi`, `deepseek`, `hermes`, `antigravity`, `visual-designer`, `product-designer`, `oz`. Prefer the trailer: changing it changes the head SHA and invalidates old PASS markers. Editing the body or labels re-runs the check.
+If more than one Author-Engine source is present, they must name the same set of author engines or the check fails. That set may contain more than one engine (for example two different trailers on non-merge commits), and a REVIEW: PASS from any engine in the set is ignored. No declaration on such a branch also fails. Allowed engines: `claude`, `codex`, `cursor`, `gemini`, `grok`, `muse`, `kimi`, `pi`, `qwen`, `hermes`, `antigravity`, `visual-designer`, `product-designer`, `oz`. Prefer the trailer: changing it changes the head SHA and invalidates old PASS markers. Editing the body or labels re-runs the check.
 
 `oz` identifies the Warp/Oz authoring harness, not its dynamically selected
 underlying model. Declare Oz-authored work as `Author-Engine: oz` (or use an
@@ -130,6 +130,21 @@ Example review body:
 ```text
 REVIEW: PASS grok abcdef0123456789abcdef0123456789abcdef01
 ```
+
+### Pull requests from forks
+
+A pull request from a fork runs `PR Guards` with a read-only token, so the job cannot post a commit status or re-run other runs: its job result is the verdict. GitHub counts only the newest run of a workflow on a commit toward a required check ([troubleshooting required status checks](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks)), so the newest `PR Guards` run on the head commit decides, whichever pull request started it. For that reason a run fails while another open pull request has the same head SHA, unless both pull requests come from this repository. Its workflow files come from the pull request, so its result is only as trustworthy as the pull request's changes under `.github/`. For a pull request from a fork, a maintainer:
+
+1. Updates the branch first if it is behind the base branch, or asks the contributor to. The `main` ruleset requires an up-to-date branch, and an update changes the head SHA.
+2. Reviews the code, and every change under `.github/`, at the head SHA: before approving its workflow runs when GitHub asks for approval, and always before merging.
+3. Posts the `REVIEW: PASS` review for that head SHA. The review starts a new `PR Guards` run that reads it. The maintainer approves that run if GitHub asks.
+4. If `Engine Review Pass` fails because other open pull requests have the same head SHA, closes them. The failure message names the pull requests, and the first line of script output in the `Verify engine review pass` step names the pull request that started the run. If the newest run still waits for approval and shows no message, a search of the open pull requests for the head SHA (`is:pr is:open <SHA>`) finds them.
+5. After closing them, looks at the status checks in the merge box at the bottom of the pull request's Conversation tab; the Checks tab does not show commit statuses. If the merge box lists a failing `Engine Review Pass` commit status, apart from the `PR Guards` check, a pull request from this repository posted it, and a run for a pull request from a fork cannot replace it. In that case the maintainer gets a new head SHA for the fork's pull request, by updating its branch if it is behind or by asking the contributor for a new commit, and repeats steps 1 to 3. Otherwise the maintainer posts the review again so that a new run starts. A re-run of an older run would stay in that run's check suite, which is older than the other pull requests' runs.
+6. If `Engine Review Pass` still fails for another reason, re-runs the run that the failing check links to with Re-run failed jobs, or with `gh api -X POST repos/<owner>/<repo>/actions/runs/<run_id>/rerun-failed-jobs`. A re-run reads the reviews again but uses the workflow files of its original merge commit.
+
+After any new commit, including a branch update, the maintainer repeats steps 1 to 3 for the new head SHA.
+
+A pull request from this repository that fails because an open pull request from a fork has its head SHA recovers by closing that pull request and posting the review again.
 
 ## Commit style
 

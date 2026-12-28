@@ -1,7 +1,105 @@
-# E2B failure lab runner
+# Run AMW jobs on E2B
 
-Runs the fourteen AMW Preview `failure_lab` scenarios (T01 through T14), each
-in its own [E2B](https://e2b.dev) cloud sandbox, in parallel.
+Use `jobs.py` for authorized testing of committed AMW code. From the root of a
+trusted checkout with `uv`, set `E2B_API_KEY` in the host environment or a
+gitignored, owner-only `.env`. Keep the key out of commands, prompts and commits.
+Use the approved sponsor workspace when configured. The default runs the
+focused gateway regression suite. Each job consumes E2B credits.
+
+```sh
+uv run --no-env-file --locked --python 3.12 scripts/e2b/jobs.py
+uv run --no-env-file --locked --python 3.12 scripts/e2b/jobs.py sdk
+uv run --no-env-file --locked --python 3.12 scripts/e2b/jobs.py gateway tests/test_packaging_deps.py
+uv run --no-env-file --locked --python 3.12 scripts/e2b/jobs.py --rev HEAD lab T04 T06
+```
+
+Where the `amw-e2b` launcher is installed, use it in place of the entire
+command through `jobs.py`. The launcher uses its installed runner, even when
+testing another branch. The source revision always comes from the calling
+AMW checkout.
+
+| Job | Coverage |
+| --- | --- |
+| `gateway` | Packaging, duplicate protection, restart, uncertain delivery and failure runner tests. Optional gateway-relative test paths replace the default selection. |
+| `pilot` | The gateway's `make test-innovation-pilot` using test doubles. |
+| `sdk` | Python SDK tests, published receipt vectors, source distribution and wheel build. Build outputs stay in the disposable sandbox. |
+| `typescript` | Install with the npm lockfile, lint, type-check, build and test the TypeScript SDK on Node 22. |
+| `integrations` | Agent framework wrappers, including LangChain tool creation. |
+| `site` | Build pages and check the E2B sponsor badge and the public receipt verifier. |
+| `lint` | Pinned Ruff checks and formatting for the gateway, Python SDK and E2B scripts. Runs the offline runner unit tests when present at the chosen revision. |
+| `lab` | Existing failure lab. Supply scenario IDs or omit them to run all scenarios in the selected revision, with at most four concurrent sandboxes. |
+| `agent` | A standalone Python, Node or Bash snippet supplied on standard input. |
+
+## Private dependency template
+
+A trusted maintainer can build a private E2B template for the seven project
+jobs. Review the committed dependency files first. Building and running
+sandboxes consume E2B resources. From a trusted checkout, run
+
+```sh
+uv run --no-env-file --locked --python 3.12 scripts/e2b/jobs.py build-template
+```
+
+The builder reads the committed gateway requirements and dev requirements,
+the Python SDK's `pyproject.toml` and the TypeScript SDK's `package-lock.json`.
+It uses an empty build context and sends only public dependency coordinates,
+installation commands and a dependency fingerprint. It keeps the AMW checkout
+and host credentials out of the image. It refuses to replace an existing
+template. The image contains Python 3.12, uv, a gateway environment, Node 22
+and caches for offline Python and npm installs. Dependencies with version
+ranges resolve at build time. Pin the resulting build for repeatable checks.
+
+Verify the printed private template ID and set the printed
+`AMW_E2B_TEMPLATE` value in the trusted runner environment. It includes the
+build UUID. A branch cannot select a template via a checked-in file. The
+installed launcher can pin this value directly. Verify a candidate with
+`amw-e2b gateway tests/test_packaging_deps.py` once configured. Check the
+commit, build, test results, skips and teardown. Compare with
+`amw-e2b --base gateway tests/test_packaging_deps.py` only when online
+dependency preparation is authorized. Readiness measures time from the
+sandbox create request through setup. It excludes host preparation and
+the provider's template lookup.
+
+The pinned path checks the dependency fingerprint, template privacy,
+sandbox identity and disabled internet access before uploading source.
+The SDK comes from the selected commit. A changed manifest, missing package
+or failed check stops the job. Review dependency changes and build a new
+image before updating the pin. There is no automatic online retry.
+`agent` and `lab` keep their separate environments.
+
+## Scope and cleanup
+
+- Jobs take regular files only from the Git commit shown in the output. The
+  launcher rejects dirty inputs by default. `--rev HEAD` deliberately tests
+  the last commit. `--rev <sha>` can select a locally available PR commit.
+  The result says nothing about later changes. Review committed inputs before
+  upload. Path filters cannot recognize every embedded secret.
+- Pinned jobs start offline. With no pin, or an explicit `--base`, project
+  jobs prepare trusted dependencies online and disable internet access
+  before running checks. The separate failure lab
+  retains its own network, retry and shutdown behavior. See below for how
+  to interpret an expected failure. No production or live provider checks run
+  by default.
+- For an isolated agent task, pipe only reviewed, nonsensitive source (UTF-8,
+  64 KiB maximum) into `amw-e2b agent python`, `amw-e2b agent node` or
+  `amw-e2b agent sh`. The sandbox starts with internet disabled, no checkout
+  and no host environment. The built-in input check is only a backstop.
+  Never include credentials, personal data, logs or customer payloads.
+- Each new job requests a fresh sandbox and stops it on exit, including
+  failures. Project sandboxes expire after ten minutes at most and snippets
+  after 90 seconds. A nonzero exit, interruption or unconfirmed cleanup
+  requires checking the sandbox status before retrying. There is no local
+  fallback. Treat remote output as untrusted text.
+- These checks supplement required CI, independent review and explicit
+  approvals. No agent gains permission to spend, send, deploy or merge.
+
+Run `python3 -B -m unittest discover -s scripts/e2b` for the offline launcher tests.
+
+## Failure lab runner
+
+Runs each registered AMW Preview `failure_lab` scenario in its own
+[E2B](https://e2b.dev) cloud sandbox. The 22 scenarios are T01 through T18,
+T20 and T24 through T26. Use `--list` for the IDs and tiers in your checkout.
 
 The scenarios live in this repository under `gateway/failure_lab/scenarios/`.
 They cover concurrent retries with the same request key, lost responses and
@@ -9,6 +107,20 @@ timeouts, crashes before and after dispatch, budget and revocation races,
 receipt tampering, and related failure modes. The same package also exists in
 `agentmiddleware/agent-middleware-api` (flat layout). This harness accepts either
 checkout via `--repo-root`.
+
+## Run one command
+
+From the repository root, set `E2B_API_KEY` in your shell or in the gitignored
+`.env` file. Use the secret beginning with `e2b_`. The shell value takes
+precedence. Keep the secret out of commits and logs.
+
+```bash
+uv run --locked --python 3.12 scripts/e2b/hello.py
+```
+
+The example creates one sandbox, prints its ID, runs `echo "Hello from E2B"`
+and prints stdout and the exit code. It lets the sandbox expire on E2B's
+default timeout. The failure lab below still shuts down its own sandboxes.
 
 ## Local dry run (no E2B key)
 
@@ -23,25 +135,46 @@ chmod +x scripts/e2b/run_failure_tests
 ```
 
 Dry run uses the same scenario selection and summary table as the E2B path.
-It does not create sandboxes and does not read `E2B_API_KEY`.
+It does not create sandboxes and does not read `E2B_API_KEY`. On POSIX each local
+scenario runs in a separate process group. A command timeout, SIGTERM or
+Ctrl-C stops the wrapper and its descendants in that group. On other
+platforms the runner terminates the direct child only.
+
+List mode needs no sandbox credentials. Payloads read regular files and directory trees from the committed revision, excluding local edits and untracked files.
 
 ## Reading the results
 
 `VERDICT` shows whether the scenario's claim held. `MATCHED EXPECTATION`
 compares that observation with the documented behavior. `RUNNER` can show
-`PASS` when the verdict is `FAIL`. Two scenarios deliberately check claims
-that go beyond the gateway's guarantees.
+`PASS` when the verdict is `FAIL`. T04, T17, T18 and T26 check claims
+that go beyond the gateway's guarantees, and T06 did until the duplicate guard
+became the default.
 
 - **T04, crash before dispatch.** If the gateway crashes just after recording
   the key, nothing has been reserved, charged or sent. Recovery can release the
   key so a retry reaches the tool for the first time. That contradicts the
   scenario's claim that a retry with the same key never reaches the tool.
-- **T06, agent restart with a new key.** The gateway treats a fresh key as a
-  new operation and can charge twice, even if the downstream tool deduplicates
-  the effect. Keep the original key when retrying the same business operation.
+  It normally shows `FAIL`, `yes`, `PASS`.
+- **T06, agent restart with a new key.** With the duplicate guard on (the
+  default), the gateway refuses a fresh key for the same permit, tool and
+  arguments, so T06 normally shows `PASS`, `yes`, `PASS`. Under a new permit,
+  with changed arguments, or with the guard set to `log` or `off`, the gateway
+  treats a fresh key as a new operation and can charge twice. Keep the original
+  key when retrying the same business operation.
+- **T17, agent restart under a new permit, and T18, agent restart with a
+  regenerated operation id.** The duplicate guard matches on the permit and a
+  request hash that covers every argument, so it misses both replans, and the
+  gateway executes or charges the refund again. Both normally show `FAIL`,
+  `yes`, `PASS`.
+- **T20 and T24 through T26, signed refund controls.** T20 preserves the
+  approved operation across a new permit. T24 also changes the tool's
+  `operation_id`. T25 checks that an independently approved equal installment
+  can execute. In T26 the issuer gives a replan a new `business_operation_id`.
+  The second effect falls outside the pilot's guarantee and the expected
+  output is `FAIL`, `yes`, `PASS`.
 
-Both cases normally show `FAIL`, `yes`, `PASS`. An unexpected result, a
-missing report or a failed command fails the runner and makes it exit nonzero.
+An unexpected result, a missing report or a failed command fails the runner
+and makes it exit nonzero.
 When a scenario process exits nonzero with empty stdout (common after exit
 137 / SIGKILL), the summary reports that exit status, with an out-of-memory
 hint for 137, instead of only "no scenario report". On exit 137 the E2B path
@@ -71,7 +204,9 @@ The payload uploaded to each sandbox contains only files committed at HEAD, so
 untracked local files and local edits never leave the machine. The runner needs git and a git
 checkout, and exits 2 without one. On top of that, any path component that
 matches a secret, database or virtualenv pattern (`.env*` including
-`.env.example`, `*.pem`, `*.key`, `*.db`, `.venv*`, and similar) is excluded.
+`.env.example`, `*.pem`, `*.key`, `*.db`, `.venv*`, and similar) is excluded,
+filters apply to the committed git path before any rename into the tarball, and
+a pack path that is a symlink (or resolves through one) is refused.
 
 Useful flags:
 
@@ -99,10 +234,8 @@ does not spend sandbox credits.
 E2B bills per second of running sandbox time. On the default base template
 (2 vCPU, 0.5 GiB RAM) that is about `$0.00003025` per second.
 
-A full run of fourteen scenarios with a concurrency cap of 10 creates fourteen
-sandboxes. Most of the bill is install and boot, not the scenario itself. A
-realistic full run is often on the order of `$0.10` to `$0.50` of usage,
-depending on how long `uv` install takes in each sandbox. The runner prints a
-usage estimate from summed sandbox durations after each E2B run.
+A full run creates one sandbox per scenario, with up to 10 running at a
+time by default. Installation and startup count toward usage. The runner
+prints a cost estimate from summed sandbox durations after each E2B run.
 
 Keep this workflow manual so E2B credits last.

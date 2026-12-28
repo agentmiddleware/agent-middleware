@@ -1,0 +1,16 @@
+{
+  "agent": "codex",
+  "correction": "Preserve the cumulative output from communicate and decode only a bounded tail when reporting a timeout.",
+  "date": "2026-12-17",
+  "id": "manual-2026-12-17-0b295736",
+  "path": "scripts/e2b/run_failure_tests",
+  "pattern": null,
+  "pr": 577,
+  "repo": "agentmiddleware/agent-middleware",
+  "resolved": false,
+  "reviewer": "cursor",
+  "severity": "blocking",
+  "source": "manual",
+  "url": "https://github.com/agentmiddleware/agent-middleware/pull/577",
+  "wrong": "The local timeout exception lost partial stdout from the last bounded poll."
+}

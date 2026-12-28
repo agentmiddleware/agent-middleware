@@ -46,6 +46,7 @@ from ..schemas.billing import (
     WalletStatus,
     WalletType,
 )
+from . import refund_ownership
 from .ownership import CallerIdentity, require_wallet_owner
 from .pricing import PROOF_SURFACE_CATEGORIES
 from .shadow_ledger import SimulatedChargeResult, get_shadow_ledger
@@ -801,6 +802,7 @@ class BillingEngine:
         recorded_velocity: tuple[datetime | None, datetime | None] | None = None
         velocity_period: tuple[datetime | None, datetime | None] = (None, None)
         notify_governed_freeze = False
+        governed_freeze = None
 
         try:
             async with self._session_factory()() as session:
@@ -929,6 +931,9 @@ class BillingEngine:
                             session=session,
                         )
                         notify_governed_freeze = velocity.should_freeze
+                        governed_freeze = (
+                            velocity.freeze_record if velocity.should_freeze else None
+                        )
                     else:
                         velocity = await velocity_monitor.check_and_record_charge(
                             wallet_id,
@@ -964,7 +969,10 @@ class BillingEngine:
                         operation_record.ledger_entry_id = charge.entry_id
                         session.add(operation_record)
             if notify_governed_freeze:
-                await velocity_monitor.notify_committed_freeze(wallet_id)
+                await velocity_monitor.notify_committed_freeze(
+                    wallet_id,
+                    freeze=governed_freeze,
+                )
             return charge
         except IntegrityError:
             # Standalone velocity committed before the transaction that just
@@ -1073,11 +1081,16 @@ class BillingEngine:
         charge_entry_id: str,
         description: str = "",
         caller: CallerIdentity,
+        dispatch_record_id: str | None = None,
     ) -> LedgerEntry:
         """Reverse a prior debit with a correlated refund ledger entry."""
         require_wallet_owner(caller, wallet_id)
         async with self._session_factory()() as session:
             async with session.begin():
+                if dispatch_record_id is not None:
+                    await refund_ownership.require_dispatch_owner(
+                        session, dispatch_record_id
+                    )
                 refund_entry_id = f"refund-{charge_entry_id}"
                 wallet_result = await session.execute(
                     select(WalletModel)

@@ -1,0 +1,118 @@
+{
+  "schemaVersion": 1,
+  "pullRequest": "https://github.com/agentmiddleware/agent-middleware/pull/591",
+  "testedCommit": "f4f120c01e68fc765e29e2b8ec1f8d2e869a840e",
+  "verification": "blocked",
+  "mergeReady": false,
+  "githubCI": {
+    "url": "https://github.com/agentmiddleware/agent-middleware/actions/runs/50469149676",
+    "runId": 50469149676,
+    "attempt": 1,
+    "event": "workflow_dispatch",
+    "status": "completed",
+    "conclusion": "failure",
+    "testsStarted": false,
+    "blocker": "The job was not started because your account is locked due to a billing issue."
+  },
+  "localEnvironment": {
+    "platform": "macOS",
+    "python": "3.12",
+    "node": [
+      "22.23.5",
+      "24.23.0"
+    ],
+    "checkout": "clean detached checkout of testedCommit",
+    "execution": "serial check groups with no application credentials supplied"
+  },
+  "localChecks": [
+    {
+      "name": "uptime-python",
+      "command": "python3 -m unittest discover -s scripts/ops -p test_uptime_probe.py",
+      "exitCode": 0,
+      "status": "passed",
+      "tests": 11
+    },
+    {
+      "name": "uptime-json",
+      "command": "bash scripts/ci/uptime-api-json-acceptance.sh",
+      "exitCode": 1,
+      "status": "failed",
+      "platformBlocker": "Requires GNU date timestamp formatting; macOS BSD date rejects the millisecond arithmetic, and GNU date is not installed."
+    },
+    {
+      "name": "uptime-cadence",
+      "command": "node --test scripts/ci/uptime-cadence.test.mjs",
+      "node": "22.23.5",
+      "exitCode": 0,
+      "status": "passed",
+      "tests": 7,
+      "pass": 7,
+      "fail": 0,
+      "skipped": 0
+    },
+    {
+      "name": "engine-review-gate",
+      "command": "node --test scripts/ci/engine-review-pass.test.mjs",
+      "node": "22.23.5",
+      "exitCode": 0,
+      "status": "passed",
+      "tests": 109,
+      "pass": 109,
+      "fail": 0,
+      "skipped": 0
+    },
+    {
+      "name": "publish-registry-gates",
+      "command": "bash scripts/ci/publish-mcp-registry-gates.test.sh",
+      "exitCode": 0,
+      "status": "passed"
+    },
+    {
+      "name": "project-discovery",
+      "command": "python3 .github/scripts/detect_projects.py",
+      "exitCode": 0,
+      "status": "passed"
+    },
+    {
+      "name": "site-node22",
+      "command": "node --test --test-concurrency=1 'site/test_*.mjs'",
+      "node": "22.23.5",
+      "exitCode": 0,
+      "status": "passed",
+      "tests": 122,
+      "pass": 122,
+      "fail": 0,
+      "skipped": 0
+    },
+    {
+      "name": "site-node24",
+      "command": "node --test --test-concurrency=1 'site/test_*.mjs'",
+      "node": "24.23.0",
+      "exitCode": 0,
+      "status": "passed",
+      "tests": 122,
+      "pass": 122,
+      "fail": 0,
+      "skipped": 0
+    },
+    {
+      "name": "correction-checks",
+      "command": "python3 scripts/correction_loop/checks.py",
+      "exitCode": 0,
+      "status": "passed"
+    }
+  ],
+  "localSummary": {
+    "checkGroups": 9,
+    "passed": 8,
+    "failed": 1
+  },
+  "notVerified": [
+    "Full Linux Python and Node project matrices",
+    "PostgreSQL concurrency and migration proof jobs",
+    "Container image smoke checks",
+    "Python browser and receipt checks",
+    "Required GitHub license, secret-scan, CI and independent-review checks"
+  ],
+  "nextAction": "After the account owner resolves GitHub billing, rerun the required workflows on the latest PR commit. Do not treat this local subset as a full CI pass."
+}

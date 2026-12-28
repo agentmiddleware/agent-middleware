@@ -116,6 +116,7 @@ from app.routers.mcp import (
     TerminalRecordContendedError,
     ToolExecutionError,
     ToolPermissionDenied,
+    _demo_echo_replay_only,
     _ensure_local_mcp_tools_registered,
     _handle_tools_call,
     _handle_tools_list,
@@ -123,7 +124,9 @@ from app.routers.mcp import (
     _intent_header,
     _internal_error,
     _json_nesting_depth_exceeds,
+    _mcp_body_limit,
     _loads_strict_json,
+    _public_jsonrpc_message,
     _terminal_record_contended_data,
     _value_error_jsonrpc_code,
     _verified_enterprise_principal,
@@ -132,10 +135,13 @@ from app.schemas.trust import PermitCreateRequest
 from app.services.agent_money import get_agent_money
 from app.services.idempotency import (
     IdempotencyConflictError,
+    IdempotencyCreationDisabledError,
     IdempotencyFence,
     IdempotencyInProgressError,
     InvalidIdempotencyKeyError,
+    InvalidIntentIdError,
     get_idempotency_service,
+    resolve_caller_intent_id,
     resolve_client_idempotency_key,
 )
 from app.services.mcp_generator import MCP_SERVER_VERSION, McpGenerator
@@ -444,6 +450,41 @@ def _effective_unkeyed_retry_window(
     return min(window, max(ttl_seconds, 0))
 
 
+def _client_key_required_tools() -> set[str]:
+    """Parsed ``MCP_IDEMPOTENCY_KEY_REQUIRED_TOOLS``."""
+    return {
+        item.strip()
+        for item in get_settings().MCP_IDEMPOTENCY_KEY_REQUIRED_TOOLS.split(",")
+        if item.strip()
+    }
+
+
+async def unmatched_client_key_required_tools() -> list[str]:
+    """Listed names that match no executable tool, so protect nothing."""
+    listed = _client_key_required_tools() - {"*"}
+    if not listed:
+        return []
+    services = await get_service_registry().list_executable()
+    return sorted(listed - {service["service_id"] for service in services})
+
+
+def _client_key_required(record: dict[str, Any] | None) -> bool:
+    """Whether this tool is listed in MCP_IDEMPOTENCY_KEY_REQUIRED_TOOLS.
+
+    A listed tool gets no derived retry key: the retry window only covers a
+    retry that arrives inside it, and a later one would dispatch and bill
+    again. ``*`` lists every upstream-backed tool.
+    """
+    if record is None:
+        return False
+    listed = _client_key_required_tools()
+    if not listed:
+        return False
+    if "*" in listed and record.get("execution_backend") == "upstream_mcp":
+        return True
+    return record.get("service_id") in listed
+
+
 async def _acquire_unkeyed_retry_lock(wallet_id: str, lock_key: str) -> str:
     """Serialize slot selection for one call identity; return the lock row id.
 
@@ -493,7 +534,7 @@ async def _resolve_unkeyed_retry(
     *,
     auth: AuthContext,
     tool_name: str,
-    record: dict[str, Any],
+    record: dict[str, Any] | None,
     arguments: dict[str, Any],
     requires_human_approval: bool,
     map_mcp_errors: bool = True,
@@ -502,7 +543,8 @@ async def _resolve_unkeyed_retry(
 
     Returns ``(idempotency_key, permit_id)``, or None when no slot applies and
     the caller must refuse the unkeyed call (SEL-498): read-only tools (a replay would serve a
-    stale read), the window disabled, or an enterprise bearer that fails
+    stale read), the window disabled, a tool listed in
+    MCP_IDEMPOTENCY_KEY_REQUIRED_TOOLS, or an enterprise bearer that fails
     verification (the governed pipeline denies that call regardless).
 
     Under a per-identity lock:
@@ -520,7 +562,9 @@ async def _resolve_unkeyed_retry(
         tenant=auth.tenant, requires_human_approval=requires_human_approval
     )
     wallet_id = auth.wallet_id
-    if window <= 0 or not wallet_id or record.get("read_only"):
+    if window <= 0 or not wallet_id or (record is not None and record.get("read_only")):
+        return None
+    if _client_key_required(record):
         return None
     try:
         principal = _verified_enterprise_principal(auth.enterprise_bearer_token)
@@ -535,8 +579,11 @@ async def _resolve_unkeyed_retry(
     )
     idem = get_idempotency_service()
     lock_key = "ulock-" + identity[:48]
+    # Read-only recovery of a prior slot needs no mint lock or fence.
+    lock_record_id = None
     try:
-        lock_record_id = await _acquire_unkeyed_retry_lock(wallet_id, lock_key)
+        if record is not None:
+            lock_record_id = await _acquire_unkeyed_retry_lock(wallet_id, lock_key)
     except IdempotencyInProgressError as exc:
         if map_mcp_errors:
             raise _mcp_error(-32005, "idempotency_in_progress") from exc
@@ -574,7 +621,9 @@ async def _resolve_unkeyed_retry(
             tool_name=tool_name,
             record=record,
             client_key=key,
-            lock_fence=(_UNKEYED_RETRY_LOCK_ENDPOINT, lock_key, lock_record_id),
+            lock_fence=(_UNKEYED_RETRY_LOCK_ENDPOINT, lock_key, lock_record_id)
+            if lock_record_id is not None
+            else None,
             requires_human_approval=requires_human_approval,
             map_mcp_errors=map_mcp_errors,
         )
@@ -582,20 +631,21 @@ async def _resolve_unkeyed_retry(
     finally:
         # Shielded so a cancelled request still releases its lock row
         # instead of blocking the identity until the stale threshold.
-        with anyio.CancelScope(shield=True):
-            await idem.abandon(
-                wallet_id=wallet_id,
-                endpoint=_UNKEYED_RETRY_LOCK_ENDPOINT,
-                idempotency_key=lock_key,
-                expected_record_id=lock_record_id,
-            )
+        if lock_record_id is not None:
+            with anyio.CancelScope(shield=True):
+                await idem.abandon(
+                    wallet_id=wallet_id,
+                    endpoint=_UNKEYED_RETRY_LOCK_ENDPOINT,
+                    idempotency_key=lock_key,
+                    expected_record_id=lock_record_id,
+                )
 
 
 async def _mint_auto_permit(
     *,
     auth: AuthContext,
     tool_name: str,
-    record: dict[str, Any],
+    record: dict[str, Any] | None,
     client_key: str | None,
     requires_human_approval: bool = False,
     map_mcp_errors: bool = True,
@@ -606,7 +656,8 @@ async def _mint_auto_permit(
     The governed replay hash covers the permit id, so a retried idempotency
     key must resolve to the SAME auto-minted permit — mint through an
     idempotency record keyed off the client's key. Generated keys are unique
-    per call and skip this bookkeeping.
+    per call and skip this bookkeeping. A missing dedicated echo record
+    allows only recovery of a previously minted permit for the same key.
     """
     wallet_id = auth.wallet_id
     if not wallet_id:  # narrowed by the caller; fail closed regardless
@@ -616,7 +667,7 @@ async def _mint_auto_permit(
     ttl_seconds = _auto_permit_ttl_seconds(
         tenant=auth.tenant, requires_human_approval=requires_human_approval
     )
-    budget = _tool_call_budget(record)
+    budget = _tool_call_budget(record) if record is not None else None
     if auth.tenant == "demo":
         demo_tools = settings.demo_allowed_tools_list
         if (
@@ -636,22 +687,31 @@ async def _mint_auto_permit(
         credit_cap = settings.DEMO_AUTO_PERMIT_MAX_CREDITS
         if settings.DEMO_MAX_PERMIT_CREDITS is not None:
             credit_cap = min(credit_cap, settings.DEMO_MAX_PERMIT_CREDITS)
-        if budget > credit_cap:
+        if budget is not None and budget > credit_cap:
             error = PermitError("demo_auto_permit_budget_exceeded")
             if map_mcp_errors:
                 raise _permit_error(error, tool_name=tool_name, record=record)
             raise error
-    permit_request = PermitCreateRequest(
-        issuer_wallet_id=wallet_id,
-        subject_wallet_id=wallet_id,
-        subject_key_id=auth.key_id,
-        allowed_tools=[tool_name],
-        max_credits=budget,
-        expires_at=utc_now() + timedelta(seconds=ttl_seconds),
-        requires_human_approval=requires_human_approval,
-    )
+
+    def unavailable() -> Exception:
+        message = f"Tool not found: {tool_name}"
+        return _mcp_error(-32001, message) if map_mcp_errors else ValueError(message)
+
+    permit_request = None
+    if budget is not None:
+        permit_request = PermitCreateRequest(
+            issuer_wallet_id=wallet_id,
+            subject_wallet_id=wallet_id,
+            subject_key_id=auth.key_id,
+            allowed_tools=[tool_name],
+            max_credits=budget,
+            expires_at=utc_now() + timedelta(seconds=ttl_seconds),
+            requires_human_approval=requires_human_approval,
+        )
 
     if not client_key:
+        if permit_request is None:
+            raise unavailable()
         try:
             permit = await get_permit_service().create_permit(
                 permit_request, subject_key_id=auth.key_id, auth=auth
@@ -682,7 +742,10 @@ async def _mint_auto_permit(
             idempotency_key=mint_key,
             request_payload=mint_payload,
             fence=lock_fence,
+            allow_new_record=permit_request is not None,
         )
+    except IdempotencyCreationDisabledError as exc:
+        raise unavailable() from exc
     except IdempotencyConflictError as exc:
         if map_mcp_errors:
             raise _mcp_error(-32003, "idempotency_key_reused") from exc
@@ -694,6 +757,8 @@ async def _mint_auto_permit(
     mint_replay = mint_begun.replay
     if mint_replay and mint_replay.response_json:
         return mint_replay.response_json["permit_id"]
+    if permit_request is None:
+        raise unavailable()
 
     # Any mint failure (PermitError, PermitWriteContendedError, another
     # exception, or cancellation) releases only this attempt's row, so a
@@ -764,6 +829,25 @@ def _delivery_uncertain_tool_result(
     return payload
 
 
+def _caller_intent_id(params: mcp_types.CallToolRequestParams) -> str | None:
+    """Resolve optional caller intent_id from _meta and legacy mcpContext."""
+    sources: list[tuple[str, object]] = []
+    meta = getattr(params.meta, "model_extra", None) or {}
+    if "io.agentmiddleware/intent_id" in meta:
+        value = meta["io.agentmiddleware/intent_id"]
+        if value is not None:
+            sources.append(('params._meta["io.agentmiddleware/intent_id"]', value))
+    legacy = (params.model_extra or {}).get("mcpContext")
+    if isinstance(legacy, dict) and legacy.get("intent_id") is not None:
+        sources.append(("params.mcpContext.intent_id", legacy["intent_id"]))
+    elif legacy is not None and not isinstance(legacy, dict):
+        raise _mcp_error(-32602, "Invalid params: mcpContext must be an object")
+    try:
+        return resolve_caller_intent_id(sources)
+    except InvalidIntentIdError as exc:
+        raise _mcp_error(-32602, str(exc), exc.as_error_data()) from exc
+
+
 async def _governed_tools_call(
     *,
     auth: AuthContext,
@@ -773,6 +857,7 @@ async def _governed_tools_call(
     request_id: str | None,
     permit_id: str | None = None,
     intent_header: str | None = None,
+    intent_id: str | None = None,
 ) -> dict[str, Any]:
     """Use the supplied permit or mint one when allowed, then invoke the tool."""
     if not tool_name:
@@ -796,7 +881,9 @@ async def _governed_tools_call(
     # require a prior tools/list before they resolve here.
     _ensure_local_mcp_tools_registered()
     record = get_service_registry().get_local(tool_name)
-    if record is None and not permit_id:
+    if not permit_id and _demo_echo_replay_only(auth, tool_name):
+        record = None
+    elif record is None and not permit_id:
         # No permit is minted for a tool that does not exist. With an explicit
         # permit the governed pipeline decides instead: it checks the permit's
         # allowlist first, so an unnamed tool is a -32003 permit denial with a
@@ -857,9 +944,7 @@ async def _governed_tools_call(
     # (SEL-484). Keyed calls are untouched.
     resolved = None
     if client_idempotency_key is None and permit_id is None:
-        # The -32001 above already refused unknown tools without a permit, so
-        # record is resolved for this unkeyed auto-mint path (#232 + #233).
-        assert record is not None
+        # A missing dedicated echo can still replay a live retry slot.
         resolved = await _resolve_unkeyed_retry(
             auth=auth,
             tool_name=tool_name,
@@ -872,7 +957,8 @@ async def _governed_tools_call(
     else:
         if not client_idempotency_key:
             # No client key and no deterministic retry slot (read-only tool,
-            # window 0, or an unverifiable enterprise bearer). A random
+            # window 0, a tool listed in MCP_IDEMPOTENCY_KEY_REQUIRED_TOOLS,
+            # or an unverifiable enterprise bearer). A random
             # per-attempt key would let a lost-response retry dispatch and
             # bill twice, so refuse before any permit, dispatch, or charge
             # (SEL-498 / #208).
@@ -881,8 +967,6 @@ async def _governed_tools_call(
             )
         idempotency_key = client_idempotency_key
         if not permit_id:
-            if record is None:  # Checked before any auto-mint.
-                raise RuntimeError("auto-permit mint requires a resolved tool record")
             permit_id = await _mint_auto_permit(
                 auth=auth,
                 tool_name=tool_name,
@@ -898,6 +982,7 @@ async def _governed_tools_call(
             "wallet_id": auth.wallet_id,
             "permit_id": permit_id,
             "idempotency_key": idempotency_key,
+            **({"intent_id": intent_id} if intent_id is not None else {}),
         },
     }
     request_payload = {
@@ -1005,16 +1090,23 @@ async def _governed_tools_call(
         data = dict(e.extra_data)
         if e.receipt:
             data["receipt"] = e.receipt
-        # The tool's own exception text stays in the server log: a tool
-        # failure answers the canned reason code, as on /mcp/messages.
-        message = "tool_execution_failed" if e.tool_originated else str(e)
+        # Same message as /mcp/messages for the same error: a stable reason
+        # code passes through bare, and a tool's own exception text never
+        # travels. That includes the text after ``refund_failed;``, which the
+        # stored reason carries for the audit trail.
+        message = _public_jsonrpc_message(e, code=e.jsonrpc_code)
         raise _mcp_error(e.jsonrpc_code, message, data or None) from e
     except ToolExecutionError as e:
         logger.error("mcp_tool_execution_failed surface=/mcp request_id=%s", request_id)
         raise _mcp_error(TOOL_FAILURE_JSONRPC_CODE, "tool_execution_failed") from e
     except PermissionError as e:
-        raise _mcp_error(-32003, str(e)) from e
+        raise _mcp_error(-32003, _public_jsonrpc_message(e, code=-32003)) from e
     except InvalidIdempotencyKeyError as e:
+        raise _mcp_error(-32602, str(e), e.as_error_data()) from e
+    except InvalidIntentIdError as e:
+        # Mid-execution refusals (for example local tools that reject
+        # intent_id) must keep reason_code/source/remediation on the wire,
+        # matching /mcp/messages and REST invoke.
         raise _mcp_error(-32602, str(e), e.as_error_data()) from e
     except ToolArgumentsInvalid as e:
         raise _mcp_error(-32602, str(e), e.as_error_data()) from e
@@ -1025,7 +1117,7 @@ async def _governed_tools_call(
         if code is None:
             error = _internal_error(e, surface="/mcp", request_id=request_id)
             raise _mcp_error(error["code"], error["message"], error["data"]) from e
-        raise _mcp_error(code, str(e)) from e
+        raise _mcp_error(code, _public_jsonrpc_message(e, code=code)) from e
     except McpError:
         raise
     except Exception as e:
@@ -1088,6 +1180,7 @@ def _build_standard_mcp_server() -> Server:
                 arguments=req.params.arguments or {},
                 client_idempotency_key=client_key,
                 intent_header=_intent_header(http_request),
+                intent_id=_caller_intent_id(req.params),
                 permit_id=permit_id,
                 request_id=request_id,
             )
@@ -1245,6 +1338,20 @@ class _SdkTransportResponse(Response):
             if message["type"] != "http.request":
                 break
             body.extend(message.get("body", b""))
+            if len(body) > _mcp_body_limit():
+                too_large = JSONResponse(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {
+                            "code": -32600,
+                            "message": "Request body too large",
+                        },
+                    },
+                    status_code=413,
+                )
+                await too_large(scope, receive, send)
+                return
             if not message.get("more_body", False):
                 break
 

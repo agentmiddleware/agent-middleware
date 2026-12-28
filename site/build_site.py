@@ -41,17 +41,18 @@ CONTACT_FIELDS = {
 BOOKING_TOKEN = "@@PUBLIC_BOOKING_URL@@"
 BOOKING_CONTEXT_TOKEN = "@@BOOKING_CONTEXT@@"
 PILOT_EMAIL_TOKEN = "@@PILOT_EMAIL_HREF@@"
-PILOT_EMAIL_BODY = """One tool paid pilot enquiry
+PILOT_EMAIL_BODY = """One-tool staging pilot
 
-1. Tool or action (synthetic or redacted only):
-2. What goes wrong on retry:
-3. How we check whether the action ran:
-4. Cost of one duplicate or unproven call (money, recovery hours, or customer consequence; measured or estimated):
-5. Budget owner and target decision date:
+Use a synthetic or redacted example. Do not include production secrets, credentials, or customer data.
 
-Optional workflow assumptions: monthly actions, baseline duplicate rate, expected reduction, and total monthly cost.
+1. Which tool does your agent call, and what does it change?
 
-Do not include production secrets, credentials, or customer data.
+2. What’s uncertain when the agent retries?
+
+Optional details for scoping the pilot
+3. How do you check whether the action ran once?
+4. What does a duplicate or unconfirmed action cost in money, time, or customer impact?
+5. Who owns the budget and when do they expect to decide?
 """
 BOOKING_FIELD = "PUBLIC_BOOKING_URL"
 # Markup that only makes sense with a booking link sits between these two
@@ -81,8 +82,6 @@ SITE_PARTIALS = {
 }
 STYLES_CSS_VERSION_TOKEN = "@@STYLES_CSS_VERSION@@"
 CONCEPT_CSS_VERSION_TOKEN = "@@CONCEPT_CSS_VERSION@@"
-COMPARE_CSS_VERSION_TOKEN = "@@COMPARE_CSS_VERSION@@"
-COMPARE_JS_VERSION_TOKEN = "@@COMPARE_JS_VERSION@@"
 BUILD_DATE_TOKEN = "@@BUILD_DATE@@"
 FAQ_JSONLD_TOKEN = "@@FAQ_JSONLD@@"
 HERO_CONSOLE_TOKEN = "@@HERO_CONSOLE@@"
@@ -105,9 +104,16 @@ TEXT_ASSETS = (
     "pilot/index.html",
     "proof/index.html",
     "compare/index.html",
+    "compare/mcp-gateways-retry-safety/index.html",
     "concept/index.html",
     "demo-key/index.html",
     "try/index.html",
+    "what-is-agent-middleware/index.html",
+    "guides/idempotent-agent-tool-calls/index.html",
+    "guides/agent-refunded-twice-after-timeout/index.html",
+    "guides/ai-agent-spending-cap-and-expiry/index.html",
+    "guides/prove-ai-agent-refund-ran/index.html",
+    "guides/ai-agent-tool-call-timeout-retry/index.html",
     "404.html",
     "sitemap.xml",
     ".well-known/security.txt",
@@ -125,36 +131,49 @@ COPY_ASSETS = (
     "arcade-boot.js",
     "arcade.css",
     "arcade.js",
+    "article.css",
     "fonts",
     "fonts.css",
     "analytics.js",
     "posthog.js",
     "demo-client.js",
     "home-key.js",
+    "experience.css",
+    "retry-demo.js",
+    "docs-ui.css",
+    "docs-ui.js",
     "pilot-fit.js",
     "pilot",
     "compare",
     "concept",
     "demo-key",
     "try",
+    "what-is-agent-middleware",
+    "guides",
     "favicon.svg",
     "e2b-startups-badge-black.svg",
+    "gateway.svg",
     "social-card.png",
     "proof",
     "robots.txt",
     "sitemap.xml",
     "styles.css",
+    "home.css",
     "utm-capture.js",
     "wave.js",
 )
 REQUIRED_PUBLIC_ASSETS = (
     *SITE_PARTIALS.values(),
+    "partials/request-keys.txt",
     *TEXT_ASSETS,
     *COPY_ASSETS,
     "demo-key/demo-key.js",
     "try/try.css",
     "try/try.js",
     "proof/receipt.json",
+    "proof/retry-trace.json",
+    "proof/replay/receipt.json",
+    "proof/replay/trust-keys.json",
     "proof/trust-keys.json",
     # The standalone offline verifier ships with the page that documents it.
     # COPY_ASSETS already copies the whole proof/ directory; listing the file
@@ -694,7 +713,7 @@ def render_latency_line(transcript: dict) -> str:
 def published_receipt_fields() -> tuple[str, dict[str, str]]:
     """Render the sample from signing_input even if the proof script never runs.
 
-    Use the same claims as proof.js. Only the offline verifier gives a verdict.
+    Building the sample does not itself establish a signature verdict.
     """
     try:
         bundle = json.loads(LIVE_RECEIPT.read_text(encoding="utf-8"))
@@ -940,7 +959,17 @@ def render_site(output: Path, environment: dict[str, str]) -> None:
     issued_date, proof_fields = published_receipt_fields()
     markup_replacements[PROOF_RECEIPT_ISSUED_TOKEN] = issued_date
     text_replacements[PROOF_RECEIPT_ISSUED_TOKEN] = issued_date
+    text_replacements["@@REQUEST_KEYS@@"] = (
+        (SITE_ROOT / "partials/request-keys.txt").read_text(encoding="utf-8").strip()
+    )
     markup_replacements.update(proof_fields)
+    # Inline the local drawing so layer motion honors saved accessibility settings.
+    markup_replacements["@@GATEWAY_DIAGRAM@@"] = (SITE_ROOT / "gateway.svg").read_text(
+        encoding="utf-8"
+    )
+    markup_replacements["@@PILOT_PATH@@"] = (
+        SITE_ROOT / "pilot/test-path.svg"
+    ).read_text(encoding="utf-8")
     _require_declared_fonts()
     partials = {
         token: (SITE_ROOT / path).read_text(encoding="utf-8").strip()
@@ -951,12 +980,6 @@ def render_site(output: Path, environment: dict[str, str]) -> None:
     ).hexdigest()[:8]
     concept_version = hashlib.sha256(
         (SITE_ROOT / "concept/concept.css").read_bytes()
-    ).hexdigest()[:8]
-    compare_css_version = hashlib.sha256(
-        (SITE_ROOT / "compare/compare.css").read_bytes()
-    ).hexdigest()[:8]
-    compare_js_version = hashlib.sha256(
-        (SITE_ROOT / "compare/compare.js").read_bytes()
     ).hexdigest()[:8]
     try:
         generated_docs = build_docs()
@@ -1019,8 +1042,6 @@ def render_site(output: Path, environment: dict[str, str]) -> None:
                 )
             rendered = rendered.replace(STYLES_CSS_VERSION_TOKEN, styles_version)
             rendered = rendered.replace(CONCEPT_CSS_VERSION_TOKEN, concept_version)
-            rendered = rendered.replace(COMPARE_CSS_VERSION_TOKEN, compare_css_version)
-            rendered = rendered.replace(COMPARE_JS_VERSION_TOKEN, compare_js_version)
         if posthog_config:
             rendered = rendered.replace(POSTHOG_CONFIG_TOKEN, posthog_config)
         else:

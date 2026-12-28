@@ -1,0 +1,16 @@
+{
+  "agent": "codex",
+  "correction": "Run an in-process signed restart, read back its measured receipts and consumed binding, then mutate independent copies for each negative case. Use gateway-issued wallet, key and permit IDs for grant checks.",
+  "date": "2026-12-27",
+  "id": "manual-2026-12-27-735a0208",
+  "path": "gateway/tests/test_failure_lab_intent.py",
+  "pattern": null,
+  "pr": 718,
+  "repo": "agentmiddleware/agent-middleware",
+  "resolved": false,
+  "reviewer": "chatgpt-codex-connector[bot]",
+  "severity": "blocking",
+  "source": "manual",
+  "url": "https://github.com/agentmiddleware/agent-middleware/pull/718",
+  "wrong": "T20 grader tests built receipt IDs, grants and a binding by hand, so they could pass against a shape that the gateway never emits."
+}

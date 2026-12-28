@@ -10,6 +10,7 @@ shape; this test pins the money.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -95,6 +96,16 @@ async def test_openai_tool_call_retry_is_one_governed_action(
             assert first.receipt.outcome == "success"
             assert first.receipt.credits_charged == Decimal("2")
             assert first.idempotency_key == "oai-call_openai_1"
+
+            # A lagging process still holding pre-dispatch snapshots must
+            # never erase the IDs that the successful worker already saved.
+            keys = JsonFileOperationKeyStore(store)
+            operation = keys.get_operation(first.tool_call_id)
+            permit = keys.get_permit(operation.permit_idempotency_key)
+            keys.put_operation(replace(operation, receipt_id=None, permit_id=None))
+            keys.put_permit(replace(permit, permit_id=None))
+            assert keys.get_operation(first.tool_call_id) == operation
+            assert keys.get_permit(operation.permit_idempotency_key) == permit
 
             # Same process retry.
             again = await first_process.run(_tool_call("call_openai_1"))

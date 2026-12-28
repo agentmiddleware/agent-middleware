@@ -1,0 +1,17 @@
+{
+  "type": "event_callback",
+  "token": "TEST-ONLY-legacy-token",
+  "team_id": "T_TEST",
+  "api_app_id": "A_TEST",
+  "event_id": "Ev_THREAD_REPLY",
+  "event_time": 1700000001,
+  "event": {
+    "type": "message",
+    "user": "U_APPROVER",
+    "text": "status",
+    "ts": "1700000001.000100",
+    "thread_ts": "1700000000.000100",
+    "channel": "C_CONNECT",
+    "event_ts": "1700000001.000100"
+  }
+}

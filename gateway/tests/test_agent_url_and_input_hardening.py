@@ -277,7 +277,10 @@ class TestOutboundUrlGuard:
 
         monkeypatch.setattr(get_settings(), "ALLOW_PRIVATE_NETWORK_TARGETS", False)
         monkeypatch.setattr(url_guard, "_resolve_host", resolve)
-        assert await url_guard.pin_outbound_url("http://8.8.8.8/") == (None, "8.8.8.8")
+        assert await url_guard.pin_outbound_url("http://8.8.8.8/") == (
+            None,
+            ("8.8.8.8",),
+        )
         assert dns_calls == []
 
     @pytest.mark.anyio

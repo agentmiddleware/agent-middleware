@@ -22,8 +22,11 @@ completeness. See the [verification guide](TRANSPARENCY.md).
 
 ## Rollback boundary
 
-Stop writers and sealers and reverse 062 first. Downgrade to 060 refuses
-while any head exists. It otherwise drops all three tables, so independently
-verify that leaves and checkpoints are also empty. Preserve any populated
-or inconsistent log and roll forward. If logging must be interrupted,
-record the coverage gap and exclude it from absence claims.
+Stop writers and sealers and reverse 062 first. Use the guarded revision
+061 downgrade that checks all three tables before dropping any. Earlier
+images checked only the heads table. The downgrade to 060 requires the
+heads, leaves and checkpoints tables to exist and all three to be empty.
+PostgreSQL refuses immediately when it cannot lock them. Check for active
+sessions before retrying. Preserve any populated or inconsistent log and
+roll forward. If logging must be interrupted, record the coverage gap and
+exclude it from absence claims.

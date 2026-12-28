@@ -1,10 +1,8 @@
 """Auth boundaries and idempotency-key identity for the LangChain wrapper.
 
-The shared client strips surrounding whitespace before it puts an idempotency
-key on the wire, and the server keeps that text as the key. The permit cache
-has to use the same text. These tests also check that a bad call is refused
-before a permit or a wallet read is sent, and that a denied call is not
-reported as a successful receipt.
+A key must stay unchanged from validation through dispatch. These tests
+also check that a bad call is refused before a permit or wallet read and
+that a denial never produces a successful receipt.
 """
 
 import ast
@@ -132,12 +130,21 @@ def _client(handler) -> B2AClient:
 
 
 @pytest.mark.asyncio
-async def test_padded_permit_key_reuses_one_permit_body():
-    """Surrounding whitespace is not a second permit.
+@pytest.mark.parametrize("field", ["idempotency_key", "permit_idempotency_key"])
+@pytest.mark.parametrize(
+    "key", [" job-1", "job-1 ", "\tjob-1", "job-1\n", "\u00a0job-1", "jo\x00b-1"]
+)
+async def test_bad_key_does_not_reach_permit_or_invocation(field, key):
+    gateway = _Gateway()
+    async with _client(gateway) as client:
+        tool = get_mcp_tools(client, wallet_id="wallet-1")[0]
+        with pytest.raises(ValueError, match=field):
+            await tool.ainvoke(_call(**{field: key}))
+    assert gateway.api_keys == []
 
-    The client sends the stripped key. Caching the raw string builds a new
-    expiry for the same wire key, and the server then rejects the replay.
-    """
+
+@pytest.mark.asyncio
+async def test_repeated_permit_key_reuses_one_permit_body():
     gateway = _Gateway()
     client = _client(gateway)
     tool = get_mcp_tools(client, wallet_id="wallet-1")[0]
@@ -146,7 +153,7 @@ async def test_padded_permit_key_reuses_one_permit_body():
         await tool.ainvoke(
             _call(
                 idempotency_key="invoke-1",
-                permit_idempotency_key="  permit-key\n",
+                permit_idempotency_key="permit-key",
             )
         )
     )
@@ -570,3 +577,32 @@ async def test_nonfinite_budget_and_ttl_are_refused_at_tool_creation(field: str,
         assert gateway.permit_keys == []
     finally:
         await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", [float("nan"), float("inf"), object(), "\ud800", {1: "x"}])
+async def test_invalid_nested_arguments_do_not_mint_permit(invalid):
+    gateway = _Gateway()
+    async with _client(gateway) as client:
+        tool = get_mcp_tools(client, wallet_id="wallet-1")[0]
+        with pytest.raises(ValueError, match="arguments"):
+            await tool.ainvoke(_call(arguments={"query": [{"value": invalid}]}))
+        assert gateway.api_keys == []
+
+
+@pytest.mark.asyncio
+async def test_permit_wait_cannot_change_tool_arguments():
+    supplied = {"query": [{"value": "original"}]}
+    sent = []
+
+    async def handler(request):
+        if request.url.path == "/v1/permits":
+            supplied["query"][0]["value"] = "changed"
+            return httpx.Response(201, json=_permit_payload())
+        sent.append(json.loads(request.content)["params"]["arguments"])
+        return _invoke_response(request)
+
+    async with _client(handler) as client:
+        tool = get_mcp_tools(client, wallet_id="wallet-1")[0]
+        await tool.ainvoke(_call(arguments=supplied))
+    assert sent == [{"query": [{"value": "original"}]}]

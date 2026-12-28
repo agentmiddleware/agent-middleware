@@ -43,24 +43,32 @@ provisioning enabled. State and the signing key persist under
 
 ### Using the hosted endpoint instead
 
-To use the hosted gateway, you do not need `make quickstart` or step 1. [Get an
-API key](https://www.agentmiddleware.dev/demo-key/), then in a terminal in the
-parent directory that contains `agent-middleware`:
+The hosted demo requires `partner.echo`. If the tool is unavailable or
+key issuance returns HTTP 503, use the local steps above or
+[verify a published sample offline](https://www.agentmiddleware.dev/proof/).
+A separate local call cannot recover an interrupted hosted call. For that,
+[check the original outcome](https://www.agentmiddleware.dev/demo-key/#check-call).
+
+To use the hosted demo, skip `make quickstart` and step 1. [Get a demo
+key](https://www.agentmiddleware.dev/demo-key/). In Bash, start in the
+parent directory that contains `agent-middleware`. Paste the key when prompted.
 
 ```bash
 cd agent-middleware/gateway
 export API_URL=https://api.agentmiddleware.dev
-export AMW_MCP_URL=https://api.agentmiddleware.dev/mcp
-export AGENT_API_KEY='REPLACE_WITH_YOUR_API_KEY'
+export AMW_MCP_URL="$API_URL/mcp"
+export AMW_TOOL=partner.echo
+unset AMW_PERMIT_ID
+read -rs -p "Demo API key: " AGENT_API_KEY </dev/tty
+printf '\n'
+export AGENT_API_KEY
 ```
 
-Then continue at step 2. The included client reads `AMW_MCP_URL`
-and `AGENT_API_KEY` and sends the key as the `X-API-Key` header. Set
-`AMW_TOOL` if your key is allowed a different tool than `partner.notes.write`.
-The `data/dogfood_partner_notes.jsonl` check in step 2 applies only to the
-local server.
+Once you have a key and `partner.echo` is available, continue at step 2.
+The demo tenant can issue a bounded permit for `partner.echo` automatically. The example sends a `message` to that tool.
+The note count check applies only to the local server.
 
-### 1. Provision a local key
+### 1. Provision a local key and issue a permit
 
 Open a second terminal in the parent directory that contains
 `agent-middleware`:
@@ -68,31 +76,64 @@ Open a second terminal in the parent directory that contains
 ```bash
 cd agent-middleware/gateway
 export API_URL=http://127.0.0.1:8000
-PROVISION_JSON=$(curl -s -X POST "$API_URL/v1/dev-keys/self-provision" \
+export AMW_MCP_URL="$API_URL/mcp"
+export AMW_TOOL=partner.notes.write
+PROVISION_JSON=$(curl -fsS -X POST "$API_URL/v1/dev-keys/self-provision" \
   -H "Content-Type: application/json" -d '{"agent_id": "quickstart"}')
-export AGENT_API_KEY=$(echo "$PROVISION_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["api_key"])')
+AGENT_API_KEY=$(printf '%s' "$PROVISION_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["api_key"])')
+export AGENT_API_KEY
 ```
+
+Issue a permit for this wallet and key. It covers one note at 2 credits
+and expires after 10 minutes. Use a separate request key to issue the
+permit. The example generates its own key for the tool call.
+
+```bash
+PERMIT_BODY=$(printf '%s' "$PROVISION_JSON" | python3 -c '
+import json, sys
+from datetime import datetime, timedelta, timezone
+agent = json.load(sys.stdin)
+print(json.dumps({
+    "issuer_wallet_id": agent["wallet_id"],
+    "subject_wallet_id": agent["wallet_id"],
+    "subject_key_id": agent["key_id"],
+    "allowed_tools": ["partner.notes.write"],
+    "scopes": ["tool:partner.notes.write:invoke", "billing:charge"],
+    "max_credits": 2,
+    "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
+}))')
+PERMIT_KEY=$(python3 -c 'import uuid; print(uuid.uuid4())')
+AMW_PERMIT_ID=$(curl -fsS "$API_URL/v1/permits" \
+  -H "X-API-Key: $AGENT_API_KEY" -H "Idempotency-Key: $PERMIT_KEY" \
+  -H "Content-Type: application/json" -d "$PERMIT_BODY" \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["permit_id"])')
+export AMW_PERMIT_ID
+```
+
+If issuance fails, repeat the `AMW_PERMIT_ID` command with the same
+`PERMIT_KEY` and body. To write another note after a successful run,
+repeat the whole permit block for a fresh allowance.
 
 ### 2. Call the tool and check the retry
 
-Any Streamable HTTP MCP client can connect to `http://127.0.0.1:8000/mcp`
-with an `X-API-Key` header. An example client configuration is in
-[`examples/mcp-client/mcp.json`](examples/mcp-client/mcp.json).
+The example authenticates with `X-API-Key` and sends `AMW_PERMIT_ID` in
+`params._meta["io.agentmiddleware/permit_id"]`. Explicit permits require
+a request key. Supply it as `Idempotency-Key` or
+`params._meta["io.agentmiddleware/idempotency_key"]` and reuse it for
+retries of the same operation. In your own client, persist that key before
+issuing a call and reuse it across process restarts. Generate a new key for
+each intentional repeat.
 
-The local quickstart can issue a short-lived permit for the notes tool
-from your wallet. To use an existing permit, set
-`io.agentmiddleware/permit_id` in `params._meta` and supply an idempotency key.
+Ordinary callers need an explicit permit by default. The local
+`make quickstart` process enables automatic issuance so that clients
+with only header support can also use the
+[`mcp.json` template](examples/mcp-client/mcp.json). Other deployments
+must explicitly enable this behavior for the caller.
 
-Send an `Idempotency-Key` header or set `io.agentmiddleware/idempotency_key` in
-`params._meta`. Save the key before the first call and reuse it for retries,
-including after a restart. Choose a fresh key for each intentional repeat.
-
-With automatic permits, identical writes from the same caller without
-an idempotency key can share one receipt
-during a [short retry window](gateway/docs/failure-semantics.md#what-counts-as-a-key).
-After that window the same write can run and charge again. Supply an
-idempotency key for read-only tools, calls requiring human approval, or
-when the retry window is disabled.
+With automatic permits, identical writes from the same caller without a key
+can share one receipt during a [short retry window](gateway/docs/failure-semantics.md#what-counts-as-a-key).
+After that window, the same write can run and charge again. Supply a key for
+read-only tools, calls requiring approval, or when the retry window is disabled.
 
 Run the included client using the official MCP Python SDK:
 
@@ -101,10 +142,11 @@ uv run --with "mcp>=1.29,<2" python ../examples/mcp-client/call_with_retry.py
 ```
 
 It prints `first receipt: rcpt-...` and `retry receipt: rcpt-...` with the
-same receipt ID. For an unchanged request,
-a retry with the same key returns the original receipt instead of dispatching again.
-Check `wc -l data/dogfood_partner_notes.jsonl`: the note count increases by
-one for the pair of calls.
+same receipt ID. The client checks for a successful receipt and matches
+it to the supplied permit. On the local server, run
+`wc -l data/dogfood_partner_notes.jsonl`. The count increases by one for
+the pair of calls. Starting the script again creates a new request key.
+If a reply is lost, check the receipt history before starting a new run.
 
 ### 3. Verify the receipt offline
 

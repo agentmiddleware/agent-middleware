@@ -546,6 +546,11 @@ async def test_concurrent_consume_spends_a_quote_once(
     # The winner's invoke is recorded on the quote, so a spent commitment can
     # be traced to the call that spent it.
     assert model.consumed_by_idempotency_key == "a"
+    assert not await service.release(quote["quote_id"], idempotency_key="b")
+    assert not await service.release(quote["quote_id"])
+    assert await service.release(quote["quote_id"], idempotency_key="a")
+    assert await service.consume(quote["quote_id"], idempotency_key="b")
+    assert not await service.release(quote["quote_id"], idempotency_key="a")
 
 
 @pytest.mark.asyncio

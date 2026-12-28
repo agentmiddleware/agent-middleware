@@ -157,11 +157,7 @@ async def preflight_tool(
     if wallet is None:
         return reply.deny("wallet_access_denied")
     reply.wallet = wallet_snapshot(wallet)
-    if (
-        wallet.tenant == "demo"
-        and settings.demo_allowed_tools_list
-        and body.tool not in settings.demo_allowed_tools_list
-    ):
+    if wallet.tenant == "demo" and body.tool not in settings.demo_allowed_tools_list:
         return reply.deny("demo_tool_not_allowed")
     try:
         await _assert_replay_iga_access(auth=auth, tool_name=body.tool)
@@ -183,7 +179,15 @@ async def preflight_tool(
     reply.permit = permit_snapshot(permit)
     remote = bool(tool and tool.get("execution_backend") == "upstream_mcp")
     if tool:
-        reply.duplicate_guard = guard_snapshot(permit, remote=remote)
+        contract = registry.get_tool_contract(body.tool)
+        reply.duplicate_guard = guard_snapshot(
+            permit,
+            remote=remote,
+            tool_name=body.tool,
+            honors_idempotency_key=(
+                None if contract is None else contract.honors_idempotency_key
+            ),
+        )
     arguments = body.arguments
 
     binding = registry.get_action_binding(tool) if tool else None

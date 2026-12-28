@@ -17,6 +17,11 @@ from failure_lab.scenarios.base import (
     ScenarioResult,
     Verdict,
 )
+from failure_lab.scenarios.signed_refund_controls import (
+    LostRefundApproval,
+    SeparateRefundInstallments,
+    SignedRefundReplan,
+)
 from failure_lab.scenarios.t01_concurrent_identical_retry import (
     ConcurrentIdenticalRetry,
 )
@@ -35,6 +40,16 @@ from failure_lab.scenarios.t11_database_restart import DatabaseRestart
 from failure_lab.scenarios.t12_cache_failure import CacheFailure
 from failure_lab.scenarios.t13_retention_expiration import RetentionExpiration
 from failure_lab.scenarios.t14_standard_mcp_client import StandardMcpClient
+from failure_lab.scenarios.t15_success_without_effect import SuccessWithoutEffect
+from failure_lab.scenarios.t16_replayed_success_without_effect import (
+    ReplayedSuccessWithoutEffect,
+)
+from failure_lab.scenarios.t17_agent_restart_new_permit import AgentRestartNewPermit
+from failure_lab.scenarios.t18_agent_restart_new_operation_id import (
+    AgentRestartNewOperationId,
+)
+
+from failure_lab.scenarios.t20_agent_restart_intent_pilot import AgentRestartIntentPilot
 
 SCENARIO_CLASSES: tuple[type[Scenario], ...] = (
     ConcurrentIdenticalRetry,
@@ -51,17 +66,25 @@ SCENARIO_CLASSES: tuple[type[Scenario], ...] = (
     CacheFailure,
     RetentionExpiration,
     StandardMcpClient,
+    SuccessWithoutEffect,
+    ReplayedSuccessWithoutEffect,
+    AgentRestartNewPermit,
+    AgentRestartNewOperationId,
+    AgentRestartIntentPilot,
+    SignedRefundReplan,
+    SeparateRefundInstallments,
+    LostRefundApproval,
 )
 
 SCENARIOS_BY_ID: dict[str, type[Scenario]] = {
     scenario.test_id: scenario for scenario in SCENARIO_CLASSES
 }
 
-#: Scenarios cheap enough to run on every pull request.
+#: Scenarios cheap enough to run on every pull request (CI's fast-tier step).
 FAST_SCENARIO_IDS = tuple(
     scenario.test_id for scenario in SCENARIO_CLASSES if scenario.tier == "fast"
 )
-#: Scenarios reserved for main, nightly and release candidates.
+#: Scenarios reserved for pushes to main (CI's slow-tier step).
 SLOW_SCENARIO_IDS = tuple(
     scenario.test_id for scenario in SCENARIO_CLASSES if scenario.tier == "slow"
 )

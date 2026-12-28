@@ -24,6 +24,7 @@ from app.db.models import ControlPlaneAuditEventModel, ReceiptModel
 from app.db.transparency_models import TransparencyHead, TransparencyLeaf
 from app.main import app
 from app.services import transparency as log
+from app.services.audit_chain import AuditChainAnchor, verify_audit_chain
 from app.services.audit_log import record_audit_event
 from app.services.signing_keys import sha256_hex
 from b2a_sdk.receipt_verifier import key_set_from_document
@@ -295,7 +296,13 @@ async def test_offline_witnessed_batch(client, clean_database, monkeypatch, tmp_
         assert conflict.status_code == 409, conflict.text
     proof = (await client.get(url, headers=owner["agent_headers"])).json()
     assert proof["timestamp_response"] == response
-    assert verify_transparency(proof, keys, receipt=portable, **options)["count"] == 3
+    claims = verify_transparency(proof, keys, receipt=portable, **options)
+    assert claims["count"] == 3
+    anchor = AuditChainAnchor(
+        claims["wallet_id"], claims["audit_seq_at_seal"], claims["audit_hash_at_seal"]
+    )
+    anchored = await verify_audit_chain(wallet_id=wallet, trusted_anchor=anchor)
+    assert anchored.valid and anchored.complete and anchored.checked_events >= 2
     expired = tmp_path / "expired"
     expired.mkdir()
     invalid_ca, expired_stamp = _timestamp(expired, imprint, expired=True)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -142,13 +143,25 @@ def test_sync_permit_and_invoke_round_trip() -> None:
     assert client.api_key == "test-key"
 
 
-def test_sync_calls_reuse_pooled_connections_across_calls() -> None:
+def test_sync_calls_reuse_pooled_connections_across_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Sequential calls over a real keep-alive socket must all succeed.
 
     ``asyncio.run`` per call closed the loop that owned the pooled
     connection, so the second call raised ``Event loop is closed``.
     ``MockTransport`` has no pool and cannot show this; a real server can.
     """
+    # The client trusts proxy environment variables (httpx default). A
+    # sandbox proxy would intercept this loopback server and return a
+    # non-JSON error page, so pin loopback bypass for this test only.
+    for name in ("NO_PROXY", "no_proxy"):
+        existing = os.environ.get(name, "")
+        entries = [entry.strip() for entry in existing.split(",") if entry.strip()]
+        for host in ("127.0.0.1", "localhost"):
+            if host not in entries:
+                entries.append(host)
+        monkeypatch.setenv(name, ",".join(entries))
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 

@@ -9,7 +9,7 @@
       content="Get a demo key and try the permit, partner.echo invocation, and portable receipt flow with synthetic credits."
     />
     <meta name="robots" content="index, follow" />
-    <meta name="theme-color" content="#ffffff" />
+    <meta name="theme-color" content="#fcfcfa" />
     <link rel="canonical" href="https://www.agentmiddleware.dev/demo-key/" />
     <link rel="alternate" hreflang="en" href="https://www.agentmiddleware.dev/demo-key/" />
     <link rel="alternate" hreflang="x-default" href="https://www.agentmiddleware.dev/demo-key/" />
@@ -57,6 +57,7 @@
     @@FONT_PRELOADS@@
     <link rel="stylesheet" href="/fonts.css?v=@@FONTS_CSS_VERSION@@" />
     <link rel="stylesheet" href="/styles.css?v=@@STYLES_CSS_VERSION@@" />
+    <link rel="stylesheet" href="/demo-key/access.css" />
     <script src="/a11y-preload.js?v=gateway-19"></script>
     @@POSTHOG_CONFIG@@
     <script defer src="/analytics.js?v=posthog-2"></script>
@@ -69,45 +70,95 @@
     <a class="skip-link" href="#main">Skip to content</a>
     @@SITE_NAV@@
 
-    <main id="main">
-      <section class="section demo-key-page" aria-labelledby="demo-key-title">
-        <p class="section-kicker">Preview / Try one tool call end to end.</p>
-        <h1 id="demo-key-title">Get a demo key.</h1>
-        <p class="proof-page-lead">
-          Free sandbox demo keys, no account needed. Create a permit, invoke
-          <code>partner.echo</code>, and fetch the portable receipt with synthetic
-          credits. Production keys are issued during the Preview pilot.
-        </p>
-
-        <p>After a restart, reuse your saved API key and wallet ID while the key is valid.
-          A new demo key creates a separate wallet.</p>
-        <p id="demo-key-fallback"><a href="#demo-key-terminal">Get a demo key with curl</a>. Save <code>api_key</code> and <code>wallet_id</code> from the response.</p>
-        <div class="demo-key-panel" id="demo-key-panel" hidden>
-          <button class="button button-primary" id="get-demo-key" type="button">Get a demo key</button>
-          <p id="demo-key-status" role="status" aria-live="polite">No account or payment needed.</p>
-          <div id="demo-key-result" hidden>
-            <label for="demo-api-key">API key</label>
-            <div class="demo-key-copy-row">
-              <input id="demo-api-key" type="text" readonly autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="demo-key-note" />
-              <button class="button button-secondary" id="copy-demo-key" type="button">Copy</button>
+    <main id="main" class="access-page demo-key-page">
+      <section class="access-grid access-hero" aria-labelledby="demo-key-title">
+        <div>
+          <p class="section-kicker">Sandbox access</p>
+          <h1 id="demo-key-title">Get a demo key<span>.</span></h1>
+          <p class="access-lead">The free sandbox demo requires <code>partner.echo</code>. When available, create a permit, call the tool with synthetic credits and check its receipt.</p>
+          <p>Demo keys work only in the sandbox. The <a href="/pilot/">paid Preview pilot</a> covers one tool in staging. Confirm any production access separately.</p>
+          <p>Demo unavailable? <a href="/proof/">Verify the published sample offline</a> or <a href="/docs/run-locally/">run a local demo</a>. Neither needs a hosted key.</p>
+          <a class="access-replay text-link" href="/#retry-demo">
+            <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+              <circle cx="12" cy="12" r="10"/>
+              <path d="M10 8.4v7.2l5.6-3.6z" fill="currentColor" stroke="none"/>
+            </svg>
+            See a recorded retry
+            <span>No key needed</span>
+          </a>
+        </div>
+        <div class="access-mat">
+          <div class="access-sheet">
+            <h2 class="access-title">
+              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M14 14a6 6 0 1 0-4-4l-8 8v4h4v-3h3v-3h3z"/>
+                <circle cx="16.75" cy="7.25" r="1" fill="currentColor"/>
+              </svg>
+              Sandbox credentials
+            </h2>
+            <p>After a restart, reuse your saved API key and wallet ID while the key is valid. A new demo key creates a separate wallet.</p>
+            <div id="demo-key-fallback">
+              <a href="#demo-key-terminal" class="access-action">Get a demo key with curl</a>
+              <p>No account or payment needed. Save <code>api_key</code> and <code>wallet_id</code> from the response.</p>
             </div>
-            <dl class="demo-key-details">
-              <div><dt>Wallet ID</dt><dd id="demo-wallet-id"></dd></div>
-              <div><dt>Budget credits</dt><dd id="demo-budget-credits"></dd></div>
-            </dl>
-            <p id="demo-key-note">The API key appears only once. Save it securely with your wallet ID.</p>
+            <div class="demo-key-panel" id="demo-key-panel" hidden>
+              <button class="button button-primary" id="get-demo-key" type="button">Get a demo key</button>
+              <p id="demo-key-status" role="status" aria-live="polite">No account or payment needed.</p>
+              <div id="demo-key-result" hidden>
+                <label for="demo-api-key">API key</label>
+                <div class="demo-key-copy-row">
+                  <input id="demo-api-key" type="password" readonly autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="demo-key-note" />
+                  <button class="button button-secondary" id="reveal-demo-key" type="button" aria-label="Reveal API key" aria-controls="demo-api-key">Reveal</button>
+                  <button class="button button-secondary" id="copy-demo-key" type="button" aria-label="Copy API key">Copy</button>
+                </div>
+                <label for="demo-wallet-id">Wallet ID</label>
+                <div class="demo-key-copy-row">
+                  <input id="demo-wallet-id" type="password" readonly autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="demo-key-note" />
+                  <button class="button button-secondary" id="reveal-demo-wallet" type="button" aria-label="Reveal wallet ID" aria-controls="demo-wallet-id">Reveal</button>
+                  <button class="button button-secondary" id="copy-demo-wallet" type="button" aria-label="Copy wallet ID">Copy</button>
+                </div>
+                <dl class="demo-key-details">
+                  <div><dt>Budget credits</dt><dd id="demo-budget-credits"></dd></div>
+                </dl>
+                <p id="demo-key-note">Save both values securely before leaving this page. You can copy them without revealing them.</p>
+              </div>
+            </div>
+            <div class="access-terminal">
+              <div class="terminal-head">
+                <span>Terminal</span>
+                <span class="alternate-method">Or use curl instead</span>
+              </div>
+              <pre id="demo-key-terminal" tabindex="0" aria-label="Get a demo key with curl"><code>curl -fsS -X POST https://api.agentmiddleware.dev/v1/demo/keys</code></pre>
+            </div>
           </div>
         </div>
+      </section>
 
-        <section class="demo-key-next" aria-labelledby="demo-next-title">
-          <h2 id="demo-next-title">Next: permit → invoke → portable receipt</h2>
-          <p><span id="demo-copy-help" hidden>Choose Copy commands to include your key and wallet ID. </span>If copying manually, replace both placeholders. Run the block in a shell with Python 3 and curl. The block checks the first MCP response, retries with the same request key and compares receipt IDs.</p>
-          <p>Each full run creates a new request key and can debit your demo wallet again.
-            If a call is interrupted, <a href="#check-call">check its outcome</a> before retrying.</p>
-          <button class="button button-secondary" id="copy-demo-commands" type="button" hidden disabled>Copy commands</button>
-          <p id="demo-commands-status" role="status" aria-live="polite"></p>
-          <pre id="demo-command-block" tabindex="0" aria-label="Demo commands"><code id="demo-commands">(
+      <div class="demo-key-next">
+        <section class="access-grid access-run" aria-labelledby="demo-next-title">
+          <div>
+            <p class="section-kicker">Sandbox quickstart</p>
+            <h2 id="demo-next-title">Verify your own receipt.</h2>
+            <p>The script sends an echo, retries with the same request key and checks that both responses carry the same receipt ID. It then verifies the signature and matches the receipt to your exact call.</p>
+            <p>Use curl, a Python 3.10+ virtual environment and a private working directory. Install the verifier first.</p>
+            <p><code>python3 -m pip install 'amw-sdk[verify]'</code></p>
+            <p><span id="demo-copy-help" hidden>Choose <strong>Copy commands</strong> to include your key and wallet ID. </span>If copying manually, replace both placeholders.</p>
+            <p class="access-warning">Each full run creates a new request key and can debit your demo wallet again.
+              If a call is interrupted, <a href="#check-call">check its outcome</a> before retrying.</p>
+            <p>Keep the printed <code>amw-call</code> folder. It contains the receipt and public keys. You can <a href="/proof/#your-receipt">verify those files offline</a> without another call.</p>
+          </div>
+          <div class="access-script">
+            <div class="terminal-head">
+              <span>Shell · Python 3.10+ and curl</span>
+              <button class="button button-secondary" id="copy-demo-commands" type="button" hidden disabled>Copy commands</button>
+            </div>
+            <p id="demo-commands-status" role="status" aria-live="polite"></p>
+            <pre id="demo-command-block" tabindex="0" aria-label="Demo commands"><code id="demo-commands">(
 set -eu
+umask 077
+python3 -c 'import cryptography; from amw import key_set_from_document, verify_bundle' || exit 1
+PROOF=$(mktemp -d ./amw-call.XXXXXXXX) || exit 1
+printf 'Evidence directory: %s\n' "$PROOF"
 API=https://api.agentmiddleware.dev
 KEY='YOUR_DEMO_KEY'
 WALLET='YOUR_WALLET_ID'
@@ -126,6 +177,12 @@ if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", value):
     sys.exit("No usable permit was returned.")
 print(value)') || exit 1
 
+REQUEST_HASH=$(python3 -c '
+import hashlib, json, sys
+request = {"tool_name": "partner.echo", "arguments": {"message": "hello from the AMW demo"},
+           "permit_id": sys.argv[1], "wallet_id": sys.argv[2]}
+encoded = json.dumps(request, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+print(hashlib.sha256(encoded.encode()).hexdigest())' "$PERMIT" "$WALLET") || exit 1
 CALL_IDEM=$(python3 -c 'import uuid; print(uuid.uuid4().hex)')
 printf 'Permit ID: %s\nRequest key: %s\n' "$PERMIT" "$CALL_IDEM"
 call_echo() {
@@ -134,7 +191,7 @@ call_echo() {
     -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
     -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"partner.echo\",\"arguments\":{\"message\":\"hello from the AMW demo\"},\"_meta\":{\"io.agentmiddleware/permit_id\":\"$PERMIT\"}}}") || return 1
   printf '%s' "$RESPONSE" | python3 -c '
-import hashlib, json, re, sys
+import json, re, sys
 reply = json.load(sys.stdin)
 if (not isinstance(reply, dict) or reply.get("jsonrpc") != "2.0"
         or type(reply.get("id")) is not int or reply["id"] != 1 or "error" in reply
@@ -145,19 +202,16 @@ meta = result.get("_meta", {})
 if not isinstance(meta, dict):
     sys.exit("Invalid metadata. Check the call before retrying.")
 receipt = result.get("receipt", meta.get("io.agentmiddleware/receipt"))
-request = {"tool_name": "partner.echo", "arguments": {"message": "hello from the AMW demo"},
-           "permit_id": sys.argv[1], "wallet_id": sys.argv[2]}
-encoded = json.dumps(request, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 if (result.get("isError") is not False or not isinstance(result.get("content"), list)
         or not isinstance(receipt, dict) or meta.get("io.agentmiddleware/receipt", receipt) != receipt
         or meta.get("outcome", "success") != "success" or result.get("outcome", "success") != "success"
         or receipt.get("outcome") != "success" or receipt.get("tool") != "partner.echo"
         or receipt.get("permit_id") != sys.argv[1] or receipt.get("wallet_id") != sys.argv[2]
-        or receipt.get("request_hash") != hashlib.sha256(encoded.encode()).hexdigest()
+        or receipt.get("request_hash") != sys.argv[3]
         or not isinstance(receipt.get("receipt_id"), str)
         or not re.fullmatch(r"[A-Za-z0-9_-]+", receipt["receipt_id"])):
     sys.exit("Call failed, uncertain or mismatched. Check its outcome before retrying.")
-print(receipt["receipt_id"])' "$PERMIT" "$WALLET"
+print(receipt["receipt_id"])' "$PERMIT" "$WALLET" "$REQUEST_HASH"
 }
 RECEIPT=$(call_echo) || exit 1
 printf 'First receipt: %s\n' "$RECEIPT"
@@ -165,19 +219,48 @@ REPLAY=$(call_echo) || exit 1
 printf 'Retry receipt: %s\n' "$REPLAY"
 test "$RECEIPT" = "$REPLAY" || { echo "Receipt IDs differ. Check the permit before retrying."; exit 1; }
 
-curl -fsS --max-time 30 "$API/v1/receipts/$RECEIPT/portable" -H "X-API-Key: $KEY" || exit 1
-curl -fsS --max-time 30 "$API/.well-known/trust-keys.json"
+curl -fsS --max-time 30 "$API/v1/receipts/$RECEIPT/portable" -H "X-API-Key: $KEY" \
+  -o "$PROOF/receipt.json" || exit 1
+curl -fsS --max-time 30 "$API/.well-known/trust-keys.json" \
+  -o "$PROOF/trust-keys.json" || exit 1
+
+python3 -c '
+import json, sys
+from pathlib import Path
+from amw import key_set_from_document, verify_bundle
+directory, receipt, permit, wallet, digest = sys.argv[1:]
+bundle = json.loads((Path(directory) / "receipt.json").read_bytes())
+keys = json.loads((Path(directory) / "trust-keys.json").read_bytes())
+issuer = "https://api.thisisatest.tech"
+if keys.get("issuer") != issuer:
+    sys.exit("Unexpected key issuer. Check the saved files before retrying.")
+result = verify_bundle(bundle, key_set_from_document(keys), expected_issuer=issuer)
+expected = {"receipt_id": receipt, "permit_id": permit, "wallet_id": wallet,
+            "tool": "partner.echo", "outcome": "success", "request_hash": digest}
+if not result.ok or any(result.claims.get(k) != v for k, v in expected.items()):
+    sys.exit("Receipt did not verify for this call. Reconcile before retrying.")
+print("Verified signed receipt for this call:", receipt)
+' "$PROOF" "$RECEIPT" "$PERMIT" "$WALLET" "$REQUEST_HASH"
 )</code></pre>
-          <p id="check-call" tabindex="-1">Check <code>GET /v1/receipts?permit_id=YOUR_PERMIT_ID</code>
-            with the original API key and the printed permit ID. A missing receipt leaves the outcome unknown.
-            Confirm the outcome with the tool before retrying.</p>
-          <p>To <a href="/docs/calls-and-request-keys/">retry the same call</a> after a restart,
-            reuse the printed request key, permit ID, wallet and original arguments.</p>
-          <p>The final commands fetch the receipt and public keys. Follow the <a href="/proof/">offline verification guide</a> to check the signature.</p>
-          <p>Get a key from the terminal</p>
-          <pre id="demo-key-terminal" tabindex="0" aria-label="Get a demo key with curl"><code>curl -s -X POST https://api.agentmiddleware.dev/v1/demo/keys</code></pre>
+          </div>
         </section>
-      </section>
+
+        <section class="access-grid access-recovery" aria-labelledby="recovery-title">
+          <div>
+            <p class="section-kicker">Recovery</p>
+            <h2 id="recovery-title">Call interrupted?</h2>
+          </div>
+          <div>
+            <p id="check-call" tabindex="-1">Check <code>GET /v1/receipts?permit_id=YOUR_PERMIT_ID</code>
+              with the original API key and the printed permit ID. A missing receipt leaves the outcome unknown.
+              Confirm the outcome with the tool before retrying.</p>
+            <p>To <a href="/docs/calls-and-request-keys/">retry the same call</a> after a restart,
+              reuse the printed request key, permit ID, wallet and original arguments.</p>
+            <p>Keep both JSON files together. The verifier checks the receipt ID, permit, wallet, tool, outcome and request hash against signed claims. It also checks the hosted issuer label <code>https://api.thisisatest.tech</code> on both files. These labels are unsigned. Trust in the keys depends on the HTTPS connection to the gateway or a separate trusted source.</p>
+            <p>The <a href="/proof/">published sample</a> verifies a different, historical call. Verifying that sample says nothing about your demo call.</p>
+          </div>
+        </section>
+      </div>
     </main>
 
     @@SITE_FOOTER@@

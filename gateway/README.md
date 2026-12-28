@@ -10,9 +10,21 @@ fence, metering against an internal credit ledger, Ed25519 receipts, the
 hash-chained audit log, policy, and the MCP endpoints. Python 3.11+, FastAPI,
 SQLite or PostgreSQL, Alembic.
 
-Note for contributors: the canonical gateway copy is
-`agent-middleware-api/app`; this directory is synced from it, so policy and
-safety fixes should match that copy.
+## Where to contribute
+
+Use `agentmiddleware/agent-middleware` as the source of record for this
+reference gateway. Make and test changes in `gateway/` here, including policy,
+safety checks and migrations. The separate `agent-middleware-api` repository
+is outside this contribution workflow. Leave it untouched regardless of
+the archive flag on GitHub. Hosted deployment procedures remain separate.
+
+Before promoting or rolling back a gateway, verify the release commit against
+the approved source, verify its migration head against the target database,
+and compare the deployed build stamp on both `/health` and
+`/health/dependencies` with that commit. Require `/health/ready` to pass as
+well. For a registry image, verify its digest independently of the commit
+stamp. Never infer release approval from a mutable tag. See the
+[recovery runbook](docs/backup-restore-runbook.md).
 
 ## Run it
 

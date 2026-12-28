@@ -16,6 +16,7 @@ from app.main import app
 from app.services import awi_rag_engine as awi_rag_engine_module
 from app.services.awi_rag_engine import AWIRAGEngine
 from app.services.idempotency import MAX_CLIENT_IDEMPOTENCY_KEY_LENGTH
+from app.services.permits import PermitService
 from app.services import signing_keys as signing_keys_module
 from app.services.signing_keys import SigningKeyService, get_signing_key_service
 from tests.test_trust_helpers import (
@@ -818,6 +819,10 @@ async def _permit_spent_credits(permit_id: str) -> Decimal:
     return result.scalar_one()
 
 
+async def _fail_if_reserved(*_args: Any, **_kwargs: Any) -> None:
+    raise AssertionError("budget was reserved before the signing check")
+
+
 @pytest.mark.anyio
 async def test_rag_query_refuses_before_reserving_when_the_key_cannot_sign(
     client, clean_database
@@ -857,6 +862,7 @@ async def test_rag_query_refuses_before_reserving_when_the_key_cannot_sign(
     spent_before = await _permit_spent_credits(permit["permit_id"])
     with pytest.MonkeyPatch.context() as patched:
         patched.setattr(signing_keys_module, "_signing_key_service", misconfigured)
+        patched.setattr(PermitService, "reserve_budget", _fail_if_reserved)
         refused = await client.post(
             "/v1/awi/rag/query", json=RAG_QUERY_PAYLOAD, headers=headers
         )
@@ -909,6 +915,7 @@ async def test_rag_query_releases_key_when_signing_preflight_raises(client):
     with pytest.MonkeyPatch.context() as patched:
         patched.setattr(failing_service, "ensure_active_key", fail_key_lookup)
         patched.setattr(signing_keys_module, "_signing_key_service", failing_service)
+        patched.setattr(PermitService, "reserve_budget", _fail_if_reserved)
         with pytest.raises(RuntimeError) as raised:
             await client.post(
                 "/v1/awi/rag/query", json=RAG_QUERY_PAYLOAD, headers=headers

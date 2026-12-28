@@ -31,6 +31,8 @@ You add **regression tests** for Agent Middleware. You may adjust production cod
 python3 scripts/correction_loop/evidence.py -- uv run --directory gateway --no-project --isolated --python 3.12 --with-requirements requirements.txt --with-editable '../sdk/python[verify]' python -m pytest path/to/test_file.py -q --tb=short
 ```
 
+Run it from the repository root. The test path is relative to `gateway/`, so an SDK test is `../sdk/python/tests/test_file.py`.
+
 Paste the evidence block into the PR Validation section. Sign off commits with `git commit -s`.
 
 ## Done when

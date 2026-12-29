@@ -27,6 +27,7 @@ from typing import Any
 from fastapi import Header, HTTPException, Query, status
 from sqlalchemy import text
 
+from app.core.config import get_settings
 from app.main import app
 from app.routers import mcp as mcp_router
 from app.schemas.billing import ServiceCategory
@@ -454,7 +455,25 @@ async def stress_pid(
     ),
 ) -> dict[str, Any]:
     _authorize_control_request(control_token)
+    # Discovery runs during lifespan startup. A configured URL alone does not
+    # establish which tool was registered or where the gateway would send it.
+    policies = get_settings().MCP_INTENT_POLICIES
+    if policies:
+        tool = "remote-stress-governed-tool"
+        registry = get_service_registry()
+        record = await registry.get(tool)
+        if not (
+            os.environ.get("MCP_STRESS_ACTION_MODE") == "0"
+            and set(policies) == {tool}
+            and record
+            and record["execution_backend"] == "upstream_mcp"
+            and record["upstream_origin"] == policies[tool]["upstream_origin"]
+            and record["upstream_tool_name"] == policies[tool]["upstream_tool_name"]
+            and registry.get_action_binding(record) is None
+        ):
+            raise HTTPException(status_code=409, detail="stress_intent_route_mismatch")
     return {
+        "signed_intent_ready": bool(policies),
         "pid": os.getpid(),
         "fault_point": _FAULT_POINT or None,
         "fault_action": _FAULT_ACTION,

@@ -174,8 +174,8 @@ so it never interferes with `make test`.
 
 CI runs these in two jobs of `.github/workflows/ci.yml`, `postgres-concurrency`
 and `postgres-proofs`, each against its own disposable PostgreSQL service. The
-**16** crash/reconciliation cases plus **one** fixture-saturation guard in
-`tests/test_mcp_postgres_multiprocess.py` (17 tests) run in the `postgres-proofs`
+**18** crash/reconciliation cases plus **one** fixture-saturation guard in
+`tests/test_mcp_postgres_multiprocess.py` (19 tests) run in the `postgres-proofs`
 step "Run multiprocess crash proofs". The **21** row-lock concurrency tests in
 `tests/test_permit_postgres_concurrency.py` run in both jobs. Both jobs install
 dependencies with `uv pip install`; the Make target is the operator-facing
@@ -185,6 +185,38 @@ depends on, or a shared path, and are skipped for docs-only pull requests, where
 every changed file in the whole pull request is documentation (see
 [TESTING_TIERS.md](TESTING_TIERS.md)); on every push to `main`, merge-group run
 and manual run they always run.
+
+### Signed intent across a worker crash
+
+Two wallets hold separate credentials and ordinary single-call tool permits.
+The parent signs different grants for the same logical operation. Each worker
+checks the public policy against the remote tool discovered on the independent
+loopback MCP partner. Typed-action issuance is off. The harness pauses the owner
+at the named marker, submits the competing wallet's request, then kills the
+owner before it can finalize the dispatch.
+
+| Marker | Partner effects at pause and after retries | Owner debit / refund | Other wallet spend / slots used |
+| --- | ---: | --- | --- |
+| `after_dispatch_claim` | 0 | 2 credits / 0 | 0 / 0 |
+| `after_upstream_ack_before_terminal` | 1 | 2 credits / 0 | 0 / 0 |
+
+Both cases require one consumed binding owned by the original grant, one
+claimed attempt and one retained debit across both wallet ledgers. Only the
+test observer can see whether the partner executed. After reconciliation and
+replacement of both workers, a retry on the original key must replay the exact
+signed `delivery_uncertain` receipt. The proof checks its permit, intent,
+dispatch, idempotency record, audit event and debit. The competing wallet
+must receive `intent_already_used` both while the owner is paused and with a
+fresh valid grant and invocation key after restart.
+
+To claim this result, retain a redacted test summary for the tested commit
+showing both parameter rows of
+`test_signed_intent_survives_cross_wallet_worker_death` passing with no
+skipped proofs. A missing marker, mismatched route or changed partner record
+fails the proof. The scope is one isolated, empty, migrated PostgreSQL
+database shared by the workers and one simulated partner with its own
+execution log. This does not establish behavior across separate gateway
+databases or at a live provider.
 
 ### Claim-fence evidence
 

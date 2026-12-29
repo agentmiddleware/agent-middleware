@@ -566,6 +566,9 @@ def _capture_066_downgrade(
     class _Connection:
         def __init__(self) -> None:
             self.dialect = SimpleNamespace(name=dialect_name)
+            self.connection = SimpleNamespace(
+                driver_connection=SimpleNamespace(in_transaction=False)
+            )
 
         def execute(self, statement, *args, **kwargs):
             text = getattr(statement, "text", None)

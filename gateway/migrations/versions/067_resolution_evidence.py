@@ -23,11 +23,19 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    if op.get_bind().dialect.name == "postgresql":
+    bind = op.get_bind()
+    if bind.dialect.name == "postgresql":
         op.execute(
             sa.text("LOCK TABLE receipt_resolutions IN SHARE ROW EXCLUSIVE MODE")
         )
-    if op.get_bind().scalar(
+    elif bind.dialect.name == "sqlite":
+        # Hold the reserved lock across the evidence check and the drops so a
+        # concurrent resolution cannot commit in between.
+        if bind.connection.driver_connection.in_transaction:
+            bind.exec_driver_sql("UPDATE alembic_version SET version_num = version_num")
+        else:
+            bind.exec_driver_sql("BEGIN IMMEDIATE")
+    if bind.scalar(
         sa.text(
             "SELECT COUNT(*) FROM receipt_resolutions WHERE evidence_hash IS NOT NULL OR evidence IS NOT NULL"
         )

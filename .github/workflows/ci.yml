@@ -700,7 +700,7 @@ jobs:
           RUN_MCP_MULTIPROCESS_TESTS: "1"
         run: |
           DATABASE_URL=postgresql+asyncpg://sellers@127.0.0.1:55439/amw_pg_stress \
-            uv run --no-sync pytest -q -rs --timeout 300 \
+            uv run --no-sync pytest -q -rsp --color=no --timeout 300 \
             tests/test_mcp_postgres_multiprocess.py 2>&1 | tee "$GITHUB_WORKSPACE/proof-logs-stress.txt"
           test "${PIPESTATUS[0]}" -eq 0
           DATABASE_URL=postgresql+asyncpg://sellers@127.0.0.1:55439/amw_action_multiprocess \
@@ -712,6 +712,14 @@ jobs:
         run: |
           python3 gateway/tests/support/proof_log_gate.py \
             "$GITHUB_WORKSPACE"/proof-logs-{concurrency,action,migration,driver,accounting,refunds,stress,action-mp}.txt
+          # A missing parameter would never appear in the skip summary.
+          proof=tests/test_mcp_postgres_multiprocess.py::test_signed_intent_survives_cross_wallet_worker_death
+          for marker in after_dispatch_claim after_upstream_ack_before_terminal; do
+            if ! grep -Fxq "PASSED ${proof}[$marker]" "$GITHUB_WORKSPACE/proof-logs-stress.txt"; then
+              echo "::error::Missing passing proof ${proof}[$marker]"
+              exit 1
+            fi
+          done
 
   gateway-image-smoke:
     name: Gateway image import smoke

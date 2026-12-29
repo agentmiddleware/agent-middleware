@@ -18,12 +18,11 @@ trace can be found by searching Langfuse for the receipt id. The
 adapter opens an :func:`invoke_trace_scope` around the pipeline call,
 which mints the trace id up front and publishes it through a context
 variable (:func:`current_invoke_trace_id`) for any in-process consumer.
-Storing the id on the receipt row itself (the reverse link) is
-deliberately not part of this port: the gateway receipts table has no
-such column, and adding one is a schema migration that must land on
-its own. Until then the trace id is available in-process at receipt
-time through the context variable, and the trace remains discoverable
-from the receipt id it carries.
+The receipt service is that consumer: it stores the id on the receipt
+row (``receipts.langfuse_trace_id``, migration 065) as the reverse
+link. The column sits outside the signed receipt payload, so storing
+it never changes what a receipt's signature covers, and it stays NULL
+for invokes that ran with tracing unconfigured.
 
 Hard contract: FAIL-OPEN and NON-BLOCKING. Tracing is enabled only when
 ``LANGFUSE_PUBLIC_KEY``, ``LANGFUSE_SECRET_KEY`` and ``LANGFUSE_HOST``

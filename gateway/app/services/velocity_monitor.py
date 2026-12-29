@@ -7,29 +7,44 @@ Architecture:
 2. If spend exceeds threshold, trigger alert
 3. If spend exceeds freeze threshold, auto-freeze wallet
 4. Notify sponsor via Slack/email
+5. On a committed freeze, record billing alert, audit, and telemetry
 """
 
+from __future__ import annotations
+
+import hashlib
+import json
 import logging
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any, Optional, cast
 
 from sqlalchemy import select, update as sa_update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
+from ..core.config import get_settings
 from ..core.time import to_naive_utc, utc_now
 from ..db.database import get_session_factory
-from ..db.models import WalletModel
-from ..schemas.billing import WalletStatus
+from ..db.models import BillingAlertModel, TelemetryEventModel, WalletModel
+from ..schemas.billing import AlertSeverity, AlertType, WalletStatus
+from ..schemas.telemetry import Severity, TelemetryEventType
 from ..services.notifications import get_notification_service
-from ..core.config import get_settings
 from .wallet_status import SPENDABLE_WALLET_STATUSES
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
 
 _ZERO_LIMIT_BREACH_PERCENT = 101.0
+
+
+def _freeze_episode_key(wallet_id: str, alerts_after: int) -> str:
+    """Deterministic 32-hex key for one spend_velocity freeze episode."""
+    material = f"{wallet_id}|spend_velocity|{alerts_after}".encode()
+    return hashlib.sha256(material).hexdigest()[:32]
 
 
 def _usage_percentage(spent: Decimal, limit: Decimal) -> float:
@@ -42,6 +57,65 @@ def _usage_percentage(spent: Decimal, limit: Decimal) -> float:
         # report a small, explicit breach value that is safe to serialize.
         return _ZERO_LIMIT_BREACH_PERCENT
     return 0.0
+
+
+def _dialect_insert(session: AsyncSession):
+    """Postgres or SQLite INSERT … ON CONFLICT DO NOTHING helper."""
+    dialect = session.get_bind().dialect.name
+    if dialect == "postgresql":
+        return pg_insert
+    return sqlite_insert
+
+
+async def _insert_freeze_billing_alert(
+    session: AsyncSession,
+    *,
+    alert_id: str,
+    wallet_id: str,
+    threshold_amount: Decimal,
+    current_balance: Decimal,
+    message: str,
+) -> None:
+    """Insert the freeze billing alert in the caller's transaction.
+
+    Uses INSERT … ON CONFLICT (alert_id) DO NOTHING so a retry with the same
+    episode key is a no-op. Test 7 monkeypatches this helper to raise and prove
+    the freeze rolls back with the failed insert.
+    """
+    insert = _dialect_insert(session)
+    stmt = (
+        insert(BillingAlertModel)
+        .values(
+            alert_id=alert_id,
+            wallet_id=wallet_id,
+            alert_type=AlertType.ANOMALOUS_SPEND.value,
+            threshold_amount=threshold_amount,
+            current_balance=current_balance,
+            message=message,
+            severity=AlertSeverity.CRITICAL.value,
+        )
+        .on_conflict_do_nothing(index_elements=["alert_id"])
+    )
+    await session.execute(stmt)
+
+
+@dataclass(frozen=True)
+class FreezeRecord:
+    """Facts about a spend_velocity freeze that committed (or is committing)."""
+
+    wallet_id: str
+    alerts_after: int
+    freeze_threshold: int
+    exceeded_limit: str
+    current_spend: Decimal
+    limit: Decimal
+    status_before: str
+    hourly_limit_default: Decimal
+    daily_limit_default: Decimal
+    billing_alert_id: str
+    audit_event_id: str
+    episode_key: str
+    frozen_at: datetime
 
 
 class VelocityCheckResult:
@@ -58,6 +132,8 @@ class VelocityCheckResult:
         should_freeze: bool = False,
         hourly_reset_at: datetime | None = None,
         daily_reset_at: datetime | None = None,
+        freeze_applied: bool = False,
+        freeze_record: FreezeRecord | None = None,
     ):
         self.allowed = allowed
         self.reason = reason
@@ -74,6 +150,8 @@ class VelocityCheckResult:
         # ``reverse_velocity_record``.
         self.hourly_reset_at = hourly_reset_at
         self.daily_reset_at = daily_reset_at
+        self.freeze_applied = freeze_applied
+        self.freeze_record = freeze_record
 
 
 class WalletFrozenError(Exception):
@@ -131,8 +209,11 @@ class VelocityMonitor:
                     wallet_id,
                     charge_amount,
                 )
-        if velocity_result.should_freeze:
-            await self.notify_committed_freeze(wallet_id)
+        if velocity_result.freeze_applied or velocity_result.should_freeze:
+            await self.notify_committed_freeze(
+                wallet_id,
+                freeze=velocity_result.freeze_record,
+            )
         return velocity_result
 
     async def _record_charge(
@@ -209,6 +290,16 @@ class VelocityMonitor:
         velocity_result.daily_reset_at = recorded_daily_reset_at
 
         if velocity_result.should_freeze:
+            # Capture before the conditional UPDATE so audit metadata records
+            # the spendable status that owned the wallet at freeze time.
+            status_before = wallet.status
+            exceeded_limit = velocity_result.exceeded_limit or "hourly"
+            current_spend = (
+                wallet.hourly_spent
+                if exceeded_limit == "hourly"
+                else wallet.daily_spent
+            )
+            limit = hourly_limit if exceeded_limit == "hourly" else daily_limit
             # Velocity owns transitions from the two spendable states into
             # ``frozen``. It does not own an operator suspension, closure, or a
             # future control state. Decide that authority at write time so
@@ -237,6 +328,43 @@ class VelocityMonitor:
             if not freeze_applied:
                 velocity_result.should_freeze = False
                 return velocity_result
+
+            alerts_after = wallet.velocity_alerts_triggered
+            episode_key = _freeze_episode_key(wallet.wallet_id, alerts_after)
+            alert_id = f"vfa-{episode_key}"
+            message = (
+                f"Wallet auto-frozen (spend_velocity): {exceeded_limit} spend "
+                f"{current_spend} exceeds limit {limit}. Velocity alerts: "
+                f"{alerts_after} (freeze threshold {self._freeze_threshold})."
+            )
+            if len(message) > 500:
+                message = message[:500]
+
+            await _insert_freeze_billing_alert(
+                session,
+                alert_id=alert_id,
+                wallet_id=wallet.wallet_id,
+                threshold_amount=limit,
+                current_balance=wallet.balance,
+                message=message,
+            )
+
+            freeze_record = FreezeRecord(
+                wallet_id=wallet.wallet_id,
+                alerts_after=alerts_after,
+                freeze_threshold=self._freeze_threshold,
+                exceeded_limit=exceeded_limit,
+                current_spend=current_spend,
+                limit=limit,
+                status_before=status_before,
+                hourly_limit_default=self._default_hourly_limit,
+                daily_limit_default=self._default_daily_limit,
+                billing_alert_id=alert_id,
+                audit_event_id=f"vfz-{episode_key}",
+                episode_key=episode_key,
+                frozen_at=to_naive_utc(now),
+            )
+
             logger.warning(
                 f"Auto-freezing wallet {wallet_id}: "
                 f"hourly_spent={wallet.hourly_spent}, "
@@ -247,9 +375,14 @@ class VelocityMonitor:
                 allowed=False,
                 reason="Wallet frozen due to anomalous spend velocity",
                 alert_triggered=True,
+                exceeded_limit=exceeded_limit,
+                current_spend=float(current_spend),
+                limit=float(limit),
                 should_freeze=True,
                 hourly_reset_at=recorded_hourly_reset_at,
                 daily_reset_at=recorded_daily_reset_at,
+                freeze_applied=True,
+                freeze_record=freeze_record,
             )
 
         if velocity_result.alert_triggered:
@@ -258,12 +391,107 @@ class VelocityMonitor:
 
         return velocity_result
 
-    async def notify_committed_freeze(self, wallet_id: str) -> None:
-        """Notify only after the transaction that froze the wallet committed."""
+    async def notify_committed_freeze(
+        self,
+        wallet_id: str,
+        *,
+        freeze: FreezeRecord | None = None,
+    ) -> None:
+        """Notify and record observability only after a freeze committed.
+
+        When ``freeze`` is provided, write the audit and telemetry rows for that
+        episode (best-effort; never raise). When omitted, only re-read the
+        wallet and send the sponsor notification if it is still frozen, so a
+        bare re-call on an already-frozen wallet adds zero observability rows.
+        """
+        if freeze is not None:
+            await self._record_freeze_audit(freeze)
+            await self._record_freeze_telemetry(freeze)
+
         async with self._session_factory()() as session:
             wallet = await session.get(WalletModel, wallet_id)
         if wallet is not None and wallet.status == "frozen":
             await self._notify_freeze(wallet)
+
+    async def _record_freeze_audit(self, freeze: FreezeRecord) -> None:
+        """Append the spend_velocity freeze to the wallet audit chain."""
+        from app.services.audit_log import record_audit_event
+
+        event_id = freeze.audit_event_id
+        try:
+            await record_audit_event(
+                event="wallet.frozen.spend_velocity",
+                event_id=event_id,
+                # The audit chain compares timestamps when deduplicating, so
+                # every notification for this episode must use the same time.
+                created_at=freeze.frozen_at,
+                wallet_id=freeze.wallet_id,
+                auth_source="system",
+                ok=False,
+                error="spend_velocity",
+                metadata={
+                    "freeze_reason": "spend_velocity",
+                    "trigger": "velocity_monitor",
+                    "exceeded_limit": freeze.exceeded_limit,
+                    "current_spend": str(freeze.current_spend),
+                    "limit": str(freeze.limit),
+                    "velocity_alerts_triggered": freeze.alerts_after,
+                    "velocity_freeze_threshold": freeze.freeze_threshold,
+                    "status_before": freeze.status_before,
+                    "status_after": "frozen",
+                    "hourly_limit_default": str(freeze.hourly_limit_default),
+                    "daily_limit_default": str(freeze.daily_limit_default),
+                },
+            )
+        except Exception:
+            logger.exception(
+                "Failed to record spend_velocity freeze audit event",
+                extra={"wallet_id": freeze.wallet_id, "event_id": event_id},
+            )
+
+    async def _record_freeze_telemetry(self, freeze: FreezeRecord) -> None:
+        """Insert a custom telemetry row for the freeze (best-effort)."""
+        from app.services.telemetry_pm import owner_for_wallet
+
+        owner = owner_for_wallet(freeze.wallet_id)
+        event_id = f"{owner}.{freeze.episode_key}"
+        try:
+            async with self._session_factory()() as session:
+                async with session.begin():
+                    insert = _dialect_insert(session)
+                    payload = {
+                        "kind": "wallet_freeze",
+                        "wallet_id": freeze.wallet_id,
+                        "freeze_reason": "spend_velocity",
+                        "exceeded_limit": freeze.exceeded_limit,
+                        "current_spend": str(freeze.current_spend),
+                        "limit": str(freeze.limit),
+                        "velocity_alerts_triggered": freeze.alerts_after,
+                        "velocity_freeze_threshold": freeze.freeze_threshold,
+                        "audit_event_id": freeze.audit_event_id,
+                        "billing_alert_id": freeze.billing_alert_id,
+                    }
+                    stmt = (
+                        insert(TelemetryEventModel)
+                        .values(
+                            event_id=event_id,
+                            batch_id=f"velocity-freeze-{freeze.episode_key[:32]}",
+                            event_type=TelemetryEventType.CUSTOM.value,
+                            severity=Severity.HIGH.value,
+                            source="velocity_monitor",
+                            message="Wallet auto-frozen due to spend velocity",
+                            stack_trace=None,
+                            payload_json=json.dumps(payload),
+                            event_timestamp=to_naive_utc(utc_now()),
+                        )
+                        .on_conflict_do_nothing(index_elements=["event_id"])
+                    )
+                    await session.execute(stmt)
+        except Exception:
+            logger.exception(
+                "Failed to record spend_velocity freeze telemetry event",
+                extra={"wallet_id": freeze.wallet_id, "event_id": event_id},
+            )
 
     def _reset_if_needed(self, wallet: WalletModel, now: datetime) -> None:
         """Reset hourly/daily counters if period has elapsed."""

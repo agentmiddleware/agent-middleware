@@ -802,6 +802,7 @@ class BillingEngine:
         recorded_velocity: tuple[datetime | None, datetime | None] | None = None
         velocity_period: tuple[datetime | None, datetime | None] = (None, None)
         notify_governed_freeze = False
+        governed_freeze = None
 
         try:
             async with self._session_factory()() as session:
@@ -930,6 +931,9 @@ class BillingEngine:
                             session=session,
                         )
                         notify_governed_freeze = velocity.should_freeze
+                        governed_freeze = (
+                            velocity.freeze_record if velocity.should_freeze else None
+                        )
                     else:
                         velocity = await velocity_monitor.check_and_record_charge(
                             wallet_id,
@@ -965,7 +969,10 @@ class BillingEngine:
                         operation_record.ledger_entry_id = charge.entry_id
                         session.add(operation_record)
             if notify_governed_freeze:
-                await velocity_monitor.notify_committed_freeze(wallet_id)
+                await velocity_monitor.notify_committed_freeze(
+                    wallet_id,
+                    freeze=governed_freeze,
+                )
             return charge
         except IntegrityError:
             # Standalone velocity committed before the transaction that just

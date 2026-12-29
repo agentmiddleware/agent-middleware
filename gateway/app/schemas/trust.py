@@ -361,6 +361,9 @@ class ReceiptResponse(ActionPermitFields):
     upstream_honors_idempotency_key: bool | None = None
     # True when a non-empty status_endpoint was declared; omitted when unknown.
     upstream_status_check_supported: bool | None = None
+    # Langfuse trace id for this receipt's invoke, when tracing was
+    # configured. A reverse link only; never part of the signed payload.
+    langfuse_trace_id: str | None = None
     # Permit schema v2: snapshot of constraints evaluated at invoke time
     constraints_evaluated: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime

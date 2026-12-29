@@ -82,6 +82,12 @@ exact `MCP_UPSTREAM_TOOL_NAME`, and exposes it as
 unreachable or that tool is absent. No database service registration is
 required.
 
+With `MCP_UPSTREAM_REQUIRED=false`, the gateway starts even if that tool is
+absent or listed twice. The tool stays unregistered and calls to it are
+refused. `/health/ready` still returns 200, so watch the status in
+`/health/dependencies`, which reports degraded. Other configuration errors
+still stop startup.
+
 Multi tool upstream discovery is a Preview feature. To expose multiple tools
 from the same upstream server, set
 `MCP_UPSTREAM_MULTI_TOOL_ENABLED=true`, leave `MCP_UPSTREAM_TOOL_NAME` empty,

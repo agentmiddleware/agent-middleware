@@ -7,7 +7,7 @@ This repository starts with a fresh history. Releases are listed here once tagge
 - Operator receipt resolution (SEL-351 follow-up): add a bootstrap-admin-only
   resolution endpoint and operator CLI for
   delivery_uncertain receipt IDs, with bounded evidence and explicit refunds.
-  Add schema 066 evidence columns and resolution-v0.2 evidence-hash signatures;
+  Add schema 067 evidence columns and resolution-v0.2 evidence-hash signatures;
   preserve offline verification of resolution-v0.1 and original receipt bytes.
   Keep original replays unchanged; repeat requests finish interrupted refunds
   through separate ledger entries. Optional fixture lookups remain unregistered
@@ -20,7 +20,17 @@ This repository starts with a fresh history. Releases are listed here once tagge
   dispatched calls sign additive `forwarded_idempotency_key_hash` (SHA-256
   of the exact forwarded string); the raw and forwarded keys are never
   stored on the receipt. Spec: `spec/forwarded-key-v1/`. Migration
-  `065_receipt_forwarded_key_hash`.
+  `066_receipt_forwarded_key_hash`.
+- Gateway: `/health/dependencies` no longer reports the upstream MCP origin, the
+  upstream's own tool name, or call and dispatch counters. The upstream entry
+  keeps its status, public tool ID, mode, tool count, demo state, error and
+  latency. Dispatch backlog is available to bootstrap administrators at
+  `/v1/pilot/status` when a governance pilot feature is enabled, and in periodic
+  `mcp_dispatch_operator_alert` cleanup warnings.
+- Gateway: a gateway running on SQLite no longer hangs at shutdown when
+  uvicorn's `--timeout-graceful-shutdown` cancels a request that is waiting
+  for a database lock. It exits once SQLite stops waiting, within the 30 second
+  lock timeout. Gateways on PostgreSQL were not affected.
 - MCP: optional caller `intent_id` binds at most one dispatch for
   `(wallet, permit, intent_id)` across request keys on upstream MCP tools.
   Pass it as `mcpContext.intent_id` or
@@ -35,6 +45,12 @@ This repository starts with a fresh history. Releases are listed here once tagge
   `intent_id_unsupported_for_backend`. Omitting `intent_id` leaves today's
   per-key behavior unchanged. Distinct from the signed intent pilot
   (`intent_ref` / `intent_bindings`). Migration `064_caller_intent_id`.
+- Docs: site pages for permits and receipts describe reference gateway
+  auto-mint on `POST /mcp`. An unkeyed retry verifies an enterprise bearer
+  before a permit is minted, and a failed check is `idempotency_key_required`.
+  A demo wallet mismatch on `/mcp/messages` and
+  `/mcp/tools/{service_id}/invoke` writes no `mcp.invoke` audit. The normative
+  permit draft is unchanged because no RFC decision is linked.
 - Audit: `wallet_access_denied` events are appended to the authenticated
   caller's audit chain, or to the gateway stream when the caller has no
   wallet. The wallet named in the request is stored only as
@@ -95,6 +111,28 @@ This repository starts with a fresh history. Releases are listed here once tagge
   id to `log` or `enforce` for one tool. The classification does not use an
   upstream `readOnlyHint`. A permit with `allow_identical_repeats` still
   opts out.
+- Duplicate guard on local tools (breaking for callers that repeat an
+  identical local action under a new idempotency key): the cross-key guard
+  that `MCP_UPSTREAM_DUPLICATE_GUARD` controls now also runs for local tools,
+  with the same modes, overrides, window and permit opt-out. A prior local
+  call matches from its idempotency record once its debit is linked and
+  until its receipt exists, and from its receipt after that. The refusal is
+  `duplicate_request_new_key` with no debit and no second run. Its details
+  carry `prior_receipt_id` and `prior_outcome`, or
+  `prior_idempotency_record_id` and `prior_state` (`in_progress` or
+  `receipt_pending`) when the earlier call has no receipt yet. A failed
+  receipt does not match when the call was never charged or its dispatch
+  attempt returned its error before dispatch. See
+  `gateway/docs/POLICY_ENFORCEMENT.md` for the limits.
+- Local tools: a receipt and its audit event carry the request hash taken at
+  admission. Before, a handler that changed a nested argument in place
+  changed the request hash on both.
+- Local permit reservation: a fault raised inside the reservation before its
+  commit releases the governed idempotency claim, so the same key can be
+  retried and no longer answers `idempotency_in_progress`. After a consumed
+  human approval the retry is refused with a signed `human_approval_consumed`
+  denial. A fault reported by the commit keeps the claim. See
+  `gateway/docs/failure-semantics.md`.
 - Upstream MCP: optional reference status lookup (`register_reference_status_lookup`)
   performs a read-only `GET {origin}/amw/dispatch-status/{invocation_id}`. It is
   opt-in and registers nothing on import. The request sends `Accept-Encoding:
@@ -206,3 +244,15 @@ This repository starts with a fresh history. Releases are listed here once tagge
   empty string, and `amw-replay` writes `receipts.jsonl`, `summary.json`, and
   `keys.json` atomically (temp file in the output dir, then rename), leaving no
   partial outputs or temp files when a write fails.
+
+### Gateway (Preview)
+
+**ACP checkout: less work around payment, and safer payment writes under contention** ([#546](https://github.com/agentmiddleware/agent-middleware/pull/546))
+
+* Checkout no longer refreshes the permit at issue time. It reads the permit ID, then loads the permit once for authorization, and reuses the result of the guarded reservation update as the validated permit. ([#546](https://github.com/agentmiddleware/agent-middleware/pull/546))
+* The charge checkpoint, completion and cleanup are now bound to the request that acquired the payment intent, and ownership is checked inside the write itself. A delayed request can no longer change a record that a replacement request now owns. ([#546](https://github.com/agentmiddleware/agent-middleware/pull/546))
+* If a charge settles after its request lost ownership, the gateway makes a best effort audit entry so the charge can be reconciled. ([#546](https://github.com/agentmiddleware/agent-middleware/pull/546))
+* Unchanged: the tenant check, the fresh funding check, locked permit validation, budget predicates, and separate commits all still run. No change to normative spec behavior. ([#546](https://github.com/agentmiddleware/agent-middleware/pull/546))
+
+* Docs and discovery: published five developer guides on `agentmiddleware.dev` covering idempotent tool calls (`/guides/idempotent-agent-tool-calls/`), preventing double refunds after timeouts (`/guides/agent-refunded-twice-after-timeout/`), spending caps and expiry for one tool (`/guides/ai-agent-spending-cap-and-expiry/`), proving an agent refund ran with offline receipt verification (`/guides/prove-ai-agent-refund-ran/`), and timeout retry rules including LangGraph interrupt restarts and regenerated arguments (`/guides/ai-agent-tool-call-timeout-retry/`). Added `/what-is-agent-middleware/` and `/compare/mcp-gateways-retry-safety/`, updated `/llms.txt`, `/llm.txt`, `/llms-full.txt`, homepage JSON-LD, and docs search indexing for external nav entries ([agent-middleware#619](https://github.com/agentmiddleware/agent-middleware/pull/619), [agent-middleware#630](https://github.com/agentmiddleware/agent-middleware/pull/630)).
+* MCP registry and Python SDK metadata: updated `server.json` with title `AMW`, a 99 character description, and `websiteUrl` set to `https://www.agentmiddleware.dev/` ([agent-middleware#619](https://github.com/agentmiddleware/agent-middleware/pull/619)). Updated `sdk/python/pyproject.toml` and `sdk/python/README.md` in the repository with AMW naming, disambiguation, keywords, and `agentmiddleware.dev` project URLs ([agent-middleware#630](https://github.com/agentmiddleware/agent-middleware/pull/630)).

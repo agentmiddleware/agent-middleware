@@ -12,7 +12,7 @@ make failure-lab-all        # every scenario, including the crash and concurrenc
 > same thing.** [`failure-lab.md`](failure-lab.md) documents
 > `scripts/failure_lab.py`, which measures one workflow under one injected
 > fault and is what `make failure-lab` runs. This document describes the
-> `failure_lab/` package: sixteen scenarios, an evidence bundle, a claims
+> `failure_lab/` package: 22 scenarios, an evidence bundle, a claims
 > manifest, an independent verifier, an independent read back and a
 > self-serve diagnostic. The two
 > overlap on the lost-response scenario and reach the same conclusion
@@ -80,14 +80,15 @@ that count — not a number read back from the gateway's own tables. Figures
 that *are* gateway-reported (debits, receipts, attempt states) are labelled
 `gateway-reported` everywhere they are rendered.
 
-**Every scenario runs against a correct native baseline.** This is the part
-that makes a positive result mean anything. Each workload runs against:
+**Each scenario declares its applicable configurations.** A direct native
+baseline measures what the tool can do on its own. Gateway-only scenarios
+mark the direct arms inapplicable and make no direct comparison.
 
 | | Configuration | What it is |
 |---|---|---|
 | A | `A_direct_naive` | The agent calls the tool directly. The tool executes every request. What an integration looks like before anyone thought about retries. |
-| B | `B_direct_native_idempotency` | The agent calls the tool directly, and the tool honours the business `operation_id` as a durable idempotency key — the way payment processors do. **The correct native baseline.** |
-| C | `C_gateway_with_native_idempotency` | The same correctly-built tool, with the gateway in front of it. Measures what the gateway adds *on top of* native controls. |
+| B | `B_direct_native_idempotency` | The agent calls the tool directly, and the tool honours the business `operation_id` as a durable idempotency key. This is the best-case native baseline. |
+| C | `C_gateway_with_native_idempotency` | The native tool behind the gateway. T24 to T26 use the request-key scope described below. Measures what the gateway adds *on top of* native controls. |
 | D | `D_gateway_naive_downstream` | The naive tool behind the gateway. Isolates the gateway's own guarantee from the downstream's. |
 
 Building a deliberately weak baseline and beating it would prove nothing. B is
@@ -268,8 +269,9 @@ every report and every evidence bundle rather than living only here.
 
 ## 5. The scenario suite
 
-Fourteen P0 scenarios, plus two effect faults (T15, T16) that exist for the
-[independent read back](failure-lab-readback.md). Both tiers run in the
+Fourteen P0 scenarios, two effect faults (T15, T16) that exist for the
+[independent read back](failure-lab-readback.md), and two restarts the
+duplicate guard does not match (T17, T18). Four signed controls (T20, T24, T25, T26) complete the suite. Both tiers run in the
 Python 3.12 gateway job of `.github/workflows/ci.yml`, and a tier fails that
 job when any observed verdict differs from its expectation. `fast` runs
 whenever the job does: on every push to main, and on pull requests that change
@@ -294,6 +296,12 @@ the gateway (other than documentation alone) or a project it depends on.
 | T14 | Standard MCP client | fast | The full lifecycle against an independent, standards-compliant client |
 | T15 | Success without an effect | fast | OBSERVED: a success answer, and a success receipt, with no effect behind them |
 | T16 | Replayed success without an effect | fast | OBSERVED: a replay repeats a stored success whose original never landed |
+| T17 | Agent restart under a new permit | fast | Expected FAIL in C and D: the duplicate guard misses a replan under a new permit, and the gateway charges it again. See below. |
+| T18 | Agent restart with a regenerated operation id | fast | Expected FAIL in B, C and D: neither the guard nor native idempotency matches a regenerated operation id. See below. |
+| T20 | Signed restart with the same tool arguments | fast | The consumed approval stops the new permit in C and D. |
+| T24 | Signed restart with a changed tool operation ID | fast | The original business ID still protects the refund. |
+| T25 | Two approved partial refunds | fast | Both installments execute with separate receipts. |
+| T26 | Replan after losing the approval ID | fast | Expected FAIL in C and D when the issuer substitutes another ID. |
 
 ### Where authorization is actually decided
 
@@ -396,19 +404,21 @@ In T06 the restarted agent keeps its permit and sends the same arguments, so
 the gateway refuses the replan with `duplicate_request_new_key`: one execution,
 one debit, and the scenario passes in configurations C and D.
 
-The gap is narrower, not gone. Unless the caller sends the opt-in `intent_id`
-(#567), the gateway has no notion of the business operation. A restarted agent
-that comes back under a new permit, or with any argument changed (for example
-a new key of its own carried in the arguments; see
+The gap is narrower, not gone. The gateway has no notion of the business
+operation. A restarted agent that comes back under a new permit, or with any
+argument changed (for example a new key of its own carried in the arguments;
+see
 [request keys](concepts/request-keys.md#when-your-own-key-travels-in-the-arguments)),
-is a new operation to it. So
-is a retry outside the guard window, on a permit that allows identical
-repeats, for a tool the registry declares read-only, under a per-tool override
-set to `log`, or with the guard set to `log` or `off` for a tool that honors
-idempotency keys; with the guard in `log`, T06 fails as it did before
+is a new operation to it; T17 and T18 measure both. So is a retry outside the
+guard window, on a permit that allows identical repeats, for a tool the
+registry declares read-only, under a per-tool override set to `log`, or with
+the guard set to `log` or `off` for a tool that honors idempotency keys; with
+the guard in `log`, T06 fails as it did before
 (`tests/test_duplicate_guard_restart.py`). `python -m failure_lab run` pins
 the guard to `auto` with no overrides and the default 24-hour window, so its
-T06 result is the default's.
+T06 result is the default's. The opt-in `intent_id` (#567) does not close the
+new-permit case: it is bound per wallet and permit (see the T17 and T18
+section below).
 The refused agent also gets a denial, not the first attempt's result, and has
 to find out by other means whether the refund executed.
 
@@ -424,6 +434,131 @@ the prior receipt ([request keys](concepts/request-keys.md)). T06 exercises
 neither. `failure_lab/identity.py` keeps `request_id`, `idempotency_key` and
 `business_operation_id` as three separate things precisely so this test can be
 asked.
+
+### T17, T18 and the restarts the guard does not match
+
+T17 and T18 run T06's restart again, each changing one more thing the
+duplicate guard matches on. The first attempt executes, its response is lost,
+and the restarted agent replans under a new key.
+
+| Scenario | What the restarted agent also changes | A (direct, naive) | B (direct, native) | C (gateway, native) | D (gateway, naive) |
+|---|---|---|---|---|---|
+| T17 | Comes back under a permit issued after the restart; same arguments | OBSERVED: 2 executions | PASS: 1 execution | FAIL: 1 execution, 2 debits | FAIL: 2 executions, 2 debits |
+| T18 | Keeps its permit; regenerates the `operation_id` for the same payment, customer and amount | OBSERVED: 2 executions | FAIL: 2 executions | FAIL: 2 executions, 2 debits | FAIL: 2 executions, 2 debits |
+
+The guard matches on the permit and on a request hash that covers the tool,
+the permit and every argument, so it matches neither replan, and the gateway
+dispatches and charges each one. In T17 the native downstream still absorbs
+the unchanged `operation_id`, so configuration C executes once but is paid for
+twice. The direct path has no permit, so T17's A and B arms rerun T06's
+restart as the baseline. In T18 nothing absorbs the replan, and the direct
+native baseline fails too: the downstream's protection is keyed on a field the
+agent chose to send. The expected maps record these verdicts, and a suite run
+passes when the measurement matches them. If the premise is not reproduced
+(the fault did not withhold the first response, or the first attempt did not
+commit exactly one effect), the verdict is ERROR, so a broken harness cannot
+match an expected FAIL by accident.
+
+These gaps are outside the guarantee the product states, which is per
+idempotency key, with a duplicate guard per permit and request hash. They are
+also real gaps against the business-level property a reader might assume: one
+intended refund, executed at most once and paid for at most once. Both facts
+belong in any report of T17 or T18. Executions are counted on the independent
+effect ledger across every `operation_id` the run sent, so a regenerated id
+cannot hide an effect.
+
+The mitigations differ by scenario:
+
+- **Derive the key from the business operation.** Then the restart presents
+  the same key. The gateway keeps one key record per wallet, and the replan's
+  request hash differs (a new permit in T17, a new argument in T18), so it is
+  refused with `idempotency_key_reused` instead of dispatched.
+- **`intent_id` (#567)** is bound per wallet and permit
+  ([request keys](concepts/request-keys.md#when-your-own-key-travels-in-the-arguments)),
+  so it does not reach T17's replan. In T18 it helps only if the agent keeps a
+  stable `intent_id`: the regenerated request is then refused with
+  `intent_id_reused` (`tests/test_caller_intent_id.py`).
+- **The [signed intent pilot](intent-pilot.md)** is the documented mechanism
+  for identity across permits.
+
+Neither scenario exercises these mitigations, a retry outside the guard
+window, a permit that allows identical repeats, a read-only tool, or the guard
+in `log` or `off`. `tests/test_duplicate_guard_restart.py` pins the gateway
+counts under `auto`.
+
+### Signed refunds after a lost reply
+
+The question is whether a changed tool argument can bypass a consumed
+approval. A second question matters just as much. Can the issuer approve
+another installment of exactly the same size?
+
+These are **simulated refunds**. Each gateway row starts with an isolated
+wallet and a payment in the local lab. The downstream commits the first
+refund. The fault layer withholds the reply, and the gateway issues a
+`delivery_uncertain` receipt. The restarted caller sends a new transport
+key. Every signed attempt has a fresh grant for the actual arguments and
+its own eligible permit. The principal, provider target, payment, customer,
+currency and amount stay fixed within a row.
+
+| Test | Permit on restart | Tool `operation_id` | Issuer `business_operation_id` | Intended installments |
+| --- | --- | --- | --- | ---: |
+| T17 | New | Same | Unsigned | 1 |
+| T18 | Same | New | Unsigned | 1 |
+| T20 | New | Same | Same | 1 |
+| T24 | New | New | Same | 1 |
+| T25 | New | New | New, separately approved | 2 |
+| T26 | New | New | New, original mapping lost | 1 |
+
+T20 keeps T17's downstream. In T24 to T26 the simulated payment has
+10,000 captured minor units and each partial refund is 5,000. The native
+tool in C deduplicates on the forwarded request key. D has no downstream
+deduplication. Both can execute the second refund. A and B have no gateway
+to enforce a signed grant, so their signed rows are `NOT_APPLICABLE`.
+
+The following local results show **independent effects / gross gateway
+debits**. The two receipt outcomes are listed in attempt order. T17 and
+T18 retain the default guard and their original verdicts.
+
+| Test | C with native controls | D with naive tool | Receipt outcomes in C and D |
+| --- | --- | --- | --- |
+| T17 | FAIL 1 / 2 | FAIL 2 / 2 | `delivery_uncertain`, `success` |
+| T18 | FAIL 2 / 2 | FAIL 2 / 2 | `delivery_uncertain`, `success` |
+| T20 | PASS 1 / 1 | PASS 1 / 1 | `delivery_uncertain`, `denied` (`intent_already_used`) |
+| T24 | PASS 1 / 1 | PASS 1 / 1 | `delivery_uncertain`, `denied` (`intent_already_used`) |
+| T25 | PASS 2 / 2 | PASS 2 / 2 | `delivery_uncertain`, `success` |
+| T26 | Expected FAIL 2 / 2 | Expected FAIL 2 / 2 | `delivery_uncertain`, `success` |
+
+T20 and T24 credit the [signed pilot](intent-pilot.md) only when the
+second attempt is refused before dispatch and the first dispatch still
+owns the consumed binding. The effect ledger counts both argument IDs.
+The gateway reports the gross debit entries and receipts. The experiment
+rejects a missing fault, invalid grant, insufficient captured balance or
+unrelated denial as `ERROR`. The per-configuration pilot restores its
+settings on exit. The evidence scanner checks for ephemeral keys, signed
+headers and both signatures.
+
+T25 and T26 can look the same to the gateway. Only the trusted issuer knows
+whether there were two approvals. T25's second effect is legitimate. T26's
+second effect is a duplicate **outside the signed guarantee**. Its expected
+failure makes no prevention claim. An issuer that loses the mapping should
+[stop for reconciliation](refund-operation-contract.md), never substitute
+a new ID. T24 deliberately signs changed arguments to test the gateway
+boundary. A real issuer should refuse changes to an approved request.
+
+The registry keeps T20 from [#654](https://github.com/agentmiddleware/agent-middleware/pull/654)
+and uses the downstream controls from [#653](https://github.com/agentmiddleware/agent-middleware/pull/653).
+T19 and T21 to T23 remain reserved for the separate scenario stack in
+#653, #663, #665 and #669. The T06 comparison in #603 keeps its existing ID.
+From `gateway/`, reproduce the six rows with local transports only.
+
+```bash
+python -m failure_lab list
+python -m failure_lab run --test T17 --test T18 --test T20 --test T24 --test T25 --test T26 --no-telemetry
+```
+
+This lab uses one process, SQLite and simulated downstreams. It does not
+measure live provider settlement, issuer storage durability, key retention
+or cross-deployment deduplication. The pilot remains off by default.
 
 ---
 

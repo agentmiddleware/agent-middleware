@@ -46,6 +46,9 @@ RECEIPT_CAPABILITY_FIELDS = (
     "upstream_honors_idempotency_key",
     "upstream_status_check_supported",
 )
+# Additive reverse link from 065_receipt_langfuse_trace_id. Legacy rows stay
+# NULL; the column sits outside the signed receipt payload.
+RECEIPT_TRACE_FIELDS = ("langfuse_trace_id",)
 ACTION_REVISION = "042_permit_action_binding"
 SCRUB_REVISION = "041_scrub_content_owner_keys"
 CONTENT_TABLES = ("content_pipelines", "content_campaigns")
@@ -248,7 +251,7 @@ def test_postgres_legacy_roundtrip_and_fail_closed_downgrade():
     ]
     for table, old in before.items():
         new_fields = FIELDS + (
-            RECEIPT_PROVENANCE_FIELDS + RECEIPT_CAPABILITY_FIELDS
+            RECEIPT_PROVENANCE_FIELDS + RECEIPT_CAPABILITY_FIELDS + RECEIPT_TRACE_FIELDS
             if table == "receipts"
             else PERMIT_OPERATION_FIELDS
         )
@@ -270,7 +273,7 @@ def test_postgres_legacy_roundtrip_and_fail_closed_downgrade():
     assert result.returncode == 0, result.stderr
     for table, old in before.items():
         new_fields = FIELDS + (
-            RECEIPT_PROVENANCE_FIELDS + RECEIPT_CAPABILITY_FIELDS
+            RECEIPT_PROVENANCE_FIELDS + RECEIPT_CAPABILITY_FIELDS + RECEIPT_TRACE_FIELDS
             if table == "receipts"
             else PERMIT_OPERATION_FIELDS
         )

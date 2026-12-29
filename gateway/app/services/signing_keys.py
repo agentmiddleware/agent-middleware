@@ -588,6 +588,21 @@ class SigningKeyService:
         session: AsyncSession | None = None,
     ) -> bool:
         key = await self.get_public_key(key_id, session=session)
+        return self.verify_payload_with_key(payload, signature=signature, key=key)
+
+    @staticmethod
+    def verify_payload_with_key(
+        payload: dict[str, Any],
+        *,
+        signature: str,
+        key: SigningKeyModel | None,
+    ) -> bool:
+        """Verify ``signature`` with an already loaded key row.
+
+        Lets a caller that checks many signatures under the same ``key_id``
+        (audit chain verification) read the key row once instead of once per
+        signature. ``None`` or a disabled key fails closed.
+        """
         if not key or key.status == "disabled":
             return False
         # Verification must fail closed on malformed stored data, not raise. The

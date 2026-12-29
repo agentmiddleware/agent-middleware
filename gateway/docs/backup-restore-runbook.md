@@ -407,7 +407,9 @@ python3 scripts/railway_restore_evidence.py \
 ```
 
 Use one private UTF-8 JSON file outside Git, at most 64 KiB, owned by the
-operator with mode 0400 or 0600. Use a regular file without a symlink.
+operator with mode 0400 or 0600. Use a regular file without symlinks or
+additional hard links. The validator checks the resolved parent directories
+for a `.git` directory or file, including linked worktree markers.
 Exclude credentials, URLs, row data, payloads, keys and signatures.
 Include exactly the following objects and fields with no duplicate keys.
 
@@ -629,7 +631,8 @@ After backup, upgrade, restore, or rollback:
    | `scripts/human_preflight.sh` | Unauthenticated GETs include `/health`, `/health/dependencies`, OpenAPI, agent manifest, catalogs and production-like `/health/ready`. | `gateway/scripts/human_preflight.sh`; `gateway/docs/human-onboarding.md` Preflight script |
 
    A passing database `SELECT 1` does not prove that the signer can read
-   `signing_keys`. If the lookup fails, readiness returns 503 and the
+   `signing_keys`. If the lookup fails, check for the
+   `signing key row check raised` warning: readiness returns 503 and the
    dependency report marks `signing_key` down. Check [signing key health](key-management.md)
    and repeat the probes before restoring traffic.
 

@@ -68,9 +68,10 @@ dispatch nor a net debit, and one produces no receipt at all:
   (`test_post_side_effect_crash_requires_review_without_redispatch` asserts
   `receipt_ids == ()`).
 
-The guarantee is therefore never a duplicate charge, not always a charge — and
-the receipt guarantee holds for the upstream path and every reconcilable
-outcome, not for the local post-effect crash. Overstating this as "exactly one
+The guarantee is therefore per accepted request key: at most one gateway
+dispatch and one credit debit (never a duplicate charge, not always a
+charge). The receipt guarantee holds for the upstream path and every
+reconcilable outcome, not for the local post-effect crash. Overstating this as "exactly one
 receipt" would contradict the crash behaviour documented below.
 
 Budgets are enforced before money moves: a permit's cap is checked in the same

@@ -185,7 +185,10 @@ def _verdict_text(value: Any) -> str:
 
 def _view(entry: ConfigurationResult) -> ConfigurationView:
     counters = entry.counters
-    duplicates = max(0, counters.downstream_executions - INTENDED_EXECUTIONS)
+    # Count approved installments, independent of how many transport keys,
+    # grants or tool argument IDs the caller supplied after a restart.
+    intended = entry.extra.get("intended_executions", INTENDED_EXECUTIONS)
+    duplicates = max(0, counters.downstream_executions - intended)
     return ConfigurationView(
         configuration=entry.configuration,
         label=entry.label,
@@ -211,10 +214,6 @@ def _view(entry: ConfigurationResult) -> ConfigurationView:
             Verdict.ERROR.value,
         ),
     )
-
-
-def _by_configuration(result: ScenarioResult) -> dict[str, ConfigurationResult]:
-    return {entry.configuration: entry for entry in result.configurations}
 
 
 def _differences(
@@ -280,11 +279,21 @@ def _differences(
         governed.explicit_uncertain > 0
     ):
         net = (governed.gateway_debits or 0) - (governed.gateway_refunds or 0)
+        # Only an attempt that ended explicitly uncertain is a charge on an
+        # unknown outcome. A debit beyond that count belongs to an attempt the
+        # gateway reported otherwise, such as a replan it saw succeed (T17,
+        # T18), and must not be labelled uncertain.
+        retained = min(net, governed.explicit_uncertain)
         lost.append(
-            f"{net} charge(s) are retained against an operation whose outcome "
-            "the gateway does not know. That is the documented conservative "
-            "choice, and it is a cost the baseline does not impose"
+            f"{retained} charge(s) are retained against an operation whose "
+            "outcome the gateway does not know. That is the documented "
+            "conservative choice, and it is a cost the baseline does not impose"
         )
+        if net > retained:
+            lost.append(
+                f"{net - retained} further charge(s) were taken for attempts "
+                "the gateway did not report as uncertain"
+            )
     if governed.latency_p50_ms is not None and native.latency_p50_ms is not None:
         delta = governed.latency_p50_ms - native.latency_p50_ms
         if delta > 0:
@@ -347,31 +356,45 @@ def _conclude(
             disadvantages,
         )
 
-    if governed.verdict == Verdict.FAIL.value:
-        return Conclusion(
-            ConclusionKind.GATEWAY_DID_NOT_HOLD,
-            "The gateway did not hold the property this test checks. "
-            f"{governed.observation}",
-            prevented_vs_native,
-            prevented_vs_existing,
-            differences,
-            disadvantages,
-        )
-
     existing_ran = existing is not None and existing.ran
     native_ran = native is not None and native.ran
     if not existing_ran and not native_ran:
-        if any(
-            column is not None and column.verdict == Verdict.ERROR.value
-            for column in (existing, native)
+        # A result for one signed gateway arm must not stand in for another
+        # arm that failed to run. Direct arms can be explicitly inapplicable.
+        if result.verdict == Verdict.ERROR or any(
+            expected != Verdict.NOT_APPLICABLE.value
+            and observed
+            in ("missing", Verdict.NOT_RUN.value, Verdict.NOT_APPLICABLE.value)
+            for _, expected, observed in result.mismatches()
         ):
             return Conclusion(
                 ConclusionKind.INCONCLUSIVE,
-                "Baseline configuration errors left no usable baseline measurements. "
+                "A required configuration produced no usable measurements. "
                 "No comparison or duplicate-prevention claim can be established.",
                 0,
                 0,
             )
+        # Consider both gateway arms. A PASS on C cannot hide a FAIL on D.
+        if result.verdict == Verdict.FAIL:
+            failed = next(
+                row for row in result.configurations if row.verdict == Verdict.FAIL
+            )
+            if failed.extra.get("trusted_identity_lost") and result.matches_expectation:
+                return Conclusion(
+                    ConclusionKind.NO_BASELINE_COMPARISON,
+                    "The issuer replaced the trusted operation ID. This expected "
+                    "failure falls outside the signed guarantee. No baseline ran "
+                    f"and no comparison was made. {failed.observation}",
+                    0,
+                    0,
+                )
+            return Conclusion(
+                ConclusionKind.GATEWAY_DID_NOT_HOLD,
+                f"The gateway did not hold the property this test checks. {failed.observation}",
+                0,
+                0,
+            )
+
         # Neither baseline column ran, so there is nothing to compare the
         # gateway against. Every "sufficient" conclusion below is a statement
         # about a baseline, and asserting one from a column that never ran
@@ -387,6 +410,17 @@ def _conclude(
             "existing integration or correct native controls would have "
             "handled this failure, and it does not show that they would not. "
             "Read a test with a baseline column for that question.",
+            prevented_vs_native,
+            prevented_vs_existing,
+            differences,
+            disadvantages,
+        )
+
+    if governed.verdict == Verdict.FAIL.value:
+        return Conclusion(
+            ConclusionKind.GATEWAY_DID_NOT_HOLD,
+            "The gateway did not hold the property this test checks. "
+            f"{governed.observation}",
             prevented_vs_native,
             prevented_vs_existing,
             differences,
@@ -502,7 +536,6 @@ def _additional_latency(
 
 def build_comparison(result: ScenarioResult) -> Comparison:
     """Reduce one scenario's measurements to the PRD's comparison report."""
-    entries = _by_configuration(result)
     columns = [_view(entry) for entry in result.configurations]
     views = {column.configuration: column for column in columns}
     existing = views.get(Configuration.DIRECT_NAIVE.value)
@@ -521,7 +554,6 @@ def build_comparison(result: ScenarioResult) -> Comparison:
         for risk in entry.remaining_risks:
             if risk not in risks:
                 risks.append(risk)
-    del entries
 
     return Comparison(
         test_id=result.test_id,
@@ -552,13 +584,19 @@ def _format(value: Any) -> str:
     return str(value)
 
 
+def _expected_failure(comparison: Comparison) -> str:
+    if comparison.matches_expectation and comparison.verdict == Verdict.FAIL.value:
+        return " (expected failure)"
+    return ""
+
+
 def render_comparison_text(comparison: Comparison) -> str:
     lines: list[str] = []
     lines.append("AGENT ACTION FAILURE REPORT")
     lines.append("")
     lines.append(f"Test:       {comparison.test_id} — {comparison.title}")
     lines.append(f"Claim:      {comparison.claim}")
-    lines.append(f"Verdict:    {comparison.verdict}")
+    lines.append(f"Verdict:    {comparison.verdict}{_expected_failure(comparison)}")
     if not comparison.matches_expectation:
         lines.append("")
         lines.append("!! Observed verdicts differ from the documented expectation:")
@@ -679,7 +717,7 @@ def render_run_text(
     lines.append("-----------------")
     for comparison in comparisons:
         flag = (
-            ""
+            _expected_failure(comparison)
             if comparison.matches_expectation
             else "   (differs from documented expectation)"
         )
@@ -854,7 +892,8 @@ def _comparison_html(comparison: Comparison) -> str:
 
     return f"""
 <section>
-  <h2>{_esc(comparison.test_id)} — {_esc(comparison.title)} {_verdict_span(comparison.verdict)}</h2>
+  <h2>{_esc(comparison.test_id)}. {_esc(comparison.title)}
+    {_verdict_span(comparison.verdict)}{_expected_failure(comparison)}</h2>
   <p class="sub">{_esc(comparison.claim)}</p>
   {mismatch_html}
   <table><thead><tr><th></th>{header}</tr></thead><tbody>{"".join(body)}</tbody></table>
@@ -893,7 +932,7 @@ def render_run_html(
     )
     index_rows = "".join(
         f"<tr><td>{_esc(c.test_id)}</td><td>{_esc(c.title)}</td>"
-        f"<td>{_verdict_span(c.verdict)}</td>"
+        f"<td>{_verdict_span(c.verdict)}{_expected_failure(c)}</td>"
         f"<td>{_esc(c.conclusion.kind.value)}</td></tr>"
         for c in comparisons
     )

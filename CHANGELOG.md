@@ -11,7 +11,7 @@ This repository starts with a fresh history. Releases are listed here once tagge
   dispatched calls sign additive `forwarded_idempotency_key_hash` (SHA-256
   of the exact forwarded string); the raw and forwarded keys are never
   stored on the receipt. Spec: `spec/forwarded-key-v1/`. Migration
-  `065_receipt_forwarded_key_hash`.
+  `066_receipt_forwarded_key_hash`.
 - Gateway: `/health/dependencies` no longer reports the upstream MCP origin, the
   upstream's own tool name, or call and dispatch counters. The upstream entry
   keeps its status, public tool ID, mode, tool count, demo state, error and

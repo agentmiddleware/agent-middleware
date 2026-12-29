@@ -10342,6 +10342,17 @@
             ],
             "title": "Upstream Status Check Supported"
           },
+          "langfuse_trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Langfuse Trace Id"
+          },
           "constraints_evaluated": {
             "additionalProperties": true,
             "type": "object",

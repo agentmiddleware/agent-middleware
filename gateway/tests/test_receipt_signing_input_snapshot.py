@@ -206,7 +206,7 @@ CASES = {
         ),
         True,
     ),
-    # Migration 065: forwarded upstream key hash signed only when set.
+    # Migration 066: forwarded upstream key hash signed only when set.
     # Fields are the receipt issued by the captured product dispatch.
     "success_forwarded_key": (_captured_forwarded_key_model(), True),
 }

@@ -14,6 +14,7 @@ from sqlalchemy.sql.elements import ColumnElement
 
 from app.core.build_metadata import get_build_commit_sha
 from app.core.config import DuplicateGuardMode, get_settings
+from app.core.langfuse_tracing import current_invoke_trace_id
 from app.core.resilience import run_with_write_conflict_retry
 from app.core.time import utc_now
 from app.db.database import get_session_factory
@@ -212,6 +213,7 @@ def receipt_model_to_response(model: ReceiptModel) -> ReceiptResponse:
         forwarded_idempotency_key_hash=model.forwarded_idempotency_key_hash,
         upstream_honors_idempotency_key=model.upstream_honors_idempotency_key,
         upstream_status_check_supported=model.upstream_status_check_supported,
+        langfuse_trace_id=model.langfuse_trace_id,
         constraints_evaluated=_loads_dict(model.constraints_evaluated_json),
         created_at=model.created_at,
         signature=model.signature,
@@ -288,7 +290,7 @@ class ReceiptService:
             payload["sequence"] = model.sequence
         if model.prev_receipt_digest is not None:
             payload["prev_receipt_digest"] = model.prev_receipt_digest
-        # Forwarded-key hash (065): signed only when set so pre-065 receipts
+        # Forwarded-key hash (066): signed only when set so pre-066 receipts
         # keep verifying. Independent of include_linkage (like 056 digests).
         if model.forwarded_idempotency_key_hash is not None:
             payload["forwarded_idempotency_key_hash"] = (
@@ -1023,6 +1025,7 @@ class ReceiptService:
                 forwarded_idempotency_key_hash=effective_forwarded_key_hash,
                 upstream_honors_idempotency_key=effective_upstream_honors,
                 upstream_status_check_supported=effective_upstream_status,
+                langfuse_trace_id=current_invoke_trace_id(),
                 constraints_evaluated_json=json.dumps(constraints_evaluated)
                 if constraints_evaluated
                 else None,

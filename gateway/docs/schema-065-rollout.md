@@ -1,70 +1,26 @@
-# Schema 065: forwarded idempotency key provenance
+# Schema 065 for the receipt Langfuse trace link
 
-Migration `065_receipt_forwarded_key_hash` revises `064_caller_intent_id`.
-It adds nullable `receipts.forwarded_idempotency_key_hash` (String(64)),
-nullable `mcp_dispatch_attempts.forwarded_idempotency_key` (String(69)), and
-nullable `mcp_dispatch_attempts.upstream_send_started_at` (DateTime).
-Existing rows stay NULL. Signatures do not cover the receipt field when it is
-absent, so receipts issued before 065 keep verifying. There is no backfill.
-
-The attempt key column stores the exact `fwd1-` or `act1-` digest the claim
-intends to place in `_meta["io.agentmiddleware/idempotency_key"]`. It is
-written in the same update as the dispatch claim, before the upstream send,
-so status lookup can reuse it after a crash. Claim storage is not proof the
-worker reached `session.call_tool`. The raw caller key is never stored there.
-
-`upstream_send_started_at` is written after a successful claim and immediately
-before `session.call_tool`. Crash recovery that only has claim evidence
-(manufactured `delivery_uncertain` with a NULL send-started marker) omits the
-receipt hash. Recovery after the send boundary was crossed keeps the hash even
-when the terminal state is manufactured `delivery_uncertain`. Recovery of a
-NULL attempt key (a send from before this column existed) also omits the hash.
-
-New receipts for calls that crossed the send boundary store the lowercase hex
-SHA-256 of that exact forwarded string. The raw caller key and the forwarded
-key itself are never stored on the receipt. A crash after the send-started
-marker commit and before `session.call_tool` can still sign the hash.
+`065_receipt_langfuse_trace_id` follows `064_caller_intent_id`. It adds a
+nullable `langfuse_trace_id` column (String(64)) on `receipts`. The receipt
+service stores the current invoke's Langfuse trace id on the receipt row at
+persistence time, and `ReceiptResponse` exposes it as a reverse link from a
+receipt to its execution trace. The column is deliberately outside the signed
+receipt payload, so existing receipt signatures keep verifying byte-for-byte
+and replay/idempotency matching is unchanged. Receipts written while tracing
+was unconfigured, and all pre-065 receipts, remain NULL.
 
 ## Compatibility release
 
-Production boot requires the database revision to match the packaged head, so
-a 064-packaged image cannot restart after 065 is applied. Qualify a
-065-capable image against a disposable PostgreSQL upgrade from 064 first.
-These release checks have not been run against staging or production.
-
-Stop and drain all running 064 API processes and background workers before any
-065 process signs receipts. An already-running 064 API can load a receipt that
-contains `forwarded_idempotency_key_hash`, but it reconstructs the signing bytes
-without that member and reports an invalid signature. If this happens, route
-verification to a 065-capable process. The stored signed receipt remains intact.
-
-## Reference Status Lookup
-
-For new action-permit attempts, Reference Status Lookup checks an optional
-`idempotency_key` echo against the exact `act1-` native key stored by the claim.
-Before enabling 065, make sure status endpoints either omit this echo or return
-that native key. A different echo prevents the response from proving completion,
-even when the invocation and tool match. Existing action-permit attempts with a
-NULL forwarded key continue to match on the invocation without checking the
-idempotency echo.
+A 064 image can restart against 065: the new column is nullable and the 064
+code never reads it. Follow the [coordinated upgrade](schema-059-rollout.md)
+through `064_caller_intent_id`, then apply `065_receipt_langfuse_trace_id`.
+Verify that `alembic current` and the image's single `alembic heads` result
+both identify `065_receipt_langfuse_trace_id`.
 
 ## Rollback boundary
 
-Downgrade drops the new columns only when every receipt hash, every attempt
-forwarded key, and every send-started marker is still NULL. If any receipt
-signed the new member, any attempt stored the digest it forwarded, or any
-attempt recorded send-started, downgrade refuses so that evidence is not
-destroyed.
-
-Clearing a signed receipt hash changes its verification payload. Clearing an
-attempt key also activates legacy status-lookup behavior. Reapplying 065 only
-recreates the nullable columns; it does not restore removed values.
-
-Once any provenance exists, retain the 065-capable schema and image and roll
-forward. Do not clear provenance to force a downgrade past 065 onto
-`064_caller_intent_id`.
-
-If an older image is required and every hash, attempt key, and send-started
-marker is still NULL, downgrade to `064_caller_intent_id` is a schema
-reversal only. Prefer a database backup taken before the first non-NULL
-provenance write when you must recover those values later.
+Downgrade to 064 drops the column. Any trace ids stored since the upgrade are
+lost with it; receipts themselves, their signatures, and the audit chain are
+unaffected because the column never enters the signed payload. Prefer rolling
+forward with a 065-compatible image once operators rely on the receipt-to-
+trace link for dispute or audit lookups.

@@ -959,6 +959,12 @@ class ReceiptModel(SQLModel, table=True):
     # receipts keep verifying. Never invent True when the contract was unknown.
     upstream_honors_idempotency_key: Optional[bool] = Field(default=None)
     upstream_status_check_supported: Optional[bool] = Field(default=None)
+    # Langfuse trace id of the governed invoke that produced this receipt,
+    # captured from the tracing context variable at persistence time. NOT
+    # part of the signed payload: the column is a reverse link so a receipt
+    # can be found from its trace and vice versa (migration 065). NULL when
+    # tracing was unconfigured for the invoke.
+    langfuse_trace_id: Optional[str] = Field(default=None, max_length=64)
     created_at: datetime = Field(
         sa_type=NaiveUTCDateTime, default_factory=utc_now, index=True
     )

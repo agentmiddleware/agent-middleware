@@ -500,6 +500,7 @@ async def test_signed_refund_restart_evidence(
         ("other_denial", "unrelated denial"),
         ("binding", "consumed binding"),
         ("swapped_debits", "does not belong to its dispatch"),
+        ("swapped_effect_keys", "lacks the attempted partial refund"),
     ],
 )
 async def test_signed_refund_invalid_experiments_cannot_pass(
@@ -518,7 +519,9 @@ async def test_signed_refund_invalid_experiments_cannot_pass(
         run_dir=tmp_path, app=app, admin_api_key=BOOTSTRAP_HEADERS["X-API-Key"]
     )
     previous = strict_trust_mode.MCP_INTENT_POLICIES
-    scenario = get_scenario("T26" if fault == "swapped_debits" else "T24")
+    scenario = get_scenario(
+        "T26" if fault in ("swapped_debits", "swapped_effect_keys") else "T24"
+    )
     if fault == "missed":
         monkeypatch.setattr(FaultInjector, "arm", lambda self, plan: plan)
     elif fault == "balance":
@@ -554,6 +557,19 @@ async def test_signed_refund_invalid_experiments_cannot_pass(
             return attempts, measurements, extra
 
         monkeypatch.setattr(scenario, "exercise_restart", swapped)
+    elif fault == "swapped_effect_keys":
+        exercise = scenario.exercise_restart
+
+        async def swapped_keys(target, log):
+            attempts, measurements, extra = await exercise(target, log)
+            left, right = measurements.effects
+            left["idempotency_key"], right["idempotency_key"] = (
+                right["idempotency_key"],
+                left["idempotency_key"],
+            )
+            return attempts, measurements, extra
+
+        monkeypatch.setattr(scenario, "exercise_restart", swapped_keys)
     elif fault == "other_denial":
         exercise = scenario.exercise_restart
 

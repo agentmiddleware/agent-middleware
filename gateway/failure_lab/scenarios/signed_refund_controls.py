@@ -151,6 +151,12 @@ class _SignedRefundControl(AgentRestartIntentPilot):
         bindings: dict[str, dict[str, Any] | None],
     ) -> tuple[Verdict, str]:
         """Require evidence of the specific experiment before grading its result."""
+        # Imported here so loading the scenario list does not load the gateway.
+        from app.services.forwarded_idempotency_key import (
+            derive_forwarded_idempotency_key,
+        )
+        from app.services.idempotency import GOVERNED_MCP_IDEMPOTENCY_ENDPOINT
+
         first, second = attempts
         left, right = self._grants
         distinct = self.intended_executions == 2 or self.trusted_identity_lost
@@ -248,11 +254,19 @@ class _SignedRefundControl(AgentRestartIntentPilot):
                     "The consumed binding or debit does not belong to its dispatch.",
                 )
             expected_id = extra["restart_operation_id" if index else "operation_id"]
+            # The downstream records the key the gateway derived from this
+            # attempt's caller key.
+            expected_key = derive_forwarded_idempotency_key(
+                wallet_id=gateway["wallet_id"],
+                endpoint=GOVERNED_MCP_IDEMPOTENCY_ENDPOINT,
+                idempotency_key=attempt.identity["idempotency_key"],
+                request_hash=receipt["request_hash"],
+            )
             if not any(
                 e["payment_id"] == extra["payment_id"]
                 and e["amount"] == extra["refund_amount_minor_units"]
                 and e["operation_id"] == expected_id
-                and e["idempotency_key"] == attempt.identity["idempotency_key"]
+                and e["idempotency_key"] == expected_key
                 for e in effects
             ):
                 return (

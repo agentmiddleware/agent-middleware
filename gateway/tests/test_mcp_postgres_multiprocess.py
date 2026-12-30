@@ -1335,7 +1335,10 @@ async def test_signed_intent_survives_cross_wallet_worker_death(
             else:
                 (effect,) = effects
                 assert effect["invocation_id"] == before.idempotency_record_id
-                assert effect["idempotency_key"] == owner.idempotency_key
+                # The partner records the key the gateway forwarded, not the
+                # caller's raw key.
+                expected_forwarded = await _derived_forwarded_key(owner)
+                assert effect["idempotency_key"] == expected_forwarded
                 assert effect["worker_pid"] == remote_partner.process.pid
 
             debit = await _assert_intent_charge(owner, contender, grant, before)
@@ -1375,6 +1378,14 @@ async def test_signed_intent_survives_cross_wallet_worker_death(
             payload["constraints_evaluated"]["business_operation_id"]
             == intent.operation
         )
+        if fault_point == "after_dispatch_claim":
+            # Claim-only: send never started, so the recovery receipt omits
+            # the hash.
+            assert recovered.forwarded_idempotency_key_hash is None
+        else:
+            await _assert_receipt_forwarded_hash(
+                receipt_id, await _derived_forwarded_key(owner)
+            )
 
     with ExitStack() as workers:
         replay_worker = await start(workers, "replay")

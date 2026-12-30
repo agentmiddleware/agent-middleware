@@ -19,21 +19,24 @@ import subprocess
 import sys
 import uuid
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from contextlib import ExitStack
+from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
-from typing import TextIO
+from typing import Any, TextIO
 
 import httpx
 import pytest
 import pytest_asyncio
 from alembic.config import Config
 from alembic.script import ScriptDirectory
-from sqlalchemy import inspect, text
+from sqlalchemy import inspect, select, text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from app.core.trust_mode import is_production_like_environment
+from app.services.intents import VerifiedIntent
 from tests.support.db_gate import require_opt_in
+from tests.support.signed_intent_fixture import SignedIntentFixture
 from tests.test_trust_helpers import create_tool_permit, provision_agent_wallet
 
 
@@ -83,7 +86,7 @@ class SeededCall:
     permit_id: str
     idempotency_key: str
     call_token: str
-    headers: dict[str, str]
+    headers: dict[str, str] = field(repr=False)
     body: dict[str, object]
 
 
@@ -480,7 +483,7 @@ async def _start_remote_partner(
     return partner
 
 
-async def _wait_for_worker(worker: StressWorker, control_token: str) -> None:
+async def _wait_for_worker(worker: StressWorker, control_token: str) -> dict[str, Any]:
     deadline = asyncio.get_running_loop().time() + 30
     headers = {CONTROL_HEADER: control_token}
     async with httpx.AsyncClient(base_url=worker.base_url, timeout=1) as client:
@@ -492,8 +495,12 @@ async def _wait_for_worker(worker: StressWorker, control_token: str) -> None:
                 )
             try:
                 response = await client.get("/__stress/pid", headers=headers)
+                if response.status_code == 409:
+                    pytest.fail(
+                        "signed intent policy does not match the discovered tool"
+                    )
                 if response.status_code == 200:
-                    return
+                    return response.json()
             except httpx.HTTPError:
                 pass
             await asyncio.sleep(0.05)
@@ -510,7 +517,10 @@ async def _start_worker(
     fault_point: str = "",
     remote_partner: RemotePartner | None = None,
     action_mode: bool = False,
+    intent_policy: dict[str, str] | None = None,
 ) -> StressWorker:
+    if intent_policy is not None and (action_mode or remote_partner is None):
+        raise ValueError("signed intent requires the ordinary remote tool")
     port = _unused_loopback_port()
     marker_path = harness.temp_root / f"{name}.marker.json"
     release_path = harness.temp_root / f"{name}.release"
@@ -519,6 +529,10 @@ async def _start_worker(
     environment = os.environ.copy()
     environment.update(
         {
+            # Never inherit a developer's pilot policy into a crash run.
+            "MCP_INTENT_POLICIES": json.dumps(
+                {REMOTE_STRESS_TOOL: intent_policy} if intent_policy is not None else {}
+            ),
             "MCP_STRESS_ACTION_MODE": "1" if action_mode else "0",
             "ALLOW_LEGACY_UNPERMITTED_MCP": "false",
             "ALLOW_METADATA_CREATE_ALL": "false",
@@ -566,6 +580,8 @@ async def _start_worker(
             "VALID_API_KEYS": "test-key",
         }
     )
+    if intent_policy is not None:
+        environment["MCP_AUTO_MINT_SELF_ISSUED_PERMIT"] = "false"
     if action_mode:
         environment["ENABLE_STANDARD_MCP_ENDPOINT"] = "true"
         environment["MCP_AUTO_MINT_SELF_ISSUED_PERMIT"] = "true"
@@ -604,7 +620,8 @@ async def _start_worker(
         log_stream=log_stream,
     )
     try:
-        await _wait_for_worker(worker, harness.control_token)
+        ready = await _wait_for_worker(worker, harness.control_token)
+        assert ready["signed_intent_ready"] is (intent_policy is not None)
     except BaseException:
         _stop_worker(worker)
         raise
@@ -667,26 +684,45 @@ async def _seed_call(
             max_credits=20,
             idem_key=f"permit-{scenario}-{suffix}",
         )
+    return _tool_call(
+        wallet_id=provisioned["agent_wallet_id"],
+        permit_id=permit["permit_id"],
+        headers=provisioned["agent_headers"],
+        tool_name=tool_name,
+        idempotency_key=idempotency_key,
+        call_token=call_token,
+    )
+
+
+def _tool_call(
+    *,
+    wallet_id: str,
+    permit_id: str,
+    headers: dict[str, str],
+    tool_name: str,
+    idempotency_key: str,
+    call_token: str,
+) -> SeededCall:
     body: dict[str, object] = {
         "jsonrpc": "2.0",
-        "id": f"request-{scenario}-{suffix}",
+        "id": uuid.uuid4().hex,
         "method": "tools/call",
         "params": {
             "name": tool_name,
             "arguments": {"call_token": call_token},
             "mcpContext": {
-                "wallet_id": provisioned["agent_wallet_id"],
-                "permit_id": permit["permit_id"],
+                "wallet_id": wallet_id,
+                "permit_id": permit_id,
                 "idempotency_key": idempotency_key,
             },
         },
     }
     return SeededCall(
-        wallet_id=provisioned["agent_wallet_id"],
-        permit_id=permit["permit_id"],
+        wallet_id=wallet_id,
+        permit_id=permit_id,
         idempotency_key=idempotency_key,
         call_token=call_token,
-        headers=provisioned["agent_headers"],
+        headers=headers,
         body=body,
     )
 
@@ -1088,6 +1124,14 @@ async def _assert_signed_terminal_evidence(
     ]
     assert not failed, f"recovered evidence did not verify: {failed}"
     assert evidence.valid
+    # A skipped linkage check is not evidence for a charged remote dispatch.
+    assert {
+        "receipt_signature",
+        "permit_signature",
+        "audit_event_linkage",
+        "ledger_linkage",
+        "dispatch_linkage",
+    } <= {check.name for check in evidence.checks if check.status == "passed"}
     return row.receipt_id
 
 
@@ -1117,6 +1161,242 @@ def _assert_replayed_terminal(
         "replay did not carry the recovered receipt: "
         f"{replayed_receipt.get('receipt_id')!r} != {receipt_id!r}"
     )
+
+
+def _signed_request(
+    intent: SignedIntentFixture, agent: dict[str, Any]
+) -> tuple[SeededCall, VerifiedIntent]:
+    """Validate every grant, including those the second wallet cannot use."""
+    from app.services.intents import verify_intent
+
+    call = _tool_call(
+        wallet_id=agent["agent_wallet_id"],
+        permit_id=agent["permit_id"],
+        headers={**agent["agent_headers"], "X-AMW-Intent": agent["header"]},
+        tool_name=intent.tool_name,
+        idempotency_key=uuid.uuid4().hex,
+        call_token=intent.arguments["call_token"],
+    )
+    grant = verify_intent(
+        header=agent["header"],
+        tool_name=intent.tool_name,
+        wallet_id=call.wallet_id,
+        key_id=agent["key_id"],
+        permit_id=call.permit_id,
+        arguments=intent.arguments,
+    )
+    assert grant is not None and grant.intent_hash == intent.intent_hash
+    assert grant.business_operation_id == intent.operation
+    return call, grant
+
+
+async def _assert_intent_charge(
+    owner: SeededCall,
+    contender: SeededCall,
+    grant: VerifiedIntent,
+    snapshot: OperationSnapshot,
+) -> str:
+    """Count across both fresh wallets, including any attempt missing its intent."""
+    from app.db.database import get_session_factory
+    from app.db.intent_models import IntentBindingModel
+    from app.db.models import LedgerEntryModel, McpDispatchAttemptModel, PermitModel
+
+    wallets = (owner.wallet_id, contender.wallet_id)
+    async with get_session_factory()() as session:
+        binding = await session.get(IntentBindingModel, grant.intent_hash)
+        assert binding is not None and binding.consumed_at is not None
+        assert binding.authorization_hash == grant.authorization_hash
+        assert binding.policy_fingerprint == grant.policy_fingerprint
+        attempt = (
+            await session.scalars(
+                select(McpDispatchAttemptModel).where(
+                    McpDispatchAttemptModel.wallet_id.in_(wallets)
+                )
+            )
+        ).one()
+        assert binding.attempt_id == attempt.attempt_id == snapshot.attempt_id
+        assert attempt.state == snapshot.attempt_state
+        assert attempt.intent_ref == grant.intent_hash
+        assert attempt.business_operation_id == grant.business_operation_id
+        assert attempt.wallet_id == owner.wallet_id
+        assert attempt.permit_id == owner.permit_id
+        assert attempt.idempotency_record_id == snapshot.idempotency_record_id
+        assert attempt.public_tool_id == REMOTE_STRESS_TOOL
+        assert attempt.upstream_origin == grant.upstream_origin
+        assert attempt.upstream_tool_name == grant.upstream_tool_name
+        assert attempt.dispatch_claim_hash and attempt.dispatched_at is not None
+        assert attempt.call_slot_reserved and attempt.budget_released_at is None
+        assert attempt.debit_refunded_at is None
+        assert attempt.credits_charged == 2
+
+        # Exactly one debit and no compensating refund, including the loser.
+        entry = (
+            await session.scalars(
+                select(LedgerEntryModel).where(
+                    LedgerEntryModel.wallet_id.in_(wallets),
+                    LedgerEntryModel.action.in_(("debit", "refund")),
+                )
+            )
+        ).one()
+        assert entry.wallet_id == owner.wallet_id
+        assert entry.action == "debit" and entry.amount == -2
+        assert entry.operation_key == snapshot.idempotency_record_id
+        assert entry.entry_id == attempt.ledger_entry_id
+
+        for call, slots in ((owner, 1), (contender, 0)):
+            permit = await session.get(PermitModel, call.permit_id)
+            assert permit is not None
+            assert permit.subject_wallet_id == call.wallet_id
+            assert permit.business_operation_id == grant.business_operation_id
+            assert permit.spent_credits == 2 * slots
+            counts = json.loads(permit.tool_call_counts_json or "{}")
+            assert counts.get(REMOTE_STRESS_TOOL, 0) == slots
+        return entry.entry_id
+
+
+async def _assert_intent_refused(worker: StressWorker, call: SeededCall) -> None:
+    response = await _invoke(worker, call)
+    assert response.status_code == 200
+    error = response.json()["error"]
+    assert error["message"] == "intent_already_used"
+    receipt = error["data"]["receipt"]
+    assert receipt["outcome"] == "denied"
+    assert receipt["reason_code"] == "intent_already_used"
+    assert receipt["permit_id"] == call.permit_id
+    assert not receipt.get("dispatch_attempt_id") and not receipt.get("ledger_entry_id")
+
+
+@pytest.mark.asyncio(loop_scope="session")
+@pytest.mark.parametrize(
+    "fault_point", ["after_dispatch_claim", "after_upstream_ack_before_terminal"]
+)
+async def test_signed_intent_survives_cross_wallet_worker_death(
+    stress_harness: StressHarness,
+    remote_partner: RemotePartner,
+    monkeypatch: pytest.MonkeyPatch,
+    fault_point: str,
+) -> None:
+    """A second wallet cannot spend the same approval on either side of send."""
+    from app.core.config import get_settings
+    from app.services.receipts import get_receipt_service
+
+    token = f"{stress_harness.run_id}-intent-{uuid.uuid4().hex}"
+    intent = SignedIntentFixture(
+        tool_name=REMOTE_STRESS_TOOL,
+        arguments={"call_token": token},
+        upstream_origin=remote_partner.base_url,
+        upstream_tool_name="partner.write",
+    )
+    monkeypatch.setattr(
+        get_settings(), "MCP_INTENT_POLICIES", {intent.tool_name: intent.policy}
+    )
+
+    async def start(stack: ExitStack, role: str, *, fault: str = "") -> StressWorker:
+        worker = await _start_worker(
+            stress_harness,
+            name=f"{token}-{role}",
+            remote_partner=remote_partner,
+            fault_point=fault,
+            intent_policy=intent.policy,
+        )
+        stack.callback(_stop_worker, worker)
+        return worker
+
+    async def executions() -> list[dict[str, object]]:
+        return await _partner_executions(stress_harness, remote_partner, token)
+
+    # Use dedicated workers so no policy-bearing process survives recovery.
+    with ExitStack() as workers:
+        first = await start(workers, "first", fault=fault_point)
+        second = await start(workers, "second")
+        async with httpx.AsyncClient(base_url=second.base_url, timeout=20) as client:
+            a = await intent.issue(client)
+            b = await intent.issue(client)
+        owner, grant = _signed_request(intent, a)
+        contender, rival = _signed_request(intent, b)
+        assert owner.wallet_id != contender.wallet_id and a["key_id"] != b["key_id"]
+        assert owner.permit_id != contender.permit_id
+        assert owner.idempotency_key != contender.idempotency_key
+        assert grant.authorization_hash != rival.authorization_hash
+        assert await executions() == []
+
+        pending = asyncio.create_task(_invoke(first, owner))
+        try:
+            marker = await _wait_for_marker(first)
+            assert marker["point"] == fault_point and marker["action"] == "pause"
+            assert marker["pid"] == first.process.pid
+            before = await _snapshot(owner)
+            assert before.attempt_state == "dispatch_claimed"
+            assert marker["context"]["attempt_id"] == before.attempt_id
+            assert not before.receipt_ids and not before.idempotency_completed
+            effects = await executions()
+            if fault_point == "after_dispatch_claim":
+                assert effects == []
+            else:
+                (effect,) = effects
+                assert effect["invocation_id"] == before.idempotency_record_id
+                assert effect["idempotency_key"] == owner.idempotency_key
+                assert effect["worker_pid"] == remote_partner.process.pid
+
+            debit = await _assert_intent_charge(owner, contender, grant, before)
+            await _assert_intent_refused(second, contender)
+            assert await executions() == effects
+            assert await _assert_intent_charge(owner, contender, grant, before) == debit
+            assert first.process.poll() is None and not pending.done()
+        finally:
+            _kill_worker(first)
+            await asyncio.gather(pending, return_exceptions=True)
+
+        recovery = await _reconcile(stress_harness, second)
+        assert recovery["dispatch_uncertain"] == 1
+        assert recovery["dispatch_failed_attempt_ids"] == []
+        assert await executions() == effects
+        receipt_id = await _assert_signed_terminal_evidence(
+            owner,
+            receipt_outcome="delivery_uncertain",
+            reason_code="delivery_uncertain",
+            attempt_state="delivery_uncertain",
+            attempt_error_code="delivery_uncertain",
+            terminal_result={"error": "delivery_uncertain"},
+        )
+        service = get_receipt_service()
+        recovered = await service.get_receipt(receipt_id)
+        assert recovered is not None
+        signed = await service.signing_input(receipt_id)
+        assert signed is not None
+        payload = json.loads(signed)
+        assert payload["permit_id"] == owner.permit_id
+        assert payload["wallet_id"] == owner.wallet_id
+        assert payload["dispatch_attempt_id"] == before.attempt_id
+        assert payload["idempotency_record_id"] == before.idempotency_record_id
+        assert payload["ledger_entry_id"] == debit
+        assert payload["constraints_evaluated"]["intent_ref"] == intent.intent_hash
+        assert (
+            payload["constraints_evaluated"]["business_operation_id"]
+            == intent.operation
+        )
+
+    with ExitStack() as workers:
+        replay_worker = await start(workers, "replay")
+        rival_worker = await start(workers, "rival")
+        assert await executions() == effects
+        replay = _assert_delivery_uncertain(await _invoke(replay_worker, owner))
+        assert replay == recovered.model_dump(mode="json")
+        assert await executions() == effects
+
+        fresh, renewed = _signed_request(intent, {**b, "header": intent.sign(b)})
+        assert renewed.authorization_hash != rival.authorization_hash
+        assert fresh.idempotency_key not in (
+            owner.idempotency_key,
+            contender.idempotency_key,
+        )
+        await _assert_intent_refused(rival_worker, fresh)
+        after = await _snapshot(owner)
+        assert after.attempt_id == before.attempt_id
+        assert after.idempotency_completed and after.receipt_ids == (receipt_id,)
+        assert after.attempt_state == "delivery_uncertain"
+        assert await _assert_intent_charge(owner, fresh, grant, after) == debit
+        assert await executions() == effects
 
 
 @pytest.mark.asyncio(loop_scope="session")

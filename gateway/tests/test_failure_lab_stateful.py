@@ -12,16 +12,20 @@ the scheduled CI job, where an unbounded cost is appropriate.
 from __future__ import annotations
 
 import random
+from dataclasses import replace
 
 import pytest
 
 from failure_lab.configurations import LabEnvironment
 from failure_lab.stateful import (
+    BudgetNotExceeded,
+    Command,
     CommandKind,
     OperationState,
     default_invariants,
     explore,
     generate_sequence,
+    run_sequence,
 )
 
 TEST_SIGNING_KEY = "dGVzdC1zaWduaW5nLWtleS1tYXRlcmlhbC0zMmJ5dGU="
@@ -137,3 +141,44 @@ async def test_a_short_exploration_runs_and_reports_honestly(
         # If the search did find something, it must be reproducible.
         assert violation.minimized_sequence is not None
         assert len(violation.minimized_sequence) <= len(violation.sequence)
+
+
+@pytest.mark.anyio
+async def test_budget_invariant_counts_executions_under_forwarded_keys(
+    tmp_path, clean_database, strict_trust_mode
+):
+    from app.main import app
+
+    env = LabEnvironment(run_dir=tmp_path, app=app, admin_api_key="test-key")
+    observation = await run_sequence(
+        env,
+        [
+            Command(CommandKind.CREATE_PERMIT, {"calls_authorized": 2}),
+            Command(CommandKind.AUTHORIZE),
+            Command(CommandKind.INVOKE),
+            Command(CommandKind.RETRY_SAME_KEY),
+            Command(CommandKind.CONCURRENT_BUDGET_RACE, {"fanout": 2}),
+        ],
+        seed=5,
+        sequence_seed=5,
+        sequence_index=0,
+        label="budget",
+    )
+
+    assert observation.error is None
+    assert len(observation.effects) == 2
+    ((permit_id, permit),) = observation.permits.items()
+    assert set(observation.executions_by_key()) <= set(permit["keys"])
+    assert BudgetNotExceeded().check(observation) is None
+
+    # Lower the observed limit so the recorded executions exceed it.
+    overspent = replace(
+        observation,
+        permits={
+            permit_id: {**permit, "max_credits": observation.credits_per_call},
+        },
+        gateway=None,
+    )
+    violation = BudgetNotExceeded().check(overspent)
+    assert violation is not None
+    assert violation.evidence["downstream_executions"] == 2

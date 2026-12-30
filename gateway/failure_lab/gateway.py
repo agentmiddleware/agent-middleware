@@ -549,6 +549,38 @@ class GatewayUnderTest:
             "params": {"name": tool, "arguments": arguments, "mcpContext": context},
         }
 
+    @staticmethod
+    def forwarded_idempotency_key(
+        tenant: Tenant,
+        *,
+        permit_id: str,
+        idempotency_key: str,
+        arguments: dict[str, Any],
+        tool: str = GATEWAY_TOOL_ID,
+    ) -> str:
+        """The key the downstream records for a permitted call, from client inputs."""
+        # Imported here so loading the lab does not load the gateway.
+        from app.services.forwarded_idempotency_key import (
+            derive_forwarded_idempotency_key,
+        )
+        from app.services.idempotency import GOVERNED_MCP_IDEMPOTENCY_ENDPOINT
+        from app.services.signing_keys import sha256_hex
+
+        request_hash = sha256_hex(
+            {
+                "tool_name": tool,
+                "arguments": arguments,
+                "wallet_id": tenant.wallet_id,
+                "permit_id": permit_id,
+            }
+        )
+        return derive_forwarded_idempotency_key(
+            wallet_id=tenant.wallet_id,
+            endpoint=GOVERNED_MCP_IDEMPOTENCY_ENDPOINT,
+            idempotency_key=idempotency_key,
+            request_hash=request_hash,
+        )
+
     async def invoke(
         self,
         tenant: Tenant,

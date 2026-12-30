@@ -420,7 +420,7 @@ class Observation:
     accepted_keys: dict[str, list[str]]
     #: business_operation_id -> every idempotency key presented for it
     presented_keys: dict[str, list[str]]
-    #: permit_id -> {"max_credits": str, "keys": [idempotency keys presented]}
+    #: permit_id -> {"max_credits": str, "keys": [forwarded idempotency keys]}
     permits: dict[str, dict[str, Any]]
     attempts: tuple[dict[str, Any], ...]
     effects: tuple[dict[str, Any], ...]
@@ -1124,9 +1124,6 @@ class _SequenceRunner:
         self.accepted_keys: dict[str, list[str]] = {}
         self.presented_keys: dict[str, list[str]] = {}
         self.permits: dict[str, dict[str, Any]] = {}
-        #: idempotency key -> the first permit that admitted it. An execution
-        #: is bought once, by one permit; see :meth:`_record_attempt`.
-        self.key_permit: dict[str, str] = {}
 
     # -- helpers ---------------------------------------------------------
 
@@ -1155,22 +1152,22 @@ class _SequenceRunner:
         refused = outcome.status in PRE_DISPATCH_REFUSALS
         if not refused:
             self.accepted_keys.setdefault(operation_id, []).append(key)
-        if permit_id is None or permit_id not in self.permits:
+        if permit_id is None or permit_id not in self.permits or refused:
             return
         # BUDGET_NOT_EXCEEDED charges a permit for the downstream executions
-        # of the keys recorded against it, so a key may be attributed to at
-        # most one permit, and only when this permit did not refuse it
-        # outright. Attributing a key to every permit it was ever presented
-        # under manufactures violations: present a key that already executed
-        # under a large permit to a fresh one-call permit, watch the gateway
-        # correctly refuse it with `key_conflict`, and the arithmetic would
-        # still bill the new permit for the old permit's execution. That is
-        # an accusation against the gateway assembled entirely out of the
-        # harness's own bookkeeping. First permit to admit a key owns it.
-        if refused or key in self.key_permit:
-            return
-        self.key_permit[key] = permit_id
-        self.permits[permit_id]["keys"].append(key)
+        # of the keys recorded against it. The downstream records the
+        # forwarded key, which is bound to this permit through the request
+        # hash, so the same caller key under another permit is a different
+        # forwarded key and cannot be billed to both.
+        forwarded = self.gateway.forwarded_idempotency_key(
+            self.tenant,
+            permit_id=permit_id,
+            idempotency_key=key,
+            arguments=self._refund(operation_id).as_dict(),
+        )
+        keys = self.permits[permit_id]["keys"]
+        if forwarded not in keys:
+            keys.append(forwarded)
 
     def _advance(self, operation_id: str, outcome: AttemptOutcome) -> OperationState:
         state = _STATUS_STATES.get(outcome.status, OperationState.OUTCOME_UNKNOWN)

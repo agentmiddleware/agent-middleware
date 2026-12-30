@@ -35,8 +35,10 @@ WAIT_SECONDS = 10.0
 GATEWAY_ROOT = Path(__file__).resolve().parent.parent
 
 # faulthandler ends a hung interpreter with exit code 1 and prints where it
-# was waiting. The wait starts after the imports, so a slow import cannot
-# fail the test.
+# was waiting. The wait starts after the imports, so a slow import does not
+# use it up. CHILD_WAIT_SECONDS bounds the whole child, including a stall
+# before faulthandler starts.
+CHILD_WAIT_SECONDS = 60.0
 CANCELLED_CLOSE_SCRIPT = """
 import asyncio, faulthandler, threading
 from sqlalchemy import event
@@ -116,6 +118,7 @@ def _run_in_fresh_interpreter(
         capture_output=True,
         text=True,
         check=False,
+        timeout=CHILD_WAIT_SECONDS,
     )
 
 

@@ -60,43 +60,17 @@ These run locally with stubs. No money moves and no provider is called.
 
 This kit does not quote results from these runs. Run them and read the output.
 
-## Planned demo: Stripe test mode refund (T-03)
+## Stripe test mode refund example
 
-**TODO(T-03): not built yet, no results exist.**
+[The example](../examples/permit_stripe_refund_retry.py) runs a local gateway
+and uses Stripe test mode for a USD 1.00 refund. It requires a Stripe test
+credential supplied through the environment and rejects live credentials.
+The gateway forwards the request key in MCP metadata to the example's local
+refund wrapper, which forwards it to Stripe under a prefixed idempotency key.
 
-Test mode only. No real money. No live Stripe keys.
-
-Planned flow:
-
-1. Issue a permit scoped to one refund tool with a credit budget.
-2. The agent calls the tool, which calls Stripe `refunds.create` in test mode
-   for $1.00, forwarding the request key as the Stripe `Idempotency-Key`.
-3. The response is dropped to simulate a timeout.
-4. The agent retries with the same key.
-5. Expected: the same `receipt_id` on both calls, one gateway debit, and the
-   tool's second dispatch not called.
-
-The $1.00 is a Stripe test mode amount. The gateway debit is in credits, which
-are internal metering units, not money. They are separate units.
-
-### Results
-
-**TODO(T-03): not built yet, no results exist.**
-
-No receipt IDs, debit counts, Stripe object IDs, timings, or logs exist for
-this demo. Do not present any.
-
-### Verification
-
-**TODO(T-03): not built yet, no results exist.**
-
-The planned check is offline receipt verification as in
-[DEMO-SCRIPT.md](DEMO-SCRIPT.md), step 5, plus the Stripe test mode dashboard
-showing one refund for the key. Neither has been run.
-
-### Open questions for T-03
-
-- **TODO(T-03):** how the timeout is injected (before or after the Stripe call
-  returns), and whether the demo also shows the `delivery_uncertain` case.
-- **TODO(T-03):** where the Stripe test mode secret is held. It must never
-  appear in this repository, the kit, or a recording.
+With the same request key, the example checks for the original receipt, one
+gateway debit in credits, one call to the refund tool's Stripe API, and one
+new refund in Stripe test mode. Optional outcome-proof modes check provider
+readback, including when the tool's reply is dropped after the refund.
+These are the example's assertions, not results from a reported run. The
+kit does not claim production payment or settlement behavior.

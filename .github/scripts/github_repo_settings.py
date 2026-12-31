@@ -301,7 +301,9 @@ def check_secret_scanning(repo: str, apply: bool) -> int:
         gh_api("PATCH", f"repos/{repo}", body)
     except GhError as exc:
         if exc.status in (403, 404) and re.search(
-            r"plan|Advanced Security|Secret Protection|not available", str(exc), re.I
+            r"plan|Advanced Security|Secret Protection|not available",
+            str(exc),
+            re.IGNORECASE,
         ):
             print(
                 f"  secret scanning is unavailable on this plan: {exc}", file=sys.stderr

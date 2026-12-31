@@ -442,11 +442,6 @@ async def test_revoked_permit_produces_receipt(client, clean_database):
         get_service_registry().unregister_local(tool_name)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="Receipt in MCP error response is not in portable bundle format with signing_input",
-)
 @pytest.mark.anyio
 async def test_revoked_permit_inline_receipt_lacks_signing_input(
     client, clean_database
@@ -494,19 +489,33 @@ async def test_revoked_permit_inline_receipt_lacks_signing_input(
         assert keys_resp.status_code == 200
         keys_doc = keys_resp.json()
 
-        # Try to verify with the Python SDK
-        # Note: The inline receipt cannot be verified because it lacks signing_input.
-        # For offline verification, use GET /v1/receipts/{id}/portable instead.
-        # See test_portable_denial_receipt_offline_verifiable for the working path.
-        from b2a_sdk.receipt_verifier import verify_bundle, key_set_from_document
+        from b2a_sdk.receipt_verifier import (
+            VerificationStatus,
+            key_set_from_document,
+            verify_bundle,
+        )
 
+        assert receipt["outcome"] == "denied"
+        assert receipt["reason_code"] == "permit_revoked"
+        assert "signing_input" not in receipt
         key_set = key_set_from_document(keys_doc)
         result = verify_bundle(receipt, key_set)
+        assert result.status == VerificationStatus.MALFORMED
+        assert result.reason == "bundle has no signing_input"
 
-        # The inline receipt lacks signing_input so verification fails with MALFORMED
-        assert result.ok, f"Verification failed: {result.status} - {result.reason}"
-        assert result.claims["outcome"] == "denied"
-        assert result.claims["reason_code"] == "permit_revoked"
+        # Verify the signed claims for this same denial, independent of the
+        # unsigned fields in the inline response.
+        portable = await client.get(
+            f"/v1/receipts/{receipt['receipt_id']}/portable",
+            headers=provisioned["agent_headers"],
+        )
+        assert portable.status_code == 200
+        signed = verify_bundle(portable.json(), key_set)
+        assert signed.ok, f"Verification failed: {signed.status} - {signed.reason}"
+        assert signed.claims["outcome"] == receipt["outcome"]
+        assert signed.claims["reason_code"] == receipt["reason_code"]
+        assert signed.claims["credits_charged"] == "0"
+        assert signed.claims["ledger_entry_id"] is None
     finally:
         get_service_registry().unregister_local(tool_name)
 

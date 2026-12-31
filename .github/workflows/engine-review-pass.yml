@@ -13,7 +13,13 @@ on:
     # edited, labeled, and unlabeled are required because fix/ branches may
     # declare the author engine in the PR body or a label. A later body or
     # label change must re-run the gate so a stale pass or fail cannot stick.
-    types: [opened, synchronize, reopened, ready_for_review, edited, labeled, unlabeled]
+    # Every listed type must run the job. A job skipped by its if: reports
+    # success, and GitHub counts only the newest run of this workflow on the
+    # commit. A fork PR has no commit status of its own to keep the check
+    # failing, so a skipped run would pass it without a review. ready_for_review is not
+    # listed: marking a pull request ready does not change its head, and an
+    # earlier run already evaluated that head.
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
   pull_request_review:
     types: [submitted, edited, dismissed]
 
@@ -26,7 +32,7 @@ jobs:
   # could show a blocking verdict that failed to post.
   engine-review-pass:
     name: "Engine Review Pass"
-    if: (github.event_name == 'pull_request' && github.event.action != 'ready_for_review') || github.event_name == 'pull_request_review'
+    if: github.event_name == 'pull_request' || github.event_name == 'pull_request_review'
     # Review bursts must not cancel in-progress runs.
     concurrency:
       group: ${{ github.workflow }}-engine-review-pass-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
@@ -70,7 +76,7 @@ jobs:
               'muse',
               'kimi',
               'pi',
-              'deepseek',
+              'qwen',
               'hermes',
               'antigravity',
               'visual-designer',
@@ -87,6 +93,16 @@ jobs:
 
             const ALLOWED_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 
+            // A pull request from a fork gets a read-only token here, whatever this
+            // job's permissions block asks for, so posting a commit status or
+            // re-running a job returns 403. On a fork PR this job's own result is the
+            // verdict. A pull request whose head repository is missing from the event,
+            // for example a deleted fork, counts as a fork.
+            const baseRepo = `${owner}/${repo}`.toLowerCase();
+            const headRepo = (pr.head?.repo?.full_name || '').toLowerCase();
+            const isForkPr = headRepo !== baseRepo;
+            core.info(`Pull request #${pr.number}, head ${headRepo || '(missing repository)'}:${pr.head?.ref || ''} at ${headSha}${isForkPr ? ', from a fork' : ''}`);
+
             let statusPosted = false;
             async function setCommitStatus(state, description) {
               if (statusPosted) {
@@ -94,6 +110,10 @@ jobs:
                 return;
               }
               statusPosted = true;
+              if (isForkPr) {
+                core.info(`Fork pull request: no commit status is posted; this job's result is the verdict (${state}: ${description})`);
+                return;
+              }
               try {
                 await github.rest.repos.createCommitStatus({
                   owner,
@@ -117,6 +137,12 @@ jobs:
             // run is cancelled by the next one in the concurrency group. Best-effort: if
             // this fails, the old result stands and the PR stays blocked until a rerun.
             async function rerunStaleEvaluation() {
+              if (isForkPr) {
+                // A fork run's token cannot start a re-run, so earlier runs are
+                // left as they are. CONTRIBUTING.md says what a maintainer does.
+                core.info(`Fork pull request: earlier runs on ${headSha} are not re-run, because this run's token is read-only.`);
+                return;
+              }
               const stale = (conclusion) => ['failure', 'cancelled', 'timed_out'].includes(conclusion);
               try {
                 // A rerun joins this head's concurrency group. Skip if the
@@ -164,6 +190,48 @@ jobs:
             }
 
             try {
+              // GitHub counts only the newest run of this workflow on the commit,
+              // whichever pull request started it, and a fork PR has no commit status
+              // of its own: the run's result is its verdict. A pass computed from this
+              // pull request's reviews would therefore also decide a fork PR with the
+              // same head SHA, and on a fork PR it would decide every pull request with
+              // that SHA. So a run fails while another open pull request has its head
+              // SHA, unless both come from this repository. Two same-repo pull requests
+              // keep sharing the commit status, which needs write access or
+              // organization membership to set up. The check comes first, so the
+              // failure names the pull requests whichever one's run decides the check.
+              const listOpenPulls = () => github.paginate(github.rest.pulls.list, {
+                owner,
+                repo,
+                state: 'open',
+                per_page: 100,
+              });
+              const openPulls = await listOpenPulls();
+              // pulls.list pages by number, so a pull request that closes between two
+              // page requests can move another one onto a page already read. When the
+              // first listing fills a page, list again and require the same pull
+              // requests. This narrows the gap but does not close it: the same pull
+              // request closed during both listings and reopened between them still
+              // hides another one from both.
+              if (openPulls.length >= 100) {
+                const numbers = (list) => list.map((p) => p.number).sort((a, b) => a - b).join(',');
+                if (numbers(await listOpenPulls()) !== numbers(openPulls)) {
+                  throw new Error('Open pull requests changed while they were listed. Re-run this job.');
+                }
+              }
+              const fromFork = (p) => (p.head?.repo?.full_name || '').toLowerCase() !== baseRepo;
+              const sharing = [...new Set(openPulls
+                .filter((p) => p.number !== pr.number && p.head?.sha === headSha && (isForkPr || fromFork(p)))
+                .map((p) => p.number))]
+                .sort((a, b) => a - b)
+                .map((number) => `#${number}`);
+              if (sharing.length > 0) {
+                const msg = `Pull requests ${[`#${pr.number}`, ...sharing].join(', ')} have the same head SHA`;
+                await setCommitStatus('failure', msg);
+                core.setFailed(`Engine Review Pass failed: ${msg}. A pull request cannot pass while another open pull request has its head SHA, unless both come from this repository. See "Pull requests from forks" in CONTRIBUTING.md.`);
+                return;
+              }
+
               const headRef = pr.head?.ref || '';
               const slashIndex = headRef.indexOf('/');
               const rawPrefix = slashIndex > 0 ? headRef.slice(0, slashIndex).trim() : '';

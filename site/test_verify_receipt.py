@@ -131,3 +131,28 @@ def test_pre_jcs_float_bundle_verifies_despite_jcs_hash_divergence():
         "rcpt_pre_jcs_float",
         "legacy-kid",
     )
+
+
+@pytest.mark.parametrize(
+    ("directory", "total"),
+    [("verifier/fixtures/archive", 38), ("spec/test-vectors", 67)],
+)
+def test_published_verifier_contracts(directory, total):
+    root = SITE.parent / directory
+    cases = json.loads((root / "receipts.json").read_text())["cases"]
+    keys = json.loads((root / "keys.json").read_text())
+    assert len(cases) == total
+    for case in cases:
+        key_set = verifier.key_set_from_document(case.get("keys", keys))
+        status = verifier.verify_bundle(case["bundle"], key_set)[0]
+        assert status == case["expect"], case["name"]
+
+
+def test_direct_signature_must_be_bare_base64():
+    bundle = json.loads((PROOF / "receipt.json").read_text(encoding="utf-8"))
+    keys = verifier.key_set_from_document(
+        json.loads((PROOF / "trust-keys.json").read_text(encoding="utf-8"))
+    )
+    assert verifier.verify_bundle(bundle, keys)[0] == "verified"
+    bundle["signature"] = "Ed25519:" + bundle["signature"]
+    assert verifier.verify_bundle(bundle, keys)[0] == "malformed"

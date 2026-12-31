@@ -629,3 +629,407 @@ async def test_other_key_on_same_wallet_cannot_access_outcome(case, client):
     ).status_code == 200
     assert (await client.get(case["get"], headers=other)).status_code == 403
     assert (await client.get(case["get"], headers=BOOTSTRAP_HEADERS)).status_code == 200
+
+
+@pytest.mark.anyio
+async def test_stalled_provider_cannot_extend_observation_window(
+    case, client, monkeypatch
+):
+    deadline = case["row"].receipt.created_at + outcomes.OBSERVATION_WINDOW
+    now = deadline - timedelta(milliseconds=50)
+    monkeypatch.setattr(outcomes, "utc_now", lambda: now)
+    cancelled = asyncio.Event()
+
+    async def stalled(**kwargs):
+        nonlocal now
+        try:
+            await asyncio.Event().wait()
+        finally:
+            now = deadline
+            cancelled.set()
+
+    monkeypatch.setattr(adapters, "read_back", stalled)
+    async with asyncio.timeout(5):
+        assert await outcomes.reconcile_outcomes() == 1
+    assert cancelled.is_set()
+    attempt = await _attempt(case)
+    assert attempt.reconcile_status == "operator_review"
+    assert attempt.reconcile_lease_owner is None
+    assert await outcomes.reconcile_outcomes() == 0
+    late = await client.post(
+        case["post"], headers=case["headers"], json=_provider_evidence(case)
+    )
+    assert late.json()["outcome"] == "confirmed_success"
+
+
+@pytest.mark.anyio
+async def test_sweep_bounds_workers_and_leaves_unstarted_checks_due(
+    case, client, monkeypatch
+):
+    # Both first reads must overlap. Once the sweep spends its budget, the
+    # third dispatch must stay eligible with no lease and no signed probe.
+    started = set()
+    both = asyncio.Event()
+    release = asyncio.Event()
+    elapsed = 0
+    monkeypatch.setattr(outcomes, "_PROBE_WORKERS", 2)
+    monkeypatch.setattr(outcomes, "monotonic", lambda: elapsed)
+
+    async def stalled(*, invocation_id, **kwargs):
+        started.add(invocation_id)
+        if len(started) == 2:
+            both.set()
+        await release.wait()
+
+    monkeypatch.setattr(adapters, "read_back", stalled)
+    async with (
+        _dispatch(client, monkeypatch) as second,
+        _dispatch(client, monkeypatch) as third,
+        asyncio.timeout(10),
+        asyncio.TaskGroup() as tasks,
+    ):
+        sweep = tasks.create_task(outcomes.reconcile_outcomes())
+        await both.wait()
+        assert started == {x["evidence"]["invocation_id"] for x in (case, second)}
+        elapsed += outcomes._SWEEP_SECONDS
+        release.set()
+        assert await sweep == 2
+        waiting = await _attempt(third)
+        assert waiting.reconcile_probe_count == 0
+        assert waiting.reconcile_lease_owner is None
+        assert await outcomes.reconcile_outcomes() == 1
+        assert (await _attempt(third)).reconcile_probe_count == 1
+        assert len(started) == 3
+
+
+@pytest.mark.anyio
+async def test_cancelling_a_sweep_drains_readers_and_respects_leases(
+    case, client, monkeypatch
+):
+    active = set()
+    ready = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def stall(*, invocation_id, **kwargs):
+        active.add(invocation_id)
+        if len(active) == 2:
+            ready.set()
+        try:
+            await resume.wait()
+        finally:
+            active.remove(invocation_id)
+
+    monkeypatch.setattr(adapters, "read_back", stall)
+    async with _dispatch(client, monkeypatch) as other, asyncio.timeout(10):
+        async with asyncio.TaskGroup() as tasks:
+            sweep = tasks.create_task(outcomes.reconcile_outcomes())
+            await ready.wait()
+            sweep.cancel()
+        assert sweep.cancelled()
+        assert not active
+        for dispatch in (case, other):
+            attempt = await _attempt(dispatch)
+            assert attempt.reconcile_probe_count == 0
+            assert attempt.reconcile_lease_owner is not None
+        assert await outcomes.reconcile_outcomes() == 0
+        resume.set()
+        monkeypatch.setattr(
+            outcomes, "utc_now", lambda: utc_now() + timedelta(minutes=2)
+        )
+        assert await outcomes.reconcile_outcomes() == 2
+        for dispatch in (case, other):
+            attempt = await _attempt(dispatch)
+            assert attempt.reconcile_probe_count == 1
+            assert attempt.reconcile_lease_owner is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("case", ["delivery_uncertain"], indirect=True)
+@pytest.mark.parametrize("resolution_first", [False, True])
+async def test_resolution_and_outcome_are_distinct_signed_records(
+    case, client, monkeypatch, resolution_first
+):
+    from app.services.receipt_resolutions import append_resolution
+    from b2a_sdk.resolution_verifier import verify_resolution
+
+    receipt_id = case["row"].receipt.receipt_id
+    resolution_path = f"/v1/receipts/{receipt_id}/resolution"
+    outcome_path = case["get"]
+    headers = case["headers"]
+
+    if resolution_first:
+        await append_resolution(receipt_id, "confirmed_success")
+        missing = await client.get(outcome_path, headers=headers)
+        assert missing.status_code == 404
+        assert missing.json()["detail"] == "outcome_not_found"
+
+    evidence = await client.post(
+        case["post"], headers=headers, json=_provider_evidence(case)
+    )
+    assert evidence.status_code == 200, evidence.text
+    if not resolution_first:
+        missing = await client.get(resolution_path, headers=headers)
+        assert missing.status_code == 404
+        assert missing.json()["detail"] == "resolution_not_found"
+        await append_resolution(receipt_id, "confirmed_success")
+
+    outcome = (await client.get(outcome_path, headers=headers)).json()
+    resolution = (await client.get(resolution_path, headers=headers)).json()
+    assert outcome == evidence.json()
+    assert outcome["version"] == "outcome-v1"
+    assert resolution["version"] == "resolution-v0.1"
+    key_id, key = get_signing_key_service().offline_key_identity()
+    keys = {key_id: base64.b64decode(key)}
+    assert verify_outcome(outcome, case["portable"], keys).ok
+    assert verify_resolution(resolution, case["portable"], keys).ok
+
+    with monkeypatch.context() as patch:
+        patch.setattr(get_settings(), "OUTCOMES_ENABLED", False)
+        assert (await client.get(outcome_path, headers=headers)).status_code == 404
+        assert (await client.get(resolution_path, headers=headers)).json() == resolution
+
+
+def _calendar_evidence(case, **changes):
+    evidence = {
+        **case["evidence"],
+        "observation_source": "google-calendar:events.list+events.get",
+        "signer": case["signer"]["signer"],
+        "kid": case["signer"]["kid"],
+        "alg": "Ed25519",
+        **changes,
+    }
+    signature = case["key"].sign(canonical_json(evidence).encode())
+    return {
+        **evidence,
+        "signature": base64.urlsafe_b64encode(signature).decode().rstrip("="),
+    }
+
+
+@asynccontextmanager
+async def _calendar_dispatch(client, monkeypatch, *, register_signer=True):
+    tenant = await provision_agent_wallet(client)
+    wallet = tenant["agent_wallet_id"]
+    tool = "calendar-" + uuid4().hex
+    contract = adapters.CALENDAR_CONTRACT
+    op = uuid4().hex
+
+    class PilotExecutor(FakeUpstreamExecutor):
+        async def call_tool(self, arguments, *, business_operation_id, **kwargs):
+            assert business_operation_id == op
+            return await super().call_tool(arguments, **kwargs)
+
+    executor = PilotExecutor("success")
+    _register_upstream(tool, executor)
+    settings = get_settings()
+    monkeypatch.setattr(settings, "OUTCOMES_ENABLED", True)
+    monkeypatch.setattr(
+        settings, "OUTCOME_TOOLS", {**settings.OUTCOME_TOOLS, tool: contract}
+    )
+    key = Ed25519PrivateKey.generate()
+    signer = {
+        "wallet_id": wallet,
+        "tool": tool,
+        "effect_contract_ref": contract,
+        "signer": uuid4().hex,
+        "kid": uuid4().hex,
+        "public_key_b64": base64.b64encode(
+            key.public_key().public_bytes_raw()
+        ).decode(),
+    }
+    if register_signer:
+        monkeypatch.setattr(
+            settings,
+            "OUTCOME_TRUSTED_SIGNERS",
+            [*settings.OUTCOME_TRUSTED_SIGNERS, signer],
+        )
+    try:
+        permit_response = await client.post(
+            "/v1/permits",
+            headers={**BOOTSTRAP_HEADERS, "Idempotency-Key": uuid4().hex},
+            json={
+                "issuer_wallet_id": wallet,
+                "subject_wallet_id": wallet,
+                "subject_key_id": tenant["key_id"],
+                "allowed_tools": [tool],
+                "scopes": [f"tool:{tool}:invoke", "billing:charge"],
+                "max_credits": 10,
+                "expires_at": (utc_now() + timedelta(minutes=30)).isoformat(),
+                "business_operation_id": op,
+                "outcome_contract": contract,
+            },
+        )
+        assert permit_response.status_code == 201, permit_response.text
+        permit = permit_response.json()
+        request_id = uuid4().hex
+        query = dict(
+            wallet_id=wallet, permit_id=permit["permit_id"], idempotency_key=request_id
+        )
+        call = _call_body(tool_name=tool, **query)
+        call["params"]["arguments"] = {
+            "calendar_id": "primary",
+            "start": {"dateTime": "2027-01-15T16:00:00Z"},
+            "end": {"dateTime": "2027-01-15T17:00:00Z"},
+        }
+        headers = {**tenant["agent_headers"], "X-Request-ID": uuid4().hex}
+        first = await client.post("/mcp/messages", json=call, headers=headers)
+        assert executor.dispatch_count == 1, first.text
+        row = await _load_persisted_invocation(**query)
+        assert row.attempt.outcome_contract == contract
+        digest = sha256_hex(
+            adapters.intended_effect(contract, call["params"]["arguments"], op)
+        )
+        base = "/v1/receipts/" + row.receipt.receipt_id
+        original = (await client.get(base + "/portable", headers=headers)).json()
+        evidence = {
+            "schema_version": "amw-evidence-v0.1",
+            "effect_contract_ref": contract,
+            "invocation_id": row.record.record_id,
+            "receipt_digest": sha256_hex(original["signing_input"]),
+            "business_operation_id": op,
+            "intended_effect_digest": digest,
+            "observed_effect_digest": digest,
+            "verdict": "PASS",
+            "assertion_results": [
+                {"assertion_id": name, "result": "satisfied"}
+                for name in adapters.CALENDAR_ASSERTIONS
+            ],
+            "observation_source": "agent_self_report",
+            "evidence_ref": "evt-" + uuid4().hex,
+            "observed_at": utc_now().replace(tzinfo=timezone.utc).isoformat(),
+        }
+        yield {
+            "row": row,
+            "headers": headers,
+            "evidence": evidence,
+            "key": key,
+            "signer": signer,
+            "post": base + "/evidence",
+            "get": base + "/outcome",
+        }
+    finally:
+        adapters.unregister_read_back(wallet_id=wallet, tool=tool)
+        get_service_registry().unregister_local(tool)
+
+
+@pytest.mark.anyio
+async def test_calendar_evidence_accepts_contract_source_labels(
+    client, clean_database, monkeypatch
+):
+    # The Calendar contract's observation procedure is events.list plus
+    # events.get; a registered signer naming either contract label, or the
+    # canonical read-back label, is accepted.
+    async with _calendar_dispatch(client, monkeypatch) as case:
+        reply = await client.post(
+            case["post"], json=_calendar_evidence(case), headers=case["headers"]
+        )
+        assert reply.status_code == 200, reply.text
+        assert reply.json()["outcome"] == "confirmed_success"
+        assert reply.json()["observation_trust"] == "provider_signed"
+    async with _calendar_dispatch(client, monkeypatch) as case:
+        no_evidence = _calendar_evidence(
+            case,
+            verdict="NO_EVIDENCE",
+            observed_effect_digest=None,
+            evidence_ref=None,
+            observation_source="google-calendar:events.list",
+            assertion_results=[
+                {"assertion_id": name, "result": "unestablished"}
+                for name in adapters.CALENDAR_ASSERTIONS
+            ],
+        )
+        reply = await client.post(
+            case["post"], json=no_evidence, headers=case["headers"]
+        )
+        assert reply.status_code == 200, reply.text
+        assert reply.json()["outcome"] == "delivery_uncertain"
+        assert reply.json()["observation_trust"] == "provider_signed"
+    async with _calendar_dispatch(client, monkeypatch) as case:
+        canonical = _calendar_evidence(
+            case, observation_source=adapters.CALENDAR_SOURCE
+        )
+        reply = await client.post(case["post"], json=canonical, headers=case["headers"])
+        assert reply.status_code == 200, reply.text
+        assert reply.json()["outcome"] == "confirmed_success"
+
+
+@pytest.mark.anyio
+async def test_calendar_evidence_rejects_untrusted_sources_and_signers(
+    client, clean_database, monkeypatch
+):
+    # A source label outside the contract's set is still rejected, even from
+    # a registered signer with a valid signature.
+    async with _calendar_dispatch(client, monkeypatch) as case:
+        bogus = _calendar_evidence(
+            case, observation_source="google-calendar:events.delete"
+        )
+        reply = await client.post(case["post"], json=bogus, headers=case["headers"])
+        assert reply.status_code == 403, reply.text
+        assert "evidence_source_untrusted" in reply.text
+        assert (
+            await client.get(case["get"], headers=case["headers"])
+        ).status_code == 404
+    # An accepted label does not bypass the signer gate: an unregistered
+    # signer is rejected as a signer, and a forged signature fails integrity.
+    async with _calendar_dispatch(client, monkeypatch, register_signer=False) as case:
+        reply = await client.post(
+            case["post"], json=_calendar_evidence(case), headers=case["headers"]
+        )
+        assert reply.status_code == 403, reply.text
+        assert "evidence_signer_untrusted" in reply.text
+    async with _calendar_dispatch(client, monkeypatch) as case:
+        forged = _calendar_evidence(case)
+        forged["signature"] = (
+            base64.urlsafe_b64encode(b"\x00" * 64).decode().rstrip("=")
+        )
+        reply = await client.post(case["post"], json=forged, headers=case["headers"])
+        assert reply.status_code == 422, reply.text
+        assert "evidence_signature_invalid" in reply.text
+
+
+@pytest.mark.anyio
+async def test_calendar_evidence_accepts_original_six_assertions(
+    client, clean_database, monkeypatch
+):
+    # The agreed amw-evidence-v0.1 package carries the original six
+    # assertions, without summary-equals-intended. The gateway accepts that
+    # set for the repeat run; the seventh assertion joins in the next
+    # contract revision. Signer and signature checks are unchanged.
+    six = [
+        {"assertion_id": name, "result": "satisfied"}
+        for name in adapters.CALENDAR_ASSERTIONS_ORIGINAL
+    ]
+    assert len(six) == 6
+    async with _calendar_dispatch(client, monkeypatch) as case:
+        reply = await client.post(
+            case["post"],
+            json=_calendar_evidence(case, assertion_results=six),
+            headers=case["headers"],
+        )
+        assert reply.status_code == 200, reply.text
+        assert reply.json()["outcome"] == "confirmed_success"
+        assert reply.json()["observation_trust"] == "provider_signed"
+    # An incomplete set is still rejected, even from a registered signer
+    # with a valid signature.
+    async with _calendar_dispatch(client, monkeypatch) as case:
+        reply = await client.post(
+            case["post"],
+            json=_calendar_evidence(case, assertion_results=six[:-1]),
+            headers=case["headers"],
+        )
+        assert reply.status_code == 422, reply.text
+        assert "evidence_assertions_invalid" in reply.text
+    # Six entries with the wrong membership are rejected the same way:
+    # summary-equals-intended cannot stand in for a missing original.
+    wrong = [
+        {"assertion_id": name, "result": "satisfied"}
+        for name in adapters.CALENDAR_ASSERTIONS
+        if name != "intended-calendar"
+    ]
+    async with _calendar_dispatch(client, monkeypatch) as case:
+        reply = await client.post(
+            case["post"],
+            json=_calendar_evidence(case, assertion_results=wrong),
+            headers=case["headers"],
+        )
+        assert reply.status_code == 422, reply.text
+        assert "evidence_assertions_invalid" in reply.text

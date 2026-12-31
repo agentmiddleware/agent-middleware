@@ -121,9 +121,10 @@ asyncio.run(main())
 
 ## Idempotency and Replay Protection
 
-Both `idempotency_key` and `permit_idempotency_key` are **required** and must be supplied by the caller. Do not auto-generate keys.
-
-The wrapper strips surrounding whitespace before it caches a permit or sends a key, because that is the text the SDK puts on the wire. A padded key and the same key without padding are one key. A key longer than 128 characters, or a key that contains control characters, is rejected before a permit is created. A blank tool name, a blank wallet, a non-positive budget or lifetime, and arguments that are not an object are rejected the same way, so a call the trust plane will refuse does not consume the permit key.
+Supply both `idempotency_key` and `permit_idempotency_key`. Preserve each
+key exactly for retries. The wrapper refuses blank keys, leading or trailing
+whitespace, control characters and keys longer than 128 characters before
+requesting a permit.
 
 An identical replay with the same invocation key returns the original receipt
 without recharging. `idempotency_key` identifies one governed invocation, and
@@ -176,8 +177,10 @@ tool = B2AFunctionTool(
 )
 ```
 
-`JsonFilePermitStore` suits one agent process. Processes that share permit keys
-should implement `PermitStore` (`get` and `put`) on their own database.
+The JSON store serializes writers on a local filesystem with an adjacent
+`.lock` file. Keep that file in place while workers are running. A conflicting
+first write for the same key fails before dispatch. Reload the saved request
+on retry. Use a transactional database for workers on multiple hosts.
 
 ## Permit Configuration
 

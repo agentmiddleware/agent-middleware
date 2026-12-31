@@ -20,18 +20,19 @@ fails with "database is locked"; on 3.12+ the interpreter already detaches
 the statement, so the factory is a no-op there and the test passes either
 way.
 
-The timing bound is deliberately loose. Destroying the cursor runs a full
-cyclic collection, which late in a long test session is slow on its own
-(about 2 s was observed in a loaded xdist worker); what the fix removes is a
-wait as long as the busy timeout, so the assertion is against half of it,
-and a weak reference proves the cursor really was destroyed on this thread.
+A fresh interpreter keeps objects from earlier tests out of the timed
+full collection. The same interpreter version, WAL contention, weak-reference
+check and half-timeout bound apply regardless of test order.
 """
 
 from __future__ import annotations
 
 import asyncio
 import gc
+import json
 import sqlite3
+import subprocess
+import sys
 import time
 import weakref
 from pathlib import Path
@@ -108,10 +109,28 @@ async def _stall_seconds(
 
 
 def test_failed_statement_release_keeps_event_loop_running(tmp_path: Path) -> None:
-    blocked, outcome = asyncio.run(
-        _stall_seconds(tmp_path / "stall.db", _StatementReleasingConnection)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "tests.test_sqlite_failed_cursor_release",
+            str(tmp_path / "stall.db"),
+        ],
+        cwd=Path(__file__).resolve().parents[1],
+        check=True,
+        stdout=subprocess.PIPE,
+        text=True,
+        timeout=45,
     )
+    blocked, outcome = json.loads(result.stdout)
     assert outcome == "ok"
     assert blocked < BUSY_TIMEOUT_SECONDS / 2, (
         f"main thread blocked {blocked:.2f}s in cursor destruction"
     )
+
+
+if __name__ == "__main__":
+    sample = asyncio.run(
+        _stall_seconds(Path(sys.argv[1]), _StatementReleasingConnection)
+    )
+    print(json.dumps(sample))

@@ -312,13 +312,15 @@ class QuoteService:
             await session.commit()
             return cast(Any, result).rowcount == 1
 
-    async def release(self, quote_id: str) -> bool:
+    async def release(
+        self, quote_id: str, *, idempotency_key: str | None = None
+    ) -> bool:
         """Return a consumed quote to active after a charge that never landed.
 
         Compensation only: the invoke path consumes before charging, so a
         failed charge would otherwise burn a commitment the wallet never spent.
-        Guarded on ``consumed`` and on the window still being open, so it can
-        neither revive an expired quote nor disturb a live one.
+        Match the consumer in the same write as the status and window checks.
+        A late repair must never undo another invocation's consumption.
         """
         factory = get_session_factory()
         async with factory() as session:
@@ -329,6 +331,10 @@ class QuoteService:
                     cast(
                         ColumnElement[bool],
                         QuoteModel.status == QUOTE_STATUS_CONSUMED,
+                    ),
+                    cast(
+                        ColumnElement[bool],
+                        QuoteModel.consumed_by_idempotency_key == idempotency_key,
                     ),
                     cast(ColumnElement[bool], QuoteModel.expires_at > utc_now()),
                 )

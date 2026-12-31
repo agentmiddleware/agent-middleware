@@ -20,10 +20,36 @@
 
 ## Validation
 
-<!-- List commands run and their results. Include tests, formatters, and linters. -->
+<!--
+Attach run evidence, not a claim. After you commit, run the changed code or its tests through:
+
+    python3 scripts/correction_loop/evidence.py -- <command>
+
+and paste the block it prints below. Run it again after each push. See docs/correction-loop/README.md.
+-->
 
 - Tests:
 - Other checks:
+
+### Repro and truth-table evidence (bug fix / fuzz / concurrency)
+
+<!--
+Required when this PR fixes a bug, race, or fuzz finding, or adds a failing repro.
+Drive the matching surface in `.claude/skills/verify/SKILL.md` (do not treat the test suite alone as evidence).
+Capture the run with `python3 scripts/correction_loop/evidence.py -- <command>` and paste that block in this Validation section.
+-->
+
+#### Reproduction
+
+<!-- Exact steps or command that shows the bad behavior on the base branch. -->
+
+#### Truth table
+
+<!-- Expected vs observed for the cases you drove (for example pass, refuse, conflict, delivery_uncertain). -->
+
+| Case | Input | Expected | Observed | Evidence |
+| --- | --- | --- | --- | --- |
+| | | | | |
 
 ## Risk and compatibility
 

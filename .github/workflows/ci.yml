@@ -64,6 +64,12 @@ jobs:
           # Pull request checkout is the merge commit; its first parent is the base.
           fetch-depth: 2
           persist-credentials: false
+      - name: Test uptime probes offline
+        run: |
+          python3 -m unittest discover -s scripts/ops -p test_uptime_probe.py
+          python3 -m unittest discover -s scripts/ops -p test_demo_echo_contract.py
+          bash scripts/ci/uptime-api-json-acceptance.sh
+          node --test scripts/ci/uptime-cadence.test.mjs
       - id: d
         run: python3 .github/scripts/detect_projects.py
       - id: filter
@@ -303,19 +309,115 @@ jobs:
           # exit code 5 = no tests collected; don't fail packages that have none yet
           if [ "$rc" -eq 5 ]; then echo "::notice::no tests in $PROJECT"; exit 0; fi
           exit $rc
-      - name: Runnable Python examples
+      - name: Demo echo registration and health regressions
+        if: matrix.project == 'gateway' && matrix.python-version == '3.12'
+        run: |
+          uv run --no-sync python -m pytest \
+            tests/test_demo_echo_health_contract.py tests/test_demo_echo_upstream.py \
+            -v -rs --tb=short --timeout 60
+      - name: Failure lab fast tier
+        # gateway/docs/failure-lab-suite.md section 5 says where each tier
+        # runs. A run exits 1 when any scenario's observed verdict differs
+        # from its documented expectation.
+        if: matrix.project == 'gateway' && matrix.python-version == '3.12'
+        run: |
+          uv run --no-sync python -m failure_lab run --tier fast --source ci_run \
+            --no-telemetry --output "$RUNNER_TEMP/failure-lab-fast"
+          # Check coverage in the same run. An omitted scenario cannot diverge
+          # from its own expected verdict, and an expected FAIL must be measured.
+          python3 - "$RUNNER_TEMP/failure-lab-fast/run.json" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          results = json.loads(Path(sys.argv[1]).read_text())["results"]
+          arms = (
+              "A_direct_naive", "B_direct_native_idempotency",
+              "C_gateway_with_native_idempotency", "D_gateway_naive_downstream",
+          )
+          # Verdict, independent effects, gross gateway debits in A/B/C/D order.
+          na = ("NOT_APPLICABLE", 0, None)
+          expected = {
+              "T17": (("OBSERVED", 2, None), ("PASS", 1, None), ("FAIL", 1, 2), ("FAIL", 2, 2)),
+              "T18": (("OBSERVED", 2, None), ("FAIL", 2, None), ("FAIL", 2, 2), ("FAIL", 2, 2)),
+              "T20": (na, na, ("PASS", 1, 1), ("PASS", 1, 1)),
+              "T24": (na, na, ("PASS", 1, 1), ("PASS", 1, 1)),
+              "T25": (na, na, ("PASS", 2, 2), ("PASS", 2, 2)),
+              "T26": (na, na, ("FAIL", 2, 2), ("FAIL", 2, 2)),
+          }
+          for test_id, matrix in expected.items():
+              matches = [r for r in results if r["test_id"] == test_id]
+              if len(matches) != 1:
+                  sys.exit(f"{test_id}: expected one result, found {len(matches)}")
+              rows = matches[0]["configurations"]
+              by_arm = {row["configuration"]: row for row in rows}
+              if len(rows) != len(arms) or by_arm.keys() != set(arms):
+                  sys.exit(f"{test_id}: expected one row per configuration A through D")
+              for arm, want in zip(arms, matrix, strict=True):
+                  row = by_arm[arm]
+                  counts = row["counters"]
+                  got = (row["verdict"], counts["downstream_executions"], counts["gateway_debits"])
+                  if got != want:
+                      sys.exit(f"{test_id} {arm}: expected {want}, got {got}")
+                  if want != na and (
+                      len(row["attempts"]) != 2 or row["extra"]["first_attempt_fault_applied"] is not True
+                  ):
+                      sys.exit(f"{test_id} {arm}: missing restart or lost reply")
+          PY
+      - name: Failure lab slow tier
+        if: >-
+          matrix.project == 'gateway' && matrix.python-version == '3.12' &&
+          github.event_name != 'pull_request'
+        run: |
+          uv run --no-sync python -m failure_lab run --tier slow --source ci_run \
+            --no-telemetry --output "$RUNNER_TEMP/failure-lab-slow"
+      - name: Runnable Python examples from source
         if: matrix.project == 'gateway' && matrix.python-version == '3.12'
         run: uv run --no-sync python -m pytest ../examples/tests -q -rs
       - name: Offline verifier vectors
         if: matrix.project == 'sdk/python' && matrix.python-version == '3.12'
         run: uv run --no-sync python ../../verifier/check_vectors.py
-      - name: Collect SDK source distribution tests
+      - name: Run SDK source distribution tests
         if: matrix.project == 'sdk/python' && matrix.python-version == '3.12'
         run: |
           uv build --sdist --out-dir "$RUNNER_TEMP/amw-sdist"
-          tar -xzf "$RUNNER_TEMP"/amw-sdist/amw_sdk-*.tar.gz -C "$RUNNER_TEMP/amw-sdist"
-          test ! -e "$RUNNER_TEMP"/amw-sdist/amw_sdk-*/tests/test_receipt_vectors.py
-          uv run --no-sync pytest --collect-only -qq "$RUNNER_TEMP"/amw-sdist/amw_sdk-*/tests
+          cd "$RUNNER_TEMP/amw-sdist"
+          tar -xzf amw_sdk-*.tar.gz
+          cd amw_sdk-*/
+          test ! -e tests/test_receipt_vectors.py
+          test ! -e tests/test_spec_vectors.py
+          # Keep the editable checkout out of the installed package's tests.
+          uv run --no-project --isolated --with ".[dev,mcp]" \
+            --with "pytest==${PYTEST_VERSION}" python -I -m pytest -q tests
+
+  installed-examples:
+    name: Python examples / installed SDK wheel
+    needs: detect
+    if: >-
+      ${{ always() && needs.detect.result == 'success' &&
+          (github.event_name != 'pull_request' ||
+           needs.detect.outputs.gateway == 'true' || needs.detect.outputs.shared == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+          enable-cache: false
+      - name: Install the wheel without editable sources
+        run: |
+          uv build --wheel --out-dir "$RUNNER_TEMP/wheels" sdk/python
+          wheel=("$RUNNER_TEMP"/wheels/amw_sdk-*.whl)
+          uv venv --python 3.12 "$RUNNER_TEMP/sdk-examples"
+          uv pip install --python "$RUNNER_TEMP/sdk-examples/bin/python" \
+            -r gateway/requirements.txt "${wheel[0]}[verify]" "pytest==${PYTEST_VERSION}"
+      - name: Exercise the installed SDK in a clean tree
+        run: bash .github/scripts/verify_installed_examples.sh "$RUNNER_TEMP/sdk-examples/bin/python"
 
   judge-e2e:
     name: M1 external judge / gateway
@@ -358,7 +460,7 @@ jobs:
           python-version: "3.12"
           enable-cache: false
       - name: Test framework integrations
-        run: uv run --no-project --isolated --python 3.12 --with "pytest==${PYTEST_VERSION}" --with-editable './sdk/python[verify]' python -m pytest integrations/framework_integrations/tests -q -rs
+        run: uv run --no-project --isolated --python 3.12 --with "pytest==${PYTEST_VERSION}" --with 'langchain-core>=1,<2' --with-editable './sdk/python[verify]' python -m pytest integrations/framework_integrations/tests -q -rs
 
   postgres-concurrency:
     # Proves the PostgreSQL row-lock behavior the default SQLite run cannot:
@@ -496,6 +598,7 @@ jobs:
               "amw_action_pgproofs",
               "amw_pg_pgloop",
               "amw_pg_accounting",
+              "amw_pg_unsigned_refunds",
               "amw_action_migration",
               "amw_action_dispatch",
               "amw_pg_stress",
@@ -528,7 +631,7 @@ jobs:
           EOF
       - name: Migrate proof databases
         run: |
-          for db in amw_pg_concurrency amw_action_pgproofs amw_pg_pgloop amw_pg_accounting amw_pg_stress amw_action_multiprocess; do
+          for db in amw_pg_concurrency amw_action_pgproofs amw_pg_pgloop amw_pg_accounting amw_pg_unsigned_refunds amw_pg_stress amw_action_multiprocess; do
             DATABASE_URL="postgresql+asyncpg://sellers@127.0.0.1:55439/$db" \
               uv run --no-sync python -m alembic upgrade head
           done
@@ -579,6 +682,17 @@ jobs:
           uv run --no-sync pytest -q -rs --timeout 300 \
             tests/test_security_fuzz_battery.py::test_rapid_fire_invokes_all_accounted 2>&1 | tee "$GITHUB_WORKSPACE/proof-logs-accounting.txt"
           test "${PIPESTATUS[0]}" -eq 0
+      - name: Run unsigned refund recovery proofs
+        env:
+          DATABASE_URL: postgresql+asyncpg://sellers@127.0.0.1:55439/amw_pg_unsigned_refunds
+        run: |
+          # Reuse the setup loop for every pooled asyncpg connection.
+          uv run --no-sync pytest -q -rs --timeout 300 \
+            -o asyncio_default_fixture_loop_scope=session \
+            -o asyncio_default_test_loop_scope=session \
+            tests/test_refund_reconciliation_unsigned.py \
+            tests/test_unsigned_pending_refund_followups.py 2>&1 | tee "$GITHUB_WORKSPACE/proof-logs-refunds.txt"
+          test "${PIPESTATUS[0]}" -eq 0
       - name: Run multiprocess crash proofs
         env:
           STATE_BACKEND: postgres
@@ -586,7 +700,7 @@ jobs:
           RUN_MCP_MULTIPROCESS_TESTS: "1"
         run: |
           DATABASE_URL=postgresql+asyncpg://sellers@127.0.0.1:55439/amw_pg_stress \
-            uv run --no-sync pytest -q -rs --timeout 300 \
+            uv run --no-sync pytest -q -rsp --color=no --timeout 300 \
             tests/test_mcp_postgres_multiprocess.py 2>&1 | tee "$GITHUB_WORKSPACE/proof-logs-stress.txt"
           test "${PIPESTATUS[0]}" -eq 0
           DATABASE_URL=postgresql+asyncpg://sellers@127.0.0.1:55439/amw_action_multiprocess \
@@ -597,7 +711,15 @@ jobs:
         working-directory: .
         run: |
           python3 gateway/tests/support/proof_log_gate.py \
-            "$GITHUB_WORKSPACE"/proof-logs-{concurrency,action,migration,driver,accounting,stress,action-mp}.txt
+            "$GITHUB_WORKSPACE"/proof-logs-{concurrency,action,migration,driver,accounting,refunds,stress,action-mp}.txt
+          # A missing parameter would never appear in the skip summary.
+          proof=tests/test_mcp_postgres_multiprocess.py::test_signed_intent_survives_cross_wallet_worker_death
+          for marker in after_dispatch_claim after_upstream_ack_before_terminal; do
+            if ! grep -Fxq "PASSED ${proof}[$marker]" "$GITHUB_WORKSPACE/proof-logs-stress.txt"; then
+              echo "::error::Missing passing proof ${proof}[$marker]"
+              exit 1
+            fi
+          done
 
   gateway-image-smoke:
     name: Gateway image import smoke
@@ -717,7 +839,38 @@ jobs:
           source .venv/bin/activate
           uv pip install "pytest==${PYTEST_VERSION}" "cryptography>=50.0.0" playwright
           python -m playwright install --with-deps chromium
-          python -m pytest site/test_verify_receipt.py site/browser_smoke.py -q -rs
+          python -m pytest site/test_verify_receipt.py site/test_preview_sandbox.py site/browser_smoke.py -q -rs
+
+  spec-vectors:
+    # The vector directory has no project manifest. Its inputs include
+    # gateway fixtures as well as SDK and spec code, so run outside the matrix.
+    name: Spec vector contracts and reproducibility
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+          enable-cache: false
+      - name: Test the published vectors and generator
+        run: |
+          uv venv --python 3.12
+          uv pip install -e "./sdk/python[verify]" "pytest==${PYTEST_VERSION}"
+          .venv/bin/python -m pytest -q spec/test-vectors
+      - name: Check regenerated JSON against the published bytes
+        run: |
+          .venv/bin/python spec/test-vectors/generate.py
+          changes=$(git status --porcelain --untracked-files=all -- 'spec/test-vectors/*.json')
+          if [ -n "$changes" ]; then
+            echo "::error::Regenerate the vectors with python spec/test-vectors/generate.py and review the changes."
+            printf '%s\n' "$changes"
+            exit 1
+          fi
 
   engine-review-pass-tests:
     # Guards the Engine Review Pass inline script. Always run: cheap, and the
@@ -737,12 +890,11 @@ jobs:
           package-manager-cache: false
       - name: Test Engine Review Pass gate
         run: node --test scripts/ci/engine-review-pass.test.mjs
+      - name: Test MCP registry publish gates
+        run: bash scripts/ci/publish-mcp-registry-gates.test.sh
 
   trust_release_gate:
-    # Non-required while trust coverage and committed OpenAPI parity fail.
-    # Keep it out of CI result until both checks are green in CI and the
-    # required-check decision is made explicitly.
-    name: Trust release gate (non-required)
+    name: Trust release gate
     needs: detect
     if: >-
       ${{ always() && needs.detect.result == 'success' &&
@@ -780,7 +932,7 @@ jobs:
   ci-result:
     # Single stable check name for branch protection, regardless of how the matrices expand.
     name: CI result
-    needs: [lint, detect, python, judge-e2e, framework-integrations, site, typescript, postgres-concurrency, postgres-proofs, gateway-image-smoke, engine-review-pass-tests]
+    needs: [lint, detect, python, installed-examples, judge-e2e, framework-integrations, site, typescript, postgres-concurrency, postgres-proofs, gateway-image-smoke, engine-review-pass-tests, spec-vectors, trust_release_gate]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 2

@@ -1,0 +1,495 @@
+/* Homepage "Ledger" design (v2 concept, approved 2026-12-16).
+   Scoped to the homepage body classes so no other page changes.
+   Every Ledger color is a --ledger-* token defined on the main element.
+   The high-contrast accessibility theme redefines those tokens from the
+   shared --home-* palette in styles.css, so every Ledger surface and text
+   color follows the theme; no Ledger rule hardcodes a color. */
+
+body.home-light #main.ledger-main {
+  --ledger-paper: #fbfaf6;
+  --ledger-card: #ffffff;
+  --ledger-ink: #121629;
+  --ledger-body: #333a52;
+  --ledger-muted: #4c526b;
+  --ledger-rule: #c9c3b0;
+  --ledger-faint: #efead9;
+  --ledger-dash: #a49e8a;
+  --ledger-red: #9e2b23;
+  --ledger-green: #0c6b3a;
+  --ledger-on-ink: #ffffff;
+  background: var(--ledger-paper);
+  color: var(--ledger-ink);
+}
+
+html[data-a11y-contrast="high"] body.home-light #main.ledger-main {
+  --ledger-paper: var(--home-bg);
+  --ledger-card: var(--home-bg);
+  --ledger-ink: var(--home-text);
+  --ledger-body: var(--home-text);
+  --ledger-muted: var(--home-muted);
+  --ledger-rule: var(--home-muted);
+  --ledger-faint: var(--home-muted);
+  --ledger-dash: var(--home-muted);
+  --ledger-red: var(--home-error);
+  --ledger-green: var(--home-text);
+  --ledger-on-ink: var(--home-primary-text);
+  background: var(--home-bg);
+  color: var(--home-text);
+}
+
+/* The hero is a document page now, not a 900px column. */
+body.home-light .hero-v2 {
+  min-height: 0;
+}
+
+body.home-light .ledger-inner {
+  display: flow-root;
+  max-width: calc(1200px + 2 * var(--gutter));
+  margin-inline: auto;
+  padding: 0 var(--gutter) 2rem;
+}
+
+.ledger-main {
+  overflow-wrap: anywhere;
+}
+
+.ledger-note .gateway-diagram {
+  width: min(100%, 22rem);
+  margin: 1.5rem auto 0;
+}
+
+.ledger-head-main :is(.hero-v2-boundary, .hero-v2-audience, #demo-options) {
+  margin: 1rem 0 0;
+  color: var(--ledger-muted);
+  line-height: 1.6;
+}
+
+/* ---------- Masthead ---------- */
+
+.ledger-masthead {
+  border-top: 3px solid var(--ledger-ink);
+  border-bottom: 1px solid var(--ledger-ink);
+  margin-top: 28px;
+  padding: 10px 0 12px;
+  box-shadow: 0 4px 0 -3px var(--ledger-ink);
+}
+
+.ledger-masthead-row {
+  max-width: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 24px;
+  justify-content: space-between;
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+
+.ledger-masthead-center {
+  font-weight: 500;
+  color: var(--ledger-muted);
+}
+
+/* ---------- Headline block ---------- */
+
+.ledger-head {
+  display: grid;
+  grid-template-columns: minmax(0, 7fr) minmax(0, 3.4fr);
+  gap: 24px 64px;
+  margin-top: 56px;
+}
+
+/* Specificity: styles.css sets Public Sans 650 on
+   `body.site-light #main h1`; the added class below outranks that rule. */
+body.site-light #main .ledger-head-main h1 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: clamp(3.2rem, 6.2vw, 5.4rem);
+  font-weight: 400;
+  line-height: 1.04;
+  letter-spacing: 0;
+  color: var(--ledger-ink);
+}
+
+.ledger-lede {
+  margin: 26px 0 0;
+  max-width: 620px;
+  font-size: 1.14rem;
+  line-height: 1.6;
+  color: var(--ledger-body);
+}
+
+body.home-light .ledger-head-main .hero-v2-boundary {
+  margin-top: 14px;
+  max-width: 620px;
+}
+
+/* The one ink button: the demo-key actions keep their shared classes, the
+   Ledger palette inks the primary instead of the shared blue. */
+body.home-light #main .hero-v2-action-primary {
+  background: var(--ledger-ink);
+  border-color: var(--ledger-ink);
+  color: var(--ledger-on-ink);
+}
+
+html[data-a11y-contrast="high"] body.home-light #main .hero-v2-action-primary {
+  background: var(--home-blue);
+  border-color: var(--home-blue);
+  color: var(--home-primary-text);
+}
+
+/* Outrank `body.site-light #main a:hover` in styles.css, which would
+   otherwise set the primary label to var(--home-text) on the ink
+   background and make it nearly invisible. */
+body.home-light #main .hero-v2-action-primary:hover {
+  background: var(--ledger-body);
+  color: var(--ledger-on-ink);
+}
+
+html[data-a11y-contrast="high"] body.home-light #main .hero-v2-action-primary:hover {
+  background: var(--home-blue-hover);
+  border-color: var(--home-blue-hover);
+  color: var(--home-primary-text);
+}
+
+.ledger-note {
+  border-left: 1px solid var(--ledger-rule);
+  padding-left: 22px;
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  line-height: 1.65;
+  color: var(--ledger-muted);
+}
+
+.ledger-note p {
+  margin: 0 0 14px;
+}
+
+.ledger-note-title {
+  font-weight: 600;
+  color: var(--ledger-ink);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+/* ---------- The ledger ---------- */
+
+.ledger-wrap {
+  position: relative;
+  margin-top: 64px;
+}
+
+.ledger-stamp {
+  position: absolute;
+  top: -18px;
+  right: 28px;
+  z-index: 1;
+  padding: 4px 14px;
+  border: 2px solid var(--ledger-green);
+  border-radius: 3px;
+  background: var(--ledger-paper);
+  color: var(--ledger-green);
+  font-family: var(--font-mono);
+  font-size: 0.95rem;
+  font-weight: 700;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  transform: rotate(-6deg);
+}
+
+.ledger-scroll {
+  overflow-x: auto;
+  border: 1px solid var(--ledger-rule);
+  border-top: 3px solid var(--ledger-ink);
+  background: var(--ledger-card);
+}
+
+.ledger-table {
+  width: 100%;
+  min-width: 760px;
+  border-collapse: collapse;
+  font-family: var(--font-mono);
+  font-size: 0.83rem;
+  color: var(--ledger-ink);
+}
+
+.ledger-table caption {
+  padding: 16px 22px 12px;
+  text-align: left;
+  font-size: 0.74rem;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+
+.ledger-table th,
+.ledger-table td {
+  padding: 10px 14px;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.ledger-table thead th {
+  border-top: 1px solid var(--ledger-rule);
+  border-bottom: 1px solid var(--ledger-rule);
+  font-size: 0.68rem;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--ledger-muted);
+}
+
+.ledger-table tbody td {
+  border-bottom: 1px solid var(--ledger-faint);
+}
+
+.ledger-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.ledger-table tfoot th,
+.ledger-table tfoot td {
+  border-top: 2px solid var(--ledger-ink);
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  font-size: 0.78rem;
+}
+
+.ledger-table tfoot .ledger-total-clean {
+  color: var(--ledger-green);
+  text-align: right;
+}
+
+/* Outrank `body.site-light #main a` so links in the ledger table, the
+   numbered sections, and the colophon stay identifiable as links
+   (blue + underline), not plain text. */
+body.site-light #main .ledger-table a,
+body.site-light #main .ledger-section a,
+body.site-light #main .ledger-colophon a {
+  color: var(--home-blue);
+  text-decoration: underline;
+  text-underline-offset: 0.16em;
+}
+
+body.site-light #main .ledger-table a:hover,
+body.site-light #main .ledger-section a:hover,
+body.site-light #main .ledger-colophon a:hover {
+  color: var(--home-blue-hover);
+}
+
+.ledger-footnote {
+  max-width: none;
+  margin: 16px 0 0;
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  line-height: 1.6;
+  color: var(--ledger-muted);
+}
+
+/* The quickstart keeps its shared panel styling; give it air below the
+   ledger so the hero reads as one document. */
+body.home-light .ledger-inner .hero-v2-code {
+  margin-top: 56px;
+}
+
+/* ---------- Numbered sections ---------- */
+
+.ledger-section {
+  display: grid;
+  grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+  gap: 8px 64px;
+  max-width: 1200px;
+  margin: 0 auto;
+  padding: 72px clamp(1.5rem, 4.17vw, 3.75rem) 8px;
+}
+
+.ledger-marker {
+  grid-column: 1 / -1;
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 0.85rem;
+  font-weight: 700;
+  color: var(--ledger-red);
+}
+
+body.site-light #main .ledger-section-head h2 {
+  margin: 10px 0 0;
+  font-family: var(--font-display);
+  font-size: clamp(2rem, 3.6vw, 2.8rem);
+  font-weight: 400;
+  line-height: 1.12;
+  color: var(--ledger-ink);
+}
+
+.ledger-section-head p {
+  margin: 20px 0 0;
+  font-size: 1.05rem;
+  line-height: 1.65;
+  color: var(--ledger-body);
+}
+
+.ledger-section-body p {
+  margin: 10px 0 18px;
+  font-size: 1.03rem;
+  line-height: 1.68;
+  color: var(--ledger-body);
+}
+
+.ledger-section-body p:first-child {
+  color: var(--ledger-ink);
+}
+
+/* The doubled class outranks `.ledger-section-head p`, which would
+   otherwise keep the motto at body size and body color. */
+.ledger-section-head .ledger-motto {
+  font-family: var(--font-display);
+  font-size: 1.3rem;
+  color: var(--ledger-muted);
+}
+
+/* ---------- Specimen receipt (§2) ---------- */
+
+.ledger-specimen {
+  align-self: start;
+  border: 1px dashed var(--ledger-dash);
+  background: var(--ledger-card);
+  padding: 22px 26px 18px;
+}
+
+.ledger-specimen-title {
+  max-width: none;
+  margin: 0 0 14px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--ledger-rule);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  text-align: center;
+}
+
+.ledger-specimen-rows {
+  margin: 0;
+}
+
+.ledger-specimen-rows > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .25rem 1rem;
+  justify-content: space-between;
+  padding: 5px 0;
+  font-family: var(--font-mono);
+  font-size: 0.83rem;
+}
+
+.ledger-specimen-rows dt {
+  color: var(--ledger-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.ledger-specimen-rows dd {
+  margin: 0;
+  font-weight: 700;
+}
+
+.ledger-specimen-note {
+  max-width: none;
+  margin: 14px 0 0;
+  padding-top: 12px;
+  border-top: 1px solid var(--ledger-rule);
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  line-height: 1.6;
+  color: var(--ledger-muted);
+}
+
+/* ---------- Limits (§3) ---------- */
+
+.ledger-limits {
+  list-style: none;
+  counter-reset: ledger-limits;
+  margin: 10px 0 26px;
+  padding: 0;
+}
+
+.ledger-limits li {
+  counter-increment: ledger-limits;
+  position: relative;
+  margin-bottom: 16px;
+  padding-left: 44px;
+  font-size: 1.0rem;
+  line-height: 1.6;
+  color: var(--ledger-ink);
+}
+
+.ledger-limits li::before {
+  content: counter(ledger-limits, lower-roman) ".";
+  position: absolute;
+  left: 0;
+  font-family: var(--font-mono);
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--ledger-red);
+}
+
+/* ---------- Colophon ---------- */
+
+.ledger-colophon {
+  max-width: 1200px;
+  margin: 72px auto 0;
+  padding: 0 clamp(1.5rem, 4.17vw, 3.75rem) 56px;
+}
+
+.ledger-colophon-row {
+  max-width: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 24px;
+  justify-content: space-between;
+  margin: 0;
+  padding-top: 18px;
+  border-top: 3px solid var(--ledger-ink);
+  box-shadow: 0 -5px 0 -4px var(--ledger-ink);
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+.ledger-colophon-note {
+  margin: 14px 0 0;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  line-height: 1.6;
+  color: var(--ledger-muted);
+}
+
+/* ---------- Small screens ---------- */
+
+@media (max-width: 900px) {
+  .ledger-head,
+  .ledger-section {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .ledger-note {
+    border-left: none;
+    border-top: 1px solid var(--ledger-rule);
+    padding: 16px 0 0;
+  }
+
+  .ledger-masthead-center {
+    display: none;
+  }
+
+  .ledger-stamp {
+    right: 10px;
+  }
+}

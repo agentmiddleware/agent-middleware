@@ -507,6 +507,12 @@ def _build_integration_guides() -> dict[str, str]:
         else CoreDiscoveryManifest
     ),
     summary="Agent Discovery Manifest",
+    responses={
+        401: {
+            "description": "Credentials are missing or malformed, or the token is invalid."
+        },
+        403: {"description": "The API key was not accepted."},
+    },
     # Boot-time posture again: an instance that mounts no proof surfaces does
     # not describe them either.
     description=(
@@ -519,7 +525,9 @@ def _build_integration_guides() -> dict[str, str]:
         )
         + "Bootstrap order is defined in `/.well-known/agent.json` under "
         "`agent_first.bootstrap_sequence` (this endpoint is optional after "
-        "those hints)."
+        "those hints). Production-like deployments require an API key in "
+        "`X-API-Key` or a valid bearer token in `Authorization`. The local "
+        "quickstart allows anonymous discovery."
     ),
 )
 async def get_discovery_manifest(request: Request):
@@ -562,14 +570,15 @@ async def get_discovery_manifest(request: Request):
 @router.get(
     "/discover/tools",
     summary="List Available MCP Tools",
-    description="Returns all available MCP tools with their schemas and pricing.",
+    description=(
+        "Returns tool summaries and pricing. Follow mcp_tools_json to "
+        "GET /mcp/tools.json for each tool's inputSchema. Send X-API-Key "
+        "on both requests in production."
+    ),
 )
 async def list_mcp_tools(api_key: str = Depends(verify_api_key)):
     """
-    List all MCP tools available for this API key.
-
-    Tools are returned with full schema definitions suitable for
-    direct use with MCP clients.
+    List tool summaries and link to the manifest containing argument schemas.
     """
     # Ensure local tools are registered (lazy registration, respects flags)
     from ..routers.mcp import _ensure_local_mcp_tools_registered

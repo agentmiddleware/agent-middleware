@@ -77,31 +77,31 @@ def as_langgraph_tool(
     target = (
         wrapped.governed_call if isinstance(wrapped, GovernedToolWrapper) else wrapped
     )
-    # LangChain derives the public input schema from this signature. Include
-    # the caller-owned key so ainvoke does not discard it before dispatch.
+    # Publish both identity fields so LangChain cannot discard an action ID
+    # during validation. Preserve any types and required fields on the stub.
     signature = inspect.signature(target)
-    if "idempotency_key" not in signature.parameters:
-        parameters = list(signature.parameters.values())
-        key = inspect.Parameter(
-            "idempotency_key",
+    parameters = list(signature.parameters.values())
+    insert_at = next(
+        (
+            i
+            for i, parameter in enumerate(parameters)
+            if parameter.kind == inspect.Parameter.VAR_KEYWORD
+        ),
+        len(parameters),
+    )
+    for field in ("idempotency_key", "action_id"):
+        if field in signature.parameters:
+            continue
+        parameter = inspect.Parameter(
+            field,
             kind=inspect.Parameter.KEYWORD_ONLY,
             default=None,
             annotation=str | None,
         )
-        insert_at = next(
-            (
-                i
-                for i, parameter in enumerate(parameters)
-                if parameter.kind == inspect.Parameter.VAR_KEYWORD
-            ),
-            len(parameters),
-        )
-        parameters.insert(insert_at, key)
-        target.__signature__ = signature.replace(parameters=parameters)
-        target.__annotations__ = {
-            **target.__annotations__,
-            "idempotency_key": str | None,
-        }
+        parameters.insert(insert_at, parameter)
+        insert_at += 1
+        target.__annotations__ = {**target.__annotations__, field: str | None}
+    target.__signature__ = signature.replace(parameters=parameters)
     return tool(name)(target)
 
 

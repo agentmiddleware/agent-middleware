@@ -17,7 +17,7 @@ consequential MCP tool behind a governed boundary. Start with the
 | Understand retry, debit, and crash outcomes | [Failure semantics](failure-semantics.md) |
 | Understand what a receipt proves (and what it does not) | [Receipt boundary](receipt-boundary.md) |
 | Measure the lost-response fault against a correctly used native idempotency key | [Failure lab](failure-lab.md) |
-| Run fourteen injected failures and get a signed evidence bundle | [Failure lab suite](failure-lab-suite.md) |
+| Run the failure scenarios and get a signed evidence bundle | [Failure lab suite](failure-lab-suite.md) |
 | Review security claims and limits | [Security limitations](../SECURITY_LIMITATIONS.md) and [security review kit](security-review-kit.md) |
 | Rotate or revoke API keys | [API key rotation](api-key-rotation.md) |
 | Configure API-key hashing (pepper) | [API key hashing](api-key-hashing.md) |
@@ -68,3 +68,8 @@ use them as product onboarding or a public capability list:
   `serverInfo`. An unauthenticated 401 does not prove the endpoint is enabled:
   authentication runs before the enable check, so a disabled host also returns
   401. Run `mcp-publisher publish` only after owner approval.
+  Maintainers can also run the manual workflow
+  `.github/workflows/publish-mcp-registry.yml` (`workflow_dispatch` from the
+  default branch only), which authenticates with GitHub OIDC and publishes
+  `io.github.agentmiddleware/agent-middleware` to
+  `registry.modelcontextprotocol.io`. The registry remains in preview.

@@ -1,7 +1,64 @@
 # Request keys
 
-A request key names one action. When the full request is identical and the
-first call completed, a retry with the same key returns the original receipt instead of dispatching again.
+A request key names one action. At most one dispatch per request key. When the
+full request is identical and the first call completed, a retry with the same
+key returns the original receipt instead of dispatching again.
+
+## Three scopes for refund retries
+
+| Identifier | Scope and recovery |
+|---|---|
+| Invocation request key | One wallet in the governed MCP scope shared by REST and JSON-RPC. Save the key, tool, arguments, wallet and permit before sending. A retry needs the same request. Persist a separate key for permit issuance. |
+| Optional caller `intent_id` | One wallet and permit for upstream MCP. It can link a retry under a different request key within that scope. It does not follow a replacement permit. |
+| Signed `business_operation_id` | One approved installment within a principal and provider target. With signed intent enabled, the gateway enforces the binding across grants and wallets sharing its database. |
+
+The SDK's `business_id` argument influences key generation only. A model can
+change its tool-call ID on a fresh plan. Recover the persisted request from
+the approved installment instead of deriving a new key from that call.
+Keep provider idempotency separate. See the
+[refund retry decision table](../refund-operation-contract.md#decide-what-to-do-next)
+before changing a permit or acting on an unknown result.
+
+## Optional caller intent_id
+
+Supply an optional `intent_id` when a logical action must stay at most once
+even if the agent retries under a new request key. Pass it as
+`mcpContext.intent_id` (legacy `/mcp/messages` and REST invoke) or
+`params._meta["io.agentmiddleware/intent_id"]` on standard `/mcp`. The value
+follows the same rules as a request key: non-blank string, at most 128
+characters, no control characters, recorded exactly as sent.
+
+When `intent_id` is present on an upstream MCP tool, the gateway binds it to
+`(wallet, permit)` on the durable dispatch attempt. A later call with the same
+`intent_id` and the same request under a different key returns the prior
+receipt when that prior call finished, or `idempotency_in_progress` while it
+is still running. The same `intent_id` with a different request is refused
+with `intent_id_reused`. Omitting `intent_id` leaves today's behavior
+unchanged. Local tools refuse a supplied `intent_id` with
+`intent_id_unsupported_for_backend` rather than accepting an unenforced
+binding. This does not replace the request key, and it does not fingerprint
+every identical tool and arguments pair by default.
+
+### When your own key travels in the arguments
+
+The upstream duplicate guard (`MCP_UPSTREAM_DUPLICATE_GUARD=auto` by default)
+refuses a new request key only when the permit, the tool and the request hash
+match an earlier attempt, and the request hash covers every argument. If your
+client also sends its own idempotency key to the downstream inside the tool
+arguments, as a payment API's key often is, and mints a new one after a
+restart, the retry is a different request. The guard does not match it, and
+the gateway dispatches and charges again.
+
+Send an `intent_id` derived from the business operation, such as the invoice or
+order ID, never from the attempt, and keep it across restarts. The retry then
+carries the same `intent_id` with a different request and is refused with
+`intent_id_reused` before dispatch, with no second debit. Better still, derive
+the argument key from the business operation as well: the retry is then the
+same request, and the gateway returns the prior receipt instead of a refusal.
+The binding is per wallet and permit, so a retry under a new permit is not
+covered. `tests/test_caller_intent_id.py` measures both outcomes
+(`test_restart_with_new_argument_key_dispatches_again_without_intent` and
+`test_restart_with_new_argument_key_is_refused_under_same_intent`).
 
 Use a stable key when a response may be lost. A request key does not prove that
 a remote tool ran exactly once. If delivery is uncertain, reconcile the remote
@@ -47,9 +104,19 @@ so a retry across a clock bucket edge still replays. If the stored result is
 a refunded pre-dispatch failure (nothing reached the tool), the retry runs
 again instead. Tools registered `read_only` get no derived key.
 Identical deliberate calls inside one window collapse into one, so send your
-own key when that matters. The gateway never mints a random per-call key:
+own key when that matters. To rule out the late-retry second charge for a
+tool, list its `name` exactly as `tools/list` returns it in
+`MCP_IDEMPOTENCY_KEY_REQUIRED_TOOLS` (comma-separated; `*` lists every
+upstream-backed tool). An unkeyed call that would otherwise get a derived key
+is then refused. This covers `POST /mcp`, and the demo auto-permit path on
+`/mcp/messages` and `POST /mcp/tools/{service_id}/invoke`. In multi-tool mode the name is
+`<prefix>.<sha256 of the upstream tool name>`, not the prefix. A name that
+matches no tool has no effect; the gateway logs
+`mcp_idempotency_key_required_tools_unmatched` for it at startup. Empty by
+default. The gateway never mints a random per-call key:
 an unkeyed call that gets no derived key (a `read_only` tool, a window of
-`0`, or an enterprise bearer that fails verification) is refused with
+`0`, a tool listed in `MCP_IDEMPOTENCY_KEY_REQUIRED_TOOLS`, or an enterprise
+bearer that fails verification) is refused with
 `-32003 idempotency_key_required` before any permit, dispatch, or charge. The SDK's `invoke_tool`
 requires a key; its `"auto"` option derives one from arguments and is
 unsuitable when distinct calls can have the same arguments.
@@ -251,11 +318,28 @@ These contract fields are strictly operator declarations. The gateway never
 derives them from upstream MCP annotations such as `idempotentHint`, which
 untrusted remote servers could manipulate.
 
-Both fields are inert at registration time. A declared `status_endpoint` without
-a registered upstream status lookup does not change dispatch or reconciliation.
-Likewise, `honors_idempotency_key=False` preserves existing dispatch, keying,
-and receipt ID behavior until downstream consumers (such as duplicate guards or
-reconciliation lookups) inspect the contract via `get_tool_contract`.
+At prepare time the gateway snapshots the declared contract onto each upstream
+dispatch attempt. When known, receipts carry additive signed fields
+`upstream_honors_idempotency_key` and `upstream_status_check_supported` (Preview;
+see Linear SEL-863). Unknown values are omitted; the gateway never invents
+`True` for an undeclared honors flag. A forwarded key still does not make a
+remote effect once-only unless `honors_idempotency_key` is declared `True`.
+
+Gateway use of the snapshot (Preview):
+
+- When `honors_idempotency_key` is `False`, cross-key duplicate detection for
+  that tool escalates soft global modes (`off` / `log`) to `enforce`, so a
+  second debit under a new key is refused even if `MCP_UPSTREAM_DUPLICATE_GUARD`
+  is `log`. Explicit `protect_pending` and `enforce` are unchanged.
+  Tools with unknown or `True` keep the global mode. Per-tool overrides take
+  precedence. The default `auto` mode is resolved after that check and still
+  uses the read-only classification: `auto` plus `honors_idempotency_key=False`
+  on a `read_only` tool stays `log`, while the same honors flag on a
+  non-read-only tool under `auto` becomes `enforce`.
+- When `status_endpoint` is declared and a status lookup is registered for the
+  attempt's upstream origin, the reconciler prefers that lookup path. The
+  declaration alone does not open a network call; without a registered lookup
+  it stays non-magical.
 
 ## Bring your own key
 

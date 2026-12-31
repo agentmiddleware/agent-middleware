@@ -43,6 +43,26 @@ jobs:
       - name: Check distributions
         working-directory: sdk/python
         run: python -m twine check dist/*
+      - name: Test the installed wheel
+        run: |
+          wheel=(sdk/python/dist/*.whl)
+          python -m venv "$RUNNER_TEMP/sdk-wheel"
+          python_bin="$RUNNER_TEMP/sdk-wheel/bin/python"
+          "$python_bin" -m pip install "${wheel[0]}[verify,mcp]" pytest==9.2.0 pytest-asyncio
+          "$python_bin" -I .github/scripts/verify_installed_sdk.py
+          "$python_bin" -I verifier/check_vectors.py
+      - name: Test the installed source distribution and its packaged tests
+        run: |
+          extracted="$(mktemp -d)"
+          archive=(sdk/python/dist/amw_sdk-*.tar.gz)
+          python -m venv "$extracted/venv"
+          python_bin="$extracted/venv/bin/python"
+          "$python_bin" -m pip install "${archive[0]}[verify,mcp]" pytest==9.2.0 pytest-asyncio
+          # The checkout also contains the receipt vectors omitted from the archive.
+          "$python_bin" -I .github/scripts/verify_installed_sdk.py
+          tar -xzf "${archive[0]}" -C "$extracted"
+          cd "$extracted"/amw_sdk-*/
+          "$python_bin" -I -m pytest -q tests
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: python-distributions
@@ -83,3 +103,38 @@ jobs:
         with:
           packages-dir: dist
           password: ${{ secrets.PYPI_API_TOKEN }}
+
+  verify-published:
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Verify a fresh install from PyPI
+        run: |
+          version=$(python -c 'import tomllib; print(tomllib.load(open("sdk/python/pyproject.toml", "rb"))["project"]["version"])')
+          python -m venv "$RUNNER_TEMP/sdk-pypi"
+          python_bin="$RUNNER_TEMP/sdk-pypi/bin/python"
+          # Allow time for the new wheel to appear in the public index.
+          for attempt in 1 2 3 4 5; do
+            if "$python_bin" -m pip install --no-cache-dir --index-url https://pypi.org/simple \
+                --only-binary amw-sdk "amw-sdk[verify,mcp]==$version" pytest==9.2.0 pytest-asyncio; then
+              break
+            fi
+            if [ "$attempt" -eq 5 ]; then exit 1; fi
+            sleep 30
+          done
+          "$python_bin" -I .github/scripts/verify_installed_sdk.py
+          "$python_bin" -I verifier/check_vectors.py
+      - name: Check the published wheel against the examples
+        run: |
+          python_bin="$RUNNER_TEMP/sdk-pypi/bin/python"
+          "$python_bin" -m pip install -r gateway/requirements.txt pytest==9.2.0
+          bash .github/scripts/verify_installed_examples.sh "$python_bin"

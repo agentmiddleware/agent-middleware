@@ -188,6 +188,7 @@ class SyncAgentMiddlewareClient:
         permit_id: str,
         idempotency_key: str,
         intent: str | None = None,
+        intent_id: str | None = None,
     ) -> InvocationResult: ...
 
     @overload
@@ -200,6 +201,7 @@ class SyncAgentMiddlewareClient:
         permit_id: str,
         idempotency_key: str,
         intent: str | None = None,
+        intent_id: str | None = None,
         business_id: str | None = None,
         include: list[str] | tuple[str, ...] | None = None,
         exclude: list[str] | tuple[str, ...] | None = None,
@@ -214,11 +216,12 @@ class SyncAgentMiddlewareClient:
         permit_id: str,
         idempotency_key: str,
         intent: str | None = None,
+        intent_id: str | None = None,
         business_id: str | None = None,
         include: list[str] | tuple[str, ...] | None = None,
         exclude: list[str] | tuple[str, ...] | None = None,
     ) -> InvocationResult:
-        """Invoke one MCP tool through the governed permit and receipt loop."""
+        """Invoke a tool with optional caller intent_id and a separate signed intent."""
         return self._run(
             self._client.invoke_tool(
                 name,
@@ -227,6 +230,7 @@ class SyncAgentMiddlewareClient:
                 permit_id=permit_id,
                 idempotency_key=idempotency_key,
                 intent=intent,
+                intent_id=intent_id,
                 business_id=business_id,
                 include=include,
                 exclude=exclude,
@@ -337,7 +341,8 @@ class Client:
         if key == "auto":
             raise ValueError("key must not be 'auto'; omit key to generate one")
         selected_key = self._client._validate_idempotency_key(
-            request_key(tool, args) if key is None else key
+            request_key(tool, args) if key is None else key,
+            reject_padding=True,
         )
         self.last_request_key = selected_key
 

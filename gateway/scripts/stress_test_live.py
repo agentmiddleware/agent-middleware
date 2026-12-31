@@ -345,8 +345,20 @@ async def test_unicode_payload(spn, agt):
             continue
         # Only the oversized note may be refused, and the refusal must not
         # charge: a refused call that moves money is a failure, not a rejection.
-        receipt = (error.get("data") or {}).get("receipt") or {}
-        if text is oversized and is_zero_credits(receipt.get("credits_charged")):
+        data = error.get("data") or {}
+        receipt = data.get("receipt") or {}
+        # A gateway that checks arguments against the tool's inputSchema
+        # refuses the note before any debit: -32602 invalid_arguments with no
+        # receipt at all. An older gateway lets the tool refuse it and answers
+        # with a receipt that must show zero credits.
+        refused_before_debit = (
+            error.get("code") == -32602
+            and data.get("error") == "invalid_arguments"
+            and not receipt
+        )
+        if text is oversized and (
+            refused_before_debit or is_zero_credits(receipt.get("credits_charged"))
+        ):
             print(f"  text-{i} ({text[:30]}...): ✅ refused, uncharged")
         else:
             print(f"  text-{i} ({text[:30]}...): ❌ {error}")

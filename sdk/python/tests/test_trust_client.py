@@ -7,6 +7,7 @@ from decimal import Decimal
 import httpx
 import pytest
 
+import amw
 from b2a_sdk import (
     AgentMiddlewareClient,
     AuthenticationError,
@@ -86,7 +87,7 @@ async def test_default_base_url_is_localhost_never_a_hosted_server() -> None:
 async def test_discover_tools_returns_typed_definitions() -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path == "/mcp/tools.json"
-        assert request.headers["user-agent"] == "amw-sdk/0.5.1"
+        assert request.headers["user-agent"] == f"amw-sdk/{amw.__version__}"
         return httpx.Response(
             200,
             json={
@@ -396,6 +397,16 @@ async def test_authentication_and_transport_failures_are_typed() -> None:
     async with _client(transport_handler) as client:
         with pytest.raises(TransportError):
             await client.discover_tools()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("client_cls", [AgentMiddlewareClient, X402Client])
+async def test_client_version_matches_sdk(client_cls: type) -> None:
+    client = client_cls(api_key="test-key", base_url="https://gateway.example")
+    try:
+        assert client._client.headers["user-agent"] == f"amw-sdk/{amw.__version__}"
+    finally:
+        await client._client.aclose()
 
 
 @pytest.mark.asyncio

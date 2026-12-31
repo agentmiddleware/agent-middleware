@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import json
 import logging
+from time import monotonic
 from typing import Any
 import uuid
 
@@ -50,10 +51,22 @@ from app.services.transparency import append_leaf
 logger = logging.getLogger(__name__)
 
 OBSERVATION_WINDOW = timedelta(hours=24)
+_PROBE_WORKERS = 4
+_READ_TIMEOUT_SECONDS = 12
+_SWEEP_SECONDS = 30
 _CONFIRMED = {"confirmed_success", "confirmed_effect_mismatch"}
 _SOURCES = {
     adapters.CALENDAR_CONTRACT: adapters.CALENDAR_SOURCE,
     adapters.STRIPE_CONTRACT: adapters.STRIPE_SOURCE,
+}
+# Labels an external submitter may claim, per contract. Wider than _SOURCES
+# where the contract's observation procedure has more than one honest label;
+# the gateway's own read-back still emits and is matched on the canonical
+# _SOURCES label. Membership here never confers trust on its own: the scoped
+# signer allowlist and signature check below still decide.
+_SUBMITTER_SOURCES = {
+    adapters.CALENDAR_CONTRACT: adapters.CALENDAR_SUBMITTER_SOURCES,
+    adapters.STRIPE_CONTRACT: adapters.STRIPE_SUBMITTER_SOURCES,
 }
 
 
@@ -182,7 +195,7 @@ def _signature(value: str) -> bytes:
 def _submitter_trust(binding: _Binding, evidence: EvidenceSubmission) -> Trust:
     if evidence.observation_source == "agent_self_report":
         return "agent_self_report"
-    if evidence.observation_source != _SOURCES[binding.contract]:
+    if evidence.observation_source not in _SUBMITTER_SOURCES[binding.contract]:
         raise OutcomeError("evidence_source_untrusted", 403)
     scope = {
         "wallet_id": binding.receipt.wallet_id,
@@ -586,7 +599,7 @@ async def _probe(receipt_id: str, attempt_id: str, created_at: datetime) -> bool
         if claimed is None:
             return False
     try:
-        await _observe(receipt_id, attempt_id, lease, now)
+        await _observe(receipt_id, attempt_id, lease)
     except Exception as exc:
         if isinstance(exc, OutcomeError) and exc.reason == "outcome_lease_lost":
             raise
@@ -615,7 +628,7 @@ async def _probe(receipt_id: str, attempt_id: str, created_at: datetime) -> bool
     return True
 
 
-async def _observe(receipt_id: str, attempt_id: str, lease: str, now: datetime) -> None:
+async def _observe(receipt_id: str, attempt_id: str, lease: str) -> None:
     async with get_session_factory()() as session:
         binding = await _binding(session, receipt_id)
     if (
@@ -627,7 +640,8 @@ async def _observe(receipt_id: str, attempt_id: str, lease: str, now: datetime) 
     # No database transaction spans network I/O. Revalidate every binding and
     # compare the lease again when committing the independently fetched result.
     result = None
-    if now < binding.deadline:
+    remaining = (binding.deadline - utc_now()).total_seconds()
+    if remaining > 0:
         try:
             result = await asyncio.wait_for(
                 adapters.read_back(
@@ -638,7 +652,7 @@ async def _observe(receipt_id: str, attempt_id: str, lease: str, now: datetime) 
                     intended_effect=binding.effect,
                     effect_contract_ref=binding.contract,
                 ),
-                timeout=12,
+                timeout=min(_READ_TIMEOUT_SECONDS, remaining),
             )
         except (TimeoutError, ValueError):
             pass
@@ -687,16 +701,35 @@ async def reconcile_outcomes(*, limit: int = 100) -> int:
                 .limit(limit)
             )
         ).all()
-    processed = 0
-    for receipt_id, attempt_id, created_at in rows:
-        try:
-            processed += int(await _probe(receipt_id, attempt_id, created_at))
-        except Exception as exc:
-            # The finite lease allows another sweep to resume after a crash.
-            # Never log evidence contents, provider URLs or exception messages.
-            logger.warning(
-                "outcome_probe_failed receipt_id=%s error=%s",
-                receipt_id,
-                type(exc).__name__,
-            )
-    return processed
+    # Reserve the last read timeout so a slow provider cannot hold the
+    # whole batch for limit * timeout. Never cancel a write or acquire a
+    # lease for a check that will simply wait in the queue.
+    last_start = monotonic() + _SWEEP_SECONDS - _READ_TIMEOUT_SECONDS
+    pending = iter(rows)
+
+    async def worker() -> int:
+        processed = 0
+        # Each worker takes the next row synchronously before awaiting I/O.
+        # _probe uses its own sessions and claims only the current attempt.
+        while monotonic() < last_start:
+            row = next(pending, None)
+            if row is None:
+                break
+            receipt_id, attempt_id, created_at = row
+            try:
+                processed += int(await _probe(receipt_id, attempt_id, created_at))
+            except Exception as exc:
+                # The finite lease allows another sweep to resume after a crash.
+                # Never log evidence contents, provider URLs or exception messages.
+                logger.warning(
+                    "outcome_probe_failed receipt_id=%s error=%s",
+                    receipt_id,
+                    type(exc).__name__,
+                )
+        return processed
+
+    async with asyncio.TaskGroup() as group:
+        workers = [
+            group.create_task(worker()) for _ in range(min(_PROBE_WORKERS, len(rows)))
+        ]
+    return sum(task.result() for task in workers)

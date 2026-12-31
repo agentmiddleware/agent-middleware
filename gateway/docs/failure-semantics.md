@@ -129,11 +129,56 @@ states this limit. What they leave behind differs by reason:
   retry executes normally once the tool is registered or executable
   (`test_unresolved_tool_failure_is_not_replayed_after_fix`). This holds when
   the release runs. If the process dies between saving the claim and releasing
-  it, the row stays behind with `operation_kind` `unresolved` or `local`;
-  `reconcile_stuck_records` sweeps only `upstream_mcp` rows, and no TTL
+  it, the row stays behind with `operation_kind` `unresolved` or `local`.
+  There is no receipt or debit from which to recover this claim. No TTL
   applies to idempotency records, so a same-key retry answers
   `idempotency_in_progress` until an operator clears the row. Retrying under
   a new key is unaffected.
+- A fault inside a local tool's permit reservation, raised before that
+  reservation's commit is issued and not a write conflict the gateway
+  replays, records nothing. The reservation rolled back, so nothing is
+  reserved or charged and the governed idempotency claim is released. The
+  call answers `internal_error` and a same-key retry executes normally
+  (`test_a_lookup_fault_leaves_the_same_key_retryable`). As in the previous
+  item, this holds when the release runs: if the release fails or the
+  process dies first, the row stays behind and the same key answers
+  `idempotency_in_progress` until an operator clears it. If a human approval
+  was consumed first, it stays consumed and the retry is refused with a
+  signed `human_approval_consumed` denial
+  (`test_a_lookup_fault_after_a_consumed_approval_resolves_the_key`). Two
+  further cases keep the claim, and the same key then answers
+  `idempotency_in_progress`. The first is a request that is cancelled while
+  its reservation is in flight after a human approval was consumed: nothing
+  is reserved, charged or run, but the claim is not released
+  (`test_a_cancelled_approval_gated_request_whose_lookup_faults_keeps_its_key_held`).
+  The second is a fault reported by the commit itself, because the
+  reservation may have been applied
+  (`test_a_reservation_that_committed_keeps_its_key_held`).
+- Arguments to a local tool that do not match its advertised `inputSchema`
+  record nothing. The call answers JSON-RPC `-32602` (REST `400`) with
+  `invalid_arguments` and a `violations` list of failing paths and JSON
+  Schema keywords, never values. The check runs after the missing-permit
+  gate, the permit scope checks and the tool invocation decision, so a caller
+  without authority for the tool still gets that denial. It runs before the
+  permit budget check at the real cost, the IGA gate, the wallet policy
+  bundle (allowed tools, cost and daily limits), human approval, the risk guard, any reservation, quote consume or debit, so there
+  is no ledger entry and no receipt. Arguments nested deeper than 64 levels
+  are refused with the keyword `maxDepth`, and, only for a schema that mentions
+  `uniqueItems: true` anywhere, arguments over 5,000 values or with a string
+  over 16,384 characters are refused with `maxSize`. No regular expression
+  from a schema is ever run: the engine can backtrack for seconds on a short
+  input and cannot be interrupted. When validating a call would reach
+  `pattern`, `patternProperties`, or a `patternProperties` sibling of
+  `additionalProperties` or `unevaluatedProperties`, the check for that call is
+  stopped there: violations found before that point are still reported, and
+  if there are none the check for that call is skipped and the tool validates
+  its own input, as it did before this check.
+  (`test_messages_route_refuses_before_any_debit`,
+  `test_same_key_runs_after_the_arguments_are_corrected`,
+  `test_a_permit_for_another_tool_is_denied_ahead_of_validation`) The governed idempotency claim is released,
+  like `Tool not executable`, so the same key executes normally once the
+  arguments are corrected. Calls bound to an action permit keep their own
+  `action_argument_*` denials, and upstream tools are not checked.
 - `permit_required` on a resolved tool records nothing. A same-key retry returns
   the same error while nothing has changed, and after minting a permit it
   executes normally
@@ -255,17 +300,56 @@ and a repeated sweep repairs zero rows. Crash-recovered receipts sign the
 same permit-constraint snapshot bytes a live receipt would
 (`test_reconciler_constraints_snapshot_matches_live_path`).
 
+## Monitoring the cleanup worker
+
+Each replica waits five minutes before every cleanup pass. Dispatch repair,
+dispatch metrics, permit budget repair, idempotency recovery and refund signing
+run in order when a database is configured. A failed stage logs `cleanup_error`
+with its stage name, exception type and previous successful completion time.
+Later stages still run. Shutdown cancellation stops the pass immediately.
+
+Look for `cleanup_heartbeat` in the replica logs after each pass. Its
+`last_success_utc` map holds the most recent UTC completion time for each
+enabled stage on this worker since startup. A null value means the stage has
+yet to complete successfully. Disabled stages are absent. A completed scan
+may still report individual records requiring action. Check
+`mcp_dispatch_reconciliation_failures` and the refund reconciliation logs
+alongside these timestamps.
+
+When enabled, upstream dependency health and the administrator pilot report
+show the same idle windows as the worker. `active_idle_seconds` protects
+a possibly live dispatch for 11,430 seconds. `terminal_idle_seconds` gives
+receipt, replay and budget repair a 300 second grace period.
+`releasable_budget` counts overdue returned errors with a held reservation
+and no outstanding debit. These can also need a receipt or replay repair.
+Only `budget_only` adds to the backlog beyond those existing counters.
+A worker can inspect a second page after a failed lookup or release. If both
+pages are blocked it continues past them on the next sweep, then wraps back
+to retry older items. Restarting a worker resets its scan position. The
+durable release marker still prevents returning the same reservation twice.
+
 ## The replay contract
 
 A completed or terminalized invocation replays its stored envelope without
 re-execution or a second charge, including the original receipt where one
-exists. An unfinished local manual-review record instead remains
-`idempotency_in_progress` and has no receipt. Replay access first re-checks
+exists. An unfinished local record awaiting manual review remains
+`idempotency_in_progress`. Replay access first re-checks
 that the permit belongs to the wallet, its key binding and its signature. A key
 of another wallet cannot read the stored receipt, and neither can a second key
 on the same wallet when the permit is bound to a key. Revocation, expiry and
 the remaining budget are not re-checked, so a call made before the permit was
 revoked can still be replayed.
+
+A local denial can be interrupted after its receipt commits but before
+the gateway saves the replay response. For an idle claim with no debit or
+dispatch, `reconcile_stuck_records` checks the linked receipt signature,
+the signed audit event and its chain link. The wallet, caller key, tool,
+permit, request hash, request key and denial must agree. A matching retry by
+the original caller gets the same reason, status and signed receipt, even
+with `MCP_RELEASE_EFFECT_FREE_DENIALS` enabled. The gateway cannot reconstruct
+optional error details absent from the signed evidence. A contradictory or
+unverifiable denial stays reserved for review. Neither outcome runs the
+tool or creates a debit. See `tests/test_local_denial_reconciliation.py`.
 
 | Stored terminal state | Replay returns |
 |---|---|
@@ -344,6 +428,10 @@ JSON-RPC id is not part of it, because retries carry fresh ids.
 - **Mutating tools only.** Tools registered `read_only` (for example
   `partner.notes.count`) get no derived key, so an unkeyed call to one is
   refused (below). Undeclared tools are treated as mutating.
+- **Tools that require a client key.** A tool listed in
+  `MCP_IDEMPOTENCY_KEY_REQUIRED_TOOLS` gets no derived key either, so an
+  unkeyed call to it is refused (below). See
+  [request keys](concepts/request-keys.md).
 - **No-effect failures retry.** If the stored result is a refunded
   pre-dispatch failure, the retry moves to the next attempt slot and runs
   again (up to three attempts per window) instead of replaying the failure.
@@ -351,8 +439,8 @@ JSON-RPC id is not part of it, because retries carry fresh ids.
 Two deliberately identical un-keyed calls inside one window still collapse
 into one; clients that need repeats must send their own key. The gateway never mints a
 random per-call key: an unkeyed call with no derived key (a `read_only` tool,
-the window set to `0`, or an enterprise bearer that fails verification) is
-refused with JSON-RPC `-32003` `idempotency_key_required` (HTTP 400 on
+the window set to `0`, a tool listed in `MCP_IDEMPOTENCY_KEY_REQUIRED_TOOLS`,
+or an enterprise bearer that fails verification) is refused with JSON-RPC `-32003` `idempotency_key_required` (HTTP 400 on
 `/mcp/tools/{service_id}/invoke`) before any permit, dispatch, or charge, so
 a retry cannot run or bill twice. A
 governed `/mcp/messages` call without a key is still refused with
@@ -410,43 +498,41 @@ ack was lost is recognized rather than duplicated
 `resolved` claim without the matching ledger row fails closed on every read
 and replay (`test_forged_resolved_reconciliation_without_refund_fails_closed`).
 
-If the receipt cannot be signed at that moment (the signing key became
-unusable after the call was admitted, for example it was disabled), the work
-item is still recorded, without a receipt: the caller gets the same 500 /
-`-32603` answer with `refund_reconciliation.status` `pending`, `receipt_id`
-`null` and `receipt_status` `unsigned`, and a replay of the same key never
-runs the tool again; it is refused or given the stored answer, and it is
-always refused while the signing key that signed the call's permit is
-`disabled`. The stored record keeps the receipt
-inputs server side. The periodic cleanup on every replica runs
-`RefundReconciliationService.sign_unsigned_pending`: a replica whose key can
-sign writes the `failed_unrefunded` receipt and turns the item into an
-ordinary pending work item, which the operator list and retry then see; a
-replica that cannot sign leaves it for the next pass. Each pass visits every
-unsigned item once, oldest first, and moves past an item it refuses, so an
-item that can never be signed does not keep newer ones waiting. Until it is signed the
-item does not appear in the operator list
-(`tests/test_refund_reconciliation_unsigned.py`). The unsigned item then
-owns that debt: the dispatch reconciler skips an upstream attempt whose
-record carries it, as it skips one with a signed `failed_unrefunded`
-receipt, so no reconcile that picks up the attempt after the item is
-recorded refunds that charge. A refund still owed then is left to the
-operator retry, unless a reconcile that picked up the attempt before then
-makes it first, and the money is refunded at most once. A retry of the
-pending item that finds the signing key that signed the call's permit
-`disabled` refuses, also in the case described next: it refunds nothing,
-releases no reservation and leaves the item pending. Unless such an
-earlier reconcile settles the charge and replaces the item, that item has
-no automatic resolution and needs an operator. If a
-refund for the charge is already in the ledger and its permit reservation is
-still held (the live path refunded, then failed to record the refund on the
-dispatch attempt), the signer signs as usual and logs
-`refund_reconciliation_unsigned_refund_unacknowledged`; the operator retry
-then finds that refund, refunds nothing more, and releases the reservation
-once. If the reservation was already released as well, the signer refuses and
-logs `refund_reconciliation_unsigned_already_refunded`; that item has no
-automatic resolution and needs an operator
-(`tests/test_mcp_upstream_governed.py`).
+If signing fails after the terminal audit, the gateway checks the refund
+and reservation under lock before storing an unsigned item. If another
+worker has already refunded the charge and released the reservation,
+the caller gets an internal error and the record stays open. Once a signing
+key is usable, the dispatch reconciler can write a `failed_refunded` receipt.
+
+Otherwise the caller gets a 500 / `-32603` answer with
+`refund_reconciliation.status` set to `pending`, `receipt_id` set to `null`
+and `receipt_status` set to `unsigned`. A replay with the same key cannot run
+the tool again. The gateway refuses replay while the permit signing key is
+disabled. The unsigned item stays out of the operator list until a replica
+can sign its `failed_unrefunded` receipt.
+
+Each periodic signing pass visits the unsigned items oldest first. A lookup
+or signing error on one item leaves it for a later pass. The worker continues
+with the next item, even across a page boundary. For unexpected errors,
+`refund_reconciliation_unsigned_error` records the affected record ID and
+error type. Signing alone moves no money.
+
+The dispatch reconciler skips unsigned items and checks ownership again
+before each refund and reservation release. This also applies to workers
+that selected a candidate before the unsigned item was stored. Once signed,
+the operator retry owns the refund. If the key that signed the permit is
+disabled, the retry refuses and the item remains pending.
+
+If the refund has already landed but the permit reservation remains held,
+the signer logs `refund_reconciliation_unsigned_refund_unacknowledged`
+and signs the item. The operator retry recognizes the refund and can release
+the reservation once. The budget sweep can also release a signed item's
+reservation where the recorded refund checkpoint permits it. If an older
+worker already released the reservation too, the signer logs
+`refund_reconciliation_unsigned_already_refunded` and leaves the unsigned
+item for manual review. See `tests/test_unsigned_pending_refund_followups.py`,
+`tests/test_refund_reconciliation_unsigned.py`, and
+`tests/test_mcp_upstream_governed.py`.
 
 ## What this deliberately does not claim
 
@@ -469,8 +555,9 @@ automatic resolution and needs an operator
 5. **There is a blind window after a crash.** A claim is eligible only after
    the fixed 11,430-second idle window and is picked up by the next five-minute
    sweep, in bounded batches; nominal pickup can therefore take about 11,730
-   seconds plus backlog. Backlog is surfaced in
-   `/health/dependencies` and the operator dispatch summary rather than hidden.
+   seconds plus backlog. When a governance pilot feature is enabled, backlog
+   appears in `/v1/pilot/status` for bootstrap administrators. Periodic
+   `mcp_dispatch_operator_alert` cleanup warnings also report backlog.
 6. **Crash proofs are boundary-instrumented.** Faults are injected at the
    durable commit points listed above — not at arbitrary instructions, not
    database failover, not multi-node HA (see PROOF_MATRIX).

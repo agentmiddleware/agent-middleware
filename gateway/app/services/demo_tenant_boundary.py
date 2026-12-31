@@ -8,6 +8,8 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
+from sqlalchemy import select
+from sqlmodel import col
 from starlette.middleware.base import BaseHTTPMiddleware
 
 DEMO_TENANT_LABEL = "demo"
@@ -102,13 +104,16 @@ def check_demo_permit_bounds(
         )
     if caller_tenant == DEMO_TENANT_LABEL and issuer_tenant != DEMO_TENANT_LABEL:
         raise DemoPermitDenied("a demo key may only issue permits for demo wallets")
-    if demo_allowed_tools:
-        tools = list(allowed_tools or [])
-        if not tools or any(tool not in demo_allowed_tools for tool in tools):
-            raise DemoPermitDenied(
-                "demo permit allowed_tools must be a non-empty subset of "
-                f"{demo_allowed_tools}"
-            )
+    # Fail closed: an empty DEMO_ALLOWED_TOOLS allows no tool. It used to
+    # switch the allow-list off, which let a demo key permit any tool.
+    if not demo_allowed_tools:
+        raise DemoPermitDenied("demo permits are disabled: DEMO_ALLOWED_TOOLS is empty")
+    tools = list(allowed_tools or [])
+    if not tools or any(tool not in demo_allowed_tools for tool in tools):
+        raise DemoPermitDenied(
+            "demo permit allowed_tools must be a non-empty subset of "
+            f"{demo_allowed_tools}"
+        )
     if max_permit_credits is not None and max_credits > max_permit_credits:
         raise DemoPermitDenied(
             f"demo permit max_credits {max_credits} exceeds the cap {max_permit_credits}"
@@ -139,11 +144,16 @@ async def enforce_permit_bounds(request: Any, auth: Any | None) -> None:
         allowed_tools=list(request.allowed_tools or []),
         scopes=list(request.scopes or []),
     )
+    wallet_id = col(WalletModel.wallet_id)
     async with get_session_factory()() as session:
-        issuer = await session.get(WalletModel, request.issuer_wallet_id)
-        subject = await session.get(WalletModel, request.subject_wallet_id)
-    issuer_tenant = getattr(issuer, "tenant", None) if issuer else None
-    subject_tenant = getattr(subject, "tenant", None) if subject else None
+        rows = await session.execute(
+            select(wallet_id, col(WalletModel.tenant)).where(
+                wallet_id.in_((request.issuer_wallet_id, request.subject_wallet_id))
+            )
+        )
+        tenants = dict(rows.all())
+    issuer_tenant = tenants.get(request.issuer_wallet_id)
+    subject_tenant = tenants.get(request.subject_wallet_id)
     caller_tenant = getattr(auth, "tenant", None)
     if DEMO_TENANT_LABEL not in (issuer_tenant, subject_tenant, caller_tenant):
         return

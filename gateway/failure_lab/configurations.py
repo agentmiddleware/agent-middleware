@@ -12,9 +12,10 @@ the lab runs each workload against:
 
 ``B_direct_native_idempotency``
     The agent calls the tool directly; the tool honors the business
-    ``operation_id`` as a durable idempotency key, the way payment processors
-    do. This is the correct native baseline. When it handles a scenario, the
-    report says the gateway added nothing for that scenario.
+    ``operation_id`` carried in the request body as a durable, never-expiring
+    idempotency key and refuses a changed payload. This is the best-case
+    native baseline, stronger than what payment processors document. When it handles a scenario, the report
+    says the gateway added nothing for that scenario.
 
 ``C_gateway_with_native_idempotency``
     The same native-idempotent tool behind the gateway. Measures what the
@@ -35,7 +36,7 @@ import asyncio
 import contextlib
 import secrets
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -48,11 +49,13 @@ from failure_lab.faults import FaultInjector
 from failure_lab.gateway import (
     CLIENT_TERMINAL_OUTCOMES,
     DOWNSTREAM_BASE_URL,
+    GATEWAY_TOOL_ID,
     GatewayOutcome,
     GatewayUnderTest,
     Tenant,
 )
 from failure_lab.identity import OperationIdentity
+from failure_lab.intent import INTENT_HEADER
 from failure_lab.refund_tool import (
     DownstreamApp,
     RefundRequest,
@@ -140,6 +143,11 @@ class AttemptOutcome:
             "receipt_outcome": self.receipt.get("outcome") if self.receipt else None,
             "details": self.details,
         }
+
+
+#: Returns the ``X-AMW-Intent`` header value for one call, given the permit the
+#: call goes under and its arguments.
+IntentSigner = Callable[[str | None, dict[str, Any]], str]
 
 
 class Agent:
@@ -334,12 +342,16 @@ class GatewayAgent(Agent):
         permit_id: str | None,
         *,
         transport: str = "jsonrpc",
+        intent_signer: IntentSigner | None = None,
     ) -> None:
         self.configuration = configuration
         self.gateway = gateway
         self.tenant = tenant
         self.permit_id = permit_id
         self.transport = transport
+        #: Signs an ``X-AMW-Intent`` header for each call (the signed intent
+        #: pilot). Other scenarios send no such header.
+        self.intent_signer = intent_signer
 
     def with_permit(self, permit_id: str | None) -> GatewayAgent:
         return GatewayAgent(
@@ -348,6 +360,7 @@ class GatewayAgent(Agent):
             self.tenant,
             permit_id,
             transport=self.transport,
+            intent_signer=self.intent_signer,
         )
 
     async def submit(
@@ -358,10 +371,23 @@ class GatewayAgent(Agent):
         timeout_seconds: float = 5.0,
     ) -> AttemptOutcome:
         arguments = _refund_arguments(refund)
+        journal_entry: dict[str, Any] = {
+            "tool": GATEWAY_TOOL_ID,
+            "arguments": dict(arguments),
+            "wallet_id": self.tenant.wallet_id,
+            "permit_id": self.permit_id,
+            "receipt_id": None,
+        }
+        self.tenant.call_journal.append(journal_entry)
         invoke = (
             self.gateway.invoke_rest
             if self.transport == "rest"
             else self.gateway.invoke
+        )
+        extra_headers = (
+            {INTENT_HEADER: self.intent_signer(self.permit_id, dict(arguments))}
+            if self.intent_signer is not None
+            else None
         )
         started = time.perf_counter()
         try:
@@ -371,6 +397,7 @@ class GatewayAgent(Agent):
                     permit_id=self.permit_id,
                     identity=identity,
                     arguments=arguments,
+                    extra_headers=extra_headers,
                 )
         except TimeoutError:
             return AttemptOutcome(
@@ -382,6 +409,8 @@ class GatewayAgent(Agent):
                 latency_ms=(time.perf_counter() - started) * 1000,
                 reason="client timed out waiting for the gateway response",
             )
+        if outcome.receipt:
+            journal_entry["receipt_id"] = outcome.receipt.get("receipt_id")
         refund_result: dict[str, Any] | None = None
         if outcome.structured and "refund_id" in outcome.structured:
             refund_result = dict(outcome.structured)
@@ -435,12 +464,27 @@ class Target:
         return self.gateway, self.tenant, self.permit
 
     def gateway_agent(
-        self, permit_id: str | None, *, transport: str = "jsonrpc"
+        self,
+        permit_id: str | None,
+        *,
+        transport: str = "jsonrpc",
+        intent_signer: IntentSigner | None = None,
     ) -> GatewayAgent:
         gateway, tenant, _ = self.require_gateway()
         return GatewayAgent(
-            self.configuration, gateway, tenant, permit_id, transport=transport
+            self.configuration,
+            gateway,
+            tenant,
+            permit_id,
+            transport=transport,
+            intent_signer=intent_signer,
         )
+
+
+#: Key under which a gateway configuration's ``extra`` carries the read back
+#: report. Kept here, not in :mod:`failure_lab.readback`, because that module
+#: needs the SDK and a run without ``--readback`` must not.
+READBACK_KEY = "readback"
 
 
 @dataclass
@@ -457,6 +501,16 @@ class LabEnvironment:
     credits_per_call: str = "5"
     call_timeout_seconds: float = 2.0
     permit_max_credits: str = "1000"
+    #: Run the independent read back check (:mod:`failure_lab.readback`)
+    #: after every gateway configuration. It never changes a verdict.
+    readback: bool = False
+    #: The checker's signing key, made on first use and kept for the run so
+    #: every configuration's records verify against one published key.
+    readback_key: Any = None
+    #: Secret values a scenario minted during the run (T20's pilot keys and
+    #: intent headers). The runner adds them to the evidence bundle's exact-
+    #: value leak scan; they are never written anywhere.
+    scenario_secrets: list[str] = field(default_factory=list, repr=False)
 
 
 @contextlib.asynccontextmanager

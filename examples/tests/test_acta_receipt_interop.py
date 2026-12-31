@@ -45,16 +45,18 @@ def _make_bundle(private_key: Ed25519PrivateKey, kid: str, **overrides):
     bundle = {
         "issuer": "https://example.invalid",
         "kid": kid,
-        "signature": base64.b64encode(private_key.sign(signing_input.encode("utf-8"))).decode(
-            "ascii"
-        ),
+        "signature": base64.b64encode(
+            private_key.sign(signing_input.encode("utf-8"))
+        ).decode("ascii"),
         "signing_input": signing_input,
     }
     bundle.update(overrides)
     return bundle
 
 
-def _trust_document(private_key: Ed25519PrivateKey, kid: str, *, status: str | None = None):
+def _trust_document(
+    private_key: Ed25519PrivateKey, kid: str, *, status: str | None = None
+):
     entry = {
         "alg": "Ed25519",
         "kid": kid,
@@ -184,15 +186,17 @@ def test_matching_payload_hash_is_accepted() -> None:
     key = Ed25519PrivateKey.generate()
     bundle = _make_bundle(key, "kid-a")
     claims = json.loads(bundle["signing_input"])
-    canonical = json.dumps(claims, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    canonical = json.dumps(
+        claims, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    )
     claims["payload_hash"] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     signing_input = json.dumps(
         claims, ensure_ascii=False, separators=(",", ":"), sort_keys=True
     )
     bundle["signing_input"] = signing_input
-    bundle["signature"] = base64.b64encode(key.sign(signing_input.encode("utf-8"))).decode(
-        "ascii"
-    )
+    bundle["signature"] = base64.b64encode(
+        key.sign(signing_input.encode("utf-8"))
+    ).decode("ascii")
     verified = interop.verify_portable_bundle(bundle, _public_b64(key))
     assert verified.claims["payload_hash"] == claims["payload_hash"]
 
@@ -255,7 +259,9 @@ def test_demo_reads_trust_keys_beside_the_bundle(
     assert interop._demo(str(bundle_path)) == 0
 
 
-def test_demo_refuses_a_disabled_trust_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_demo_refuses_a_disabled_trust_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A disabled key in the snapshot must not validate the inner receipt."""
     monkeypatch.chdir(tmp_path)
     key = Ed25519PrivateKey.generate()

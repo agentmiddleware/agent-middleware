@@ -1,6 +1,7 @@
 """Contract guards for the failure-lab scenario suite.
 
-The expensive part of the suite runs in its own CI job
+The expensive part of the suite runs as its own CI step, in the Python 3.12
+gateway job of ``.github/workflows/ci.yml``
 (``python -m failure_lab run --tier fast``). What belongs here is the set of
 properties a contributor must not be able to break without noticing:
 
@@ -19,7 +20,7 @@ from __future__ import annotations
 
 import pytest
 
-from failure_lab.configurations import ALL_CONFIGURATIONS, LabEnvironment
+from failure_lab.configurations import ALL_CONFIGURATIONS, Configuration, LabEnvironment
 from failure_lab.scenarios import (
     FAST_SCENARIO_IDS,
     SCENARIO_CLASSES,
@@ -59,8 +60,13 @@ def strict_trust_mode(monkeypatch):
 
 
 def test_the_suite_covers_the_p0_test_plan():
-    """Fourteen P0 tests, no gaps, no duplicates."""
-    assert ALL_IDS == [f"T{index:02d}" for index in range(1, 15)]
+    """T19 and T21 through T23 remain reserved by the open scenario stack."""
+    assert ALL_IDS == [f"T{index:02d}" for index in range(1, 19)] + [
+        "T20",
+        "T24",
+        "T25",
+        "T26",
+    ]
     assert len(set(ALL_IDS)) == len(ALL_IDS)
     assert set(FAST_SCENARIO_IDS) | set(SLOW_SCENARIO_IDS) == set(ALL_IDS)
     assert not set(FAST_SCENARIO_IDS) & set(SLOW_SCENARIO_IDS)
@@ -158,18 +164,77 @@ def test_every_scenario_is_actually_implemented(test_id):
     )
 
 
-def test_the_expected_map_records_the_known_business_level_gap():
-    """T06 is the test the PRD says must exist even though it fails today.
+def test_the_expected_map_records_the_restart_duplicate_refusal():
+    """T06 is the test the PRD says must exist.
 
     An agent that restarts and mints a fresh idempotency key for the same
-    business operation is not covered by a guarantee keyed on that key. If a
-    future change makes this pass, that is good news — and it must be
-    accompanied by a documentation change, which is why this assertion exists.
+    business operation is not covered by a guarantee keyed on that key. It
+    failed in the gateway configurations until #563 turned the upstream
+    duplicate guard on by default; the guard now refuses the replanned attempt
+    because its permit, tool and request hash match the first. That change came
+    with a documentation change (docs/failure-lab-suite.md, "T06 and the
+    duplicate guard"). If the expectation moves again, the documentation must
+    move with it, which is why this assertion exists.
     """
     scenario = get_scenario("T06")
-    assert scenario.expected["C_gateway_with_native_idempotency"] == Verdict.FAIL.value
-    assert scenario.expected["D_gateway_naive_downstream"] == Verdict.FAIL.value
+    assert scenario.expected["C_gateway_with_native_idempotency"] == Verdict.PASS.value
+    assert scenario.expected["D_gateway_naive_downstream"] == Verdict.PASS.value
     assert scenario.expected["B_direct_native_idempotency"] == Verdict.PASS.value
+    assert scenario.expected["A_direct_naive"] == Verdict.OBSERVED.value
+
+
+def test_the_expected_maps_record_the_restart_gaps_the_guard_leaves():
+    """T17 and T18 keep a measured gateway FAIL for restarts T06 does not cover.
+
+    The duplicate guard matches a new key on permit and request hash. A
+    restarted agent that comes back under a new permit (T17), or that
+    regenerates its operation_id (T18), matches on neither, and the gateway
+    executes or charges the replan again. Under T18 the direct native baseline
+    fails too. The expectations and the documentation (docs/failure-lab-suite.md,
+    "T17, T18 and the restarts the guard does not match") move together.
+    """
+    new_permit = get_scenario("T17")
+    assert new_permit.expected == {
+        "A_direct_naive": Verdict.OBSERVED.value,
+        "B_direct_native_idempotency": Verdict.PASS.value,
+        "C_gateway_with_native_idempotency": Verdict.FAIL.value,
+        "D_gateway_naive_downstream": Verdict.FAIL.value,
+    }
+    new_operation_id = get_scenario("T18")
+    assert new_operation_id.expected == {
+        "A_direct_naive": Verdict.OBSERVED.value,
+        "B_direct_native_idempotency": Verdict.FAIL.value,
+        "C_gateway_with_native_idempotency": Verdict.FAIL.value,
+        "D_gateway_naive_downstream": Verdict.FAIL.value,
+    }
+    assert new_permit.tier == new_operation_id.tier == "fast"
+    # One procedure, so both definitions hash the shared body.
+    assert type(new_permit).__mro__[1] is type(new_operation_id).__mro__[1]
+
+
+def test_the_expected_map_records_the_signed_intent_pilot_closing_t17():
+    """T20 reruns T17's restart with the opt-in signed intent pilot enabled.
+
+    The pilot reserves the business operation across permits, so the replan
+    is refused before dispatch in both gateway configurations. The pilot is a
+    gateway extension, so the direct configurations are not run. The
+    expectation and the documentation (docs/failure-lab-suite.md, "T20 and the
+    signed intent pilot") move together; T17 stays the default's row.
+    """
+    scenario = get_scenario("T20")
+    assert scenario.expected == {
+        "A_direct_naive": Verdict.NOT_APPLICABLE.value,
+        "B_direct_native_idempotency": Verdict.NOT_APPLICABLE.value,
+        "C_gateway_with_native_idempotency": Verdict.PASS.value,
+        "D_gateway_naive_downstream": Verdict.PASS.value,
+    }
+    assert scenario.tier == "fast"
+    assert type(scenario).__mro__[1] is type(get_scenario("T17")).__mro__[1]
+    for configuration in (Configuration.GATEWAY_NATIVE, Configuration.GATEWAY_NAIVE):
+        assert "signed intent pilot on" in scenario.label_for(configuration)
+    assert get_scenario("T17").expected["C_gateway_with_native_idempotency"] == (
+        Verdict.FAIL.value
+    )
 
 
 @pytest.mark.anyio
@@ -237,3 +302,279 @@ async def test_t02_gateway_arms_carry_no_target_safety_fuse_record(
         assert entry.verdict is not Verdict.ERROR, entry.error
         assert entry.verdict.value == scenario.expected[entry.configuration]
         assert "target_safety_fuse" not in entry.as_dict()["extra"]
+
+
+@pytest.mark.anyio
+async def test_t01_final_read_distinguishes_a_late_receipt_without_regrading(
+    tmp_path, clean_database, strict_trust_mode, monkeypatch
+):
+    """Delay visibility on one arm. Both wallets use the same business key."""
+    from copy import deepcopy
+    from dataclasses import replace
+
+    from app.main import app
+
+    from failure_lab.gateway import GatewayUnderTest
+    from failure_lab.scenarios.t01_concurrent_identical_retry import receipt_timing_note
+
+    original = GatewayUnderTest.snapshot
+    hidden_wallet = None
+
+    async def delay_first_wallet(self, tenant):
+        nonlocal hidden_wallet
+        snapshot = await original(self, tenant)
+        if hidden_wallet is None:
+            hidden_wallet = tenant.wallet_id
+        if tenant.wallet_id == hidden_wallet:
+            return replace(snapshot, receipts=[])
+        return snapshot
+
+    monkeypatch.setattr(GatewayUnderTest, "snapshot", delay_first_wallet)
+    env = LabEnvironment(run_dir=tmp_path, app=app, admin_api_key="test-key")
+    arms = [c for c in ALL_CONFIGURATIONS if c.uses_gateway]
+    result = await get_scenario("T01", concurrency=2).run(env, configurations=arms)
+    late, timely = result.configurations
+    assert late.verdict == Verdict.FAIL and late.counters.receipts == 0
+    assert timely.verdict == Verdict.PASS and timely.counters.receipts == 1
+    before = deepcopy(result.as_dict())
+    late_note = await receipt_timing_note(late)
+    assert "first observed after measurement" in late_note
+    assert "observed during measurement" in await receipt_timing_note(timely)
+    assert "Key to receipt" in late_note and "completion to receipt" in late_note
+
+    unrelated = replace(
+        late, extra={**late.extra, "idempotency_key": "other-operation"}
+    )
+    assert "No linked receipt" in await receipt_timing_note(unrelated)
+
+    for incomplete in (
+        replace(late, verdict=Verdict.ERROR),
+        replace(late, gateway={}),
+        replace(late, extra={}),
+        replace(late, extra={"idempotency_key": late.extra["idempotency_key"]}),
+        replace(late, extra={"attempt_statuses": late.extra["attempt_statuses"]}),
+    ):
+        assert "incomplete measurement" in await receipt_timing_note(incomplete)
+
+    for error in (TimeoutError, RuntimeError):
+
+        def unavailable(error=error):
+            raise error("diagnostic failure")
+
+        with monkeypatch.context() as fault:
+            fault.setattr("app.db.database.get_session_factory", unavailable)
+            note = await receipt_timing_note(late)
+            assert "timing unavailable" in note and error.__name__ in note
+            assert "diagnostic failure" not in note
+    assert result.as_dict() == before
+    assert result.verdict == Verdict.FAIL and not result.matches_expectation
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("test_id", "verdict", "executions", "intended"),
+    [
+        ("T20", Verdict.PASS, 1, 1),
+        ("T24", Verdict.PASS, 1, 1),
+        ("T25", Verdict.PASS, 2, 2),
+        ("T26", Verdict.FAIL, 2, 1),
+    ],
+)
+async def test_signed_refund_restart_evidence(
+    tmp_path, clean_database, strict_trust_mode, test_id, verdict, executions, intended
+):
+    """Check actual receipts, debits, bindings and independent effects in C and D."""
+    import json
+
+    from app.main import app
+    from failure_lab.evidence import assert_no_secret_leak, build_evidence_bundle
+    from tests.test_trust_helpers import BOOTSTRAP_HEADERS
+
+    env = LabEnvironment(
+        run_dir=tmp_path, app=app, admin_api_key=BOOTSTRAP_HEADERS["X-API-Key"]
+    )
+    previous = strict_trust_mode.MCP_INTENT_POLICIES
+    scenario = get_scenario(test_id)
+    assert scenario.tier == "fast"
+    result = await scenario.run(env)
+    assert strict_trust_mode.MCP_INTENT_POLICIES is previous
+    assert result.matches_expectation, result.mismatches()
+    rows = {row.configuration: row for row in result.configurations}
+    assert len(rows) == len(result.configurations) == 4
+    for direct in (Configuration.DIRECT_NAIVE, Configuration.DIRECT_NATIVE):
+        assert rows[direct.value].verdict is Verdict.NOT_APPLICABLE
+    for arm in (Configuration.GATEWAY_NATIVE, Configuration.GATEWAY_NAIVE):
+        row = rows[arm.value]
+        extra = row.extra
+        assert row.verdict is verdict and extra["premise_established"]
+        assert extra["first_attempt_fault_applied"]
+        assert extra["effect_ledger_executions_before_restart"] == 1
+        assert extra["idempotency_key_changed"] and extra["permit_changed"]
+        assert extra["operation_id_changed"] == (test_id != "T20")
+        assert (
+            len(row.downstream_effects)
+            == row.counters.downstream_executions
+            == executions
+        )
+        assert len(row.crossings) == executions
+        assert row.crossings[0]["reached_tool"] and not row.crossings[0]["delivered"]
+        assert row.counters.gateway_debits == executions
+        assert row.counters.gateway_refunds == 0
+        assert row.counters.receipts == 2
+        assert extra["duplicate_executions"] == executions - intended
+        assert len({e["effect_id"] for e in row.downstream_effects}) == executions
+        assert len({e["payment_id"] for e in row.downstream_effects}) == 1
+        if test_id != "T20":
+            assert (
+                extra["captured_amount_minor_units"]
+                == 2 * extra["refund_amount_minor_units"]
+            )
+            assert extra["intended_executions"] == intended
+            assert extra["trusted_identity_lost"] == (test_id == "T26")
+            assert extra["native_scope"] == (
+                "request_key" if arm is Configuration.GATEWAY_NATIVE else None
+            )
+            assert (
+                extra["operation_id"]
+                != row.attempts[0]["identity"]["business_operation_id"]
+            )
+        left, right = extra["intent_grants"]
+        assert left["grant_sha256"] != right["grant_sha256"]
+        assert (left["intent_hash"] == right["intent_hash"]) == (executions == 1)
+        assert (left["business_operation_id"] == right["business_operation_id"]) == (
+            executions == 1
+        )
+
+        first, second = row.attempts
+        assert first["receipt_outcome"] == "delivery_uncertain"
+        assert first["receipt_id"] != second["receipt_id"]
+        receipts = {r["receipt_id"]: r for r in row.receipts}
+        if executions == 1:
+            assert second["reason"] == "intent_already_used"
+            assert second["receipt_outcome"] == "denied"
+            assert receipts[second["receipt_id"]]["dispatch_attempt_id"] is None
+            assert extra["fault_layer_requests_after_restart"] == 0
+        else:
+            assert second["receipt_outcome"] == "success"
+            assert {e["operation_id"] for e in row.downstream_effects} == {
+                extra["operation_id"],
+                extra["restart_operation_id"],
+            }
+            assert len({e["amount"] for e in row.downstream_effects}) == 1
+        for index in range(executions):
+            grant = extra["intent_grants"][index]
+            binding = extra["restart_intent_binding" if index else "intent_binding"]
+            receipt = receipts[row.attempts[index]["receipt_id"]]
+            assert binding["consumed"]
+            assert binding["attempt_id"] == receipt["dispatch_attempt_id"]
+            assert (
+                binding["attempt_permit_id"]
+                == grant["permit_id"]
+                == receipt["permit_id"]
+            )
+            assert binding["grant_sha256"] == grant["grant_sha256"]
+            assert binding["intent_hash"] == grant["intent_hash"]
+        assert {r["ledger_entry_id"] for r in row.receipts if r["ledger_entry_id"]} == {
+            debit["entry_id"] for debit in row.gateway["debits"]
+        }
+
+    # The real header, both signatures and encoded private keys of each pilot
+    # are registered. Neither the unredacted result nor its bundle may leak one.
+    assert len(env.scenario_secrets) >= 2 * (6 + 2 * 3)
+    document = json.dumps(result.as_dict())
+    assert not any(value in document for value in env.scenario_secrets)
+    bundle = tmp_path / "evidence"
+    build_evidence_bundle(
+        bundle, [result], scenarios=[scenario], secret_values=env.scenario_secrets
+    )
+    assert assert_no_secret_leak(bundle, env.scenario_secrets) > 0
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("fault", "reason"),
+    [
+        ("missed", "lost reply"),
+        ("balance", "insufficient captured balance"),
+        ("invalid_grant", "intent_required"),
+        ("other_denial", "unrelated denial"),
+        ("binding", "consumed binding"),
+        ("swapped_debits", "does not belong to its dispatch"),
+    ],
+)
+async def test_signed_refund_invalid_experiments_cannot_pass(
+    tmp_path, clean_database, strict_trust_mode, monkeypatch, fault, reason
+):
+    from dataclasses import replace
+
+    from app.main import app
+    from failure_lab.faults import FaultInjector
+    from failure_lab.gateway import GatewayUnderTest
+    from failure_lab.intent import IntentPilot
+    from failure_lab.refund_tool import SimulatedRefundService
+    from tests.test_trust_helpers import BOOTSTRAP_HEADERS
+
+    env = LabEnvironment(
+        run_dir=tmp_path, app=app, admin_api_key=BOOTSTRAP_HEADERS["X-API-Key"]
+    )
+    previous = strict_trust_mode.MCP_INTENT_POLICIES
+    scenario = get_scenario("T26" if fault == "swapped_debits" else "T24")
+    if fault == "missed":
+        monkeypatch.setattr(FaultInjector, "arm", lambda self, plan: plan)
+    elif fault == "balance":
+        original = SimulatedRefundService.shape_like_provider
+
+        def depleted(self, *, native_scope, captured_amounts):
+            original(
+                self,
+                native_scope=native_scope,
+                captured_amounts={
+                    key: amount // 2 for key, amount in captured_amounts.items()
+                },
+            )
+
+        monkeypatch.setattr(SimulatedRefundService, "shape_like_provider", depleted)
+    elif fault == "invalid_grant":
+        sign = IntentPilot.sign
+
+        def invalid(self, **args):
+            return replace(sign(self, **args), header="")
+
+        monkeypatch.setattr(IntentPilot, "sign", invalid)
+    elif fault == "swapped_debits":
+        exercise = scenario.exercise_restart
+
+        async def swapped(target, log):
+            attempts, measurements, extra = await exercise(target, log)
+            left, right = measurements.receipts
+            left["ledger_entry_id"], right["ledger_entry_id"] = (
+                right["ledger_entry_id"],
+                left["ledger_entry_id"],
+            )
+            return attempts, measurements, extra
+
+        monkeypatch.setattr(scenario, "exercise_restart", swapped)
+    elif fault == "other_denial":
+        exercise = scenario.exercise_restart
+
+        async def unrelated(target, log):
+            attempts, measurements, extra = await exercise(target, log)
+            attempts[1] = replace(attempts[1], reason="permit_expired")
+            return attempts, measurements, extra
+
+        monkeypatch.setattr(scenario, "exercise_restart", unrelated)
+    else:
+        read = GatewayUnderTest.intent_binding
+
+        async def unconsumed(self, digest):
+            binding = await read(self, digest)
+            return {**binding, "consumed": False}
+
+        monkeypatch.setattr(GatewayUnderTest, "intent_binding", unconsumed)
+
+    result = await scenario.run(env, configurations=[Configuration.GATEWAY_NATIVE])
+    assert strict_trust_mode.MCP_INTENT_POLICIES is previous
+    row = result.configurations[0]
+    assert row.verdict is Verdict.ERROR
+    # Task groups may wrap setup errors. The nested cause remains in the trace.
+    assert reason in row.observation or reason in (row.error or "")

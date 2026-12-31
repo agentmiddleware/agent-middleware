@@ -1,0 +1,11 @@
+{
+  "schema_version": "1.0",
+  "receipt_id": "rcpt-f9b522e6eaa44f76",
+  "issuer": "http://sandbox",
+  "alg": "Ed25519",
+  "kid": "sandbox-payout-ed25519",
+  "canonicalization": "awi-canonical-json/1",
+  "signing_input": "{\"alg\":\"Ed25519\",\"audit_event_id\":\"audit-76387de9fbf541cc\",\"created_at\":\"2026-12-14T06:22:37.285408+00:00\",\"credits_authorized\":\"1\",\"credits_charged\":\"1\",\"enforcement_mode\":\"enforce\",\"idempotency_record_id\":\"idm-cf3e3a3df9734114\",\"key_id\":\"key_b25e3d73695f\",\"kid\":\"sandbox-payout-ed25519\",\"ledger_entry_id\":\"b912c06a-239c-482f-9fdd-25c01aafd4df\",\"outcome\":\"success\",\"payload_hash\":\"c52765a0b3fc889df5c1be512355c124c82c8cda3f9c1264552ce068c156f20f\",\"permit_digest\":\"fc525bf7a0e3b772244efb28da2dae0bcd45f08c4b2fd823524332688a27d962\",\"permit_id\":\"permit-c702f1202fa442b7\",\"receipt_id\":\"rcpt-f9b522e6eaa44f76\",\"request_hash\":\"07268c50e264fb95ed3631bcd6f9de7cc0b300964f99e8e620890a24c96e1efe\",\"response_hash\":\"cdcbfb594c43679b2684bf1ccaf2c87e293f547029f5a904f767952f98ddea96\",\"tool\":\"sandbox.payout.send\",\"wallet_id\":\"agt-8e42f3e8edcb\"}",
+  "signature": "UPEqMoLlDRHosHLUdf1xz7oy8Rtqu0z9+vL+UyoF6yxw/+V1+0xph7a9mUrgS0I12jYHHToWzPAbjU/VLcQ5CA==",
+  "keys_url": "/.well-known/trust-keys.json"
+}

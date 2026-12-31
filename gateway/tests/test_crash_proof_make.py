@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
 
@@ -9,6 +10,9 @@ import pytest
 
 
 ROOT = Path(__file__).resolve().parents[1]
+MAKE = shutil.which("make")
+
+pytestmark = pytest.mark.skipif(MAKE is None, reason="make is not on PATH")
 
 
 @pytest.fixture
@@ -61,8 +65,9 @@ def test_proof_make_preserves_isolation_before_any_mutation(
     proof_environment, target, overrides, accepted, tmp_path
 ):
     proof_environment.update(overrides)
+    assert MAKE is not None
     result = subprocess.run(
-        ["/usr/bin/make", "-f", str(ROOT / "Makefile"), target],
+        [MAKE, "-f", str(ROOT / "Makefile"), target],
         cwd=tmp_path,
         env=proof_environment,
         capture_output=True,

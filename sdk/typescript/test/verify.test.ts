@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createHash, generateKeyPairSync, sign } from "node:crypto";
+import crypto, { createHash, generateKeyPairSync, sign } from "node:crypto";
+import { syncBuiltinESMExports } from "node:module";
 import {
   CANONICALIZATION,
   P256_ALGORITHM,
@@ -545,13 +546,23 @@ test("float-bearing payload signed Python-style verifies", () => {
   assert.equal(result.status, "verified");
 });
 
-test(
-  "unexpected crypto backend failure raises instead of reporting invalid",
-  { skip: "needs an injectable verifier to simulate a crypto backend failure" },
-  () => {
-    assert.fail("needs an injectable verifier to simulate backend failure");
-  },
-);
+test("unexpected crypto verification errors propagate for Ed25519 and P-256", (t) => {
+  const ed = seal(payload());
+  const ec = sealP256();
+  const failure = new Error("crypto backend unavailable");
+  t.mock.method(crypto, "verify", () => { throw failure; });
+  try {
+    // Update the named ESM import used by the verifier for this synchronous test.
+    syncBuiltinESMExports();
+    assert.throws(() => verifyBundle(ed, keys()), (error) => error === failure);
+    assert.throws(() => verifyBundle(ec, p256Keys()), (error) => error === failure);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+  assert.equal(statusOf(ed), "verified");
+  assert.equal(statusOf(ec, p256Keys()), "unsupported");
+});
 
 test("signed null algorithm is unsupported, matching the Python verifier", () => {
   const bundle = seal({ ...payload(), alg: null });

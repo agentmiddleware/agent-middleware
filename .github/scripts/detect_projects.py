@@ -13,14 +13,38 @@ Only the AMW layout roots are searched, so stray fixtures elsewhere are ignored.
 The governing license of a dir is the nearest LICENSE* file walking up to the repo root;
 gateway/ (FSL-1.1-ALv2) is therefore excluded from the Apache-only license gate.
 """
+
 import json
 import os
 from pathlib import Path
 
 ROOT = Path(os.environ.get("GITHUB_WORKSPACE", ".")).resolve()
-SEARCH_ROOTS = ["spec", "verifier", "sdk/python", "sdk/typescript", "integrations", "examples", "gateway"]
-SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "dist", "build", "__pycache__", ".tox", ".mypy_cache", ".pytest_cache", "fixtures", "testdata"}
-MAX_DEPTH = 3  # e.g. integrations/<name>/pyproject.toml, examples/<name>/ts/package.json
+SEARCH_ROOTS = [
+    "spec",
+    "verifier",
+    "sdk/python",
+    "sdk/typescript",
+    "integrations",
+    "examples",
+    "gateway",
+]
+SKIP_DIRS = {
+    ".git",
+    "node_modules",
+    ".venv",
+    "venv",
+    "dist",
+    "build",
+    "__pycache__",
+    ".tox",
+    ".mypy_cache",
+    ".pytest_cache",
+    "fixtures",
+    "testdata",
+}
+MAX_DEPTH = (
+    3  # e.g. integrations/<name>/pyproject.toml, examples/<name>/ts/package.json
+)
 
 
 def walk(base: Path):
@@ -33,7 +57,11 @@ def walk(base: Path):
         if depth >= MAX_DEPTH:
             continue
         for child in sorted(d.iterdir()):
-            if child.is_dir() and child.name not in SKIP_DIRS and not child.name.startswith("."):
+            if (
+                child.is_dir()
+                and child.name not in SKIP_DIRS
+                and not child.name.startswith(".")
+            ):
                 stack.append((child, depth + 1))
 
 
@@ -66,14 +94,16 @@ for r in SEARCH_ROOTS:
         if (d / "package.json").is_file():
             ts.append(d)
 
+
 # Fold npm/pnpm/yarn workspace members into the workspace root.
 def is_workspace_root(d: Path) -> bool:
     if (d / "pnpm-workspace.yaml").is_file():
         return True
     try:
         return "workspaces" in json.loads((d / "package.json").read_text())
-    except Exception:
+    except (OSError, ValueError, TypeError, RecursionError):
         return False
+
 
 roots = [d for d in ts if is_workspace_root(d)]
 ts = [d for d in ts if not any(r != d and r in d.parents for r in roots)]
@@ -84,7 +114,10 @@ py_a = [p for p in py_s if governing_license(ROOT / p) == "Apache-2.0"]
 ts_a = [p for p in ts_s if governing_license(ROOT / p) == "Apache-2.0"]
 
 codeql = ["actions"]
-if py_s or any(ROOT.joinpath(r).is_dir() and any(ROOT.joinpath(r).rglob("*.py")) for r in SEARCH_ROOTS):
+if py_s or any(
+    ROOT.joinpath(r).is_dir() and any(ROOT.joinpath(r).rglob("*.py"))
+    for r in SEARCH_ROOTS
+):
     codeql.append("python")
 if ts_s:
     codeql.append("javascript-typescript")
@@ -101,7 +134,7 @@ out = {
     "codeql_languages": json.dumps(codeql),
 }
 dest = os.environ.get("GITHUB_OUTPUT")
-with (open(dest, "a") if dest else open(os.devnull, "w")) as fh:
+with open(dest, "a") if dest else open(os.devnull, "w") as fh:
     for k, v in out.items():
         fh.write(f"{k}={v}\n")
 for k, v in out.items():

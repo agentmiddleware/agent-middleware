@@ -24,6 +24,21 @@ export function checkIssuance(makePage, { trigger, retry = trigger, status, resu
     assert.equal(page.requests.length, 2);
   });
 
+  test("503 offers a keyless sample and respects the delay without auto-issuing", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const page = makePage(() => ({
+      status: 503,
+      headers: { get() { return "60"; } },
+    }));
+    await page.click(trigger);
+    assert.match(page.elements.get(status).textContent, /published sample offline.*1 minute/);
+    assert.equal(page.elements.get(result).hidden, true);
+    assert.equal(page.elements.get(retry).disabled, true);
+    t.mock.timers.tick(60000);
+    assert.equal(page.elements.get(retry).disabled, false);
+    assert.equal(page.requests.length, 1);
+  });
+
   test("an unresponsive demo API times out and allows a manual retry", async (t) => {
     t.mock.timers.enable({ apis: ["setTimeout"] });
     const page = makePage(({ signal }) => new Promise((resolve, reject) => {

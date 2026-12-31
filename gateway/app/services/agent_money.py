@@ -311,11 +311,13 @@ class AgentMoney:
         charge_entry_id: str,
         description: str = "",
         caller: CallerIdentity,
+        dispatch_record_id: str | None = None,
     ) -> LedgerEntry:
         return await self._billing_engine.refund_charge(
             wallet_id=wallet_id,
             charge_entry_id=charge_entry_id,
             description=description,
+            dispatch_record_id=dispatch_record_id,
             caller=caller,
         )
 

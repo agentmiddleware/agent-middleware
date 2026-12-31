@@ -65,7 +65,7 @@ python3 .github/scripts/github_branch_cleanup.py --stale-days 90
 
 `--apply` deletes branches selected by the script. It is a separate action
 after review of the dry-run list. By default, the script targets this
-repository, not the archived `agent-middleware-api` repository. With `--repo`,
+repository. Keep `agent-middleware-api` outside the cleanup scope. With `--repo`,
 an unprotected merged `master` branch can be selected unless it is the base
 branch or matches a keep prefix. The script does not change workflow triggers.
 

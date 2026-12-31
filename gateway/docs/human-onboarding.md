@@ -148,8 +148,14 @@ export API_URL=http://127.0.0.1:8000   # or your deployed URL
 bash scripts/human_preflight.sh
 ```
 
-Optional: install `jq` for formatted output. `simulation_modes` appears only
-when proof surfaces are mounted.
+Use Bash, curl and Python 3. On production-like deployments the script requires
+healthy dependencies, HTTP 200 from `/health/ready` and ready database,
+state store and signing key checks. A local degraded dependency report remains
+a warning. For a hosted release set `AMW_EXPECTED_COMMIT` to the full
+40-character Git SHA. This requires production-like posture and matching
+stamped builds from both health and dependency reports. Before pausing
+writers, also run the
+[recovery checks](backup-restore-runbook.md#railway-recovery-checks).
 
 The script sends only unauthenticated `GET`s. It checks liveness, the public
 dependency report, and discovery URLs. It reads `production_like` from

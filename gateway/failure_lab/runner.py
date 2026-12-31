@@ -78,8 +78,8 @@ from failure_lab.claims import (
 )
 from failure_lab.configurations import (
     ALL_CONFIGURATIONS,
-    CONFIGURATION_LABELS,
     Configuration,
+    READBACK_KEY,
 )
 from failure_lab.evidence import (
     BundleResult,
@@ -315,7 +315,7 @@ def error_result(
     configurations = [
         ConfigurationResult(
             configuration=configuration.value,
-            label=CONFIGURATION_LABELS[configuration],
+            label=scenario.label_for(configuration),
             verdict=(
                 Verdict.NOT_RUN
                 if configuration in scenario.configurations
@@ -590,6 +590,7 @@ def _reproduction_command(
     tier: str | None,
     seed: int,
     source: TrafficSource,
+    readback: bool = False,
 ) -> str:
     parts = ["python -m failure_lab run"]
     if tier:
@@ -598,6 +599,8 @@ def _reproduction_command(
         parts.append(f"--test {test_id}")
     parts.append(f"--seed {seed}")
     parts.append(f"--source {source.value}")
+    if readback:
+        parts.append("--readback")
     return " ".join(parts)
 
 
@@ -641,6 +644,7 @@ async def run_lab(
     scenario_options: Mapping[str, Any] | None = None,
     reproduction_command: str | None = None,
     telemetry: bool = True,
+    readback: bool = False,
 ) -> LabRun:
     """Run the selected scenarios once and write everything they produced.
 
@@ -667,7 +671,11 @@ async def run_lab(
     )
     selected_ids = [scenario.test_id for scenario in scenarios]
     command = reproduction_command or _reproduction_command(
-        test_ids=selected_ids, tier=tier, seed=seed, source=source
+        test_ids=selected_ids,
+        tier=tier,
+        seed=seed,
+        source=source,
+        readback=readback,
     )
 
     created_directory = run_dir is None
@@ -692,6 +700,7 @@ async def run_lab(
             telemetry_enabled=telemetry,
             created_directory=created_directory,
             keep=keep,
+            readback=readback,
         )
     finally:
         if created_directory and not keep:
@@ -740,6 +749,7 @@ async def _execute(
     telemetry_enabled: bool,
     created_directory: bool,
     keep: bool,
+    readback: bool = False,
 ) -> LabRun:
     # Order matters: the sandbox posture has to be in os.environ before
     # anything under app/ is imported, because the application caches its
@@ -795,7 +805,7 @@ async def _execute(
     await init_db()
     try:
         environment = LabEnvironment(
-            run_dir=sandbox, app=app, admin_api_key=admin_api_key
+            run_dir=sandbox, app=app, admin_api_key=admin_api_key, readback=readback
         )
         for scenario in scenarios:
             scenario_started = _now()
@@ -822,6 +832,17 @@ async def _execute(
             comparison = build_comparison(result)
             comparisons.append(comparison)
             _record_scenario_events(events, result, comparison, scenario_started)
+
+        # Only observe later progress after all original measurements are frozen.
+        for result in results:
+            if result.test_id == "T01":
+                from failure_lab.scenarios.t01_concurrent_identical_retry import (
+                    receipt_timing_note,
+                )
+
+                for entry in result.configurations:
+                    if entry.gateway is not None:
+                        notes.append(await receipt_timing_note(entry))
     finally:
         await close_db()
 
@@ -856,6 +877,7 @@ async def _execute(
             admin_api_key,
             environment.downstream_bearer_token,
             environment.control_token,
+            *environment.scenario_secrets,
         ],
         scenarios=scenarios,
         event_log=log,
@@ -938,6 +960,7 @@ async def _execute(
             admin_api_key,
             environment.downstream_bearer_token,
             environment.control_token,
+            *environment.scenario_secrets,
             *environment_secret_values(),
         ],
     )
@@ -1089,11 +1112,11 @@ def summary_lines(run: LabRun) -> list[str]:
     else:
         lines.append(f"{'TEST':<6}{'VERDICT':<16}{'CONCLUSION':<34}TITLE")
         for row in rows:
-            flag = (
-                ""
-                if row["matches_expectation"]
-                else "  <- differs from documented expectation"
-            )
+            flag = ""
+            if not row["matches_expectation"]:
+                flag = "  <- differs from documented expectation"
+            elif row["verdict"] == "FAIL":
+                flag = " (expected failure)"
             lines.append(
                 f"{row['test_id']:<6}{row['verdict']:<16}{row['conclusion_kind']:<34}"
                 f"{row['title']}{flag}"
@@ -1118,6 +1141,7 @@ def summary_lines(run: LabRun) -> list[str]:
         lines.append(f"  {error['test_id']} raised: {error['error']}")
     if run.errors or any(row["mismatches"] for row in rows):
         lines.append("")
+    lines.extend(_readback_lines(run))
     if run.bundle is not None:
         lines.append(f"evidence bundle:  {run.bundle.directory}")
         lines.append(f"manifest sha256:  {run.bundle.manifest_sha256}")
@@ -1141,6 +1165,40 @@ def summary_lines(run: LabRun) -> list[str]:
         "unannounced improvement fails this run for the same reason a "
         "regression does. No risk score is computed anywhere."
     )
+    return lines
+
+
+def _readback_lines(run: LabRun) -> list[str]:
+    """Verdict counts and any error from ``--readback``, totalled over the run."""
+    reports = [
+        configuration.extra[READBACK_KEY]
+        for result in run.results
+        for configuration in result.configurations
+        if READBACK_KEY in configuration.extra
+    ]
+    if not reports:
+        return []
+    # Imported only when there is a report: the module needs the SDK.
+    try:
+        from failure_lab.readback import GRADING_NOTE, summarize
+    except ImportError as exc:
+        return [f"read back did not run: {type(exc).__name__}: {exc}", ""]
+    total = summarize(reports)
+    counts = "  ".join(f"{name} {n}" for name, n in total["verdicts"].items())
+    grading = total["grading"]
+    lines = [
+        f"read back ({len(reports)} gateway configurations): {counts}",
+        f"  calls with no receipt (counted as unverified): {total['calls_without_receipt']}",
+        f"  graded against the effect ledger: {grading['correct']} correct, "
+        f"{grading['wrong']} wrong, {grading['unverified']} unverified",
+        f"  {GRADING_NOTE}",
+    ]
+    if total["errors"]:
+        lines.append(f"  read back errors ({len(total['errors'])}):")
+        lines.extend(f"    {error}" for error in total["errors"])
+    else:
+        lines.append("  read back errors: none")
+    lines.append("")
     return lines
 
 

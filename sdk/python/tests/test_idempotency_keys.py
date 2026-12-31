@@ -1,14 +1,116 @@
-"""Idempotency keys on the legacy (deprecated) SDK paths.
+"""Caller intent on governed invokes and idempotency keys on legacy SDK paths.
 
 ``B2AEdgeClient.call_mcp_tool`` bypasses the governed loop, but it must
 still send an ``Idempotency-Key`` so a retry that reuses the key is not a
 silent second invocation.
 """
 
+import asyncio
+import json
+
 import httpx
 import pytest
 
+from b2a_sdk import (
+    AgentMiddlewareClient,
+    IdempotencyConflictError,
+    SyncAgentMiddlewareClient,
+    request_key,
+)
 from b2a_sdk.edge_client import B2AEdgeClient
+
+
+@pytest.fixture(params=["async", "sync"])
+def invoke_governed(request):
+    """Run the same request through each public client using a local transport."""
+
+    def invoke(handler, **options):
+        transport = httpx.MockTransport(handler)
+        kwargs = {
+            "wallet_id": "wallet-1",
+            "permit_id": "permit-1",
+            "idempotency_key": "request-1",
+            **options,
+        }
+        if request.param == "sync":
+            with SyncAgentMiddlewareClient(api_key="test-key", transport=transport) as client:
+                return client.invoke_tool("partner.refund", {"amount": 10}, **kwargs)
+
+        async def run():
+            async with AgentMiddlewareClient(api_key="test-key", transport=transport) as client:
+                return await client.invoke_tool("partner.refund", {"amount": 10}, **kwargs)
+
+        return asyncio.run(run())
+
+    return invoke
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"intent_id": None},
+        {"intent": "grant-only"},
+        {"intent_id": " 返金 "},
+        {"intent_id": "é" * 128, "intent": "separate-grant"},
+        {"intent_id": "caller-op", "idempotency_key": "auto", "business_id": "order"},
+    ],
+)
+def test_caller_intent_is_independent_of_signed_grant(invoke_governed, options):
+    expected_key = "request-1"
+    if options.get("idempotency_key") == "auto":
+        expected_key = request_key("partner.refund", {"amount": 10}, business_id="order")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/mcp/messages"
+        assert request.headers["Idempotency-Key"] == expected_key
+        assert request.headers.get("X-AMW-Intent") == options.get("intent")
+        context = {
+            "wallet_id": "wallet-1",
+            "permit_id": "permit-1",
+            "idempotency_key": expected_key,
+        }
+        if options.get("intent_id") is not None:
+            context["intent_id"] = options["intent_id"]
+        assert json.loads(request.content) == {
+            "jsonrpc": "2.0",
+            "id": expected_key,
+            "method": "tools/call",
+            "params": {
+                "name": "partner.refund",
+                "arguments": {"amount": 10},
+                "mcpContext": context,
+            },
+        }
+        return httpx.Response(409, json={"detail": "idempotency_key_reused"})
+
+    with pytest.raises(IdempotencyConflictError, match="idempotency_key_reused"):
+        invoke_governed(handler, **options)
+
+
+@pytest.mark.parametrize(
+    "bad_id",
+    [
+        False,
+        1,
+        {},
+        "",
+        " \u2003 ",
+        "x" * 129,
+        "\tstart",
+        "end\n",
+        "a\x00b",
+        "a\x1fb",
+        "a\x7fb",
+        "\ud800",
+    ],
+)
+def test_invalid_caller_intent_fails_before_http(invoke_governed, bad_id):
+    def unexpected_request(request: httpx.Request) -> httpx.Response:
+        pytest.fail("invalid intent_id reached the transport")
+
+    with pytest.raises(ValueError, match="intent_id"):
+        invoke_governed(unexpected_request, intent_id=bad_id)
 
 
 def _edge_client(handler):
@@ -41,21 +143,20 @@ async def test_call_mcp_tool_sends_minted_key_when_omitted():
     key = seen[0].headers["idempotency-key"]
     assert key.strip() != ""
     assert len(key) <= 128
-    import json as jsonlib
-
-    assert jsonlib.loads(seen[0].content)["id"] == key
+    assert json.loads(seen[0].content)["id"] == key
 
 
 @pytest.mark.asyncio
-async def test_call_mcp_tool_forwards_caller_key():
+@pytest.mark.parametrize("key", ["legacy-key-1", "café-返金"])
+async def test_call_mcp_tool_forwards_caller_key(key):
     """A caller key is forwarded verbatim for header and rpc id."""
     edge, seen = _edge_client(_ok)
     try:
-        await edge.call_mcp_tool("echo", {"message": "hi"}, idempotency_key="legacy-key-1")
+        await edge.call_mcp_tool("echo", {"message": "hi"}, idempotency_key=key)
     finally:
         await edge.close()
 
-    assert seen[0].headers["idempotency-key"] == "legacy-key-1"
+    assert seen[0].headers["idempotency-key"] == key
 
 
 @pytest.mark.asyncio
@@ -88,9 +189,9 @@ async def test_call_mcp_tool_distinct_calls_get_distinct_keys():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bad_key", ["", "   ", "k" * 129])
+@pytest.mark.parametrize("bad_key", ["", "   ", "k" * 129, " job-1", "job-1 "])
 async def test_call_mcp_tool_rejects_bad_key_before_sending(bad_key):
-    """A blank or overlong key fails closed locally: nothing is sent."""
+    """Reject blank, padded or overlong keys before sending a request."""
     edge, seen = _edge_client(_ok)
     try:
         with pytest.raises(ValueError, match="idempotency_key"):
@@ -125,7 +226,7 @@ class _FakeInvokeClient:
         return None
 
     async def post(self, url, *, headers=None, json=None, timeout=None, follow_redirects=False):
-        self.posts.append({"url": url, "headers": dict(headers or {}), "json": json})
+        self.posts.append({"url": url, "headers": httpx.Headers(headers), "json": json})
         return _FakeInvokeResponse()
 
 
@@ -181,9 +282,9 @@ async def test_invoke_service_reuses_caller_key(fake_invoke_client):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bad_key", ["", "   ", "k" * 129])
+@pytest.mark.parametrize("bad_key", ["", "   ", "k" * 129, " job-1", "job-1 "])
 async def test_invoke_service_rejects_bad_key_before_sending(fake_invoke_client, bad_key):
-    """A blank or overlong key fails closed locally: nothing is sent."""
+    """Reject blank, padded or overlong keys before sending a request."""
     from b2a_sdk.mcp import invoke_service
 
     with pytest.raises(ValueError, match="idempotency_key"):

@@ -215,30 +215,151 @@ identity constraints still apply**: wallet and key must still match. Tool scope
 is intentionally not re-checked either, so that a signed *denial* for an
 out-of-scope tool itself remains replayable.
 
-### Cross-key duplicate detection (remote tools only)
+### Cross-key duplicate detection (remote and local tools)
 
 For upstream (`upstream_mcp`) tools, an optional duplicate guard detects when a
-**new** idempotency key carries the same request body as a prior effectful call
-on the same permit and tool. Same-key retries are never blocked — they replay
-the stored receipt as always. The guard checks `(permit_id, tool,
-SHA-256(arguments), created_at ≥ window)` and ignores only pre-dispatch failures
-that never reached the upstream (attempts with `dispatched_at IS NULL` and state
-`returned_error`). Any older succeeded, delivery-uncertain, or sent attempt
-blocks the new key.
+**new** idempotency key carries the same request hash as a prior call on the
+same permit and tool. Same-key replay is unchanged. The check runs inside the
+permit reservation transaction before the new call can spend or dispatch.
+Preflight uses the same filter and is advisory.
 
-The guard runs in **watch-only mode** by default (`MCP_UPSTREAM_DUPLICATE_GUARD=log`):
-duplicate new-key retries are **allowed** and dispatched, but logged as
-warnings. Operators can enable enforcement (`MCP_UPSTREAM_DUPLICATE_GUARD=enforce`)
-to deny duplicates with `duplicate_request_new_key`, or disable detection
-entirely (`MCP_UPSTREAM_DUPLICATE_GUARD=off`). Invalid mode values (e.g.,
-"enforced") are rejected at startup. Individual permits can opt out with
-`allow_identical_repeats=true` regardless of the global setting. Per-permit
-windows can be configured via `repeat_window_seconds` to override the global
-`MCP_UPSTREAM_DUPLICATE_WINDOW_SECONDS` (default 24 hours).
+For local tools the same guard runs inside
+`PermitService.authorize_and_reserve`, with the same modes, opt-out, window,
+and denial. Local calls write no dispatch attempts, so the prior-execution
+lookup reads the two records a governed local call does write.
 
-Observability: `/health/duplicate-guard` reports the current mode, configured
-window, and counters for log-mode detections (`log_mode_blocks`) and enforce-mode
-denials (`enforce_mode_blocks`). Those two counters are process-local and reset
+The first is the call's idempotency record. The gateway links the ledger
+debit to that record immediately before it runs the tool, and writes the
+receipt only after the tool returns. A prior local call's record on the same
+wallet with the same request hash (the hash covers the tool, the arguments,
+the wallet and the permit) that carries a debit and has no receipt therefore
+matches. That covers a call that is still running, a call that was
+interrupted after the tool ran and is held for operator review, and a failed
+call whose refund failed and whose receipt is not signed yet. A record with
+no debit never matches, because its tool has not run. For a record the
+window starts when the call started.
+
+The second is the receipt, for the same permit, tool and request hash. A
+receipt matches when it carries a ledger entry and its outcome shows the
+tool ran or may have run: `success`, `delivery_uncertain`,
+`response_rejected`, and `failed_refunded` or `failed_unrefunded` unless the
+gateway stopped the call before it sent anything. A local tool that ran and
+raised is recorded under one of those two failed outcomes and matches. A
+receipt with no ledger entry never matches, because a call that was never
+charged was never sent; an upstream prepare failure, for example, finalizes
+a `failed_refunded` receipt with no ledger entry. A ledger entry alone does
+not prove dispatch, so a failed receipt also does not match when its
+upstream attempt returned its error before dispatch, whether or not the
+refund went through. The gateway writes those receipts only while an
+upstream serves the tool id, and the lookup reads them if a local tool later
+serves the same id. A `denied` or `insufficient_funds` receipt never
+matches. For a receipt the window starts when the receipt is created.
+
+The effective mode, resolved as in the table and override rules below,
+decides what a match does. `enforce` refuses the repeat on any match, and
+`log` logs the same matches and allows the call. `protect_pending` matches
+less. It matches a record only while that record has no stored outcome,
+which means the call is still running or is held for review. It matches a
+receipt only when the outcome is `delivery_uncertain` or
+`response_rejected`, and a local call records neither. Under
+`protect_pending` a fresh-key repeat of a local call that finished, with a
+receipt or a stored error, is therefore not refused, whether that call
+succeeded or failed.
+
+Five limits remain:
+
+- Two identical local calls both run when the second reserves its permit
+  before the first call's debit is linked to its record. Identical calls
+  sent at the same moment under two keys normally both run.
+- A call whose debit was linked but whose tool never started cannot be told
+  apart from one that ran, so under `enforce` and `protect_pending` it blocks
+  an identical request under a new key until the window ends, unless the
+  permit allows identical repeats.
+- A local call that is still running when its window ends stops blocking at
+  that point, as an upstream attempt does. In the modes that match its
+  receipt it blocks again from the time that receipt is written.
+- The record lookup reads local calls only. An upstream call that has no
+  receipt yet is not seen if a local tool takes over the same tool id before
+  that receipt is written.
+- The receipt lookup also reads receipts that the AWI HTTP routes write for
+  the same permit, tool id and arguments. Those routes exist only when proof
+  surfaces are enabled. A refunded AWI HTTP failure names its charge and has
+  no dispatch attempt, so under `enforce` and `log` it matches although
+  nothing was sent. `protect_pending` does not match it.
+
+Preflight and the diagnostics snapshot evaluate the guard for remote tools
+only. For a local tool they report its effective mode as `off` and do not
+look for a prior execution, so preflight can answer `would_dispatch` for a
+call that the guard then refuses.
+
+The tool manifest has the same limit. For a governed local tool,
+`annotations.replay` in `/mcp/tools.json` reports `duplicateGuard` as `off`,
+`newKey` as `new_request`, a null `defaultWindowSeconds` and
+`permitMayOverrideWindow` as false. The gateway still applies the effective
+mode to that tool and reads the permit's `repeat_window_seconds`, so under
+the default mode it refuses an identical request under a new key for every
+local tool that is not marked `read_only`.
+
+The original key of a held call answers `idempotency_in_progress` and does
+not run the tool again; see [failure semantics](failure-semantics.md).
+
+| `MCP_UPSTREAM_DUPLICATE_GUARD` | Behavior within the repeat window |
+| --- | --- |
+| `auto` (default) | Log duplicates for tools the operator marks `read_only`. Enforce all other tools, including unknown or unannotated tools. |
+| `log` | Log the matches that full enforcement would refuse and allow the call. |
+| `protect_pending` | Refuse a match in `prepared`, `dispatch_claimed`, legacy `dispatched`, `delivery_uncertain` or `response_rejected`. A completed success or a returned error alone permits a new call. |
+| `enforce` | Also refuse matches after success and after errors returned following dispatch. |
+| `off` | Disable the cross-key check. |
+
+The operator registry determines whether a tool is read-only. An upstream
+`readOnlyHint` cannot change this decision. `MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES`
+maps public tool IDs to `log` or `enforce` in a JSON object. A matching
+override takes precedence over any global setting, including `off` and
+`protect_pending`. Without an override, a tool that declares it does not honor
+idempotency keys escalates global `off` and `log` to `enforce`. Invalid overrides
+fail at startup.
+
+Both enforcement modes write an audit event and a denial receipt and return a zero-charge denial with reason
+`duplicate_request_new_key`. A later success cannot hide an older unresolved
+attempt. A pre-dispatch failure recorded as `returned_error` never blocks a
+new call. A signed permit with `allow_identical_repeats=true` bypasses this
+check. The window starts at attempt creation. A signed `repeat_window_seconds`
+overrides `MCP_UPSTREAM_DUPLICATE_WINDOW_SECONDS` (default 86400). Both accept
+1 through 31536000 seconds. Invalid global modes and windows fail at startup.
+
+Keep the original key and reconcile an uncertain effect with the provider.
+A changed payload, new permit or expired window can bypass this filter. For
+identity across permits use the [signed intent pilot](intent-pilot.md).
+Keep `enforce` if even confirmed successes must suppress fresh-key repeats.
+To roll back `protect_pending`, restore the previous value before starting
+any gateway revision that predates this mode.
+
+### Caller intent_id (opt-in cross-key binding)
+
+Callers may supply an optional `intent_id` in `mcpContext.intent_id` (or
+`params._meta["io.agentmiddleware/intent_id"]` on standard `/mcp`). The value
+uses the same hygiene as a request key: non-blank, at most 128 characters, no
+control characters, never trimmed. When present, the gateway binds
+`(wallet_id, permit_id, intent_id)` on the durable dispatch attempt so a
+second dispatch for that intent is caught even under a different request key.
+
+| Situation | Outcome |
+| --- | --- |
+| First call with an `intent_id` | Proceeds and records the binding. |
+| Same `intent_id` + same request hash under a new key, prior terminal | Returns the prior receipt. No second debit or dispatch. The new key stores that outcome for later replay. |
+| Same `intent_id` + same request hash, prior still in flight | `idempotency_in_progress`. No second dispatch. |
+| Same `intent_id` + different request hash | Zero-charge denial `intent_id_reused`. |
+| `intent_id` omitted | Today's behavior unchanged. |
+
+This applies to upstream MCP tools (durable dispatch attempts). A local tool
+that receives `intent_id` is refused with `intent_id_unsupported_for_backend`.
+This is distinct from the signed intent pilot (`intent_ref` / `intent_bindings`)
+and from the request-hash duplicate guard above. It does not fingerprint every
+identical tool and arguments pair by default.
+
+`/health/duplicate-guard` reports the configured global mode, the default
+window, and counters for log-mode detections (`log_mode_blocks`) and denials in
+either enforcement mode (`enforce_mode_blocks`). Those two counters are process-local and reset
 on restart. `enforce_mode_denials_durable` counts the denied receipts carrying
 `duplicate_request_new_key` across the service lifetime; it is `null` when no
 database is configured or the count fails or times out, with
@@ -277,7 +398,8 @@ authorization guarantee.
 | `permit_max_calls_exceeded` | B | Per-tool call cap hit / malformed cap |
 | `permit_aggregate_value_cap_exceeded` | B | Cumulative value cap hit |
 | `permit_constraint_unsupported_for_upstream` | B | Configured upstream call carries a usage constraint without an atomic remote enforcement lifecycle |
-| `duplicate_request_new_key` | B | Cross-key duplicate detection denied an identical new-key retry (remote tools, enforce mode only) |
+| `intent_id_reused` | B | Caller `intent_id` already bound on this wallet and permit to a different request hash (opt-in cross-key binding) |
+| `duplicate_request_new_key` | B | A matching call used a new key. The effective `enforce` mode refuses duplicates. The `protect_pending` mode refuses only active, delivery-uncertain or response-rejected attempts. See [cross-key duplicate detection](#cross-key-duplicate-detection-remote-and-local-tools). |
 | `permit_forbidden_field:{field}` | B | Banned argument key present |
 | `permit_signature_invalid` | B | Permit signature failed verification |
 | `human_approval_required` | C | Wallet policy demands approval |

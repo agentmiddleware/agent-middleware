@@ -297,11 +297,8 @@ function isDerEcdsaSignature(sig: Buffer): boolean {
 }
 
 function p256Ok(key: ReturnType<typeof createPublicKey>, sig: Buffer, msg: Buffer): boolean {
-  try {
-    return cryptoVerify("sha256", msg, key, sig);
-  } catch {
-    return false;
-  }
+  // Preserve backend exceptions just as edOk does for Ed25519.
+  return cryptoVerify("sha256", msg, key, sig);
 }
 
 function signatureValid(key: unknown, sig: Buffer, msg: Buffer): boolean {

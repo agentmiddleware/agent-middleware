@@ -703,6 +703,8 @@ async def test_concurrent_reservations_never_exceed_cap(client, clean_database):
     allowed = [r for r in results if r.allowed]
     denied = [r for r in results if not r.allowed]
     assert len(allowed) == 3  # floor(6 / 2)
+    # Each successful validation carries the result of its own guarded write.
+    assert sorted(r.permit.spent_credits for r in allowed) == [cost, 2 * cost, 3 * cost]
     assert all(r.reason == "permit_budget_exceeded" for r in denied)
 
     factory = get_session_factory()

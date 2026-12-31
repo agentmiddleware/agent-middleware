@@ -187,9 +187,22 @@ test("full configured build adds only validated US PostHog metadata to every pag
         assert.equal(markup.match(/name="amw-posthog-key"/g)?.length, 1);
         assert.equal(markup.match(/name="amw-posthog-host"/g)?.length, 1);
         assert.ok(markup.includes(`content="${key}"`));
-        assert.ok(markup.includes(`content="${host}"`));
+                assert.ok(markup.includes(`content="${host}"`));
         assert.doesNotMatch(markup, /@@POSTHOG_CONFIG@@|va-init\.js|\/_vercel\/insights/);
-        assert.doesNotMatch(markup, /<script[^>]+src="https?:/);
+                // The homepage alone carries the approved Botpress webchat embed; every
+                        // other page must stay free of external scripts, and the homepage may
+                                // load exactly those two Botpress scripts and no others.
+                                        const externalScripts = [...markup.matchAll(/<script[^>]+src="(https?:[^"]+)"/g)].map(
+                                                  (match) => match[1],
+                                                          );
+                                                                  if (path === join(output, "index.html")) {
+                                                                            assert.deepEqual(externalScripts, [
+                                                                                        "https://cdn.botpress.cloud/webchat/v3.7/inject.js",
+                                                                                                    "https://files.bpcontent.cloud/2025/08/20/22/20250820224742-U4AVK59V.js",
+                                                                                                              ]);
+                                                                                                                      } else {
+                                                                                                                                assert.deepEqual(externalScripts, [], path);
+                                                                                                                                        }
       }
       for (const relative of ["analytics.js", "posthog.js", "utm-capture.js"]) {
         assert.equal(readFileSync(join(output, relative), "utf8").includes(key), false);
@@ -255,4 +268,32 @@ test("CSP permits only the pinned US PostHog ingestion host with same-origin scr
   const cache = config.headers.find((entry) => entry.source.includes("analytics.js"));
   assert.ok(cache.source.includes("posthog.js"));
   assert.equal(cache.source.includes("va-init.js"), false);
+});
+
+test("all machine briefs share retry limits and distinguish quickstart state from proofs", () => {
+  const guidance = readFileSync(join(siteRoot, "partials/request-keys.txt"), "utf8").trim();
+  assert.match(guidance, /Explicit permits require a request key/);
+  assert.match(guidance, /120 seconds by default/);
+  build({}, (output) => {
+    for (const file of ["llm.txt", "llms.txt", "llms-full.txt"]) {
+      const text = readFileSync(join(output, file), "utf8");
+      assert.equal(text.split(guidance).length, 2, file);
+      assert.match(text, /quickstart keeps its databases and signing seed/, file);
+      assert.match(text, /disposable SQLite database/, file);
+      assert.match(text, /requires .*partner\.echo/, file);
+      assert.match(text, /HTTP 503/, file);
+      assert.match(text, /do not request a replacement key/i, file);
+      assert.match(text, /https:\/\/www\.agentmiddleware\.dev\/proof\//, file);
+    }
+  });
+});
+
+test("built quickstart distinguishes issuing a demo key from recovering a call", () => {
+  build({}, (output) => {
+    const text = readFileSync(join(output, "docs/three-minute-quickstart/index.html"), "utf8");
+    assert.match(text, /HTTP 503/);
+    assert.match(text, /href="\/docs\/run-locally\/"/);
+    assert.match(text, /href="https:\/\/www\.agentmiddleware\.dev\/proof\/"/);
+    assert.match(text, /href="\/demo-key\/#check-call"/);
+  });
 });

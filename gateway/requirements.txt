@@ -31,6 +31,7 @@ redis>=8.1.0            # Redis-backed rate limiting and runtime persistence
 asyncpg>=0.32.0         # PostgreSQL-backed runtime persistence
 greenlet>=3.5.6         # SQLAlchemy async engine support
 stripe>=16.0.0           # Stripe payment processing
+jsonschema>=4.20.0      # JSON Schema 2020-12 validation of tool arguments before charge (app/services/tool_arguments.py); explicit, previously only transitive via mcp
 mcp>=1.29.0,<2         # MCP SDK; >=1.29.0 provides the pre-parse request-body guard used by public/partner transports; <2 is deliberate: 2.x renamed FastMCP to MCPServer, moved McpError, and changed the lowlevel Server internals that mcp_public/mcp_standard override. Dependabot major bumps are ignored (#460); lift only in a dedicated migration PR.
 
 # --- Database ---
@@ -42,6 +43,7 @@ aiosqlite>=0.22.1      # Async SQLite driver for testing
 # ruff is pinned in requirements-dev.txt, not here, so the runtime image does
 # not install the linter. mypy stays an exact pin so this file cannot float
 # the type checker ahead of CI (MYPY_VERSION in .github/workflows/ci.yml).
+filelock>=4.6.1,<5     # Adapter tests import the JSON stores directly from source
 pytest>=9.2.0
 pytest-asyncio>=1.5.0
 pytest-cov>=7.1.0

@@ -198,7 +198,9 @@ async def action_runtime(monkeypatch, clean_database, action_permit_route):
     get_settings.cache_clear()
 
 
-async def invoke_action(runtime, surface, key, permit=True, arguments=None, meta=None):
+async def invoke_action(
+    runtime, surface, key, permit=True, arguments=None, meta=None, intent_id=None
+):
     client, wallets, permit_id, _ = runtime
     args = arguments or {"amount_minor": 1, "recipient": "alice"}
     headers = {**wallets["agent_headers"], "Idempotency-Key": key}
@@ -209,10 +211,13 @@ async def invoke_action(runtime, surface, key, permit=True, arguments=None, meta
     }
     if permit:
         context["permit_id"] = permit_id if permit is True else permit
+    if intent_id is not None:
+        context["intent_id"] = intent_id
     if surface == "rest":
+        body = {"name": "partner.pay", "arguments": args, "mcp_context": context}
         return await client.post(
             "/mcp/tools/partner.pay/invoke",
-            json={"name": "partner.pay", "arguments": args, "mcp_context": context},
+            json=body,
             headers=headers,
         )
     params = {"name": "partner.pay", "arguments": args, "mcpContext": context}
@@ -275,10 +280,11 @@ async def test_action_transport_refusals_do_not_claim_authority(
             del client.headers["Content-Length"]
             assert response.status_code == 413
         elif refusal == "rate_limit":
-            patch.setattr(
-                RateLimitMiddleware, "_reserve", AsyncMock(return_value=(True, 60))
-            )
+            exhausted = AsyncMock(return_value=(True, 60, True))
+            patch.setattr(RateLimitMiddleware, "_reserve_counted", exhausted)
             response = await invoke_action(action_runtime, surface, "early-refusal")
+            exhausted.assert_awaited_once()
+            assert ":client:" in exhausted.await_args.args[0]
             assert response.status_code == 429
             assert response.headers["Retry-After"] == "60"
         else:
@@ -1088,6 +1094,53 @@ async def test_new_trusted_permit_intentionally_repeats(action_runtime):
     assert "error" not in second.json(), second.text
     await assert_action_accounting(action_runtime, expected=2)
     assert executor.calls[0]["idempotency_key"] != executor.calls[1]["idempotency_key"]
+
+
+@pytest.mark.anyio
+async def test_action_same_owner_intent_id_change_refused(action_runtime):
+    """Action success binds intent on the attempt; retry must not rebind.
+
+    begin_action hashes action_identity.request_payload without intent_id, so
+    the owner fingerprint alone would accept a changed intent. The replay path
+    still refuses via assert_stored_intent_id_matches against the attempt row.
+    Effect-free action denials abandon the owner instead of storing a no-attempt
+    terminal response, so the Bugbot "change intent and replay denial" path is
+    not reachable on the action namespace.
+    """
+    from uuid import uuid4
+
+    intent_x = f"intent-x-{uuid4().hex}"
+    intent_y = f"intent-y-{uuid4().hex}"
+    first = await invoke_action(
+        action_runtime, "standard", "intent-bind", intent_id=intent_x
+    )
+    assert "error" not in first.json(), first.text
+    assert action_runtime[3].dispatch_count == 1
+
+    changed = await invoke_action(
+        action_runtime, "standard", "intent-bind-retry", intent_id=intent_y
+    )
+    assert "error" in changed.json(), changed.text
+    err = changed.json()["error"]
+    assert err["message"] in {
+        "invalid_intent_id",
+        "idempotency_key_reused",
+    } or str(err.get("message", "")).startswith("invalid_intent_id")
+    data = err.get("data") or {}
+    if data.get("reason_code"):
+        assert data["reason_code"] in {
+            "intent_id_conflict",
+            "idempotency_key_reused",
+        }
+    assert action_runtime[3].dispatch_count == 1
+
+    same = await invoke_action(
+        action_runtime, "rest", "intent-bind-same", intent_id=intent_x
+    )
+    assert same.status_code < 400, same.text
+    assert "error" not in same.json(), same.text
+    assert action_runtime[3].dispatch_count == 1
+    await assert_action_accounting(action_runtime)
 
 
 async def prepare_action(runtime, arguments):

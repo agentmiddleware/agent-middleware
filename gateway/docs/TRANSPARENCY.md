@@ -96,3 +96,48 @@ Exit 0 means verified, 1 means invalid or contradicted and 2 means
 undetermined. Treat missing trust roots and outstanding evidence as pending.
 The gateway test `tests/test_transparency.py` uses local, ephemeral witness
 and TSA keys and does not contact an outside service.
+
+## Comparing a restored audit chain to an independent checkpoint
+
+A locally consistent audit chain can still reflect an older snapshot. An
+operator with a separate witness archive can check for rollback past a known
+checkpoint. Use an isolated, stable database snapshot and run the gateway
+service code with read-only access. Obtain the expected wallet and most
+recent sealed period independently. Verify the archived proof with the
+Python SDK's `verify_transparency` and pinned keys, witness key and TSA trust
+root as above. Require the expected end period and predecessor. Use the
+verified single-period result (or the final element of the verified
+`checkpoints` list) as `claims`. A null audit hash means there is no
+nonempty audit head to check. Report missing or unverifiable evidence
+separately and never silently fall back to a local-only pass.
+
+```python
+from app.services.audit_chain import AuditChainAnchor, verify_audit_chain
+
+
+async def check_snapshot(wallet_id, claims):
+    anchor = AuditChainAnchor(
+        claims["wallet_id"], claims["audit_seq_at_seal"], claims["audit_hash_at_seal"]
+    )
+    cursor = {}
+    while True:
+        result = await verify_audit_chain(
+            wallet_id=wallet_id, trusted_anchor=anchor, **cursor
+        )
+        if not result.valid:
+            raise ValueError(result.reason)
+        if result.complete:
+            return
+        cursor = {
+            "after_seq": result.next_after_seq,
+            "after_event_id": result.next_after_event_id,
+        }
+```
+
+The service compares the wallet, sequence and hash against stored events
+on each page. It relies on the caller to authenticate the checkpoint.
+Start from the first event and check every page without time filters.
+Use the empty wallet ID for the operator stream. `audit_anchor_missing`
+means the witnessed link is absent. A longer valid chain containing
+the link is allowed. Even a pass cannot detect loss of an entire suffix
+created after that checkpoint. Ordinary API checks have no external anchor.

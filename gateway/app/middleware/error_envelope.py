@@ -59,6 +59,10 @@ ERROR_COPY: dict[str, tuple[str, str]] = {
         "This request key is too long.",
         "Use a shorter request key, such as a UUID.",
     ),
+    "invalid_arguments": (
+        "The arguments do not match what this tool accepts.",
+        "Check the tool inputSchema from tools/list and send matching arguments.",
+    ),
     "idempotency_in_progress": (
         "A call with this key is still in progress.",
         "Wait for it to finish before checking the receipt.",

@@ -37,7 +37,7 @@ No deployment, authenticated tool invocation, fault-injection test, or productio
 
 ### Guarantees and limitations
 - The intended boundary is at most one gateway dispatch and at most one debit per accepted request key. It is not exactly-once downstream execution.
-- A new request key represents a new request, even when the agent intends the same business action.
+- By default, a new request key starts a separate request. On upstream tools, a matching [intent ID](/docs/calls-and-request-keys/) can link retries of the same request under the same wallet and permit across keys.
 - Stable request keys do not replace durable business-operation identities. A restarted agent may otherwise repeat an action under a new key.
 - After a durable dispatch claim, an unavailable trustworthy result can become `delivery_uncertain`. The debit remains, and the gateway must not automatically redispatch. A claim committed before the actual network send can also produce uncertainty.
 - Local governed tools do not have the same remote dispatch state machine. A post-effect crash can require manual review without a terminal receipt. This pilot uses the configured remote path.
@@ -222,6 +222,18 @@ Baseline-based latency/error thresholds must be approved before launch. Integrit
 - **Primary / backup recipient:** [Required]
 - **Runbook / shutdown reference:** [Required]
 - **Last exercised / result:** [Required]
+
+## Dependency health for demo echo and tracing
+
+In Agent Middleware (Preview), `/health/dependencies` reports dedicated demo echo configuration separately from advertised demo availability under `upstream_mcp`:
+
+* `upstream_mcp.demo_echo` reports whether `MCP_DEMO_ECHO_ENABLED` is turned on (`enabled: true` or `false`) and its registration status (`registered`, `not_configured`, or `unavailable`).
+* `upstream_mcp.demo_availability` reports whether the gateway advertises `partner.echo` through `ENABLE_DEMO_TENANT` and `DEMO_ALLOWED_TOOLS=partner.echo`, with its own `enabled` boolean and status.
+* When either enabled check fails, `/health/dependencies` includes a sanitized `reason` code (such as `registration_missing`, `registration_inactive`, or `budget_exceeded`) without exposing secrets or credentials. Discovery failures such as `discovery_timeout` appear in the startup log, not in the health response; after a failed discovery with no registration, health reports `registration_missing`.
+
+Disabling `MCP_DEMO_ECHO_ENABLED` does not hide an unavailable advertised demo in monitoring. `/health/dependencies` and `scripts/ops/uptime_probe.py` verify echo upstream registration, not live upstream reachability; passing those checks does not prove that a demo call will succeed. When upgrading operators who run `scripts/ops/uptime_probe.py` on a separate host, deploy the updated probe before rolling out the split gateway health schema so valid disabled states (`enabled: false`, `status: not_configured`) are accepted alongside legacy responses.
+
+Optional Langfuse tracing is off by default and activates only when `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, and `LANGFUSE_HOST` (HTTPS, or HTTP for local loopback only) are all set in the gateway environment. Remove active Langfuse entries from `.env` before rolling back to an older gateway release.
 
 ## 5. Incident response
 

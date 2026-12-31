@@ -3,6 +3,7 @@ Central configuration for Agent Middleware API.
 All settings are loaded from environment variables for zero-GUI deployment.
 """
 
+import json
 from decimal import Decimal
 from enum import Enum
 from pydantic import Field, SecretStr, field_validator
@@ -11,11 +12,94 @@ from functools import lru_cache
 
 
 class DuplicateGuardMode(str, Enum):
-    """Cross-key duplicate detection enforcement mode."""
+    """Cross-key duplicate detection enforcement mode.
+
+    ``auto`` is the configured default: read-only tools are logged, every
+    other tool is enforced. Explicit modes apply to every tool without
+    an override. ``protect_pending`` only blocks unresolved attempts.
+    """
 
     OFF = "off"
     LOG = "log"
     ENFORCE = "enforce"
+    PROTECT_PENDING = "protect_pending"
+    AUTO = "auto"
+
+
+def parse_duplicate_guard_overrides(raw: str) -> dict[str, DuplicateGuardMode]:
+    """Parse ``MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES``.
+
+    The value is a JSON object of public tool id to ``log`` or ``enforce``.
+    An empty string means no overrides. ``off``, ``auto`` and ``protect_pending``
+    are global modes only.
+    """
+    text = (raw or "").strip()
+    if not text:
+        return {}
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            "MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES is not valid JSON"
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES must be a JSON object")
+    overrides: dict[str, DuplicateGuardMode] = {}
+    for key, value in parsed.items():
+        if not isinstance(key, str) or not key or key != key.strip():
+            raise ValueError(
+                "MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES keys must be non-empty tool ids"
+            )
+        if value not in (
+            DuplicateGuardMode.LOG.value,
+            DuplicateGuardMode.ENFORCE.value,
+        ):
+            raise ValueError(
+                "MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES values must be "
+                "'log' or 'enforce'"
+            )
+        overrides[key] = DuplicateGuardMode(value)
+    return overrides
+
+
+def effective_duplicate_guard_mode(
+    configured: DuplicateGuardMode | str,
+    honors_idempotency_key: bool | None = None,
+    *,
+    read_only: bool = False,
+    overrides_raw: str = "",
+    tool_name: str = "",
+) -> DuplicateGuardMode:
+    """Mode that applies to one tool.
+
+    A per-tool override wins, including over a global ``off``. Otherwise
+    ``off`` and ``log`` escalate to ``enforce`` when the tool declares that it
+    does not honor keys. Other explicit modes (``protect_pending``,
+    ``enforce``) apply directly and are not escalated.
+    ``auto`` (the default) is resolved after that escalation check: it logs a
+    tool the operator registry marks ``read_only`` and enforces every other
+    tool. So ``auto`` plus ``honors_idempotency_key=False`` plus
+    ``read_only=True`` stays ``log`` (read_only wins for ``auto``). Callers
+    must pass ``read_only=False`` for an unknown or unannotated tool.
+    """
+    overrides = parse_duplicate_guard_overrides(overrides_raw)
+    if tool_name in overrides:
+        return overrides[tool_name]
+    mode = (
+        configured
+        if isinstance(configured, DuplicateGuardMode)
+        else DuplicateGuardMode(str(configured))
+    )
+    if honors_idempotency_key is False and mode in (
+        DuplicateGuardMode.OFF,
+        DuplicateGuardMode.LOG,
+    ):
+        return DuplicateGuardMode.ENFORCE
+    if mode is DuplicateGuardMode.AUTO:
+        if read_only:
+            return DuplicateGuardMode.LOG
+        return DuplicateGuardMode.ENFORCE
+    return mode
 
 
 class Settings(BaseSettings):
@@ -240,11 +324,26 @@ class Settings(BaseSettings):
     # Default false: only enable in test/CI environments.
     ENABLE_DOGFOOD_SECOND_TOOL: bool = False
 
+    # --- Partner echo tool (opt-in executable partner.echo) ---
+    # When true, registers the harmless stateless echo tool from
+    # app.partner_mcp as an in-process local MCP tool. For deployments
+    # whose single governed-upstream slot already serves another catalog
+    # and so cannot point MCP_UPSTREAM_* at the isolated pilot server.
+    # Default false: no stub pollution. Independent of
+    # ENABLE_PROOF_SURFACES and the dogfood tools.
+    ENABLE_PARTNER_ECHO_TOOL: bool = False
+
     # --- Governed upstream MCP partner tool ---
     # One explicitly configured Streamable HTTP server, with one or more tools, for the
     # design-partner pilot. The adapter fails closed at startup when enabled
     # with incomplete or unsafe configuration.
     MCP_UPSTREAM_ENABLED: bool = False
+    # Whether startup fails when the configured upstream tool is missing from,
+    # or duplicated in, tools/list. Only 0, false, no or off make it optional:
+    # the gateway then starts without the tool and /health/dependencies reports
+    # degraded. /health/ready does not check the tool. Any other value,
+    # including an empty one, keeps startup fail-closed.
+    MCP_UPSTREAM_REQUIRED: bool = True
     MCP_UPSTREAM_URL: str = ""
     MCP_UPSTREAM_TOOL_NAME: str = ""
     MCP_UPSTREAM_PUBLIC_TOOL_ID: str = ""
@@ -256,11 +355,42 @@ class Settings(BaseSettings):
     MCP_UPSTREAM_CALL_TIMEOUT_SECONDS: float = 30.0
     MCP_UPSTREAM_MAX_RESPONSE_BYTES: int = 1_048_576
 
+    # Independent demo endpoint. Validate its price only when requested so
+    # a malformed optional price cannot prevent the primary service starting.
+    MCP_DEMO_ECHO_ENABLED: bool = False
+    MCP_DEMO_ECHO_URL: str = ""
+    MCP_DEMO_ECHO_BEARER_TOKEN: SecretStr = SecretStr("")
+    MCP_DEMO_ECHO_CREDITS_PER_CALL: Decimal | str = "0"
+
     # Cross-key duplicate detection for upstream tools. Modes:
+    # - "auto": default. Enforce for tools that are not operator-declared
+    #   read-only; log for tools whose registry record has read_only true.
+    #   Unknown or unannotated tools are not read-only (fail safe).
     # - "off": disabled (new-key retries with identical request hashes are allowed)
-    # - "log": detect and log duplicates but allow them (observe mode, default)
-    # - "enforce": refuse duplicate requests with duplicate_request_new_key
-    MCP_UPSTREAM_DUPLICATE_GUARD: DuplicateGuardMode = DuplicateGuardMode.LOG
+    # - "log": detect and log duplicates but allow them, for every tool
+    # - "protect_pending": refuse active and uncertain repeats only
+    # - "enforce": refuse duplicate requests with duplicate_request_new_key,
+    #   for every tool
+    # Per-tool overrides (JSON object of public tool id -> "log"|"enforce")
+    # win over this mode. The classification uses the operator registry
+    # ``read_only`` flag, the same flag that skips the unkeyed retry key.
+    # An upstream readOnlyHint is not consulted.
+    MCP_UPSTREAM_DUPLICATE_GUARD: DuplicateGuardMode = DuplicateGuardMode.AUTO
+    MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES: str = ""
+
+    @field_validator("MCP_UPSTREAM_REQUIRED", mode="before")
+    @classmethod
+    def _upstream_optional_only_when_explicit(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip().lower() not in {"0", "false", "no", "off"}
+        return value
+
+    @field_validator("MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES")
+    @classmethod
+    def _validate_duplicate_guard_overrides(cls, value: str) -> str:
+        parse_duplicate_guard_overrides(value)
+        return value
+
     MCP_RELEASE_EFFECT_FREE_DENIALS: bool = False
     # Empty maps opt no tool into the pilot. Pilot signing keys are independent
     # of the gateway's own trust-keys document.
@@ -278,19 +408,46 @@ class Settings(BaseSettings):
     JEV_RISK_GUARD_MODEL: str = "jev-1.13.0"
     JEV_RISK_GUARD_TIMEOUT_SECONDS: float = 1.5
     JEV_RISK_GUARD_TIERS: str = "medium,high"
+
+    @field_validator("JEV_RISK_GUARD")
+    @classmethod
+    def validate_risk_guard_mode(cls, mode: DuplicateGuardMode) -> DuplicateGuardMode:
+        # The risk adviser has neither a tool classification nor a dispatch state.
+        if mode not in (
+            DuplicateGuardMode.OFF,
+            DuplicateGuardMode.LOG,
+            DuplicateGuardMode.ENFORCE,
+        ):
+            raise ValueError("JEV_RISK_GUARD must be one of off, log, enforce")
+        return mode
+
     TYPESAFE_API_KEY: SecretStr = SecretStr("")
     # Optional PostHog product tracking (docs/product-analytics.md). Blank
     # key = tracking off. Declared here so .env entries load.
     POSTHOG_API_KEY: SecretStr = SecretStr("")
     POSTHOG_HOST: str = ""
+    # Optional Langfuse OTLP tracing for governed invokes
+    # (app.core.langfuse_tracing). Blank keys = tracing off. Declared here
+    # so .env entries load the same way as PostHog.
+    LANGFUSE_PUBLIC_KEY: SecretStr = SecretStr("")
+    LANGFUSE_SECRET_KEY: SecretStr = SecretStr("")
+    LANGFUSE_HOST: str = ""
     # Server pepper for HMAC-SHA256 API-key digests. Required in
     # production-like environments (startup refuses to boot without it).
     # See docs/api-key-hashing.md. Never log it.
     API_KEY_HASH_PEPPER: SecretStr = SecretStr("")
+    # Distinct wrong keys that may run scrypt per API key row per window. A
+    # key string that keeps a real key's public head reaches scrypt; past this
+    # budget, only keys still in the verified-key cache are accepted, expired
+    # entries included, and every other key is refused without scrypt. 0
+    # turns the budget off.
+    # See docs/api-key-hashing.md.
+    API_KEY_VERIFY_FAILURES_PER_WINDOW: int = Field(default=20, ge=0, le=10000)
+    API_KEY_VERIFY_FAILURE_WINDOW_SECONDS: float = Field(default=60.0, gt=0, le=3600)
     TYPESAFE_BASE_URL: str = "https://api.typesafe.ai"
     # Default repeat detection window in seconds. Duplicates outside this window
     # are not detected.
-    MCP_UPSTREAM_DUPLICATE_WINDOW_SECONDS: int = 86400  # 24 hours
+    MCP_UPSTREAM_DUPLICATE_WINDOW_SECONDS: int = Field(default=86400, gt=0, le=31536000)
     # Enable only after all workers can verify and enforce repeat-window permits.
     # Disabling issuance never disables validation of already-issued permits.
     ENABLE_PERMIT_REPEAT_WINDOW_ISSUANCE: bool = False
@@ -304,6 +461,9 @@ class Settings(BaseSettings):
     # 64 KiB partner); this is the floor under everything, `/mcp/messages`
     # included. Raise it only for an operator who has a route that needs it.
     MAX_REQUEST_BODY_BYTES: int = 1_048_576
+    # Largest body either MCP transport accepts. Both pre-scan the raw body
+    # for JSON nesting depth before parsing, so this bounds that scan as well.
+    MCP_MAX_REQUEST_BODY_BYTES: int = Field(default=262_144, ge=1024, le=1_048_576)
 
     # --- Phase 9: WebAuthn mock (tests/local only) ---
     # When true and py_webauthn is absent, verification can short-circuit.
@@ -366,6 +526,23 @@ class Settings(BaseSettings):
     # joined slot reuses its auto permit. With defaults the window is 120 s,
     # and a later identical retry runs and bills again.
     MCP_UNKEYED_RETRY_WINDOW_SECONDS: int = 300
+
+    # Seconds the unauthenticated /health/dependencies public report is
+    # reused before the probes run again. Each probe hits Postgres, Redis and
+    # the dispatch-attempt summary, so without a cache an anonymous caller
+    # sets the probe rate. 0 disables the cache (every request probes).
+    HEALTH_DEPENDENCIES_CACHE_SECONDS: float = Field(default=15.0, ge=0, le=300)
+
+    # Tools that never get a derived key. Where an unkeyed call would get one
+    # (POST /mcp, and the demo auto-permit path on /mcp/messages and
+    # /mcp/tools/{service_id}/invoke), a listed tool is refused with
+    # idempotency_key_required before any permit, dispatch or debit, so a
+    # retry that arrives after the retry window cannot run and bill a second
+    # time. Comma-separated tool names exactly as tools/list returns them; "*"
+    # lists every tool backed by a configured upstream MCP server. A name that
+    # matches no tool has no effect and is logged at startup. Empty (default)
+    # keeps the retry window for every mutating tool.
+    MCP_IDEMPOTENCY_KEY_REQUIRED_TOOLS: str = ""
 
     @field_validator("MCP_UNKEYED_RETRY_WINDOW_SECONDS")
     @classmethod
@@ -504,6 +681,11 @@ class Settings(BaseSettings):
     RATE_LIMIT_PER_MINUTE: int = 120
     # Deployment-wide anonymous ceiling, as a multiple of RATE_LIMIT_PER_MINUTE.
     RATE_LIMIT_ANONYMOUS_GLOBAL_MULTIPLIER: int = Field(default=20, ge=1)
+    # Deployment-wide ceiling on requests whose credentials were not accepted,
+    # as a multiple of the per-client pre-auth ceiling (ten times
+    # RATE_LIMIT_PER_MINUTE). Over it, requests still reach authentication and
+    # only a refused credential is answered 429.
+    RATE_LIMIT_REJECTED_GLOBAL_MULTIPLIER: int = Field(default=10, ge=1)
 
     # --- LLM / AI Agent Intelligence ---
     # Provider: openai, azure, anthropic, ollama

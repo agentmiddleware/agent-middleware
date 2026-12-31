@@ -19,6 +19,8 @@ prints:
 
 Optional outcome proof
 ----------------------
+Use the SDK in this checkout (0.6.0 or later) for the outcome proof.
+The 0.5.0 package lacks ``verify_outcome``.
 Set ``AMW_STRIPE_OUTCOME_PROOF=success`` for independent read-back of the refund
 or ``AMW_STRIPE_OUTCOME_PROOF=drop`` to discard the provider's MCP reply after
 the refund. Both modes use a separate single-operation permit for the refund,

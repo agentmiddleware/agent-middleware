@@ -1,21 +1,19 @@
 #!/usr/bin/env sh
-# Container entrypoint: optionally run Alembic, then start uvicorn.
-# Set RUN_MIGRATIONS_ON_START=true when DATABASE_URL points at your durable DB
-# (postgresql:// or postgresql+asyncpg:// — Alembic/env normalizes via as_sqlalchemy_url).
-#
-# Fail-closed: RUN_MIGRATIONS_ON_START=true with an empty DATABASE_URL exits
-# non-zero instead of starting uvicorn against an unmigrated database.
-
+# Validate before Alembic and before any command override.
 set -e
 
-if [ "${RUN_MIGRATIONS_ON_START:-}" = "true" ]; then
-  if [ -z "${DATABASE_URL:-}" ]; then
-    echo "docker_entrypoint: RUN_MIGRATIONS_ON_START=true but DATABASE_URL is empty; refusing to start" >&2
+case "${RUN_MIGRATIONS_ON_START-false}" in
+  true)
+    (cd "$(dirname "$0")/.." && python3 -m scripts.check_migration_target)
+    echo "docker_entrypoint: alembic upgrade head"
+    alembic upgrade head
+    ;;
+  false) ;;
+  *)
+    echo "docker_entrypoint: RUN_MIGRATIONS_ON_START must be true or false; refusing to start" >&2
     exit 1
-  fi
-  echo "docker_entrypoint: alembic upgrade head"
-  alembic upgrade head
-fi
+    ;;
+esac
 
 # Docker/Compose command overrides retain their arguments after the same
 # fail-closed migration gate used by the default application command.

@@ -37,6 +37,11 @@ runs the checks the default SQLite suite skips: `TestPostgresTrustLoop`
 with `TEST_POSTGRES_URL` (asyncpg driver proof) and
 `test_rapid_fire_invokes_all_accounted` with `DATABASE_URL` and
 `RUN_POSTGRES_CONCURRENCY_TESTS=1` (concurrent-invoke accounting proof).
+It also runs `test_refund_reconciliation_unsigned.py` and
+`test_unsigned_pending_refund_followups.py` against a separate migrated
+database. Those suites exercise signing failures, ownership races and
+refund recovery with PostgreSQL row locks. Both pytest-asyncio loop scopes
+use the session so asyncpg connections stay on the loop that opened them.
 The job sets `CI_STRICT=1` and its final step fails if any proof logged a
 skip. `postgres-concurrency` is the row-lock job
 (`RUN_POSTGRES_CONCURRENCY_TESTS=1`). Neither job is the multi-process
@@ -169,8 +174,8 @@ so it never interferes with `make test`.
 
 CI runs these in two jobs of `.github/workflows/ci.yml`, `postgres-concurrency`
 and `postgres-proofs`, each against its own disposable PostgreSQL service. The
-**16** crash/reconciliation cases plus **one** fixture-saturation guard in
-`tests/test_mcp_postgres_multiprocess.py` (17 tests) run in the `postgres-proofs`
+**18** crash/reconciliation cases plus **one** fixture-saturation guard in
+`tests/test_mcp_postgres_multiprocess.py` (19 tests) run in the `postgres-proofs`
 step "Run multiprocess crash proofs". The **21** row-lock concurrency tests in
 `tests/test_permit_postgres_concurrency.py` run in both jobs. Both jobs install
 dependencies with `uv pip install`; the Make target is the operator-facing
@@ -180,6 +185,38 @@ depends on, or a shared path, and are skipped for docs-only pull requests, where
 every changed file in the whole pull request is documentation (see
 [TESTING_TIERS.md](TESTING_TIERS.md)); on every push to `main`, merge-group run
 and manual run they always run.
+
+### Signed intent across a worker crash
+
+Two wallets hold separate credentials and ordinary single-call tool permits.
+The parent signs different grants for the same logical operation. Each worker
+checks the public policy against the remote tool discovered on the independent
+loopback MCP partner. Typed-action issuance is off. The harness pauses the owner
+at the named marker, submits the competing wallet's request, then kills the
+owner before it can finalize the dispatch.
+
+| Marker | Partner effects at pause and after retries | Owner debit / refund | Other wallet spend / slots used |
+| --- | ---: | --- | --- |
+| `after_dispatch_claim` | 0 | 2 credits / 0 | 0 / 0 |
+| `after_upstream_ack_before_terminal` | 1 | 2 credits / 0 | 0 / 0 |
+
+Both cases require one consumed binding owned by the original grant, one
+claimed attempt and one retained debit across both wallet ledgers. Only the
+test observer can see whether the partner executed. After reconciliation and
+replacement of both workers, a retry on the original key must replay the exact
+signed `delivery_uncertain` receipt. The proof checks its permit, intent,
+dispatch, idempotency record, audit event and debit. The competing wallet
+must receive `intent_already_used` both while the owner is paused and with a
+fresh valid grant and invocation key after restart.
+
+To claim this result, retain a redacted test summary for the tested commit
+showing both parameter rows of
+`test_signed_intent_survives_cross_wallet_worker_death` passing with no
+skipped proofs. A missing marker, mismatched route or changed partner record
+fails the proof. The scope is one isolated, empty, migrated PostgreSQL
+database shared by the workers and one simulated partner with its own
+execution log. This does not establish behavior across separate gateway
+databases or at a live provider.
 
 ### Claim-fence evidence
 
@@ -206,10 +243,9 @@ rate limiting.
 | `make trust-release-gate` | The in-repo Railway deploy contract first (`Dockerfile`, `requirements.txt`, and an executable `scripts/docker_entrypoint.sh`; the hosted `.railway/railway.ts` graph is not in this repository), followed by the 20-file trust suite including the focused claim/migration/debit, schema-boot, Standard MCP, and `tests/test_adversarial_five_claims.py` regressions, coverage, demo, discovery-drift, committed-OpenAPI, and simulation-inventory gates |
 
 From `gateway/`, run `make trust-release-gate` for the full local release gate.
-CI runs `scripts/trust_release_gate.sh` in a separate, non-required
-`trust_release_gate` job. It is outside `CI result` until trust coverage and
-committed OpenAPI parity pass in CI and the required-check decision is made
-explicitly. The [active main ruleset](https://github.com/agentmiddleware/agent-middleware/rules/24444399)
+CI runs `scripts/trust_release_gate.sh` as part of `CI result`.
+On pull requests, gateway or shared changes trigger the gate. An unrelated
+pull request can skip it. A gate failure or cancellation fails `CI result`. The [active main ruleset](https://github.com/agentmiddleware/agent-middleware/rules/24444399)
 requires `CI result` and `gitleaks` with strict status checks, linear history,
 and resolved review threads.
 The [stranger test](stranger-test.md) is the human milestone that checks the

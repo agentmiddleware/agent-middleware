@@ -12,7 +12,8 @@ router = APIRouter(prefix="/v1/pilot", tags=["Operations"])
 
 def enabled(settings: Settings) -> bool:
     return bool(
-        settings.MCP_UPSTREAM_DUPLICATE_GUARD == DuplicateGuardMode.ENFORCE
+        settings.MCP_UPSTREAM_DUPLICATE_GUARD
+        in (DuplicateGuardMode.ENFORCE, DuplicateGuardMode.PROTECT_PENDING)
         or settings.MCP_RELEASE_EFFECT_FREE_DENIALS
         or settings.MCP_INTENT_POLICIES
         or settings.OUTCOMES_ENABLED

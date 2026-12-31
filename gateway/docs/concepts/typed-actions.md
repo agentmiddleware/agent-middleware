@@ -143,9 +143,12 @@ Scope of that fixture:
   (positive integer minor units), and explicit `currency` (required, no
   default). Unknown properties are rejected.
 - One pinned deployment authority, public tool ID, upstream origin, upstream
-  tool name, schema ID, and schema version. The fixture computes
-  `upstream_action_binding_hash` from that descriptor and refuses destination
-  or schema drift before registration or issuance.
+  tool name, schema ID, and schema version. `refund_action_binding` computes
+  `upstream_action_binding_hash` from that descriptor. The mount helper itself
+  only rejects a foreign public tool ID. The service registry rejects a binding
+  whose hash does not match the registered origin, tool name, and schema. The
+  qualification tests cover digest drift, mismatched registration, and
+  destination drift after a permit is issued.
 - A recording executor only. No payment provider credentials, no real refund,
   and no network money movement.
 - Action issuance is mounted only while the fixture context is held. Fresh

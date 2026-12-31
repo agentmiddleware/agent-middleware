@@ -122,6 +122,84 @@ async def test_registration_rejects_destination_drift_before_issuance(clean_data
         )
 
 
+async def test_post_issuance_destination_drift_is_refused(clean_database):
+    """A self-consistent re-registration at another origin cannot spend the permit."""
+    from amw import (
+        ActionPermitRequest,
+        ActionToolBinding,
+        APIError,
+        AgentMiddlewareClient,
+    )
+    from app.schemas.billing import ServiceCategory
+    from app.services.service_registry import get_service_registry
+
+    drifted_origin = "https://198.51.100.10"
+    async with mount_refund_action_fixture() as fixture:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            wallets = await provision_agent_wallet(client)
+            subject_wallet = wallets["agent_wallet_id"]
+            arguments = dict(APPROVED_ARGUMENTS)
+            sdk_binding = ActionToolBinding(**asdict(fixture.binding))
+
+            async with AgentMiddlewareClient(
+                BOOTSTRAP_HEADERS["X-API-Key"],
+                base_url="http://test",
+                transport=httpx.ASGITransport(app=app),
+            ) as issuer:
+                permit = await issuer.create_action_permit(
+                    ActionPermitRequest(
+                        issuer_wallet_id=wallets["sponsor_wallet_id"],
+                        subject_wallet_id=subject_wallet,
+                        subject_key_id=wallets["key_id"],
+                        tool_name=PUBLIC_TOOL_ID,
+                        arguments=arguments,
+                        max_credits=Decimal(str(CREDITS_PER_CALL)),
+                        expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+                    ),
+                    idempotency_key="refund-dest-drift-issue",
+                )
+
+            # Self-consistent binding for a different origin is allowed to
+            # register (fixture pins only the public tool ID). Admission against
+            # the already-issued permit must still refuse it.
+            drifted_binding = refund_action_binding(upstream_origin=drifted_origin)
+            assert (
+                drifted_binding.upstream_binding_hash
+                != fixture.binding.upstream_binding_hash
+            )
+            get_service_registry().register_upstream(
+                service_id=PUBLIC_TOOL_ID,
+                name=PUBLIC_TOOL_ID,
+                description="post-issuance destination drift probe",
+                category=ServiceCategory.AGENT_COMMS,
+                executor=fixture.executor,
+                input_schema=drifted_binding.input_schema,
+                output_schema=None,
+                credits_per_unit=CREDITS_PER_CALL,
+                upstream_tool_name=UPSTREAM_TOOL_NAME,
+                upstream_origin=drifted_origin,
+                action_binding=drifted_binding,
+            )
+
+            async with AgentMiddlewareClient(
+                wallets["agent_headers"]["X-API-Key"],
+                base_url="http://test",
+                transport=httpx.ASGITransport(app=app),
+            ) as agent:
+                with pytest.raises(APIError, match="action_binding_mismatch"):
+                    await agent.invoke_action(
+                        sdk_binding,
+                        arguments,
+                        wallet_id=subject_wallet,
+                        permit=permit,
+                        idempotency_key="refund-dest-drift-call",
+                    )
+            assert fixture.executor.dispatch_count == 0
+            assert await _ledger_debit_count(subject_wallet) == 0
+
+
 async def test_fixture_issuance_admission_replay_and_offline_verification(
     clean_database,
 ):

@@ -1063,6 +1063,35 @@ def test_settings_never_cover_focus_outside_the_panel(page):
     expect(toggle).to_be_focused()
 
 
+def _rendered_body_text(page):
+    # inner_text reflects the rendered page: it skips hidden elements and
+    # applies CSS text transforms, unlike the raw HTML or text extraction.
+    return " ".join(page.inner_text("body").split()).casefold()
+
+
+def test_homepage_renders_the_ledger_masthead_headline_and_table(page):
+    # Regression guard for the Dec 2026 Ledger rollout: extraction tools
+    # strip <header> content and reported this hero missing while it was
+    # live. Only a rendered DOM check can prove the hero is served.
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.goto(ORIGIN + "/")
+    page.evaluate("document.fonts.ready")
+    text = _rendered_body_text(page)
+    assert "statement of guaranteed outcomes" in text
+    assert "let agents retry safely." in text
+    table = " ".join(page.locator(".ledger-table").inner_text().split()).casefold()
+    entries = ["permit issued", "debit", "dispatch", "receipt issued"]
+    positions = [table.index(entry) for entry in entries]
+    assert positions == sorted(positions)
+
+
+def test_compare_renders_the_ledger_annex_colophon(page):
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.goto(ORIGIN + "/compare/")
+    page.evaluate("document.fonts.ready")
+    assert "annex to the statement of guaranteed outcomes" in _rendered_body_text(page)
+
+
 def test_high_contrast_retry_and_evidence_badges(page):
     page.add_init_script(
         'localStorage.setItem("amw-a11y", JSON.stringify({contrast: true}))'

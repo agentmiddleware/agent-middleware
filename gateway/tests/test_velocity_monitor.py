@@ -294,6 +294,8 @@ async def _seed_freeze_ready_wallet(
     velocity_alerts_triggered: int | None = None,
     hourly_spent: Decimal = Decimal("5"),
     hourly_limit: Decimal = Decimal("1"),
+    daily_spent: Decimal | None = None,
+    daily_limit: Decimal = Decimal("1000000"),
 ) -> str:
     """Provision a wallet and set conditions for the next velocity check."""
     if velocity_alerts_triggered is None:
@@ -312,8 +314,10 @@ async def _seed_freeze_ready_wallet(
             assert wallet.status == "active"
             wallet.status = status
             wallet.hourly_limit = hourly_limit
-            wallet.daily_limit = Decimal("1000000")
+            wallet.daily_limit = daily_limit
             wallet.hourly_spent = hourly_spent
+            if daily_spent is not None:
+                wallet.daily_spent = daily_spent
             wallet.velocity_alerts_triggered = velocity_alerts_triggered
     return wallet_id
 
@@ -609,3 +613,111 @@ async def test_alerts_listing_still_works_after_freeze(clean_database):
         a.get("alert_type") == "anomalous_spend" and a.get("wallet_id") == wallet_id
         for a in alerts
     )
+
+
+@pytest.mark.anyio
+async def test_telemetry_write_failure_does_not_break_freeze_or_charge(
+    clean_database, monkeypatch, caplog
+):
+    """A telemetry insert failure must not undo a committed spend_velocity freeze."""
+    wallet_id = await _seed_freeze_ready_wallet()
+    original_insert = velocity_monitor_module._dialect_insert
+
+    def insert_or_boom(session):
+        insert = original_insert(session)
+
+        def wrapped(model):
+            if model is TelemetryEventModel:
+                raise RuntimeError("telemetry_write_forced_failure")
+            return insert(model)
+
+        return wrapped
+
+    monkeypatch.setattr(velocity_monitor_module, "_dialect_insert", insert_or_boom)
+
+    with caplog.at_level(logging.ERROR, logger="app.services.velocity_monitor"):
+        result = await VelocityMonitor().check_and_record_charge(
+            wallet_id, Decimal("1")
+        )
+
+    assert result.freeze_applied is True
+    assert result.freeze_record is not None
+
+    factory = get_session_factory()
+    async with factory() as session:
+        wallet = await session.get(WalletModel, wallet_id)
+        alert = await session.get(
+            BillingAlertModel, result.freeze_record.billing_alert_id
+        )
+        audit = await session.get(
+            ControlPlaneAuditEventModel, result.freeze_record.audit_event_id
+        )
+    assert wallet is not None and wallet.status == "frozen"
+    assert alert is not None
+    assert audit is not None
+    # Audit still written even when telemetry fails.
+    assert await _table_counts(wallet_id) == (1, 1, 0)
+    assert any(
+        "spend_velocity freeze telemetry" in record.getMessage()
+        for record in caplog.records
+        if record.levelno >= logging.ERROR
+    )
+
+
+@pytest.mark.anyio
+async def test_daily_limit_freeze_records_daily_metadata(clean_database):
+    """A daily-cap freeze must record daily spend, not the hourly counters."""
+    wallet_id = await _seed_freeze_ready_wallet(
+        hourly_spent=Decimal("0"),
+        hourly_limit=Decimal("1000000"),
+        daily_spent=Decimal("5"),
+        daily_limit=Decimal("1"),
+    )
+    result = await VelocityMonitor().check_and_record_charge(wallet_id, Decimal("1"))
+
+    assert result.freeze_applied is True
+    assert result.exceeded_limit == "daily"
+    assert result.freeze_record is not None
+    assert result.freeze_record.exceeded_limit == "daily"
+    assert result.freeze_record.current_spend == Decimal("6")
+    assert result.freeze_record.limit == Decimal("1")
+
+    factory = get_session_factory()
+    async with factory() as session:
+        alert = await session.get(
+            BillingAlertModel, result.freeze_record.billing_alert_id
+        )
+        audit = await session.get(
+            ControlPlaneAuditEventModel, result.freeze_record.audit_event_id
+        )
+        telemetry_rows = (
+            (
+                await session.execute(
+                    select(TelemetryEventModel).where(
+                        TelemetryEventModel.source == "velocity_monitor"
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+    assert alert is not None
+    assert "daily spend" in alert.message
+    assert audit is not None
+    metadata = json.loads(audit.metadata_json or "{}")
+    assert metadata["exceeded_limit"] == "daily"
+    assert Decimal(metadata["current_spend"]) == Decimal("6")
+    assert Decimal(metadata["limit"]) == Decimal("1")
+
+    matching = [
+        row
+        for row in telemetry_rows
+        if row.payload_json
+        and json.loads(row.payload_json).get("wallet_id") == wallet_id
+    ]
+    assert len(matching) == 1
+    payload = json.loads(matching[0].payload_json or "{}")
+    assert payload["exceeded_limit"] == "daily"
+    assert Decimal(payload["current_spend"]) == Decimal("6")
+    assert Decimal(payload["limit"]) == Decimal("1")

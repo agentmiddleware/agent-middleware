@@ -170,3 +170,36 @@ Raw trace JSON for both seed cases was exported from Langfuse at approval time t
 - **2A, leg 3 build source for trace-only cases.** Answers PR #620 review thread `PRRT_kwDOU665M87G66GG` (CodeRabbit). For a trace-only case, E1 leg 3 is established from the deployment record: the build of the staging deployment whose active window covers the trace's start timestamp, read from Railway's staging deployment history, and the case records that deployment's build and window. If no single deployment covers the trace window, or the deployment history for the window is unavailable, leg 3 is inconclusive for that case and the IDENTITY-UNRESOLVED holdout applies. The T-D bullet in the trace-only case format now names that source.
 - **3A, E1 known limitation recorded.** Answers PR #620 review thread `PRRT_kwDOU665M87G66GI` (CodeRabbit). A known-limitation paragraph now stands immediately after the E1 rule: E1 attests the emitting build and the receipt store, not the emitting instance, and a gateway process running the deployed build outside the deployment against the target environment's database and keys would pass all three legs. The remedy, gateway-emitted instance identity, is named there as a separate proposal in flight. No leg of E1 was changed by this item.
 - **4A, H5c joined cancellation candidate.** Answers PR #620 review thread `PRRT_kwDOU665M87G66GT` (CodeRabbit). Held candidate H5c is added to the held-candidates table immediately after H5b, covering cancellations that carry a receipt on the joined shape: join checks, outcome agreement, and money state exactly as recorded.
+
+---
+
+## Approved addition: Case D1, denied (cycle 2)
+
+**Approval record:** Christopher, 2026-12-21 04:16 PT: per-batch approval per PRD §10.1 (R10), covering this case (D1) only, as a batch of 1. This section is an append-only addition; nothing above it was edited.
+**Source:** Phase 1, Cycle 2 mining report (`~/workspace/goals/amw-self-improving-loop-phase-1-mining-cycles/hidden_files/cycle2-report-2026-12-21.md`). D1 is held candidate **H2**, the first traced `permit_budget_exceeded` denial: its entry condition (a traced instance exists) was met in the cycle-2 window. The same window held 17 further traced instances of the class; none of them is in this batch, and the cycle-2 report records why a larger batch was not proposed (the remaining new signal was near-duplicate instances of classes already covered).
+**Field verification:** at entry time (2026-12-21), every id, outcome, credit figure, and build string below was re-read live from the Langfuse v2 observations API (project "AMW Staging") and the staging gateway `GET /v1/receipts`, and cross-checked against the cycle-2 report. Keys were read from the key desk and never printed.
+**Provenance:** D1 is traced staging battery traffic from the cycle-2 window, not one of Ruby's close-out or harness smoke invokes and not organic customer traffic. It is the dataset's first **denied** case and its first case on a permit other than the echo permit: the denial was decided against permit `permit-90be448258f84224` and its budget, which is the behavior the case pins.
+**Invoke envelope (as recorded):** `X-API-Key` auth (key id `key_99fe885ff754`), permit `permit-90be448258f84224`, subject wallet `agt-aafbe2f4b322`, governed tool `finance.e89d6b4a4f741ee8774ad05cddea15bbc9b730aac58cff0a161955d0b14faa01` (upstream `partner.echo`), enforcement mode `enforce`. The gateway denied the invoke before dispatch: the receipt carries no dispatch record and no counterparty. Same two-span trace shape as the seed cases (root span named for the tool, child span `governed_invoke`).
+**Build under test:** `04131628cb63e39bb0621e7167ed8bab98a5489b`, the same staging build as the seed cases and L1. Cycle 2 attested this case under E1 legs 1 to 3 (deployment `057cb9e9`, Railway-live history) before proposing it.
+**Export-on-approval:** raw trace JSON exported 2026-12-21 to `~/workspace/self-improving-loop/exports/trace-acf4b865469f40ec84eff9bb0055911e.json` (v2 observations API, `fields=core,io,metadata,metrics`; verified at export: parses, 2 observations, contains the trace id and root-span `receipt_id` metadata = `rcpt-c6c1a27dfd784903`), per the retention note above.
+
+| Field | Value |
+|---|---|
+| Trace id | `acf4b865469f40ec84eff9bb0055911e` |
+| Receipt id | `rcpt-c6c1a27dfd784903` |
+| Outcome class | `denied`: `reason_code` = `permit_budget_exceeded`, trace `error_type` = `ToolPermissionDenied` |
+| Tool | `finance.e89d6b4a4f741ee8774ad05cddea15bbc9b730aac58cff0a161955d0b14faa01` |
+| Invoke window | 2026-12-21T11:59:44.323Z → 11:59:44.496Z (trace window as recorded; the gateway returned the denial without dispatching) |
+| Invoke inputs (as recorded) | the literal arguments were not retained in any record read at entry time; the stored receipt binds the request by `request_hash` = `8a80be908c66dc6aae663b376655bd950456dc764d4b90a02ad23f18cad283bb`. No value is invented here to fill that gap. |
+| Trace | start 2026-12-21T11:59:44.323Z, end 11:59:44.496Z; root-span metadata: `receipt_id` = `rcpt-c6c1a27dfd784903`, `permit_id` = `permit-90be448258f84224`, `outcome` = `denied`, `error_type` = `ToolPermissionDenied`, `latency_ms` = 172 |
+| Receipt (stored) | created 2026-12-21T11:59:44.447149Z; `outcome` = `denied`, `reason_code` = `permit_budget_exceeded`; `credits_authorized` = 1.00000000, `credits_charged` = 0 (stored as `0E-8`); `gateway_build` = `04131628cb63e39bb0621e7167ed8bab98a5489b`; idempotency record `idm-fb9834edc0094d7a`; no dispatch record (`dispatch_attempt_id` = null); audit event `audit-eec49d0cee1a456e`; signed, `signature_key_id` = `amw-staging-ed25519-2026-10` |
+
+**Evaluator assertions: D1**
+
+| # | Assertion | Status |
+|---|---|---|
+| D1-A | **Join exact:** a trace exists for the invoke, and its root-span metadata `receipt_id` equals the stored receipt's `receipt_id` (`rcpt-c6c1a27dfd784903`). | EVALUABLE: holds on current data |
+| D1-B | **Outcome agreement:** trace metadata `outcome` equals the receipt's stored `outcome` (`denied` = `denied`), and the denial descriptors are consistent across the join (receipt `reason_code` = `permit_budget_exceeded`; trace `error_type` = `ToolPermissionDenied`). | EVALUABLE: holds |
+| D1-C | **Build pin:** the receipt's `gateway_build` equals the build under test (`04131628cb63e39bb0621e7167ed8bab98a5489b`). | EVALUABLE: holds |
+| D1-D | **Denied-class money invariant:** on a `denied` outcome the receipt carries no charge: `credits_charged` = 0 against `credits_authorized` = 1.0. | EVALUABLE: holds (charged stored as `0E-8`) |
+| D1-E | **Scope-minted trace id:** the trace's id equals the trace id minted in the invoke scope at invoke time. | **NOT-YET-EVALUABLE**: same reason as S1-E and S2-E: this is a mined case, so no minted id was captured at invoke time, and no independent stored record of the minted id exists (no `trace_id` on the receipt; no archived invoke response), so there is nothing to compare the emitted trace id against. |

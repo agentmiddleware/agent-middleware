@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run AMW Preview failure_lab scenarios in isolated E2B sandboxes.
 
-Discovers the sixteen scenarios (T01 through T16) under the local
+Discovers the registered scenarios under the local
 failure_lab package, runs each in its own E2B sandbox (or locally with
 --dry-run), and reports scenario verdicts separately from runner status.
 
@@ -17,6 +17,7 @@ Layouts supported via --repo-root (default: repository root of this file):
 from __future__ import annotations
 
 import argparse
+import ast
 import concurrent.futures
 import contextlib
 import io
@@ -93,10 +94,6 @@ COST_PER_SECOND_USD = 0.000028 + 0.00000225
 # failure_lab Verdict values (gateway/failure_lab/scenarios/base.py). Anything
 # else, including padded or lower-case text, is treated as a malformed report.
 KNOWN_VERDICTS = {"PASS", "FAIL", "OBSERVED", "NOT_APPLICABLE", "NOT_RUN", "ERROR"}
-
-SCENARIO_ID_RE = re.compile(r'test_id\s*=\s*["\'](T\d{2})["\']')
-SCENARIO_TITLE_RE = re.compile(r'title\s*=\s*["\']([^"\']+)["\']')
-SCENARIO_TIER_RE = re.compile(r'tier\s*=\s*["\'](fast|slow)["\']')
 
 TAR_SKIP_DIR_NAMES = {
     ".git",
@@ -246,25 +243,69 @@ def resolve_layout(repo_root: Path) -> LabLayout:
     )
 
 
-def discover_scenarios(layout: LabLayout) -> list[Scenario]:
-    scenarios: list[Scenario] = []
-    for path in sorted(layout.scenarios_dir.glob("t*.py")):
-        text = path.read_text(encoding="utf-8")
-        id_match = SCENARIO_ID_RE.search(text)
-        if not id_match:
+def _assignments(scope: ast.Module | ast.ClassDef) -> dict[str, ast.expr]:
+    """Read direct assignments without importing the target checkout."""
+    values = {}
+    for node in scope.body:
+        if isinstance(node, ast.AnnAssign) and node.value is not None:
+            target = node.target
+        elif isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target = node.targets[0]
+        else:
             continue
-        title_match = SCENARIO_TITLE_RE.search(text)
-        tier_match = SCENARIO_TIER_RE.search(text)
-        scenarios.append(
-            Scenario(
-                test_id=id_match.group(1),
-                title=title_match.group(1) if title_match else path.stem,
-                tier=tier_match.group(1) if tier_match else "slow",
+        if isinstance(target, ast.Name):
+            values[target.id] = node.value
+    return values
+
+
+def discover_scenarios(layout: LabLayout) -> list[Scenario]:
+    """Read each registered class separately, including classes sharing a file."""
+    registry: list[str] | None = None
+    by_name: dict[str, Scenario] = {}
+    for path in sorted(layout.scenarios_dir.glob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        if path.name == "__init__.py":
+            classes = _assignments(tree).get("SCENARIO_CLASSES")
+            if classes is not None:
+                if not isinstance(classes, (ast.Tuple, ast.List)):
+                    die(f"Expected a literal scenario registry in {path}")
+                registry = [
+                    item.id for item in classes.elts if isinstance(item, ast.Name)
+                ]
+                if len(registry) != len(classes.elts):
+                    die(f"Expected class names in the scenario registry in {path}")
+            continue
+        # Older layouts can declare metadata directly at module level.
+        scopes = [tree, *(node for node in tree.body if isinstance(node, ast.ClassDef))]
+        for scope in scopes:
+            fields = {
+                name: value.value
+                for name, value in _assignments(scope).items()
+                if isinstance(value, ast.Constant) and isinstance(value.value, str)
+            }
+            test_id = fields.get("test_id", "")
+            if not re.fullmatch(r"T[0-9]{2}", test_id):
+                continue
+            name = scope.name if isinstance(scope, ast.ClassDef) else path.stem
+            if name in by_name:
+                die(f"Duplicate scenario name {name} in {path}")
+            by_name[name] = Scenario(
+                test_id=test_id,
+                title=fields.get("title", path.stem),
+                tier=fields.get("tier", "slow"),
                 source_file=path,
             )
-        )
+    if registry is None:
+        scenarios = sorted(by_name.values(), key=lambda scenario: scenario.test_id)
+    else:
+        missing = set(registry) - by_name.keys()
+        if missing:
+            die(f"Missing scenario metadata for {', '.join(sorted(missing))}")
+        scenarios = [by_name[name] for name in registry]
     if not scenarios:
         die(f"No scenarios found in {layout.scenarios_dir}")
+    if len({scenario.test_id for scenario in scenarios}) != len(scenarios):
+        die(f"Duplicate scenario ID in {layout.scenarios_dir}")
     return scenarios
 
 
@@ -375,6 +416,12 @@ def _committed_files(
     # A literal pathspec selects tracked files and directories alike.
     # HEAD:path accepts only directory trees as archive roots.
     spec = ["--", rel] if rel not in ("", ".") else []
+    # Drop GIT_DIR and related overrides so -C targets repo_root, not the caller.
+    git_env = {
+        key: os.environ[key]
+        for key in ("PATH", "HOME", "TMPDIR", "LANG")
+        if key in os.environ
+    }
     try:
         archived = subprocess.run(
             [
@@ -390,6 +437,7 @@ def _committed_files(
             capture_output=True,
             check=False,
             timeout=120,
+            env=git_env,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -815,8 +863,14 @@ def _shutdown_watcher() -> None:
     if read_fd is None:
         return
     try:
-        if not os.read(read_fd, 256):
-            return
+        while True:
+            try:
+                data = os.read(read_fd, 256)
+            except InterruptedError:
+                continue
+            if not data:
+                return
+            break
     finally:
         os.close(read_fd)
     _SHUTTING_DOWN.set()
@@ -1191,6 +1245,14 @@ def print_summary(results: list[ScenarioResult], *, dry_run: bool) -> None:
                 print(
                     "      A crash before any reservation or debit can leave the same key safe to retry."
                 )
+            elif row.test_id in ("T17", "T18"):
+                print(
+                    "      The duplicate guard does not match a new permit or a regenerated operation id."
+                )
+            elif row.test_id == "T26":
+                print(
+                    "      A replacement business operation ID falls outside the signed intent guarantee."
+                )
         if row.status == "PASS":
             continue
         if row.sandbox_id:
@@ -1226,7 +1288,7 @@ def print_summary(results: list[ScenarioResult], *, dry_run: bool) -> None:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Run AMW Preview failure_lab scenarios T01-T16, one isolated "
+            "Run AMW Preview failure_lab scenarios, one isolated "
             "E2B sandbox each (or locally with --dry-run)."
         )
     )

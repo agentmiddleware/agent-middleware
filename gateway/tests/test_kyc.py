@@ -30,6 +30,17 @@ def api_headers():
     return {"X-API-Key": "test-key"}
 
 
+@pytest.fixture(autouse=True)
+def _configured_stripe_secret(monkeypatch):
+    """Mark Stripe as configured for mocked Identity session tests.
+
+    Session creation refuses before the SDK call when STRIPE_SECRET_KEY is
+    empty, so a leftover process-global ``stripe.api_key`` cannot authenticate
+    the request. The SDK is mocked below; any non-empty value works.
+    """
+    monkeypatch.setattr(get_settings(), "STRIPE_SECRET_KEY", "configured-in-tests")
+
+
 @pytest.fixture
 async def sponsor_wallet(client, api_headers):
     resp = await client.post(

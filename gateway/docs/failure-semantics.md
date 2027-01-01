@@ -134,6 +134,26 @@ states this limit. What they leave behind differs by reason:
   applies to idempotency records, so a same-key retry answers
   `idempotency_in_progress` until an operator clears the row. Retrying under
   a new key is unaffected.
+- A fault inside a local tool's permit reservation, raised before that
+  reservation's commit is issued and not a write conflict the gateway
+  replays, records nothing. The reservation rolled back, so nothing is
+  reserved or charged and the governed idempotency claim is released. The
+  call answers `internal_error` and a same-key retry executes normally
+  (`test_a_lookup_fault_leaves_the_same_key_retryable`). As in the previous
+  item, this holds when the release runs: if the release fails or the
+  process dies first, the row stays behind and the same key answers
+  `idempotency_in_progress` until an operator clears it. If a human approval
+  was consumed first, it stays consumed and the retry is refused with a
+  signed `human_approval_consumed` denial
+  (`test_a_lookup_fault_after_a_consumed_approval_resolves_the_key`). Two
+  further cases keep the claim, and the same key then answers
+  `idempotency_in_progress`. The first is a request that is cancelled while
+  its reservation is in flight after a human approval was consumed: nothing
+  is reserved, charged or run, but the claim is not released
+  (`test_a_cancelled_approval_gated_request_whose_lookup_faults_keeps_its_key_held`).
+  The second is a fault reported by the commit itself, because the
+  reservation may have been applied
+  (`test_a_reservation_that_committed_keeps_its_key_held`).
 - Arguments to a local tool that do not match its advertised `inputSchema`
   record nothing. The call answers JSON-RPC `-32602` (REST `400`) with
   `invalid_arguments` and a `violations` list of failing paths and JSON
@@ -408,6 +428,10 @@ JSON-RPC id is not part of it, because retries carry fresh ids.
 - **Mutating tools only.** Tools registered `read_only` (for example
   `partner.notes.count`) get no derived key, so an unkeyed call to one is
   refused (below). Undeclared tools are treated as mutating.
+- **Tools that require a client key.** A tool listed in
+  `MCP_IDEMPOTENCY_KEY_REQUIRED_TOOLS` gets no derived key either, so an
+  unkeyed call to it is refused (below). See
+  [request keys](concepts/request-keys.md).
 - **No-effect failures retry.** If the stored result is a refunded
   pre-dispatch failure, the retry moves to the next attempt slot and runs
   again (up to three attempts per window) instead of replaying the failure.
@@ -415,8 +439,8 @@ JSON-RPC id is not part of it, because retries carry fresh ids.
 Two deliberately identical un-keyed calls inside one window still collapse
 into one; clients that need repeats must send their own key. The gateway never mints a
 random per-call key: an unkeyed call with no derived key (a `read_only` tool,
-the window set to `0`, or an enterprise bearer that fails verification) is
-refused with JSON-RPC `-32003` `idempotency_key_required` (HTTP 400 on
+the window set to `0`, a tool listed in `MCP_IDEMPOTENCY_KEY_REQUIRED_TOOLS`,
+or an enterprise bearer that fails verification) is refused with JSON-RPC `-32003` `idempotency_key_required` (HTTP 400 on
 `/mcp/tools/{service_id}/invoke`) before any permit, dispatch, or charge, so
 a retry cannot run or bill twice. A
 governed `/mcp/messages` call without a key is still refused with
@@ -531,8 +555,9 @@ item for manual review. See `tests/test_unsigned_pending_refund_followups.py`,
 5. **There is a blind window after a crash.** A claim is eligible only after
    the fixed 11,430-second idle window and is picked up by the next five-minute
    sweep, in bounded batches; nominal pickup can therefore take about 11,730
-   seconds plus backlog. Backlog is surfaced in
-   `/health/dependencies` and the operator dispatch summary rather than hidden.
+   seconds plus backlog. When a governance pilot feature is enabled, backlog
+   appears in `/v1/pilot/status` for bootstrap administrators. Periodic
+   `mcp_dispatch_operator_alert` cleanup warnings also report backlog.
 6. **Crash proofs are boundary-instrumented.** Faults are injected at the
    durable commit points listed above — not at arbitrary instructions, not
    database failover, not multi-node HA (see PROOF_MATRIX).

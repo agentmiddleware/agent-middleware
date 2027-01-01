@@ -1,0 +1,16 @@
+{
+  "agent": "codex",
+  "correction": "Allow the identical request to resume after explicit approval pauses or an eligible permit-expired denial. Keep the original permit and keys and hold all ambiguous sends.",
+  "date": "2026-12-27",
+  "id": "manual-2026-12-27-42f3e362",
+  "path": "integrations/openai-agent-middleware/src/openai_b2a/runner.py",
+  "pattern": "idempotency-or-replay",
+  "pr": 714,
+  "repo": "agentmiddleware/agent-middleware",
+  "resolved": false,
+  "reviewer": "cursor[bot]",
+  "severity": "blocking",
+  "source": "manual",
+  "url": "https://github.com/agentmiddleware/agent-middleware/pull/714",
+  "wrong": "The dispatch marker permanently blocked even confirmed pre-dispatch denials, including a pending human approval."
+}

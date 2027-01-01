@@ -2,6 +2,8 @@
 
 Run commands from the repository root. See [CONTRIBUTING.md](CONTRIBUTING.md) for the full developer and pull request process.
 
+Before claiming done, Codex, Gemini CLI, and Cursor must follow [.claude/skills/verify/SKILL.md](.claude/skills/verify/SKILL.md). Product principles live in [docs/PRODUCT_PRINCIPLES.md](docs/PRODUCT_PRINCIPLES.md). The gateway threat model is [gateway/docs/threat-model.md](gateway/docs/threat-model.md).
+
 ## Setup
 
 Use Python 3.11 or newer and `uv`. CI tests Python 3.11 through 3.14; the commands below use 3.12, which CI uses for quality checks. Install gateway test dependencies from `gateway/requirements.txt` and the local SDK with its `verify` extra, as in [CI](.github/workflows/ci.yml):
@@ -9,6 +11,18 @@ Use Python 3.11 or newer and `uv`. CI tests Python 3.11 through 3.14; the comman
 ```bash
 uv run --no-project --isolated --python 3.12 --with-requirements gateway/requirements.txt --with-editable './sdk/python[verify]' python -m pytest --version
 ```
+
+## E2B execution
+
+For authorized, nonsensitive AMW checks with a configured E2B project, default to
+the smallest matching [E2B job](scripts/e2b/README.md). Use `amw-e2b` if installed,
+or `uv run --no-env-file --locked --python 3.12 scripts/e2b/jobs.py`. Use `lab` for
+failure scenarios and `agent` for standalone snippets. Prefer the pinned private
+build for project jobs. If dependency inputs change, review them before rebuilding.
+Never silently switch to online setup. Verify the commit and actual
+results, including skips and cleanup. The remote job tests committed code. Test
+uncommitted work separately within local permissions. Keep secrets, live services,
+migrations, deployments and required CI gates on their approved paths.
 
 ## Test
 
@@ -67,6 +81,8 @@ uv build sdk/python --out-dir /tmp/amw-build
 - The main ruleset requires linear history, resolved review threads, a passing `CI result`, and `gitleaks`. [Main ruleset](gateway/docs/PROOF_MATRIX.md)
 - Confirm a single Alembic head with `alembic heads` before migration work. [Partner runbook](gateway/docs/partner-first-tool-runbook.md)
 - Add or update tests for behavior changes. [Pull request template](.github/PULL_REQUEST_TEMPLATE.md)
+- Product principles for product and docs work. [PRODUCT_PRINCIPLES.md](docs/PRODUCT_PRINCIPLES.md)
+- Gateway authentication, billing, and invocation threats. [Threat model](gateway/docs/threat-model.md)
 
 ## Correction loop
 

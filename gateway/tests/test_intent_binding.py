@@ -12,7 +12,6 @@ import json
 import time
 import uuid
 
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from httpx import ASGITransport, AsyncClient
 import pytest
 from sqlalchemy import event, select
@@ -33,7 +32,6 @@ from app.services.intents import (
     IntentError,
     execution_reference,
     intent_in_use,
-    logical_intent_hash,
     verify_intent,
 )
 from app.services.jcs import dumps
@@ -44,6 +42,7 @@ from app.services.mcp_dispatch_attempts import (
 )
 from app.services.ownership import CallerIdentity
 from app.services.service_registry import get_service_registry
+from tests.support.signed_intent_fixture import SignedIntentFixture, base64url
 from tests.test_mcp_idempotency_key_validation import MCP_HEADERS
 from tests.test_mcp_upstream_governed import (
     FakeUpstreamExecutor,
@@ -59,76 +58,9 @@ _TOOL = "test.intent"
 _ARGS = {"message": "hello"}
 
 
-def _b64(data):
-    return base64.urlsafe_b64encode(data).decode().rstrip("=")
-
-
 @dataclass
-class _Pilot:
-    issuer: Ed25519PrivateKey
-    executor: Ed25519PrivateKey
-    policy: dict[str, str]
-    operation: str
+class _Pilot(SignedIntentFixture):
     upstream: FakeUpstreamExecutor
-
-    def sign(self, agent, *, forged_origin=False, forged_authorizer=False, **changes):
-        now = int(time.time())
-        grant = {
-            **{
-                k: v
-                for k, v in self.policy.items()
-                if k not in ("public_key", "executor_public_key")
-            },
-            "version": "amw-intent-v1",
-            "alg": "Ed25519",
-            "wallet_id": agent["agent_wallet_id"],
-            "key_id": agent["key_id"],
-            "permit_id": agent["permit_id"],
-            "tool": _TOOL,
-            "effect_hash": hashlib.sha256(dumps(_ARGS)).hexdigest(),
-            "business_operation_id": self.operation,
-            "intent_hash": logical_intent_hash(
-                self.policy["principal"], self.policy["provider_target"], self.operation
-            ),
-            "nbf": now - 60,
-            "exp": now + 120,
-            "maxUses": 1,
-            "nonce": uuid.uuid4().hex,
-            **changes,
-        }
-        authorizer = self.executor if forged_authorizer else self.issuer
-        signature = _b64(authorizer.sign(dumps(grant)))
-        signer = self.issuer if forged_origin else self.executor
-        proof = _b64(signer.sign(dumps(["amw-origin-v1", grant, signature])))
-        return _b64(
-            dumps({"grant": grant, "signature": signature, "origin_signature": proof})
-        )
-
-    async def issue(self, client, *, outcome_contract=None):
-        agent = await provision_agent_wallet(client)
-        wallet_id = agent["agent_wallet_id"]
-        wallet = await client.get(
-            f"/v1/billing/wallets/{wallet_id}", headers=BOOTSTRAP_HEADERS
-        )
-        permit = await client.post(
-            "/v1/permits",
-            headers={**BOOTSTRAP_HEADERS, "Idempotency-Key": uuid.uuid4().hex},
-            json={
-                "issuer_wallet_id": wallet_id,
-                "subject_wallet_id": wallet_id,
-                "subject_key_id": agent["key_id"],
-                "allowed_tools": [_TOOL],
-                "scopes": [f"tool:{_TOOL}:invoke", "billing:charge"],
-                "max_credits": wallet.json()["balance"],
-                "business_operation_id": self.operation,
-                "outcome_contract": outcome_contract,
-                "expires_at": (utc_now() + timedelta(minutes=30)).isoformat(),
-            },
-        )
-        assert permit.status_code == 201, permit.text
-        agent["permit_id"] = permit.json()["permit_id"]
-        agent["header"] = self.sign(agent)
-        return agent
 
     async def issue_action(self, client, *, implicit_default=False):
         registry = get_service_registry()
@@ -197,33 +129,18 @@ class _Upstream(FakeUpstreamExecutor):
 
 @pytest.fixture
 def pilot(monkeypatch):
-    issuer = Ed25519PrivateKey.generate()
-    executor = Ed25519PrivateKey.generate()
-    policy = {
-        **{
-            k: uuid.uuid4().hex
-            for k in (
-                "principal",
-                "authorizer",
-                "executor",
-                "audience",
-                "provider_target",
-                "kid",
-                "executor_kid",
-            )
-        },
-        "upstream_origin": "https://partner.example",
-        "upstream_tool_name": "partner.echo",
-        "policy_hash": hashlib.sha256(uuid.uuid4().bytes).hexdigest(),
-        "public_key": _b64(issuer.public_key().public_bytes_raw()),
-        "executor_public_key": _b64(executor.public_key().public_bytes_raw()),
-    }
-    monkeypatch.setattr(get_settings(), "MCP_INTENT_POLICIES", {_TOOL: policy})
+    fixture = _Pilot(
+        tool_name=_TOOL,
+        arguments=_ARGS,
+        upstream_origin="https://partner.example",
+        upstream_tool_name="partner.echo",
+        upstream=_Upstream("success"),
+    )
+    monkeypatch.setattr(get_settings(), "MCP_INTENT_POLICIES", {_TOOL: fixture.policy})
     monkeypatch.setattr(get_settings(), "ENABLE_STANDARD_MCP_ENDPOINT", True)
-    upstream = _Upstream("success")
-    _register_upstream(_TOOL, upstream)
+    _register_upstream(_TOOL, fixture.upstream)
     try:
-        yield _Pilot(issuer, executor, policy, uuid.uuid4().hex, upstream)
+        yield fixture
     finally:
         get_service_registry().unregister_local(_TOOL)
 
@@ -293,7 +210,7 @@ async def test_intent_signed_origin_and_exact_binding(pilot, client):
     with pytest.raises(IntentError, match="intent_policy_invalid"):
         _verify(agent, tool_name=uuid.uuid4().hex)
     with pytest.raises(IntentError, match="intent_invalid"):
-        _verify(agent, header=_b64(b'{"grant":{},"grant":{}}'))
+        _verify(agent, header=base64url(b'{"grant":{},"grant":{}}'))
     with pytest.raises(IntentError, match="intent_required"):
         _verify(agent, header=None)
     assert not await intent_in_use(_verify(agent))

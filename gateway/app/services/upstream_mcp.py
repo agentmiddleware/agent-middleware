@@ -36,6 +36,10 @@ from mcp.types import CallToolResult
 from pydantic import SecretStr, ValidationError
 
 from ..core.config import Settings, get_settings
+from ..core.runtime_degradation import (
+    clear_upstream_mcp_tool_unavailable,
+    mark_upstream_mcp_tool_unavailable,
+)
 from ..core.trust_mode import is_production_like_environment
 from ..core.url_guard import address_is_blocked, is_ambiguous_ipv4_literal
 from ..schemas.billing import ServiceCategory
@@ -141,6 +145,14 @@ class UpstreamMcpConfigurationError(UpstreamMcpPreDispatchError):
     def __init__(self, detail: str) -> None:
         super().__init__("upstream_mcp_configuration_invalid")
         self.detail = detail
+
+
+class UpstreamMcpToolCardinalityError(UpstreamMcpConfigurationError):
+    """The configured upstream tool is missing from or duplicated in tools/list."""
+
+    def __init__(self, detail: str, *, match_count: int) -> None:
+        super().__init__(detail)
+        self.match_count = match_count
 
 
 class DemoEchoFailureReason(StrEnum):
@@ -1053,8 +1065,9 @@ class UpstreamMcpAdapter:
             ) from None
 
         if not self.configuration.multi_tool_enabled and len(matches) != 1:
-            raise UpstreamMcpConfigurationError(
-                "configured upstream tool must appear exactly once in tools/list"
+            raise UpstreamMcpToolCardinalityError(
+                "configured upstream tool must appear exactly once in tools/list",
+                match_count=len(matches),
             )
         if self.configuration.multi_tool_enabled:
             names = [tool.name for tool in matches]
@@ -1429,7 +1442,18 @@ def demo_echo_registration_issue(
         and not is_production_like_environment(settings.ENVIRONMENT)
     )
     if record.get("execution_backend") == "local":
-        if not allow_local:
+        # The ENABLE_PARTNER_ECHO_TOOL opt-in is a deliberate, harmless
+        # in-process registration, so it stays usable for the demo in
+        # production-like (staging) environments where arbitrary local
+        # executors are refused. Price/executor checks below still apply.
+        allow_opt_in_partner_echo = False
+        if not settings.MCP_DEMO_ECHO_ENABLED and (settings.ENABLE_PARTNER_ECHO_TOOL):
+            from .partner_echo_tool import is_partner_echo_local_registration
+
+            allow_opt_in_partner_echo = is_partner_echo_local_registration(
+                record, active.get_local_func(DEMO_TOOL)
+            )
+        if not allow_local and not allow_opt_in_partner_echo:
             return DemoEchoFailureReason.LOCAL_EXECUTOR_NOT_ALLOWED
         if not callable(active.get_local_func(DEMO_TOOL)):
             return DemoEchoFailureReason.EXECUTOR_MISSING
@@ -1562,6 +1586,7 @@ async def register_configured_upstream_mcp(
     active_settings = settings or get_settings()
     active_registry = registry or get_service_registry()
     active_registry.unregister_execution_backend("upstream_mcp")
+    clear_upstream_mcp_tool_unavailable()
     if not active_settings.MCP_UPSTREAM_ENABLED:
         if active_settings.MCP_DEMO_ECHO_ENABLED:
             logger.warning(
@@ -1579,10 +1604,31 @@ async def register_configured_upstream_mcp(
         http_client=http_client,
         resolver=resolver,
     )
-    if configuration.multi_tool_enabled:
-        discovered_tools = await adapter.discover_tools()
-    else:
-        discovered_tools = [await adapter.discover_tool()]
+    try:
+        if configuration.multi_tool_enabled:
+            discovered_tools = await adapter.discover_tools()
+        else:
+            discovered_tools = [await adapter.discover_tool()]
+    except UpstreamMcpToolCardinalityError as exc:
+        if active_settings.MCP_UPSTREAM_REQUIRED:
+            raise
+        # Opt-in degraded startup: keep serving, but make the gap loud and
+        # visible. The tool stays unregistered, so calls to it fail closed.
+        logger.error(
+            "upstream_mcp_configuration_invalid: %s "
+            "(configured tool %r matched %d tools/list entries); "
+            "MCP_UPSTREAM_REQUIRED=false, so startup continues with the "
+            "upstream tool unregistered and /health/dependencies degraded",
+            exc.detail,
+            configuration.tool_name,
+            exc.match_count,
+            extra={
+                "reason_code": "upstream_mcp_tool_unavailable",
+                "match_count": exc.match_count,
+            },
+        )
+        mark_upstream_mcp_tool_unavailable(exc.detail)
+        discovered_tools = []
     bindings = []
     public_ids: set[str] = set()
     for discovered in discovered_tools:
@@ -1657,4 +1703,6 @@ async def register_configured_upstream_mcp(
                 failure_reason.value,
                 extra={"reason_code": failure_reason.value},
             )
+    if not registered:
+        return None
     return registered if configuration.multi_tool_enabled else registered[0]

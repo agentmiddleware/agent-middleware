@@ -32,7 +32,7 @@ import os
 import secrets
 import time
 import uuid
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -314,6 +314,10 @@ def boot_standalone_environment(
             "MCP_UPSTREAM_DUPLICATE_GUARD": "auto",
             "MCP_UPSTREAM_DUPLICATE_GUARD_OVERRIDES": "",
             "MCP_UPSTREAM_DUPLICATE_WINDOW_SECONDS": "86400",
+            # The signed intent pilot is off unless a scenario turns it on for
+            # its own configurations (T20); an ambient policy must not reach
+            # the others.
+            "MCP_INTENT_POLICIES": "{}",
             "MCP_UPSTREAM_ENABLED": "false",
             "TRUST_SIGNING_KEY_ID": "failure-lab-ephemeral-ed25519",
             "TRUST_SIGNING_PRIVATE_KEY_B64": seed,
@@ -472,6 +476,7 @@ class GatewayUnderTest:
         recipient_domain: str | None = None,
         requires_human_approval: bool = False,
         bind_key: bool = True,
+        business_operation_id: str | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {
             "issuer_wallet_id": tenant.wallet_id,
@@ -493,6 +498,8 @@ class GatewayUnderTest:
             body["aggregate_value_cap"] = str(aggregate_value_cap)
         if recipient_domain is not None:
             body["recipient_domain"] = recipient_domain
+        if business_operation_id is not None:
+            body["business_operation_id"] = business_operation_id
         return await self._post(
             "/v1/permits",
             json=body,
@@ -550,6 +557,7 @@ class GatewayUnderTest:
         identity: OperationIdentity,
         arguments: dict[str, Any],
         tool: str = GATEWAY_TOOL_ID,
+        extra_headers: Mapping[str, str] | None = None,
     ) -> GatewayOutcome:
         body = self.jsonrpc_body(
             tenant,
@@ -561,7 +569,9 @@ class GatewayUnderTest:
         started = time.perf_counter()
         try:
             response = await self.client.post(
-                "/mcp/messages", json=body, headers=tenant.headers
+                "/mcp/messages",
+                json=body,
+                headers={**tenant.headers, **(extra_headers or {})},
             )
         except BaseException as exc:  # noqa: BLE001 - a simulated death is a BaseException
             if is_process_death(exc):
@@ -663,6 +673,7 @@ class GatewayUnderTest:
         identity: OperationIdentity,
         arguments: dict[str, Any],
         tool: str = GATEWAY_TOOL_ID,
+        extra_headers: Mapping[str, str] | None = None,
     ) -> GatewayOutcome:
         """The REST transport of the same governed call."""
         body = {
@@ -676,7 +687,9 @@ class GatewayUnderTest:
         }
         started = time.perf_counter()
         response = await self.client.post(
-            f"/mcp/tools/{tool}/invoke", json=body, headers=tenant.headers
+            f"/mcp/tools/{tool}/invoke",
+            json=body,
+            headers={**tenant.headers, **(extra_headers or {})},
         )
         latency_ms = (time.perf_counter() - started) * 1000
         data = response.json()
@@ -712,6 +725,48 @@ class GatewayUnderTest:
         )
 
     # -- observation (gateway-reported) ----------------------------------
+
+    async def intent_binding(self, intent_hash: str) -> dict[str, Any] | None:
+        """The signed intent pilot's reservation for one operation, if any.
+
+        Hashes and ids only: the header and the signatures are never stored by
+        the gateway and never read here. ``None`` when no binding exists.
+        """
+        from sqlalchemy import select
+
+        from app.db.database import get_session_factory
+        from app.db.intent_models import IntentBindingModel
+        from app.db.models import McpDispatchAttemptModel
+
+        factory = get_session_factory()
+        async with factory() as session:
+            binding = (
+                await session.execute(
+                    select(IntentBindingModel).where(
+                        IntentBindingModel.intent_hash == intent_hash
+                    )
+                )
+            ).scalar_one_or_none()
+            if binding is None:
+                return None
+            attempt = (
+                await session.execute(
+                    select(McpDispatchAttemptModel).where(
+                        McpDispatchAttemptModel.attempt_id == binding.attempt_id
+                    )
+                )
+            ).scalar_one_or_none()
+            return {
+                "intent_hash": binding.intent_hash,
+                "attempt_id": binding.attempt_id,
+                # The gateway's authorization_hash: sha256 of the canonical
+                # grant. Named so the evidence redactor does not blank it.
+                "grant_sha256": binding.authorization_hash,
+                "policy_fingerprint": binding.policy_fingerprint,
+                "consumed": binding.consumed_at is not None,
+                "attempt_permit_id": attempt.permit_id if attempt else None,
+                "attempt_state": attempt.state if attempt else None,
+            }
 
     async def snapshot(self, tenant: Tenant) -> GatewaySnapshot:
         from sqlalchemy import select

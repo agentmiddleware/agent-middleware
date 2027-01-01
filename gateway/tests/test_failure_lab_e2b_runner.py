@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 import runpy
 import signal
 import subprocess
@@ -76,9 +77,47 @@ def dry_run(monkeypatch, capsys):
     return invoke
 
 
+def test_discovery_agrees_with_the_scenario_registry():
+    """The host must discover every registered class in registry order."""
+    from failure_lab.scenarios import SCENARIO_CLASSES
+
+    runner = runpy.run_path(str(RUNNER))
+    layout = runner["resolve_layout"](RUNNER.parents[2])
+    discovered = runner["discover_scenarios"](layout)
+    assert [(item.test_id, item.title, item.tier) for item in discovered] == [
+        (scenario.test_id, scenario.title, scenario.tier)
+        for scenario in SCENARIO_CLASSES
+    ]
+
+
+def test_shared_scenario_file_respects_registry_and_tier_without_import(tmp_path):
+    runner = runpy.run_path(str(RUNNER))
+    directory = tmp_path / "failure_lab" / "scenarios"
+    directory.mkdir(parents=True)
+    (directory / "__init__.py").write_text(
+        "SCENARIO_CLASSES = (First, Second)\n", encoding="utf-8"
+    )
+    (directory / "controls.py").write_text(
+        'raise AssertionError("host must not import scenarios")\n'
+        'class Second:\n    test_id = "T26"\n    title = "Second"\n    tier = "fast"\n'
+        'class Unregistered:\n    test_id = "T25"\n    tier = "fast"\n'
+        'class First:\n    test_id = "T24"\n    title = "First"\n    tier = "slow"\n',
+        encoding="utf-8",
+    )
+    discovered = runner["discover_scenarios"](runner["resolve_layout"](tmp_path))
+    assert [item.test_id for item in discovered] == ["T24", "T26"]
+    fast = runner["select_scenarios"](discovered, tests=None, tier="fast")
+    assert [item.title for item in fast] == ["Second"]
+
+
 @pytest.mark.parametrize(
     ("test_id", "explanation"),
-    [("T04", "same key safe to retry")],
+    [
+        ("T04", "same key safe to retry"),
+        ("T17", "does not match a new permit or a regenerated operation id"),
+        ("T18", "does not match a new permit or a regenerated operation id"),
+        ("T26", "outside the signed intent guarantee"),
+    ],
 )
 def test_expected_failure_is_visible_even_when_runner_passes(
     dry_run, test_id, explanation
@@ -473,6 +512,41 @@ def test_die_after_install_unblocks_signal_watcher():
         runner["_stop_shutdown_watcher"]()
         for watcher in watchers:
             watcher.join(timeout=2.0)
+
+
+def test_watcher_retries_interrupted_read_and_still_kills(monkeypatch):
+    """An InterruptedError on the watcher read must not skip the kill pass.
+
+    Current main reads the wakeup pipe once. If that read raises
+    InterruptedError, the watcher thread dies and tracked sandboxes are not
+    killed. The retry loop must keep reading and still run the kill pass.
+    """
+    runner = runpy.run_path(str(RUNNER))
+    globals_ = runner["_shutdown_watcher"].__globals__
+    kills: list[str] = []
+    globals_["_LIVE_SANDBOXES"].add(_FakeSandbox("sbx-int", kills))
+
+    real_read = os.read
+    interrupted = {"done": False}
+
+    def _read_once_interrupted(fd: int, n: int) -> bytes:
+        if fd == globals_["_WAKEUP_R"] and not interrupted["done"]:
+            interrupted["done"] = True
+            raise InterruptedError()
+        return real_read(fd, n)
+
+    monkeypatch.setattr(os, "read", _read_once_interrupted)
+    runner["_install_signal_handlers"]()
+    try:
+        runner["_begin_shutdown"]()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and kills != ["sbx-int"]:
+            time.sleep(0.01)
+        assert interrupted["done"] is True
+        assert kills == ["sbx-int"]
+        assert globals_["_KILL_PASS_STARTED"].is_set()
+    finally:
+        runner["_stop_shutdown_watcher"]()
 
 
 def test_payload_refuses_pack_path_symlink_to_filtered_directory(tmp_path, capsys):

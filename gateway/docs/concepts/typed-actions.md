@@ -128,3 +128,45 @@ requirement. The fixture example demonstrates successful issuance and execution,
 local preflight refusal, gateway refusal when preflight is bypassed, and a retry
 that returns the original receipt ID without network access or real money movement.
 The gateway records fixture credit charges in a temporary local database.
+
+## Refund action qualification (isolated staging fixture)
+
+Before any live refund action is considered for rollout, qualify one reviewed
+binding in an isolated fixture. The R06 fixture lives under
+`gateway/tests/support/refund_action_fixture.py` and is exercised by
+`gateway/tests/test_refund_action_qualification.py`. It is not a live staging
+or production deployment.
+
+Scope of that fixture:
+
+- One closed input schema: `payment_reference` (string), `amount_minor`
+  (positive integer minor units), and explicit `currency` (required, no
+  default). Unknown properties are rejected.
+- One pinned deployment authority, public tool ID, upstream origin, upstream
+  tool name, schema ID, and schema version. `refund_action_binding` computes
+  `upstream_action_binding_hash` from that descriptor. The mount helper itself
+  only rejects a foreign public tool ID. The service registry rejects a binding
+  whose hash does not match the registered origin, tool name, and schema. The
+  qualification tests cover digest drift, mismatched registration, and
+  destination drift after a permit is issued.
+- A recording executor only. No payment provider credentials, no real refund,
+  and no network money movement.
+- Action issuance is mounted only while the fixture context is held. Fresh
+  gateway startup, including a reviewed staging-like configuration with proof
+  surfaces and a refund-shaped upstream, still omits `/v1/action-permits`.
+- An independent sponsor issues for a wallet-bound subject key. Self-issuance,
+  unsupported constraints, and an ordinary tool permit against the protected
+  binding are refused. The SDK preflight and the gateway each refuse a changed
+  valid payload.
+- One valid call plus an identical retry (or a fresh caller key for the same
+  action identity) yields one recorded effect, one debit, and one receipt
+  identity. The six action-binding fields on the receipt match the issued
+  permit.
+- After the fixture unmounts issuance and unregisters the tool, the original
+  signed portable receipt remains offline-verifiable. Stopping issuance and
+  admission does not remove verification or recovery material.
+
+Record observed revision, image digest, binding digest, and redacted evidence
+under the [schema 042 rollout review](../schema-042-rollout.md) process. Do not
+change the deployed schema from this qualification. A separate, reviewed
+rollout is required before any live issuance or admission of a refund action.

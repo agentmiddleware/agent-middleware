@@ -181,15 +181,25 @@ print(json.dumps(paths))
 
 
 @pytest.mark.parametrize(
-    ("environment", "proof_surfaces", "upstream_enabled"),
+    ("environment", "proof_surfaces", "upstream_enabled", "upstream_tool", "public_id"),
     [
-        ("local", "false", "false"),
-        ("local", "true", "true"),
-        ("production", "false", "true"),
+        ("local", "false", "false", "pay", "partner.pay"),
+        ("local", "true", "true", "pay", "partner.pay"),
+        ("production", "false", "true", "pay", "partner.pay"),
+        # Reviewed staging configuration outside the R06 refund fixture: proof
+        # surfaces and a refund-shaped upstream still must not advertise or
+        # accept action issuance. Only an explicit fixture mounts the route.
+        (
+            "staging",
+            "true",
+            "true",
+            "apply_refund",
+            "fixture.refund.apply",
+        ),
     ],
 )
 def test_fresh_app_keeps_action_issuance_frozen(
-    environment, proof_surfaces, upstream_enabled
+    environment, proof_surfaces, upstream_enabled, upstream_tool, public_id
 ):
     """Neither startup flags nor an upstream config advertise unbound issuance."""
     script = """
@@ -214,8 +224,8 @@ asyncio.run(probe())
         ENABLE_PROOF_SURFACES=proof_surfaces,
         MCP_UPSTREAM_ENABLED=upstream_enabled,
         MCP_UPSTREAM_URL="https://fixture.invalid/mcp",
-        MCP_UPSTREAM_TOOL_NAME="pay",
-        MCP_UPSTREAM_PUBLIC_TOOL_ID="partner.pay",
+        MCP_UPSTREAM_TOOL_NAME=upstream_tool,
+        MCP_UPSTREAM_PUBLIC_TOOL_ID=public_id,
         MCP_UPSTREAM_BEARER_TOKEN="synthetic-fixture-token",
         STATE_BACKEND="memory",
         VALID_API_KEYS="test-key",

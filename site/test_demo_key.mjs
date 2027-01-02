@@ -414,6 +414,31 @@ test("utm-capture.js and demo-key.js share one classic-script global", () => {
   assert.equal(JSON.parse(session.get("amwDemoKeyUtm")).utm_source, "newsletter");
 });
 
+test("demo-key walkthrough requests at most a 120-second demo permit", () => {
+  assert.doesNotMatch(pageHtml, /timedelta\(\s*minutes\s*=\s*15\s*\)/);
+  assert.doesNotMatch(pageHtml, /\b15[\s-]*minute(?:s)?\b/i);
+  assert.doesNotMatch(commandTemplate, /minutes\s*=\s*(?:1[5-9]|[2-9]\d+)\b/);
+
+  const secondWindows = [...commandTemplate.matchAll(/timedelta\(\s*seconds\s*=\s*(\d+)\s*\)/g)]
+    .map((match) => Number(match[1]));
+  const minuteWindows = [...commandTemplate.matchAll(/timedelta\(\s*minutes\s*=\s*(\d+)\s*\)/g)]
+    .map((match) => Number(match[1]));
+  assert.ok(
+    secondWindows.length + minuteWindows.length > 0,
+    "expected a sample permit expiry window in the walkthrough commands",
+  );
+  for (const seconds of secondWindows) {
+    assert.ok(seconds <= 120, `sample permit window ${seconds}s exceeds 120s`);
+  }
+  for (const minutes of minuteWindows) {
+    assert.ok(minutes * 60 <= 120, `sample permit window ${minutes}m exceeds 120s`);
+  }
+
+  assert.match(pageHtml, /at most 2 minutes \(120 seconds\)/);
+  assert.match(commandTemplate, /permit\.get\("expires_at"\)/);
+  assert.match(commandTemplate, /permit\.get\("scopes"\)/);
+});
+
 test("the walkthrough binds an explicit permit and reuses a single MCP request key", () => {
   assert.match(commandTemplate, /curl -fsS -X POST "\$API\/mcp"/);
   assert.match(commandTemplate, /Accept: application\/json, text\/event-stream/);

@@ -18,7 +18,9 @@ AMW requires a signed permit for risky agent tool calls. For each accepted reque
 
 **Limits:** AMW is not exactly once. The upstream tool must honor the forwarded key. A delivery_uncertain outcome needs reconciliation.
 
-**Status:** Preview, solo maintainer. We are looking for design partners with one real consequential tool.
+**Status:** Preview, pre release, solo maintained. There are no
+production deployments to point to. We are looking for design
+partners with one real consequential tool.
 Site and docs: https://www.agentmiddleware.dev · Python SDK: https://pypi.org/project/amw-sdk/
 
 Install the gateway from source. The [Python SDK](sdk/python/README.md) is available on [PyPI](https://pypi.org/project/amw-sdk/) as `amw-sdk`.

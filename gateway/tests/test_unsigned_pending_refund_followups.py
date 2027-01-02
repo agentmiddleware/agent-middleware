@@ -56,6 +56,8 @@ from app.services.refund_reconciliation import (
     get_refund_reconciliation_service,
 )
 from app.services.service_registry import get_service_registry
+from app.services.forwarded_idempotency_key import forwarded_idempotency_key_hash
+from app.services.receipts import get_receipt_service
 from app.services.signing_keys import SigningKeyError, get_signing_key_service
 from tests.test_mcp_upstream_governed import (
     FakeUpstreamExecutor,
@@ -499,6 +501,48 @@ async def test_a_reservation_still_held_keeps_the_unsigned_pending_refund(
         _item, already = await service.retry(receipt.receipt_id)
         assert already is True
         assert await _spent(case["permit_id"]) == 0
+    finally:
+        get_service_registry().unregister_local(case["tool_name"])
+
+
+@pytest.mark.asyncio
+async def test_unsigned_marker_preserves_forwarded_idempotency_key_hash(
+    client: AsyncClient, clean_database: None
+) -> None:
+    """Delayed signing must keep the hash the live path would have signed.
+
+    After an upstream dispatch, refund failure, and SigningKeyError, the
+    unsigned marker must store ``forwarded_idempotency_key_hash``. Signing
+    later must recreate the receipt with that same member. Omitting it from
+    the marker used to drop provenance on the delayed path only.
+    """
+    case = await _upstream_refund_failure(
+        client,
+        suffix="fwd-hash-unsigned",
+        refund_fault="refund",
+        key_lost="after_audit",
+    )
+    try:
+        attempt = await _attempt(case["attempt_id"])
+        assert attempt.forwarded_idempotency_key is not None
+        expected = forwarded_idempotency_key_hash(attempt.forwarded_idempotency_key)
+
+        stored = json.loads((await _record(case["record_id"])).response_json or "{}")
+        marker = stored[UNSIGNED_RECEIPT_KEY]
+        assert marker["inputs"]["forwarded_idempotency_key_hash"] == expected
+
+        await _set_signing_key_status(case["key_id"], "active")
+        assert await get_refund_reconciliation_service().sign_unsigned_pending() == (
+            1,
+            0,
+        )
+        (receipt,) = await _receipts_of(case["attempt_id"])
+        assert receipt.outcome == "failed_unrefunded"
+        assert receipt.forwarded_idempotency_key_hash == expected
+        signing = await get_receipt_service().signing_input(receipt.receipt_id)
+        assert signing is not None
+        assert expected in signing
+        assert attempt.forwarded_idempotency_key not in signing
     finally:
         get_service_registry().unregister_local(case["tool_name"])
 

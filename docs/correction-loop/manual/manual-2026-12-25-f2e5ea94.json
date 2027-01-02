@@ -1,0 +1,16 @@
+{
+  "agent": "cursor",
+  "correction": "Answer the completed status lookup with the persisted forwarded fwd1 key, matching the sibling fixture",
+  "date": "2026-12-25",
+  "id": "manual-2026-12-25-f2e5ea94",
+  "path": "gateway/tests/test_reference_status_lookup.py",
+  "pattern": "idempotency-or-replay",
+  "pr": 451,
+  "repo": "agentmiddleware/agent-middleware",
+  "resolved": false,
+  "reviewer": "grok",
+  "severity": "blocking",
+  "source": "manual",
+  "url": "https://github.com/agentmiddleware/agent-middleware/pull/451",
+  "wrong": "Status lookup fixture answered with the raw caller idempotency key after the stack merge with #564"
+}

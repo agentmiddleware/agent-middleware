@@ -38,6 +38,7 @@ RECEIPT_PROVENANCE_FIELDS = (
     "counterparty",
     "sequence",
     "prev_receipt_digest",
+    "forwarded_idempotency_key_hash",
 )
 # Additive Preview fields from 063_tool_capability_snapshot (SEL-863).
 # Legacy rows stay NULL; null does not claim upstream once-only behavior.

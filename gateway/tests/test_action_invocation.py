@@ -2,7 +2,20 @@ from dataclasses import replace
 
 import pytest
 
+from sqlalchemy import select
+
+from app.db.database import get_session_factory
+from app.db.models import (
+    LedgerEntryModel,
+    McpDispatchAttemptModel,
+    PermitModel,
+    ReceiptModel,
+)
 from app.services import action_permits
+from app.services.forwarded_idempotency_key import forwarded_idempotency_key_hash
+from app.services.idempotency import ACTION_MCP_IDEMPOTENCY_ENDPOINT
+from app.services.mcp_dispatch_attempts import get_mcp_dispatch_attempt_service
+from app.services.mcp_dispatch_reconciliation import McpDispatchReconciliationService
 from tests.test_action_permits import BINDING
 from tests.test_permit_signing_input_snapshot import _base_model
 
@@ -472,15 +485,6 @@ async def test_lost_binding_fails_closed_on_replay(action_runtime, remove):
 
 @pytest.mark.anyio
 async def test_action_native_key_and_accounting_chain(action_runtime):
-    from sqlalchemy import select
-    from app.db.database import get_session_factory
-    from app.db.models import (
-        PermitModel,
-        McpDispatchAttemptModel,
-        LedgerEntryModel,
-        ReceiptModel,
-    )
-
     response = await invoke_action(action_runtime, "standard", "caller-key")
     assert "error" not in response.json(), response.text
     owner = (await action_rows())[0]
@@ -514,7 +518,36 @@ async def test_action_native_key_and_accounting_chain(action_runtime):
     assert (
         action_runtime[3].calls[0]["idempotency_key"] == identity.native_idempotency_key
     )
+    assert attempts[0].forwarded_idempotency_key == identity.native_idempotency_key
+    assert receipts[0].forwarded_idempotency_key_hash == forwarded_idempotency_key_hash(
+        identity.native_idempotency_key
+    )
     assert action_runtime[3].calls[0]["arguments"]["currency"] == "USD"
+
+
+@pytest.mark.anyio
+async def test_action_dispatch_status_lookup_uses_persisted_native_key(action_runtime):
+    response = await invoke_action(action_runtime, "standard", "caller-lookup-key")
+    assert "error" not in response.json(), response.text
+    async with get_session_factory()() as session:
+        attempts = list(
+            (await session.execute(select(McpDispatchAttemptModel))).scalars()
+        )
+        receipts = list((await session.execute(select(ReceiptModel))).scalars())
+        permit = await session.get(PermitModel, action_runtime[2])
+    assert len(attempts) == len(receipts) == 1
+    identity = action_permits.action_execution_identity(permit, BINDING)
+    native_key = identity.native_idempotency_key
+    assert attempts[0].forwarded_idempotency_key == native_key
+    assert receipts[0].forwarded_idempotency_key_hash == forwarded_idempotency_key_hash(
+        native_key
+    )
+    context = await get_mcp_dispatch_attempt_service().get_context(
+        attempts[0].attempt_id
+    )
+    assert context is not None
+    assert context.endpoint == ACTION_MCP_IDEMPOTENCY_ENDPOINT
+    assert McpDispatchReconciliationService._status_forwarded_key(context) == native_key
 
 
 @pytest.mark.anyio

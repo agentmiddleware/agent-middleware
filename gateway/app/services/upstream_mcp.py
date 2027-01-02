@@ -1219,6 +1219,11 @@ class UpstreamMcpAdapter:
                 except UpstreamMcpDispatchClaimUnavailableError as exc:
                     dispatch_claim_unavailable = exc
                     raise
+                except UpstreamMcpDeliveryUncertainError:
+                    # The router acquired the claim, but a subsequent checkpoint
+                    # failed. The upstream call is still prevented.
+                    dispatch_started = True
+                    raise
                 except Exception:
                     raise UpstreamMcpPreDispatchError(
                         "upstream_dispatch_checkpoint_failed"

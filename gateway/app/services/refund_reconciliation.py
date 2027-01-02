@@ -190,6 +190,7 @@ class RefundReconciliationService:
         response_hash_override: str | None = None,
         counterparty: str | None = None,
         request_hash: str | None = None,
+        forwarded_idempotency_key_hash: str | None = None,
         _from_unsigned: bool = False,
     ) -> tuple[ReceiptResponse | None, dict[str, Any]]:
         """Atomically insert the receipt ID and durable pending work item.
@@ -379,6 +380,7 @@ class RefundReconciliationService:
                             approval_id=approval_id,
                             response_hash_override=response_hash_override,
                             counterparty=counterparty,
+                            forwarded_idempotency_key_hash=forwarded_idempotency_key_hash,
                             session=session,
                             prepared_signing_key_id=signing_key.key_id,
                         )
@@ -450,6 +452,9 @@ class RefundReconciliationService:
                 "response_payload": effective_payload,
                 "response_hash_override": response_hash_override,
                 "counterparty": counterparty,
+                # Preserve for delayed signing. Older markers omit it; get()
+                # below keeps those compatible.
+                "forwarded_idempotency_key_hash": forwarded_idempotency_key_hash,
             }
             reconciliation = await self._record_unsigned_pending(
                 validated_checkpoint=validated_checkpoint,
@@ -766,6 +771,9 @@ class RefundReconciliationService:
                         response_payload=inputs["response_payload"],
                         response_hash_override=inputs["response_hash_override"],
                         counterparty=inputs["counterparty"],
+                        forwarded_idempotency_key_hash=inputs.get(
+                            "forwarded_idempotency_key_hash"
+                        ),
                         _from_unsigned=True,
                     )
                 except SigningKeyError:

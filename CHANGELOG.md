@@ -4,6 +4,14 @@ This repository starts with a fresh history. Releases are listed here once tagge
 
 ## [Unreleased]
 
+- Upstream MCP: non-action calls forward a derived wallet-scoped
+  `fwd1-` idempotency key in `_meta["io.agentmiddleware/idempotency_key"]`
+  instead of the caller's raw key (or `mcp-retry-` key). Action-permit
+  calls still forward their `act1-` native key unchanged. Receipts for
+  dispatched calls sign additive `forwarded_idempotency_key_hash` (SHA-256
+  of the exact forwarded string); the raw and forwarded keys are never
+  stored on the receipt. Spec: `spec/forwarded-key-v1/`. Migration
+  `066_receipt_forwarded_key_hash`.
 - Gateway: `/health/dependencies` no longer reports the upstream MCP origin, the
   upstream's own tool name, or call and dispatch counters. The upstream entry
   keeps its status, public tool ID, mode, tool count, demo state, error and

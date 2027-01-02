@@ -10309,6 +10309,17 @@
             ],
             "title": "Prev Receipt Digest"
           },
+          "forwarded_idempotency_key_hash": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Forwarded Idempotency Key Hash"
+          },
           "upstream_honors_idempotency_key": {
             "anyOf": [
               {

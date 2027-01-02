@@ -217,6 +217,8 @@ async def test_init_db_production_like_accepts_legacy_create_all_tables(
         *[
             ("mcp_dispatch_attempts", column)
             for column in (
+                "forwarded_idempotency_key",
+                "upstream_send_started_at",
                 "reconcile_status",
                 "reconcile_lease_owner",
                 "reconcile_lease_expires_at",
@@ -225,6 +227,7 @@ async def test_init_db_production_like_accepts_legacy_create_all_tables(
                 "reconciled_at",
             )
         ],
+        ("receipts", "forwarded_idempotency_key_hash"),
         ("permits", "repeat_window_seconds"),
         ("receipt_resolutions", "payload_hash"),
         ("receipt_resolutions", "signing_input"),

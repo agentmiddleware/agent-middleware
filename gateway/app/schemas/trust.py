@@ -356,6 +356,9 @@ class ReceiptResponse(ActionPermitFields):
     sequence: int | None = None
     # Prior receipt signing_input digest under the same permit; omitted at 0.
     prev_receipt_digest: str | None = None
+    # SHA-256 of the exact forwarded upstream idempotency key string; set only
+    # when a key was placed in _meta for a dispatched call.
+    forwarded_idempotency_key_hash: str | None = None
     # Upstream tool capability from the prepare-time contract snapshot (SEL-863).
     # Present only when declared; never invent True for an unknown honors value.
     upstream_honors_idempotency_key: bool | None = None

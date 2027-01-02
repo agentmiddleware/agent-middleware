@@ -135,7 +135,7 @@ def test_pre_jcs_float_bundle_verifies_despite_jcs_hash_divergence():
 
 @pytest.mark.parametrize(
     ("directory", "total"),
-    [("verifier/fixtures/archive", 38), ("spec/test-vectors", 67)],
+    [("verifier/fixtures/archive", 38), ("spec/test-vectors", 72)],
 )
 def test_published_verifier_contracts(directory, total):
     root = SITE.parent / directory

@@ -49,6 +49,7 @@ _ADDITIVE_PROVENANCE_FIELDS = frozenset(
         "counterparty",
         "sequence",
         "prev_receipt_digest",
+        "forwarded_idempotency_key_hash",
         "upstream_honors_idempotency_key",
         "upstream_status_check_supported",
     }
@@ -209,6 +210,7 @@ def receipt_model_to_response(model: ReceiptModel) -> ReceiptResponse:
         counterparty=model.counterparty,
         sequence=model.sequence,
         prev_receipt_digest=model.prev_receipt_digest,
+        forwarded_idempotency_key_hash=model.forwarded_idempotency_key_hash,
         upstream_honors_idempotency_key=model.upstream_honors_idempotency_key,
         upstream_status_check_supported=model.upstream_status_check_supported,
         langfuse_trace_id=model.langfuse_trace_id,
@@ -288,6 +290,12 @@ class ReceiptService:
             payload["sequence"] = model.sequence
         if model.prev_receipt_digest is not None:
             payload["prev_receipt_digest"] = model.prev_receipt_digest
+        # Forwarded-key hash (066): signed only when set so pre-066 receipts
+        # keep verifying. Independent of include_linkage (like 056 digests).
+        if model.forwarded_idempotency_key_hash is not None:
+            payload["forwarded_idempotency_key_hash"] = (
+                model.forwarded_idempotency_key_hash
+            )
         # Upstream capability (063 / SEL-863): signed only when known.
         if model.upstream_honors_idempotency_key is not None:
             payload["upstream_honors_idempotency_key"] = (
@@ -388,6 +396,7 @@ class ReceiptService:
         counterparty: str | None = None,
         sequence: int | None = None,
         prev_receipt_digest: str | None = None,
+        forwarded_idempotency_key_hash: str | None = None,
         upstream_honors_idempotency_key: bool | None = None,
         upstream_status_check_supported: bool | None = None,
         constraints_evaluated: dict[str, Any] | None = None,
@@ -415,6 +424,7 @@ class ReceiptService:
             "counterparty": counterparty,
             "sequence": sequence,
             "prev_receipt_digest": prev_receipt_digest,
+            "forwarded_idempotency_key_hash": forwarded_idempotency_key_hash,
             "upstream_honors_idempotency_key": upstream_honors_idempotency_key,
             "upstream_status_check_supported": upstream_status_check_supported,
         }
@@ -619,6 +629,7 @@ class ReceiptService:
         counterparty: str | None = None,
         sequence: int | None = None,
         prev_receipt_digest: str | None = None,
+        forwarded_idempotency_key_hash: str | None = None,
         upstream_honors_idempotency_key: bool | None = None,
         upstream_status_check_supported: bool | None = None,
         constraints_evaluated: dict[str, Any] | None = None,
@@ -783,6 +794,11 @@ class ReceiptService:
             if _SHA256_HEX_PATTERN.fullmatch(approval_digest) is None:
                 raise ReceiptError("receipt_approval_digest_invalid")
             approval_digest = approval_digest.lower()
+        effective_forwarded_key_hash = forwarded_idempotency_key_hash
+        if effective_forwarded_key_hash is not None:
+            if _SHA256_HEX_PATTERN.fullmatch(effective_forwarded_key_hash) is None:
+                raise ReceiptError("receipt_forwarded_idempotency_key_hash_invalid")
+            effective_forwarded_key_hash = effective_forwarded_key_hash.lower()
 
         async def existing_response(
             target_session: AsyncSession,
@@ -825,6 +841,7 @@ class ReceiptService:
                 counterparty=counterparty,
                 sequence=effective_sequence,
                 prev_receipt_digest=effective_prev_receipt_digest,
+                forwarded_idempotency_key_hash=effective_forwarded_key_hash,
                 upstream_honors_idempotency_key=effective_upstream_honors,
                 upstream_status_check_supported=effective_upstream_status,
                 constraints_evaluated=replay_constraints,
@@ -916,6 +933,8 @@ class ReceiptService:
             payload["sequence"] = effective_sequence
         if effective_prev_receipt_digest is not None:
             payload["prev_receipt_digest"] = effective_prev_receipt_digest
+        if effective_forwarded_key_hash is not None:
+            payload["forwarded_idempotency_key_hash"] = effective_forwarded_key_hash
         if effective_upstream_honors is not None:
             payload["upstream_honors_idempotency_key"] = effective_upstream_honors
         if effective_upstream_status is not None:
@@ -1003,6 +1022,7 @@ class ReceiptService:
                 counterparty=counterparty,
                 sequence=effective_sequence,
                 prev_receipt_digest=effective_prev_receipt_digest,
+                forwarded_idempotency_key_hash=effective_forwarded_key_hash,
                 upstream_honors_idempotency_key=effective_upstream_honors,
                 upstream_status_check_supported=effective_upstream_status,
                 langfuse_trace_id=current_invoke_trace_id(),

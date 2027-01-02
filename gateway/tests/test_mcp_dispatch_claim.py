@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from types import TracebackType
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -432,6 +433,52 @@ async def test_dispatch_claim_recovers_lost_commit_acknowledgement(
     assert acknowledgement_lost is True
     assert claimed.state == DISPATCH_CLAIMED
     assert claimed.dispatch_claim_hash is not None
+
+
+@pytest.mark.anyio
+async def test_mark_upstream_send_started_recovers_lost_commit_acknowledgement(
+    client: AsyncClient,
+    clean_database,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Lost marker ACK must still return so the live path reaches call_tool."""
+    service, attempt = await _prepare_attempt(
+        client,
+        suffix="send-started-lost-ack",
+        charge=True,
+    )
+    claimed = await service.claim_dispatch(
+        attempt.attempt_id,
+        forwarded_idempotency_key="fwd1-" + ("11" * 32),
+    )
+    assert claimed.upstream_send_started_at is None
+
+    original_exit = AsyncSessionTransaction.__aexit__
+    acknowledgement_lost = False
+
+    async def lose_commit_ack(
+        self: AsyncSessionTransaction,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> bool | None:
+        nonlocal acknowledgement_lost
+        result = await original_exit(self, exc_type, exc, tb)
+        if exc_type is None and not acknowledgement_lost:
+            acknowledgement_lost = True
+            raise RuntimeError("simulated_send_started_commit_ack_loss")
+        return result
+
+    monkeypatch.setattr(AsyncSessionTransaction, "__aexit__", lose_commit_ack)
+
+    marked = await service.mark_upstream_send_started(attempt.attempt_id)
+
+    assert acknowledgement_lost is True
+    assert marked.state == DISPATCH_CLAIMED
+    assert marked.upstream_send_started_at is not None
+    context = await service.get_context(attempt.attempt_id)
+    assert context is not None
+    assert context.attempt.upstream_send_started_at is not None
 
 
 @pytest.mark.anyio

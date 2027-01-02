@@ -98,7 +98,7 @@ Run `python3 -B -m unittest discover -s scripts/e2b` for the offline launcher te
 ## Failure lab runner
 
 Runs each registered AMW Preview `failure_lab` scenario in its own
-[E2B](https://e2b.dev) cloud sandbox. The 23 scenarios are T01 through T20
+[E2B](https://e2b.dev) cloud sandbox. The 24 scenarios are T01 through T21
 and T24 through T26. Use `--list` for the IDs and tiers in your checkout.
 
 The scenarios live in this repository under `gateway/failure_lab/scenarios/`.

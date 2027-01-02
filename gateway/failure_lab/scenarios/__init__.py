@@ -52,6 +52,7 @@ from failure_lab.scenarios.t19_agent_restart_provider_shaped import (
     AgentRestartProviderShaped,
 )
 from failure_lab.scenarios.t20_agent_restart_intent_pilot import AgentRestartIntentPilot
+from failure_lab.scenarios.t21_unkeyed_mcp_reissue import UnkeyedMcpReissue
 
 SCENARIO_CLASSES: tuple[type[Scenario], ...] = (
     ConcurrentIdenticalRetry,
@@ -74,6 +75,7 @@ SCENARIO_CLASSES: tuple[type[Scenario], ...] = (
     AgentRestartNewOperationId,
     AgentRestartProviderShaped,
     AgentRestartIntentPilot,
+    UnkeyedMcpReissue,
     SignedRefundReplan,
     SeparateRefundInstallments,
     LostRefundApproval,

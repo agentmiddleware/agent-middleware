@@ -10,8 +10,9 @@ This repository starts with a fresh history. Releases are listed here once tagge
   commit, and a retry with the same key returns the original charge. The
   periodic cleanup also completes such a key. A charge stranded before this
   change is not repaired.
-- Gateway: a stored idempotent reply is no longer replaced by a later write to
-  the same key. The first stored reply is the one every replay returns.
+- Gateway: a stored idempotent reply is no longer replaced by a later call to
+  `IdempotencyService.complete` for the same key. Flows that update a stored
+  reply on purpose, such as refund reconciliation, are unchanged.
 - Gateway: `/health/dependencies` no longer reports the upstream MCP origin, the
   upstream's own tool name, or call and dispatch counters. The upstream entry
   keeps its status, public tool ID, mode, tool count, demo state, error and

@@ -56,9 +56,11 @@ idempotency_key_reused in the gateway (P1); a key accepted under one
 permit and retried under a different valid permit replays in the model
 but errors idempotency_key_reused in the gateway (P2). In both probes
 the exactly-once safety effect holds (no second dispatch, no second
-debit); only the retry classification differs. The vectors avoid both
-shapes by construction: each key is bound to one fixed (permit, scope)
-pair and only retried identically.
+debit); only the retry classification differs. A denial for a permit
+that does not exist does not bind the key; that probe accepts the same
+key under a later real permit. The vectors avoid the P1/P2 shapes by
+construction: each key is bound to one fixed (permit, scope) pair and
+only retried identically.
 
 Claim boundary: the model is sequential and abstracts amounts to the
 fixed per-call price. The gateway also writes signed denial receipts;
@@ -161,7 +163,10 @@ class _VectorRun:
         )
         self.issued[permit] = issued["permit_id"]
 
-    async def invoke(self, key: int, permit: int, scope: int) -> str:
+    async def invoke_detail(
+        self, key: int, permit: int, scope: int
+    ) -> tuple[str, str | None]:
+        """Return (classification, error_message_or_None)."""
         context = {
             "wallet_id": self.wallet["agent_wallet_id"],
             "idempotency_key": _key_str(key),
@@ -184,14 +189,18 @@ class _VectorRun:
         )
         payload = response.json()
         if "error" in payload:
-            return "denied"
+            return "denied", payload["error"].get("message")
         result = payload["result"]
         if self.dispatch_total() > before:
             self.stored_result[key] = result
-            return "accepted"
+            return "accepted", None
         if self.stored_result.get(key) != result:
-            return "replayed-but-result-differs"
-        return "replayed"
+            return "replayed-but-result-differs", None
+        return "replayed", None
+
+    async def invoke(self, key: int, permit: int, scope: int) -> str:
+        classification, _message = await self.invoke_detail(key, permit, scope)
+        return classification
 
     async def final_state(self) -> dict:
         wallet_id = self.wallet["agent_wallet_id"]
@@ -322,8 +331,12 @@ async def test_lean_v2_probe_denied_key_retry_under_fresh_permit(
         await run.issue(1, 1)
         await run.issue(2, 1)
         assert await run.invoke(1, 1, 1) == "accepted"
-        assert await run.invoke(2, 1, 1) == "denied"
-        assert await run.invoke(2, 2, 1) == "denied"
+        first_denial, first_reason = await run.invoke_detail(2, 1, 1)
+        assert first_denial == "denied"
+        assert first_reason == "permit_budget_exceeded"
+        retry, retry_reason = await run.invoke_detail(2, 2, 1)
+        assert retry == "denied"
+        assert retry_reason == "idempotency_key_reused"
         assert run.dispatch_total() == 1
         final = await run.final_state()
         assert final["debits"] == 1
@@ -345,7 +358,33 @@ async def test_lean_v2_probe_accepted_key_retry_under_other_permit(
         await run.issue(1, 1)
         await run.issue(2, 1)
         assert await run.invoke(1, 1, 1) == "accepted"
-        assert await run.invoke(1, 2, 1) == "denied"
+        retry, retry_reason = await run.invoke_detail(1, 2, 1)
+        assert retry == "denied"
+        assert retry_reason == "idempotency_key_reused"
+        assert run.dispatch_total() == 1
+        final = await run.final_state()
+        assert final["debits"] == 1
+    finally:
+        await run.teardown()
+
+
+@pytest.mark.anyio
+async def test_lean_v2_probe_missing_permit_denial_does_not_bind_key(
+    client, clean_database
+):
+    """A denial for a permit that does not exist does not bind the key.
+    The same key under a later real permit is accepted (one dispatch, one
+    debit). Binding is created only by denials under a real permit."""
+    run = _VectorRun(client, 9003)
+    await run.setup()
+    try:
+        missing, missing_reason = await run.invoke_detail(1, 9, 1)
+        assert missing == "denied"
+        assert missing_reason == "permit_not_found"
+        await run.issue(1, 1)
+        accepted, accepted_reason = await run.invoke_detail(1, 1, 1)
+        assert accepted == "accepted"
+        assert accepted_reason is None
         assert run.dispatch_total() == 1
         final = await run.final_state()
         assert final["debits"] == 1

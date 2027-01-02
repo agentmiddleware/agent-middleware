@@ -66,10 +66,11 @@ a fresh valid permit is accepted by the model but errors
 permit and retried under a different valid permit replays in the model
 but errors `idempotency_key_reused` in the gateway (P2). In both probes
 the exactly-once safety effect holds: no second dispatch, no second
-debit. A denial for a permit that does not exist does not bind the key;
-the binding is created only by denials under a real permit. The vectors
-avoid both shapes by construction: each key is bound to one fixed
-(permit, scope) pair and only retried identically.
+debit. A denial for a permit that does not exist (`permit_not_found`)
+does not bind the key; the same key under a later real permit is
+accepted. The binding is created only by denials under a real permit.
+The vectors avoid the P1/P2 shapes by construction: each key is bound
+to one fixed (permit, scope) pair and only retried identically.
 
 The model proves properties of the model. The conformance tests are what
 tie it to the gateway implementation: they replay every vector against

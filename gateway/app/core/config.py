@@ -6,7 +6,8 @@ All settings are loaded from environment variables for zero-GUI deployment.
 import json
 from decimal import Decimal
 from enum import Enum
-from pydantic import Field, SecretStr, field_validator
+from typing import Any
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from functools import lru_cache
 
@@ -100,6 +101,31 @@ def effective_duplicate_guard_mode(
             return DuplicateGuardMode.LOG
         return DuplicateGuardMode.ENFORCE
     return mode
+
+
+class McpUpstreamSettings(BaseModel):
+    """One named governed upstream MCP server from ``MCP_UPSTREAMS``.
+
+    Mirrors the legacy ``MCP_UPSTREAM_*`` fields one for one. The ``name``
+    labels the upstream in logs, health, and configuration errors; the
+    ``public_tool_id`` is the namespace under which its tools register, so
+    no two upstreams may share one. Unknown keys are rejected so a typo in
+    the JSON fails startup instead of silently dropping a setting.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    url: str
+    public_tool_id: str
+    tool_name: str = ""
+    multi_tool_enabled: bool = False
+    tool_allowlist: str = ""
+    bearer_token: SecretStr = SecretStr("")
+    credits_per_call: Decimal = Decimal("0")
+    connect_timeout_seconds: float = 5.0
+    call_timeout_seconds: float = 30.0
+    max_response_bytes: int = 1_048_576
 
 
 class Settings(BaseSettings):
@@ -354,6 +380,25 @@ class Settings(BaseSettings):
     MCP_UPSTREAM_CONNECT_TIMEOUT_SECONDS: float = 5.0
     MCP_UPSTREAM_CALL_TIMEOUT_SECONDS: float = 30.0
     MCP_UPSTREAM_MAX_RESPONSE_BYTES: int = 1_048_576
+
+    # --- Additional named governed upstreams ---
+    # JSON array of McpUpstreamSettings objects, e.g.
+    #   [{"name": "e2b", "url": "https://.../mcp", "public_tool_id": "e2b",
+    #     "multi_tool_enabled": true, "bearer_token": "...",
+    #     "credits_per_call": "1"}]
+    # Each entry configures one more Streamable HTTP MCP server whose tools
+    # register under that entry's own public_tool_id namespace, alongside
+    # (never instead of) the legacy MCP_UPSTREAM_* slot above. Empty (the
+    # default) keeps exactly the single-upstream behavior. The legacy slot
+    # keeps its fail-closed startup semantics; an invalid named entry (bad
+    # fields, a repeated name, a shared public_tool_id namespace, or a
+    # shared origin) fails that entry only and is logged at startup.
+    # Entries are stored raw, exactly as parsed, and validated one by one
+    # against McpUpstreamSettings inside build_upstream_configurations:
+    # validating them here would let one schema-malformed entry (a missing
+    # field, a wrong type) abort Settings construction and take the whole
+    # gateway, legacy slot included, down with it.
+    MCP_UPSTREAMS: list[Any] = Field(default_factory=list)
 
     # Independent demo endpoint. Validate its price only when requested so
     # a malformed optional price cannot prevent the primary service starting.
@@ -780,6 +825,10 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
+        # Validation errors must never echo the offending input: several
+        # settings are credentials (bearer tokens, keys), and a startup
+        # traceback carrying one would leak it into logs.
+        hide_input_in_errors=True,
     )
 
 

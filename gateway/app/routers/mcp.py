@@ -4720,6 +4720,23 @@ async def _charge_and_checkpoint(
     return charge_result, credits_charged, dispatch_attempt
 
 
+def _dispatch_result_byte_limit(executor: Any) -> int:
+    """Byte bound for durably storing one upstream dispatch's result.
+
+    The executing adapter's own configuration wins: a named upstream may
+    allow larger results than the legacy slot, and a result its adapter
+    accepted must not be rejected at persistence time, after the dispatch
+    was charged. Executors without an upstream configuration (including
+    the legacy slot's adapter, whose configuration mirrors the setting)
+    fall back to the legacy ``MCP_UPSTREAM_MAX_RESPONSE_BYTES``.
+    """
+    configuration = getattr(executor, "configuration", None)
+    limit = getattr(configuration, "max_response_bytes", None)
+    if isinstance(limit, int) and limit > 0:
+        return limit
+    return settings.MCP_UPSTREAM_MAX_RESPONSE_BYTES
+
+
 async def _execute_upstream_after_charge(
     *,
     executor: Any,
@@ -4749,6 +4766,11 @@ async def _execute_upstream_after_charge(
 ) -> dict[str, Any]:
     """Dispatch once and durably classify every post-charge remote outcome."""
 
+    # Every durable completion below stores a result this executor
+    # produced or a terminal payload about it, so all of them use the
+    # executing adapter's own response byte limit, not the legacy slot's.
+    max_result_bytes = _dispatch_result_byte_limit(executor)
+
     # The upstream client can wrap checkpoint failures during session teardown.
     # Preserve the local denial code without weakening the terminal write fence.
     intent_rejection: str | None = None
@@ -4777,7 +4799,7 @@ async def _execute_upstream_after_charge(
             state="response_rejected",
             result_payload=(terminal_payload if persist_terminal_payload else None),
             error_code=error_code,
-            max_result_bytes=settings.MCP_UPSTREAM_MAX_RESPONSE_BYTES,
+            max_result_bytes=max_result_bytes,
         )
         await _raise_charged_upstream_failure(
             reason="response_rejected",
@@ -4831,7 +4853,7 @@ async def _execute_upstream_after_charge(
                 state="returned_error",
                 result_payload=exc.result.payload,
                 error_code="upstream_returned_error",
-                max_result_bytes=settings.MCP_UPSTREAM_MAX_RESPONSE_BYTES,
+                max_result_bytes=max_result_bytes,
             )
         except DispatchResultRejectedError as persistence_error:
             await raise_response_rejected(
@@ -4883,7 +4905,7 @@ async def _execute_upstream_after_charge(
                 credits_charged=credits_charged,
                 result_payload=terminal_payload,
                 error_code=intent_rejection or exc.http_error_code or exc.code,
-                max_result_bytes=settings.MCP_UPSTREAM_MAX_RESPONSE_BYTES,
+                max_result_bytes=max_result_bytes,
             )
         except DispatchAttemptConflictError:
             # Any dispatch conflict here means the durable row may have been
@@ -4923,7 +4945,7 @@ async def _execute_upstream_after_charge(
             state="delivery_uncertain",
             result_payload=terminal_payload,
             error_code=exc.http_error_code or "delivery_uncertain",
-            max_result_bytes=settings.MCP_UPSTREAM_MAX_RESPONSE_BYTES,
+            max_result_bytes=max_result_bytes,
         )
         logger.warning(
             "mcp_upstream_delivery_uncertain",
@@ -4969,7 +4991,7 @@ async def _execute_upstream_after_charge(
             state="succeeded",
             result_payload=upstream_result.payload,
             error_code=None,
-            max_result_bytes=settings.MCP_UPSTREAM_MAX_RESPONSE_BYTES,
+            max_result_bytes=max_result_bytes,
         )
     except DispatchResultRejectedError as persistence_error:
         await raise_response_rejected(

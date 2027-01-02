@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agentmiddleware.dev/schemas/linear.issue.set_status.json",
+  "title": "linear.issue.set_status",
+  "description": "Phase 2 governed Linear status transition via issueUpdate(stateId).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "stateId"],
+  "properties": {
+    "id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "stateId": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Workflow state UUID in the issue's team."
+    }
+  }
+}

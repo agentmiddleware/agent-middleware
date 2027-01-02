@@ -318,7 +318,7 @@ def boot_standalone_environment(
             # its own configurations (T20); an ambient policy must not reach
             # the others.
             "MCP_INTENT_POLICIES": "{}",
-            # T14 and T21 call POST /mcp without a key, so the gateway derives
+            # T14, T21 and T22 call POST /mcp without a key, so the gateway derives
             # one per unkeyed retry window, which is the smaller of these two
             # (docs/concepts/request-keys.md). Pinned to the defaults so an
             # ambient value cannot disable the window or shrink it.

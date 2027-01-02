@@ -319,3 +319,39 @@ async def test_a_later_writer_cannot_change_the_stored_status(
     replay = await client.post(url, headers=headers)
     assert replay.status_code == 402, replay.text
     assert replay.json() == denied.json()
+
+
+@pytest.mark.parametrize("empty", [None, {}])
+async def test_an_empty_completion_leaves_the_key_open_for_its_reply(
+    client, api_headers, clean_database, monkeypatch, empty
+):
+    """A call with no body stores no reply, so the real one is still the first."""
+    wallet_id = await _wallet(client, api_headers, "empty-first")
+    url = f"{ENDPOINT}?wallet_id={wallet_id}&service=iot_bridge&units=10"
+    headers = {**api_headers, "Idempotency-Key": "empty-first-key"}
+    real_complete = IdempotencyService.complete
+    open_after_empty: list[bool] = []
+
+    async def complete(self, **kwargs):
+        if kwargs.get("endpoint") == ENDPOINT and not open_after_empty:
+            # The injected fault: an empty completion lands before the reply.
+            await real_complete(
+                self,
+                **{**kwargs, "response_reference": None, "response_json": empty},
+            )
+            record = await _record(wallet_id, "empty-first-key")
+            open_after_empty.append(record.response_json is None)
+        return await real_complete(self, **kwargs)
+
+    monkeypatch.setattr(IdempotencyService, "complete", complete)
+
+    first = await client.post(url, headers=headers)
+    replay = await client.post(url, headers=headers)
+
+    assert first.status_code == 200, first.text
+    assert open_after_empty == [True]
+    assert replay.status_code == 200, replay.text
+    assert replay.json() == first.json()
+    record = await _record(wallet_id, "empty-first-key")
+    assert record.response_reference == first.json()["entry_id"]
+    assert len(await _debits(wallet_id)) == 1

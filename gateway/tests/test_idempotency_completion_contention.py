@@ -251,32 +251,6 @@ async def test_a_stored_reply_survives_a_later_completion(clean_database, replac
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("empty", [None, {}])
-async def test_an_empty_completion_leaves_the_key_open_for_its_reply(
-    clean_database, empty
-):
-    """A call with no body stores no reply, so the real one is still the first."""
-    coordinates = await _begin_record()
-    service = get_idempotency_service()
-    await service.complete(
-        **coordinates, response_reference=None, response_json=empty, status_code=200
-    )
-    with pytest.raises(IdempotencyInProgressError):
-        await service.begin(**coordinates, request_payload={"message": "hello"})
-    reply = {"error": "denied"}
-    await service.complete(
-        **coordinates, response_reference="r-1", response_json=reply, status_code=403
-    )
-    replay = await service.begin(**coordinates, request_payload={"message": "hello"})
-    assert replay is not None
-    assert (replay.response_reference, replay.response_json, replay.status_code) == (
-        "r-1",
-        reply,
-        403,
-    )
-
-
-@pytest.mark.anyio
 async def test_missing_completion_remains_a_noop(clean_database, monkeypatch):
     coordinates = await _begin_record()
     probe = CompletionSessions(get_session_factory())

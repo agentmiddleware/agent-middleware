@@ -1,0 +1,16 @@
+{
+  "agent": "codex",
+  "correction": "Move the entry to the unreleased 0.6.1 section and check the prior tag.",
+  "date": "2026-12-27",
+  "id": "manual-2026-12-27-3967796f",
+  "path": "sdk/python/CHANGELOG.md",
+  "pattern": null,
+  "pr": 579,
+  "repo": "agentmiddleware/agent-middleware",
+  "resolved": false,
+  "reviewer": "muse",
+  "severity": "blocking",
+  "source": "manual",
+  "url": "https://github.com/agentmiddleware/agent-middleware/pull/579",
+  "wrong": "Listed the new operation key helper under the tagged 0.6.0 release."
+}

@@ -11,6 +11,7 @@ from tests.test_intent_binding import _invoke, pilot as pilot
 from tests.test_mcp_dispatch_reconciliation import _seed_attempt, client as client
 from tests.test_outcomes import (
     case as case,
+    _dispatch,
     _install_stripe_observer,
     _provider_evidence,
     _refund,
@@ -19,7 +20,8 @@ from tests import test_tool_diagnostics
 from tests.test_transparency import _deny
 from tests.test_trust_helpers import BOOTSTRAP_HEADERS, provision_agent_wallet
 
-pytestmark = pytest.mark.anyio
+# Keep asyncpg connections on the session loop that created the shared pool.
+pytestmark = pytest.mark.asyncio(loop_scope="session")
 tool_pilot = test_tool_diagnostics.pilot
 STATUS = "/v1/pilot/status"
 
@@ -230,6 +232,93 @@ async def test_elapsed_batches_and_unattested_backlog(
         "oldest_unsealed_lag_seconds": 0,
         "latest_checkpoint_age_seconds": 1,
         "unattested_checkpoints": 2,
+    }
+
+
+async def test_report_first_confirmation_survives_late_duplicate(
+    case, client, monkeypatch
+):
+    monkeypatch.setattr(get_settings(), "OUTCOME_RECHECK_SUCCESSES", True)
+    issued = case["row"].receipt.created_at
+    report = await pilot_metrics._read_only_report()
+    assert report == {
+        "receipts": 1,
+        "confirmed": 0,
+        "unresolved": 1,
+        "mean_first_confirmation_ms": None,
+        "ever_mismatched": 0,
+        "duplicate_readbacks": 0,
+    }
+    visible = [_refund(case)]
+    requests = _install_stripe_observer(case, visible)
+    monkeypatch.setattr(outcomes, "utc_now", lambda: issued + timedelta(seconds=2))
+    assert await outcomes.reconcile_outcomes() == 1
+    status = (await _admin_status(client))["outcomes"]
+    assert status["open"] == 1
+    assert status["unresolved"] == 0
+    report = await pilot_metrics._read_only_report()
+    assert report["confirmed"] == 1
+    assert report["mean_first_confirmation_ms"] == 2000
+    assert report["duplicate_readbacks"] == 0
+
+    visible.append({**visible[0], "id": "re_" + uuid4().hex})
+    monkeypatch.setattr(outcomes, "utc_now", lambda: issued + timedelta(minutes=3))
+    assert await outcomes.reconcile_outcomes() == 1
+    assert (await _admin_status(client))["outcomes"]["open"] == 0
+    assert await pilot_metrics._read_only_report() == {
+        **report,
+        "duplicate_readbacks": 1,
+        "ever_mismatched": 1,
+    }
+    assert len(requests) == 4
+
+
+async def test_report_excludes_agent_claims_and_differentiates_amount(
+    case, client, monkeypatch
+):
+    submitted = await client.post(
+        case["post"], headers=case["headers"], json=case["evidence"]
+    )
+    assert submitted.status_code == 200
+    assert (await pilot_metrics._read_only_report())["unresolved"] == 1
+    _install_stripe_observer(
+        case, [{**_refund(case), "amount": case["args"]["amount"] + 1}]
+    )
+    issued = case["row"].receipt.created_at
+    monkeypatch.setattr(outcomes, "utc_now", lambda: issued + timedelta(seconds=30))
+    assert await outcomes.reconcile_outcomes() == 1
+    report = await pilot_metrics._read_only_report()
+    assert report["ever_mismatched"] == 1
+    assert report["duplicate_readbacks"] == 0
+    assert report["mean_first_confirmation_ms"] == 30000
+
+
+async def test_report_never_creates_an_absent_database(tmp_path, monkeypatch):
+    target = tmp_path / "missing.db"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{target}")
+    with pytest.raises(FileNotFoundError):
+        await pilot_metrics._read_only_report()
+    assert not target.exists()
+
+
+async def test_report_average_uses_only_resolved_receipts(case, client, monkeypatch):
+    # The primary fixture remains unobserved to exercise the outer join.
+    for seconds in (10, 20):
+        async with _dispatch(client, monkeypatch) as other:
+            recorded = other["row"].receipt.created_at + timedelta(seconds=seconds)
+            monkeypatch.setattr(outcomes, "utc_now", lambda now=recorded: now)
+            response = await client.post(
+                other["post"], headers=other["headers"], json=_provider_evidence(other)
+            )
+            assert response.status_code == 200
+            assert response.json()["observation_trust"] == "provider_signed"
+    assert await pilot_metrics._read_only_report() == {
+        "receipts": 3,
+        "confirmed": 2,
+        "unresolved": 1,
+        "mean_first_confirmation_ms": 15000,
+        "ever_mismatched": 0,
+        "duplicate_readbacks": 0,
     }
 
 

@@ -42,6 +42,18 @@ _MESSAGES = {
     "Missing wallet_id in mcpContext": "wallet_id_required",
     "Missing wallet_id": "wallet_id_required",
 }
+# These reasons alone cannot establish that the tool had no effect. A
+# compensated AMW debit says nothing about the provider's operation.
+_RECONCILE_REASONS = frozenset(
+    {
+        "delivery_uncertain",
+        "tool_execution_failed",
+        "upstream_returned_error",
+        "response_rejected",
+        "failed_refunded",
+        "refund_failed",
+    }
+)
 _TRANSPORT_REASONS = frozenset(
     {
         "internal_error",
@@ -203,7 +215,19 @@ async def invocation_diagnostics(
         "acknowledgement": None,
         "upstream_http_status": None,
     }
-    if (
+    # Emit the same advice on replay and when the optional database snapshot
+    # is unavailable. Never convert a missing dispatch link into a retry grant.
+    if code in _RECONCILE_REASONS:
+        result["remediation"] = {
+            "type": "reconcile_before_retry",
+            "detail": (
+                "Do not resend automatically. An AMW credit refund cannot undo "
+                "a tool action. Reconcile the original operation with the tool. "
+                "Before authorizing a replacement, verify that the original "
+                "had no effect and cannot still complete."
+            ),
+        }
+    elif (
         code
         in {
             "permit_required",
@@ -218,15 +242,6 @@ async def invocation_diagnostics(
             "human_approval_unavailable",
         }
         or code in REFUSAL_REASON_CODES
-        and code
-        not in {
-            "delivery_uncertain",
-            "tool_execution_failed",
-            "upstream_returned_error",
-            "response_rejected",
-            "failed_refunded",
-            "refund_failed",
-        }
     ):
         result["dispatch_count"] = 0
     wallet_id = auth.wallet_id

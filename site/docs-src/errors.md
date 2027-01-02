@@ -34,6 +34,8 @@ Read the JSON-RPC `error.code`, `error.message`, and any `error.data.receipt` fr
 
 `delivery_uncertain` is charged and never redispatched. The legacy `POST /mcp/messages` route returns JSON-RPC `-32005` and the REST invoke route returns HTTP 504. On `POST /mcp`, look for `result.isError` and `result._meta.outcome` with the Receipt in `result.receipt`. Reconcile with the upstream before taking further action.
 
+A `failed_refunded` Receipt records zero net AMW credits. With `upstream_returned_error`, the tool may have completed the action before reporting the error. Stop automatic retries. Reconcile the original operation with the provider. A replacement requires authorization and authoritative evidence that the original had no effect and cannot complete later. If the evidence is missing, refer the case for review. See [replacement controls](/docs/pilot-operations/).
+
 Save a JSON-RPC response as `response.json` and inspect the fields that are present:
 
 ```bash

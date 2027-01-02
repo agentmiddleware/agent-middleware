@@ -1,0 +1,16 @@
+{
+  "agent": "codex",
+  "correction": "Drain with the original mapping and rechecks disabled before retirement. Verify the remaining queue is empty.",
+  "date": "2026-12-27",
+  "id": "manual-2026-12-27-9403c973",
+  "path": "gateway/docs/outcome-pilot.md",
+  "pattern": null,
+  "pr": 579,
+  "repo": "agentmiddleware/agent-middleware",
+  "resolved": false,
+  "reviewer": "coderabbitai[bot]",
+  "severity": "blocking",
+  "source": "manual",
+  "url": "https://github.com/agentmiddleware/agent-middleware/pull/579",
+  "wrong": "The rollback guide did not account for clean rechecks paused by a removed or replaced mapping."
+}

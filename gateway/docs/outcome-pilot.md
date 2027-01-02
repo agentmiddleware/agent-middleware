@@ -138,6 +138,82 @@ backoff up to one hour. At 24 hours from receipt issuance the next sweep
 ends inconclusive polling with `operator_review`. Later trusted evidence can
 still resolve the case. Missing evidence never proves non-delivery.
 
+### Recheck a direct confirmation
+
+A direct success describes the matching records visible at `observed_at`.
+For a bounded follow-up, enable `OUTCOME_RECHECK_SUCCESSES=true` on every
+worker before testing. It is off by default. It only affects new direct
+confirmations on outcome-enabled tools. It never reopens closed attempts.
+Budget for additional provider reads on the existing backoff schedule.
+The original 24-hour deadline stays fixed, including across restarts.
+
+The internal `rechecking` state counts as open and resolved. A strictly
+later direct read before the deadline can establish a mismatch, including
+a second correlated effect. AMW appends one signed
+`confirmed_effect_mismatch` revision linked by `previous_outcome_digest`
+and stops polling. Unchanged success, inconclusive evidence and older reads
+leave the current signed observation intact. Manual submissions cannot
+override it. The receipt, debit, replay response and authorization are unchanged.
+
+If a temporary failure interrupts a recheck at the deadline, the worker
+verifies the binding, lease and signed direct confirmation again before
+closing the schedule. It sends missing or invalid evidence to operator
+review. A contradiction observed before the deadline that cannot be
+recorded also requires review, even if the earlier success is still signed.
+
+If a worker stops before it can release a recheck lease, the next sweep
+after lease expiry sends the attempt to operator review. This also covers
+a database outage that prevents both the observation and its fallback
+from being saved. The next worker cannot tell whether its predecessor
+saw a contradiction, even if a new read would show a single refund.
+It preserves the last signed observation and stops polling. This can
+require review even when the interruption happened before the read.
+Initial probes without a confirmed effect can still resume after expiry.
+
+While the outcome worker is enabled, changing or removing the tool mapping
+does not prevent this handoff. Even with no active mappings, the worker
+can send an expired, interrupted follow-up to review. It cannot start a
+provider read for a retired mapping. Other probes for that mapping stay
+paused until it is restored.
+
+### Drain follow-ups before retiring a mapping or rolling back
+
+1. Keep the current worker version, `OUTCOMES_ENABLED=true` and the original
+   tool-to-contract mappings. Set `OUTCOME_RECHECK_SUCCESSES=false` on every
+   worker. Wait for all workers using the old setting to stop.
+2. Let each clean follow-up reach its next due sweep. The worker closes it
+   without another provider read. An interrupted follow-up goes to review
+   after lease expiry. First observations can still call the provider.
+3. Check each pilot database with read-only access. Wait for zero before
+   removing or changing mappings, stopping the worker or reverting to a
+   version that cannot process `rechecking`. The aggregate open count also
+   includes first observations, so use the specific count below.
+
+   ```sql
+   SELECT count(*) AS remaining_rechecks
+   FROM mcp_dispatch_attempts
+   WHERE reconcile_status = 'rechecking';
+   ```
+
+If a mapping is already gone or changed, disabling rechecks alone leaves
+clean follow-ups paused. Restore the original mapping with rechecks off
+and repeat the drain. If restoration is unsafe, keep the compatible worker
+version and refer the remaining rows for operator review. Restoring the
+mapping cannot recover missed observation time.
+
+If you retire the last Stripe mapping after the drain, unset
+`OUTCOME_STRIPE_TEST_KEY` and `OUTCOME_STRIPE_TEST_WALLET_ID` before
+restarting. A configured Stripe observer with no matching tool prevents
+worker startup.
+
+### Observation limits
+
+A cutoff limits the cost of polling. It cannot establish historical
+uniqueness or catch effects
+that become visible after the last read. See the
+[provider contract checklist](provider-recovery.md) and
+[aggregate report](outcome-metrics.md).
+
 The worker prioritizes expired cases, then takes the oldest due checks
 across new dispatches and retries. Each sweep checks at most 100 rows by
 default with up to four concurrent probes. It starts checks for 18 seconds,

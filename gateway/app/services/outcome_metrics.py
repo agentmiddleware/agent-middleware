@@ -126,7 +126,7 @@ def dispatch_state_counts(latest: ColumnElement[str]) -> Select[str, int, int]:
     unresolved = (col(Attempt.state) == "delivery_uncertain") & ~(
         col(Attempt.outcome_contract).is_not(None)
         & col(Attempt.reconcile_status).is_not(None)
-        & col(Attempt.reconcile_status).in_((*_CONFIRMED, "observing"))
+        & col(Attempt.reconcile_status).in_((*_CONFIRMED, "observing", "rechecking"))
         & known
     )
     return select(

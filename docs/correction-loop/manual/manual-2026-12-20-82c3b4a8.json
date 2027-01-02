@@ -1,0 +1,16 @@
+{
+  "agent": "codex",
+  "correction": "Use the same trusted-source, decision and strictly newer observation checks for the failed write as for the recorder.",
+  "date": "2026-12-20",
+  "id": "manual-2026-12-20-82c3b4a8",
+  "path": "gateway/app/services/outcomes.py",
+  "pattern": null,
+  "pr": 579,
+  "repo": "agentmiddleware/agent-middleware",
+  "resolved": false,
+  "reviewer": "cursor",
+  "severity": "blocking",
+  "source": "manual",
+  "url": "https://github.com/agentmiddleware/agent-middleware/pull/579",
+  "wrong": "A failed write of a stale FAIL read could end rechecks even though the recorder would keep the verified success."
+}

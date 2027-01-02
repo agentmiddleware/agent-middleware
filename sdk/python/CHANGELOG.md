@@ -2,6 +2,12 @@
 
 ## 0.6.1 (unreleased)
 
+### Added
+
+- `request_key.for_operation()` derives a stable request key from the principal,
+  provider target and business operation ID. It leaves existing keys and
+  automatic argument-based derivation unchanged.
+
 ### Fixed
 
 - Python clients encode retry keys as UTF-8 in the HTTP header. A non-ASCII

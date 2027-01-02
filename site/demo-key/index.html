@@ -189,7 +189,7 @@ print("PERMIT_EXPIRES=" + shlex.quote(expires))
 print("PERMIT_SCOPES=" + shlex.quote(json.dumps(scopes, separators=(",", ":"))))
 ') || exit 1
 eval "$PERMIT_ASSIGNMENTS" || exit 1
-case ${PERMIT-} in
+case "${PERMIT-}" in
   ""|*[!A-Za-z0-9_-]*) exit 1 ;;
 esac
 test -n "${PERMIT_EXPIRES-}" || exit 1

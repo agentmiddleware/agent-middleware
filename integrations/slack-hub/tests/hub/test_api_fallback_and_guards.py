@@ -390,6 +390,7 @@ def test_production_guard_rejects_test_secrets(monkeypatch: pytest.MonkeyPatch) 
         ("0001_hub_initial", ("amw_tenant_id",)),
         ("0001_hub_initial", None),
         ("0004_slack_transcript_retry", ()),
+        ("0005_slack_permit_intents", ()),
     ],
 )
 def test_reject_legacy_hub_without_task_tenancy(

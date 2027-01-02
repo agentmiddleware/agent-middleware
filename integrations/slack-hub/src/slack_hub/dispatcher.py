@@ -25,6 +25,7 @@ from slack_hub.db import Installation, Task, TranscriptPost, Turn
 from slack_hub.hub_errors import HubError
 from slack_hub.ids import is_receipt_id, new_id
 from slack_hub.limits import FixtureLimiter, Limiter, LimitKind, LimitRequest, PerfLimiterAdapter
+from slack_hub.permit_workflow import dispatch_permit_error, process_pending_permits
 from slack_hub.permits import NullPermitClient, PermitPort, issue_queued_permit
 from slack_hub.policy import PolicyInput, check
 from slack_hub.providers.base import Provider, ProviderResult, TurnView
@@ -92,15 +93,35 @@ class Dispatcher:
         self.lease_seconds = lease_seconds
         self.batch = batch
 
-    async def run_once(self) -> int:
+    async def run_permits_once(self) -> None:
+        await process_pending_permits(
+            self.session_factory,
+            settings=self.settings,
+            permits=self.permits,
+            queue=self.queue,
+            clock=self.clock,
+            lease_seconds=self.lease_seconds,
+            limit=self.batch,
+        )
+
+    async def run_once(self, *, process_permits: bool = True) -> int:
         async with self.session_factory() as session:
             async with session.begin():
                 await expire_deadlines(session, clock=self.clock)
-                await expire_due(session, at=self.clock.now())
+        # Separate deterministic sweeps avoid carrying task locks between
+        # deadline and approval expiration.
+        async with self.session_factory.begin() as session:
+            await expire_due(session, at=self.clock.now())
+        if self.settings.hub_env == "production" and process_permits:
+            await self.run_permits_once()
         jobs = await self.queue.lease(self.owner, self.batch, self.lease_seconds)
         # Run independent permit requests concurrently. Serial gateway
         # timeouts could otherwise consume the leases of healthy jobs.
-        ready = await asyncio.gather(*(self._permit_ready(ticket) for ticket in jobs))
+        ready = (
+            [True] * len(jobs)
+            if self.settings.hub_env == "production"
+            else await asyncio.gather(*(self._permit_ready(ticket) for ticket in jobs))
+        )
         for ticket, permitted in zip(jobs, ready, strict=True):
             if permitted:
                 await self._handle(ticket, permit_ready=True)
@@ -108,6 +129,10 @@ class Dispatcher:
         return len(jobs)
 
     async def _permit_ready(self, ticket: Job) -> bool:
+        if self.settings.hub_env == "production":
+            # Production uses only the dedicated intent worker; this helper
+            # must never accidentally issue a queued task's missing permit.
+            return True
         expires = ticket.lease_expires_at
         if expires is None:
             return False
@@ -122,7 +147,11 @@ class Dispatcher:
         )
 
     async def _handle(self, ticket: Job, *, permit_ready: bool = False) -> None:
-        if not permit_ready and not await self._permit_ready(ticket):
+        if (
+            self.settings.hub_env != "production"
+            and not permit_ready
+            and not await self._permit_ready(ticket)
+        ):
             return
         async with self.session_factory() as session:
             async with session.begin():
@@ -212,6 +241,16 @@ class Dispatcher:
             self.settings,
         )
         if decision.allowed:
+            permit_error = await dispatch_permit_error(session, task, self.settings, now)
+            if permit_error is not None:
+                decision = replace(
+                    decision,
+                    allowed=False,
+                    requires_approval=False,
+                    reason_code=permit_error,
+                    checks={**decision.checks, "permit": "fail"},
+                )
+        if decision.allowed:
             # A lease may predate revocation or reassignment. Hold the matching
             # installation through the claim commit, never across provider I/O.
             workspace = await session.scalar(
@@ -231,6 +270,7 @@ class Dispatcher:
                     reason_code="installation_not_found",
                     checks={**decision.checks, "installation": "fail"},
                 )
+        now = self.clock.now()
         await record_policy(
             session,
             decision,
@@ -255,7 +295,9 @@ class Dispatcher:
             return None
 
         # Per-task limits count worker turns as well as coordinator turns.
-        # Check again under the task lock in case the deadline passed after leasing.
+        # Check again under the task lock after all authorization row waits,
+        # before charging the limiter or scheduling provider I/O.
+        now = self.clock.now()
         deadline = task.deadline_at
         if deadline.tzinfo is None:
             deadline = deadline.replace(tzinfo=UTC)
@@ -268,8 +310,10 @@ class Dispatcher:
             )
             return None
 
-        if not task.permit_id and (
-            self.settings.hub_env == "production" or not isinstance(self.permits, NullPermitClient)
+        if (
+            self.settings.hub_env != "production"
+            and not task.permit_id
+            and not isinstance(self.permits, NullPermitClient)
         ):
             # The issuance snapshot became stale. No quota or provider call.
             await self.queue.retry(job, 2.0, "permit_pending", session=session)
@@ -617,9 +661,21 @@ class Dispatcher:
 async def _loop(dispatcher: Dispatcher, stop: asyncio.Event) -> None:
     while not stop.is_set():
         try:
-            await dispatcher.run_once()
+            await dispatcher.run_once(process_permits=False)
         except Exception:
             log.exception("dispatcher_iteration_failed")
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=1.0)
+        except TimeoutError:
+            continue
+
+
+async def _permit_loop(dispatcher: Dispatcher, stop: asyncio.Event) -> None:
+    while not stop.is_set():
+        try:
+            await dispatcher.run_permits_once()
+        except Exception:
+            log.exception("permit_iteration_failed")
         try:
             await asyncio.wait_for(stop.wait(), timeout=1.0)
         except TimeoutError:
@@ -649,7 +705,10 @@ def main() -> None:
 
 async def _serve(dispatcher: Dispatcher) -> None:
     stop = asyncio.Event()
-    await _loop(dispatcher, stop)
+    async with asyncio.TaskGroup() as group:
+        group.create_task(_loop(dispatcher, stop))
+        if dispatcher.settings.hub_env == "production":
+            group.create_task(_permit_loop(dispatcher, stop))
 
 
 if __name__ == "__main__":

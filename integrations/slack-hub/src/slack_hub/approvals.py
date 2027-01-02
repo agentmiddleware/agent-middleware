@@ -177,13 +177,24 @@ async def expire_due(
     at: datetime,
 ) -> list[str]:
     """Move pending approvals whose deadline has passed to expired."""
-    rows = (await session.scalars(select(Approval).where(Approval.status == "pending"))).all()
+    rows = (
+        await session.scalars(
+            select(Approval)
+            .where(Approval.status == "pending", Approval.expires_at <= at)
+            .order_by(Approval.task_id)
+        )
+    ).all()
     expired: list[str] = []
     for row in rows:
         if _aware(row.expires_at) > at:
             continue
-        task = await session.get(Task, row.task_id)
+        task = await session.get(Task, row.task_id, with_for_update=True, populate_existing=True)
         if task is None or task.state != "pending_approval":
+            continue
+        # The pending snapshot can predate a grant. After locking Task,
+        # reload Approval, preserving the common task -> approval order.
+        await session.refresh(row, with_for_update=True)
+        if row.status != "pending" or _aware(row.expires_at) > at:
             continue
         row.status = "expired"
         row.decided_at = at

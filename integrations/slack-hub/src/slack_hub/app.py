@@ -174,8 +174,7 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         stop = asyncio.Event()
-        worker: asyncio.Task[None] | None = None
-        recovery_task: asyncio.Task[None] | None = None
+        loops: list[asyncio.Task[None]] = []
 
         if app.state.deps.settings.hub_run_dispatcher:
             dispatcher = Dispatcher(
@@ -189,23 +188,27 @@ def create_app(settings: HubSettings | None = None, deps: AppDeps | None = None)
                 clock=app.state.deps.clock,
                 rng=app.state.deps.rng,
             )
-            worker = asyncio.create_task(_loop(dispatcher, stop))
+            loops.append(asyncio.create_task(_loop(dispatcher, stop)))
+            if dispatcher.settings.hub_env == "production":
+                # A slow gateway permit must not block the dispatch/transcript
+                # loop. Each worker uses only short-lived database sessions.
+                from slack_hub.dispatcher import _permit_loop
+
+                loops.append(asyncio.create_task(_permit_loop(dispatcher, stop)))
 
         # BLOCKER 1 & 2: Start recovery loop for stuck events/interactions
-        recovery_task = asyncio.create_task(_recovery_loop(app.state.deps, stop))
+        loops.append(asyncio.create_task(_recovery_loop(app.state.deps, stop)))
 
-        yield
-
-        if worker is not None:
+        try:
+            yield
+        finally:
             stop.set()
-            worker.cancel()
-            with suppress(asyncio.CancelledError):
-                await worker
-        if recovery_task is not None:
-            stop.set()
-            recovery_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await recovery_task
+            # Signal cancellation to all loops before awaiting any of them.
+            for loop in loops:
+                loop.cancel()
+            for loop in loops:
+                with suppress(asyncio.CancelledError):
+                    await loop
 
     app = FastAPI(title="Slack hub", lifespan=lifespan)
     app.state.deps = deps
@@ -907,7 +910,32 @@ async def _worker_task(
             Installation.revoked_at.is_(None),
         )
     )
-    task = await session.scalar(query.with_for_update() if lock else query)
+    if lock:
+        # Match the permit worker's task-first lock order. Locking both sides
+        # of a join leaves the row-lock order to the database query planner.
+        task = await session.scalar(
+            select(Task)
+            .where(
+                Task.task_id == task_id,
+                Task.amw_tenant_id == tenant_id,
+                Task.assigned_bot_id == bot_id,
+            )
+            .with_for_update(of=Task)
+        )
+        if task is not None:
+            installed = await session.scalar(
+                select(Installation.slack_team_id)
+                .where(
+                    Installation.slack_team_id == task.slack_team_id,
+                    Installation.amw_tenant_id == tenant_id,
+                    Installation.revoked_at.is_(None),
+                )
+                .with_for_update(read=True)
+            )
+            if installed is None:
+                task = None
+    else:
+        task = await session.scalar(query)
     if task is None:
         raise HubError("not_found", detail="task not found")
     return task

@@ -30,6 +30,7 @@ from slack_hub.db import TERMINAL_STATES, Task, TranscriptPost, Turn
 from slack_hub.hub_errors import HubError
 from slack_hub.idempotency import compute_idempotency_hmac
 from slack_hub.ids import is_receipt_id, new_id, new_task_id
+from slack_hub.permit_workflow import stage_permit_intent
 from slack_hub.permits import PermitPort, stage_permit
 from slack_hub.policy import Action, ActorType, PolicyDecision, PolicyInput, check
 from slack_hub.queue import DurableQueue
@@ -458,6 +459,11 @@ async def create_task(
         )
         return CreateOutcome(task, created=True)
 
+    if settings.hub_env == "production":
+        await stage_permit_intent(
+            session, task, settings=settings, now=now, actor_type=actor_type, actor_id=actor_id
+        )
+        return CreateOutcome(task, created=True)
     await transition(
         session,
         task,
@@ -483,6 +489,9 @@ async def approve_task(
     clock: Clock,
     actor_type: ActorType = "slack_user",
 ) -> Task:
+    # Acquire the task before touching Approval; all approval paths use
+    # the same order, including timeout processing and permit issuance.
+    await session.refresh(task, with_for_update=True)
     now = clock.now()
     decision = check(
         _policy_input(
@@ -514,7 +523,7 @@ async def approve_task(
         raise HubError(
             decision.reason_code, detail=decision.reason_code, details={"task_id": task.task_id}
         )
-    await grant_approval(
+    approval = await grant_approval(
         session,
         task,
         approver_user_id=approver_user_id,
@@ -524,6 +533,17 @@ async def approve_task(
     )
     task.approved_by_user_id = approver_user_id
     if task.state == "expired":
+        return task
+    if settings.hub_env == "production":
+        await stage_permit_intent(
+            session,
+            task,
+            settings=settings,
+            now=now,
+            actor_type=actor_type,
+            actor_id=approver_user_id,
+            approval_id=approval.approval_id,
+        )
         return task
     await transition(
         session,
@@ -549,6 +569,8 @@ async def deny_task(
     actor_type: ActorType = "slack_user",
 ) -> Task:
     now = clock.now()
+    # All approval writers lock Task before Approval.
+    await session.refresh(task, with_for_update=True)
     await deny_approval(
         session,
         task,
@@ -695,7 +717,9 @@ async def expire_deadlines(session: AsyncSession, *, clock: Clock) -> list[str]:
     now = clock.now()
     rows = (
         await session.scalars(
-            select(Task).where(Task.deadline_at <= now, Task.state.notin_(tuple(TERMINAL_STATES)))
+            select(Task)
+            .where(Task.deadline_at <= now, Task.state.notin_(tuple(TERMINAL_STATES)))
+            .order_by(Task.task_id)
         )
     ).all()
     expired: list[str] = []

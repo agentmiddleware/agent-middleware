@@ -30,6 +30,13 @@ Pause dispatchers during an upgrade to `0004_slack_transcript_retry` so an
 older worker cannot send a delayed message early. Existing posts have no
 initial delay. Use the hub database only for these migrations.
 
+Before upgrading to `0005_slack_permit_intents`, quiesce all old API and
+dispatcher writers and preserve a database snapshot. The migration is additive,
+but does not establish historical permit provenance. Drain active work or
+reconcile retained tasks in an isolated rehearsal before resuming production
+dispatch. Downgrading a nonempty intent table is refused: dropping issuance
+history could allow a duplicate gateway effect.
+
 **Legacy upgrade notes.** The pre-release limiter branch (#454) reused
 `0001_hub_initial` without task tenancy and tracked each agent's budget across
 workspaces in `0002_slack_hub_limiter_state`. Neither version supports an
@@ -154,14 +161,19 @@ to `postgresql+asyncpg://` for SQLAlchemy.
 
 Production requires an HTTPS `AMW_GATEWAY_URL`, `AMW_API_KEY`, and
 `AMW_ISSUER_WALLET_ID`. An omitted `AMW_SUBJECT_WALLET_ID` defaults to the
-issuer. The hub requests a permit immediately after committing the queued task,
-approval and dispatch. The task can briefly be queued with an empty permit ID.
-The dispatcher recovers interrupted requests with the same task ID and
-idempotency key. In production it cannot reserve credits or invoke the
-provider without a stored permit ID. A cancelled, expired or reassigned task
-cannot pick up a late permit. Restart older dispatchers with the new code
-before accepting requests. Direct Grok requests
-use provider credentials and give no proof of gateway execution.
+issuer. In production the hub persists a permit intent with task and approval
+evidence before contacting the gateway. The dispatcher claims it in a short
+transaction, then requests the permit outside any database transaction. A task
+is not queued until the returned permit is durably recorded and authorization
+is revalidated. Direct Grok requests use provider credentials and give no
+proof of gateway execution. A local task permit is not proof that Grok executed
+through the gateway.
+
+Production API callers may receive a task in `received` or `pending_approval`
+while issuance is outstanding. Poll the existing task endpoint and audit
+endpoint; the approval event alone does not confirm issuance. A held or
+quarantined intent is not dispatch authorization. See
+[permit issuance recovery](docs/permit-issuance-recovery.md).
 
 Use a stable, private `HUB_IDEMPOTENCY_HMAC_KEY` on every replica. Changing
 it invalidates lookups of previously stored request keys. For each fallback

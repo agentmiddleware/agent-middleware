@@ -107,6 +107,15 @@ class PermitCreationRejectedError(PermitError):
     """
 
 
+class PermitRenewalRejectedError(PermitError):
+    """Renewal validation rejected before re-signing or persistence.
+
+    Raised for a revoked permit, a non-future ``expires_at``, or a demo TTL
+    / key-lifetime bound the new expiry would break. Signing and the durable
+    row stay untouched when this is raised.
+    """
+
+
 class PermitWriteContendedError(PermitError):
     """A guarded permit write lost write conflicts for its whole budget.
 
@@ -883,6 +892,130 @@ class PermitService:
             ).scalar_one_or_none()
             if model is None:
                 raise PermitError("permit_not_found")
+            await session.commit()
+            return permit_model_to_response(model)
+
+    async def renew_permit(
+        self,
+        permit_id: str,
+        *,
+        expires_at: datetime,
+        caller: CallerIdentity,
+        allow_ancestor: bool = False,
+        auth: Any | None = None,
+    ) -> PermitResponse:
+        """Extend an active permit under the same ``permit_id`` and re-sign.
+
+        Preserves spent credits and every immutable term (scopes, tools,
+        budgets, constraints, issued_at, nonce). Only ``expires_at``, the
+        signature, and the signing ``key_id`` change. A revoked permit is
+        never reactivated. Signing runs before any durable write so a
+        ``SigningKeyError`` leaves the row intact.
+
+        Authorization matches revoke: the issuer wallet, or (when
+        ``allow_ancestor`` is set by the renew route) a strict ancestor of
+        the issuer. The hierarchy is re-checked here so the service does not
+        trust the route.
+        """
+        expires_at = to_naive_utc(expires_at)
+        now = utc_now()
+        if expires_at <= now:
+            raise PermitRenewalRejectedError("permit_expires_at_not_in_future")
+
+        factory = get_session_factory()
+        async with factory() as session:
+            owner = await session.get(PermitModel, permit_id)
+            if owner is None:
+                raise PermitError("permit_not_found")
+            try:
+                require_permit_issuer(
+                    caller,
+                    issuer_wallet_id=owner.issuer_wallet_id,
+                    error=PermitAccessDeniedError,
+                )
+            except PermitAccessDeniedError:
+                if not (
+                    allow_ancestor
+                    and caller.wallet_id is not None
+                    and owner.issuer_wallet_id is not None
+                    and await wallet_strictly_governs(
+                        session, caller.wallet_id, owner.issuer_wallet_id
+                    )
+                ):
+                    raise
+            if owner.status != "active":
+                # Expired permits stay ``active`` in storage; only revoke
+                # (and any future non-active status) is refused here.
+                raise PermitRenewalRejectedError(
+                    "permit_revoked"
+                    if owner.status == "revoked"
+                    else f"permit_{owner.status}"
+                )
+
+            from app.services.demo_tenant_boundary import (
+                DemoPermitDenied,
+                enforce_permit_renewal_bounds,
+            )
+
+            try:
+                await enforce_permit_renewal_bounds(
+                    issuer_wallet_id=owner.issuer_wallet_id,
+                    subject_wallet_id=owner.subject_wallet_id,
+                    allowed_tools=_loads_list(owner.allowed_tools_json),
+                    max_credits=owner.max_credits,
+                    expires_at=expires_at,
+                    auth=auth,
+                )
+            except DemoPermitDenied as exc:
+                raise PermitRenewalRejectedError(exc.error) from exc
+
+            # Sign against a detached copy with the new expiry so a signing
+            # failure cannot dirty the session-tracked row.
+            to_sign = owner.model_copy(update={"expires_at": expires_at})
+            try:
+                signature, key_id, _ = await get_signing_key_service().sign_payload(
+                    self._unsigned_payload(to_sign)
+                )
+            except (CanonicalizationError, TypeError, ValueError) as exc:
+                raise PermitError("permit_canonicalization_invalid") from exc
+
+            # Guarded write: a concurrent revoke that left active cannot
+            # race a renewal into a revoked row.
+            result = await session.execute(
+                sa_update(PermitModel)
+                .where(
+                    cast(ColumnElement[bool], PermitModel.permit_id == permit_id),
+                    cast(ColumnElement[bool], PermitModel.status == "active"),
+                )
+                .values(
+                    expires_at=expires_at,
+                    signature=signature,
+                    key_id=key_id,
+                    updated_at=now,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            model = (
+                await session.execute(
+                    select(PermitModel)
+                    .where(
+                        cast(
+                            ColumnElement[bool],
+                            PermitModel.permit_id == permit_id,
+                        )
+                    )
+                    .execution_options(populate_existing=True)
+                )
+            ).scalar_one_or_none()
+            if model is None:
+                raise PermitError("permit_not_found")
+            if (cast(Any, result).rowcount or 0) == 0:
+                # Lost the active-status race (typically a concurrent revoke).
+                raise PermitRenewalRejectedError(
+                    "permit_revoked"
+                    if model.status == "revoked"
+                    else f"permit_{model.status}"
+                )
             await session.commit()
             return permit_model_to_response(model)
 

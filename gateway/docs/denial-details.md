@@ -184,6 +184,7 @@ a signed denial receipt. They are API-only.
 | `max_credits_not_storable` | The requested budget cannot be represented in the permit store. | Supply a valid finite budget within the supported range. |
 | `permit_budget_exceeds_wallet_balance` | The subject wallet cannot cover the requested permit budget. | Fund the wallet, lower the budget, or request additional authority. |
 | `permit_expired_at_creation` | The requested permit has already expired. | Set a future expiry and issue a new permit. |
+| `permit_expires_at_not_in_future` | A renewal asked for an expiry that is not in the future. | Supply a future ``expires_at`` and renew again. |
 | `repeat_window_issuance_disabled` | Repeat-window permit issuance is disabled. | Omit the repeat window until issuance is enabled. |
 | `subject_wallet_access_denied` | The caller cannot issue a permit against the subject wallet. | Use a wallet the key may access. |
 | `subject_wallet_not_found` | The requested subject wallet does not exist. | Use an existing authorized subject wallet. |

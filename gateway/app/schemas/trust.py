@@ -159,6 +159,17 @@ class ActionPermitCreateRequest(OperationFields):
     arguments: dict[str, Any]
 
 
+class PermitRenewRequest(BaseModel):
+    """Extend an existing permit under the same permit ID.
+
+    Only ``expires_at`` may change. Scopes, tools, budgets, constraints, and
+    spent credits stay as issued; the gateway re-signs the updated terms.
+    """
+
+    model_config = {"extra": "forbid"}
+    expires_at: datetime
+
+
 class PermitResponse(ActionPermitFields, OperationFields):
     permit_id: str
     issuer_wallet_id: str

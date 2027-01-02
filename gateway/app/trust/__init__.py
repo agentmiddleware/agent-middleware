@@ -93,6 +93,7 @@ from .permits import (
     PermitAccessDeniedError,
     PermitCreationRejectedError,
     PermitError,
+    PermitRenewalRejectedError,
     PermitReservationRolledBackError,
     PermitService,
     PermitValidation,
@@ -202,6 +203,7 @@ __all__ = [
     # permits
     "PermitAccessDeniedError",
     "PermitCreationRejectedError",
+    "PermitRenewalRejectedError",
     "PermitService",
     "PermitValidation",
     "PermitError",

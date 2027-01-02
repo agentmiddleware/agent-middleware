@@ -1891,6 +1891,83 @@
         }
       }
     },
+    "/v1/permits/{permit_id}/renew": {
+      "post": {
+        "tags": [
+          "Trust Permits"
+        ],
+        "summary": "Renew Permit",
+        "description": "Extend a permit under the same ID and re-sign its updated expiry.\n\nAuthorization matches revoke: the issuer wallet or a strict ancestor.\nRevoked permits cannot be renewed. Immutable terms and spent credits are\npreserved. Signing-key unreadiness answers a typed 503 with the row\nunchanged so the caller may retry.",
+        "operationId": "renew_permit_v1_permits__permit_id__renew_post",
+        "security": [
+          {
+            "APIKeyHeader": []
+          },
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "permit_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Permit Id"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PermitRenewRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PermitResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/permits/verify": {
       "post": {
         "tags": [
@@ -8488,6 +8565,22 @@
           "has_more"
         ],
         "title": "PermitListResponse"
+      },
+      "PermitRenewRequest": {
+        "properties": {
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Expires At"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "expires_at"
+        ],
+        "title": "PermitRenewRequest",
+        "description": "Extend an existing permit under the same permit ID.\n\nOnly ``expires_at`` may change. Scopes, tools, budgets, constraints, and\nspent credits stay as issued; the gateway re-signs the updated terms."
       },
       "PermitRequestCreate": {
         "properties": {

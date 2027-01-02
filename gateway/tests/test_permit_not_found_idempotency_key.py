@@ -273,10 +273,18 @@ async def test_permit_expired_denial_does_not_replay_after_permit_renewal(
         assert await _ledger_split(client, provisioned) == (0, 0)
         assert await _record_count(wallet_id, key) == 1
 
-        # Renewal: the same permit is extended and re-signed. The same-key
-        # retry must be re-evaluated against the renewed permit, not served
-        # the stored denial.
-        await _set_permit_expiry(permit["permit_id"], minutes=30)
+        # Renewal: the same permit is extended and re-signed via the live
+        # renew API (issue #666). The same-key retry must be re-evaluated
+        # against the renewed permit, not served the stored denial.
+        renewed = await client.post(
+            f"/v1/permits/{permit['permit_id']}/renew",
+            json={
+                "expires_at": (utc_now() + timedelta(minutes=30)).isoformat(),
+            },
+            headers=provisioned["agent_headers"],
+        )
+        assert renewed.status_code == 200, renewed.text
+        assert renewed.json()["permit_id"] == permit["permit_id"]
         good = await _post(client, provisioned, body)
         receipt = _receipt_of(good)
         assert receipt is not None and receipt["outcome"] == "success", good
@@ -425,10 +433,17 @@ async def test_non_expiry_denial_still_replays_after_permit_renewal(
         assert receipt["reason_code"] == "permit_budget_exceeded", refused
         assert counter.runs == 0
 
-        # Renewing the permit (extending its expiry) does not touch the
-        # budget fact the denial recorded, so the same-key retry still
-        # returns the stored denial unchanged.
-        await _set_permit_expiry(permit["permit_id"], minutes=120)
+        # Renewing the permit (extending its expiry via the live renew API)
+        # does not touch the budget fact the denial recorded, so the
+        # same-key retry still returns the stored denial unchanged.
+        renewed = await client.post(
+            f"/v1/permits/{permit['permit_id']}/renew",
+            json={
+                "expires_at": (utc_now() + timedelta(minutes=120)).isoformat(),
+            },
+            headers=provisioned["agent_headers"],
+        )
+        assert renewed.status_code == 200, renewed.text
         replayed = await _post(client, provisioned, body)
         replay_receipt = _receipt_of(replayed)
         assert replay_receipt is not None, replayed

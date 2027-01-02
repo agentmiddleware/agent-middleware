@@ -10,12 +10,15 @@ consumed permits). The Python harness in this folder
 gateway's governed MCP invoke path and compares, step by step and in
 final state.
 
-Design rule for the sequences (gateway mapping): each key is bound to
-one fixed (permit, scope) pair, and a key is only ever retried with
-identical parameters. The gateway binds an idempotency key to its
-first attempt, so re-presenting a used key under different parameters
-is a distinct gateway behavior, exercised separately as probes in the
-runner, not as model vectors.
+Design rule for the sequences (gateway mapping): the systematic
+alphabet binds each key to one fixed (permit, scope) pair and retries
+it identically. Two handcrafted scenarios at the end exercise P2: an
+accepted key retried under a different permit for the same scope,
+which the amended model denies exactly as the gateway errors
+`idempotency_key_reused` (the permit is the payer). The P1 shape (a
+key denied under a real permit, retried under a fresh permit) is
+still avoided: the model accepts it while the gateway denies it, so
+it remains a probe, not a vector.
 -/
 
 open ExactlyOnceV2
@@ -97,7 +100,8 @@ def alphabet : List Op :=
   ]
 
 /-- Longer handcrafted scenarios: retries, consumption races between
-keys sharing one permit, re-issue, and mixed finales. -/
+keys sharing one permit, re-issue, mixed finales, and the two P2
+shapes (accepted key retried under a different permit). -/
 def scenarios : List (List Op) :=
   [ [.issue 1 1, .invoke 1 1 1, .invoke 1 1 1, .invoke 2 1 1]
   , [.issue 1 1, .issue 2 2, .invoke 1 1 1, .invoke 2 2 2,
@@ -111,6 +115,9 @@ def scenarios : List (List Op) :=
   , [.issue 1 1, .issue 2 2, .invoke 2 2 2, .invoke 1 1 1,
      .invoke 3 1 1, .invoke 4 3 1, .invoke 5 1 2]
   , [.invoke 1 0 1, .invoke 1 0 1]
+  , [.issue 1 1, .issue 2 1, .invoke 1 1 1, .invoke 1 2 1]
+  , [.issue 1 1, .issue 2 1, .invoke 1 1 1, .invoke 1 1 1,
+     .invoke 1 2 1]
   ]
 
 def sequences : List (List Op) :=

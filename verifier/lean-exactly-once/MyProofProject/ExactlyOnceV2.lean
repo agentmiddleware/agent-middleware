@@ -7,8 +7,10 @@ Extends the v1 claim-layer model (`ExactlyOnce.lean`) to the governed
 invoke: an action is charged only under a valid, unconsumed permit for
 the action's scope; a successful invoke consumes the permit, appends
 exactly one ledger entry, and issues exactly one receipt; a retry of an
-accepted key replays; anything else is a denial that changes nothing
-but the denial count.
+accepted key under the same permit and scope replays, while a retry
+under a different permit or scope is denied (the permit is the payer:
+an accepted key is bound to its permit); anything else is a denial that
+changes nothing but the denial count.
 
 This proves properties of the model below. The tie to the production
 gateway is empirical, via the conformance harness in `conformance/`
@@ -64,14 +66,21 @@ deriving DecidableEq, Repr
 
 /-- Invoke key `k` under permit `p` for scope `sc`.
 
-* If `k` was already accepted, this is a replay: no state change.
+* If `k` was already accepted under exactly this `(p, sc)`, this is a
+  replay: no state change.
+* Else, if `k` was already accepted under a different `(p, sc)`, the
+  invoke is denied: only the denial count changes. An accepted key is
+  bound to the permit that paid for it (the permit is the payer); the
+  gateway errors `idempotency_key_reused` for this shape.
 * Else, if `(p, sc)` is an issued permit and `p` is unconsumed, the
   invoke is accepted: the permit is consumed, one entry is appended,
   one receipt is issued.
 * Otherwise the invoke is denied: only the denial count changes. -/
 def invoke (s : State) (k p sc : Nat) : State × Outcome :=
-  if k ∈ seen s then
+  if (⟨k, p, sc⟩ : Entry) ∈ s.entries then
     (s, .replayed)
+  else if k ∈ seen s then
+    ({ s with denials := s.denials + 1 }, .denied)
   else if (p, sc) ∈ s.permits then
     if p ∈ s.consumed then
       ({ s with denials := s.denials + 1 }, .denied)
@@ -123,8 +132,12 @@ theorem inv_issuePermit {s : State} (h : Inv s) (p sc : Nat) :
 theorem inv_invoke {s : State} (h : Inv s) (k p sc : Nat) :
     Inv (invoke s k p sc).1 := by
   unfold invoke
-  split_ifs with hk hperm hcons
+  split_ifs with hexact hk hperm hcons
   · exact h
+  · exact
+      { keyFun := h.keyFun, permitFun := h.permitFun,
+        receiptsEq := h.receiptsEq, consumedEq := h.consumedEq,
+        entryPermit := h.entryPermit }
   · exact
       { keyFun := h.keyFun, permitFun := h.permitFun,
         receiptsEq := h.receiptsEq, consumedEq := h.consumedEq,
@@ -261,20 +274,32 @@ and receipts are all exactly as they were. -/
 theorem invoke_denied_clean {s : State} {k p sc : Nat}
     (h : (invoke s k p sc).2 = .denied) :
     (invoke s k p sc).1 = { s with denials := s.denials + 1 } := by
-  by_cases hk : k ∈ seen s
-  · simp [invoke, hk] at h
-  · by_cases hperm : (p, sc) ∈ s.permits
-    · by_cases hcons : p ∈ s.consumed
-      · simp [invoke, hk, hperm, hcons]
-      · simp [invoke, hk, hperm, hcons] at h
-    · simp [invoke, hk, hperm]
+  by_cases hexact : (⟨k, p, sc⟩ : Entry) ∈ s.entries
+  · simp [invoke, hexact] at h
+  · by_cases hk : k ∈ seen s
+    · simp [invoke, hexact, hk]
+    · by_cases hperm : (p, sc) ∈ s.permits
+      · by_cases hcons : p ∈ s.consumed
+        · simp [invoke, hexact, hk, hperm, hcons]
+        · simp [invoke, hexact, hk, hperm, hcons] at h
+      · simp [invoke, hexact, hk, hperm]
 
-/-- A retry of an accepted key is a pure replay: no state change at
-all, whatever permit is presented. -/
+/-- A retry of an accepted key under the same permit and scope that
+paid for it is a pure replay: no state change at all. -/
 theorem invoke_replay_clean {s : State} {k p sc : Nat}
-    (hk : k ∈ seen s) :
+    (h : (⟨k, p, sc⟩ : Entry) ∈ s.entries) :
     invoke s k p sc = (s, .replayed) := by
-  simp [invoke, hk]
+  simp [invoke, h]
+
+/-- P2 (permit is the payer): a retry of an accepted key under a
+different permit or scope is denied, changing only the denial count.
+The gateway errors `idempotency_key_reused` for this shape; there is
+no second entry, receipt, or consumption. -/
+theorem invoke_key_reused_denied {s : State} {k p sc : Nat}
+    (hk : k ∈ seen s)
+    (hneq : (⟨k, p, sc⟩ : Entry) ∉ s.entries) :
+    invoke s k p sc = ({ s with denials := s.denials + 1 }, .denied) := by
+  simp [invoke, hneq, hk]
 
 /-- An accepted invoke has exactly the advertised effects: one new
 entry, one new receipt, the permit newly consumed, and the key was
@@ -285,13 +310,15 @@ theorem invoke_accepted_effects {s : State} {k p sc : Nat}
       ∧ (invoke s k p sc).1.receipts = insert ⟨k, p, sc⟩ s.receipts
       ∧ (invoke s k p sc).1.consumed = insert p s.consumed
       ∧ k ∉ seen s ∧ (p, sc) ∈ s.permits ∧ p ∉ s.consumed := by
-  by_cases hk : k ∈ seen s
-  · simp [invoke, hk] at h
-  · by_cases hperm : (p, sc) ∈ s.permits
-    · by_cases hcons : p ∈ s.consumed
-      · simp [invoke, hk, hperm, hcons] at h
-      · simp [invoke, hk, hperm, hcons]
-    · simp [invoke, hk, hperm] at h
+  by_cases hexact : (⟨k, p, sc⟩ : Entry) ∈ s.entries
+  · simp [invoke, hexact] at h
+  · by_cases hk : k ∈ seen s
+    · simp [invoke, hexact, hk] at h
+    · by_cases hperm : (p, sc) ∈ s.permits
+      · by_cases hcons : p ∈ s.consumed
+        · simp [invoke, hexact, hk, hperm, hcons] at h
+        · simp [invoke, hexact, hk, hperm, hcons]
+      · simp [invoke, hexact, hk, hperm] at h
 
 /-- Sanity checks: a basic governed flow, executed by the model. -/
 example : (runOps [.issue 1 1, .invoke 1 1 1]).entries.card = 1 := by
@@ -302,5 +329,13 @@ example :
     (runOps [.issue 1 1, .invoke 1 1 1, .invoke 2 1 1]).denials = 1 := by
   native_decide
 example : (runOps [.invoke 1 1 1]).receipts.card = 0 := by native_decide
+-- P2: an accepted key retried under a different permit is denied, with
+-- no second entry; the same-permit retry above still replays.
+example :
+    (runOps [.issue 1 1, .issue 2 1, .invoke 1 1 1, .invoke 1 2 1]).denials = 1 := by
+  native_decide
+example :
+    (runOps [.issue 1 1, .issue 2 1, .invoke 1 1 1, .invoke 1 2 1]).entries.card = 1 := by
+  native_decide
 
 end ExactlyOnceV2

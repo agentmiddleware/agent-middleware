@@ -48,6 +48,9 @@ class IdempotencyGuard:
     wallet_id: str
     endpoint: str
     key: str | None
+    # The record this request was granted. None when the caller sent no key,
+    # or when the reply is a replay and the route will not run.
+    record_id: str | None = None
 
     async def complete(
         self,
@@ -92,12 +95,14 @@ async def begin_http_idempotency(
     endpoint: str,
     request_payload: dict[str, Any],
     compatible_request_payload: dict[str, Any] | None = None,
+    operation_kind: str | None = None,
 ) -> tuple[IdempotencyGuard, JSONResponse | None]:
     """Start (or replay) an idempotent operation. Returns the guard plus an
     optional replay response to return immediately.
 
     ``compatible_request_payload`` is an older hash shape that may only be
-    read. It is never used to open a new record.
+    read. It is never used to open a new record. ``operation_kind`` labels a
+    new record so recovery can tell which route owns it.
     """
     try:
         idempotency_key = resolve_optional_http_idempotency_key(idempotency_key_lines)
@@ -126,14 +131,16 @@ async def begin_http_idempotency(
                     idempotency_key = line
                     allow_new_record = False
                     break
-        replay = await idem.begin(
+        begun = await idem.begin_with_compatible_record(
             wallet_id=wallet_id,
             endpoint=endpoint,
             idempotency_key=idempotency_key,
             request_payload=request_payload,
             allow_new_record=allow_new_record,
             compatible_request_payload=compatible_request_payload,
+            operation_kind=operation_kind,
         )
+        replay = begun.replay
     except IdempotencyConflictError as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -144,7 +151,13 @@ async def begin_http_idempotency(
             status_code=status.HTTP_409_CONFLICT,
             detail={"error": "idempotency_in_progress", "message": str(exc)},
         ) from exc
-    guard = IdempotencyGuard(idem, wallet_id, endpoint, idempotency_key)
+    guard = IdempotencyGuard(
+        idem,
+        wallet_id,
+        endpoint,
+        idempotency_key,
+        record_id=None if replay is not None else begun.record_id,
+    )
     if replay is not None:
         return guard, JSONResponse(
             status_code=replay.status_code, content=replay.response_json

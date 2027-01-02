@@ -39,6 +39,7 @@ from ..services.agent_money import (
 from ..services.governance import record_governed_action
 from ..services.ownership import CallerIdentity, OwnershipDeniedError
 from ..services.idempotency import (
+    BILLING_CHARGE_OPERATION_KIND,
     IdempotencyConflictError,
     IdempotencyInProgressError,
     InvalidIdempotencyKeyError,
@@ -727,6 +728,7 @@ async def charge_wallet(
             "request_path": request_path,
             "description": description,
         },
+        operation_kind=BILLING_CHARGE_OPERATION_KIND,
     )
     if replay is not None:
         return replay
@@ -762,6 +764,11 @@ async def charge_wallet(
             units=Decimal(str(units)),
             request_path=request_path,
             description=description or "",
+            # A keyed charge is debited under its idempotency record: the
+            # debit and the record's ledger link commit together, so a stop
+            # between here and the stored reply leaves a row that a retry of
+            # the same key, or the sweeper, can finish from the ledger entry.
+            operation_key=guard.record_id,
             caller=CallerIdentity.from_auth(auth),
         )
 

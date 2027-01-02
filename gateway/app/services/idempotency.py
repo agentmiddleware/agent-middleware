@@ -20,6 +20,7 @@ from sqlmodel import col
 from app.core.resilience import run_with_write_conflict_retry
 from app.core.config import get_settings
 from app.core.time import to_naive_utc, utc_now
+from app.db.converters import ledger_entry_model_to_schema
 from app.db.database import get_session_factory
 from app.db.models import (
     ControlPlaneAuditEventModel,
@@ -37,6 +38,10 @@ ACP_CHECKOUT_ENDPOINT = "/v1/billing/acp/checkout"
 ACP_PREPARING = "acp_preparing"
 ACP_DISPATCHED = "acp_dispatched"
 GOVERNED_MCP_IDEMPOTENCY_ENDPOINT = "/mcp/invoke"
+# A keyed POST /v1/billing/charge. Its debit carries operation_key=record_id
+# and commits together with the record's ledger_entry_id, so a row of this
+# kind that has a ledger link and no reply is a charge whose reply was lost.
+BILLING_CHARGE_OPERATION_KIND = "billing_charge"
 ACTION_MCP_IDEMPOTENCY_ENDPOINT = "/mcp/action/v1"
 # Internal archival namespace. No invoke transport can address this endpoint.
 DENIAL_HISTORY_ENDPOINT = "/mcp/denial-history/v1"
@@ -409,15 +414,24 @@ async def _update_owner(
     endpoint: str,
     idempotency_key: str,
     record_id: str,
+    *,
+    only_without_reply: bool = False,
     **values: Any,
 ) -> bool:
-    """Commit a checkpoint only if this record still owns the key."""
+    """Commit a checkpoint only if this record still owns the key.
+
+    ``only_without_reply`` also requires that no reply is stored yet, so the
+    write cannot replace one.
+    """
+    owner = [
+        *_idempotency_predicates(wallet_id, endpoint, idempotency_key),
+        col(IdempotencyRecordModel.record_id) == record_id,
+    ]
+    if only_without_reply:
+        owner.append(col(IdempotencyRecordModel.response_json).is_(None))
     result = await session.execute(
         update(IdempotencyRecordModel)
-        .where(
-            *_idempotency_predicates(wallet_id, endpoint, idempotency_key),
-            col(IdempotencyRecordModel.record_id) == record_id,
-        )
+        .where(*owner)
         .values(**values)
         .execution_options(synchronize_session=False)
     )
@@ -644,6 +658,62 @@ async def _recover_local_denial(
     return True
 
 
+async def _recover_billing_charge(
+    session: AsyncSession, record: IdempotencyRecordModel
+) -> bool:
+    """Store the reply of a keyed billing charge whose debit already committed.
+
+    The route stopped between the debit and the stored reply. The debit and
+    the record's ledger link committed in one transaction, so the link proves
+    the money moved, and the ledger entry holds everything the reply contained.
+    Nothing is charged here. The write is conditional on the reply still being
+    absent, so it cannot replace one the original request stored meanwhile.
+    Returns true when the record has a reply once this returns.
+    """
+    if (
+        record.operation_kind != BILLING_CHARGE_OPERATION_KIND
+        or record.ledger_entry_id is None
+    ):
+        return False
+    debit = (
+        await session.execute(
+            select(LedgerEntryModel).where(
+                col(LedgerEntryModel.entry_id) == record.ledger_entry_id,
+                col(LedgerEntryModel.wallet_id) == record.wallet_id,
+                col(LedgerEntryModel.operation_key) == record.record_id,
+                col(LedgerEntryModel.amount) < 0,
+            )
+        )
+    ).scalar_one_or_none()
+    if debit is None:
+        # A link without its own debit is not evidence of a charge.
+        return False
+    reply = ledger_entry_model_to_schema(debit).model_dump(mode="json")
+    stored = await session.execute(
+        update(IdempotencyRecordModel)
+        .where(
+            col(IdempotencyRecordModel.record_id) == record.record_id,
+            col(IdempotencyRecordModel.response_json).is_(None),
+        )
+        .values(
+            response_reference=debit.entry_id,
+            response_json=json.dumps(jsonable_encoder(reply), default=str),
+            status_code=200,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if cast(Any, stored).rowcount == 1:
+        return True
+    # Lost to a concurrent writer, which stored a reply for the same debit.
+    return (
+        await session.scalar(
+            select(col(IdempotencyRecordModel.response_json)).where(
+                col(IdempotencyRecordModel.record_id) == record.record_id
+            )
+        )
+    ) is not None
+
+
 def _archive_denial(record: IdempotencyRecordModel) -> None:
     # Keep the original primary key and signed receipt/attempt FKs intact.
     # The normalized unique index still protects all three live transports.
@@ -775,6 +845,35 @@ class IdempotencyService:
                                 request_hash=request_hash,
                                 replay=replay,
                             )
+
+        if (
+            dispatch_attempt is None
+            and existing.operation_kind == BILLING_CHARGE_OPERATION_KIND
+            and existing.ledger_entry_id is not None
+        ):
+            # The ledger link commits with the debit, so no idle window is
+            # needed to tell this from a request that has not charged yet.
+            record_id = existing.record_id
+            if await _recover_billing_charge(session, existing):
+                await session.commit()
+                session.expire_all()
+                fresh = (
+                    await session.execute(
+                        select(IdempotencyRecordModel).where(
+                            col(IdempotencyRecordModel.record_id) == record_id
+                        )
+                    )
+                ).scalar_one_or_none()
+                if fresh is not None:
+                    replay = _replay_from_record(fresh, request_hash)
+                    if replay is not None:
+                        return IdempotencyBegin(
+                            record_id=fresh.record_id,
+                            request_hash=request_hash,
+                            replay=replay,
+                        )
+            else:
+                await session.rollback()
 
         # No dispatch attempt or reconciliation failed/incomplete; wait normally
         if wait_timeout_seconds <= 0:
@@ -1060,6 +1159,7 @@ class IdempotencyService:
         allow_new_record: bool = True,
         compatible_request_payload: dict[str, Any] | None = None,
         fence: IdempotencyFence | None = None,
+        operation_kind: str | None = None,
     ) -> IdempotencyBegin:
         """Keep the granted identity while permitting historical-shape replay."""
         try:
@@ -1068,6 +1168,7 @@ class IdempotencyService:
                 endpoint=endpoint,
                 idempotency_key=idempotency_key,
                 request_payload=request_payload,
+                operation_kind=operation_kind,
                 allow_new_record=allow_new_record,
                 fence=fence,
             )
@@ -1332,6 +1433,10 @@ class IdempotencyService:
     ) -> None:
         """Persist the replay response, restarting a contended transaction.
 
+        The first stored reply stands: a later call for a record that already
+        has one writes nothing. A call with an empty body stores no reply, so
+        it does not close the record to the call that carries one.
+
         A receipt or charge may already be committed. Retry only this response
         write, never the caller's action, and use a fresh session so a stale
         SQLite WAL snapshot cannot poison the next attempt.
@@ -1363,27 +1468,48 @@ class IdempotencyService:
                         endpoint,
                         idempotency_key,
                         expected_record_id,
+                        only_without_reply=True,
                         response_reference=response_reference,
                         response_json=encode_response(),
                         status_code=status_code,
                     )
                     return
-                lookup = select(IdempotencyRecordModel).where(
-                    *_idempotency_predicates(wallet_id, endpoint, idempotency_key)
+                owner = list(
+                    _idempotency_predicates(wallet_id, endpoint, idempotency_key)
                 )
+                if expected_record_id is not None:
+                    owner.append(
+                        col(IdempotencyRecordModel.record_id) == expected_record_id
+                    )
+                lookup = select(IdempotencyRecordModel).where(*owner)
                 if expected_record_id is not None:
                     # Serialize with historical retirement. A delayed
                     # completion cannot overwrite an archived response.
-                    lookup = lookup.where(
-                        col(IdempotencyRecordModel.record_id) == expected_record_id
-                    ).with_for_update()
+                    lookup = lookup.with_for_update()
                 result = await session.execute(lookup)
                 record = result.scalar_one_or_none()
                 if not record:
                     return
-                record.response_reference = response_reference
-                record.response_json = encode_response()
-                record.status_code = status_code
+                if record.response_json is not None:
+                    # The first stored reply is the one a caller may already
+                    # hold. A later writer must not replace it.
+                    return
+                # Repeat the check inside the UPDATE. SQLite ignores the
+                # locking read above, so two writers can both see no reply.
+                written = await session.execute(
+                    update(IdempotencyRecordModel)
+                    .where(*owner, col(IdempotencyRecordModel.response_json).is_(None))
+                    .values(
+                        response_reference=response_reference,
+                        response_json=encode_response(),
+                        status_code=status_code,
+                    )
+                    .execution_options(synchronize_session=False)
+                )
+                if cast(Any, written).rowcount != 1:
+                    await session.rollback()
+                    return
+                await session.refresh(record)
                 if (
                     release_denial
                     and expected_record_id is not None
@@ -1964,6 +2090,14 @@ class IdempotencyService:
                         )
                     )
                     if dispatch_attempt_id is not None:
+                        continue
+                    if record.operation_kind == BILLING_CHARGE_OPERATION_KIND:
+                        # A plain billing charge has no receipt. Its reply is
+                        # the ledger entry, which the link already names.
+                        if await _recover_billing_charge(session, record):
+                            repaired += 1
+                        else:
+                            needs_review += 1
                         continue
                     receipt = (
                         await session.execute(

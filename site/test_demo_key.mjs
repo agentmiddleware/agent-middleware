@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { checkIssuance } from "./demo-key-test-cases.mjs";
 import { createContext, runInContext } from "node:vm";
@@ -414,7 +416,50 @@ test("utm-capture.js and demo-key.js share one classic-script global", () => {
   assert.equal(JSON.parse(session.get("amwDemoKeyUtm")).utm_source, "newsletter");
 });
 
-test("demo-key walkthrough requests at most a 120-second demo permit", () => {
+function permitWalkthroughUntilFirstMcp() {
+  const start = commandTemplate.indexOf("PERMIT_IDEM=");
+  const callAt = commandTemplate.indexOf("RECEIPT=$(call_echo)");
+  assert.ok(start >= 0 && callAt > start, "expected permit request and first MCP call");
+  return commandTemplate.slice(start, callAt + "RECEIPT=$(call_echo)".length);
+}
+
+function runPermitWalkthrough(shell, permitReply, envExtra = {}) {
+  const probe = spawnSync(shell, ["-c", "exit 0"], { encoding: "utf8" });
+  assert.equal(probe.error, undefined, `${shell} is required to execute the walkthrough`);
+  const markerDir = mkdtempSync(join(tmpdir(), "demo-key-permit-"));
+  const marker = join(markerDir, "mcp-called");
+  const script = `
+set -eu
+API=https://api.agentmiddleware.dev
+KEY=test-key
+WALLET=wallet_demo
+curl() {
+  for arg in "$@"; do
+    case "$arg" in
+      *"/mcp"*) : > "$MCP_MARKER"; printf '%s' '{}'; return 0 ;;
+    esac
+  done
+  printf '%s' "$PERMIT_STUB_REPLY"
+}
+${permitWalkthroughUntilFirstMcp()}
+`;
+  try {
+    const result = spawnSync(shell, ["-c", script], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        MCP_MARKER: marker,
+        PERMIT_STUB_REPLY: permitReply,
+        ...envExtra,
+      },
+    });
+    return { ...result, mcpCalled: existsSync(marker) };
+  } finally {
+    rmSync(markerDir, { recursive: true, force: true });
+  }
+}
+
+test("demo-key walkthrough requests a 60-second demo permit", () => {
   assert.doesNotMatch(pageHtml, /timedelta\(\s*minutes\s*=\s*15\s*\)/);
   assert.doesNotMatch(pageHtml, /\b15[\s-]*minute(?:s)?\b/i);
   assert.doesNotMatch(commandTemplate, /minutes\s*=\s*(?:1[5-9]|[2-9]\d+)\b/);
@@ -427,8 +472,10 @@ test("demo-key walkthrough requests at most a 120-second demo permit", () => {
     secondWindows.length + minuteWindows.length > 0,
     "expected a sample permit expiry window in the walkthrough commands",
   );
+  assert.deepEqual(secondWindows, [60]);
   for (const seconds of secondWindows) {
     assert.ok(seconds <= 120, `sample permit window ${seconds}s exceeds 120s`);
+    assert.ok(seconds < 120, `sample permit window ${seconds}s leaves no clock-skew margin under 120s`);
   }
   for (const minutes of minuteWindows) {
     assert.ok(minutes * 60 <= 120, `sample permit window ${minutes}m exceeds 120s`);
@@ -437,6 +484,25 @@ test("demo-key walkthrough requests at most a 120-second demo permit", () => {
   assert.match(pageHtml, /at most 2 minutes \(120 seconds\)/);
   assert.match(commandTemplate, /permit\.get\("expires_at"\)/);
   assert.match(commandTemplate, /permit\.get\("scopes"\)/);
+});
+
+test("a failed permit parse stops before /mcp even when a stale permit is already set", () => {
+  const stale = {
+    PERMIT: "stale_permit",
+    PERMIT_EXPIRES: "stale_expires",
+    PERMIT_SCOPES: '["stale"]',
+  };
+  const badReplies = [
+    '{"permit_id":"not valid id!!!","expires_at":"2027-01-01T00:01:00Z","scopes":["tool:partner.echo:invoke"]}',
+    '{"permit_id":"ok_id"}',
+  ];
+  for (const shell of ["dash", "bash"]) {
+    for (const reply of badReplies) {
+      const result = runPermitWalkthrough(shell, reply, stale);
+      assert.notEqual(result.status, 0, `${shell} continued after a failed permit parse`);
+      assert.equal(result.mcpCalled, false, `${shell} called /mcp with a stale permit`);
+    }
+  }
 });
 
 test("the walkthrough binds an explicit permit and reuses a single MCP request key", () => {

@@ -145,6 +145,8 @@
             <p><span id="demo-copy-help" hidden>Choose <strong>Copy commands</strong> to include your key and wallet ID. </span>If copying manually, replace both placeholders.</p>
             <p class="access-warning">Each full run creates a new request key and can debit your demo wallet again.
               If a call is interrupted, <a href="#check-call">check its outcome</a> before retrying.</p>
+            <p>Hosted demo permits last at most 2 minutes (120 seconds). Each full run requests a fresh permit.
+              Read the scope and <code>expires_at</code> the server returns instead of assuming a window.</p>
             <p>Keep the printed <code>amw-call</code> folder. It contains the receipt and public keys. You can <a href="/proof/#your-receipt">verify those files offline</a> without another call.</p>
           </div>
           <div class="access-script">
@@ -163,19 +165,35 @@ API=https://api.agentmiddleware.dev
 KEY='YOUR_DEMO_KEY'
 WALLET='YOUR_WALLET_ID'
 PERMIT_IDEM=$(python3 -c 'import uuid; print(uuid.uuid4().hex)')
-EXPIRES=$(python3 -c 'from datetime import datetime,timedelta,timezone; print((datetime.now(timezone.utc)+timedelta(minutes=15)).isoformat())')
+EXPIRES=$(python3 -c 'from datetime import datetime,timedelta,timezone; print((datetime.now(timezone.utc)+timedelta(seconds=60)).isoformat())')
 
 PERMIT_REPLY=$(curl -fsS -X POST "$API/v1/permits" --max-time 30 \
   -H "X-API-Key: $KEY" -H "Idempotency-Key: $PERMIT_IDEM" \
   -H 'Content-Type: application/json' \
   -d "{\"issuer_wallet_id\":\"$WALLET\",\"subject_wallet_id\":\"$WALLET\",\"allowed_tools\":[\"partner.echo\"],\"scopes\":[\"tool:partner.echo:invoke\",\"billing:charge\"],\"max_credits\":\"5\",\"expires_at\":\"$EXPIRES\"}") || exit 1
-PERMIT=$(printf '%s' "$PERMIT_REPLY" | python3 -c '
-import json, re, sys
+unset PERMIT PERMIT_EXPIRES PERMIT_SCOPES
+PERMIT_ASSIGNMENTS=$(printf '%s' "$PERMIT_REPLY" | python3 -c '
+import json, re, shlex, sys
 permit = json.load(sys.stdin)
 value = permit.get("permit_id") if isinstance(permit, dict) else None
+expires = permit.get("expires_at") if isinstance(permit, dict) else None
+scopes = permit.get("scopes") if isinstance(permit, dict) else None
 if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", value):
     sys.exit("No usable permit was returned.")
-print(value)') || exit 1
+if not isinstance(expires, str) or not expires.strip():
+    sys.exit("Permit reply missing expires_at.")
+if not isinstance(scopes, list):
+    sys.exit("Permit reply missing scopes.")
+print("PERMIT=" + shlex.quote(value))
+print("PERMIT_EXPIRES=" + shlex.quote(expires))
+print("PERMIT_SCOPES=" + shlex.quote(json.dumps(scopes, separators=(",", ":"))))
+') || exit 1
+eval "$PERMIT_ASSIGNMENTS" || exit 1
+case "${PERMIT-}" in
+  ""|*[!A-Za-z0-9_-]*) exit 1 ;;
+esac
+test -n "${PERMIT_EXPIRES-}" || exit 1
+test -n "${PERMIT_SCOPES-}" || exit 1
 
 REQUEST_HASH=$(python3 -c '
 import hashlib, json, sys
@@ -184,7 +202,8 @@ request = {"tool_name": "partner.echo", "arguments": {"message": "hello from the
 encoded = json.dumps(request, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 print(hashlib.sha256(encoded.encode()).hexdigest())' "$PERMIT" "$WALLET") || exit 1
 CALL_IDEM=$(python3 -c 'import uuid; print(uuid.uuid4().hex)')
-printf 'Permit ID: %s\nRequest key: %s\n' "$PERMIT" "$CALL_IDEM"
+printf 'Permit ID: %s\nExpires at: %s\nScopes: %s\nRequest key: %s\n' \
+  "$PERMIT" "$PERMIT_EXPIRES" "$PERMIT_SCOPES" "$CALL_IDEM"
 call_echo() {
   RESPONSE=$(curl -fsS -X POST "$API/mcp" --max-time 30 \
     -H "X-API-Key: $KEY" -H "Idempotency-Key: $CALL_IDEM" \

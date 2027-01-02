@@ -81,7 +81,14 @@ def downgrade() -> None:
         # A deferred transaction holds only a shared lock during the counts, so
         # another connection can BEGIN IMMEDIATE and commit provenance before
         # the drops. Take the reserved lock first, matching 042.
-        bind.execute(sa.text("BEGIN IMMEDIATE"))
+        if bind.connection.driver_connection.in_transaction:
+            # A later revision in the same downgrade already opened the
+            # transaction. A no-op write still takes the reserved lock.
+            bind.execute(
+                sa.text("UPDATE alembic_version SET version_num = version_num")
+            )
+        else:
+            bind.execute(sa.text("BEGIN IMMEDIATE"))
     reasons: list[str] = []
     if RECEIPT_COLUMN in _columns("receipts"):
         signed = bind.execute(

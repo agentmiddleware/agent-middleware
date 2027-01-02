@@ -1,0 +1,16 @@
+{
+  "agent": "cursor",
+  "correction": "Take the SQLite write lock before checking for evidence and hold it through the column drops",
+  "date": "2026-12-29",
+  "id": "manual-2026-12-29-46c03366",
+  "path": "gateway/migrations/versions/067_resolution_evidence.py",
+  "pattern": "race-or-concurrency",
+  "pr": 393,
+  "repo": "agentmiddleware/agent-middleware",
+  "resolved": false,
+  "reviewer": "bugbot",
+  "severity": "blocking",
+  "source": "manual",
+  "url": "https://github.com/agentmiddleware/agent-middleware/pull/393",
+  "wrong": "The SQLite downgrade checked for resolution evidence without holding a write lock"
+}

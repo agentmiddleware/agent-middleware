@@ -4,6 +4,15 @@ This repository starts with a fresh history. Releases are listed here once tagge
 
 ## [Unreleased]
 
+- Operator receipt resolution (SEL-351 follow-up): add a bootstrap-admin-only
+  resolution endpoint and operator CLI for
+  delivery_uncertain receipt IDs, with bounded evidence and explicit refunds.
+  Add schema 067 evidence columns and resolution-v0.2 evidence-hash signatures;
+  preserve offline verification of resolution-v0.1 and original receipt bytes.
+  Keep original replays unchanged; repeat requests finish interrupted refunds
+  through separate ledger entries. Optional fixture lookups remain unregistered
+  by default and refuse unfenced negative answers.
+
 - Upstream MCP: non-action calls forward a derived wallet-scoped
   `fwd1-` idempotency key in `_meta["io.agentmiddleware/idempotency_key"]`
   instead of the caller's raw key (or `mcp-retry-` key). Action-permit

@@ -436,7 +436,7 @@ def test_migration_066_up_down(tmp_path, monkeypatch: pytest.MonkeyPatch) -> Non
     engine.dispose()
 
     script = ScriptDirectory.from_config(config)
-    assert script.get_current_head() == "066_receipt_forwarded_key_hash"
+    assert script.get_heads() == ["067_resolution_evidence"]
 
 
 def test_migration_066_populated_columns_refuse_downgrade(
@@ -566,6 +566,9 @@ def _capture_066_downgrade(
     class _Connection:
         def __init__(self) -> None:
             self.dialect = SimpleNamespace(name=dialect_name)
+            self.connection = SimpleNamespace(
+                driver_connection=SimpleNamespace(in_transaction=False)
+            )
 
         def execute(self, statement, *args, **kwargs):
             text = getattr(statement, "text", None)

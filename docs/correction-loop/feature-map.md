@@ -18,7 +18,7 @@ The Auth column repeats what the OpenAPI document declares. `not declared` means
 - Auth scheme `APIKeyHeader`: `X-API-Key` header
 - Auth scheme `HTTPBearer`: HTTP bearer
 
-## Routes (85 operations in 19 areas)
+## Routes (86 operations in 20 areas)
 
 ### Control Plane Audit (3)
 
@@ -183,6 +183,12 @@ The Auth column repeats what the OpenAPI document declares. `not declared` means
 | Method | Path | What the caller gets | Auth | Success | Documented errors |
 | --- | --- | --- | --- | --- | --- |
 | GET | `/docs/index` | Structured documentation index | not declared | 200 | none listed |
+
+### Operator Receipts (1)
+
+| Method | Path | What the caller gets | Auth | Success | Documented errors |
+| --- | --- | --- | --- | --- | --- |
+| POST | `/v1/admin/receipts/{receipt_id}/resolution` | Resolve Uncertain Receipt | APIKeyHeader or HTTPBearer | 200 | 422 |
 
 ### Demo (1)
 

@@ -2435,7 +2435,22 @@ class McpDispatchAttemptService:
                     raise DispatchAttemptConflictError(
                         "dispatch_refund_ledger_conflict"
                     )
-                if attempt.state != "returned_error":
+                # returned_error: live/reconciler compensation.
+                # delivery_uncertain: only after a signed
+                # confirmed_not_delivered resolution (settlement).
+                if attempt.state == "returned_error":
+                    pass
+                elif attempt.state == "delivery_uncertain":
+                    # Local import avoids the receipt resolution service import cycle.
+                    from app.services.receipt_resolutions import (
+                        dispatch_settlement_authorized,
+                    )
+
+                    if not await dispatch_settlement_authorized(session, attempt):
+                        raise DispatchAttemptConflictError(
+                            "dispatch_refund_state_invalid"
+                        )
+                else:
                     raise DispatchAttemptConflictError("dispatch_refund_state_invalid")
                 refund = (
                     await session.execute(

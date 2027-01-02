@@ -1,0 +1,16 @@
+{
+  "agent": "cursor",
+  "correction": "Run Ruff after resolving merge conflicts and remove duplicate imports",
+  "date": "2026-12-26",
+  "id": "manual-2026-12-26-e1150d2b",
+  "path": "gateway/app/services/receipt_resolutions.py",
+  "pattern": "branch-not-current",
+  "pr": 393,
+  "repo": "agentmiddleware/agent-middleware",
+  "resolved": false,
+  "reviewer": "grok",
+  "severity": "blocking",
+  "source": "manual",
+  "url": "https://github.com/agentmiddleware/agent-middleware/pull/393",
+  "wrong": "Merging main kept a duplicate McpDispatchAttemptModel import"
+}

@@ -136,11 +136,30 @@ class LoadResult:
     latencies_ms: list[float] = field(default_factory=list)
     idempotency_violations: list[str] = field(default_factory=list)
     budget_anomalies: list[str] = field(default_factory=list)
+    # Wall-clock span from immediately before task launch through completion.
+    # Throughput must use this value; summing per-request latency double-counts
+    # overlapping concurrent work.
+    elapsed_seconds: float = 0.0
+    error_classes: dict[str, int] = field(default_factory=dict)
+
+    def measurement_errors(self) -> list[str]:
+        """Return validation failures for empty or invalid elapsed samples."""
+        errors: list[str] = []
+        if self.total_requests <= 0:
+            errors.append("total_requests must be positive")
+        if self.elapsed_seconds <= 0:
+            errors.append("elapsed_seconds must be a positive wall-clock sample")
+        if len(self.latencies_ms) != self.total_requests:
+            errors.append(
+                "latencies_ms length must equal total_requests "
+                f"({len(self.latencies_ms)} != {self.total_requests})"
+            )
+        return errors
 
     @property
     def passed(self) -> bool:
         return (
-            self.total_requests > 0
+            not self.measurement_errors()
             and self.success_count == self.total_requests
             and self.error_count == 0
             and self.denied_count == 0
@@ -150,10 +169,17 @@ class LoadResult:
 
     @property
     def throughput_rps(self) -> float:
-        if not self.latencies_ms:
+        """Requests per wall-clock second for the measured batch."""
+        if self.measurement_errors() or self.elapsed_seconds <= 0:
             return 0.0
-        total_seconds = sum(self.latencies_ms) / 1000
-        return self.total_requests / total_seconds if total_seconds > 0 else 0.0
+        return self.total_requests / self.elapsed_seconds
+
+    @property
+    def successful_ops_rps(self) -> float:
+        """Successful logical operations per wall-clock second."""
+        if self.measurement_errors() or self.elapsed_seconds <= 0:
+            return 0.0
+        return self.success_count / self.elapsed_seconds
 
     @property
     def p50_ms(self) -> float:
@@ -295,17 +321,26 @@ async def _run_battery(concurrency: int, total_requests: int) -> LoadResult:
                 body = resp.json() if resp.status_code == 200 else None
                 return elapsed_ms, body, idem_key
 
-        # Launch all requests
+        # Wall-clock for the measured batch only (setup and permit mint excluded).
+        batch_start = time.perf_counter()
         tasks = [asyncio.create_task(fire(i)) for i in range(total_requests)]
         outcomes = await asyncio.gather(*tasks)
+        result.elapsed_seconds = time.perf_counter() - batch_start
 
         for elapsed_ms, body, _idem_key in outcomes:
             result.latencies_ms.append(elapsed_ms)
             if body is None:
                 result.error_count += 1
+                result.error_classes["http_or_parse"] = (
+                    result.error_classes.get("http_or_parse", 0) + 1
+                )
                 continue
             if "error" in body:
                 result.denied_count += 1
+                error_name = str(body.get("error", {}).get("message") or "denied")
+                result.error_classes[error_name] = (
+                    result.error_classes.get(error_name, 0) + 1
+                )
                 receipt = body.get("error", {}).get("data", {}).get("receipt")
                 if receipt:
                     receipt_ids.append(receipt["receipt_id"])
@@ -374,8 +409,14 @@ async def main() -> int:
             print(
                 f"  success={result.success_count}  denied={result.denied_count}  errors={result.error_count}"
             )
-            print(f"  throughput={result.throughput_rps:.1f} req/s")
+            print(
+                f"  elapsed={result.elapsed_seconds:.3f}s  "
+                f"throughput={result.throughput_rps:.1f} req/s  "
+                f"successful_ops={result.successful_ops_rps:.1f} ops/s"
+            )
             print(_fmt_latency(result))
+            for issue in result.measurement_errors():
+                print(f"  ⚠️ measurement: {issue}")
             if result.idempotency_violations:
                 print(
                     f"  ⚠️ idempotency violations: {len(result.idempotency_violations)}"
@@ -400,13 +441,14 @@ Database: PostgreSQL
 
 ## Results
 
-| Concurrency | Requests | Success | Denied | Errors | Throughput (req/s) | p50 (ms) | p95 (ms) | p99 (ms) | Mean (ms) | Status |
-|-------------|----------|---------|--------|--------|-------------------|----------|----------|----------|-----------|--------|
+| Concurrency | Requests | Success | Denied | Errors | Elapsed (s) | Throughput (req/s) | Successful ops/s | p50 (ms) | p95 (ms) | p99 (ms) | Mean (ms) | Status |
+|-------------|----------|---------|--------|--------|-------------|-------------------|------------------|----------|----------|----------|-----------|--------|
 """
     for r in results:
         report += (
             f"| {r.concurrency} | {r.total_requests} | {r.success_count} | "
-            f"{r.denied_count} | {r.error_count} | {r.throughput_rps:.1f} | "
+            f"{r.denied_count} | {r.error_count} | {r.elapsed_seconds:.3f} | "
+            f"{r.throughput_rps:.1f} | {r.successful_ops_rps:.1f} | "
             f"{r.p50_ms:.1f} | {r.p95_ms:.1f} | {r.p99_ms:.1f} | {r.mean_ms:.1f} | "
             f"{'PASS' if r.passed else 'FAIL'} |\n"
         )

@@ -1317,6 +1317,99 @@ class IdempotencyService:
             ),
         )
 
+    async def release_pre_dispatch_denial_for_new_permit(
+        self,
+        *,
+        record: IdempotencyRecordModel,
+        key_id: str | None,
+        presented_permit_id: str | None,
+        retry_request_payload: dict[str, Any] | None,
+    ) -> bool:
+        """Release a pre-dispatch permit denial for a fresh-permit retry.
+
+        The Lean ExactlyOnce v2 model treats a denied invoke as changing
+        nothing but the denial count: the key stays unused (the model's denial-cleanliness property).
+        The gateway stores a signed denial receipt for a pre-dispatch permit
+        refusal (no dispatch, no debit), so without a release the key stays
+        bound to the first permit's fingerprint and a retry under a fresh,
+        valid permit fails with ``idempotency_key_reused`` (divergence P1).
+
+        This narrow release mirrors ``release_stale_permit_expired_denial``
+        but for permit authorization denials generally: it archives the
+        stored denial only when every ``is_releasable_denial`` invariant
+        holds (signed receipt verifies, no ledger entry, no dispatch
+        attempt that claimed a send, no spent approval), the signed reason
+        is a permit authorization refusal (``permit_*``), the retry presents
+        a *different* currently-active permit for the same wallet, and the
+        retry payload is identical to the stored request except for the
+        permit id. Same-permit retries keep replaying the stored denial,
+        accepted keys are never releasable, and a retry that also changes
+        the payload keeps failing closed with ``idempotency_key_reused``.
+        Not gated by ``MCP_RELEASE_EFFECT_FREE_DENIALS``: the P1 contract
+        is unconditional, while the general effect-free release stays
+        behind that flag.
+        """
+        if (
+            record.endpoint != GOVERNED_MCP_IDEMPOTENCY_ENDPOINT
+            or record.status_code < 400
+            or not record.response_reference
+            or record.ledger_entry_id is not None
+            or not presented_permit_id
+            or retry_request_payload is None
+        ):
+            return False
+
+        async def _once() -> bool:
+            async with get_session_factory()() as session, session.begin():
+                locked = await session.execute(
+                    update(IdempotencyRecordModel)
+                    .where(
+                        *_idempotency_predicates(
+                            record.wallet_id, record.endpoint, record.idempotency_key
+                        ),
+                        col(IdempotencyRecordModel.record_id) == record.record_id,
+                        col(IdempotencyRecordModel.response_reference)
+                        == record.response_reference,
+                    )
+                    .values(status_code=IdempotencyRecordModel.status_code)
+                    .execution_options(synchronize_session=False)
+                )
+                if cast(Any, locked).rowcount != 1:
+                    return False
+                owner = await session.get(IdempotencyRecordModel, record.record_id)
+                if owner is None or not await is_releasable_denial(
+                    owner, key_id=key_id, session=session
+                ):
+                    return False
+                receipt = await session.get(ReceiptModel, owner.response_reference)
+                if receipt is None or not (receipt.reason_code or "").startswith(
+                    "permit_"
+                ):
+                    return False
+                if presented_permit_id == receipt.permit_id:
+                    return False
+                permit = await session.get(PermitModel, presented_permit_id)
+                if (
+                    permit is None
+                    or permit.subject_wallet_id != owner.wallet_id
+                    or permit.status != "active"
+                    or to_naive_utc(permit.expires_at) <= utc_now()
+                ):
+                    return False
+                candidate = dict(retry_request_payload)
+                candidate["permit_id"] = receipt.permit_id
+                if sha256_hex(candidate) != owner.request_hash:
+                    return False
+                _archive_denial(owner)
+                return True
+
+        return await run_with_write_conflict_retry(
+            _once,
+            on_exhausted=lambda exc: IdempotencyInProgressError(
+                "idempotency_in_progress"
+            ),
+        )
+
     async def complete(
         self,
         *,

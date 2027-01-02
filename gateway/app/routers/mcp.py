@@ -1240,6 +1240,19 @@ async def _begin_governed_mcp_idempotency(
                     key_id=key_id,
                     presented_permit_id=logical_request_payload.get("permit_id"),
                 )
+                # P1 (ExactlyOnce v2): a pre-dispatch permit denial
+                # (for example permit_budget_exceeded -- no dispatch, no
+                # debit) must not bind the key against a retry under a
+                # fresh, valid permit. Release the stored denial when
+                # the retry presents a different active permit with an
+                # otherwise-identical payload; accepted keys and
+                # changed-payload retries stay fail-closed.
+                await idem.release_pre_dispatch_denial_for_new_permit(
+                    record=canonical,
+                    key_id=key_id,
+                    presented_permit_id=logical_request_payload.get("permit_id"),
+                    retry_request_payload=logical_request_payload,
+                )
             return await idem.begin_with_record(
                 wallet_id=wallet_id,
                 endpoint=GOVERNED_MCP_IDEMPOTENCY_ENDPOINT,

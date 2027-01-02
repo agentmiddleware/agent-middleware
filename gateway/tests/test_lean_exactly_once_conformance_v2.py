@@ -48,17 +48,16 @@ never issued sends a client-chosen placeholder id, which the product
 denies as permit_not_found; permit 0 sends no permit id at all (denied
 as permit_required).
 
-Known divergences, tested separately at the bottom of this file as
-probes: the gateway binds an idempotency key to its first attempt under
-a real permit. A key denied under a real permit and retried under a
-fresh valid permit is accepted by the model but errors
-idempotency_key_reused in the gateway (P1); a key accepted under one
-permit and retried under a different valid permit replays in the model
-but errors idempotency_key_reused in the gateway (P2). In both probes
-the exactly-once safety effect holds (no second dispatch, no second
-debit); only the retry classification differs. The vectors avoid both
-shapes by construction: each key is bound to one fixed (permit, scope)
-pair and only retried identically.
+Known divergence, tested separately at the bottom of this file as a
+probe: a key accepted under one permit and retried under a different
+valid permit replays in the model but errors idempotency_key_reused
+in the gateway (P2). The safety effect still holds (no second
+dispatch, no second debit); only the retry classification differs.
+P1 (a key denied pre-dispatch under a real permit, retried under a
+fresh valid permit) is no longer a divergence: the gateway now
+releases the effect-free denial and accepts the retry, matching the
+model. The vectors avoid both shapes by construction: each key is
+bound to one fixed (permit, scope) pair and only retried identically.
 
 Claim boundary: the model is sequential and abstracts amounts to the
 fixed per-call price. The gateway also writes signed denial receipts;
@@ -311,11 +310,11 @@ async def test_gateway_matches_lean_v2_model(idx, vector, client, clean_database
 async def test_lean_v2_probe_denied_key_retry_under_fresh_permit(
     client, clean_database
 ):
-    """P1: the model accepts a key that was denied under a real permit
-    when it is retried under a fresh valid permit. The gateway binds the
-    key to its first attempt and denies the retry with
-    idempotency_key_reused. The safety effect still holds: one dispatch,
-    one debit."""
+    """P1 (fixed): the model accepts a key that was denied under a real
+    permit when it is retried under a fresh valid permit. The gateway
+    now releases the pre-dispatch denial (no dispatch, no debit) and
+    accepts the retry: two keys, two dispatches, two debits, still at
+    most one dispatch and one debit per key."""
     run = _VectorRun(client, 9001)
     await run.setup()
     try:
@@ -323,10 +322,10 @@ async def test_lean_v2_probe_denied_key_retry_under_fresh_permit(
         await run.issue(2, 1)
         assert await run.invoke(1, 1, 1) == "accepted"
         assert await run.invoke(2, 1, 1) == "denied"
-        assert await run.invoke(2, 2, 1) == "denied"
-        assert run.dispatch_total() == 1
+        assert await run.invoke(2, 2, 1) == "accepted"
+        assert run.dispatch_total() == 2
         final = await run.final_state()
-        assert final["debits"] == 1
+        assert final["debits"] == 2
     finally:
         await run.teardown()
 

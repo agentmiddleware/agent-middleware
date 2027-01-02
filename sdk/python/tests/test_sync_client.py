@@ -7,9 +7,11 @@ import json
 import os
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
 
 import httpx
 import pytest
+from operation_restart import assert_operation_survives_restart, evidence_body
 
 from b2a_sdk import PermitRequest, SyncAgentMiddlewareClient
 from b2a_sdk.errors import APIError
@@ -272,3 +274,32 @@ def test_sync_preflight_and_audit_reject_unbound_responses() -> None:
         with pytest.raises(APIError, match="invalid_invocation_audit"):
             client.get_invocation_audit("missing")
     assert paths == ["/v1/tools/preflight", "/v1/audit/invocations/missing"]
+
+
+def test_sync_stable_operation_across_restart_with_intent_outcome_and_evidence(
+    tmp_path: Path,
+) -> None:
+    identity = {
+        "principal": "wallet:owner",
+        "provider_target": "stripe:test-refund",
+        "business_operation_id": "op.sync-stable-1",
+    }
+    assert_operation_survives_restart("sync", tmp_path / "operation.json", identity)
+
+
+def test_sync_outcome_apis_report_feature_disabled() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, json={"detail": "outcomes_disabled"})
+
+    with SyncAgentMiddlewareClient(
+        api_key="test-key",
+        base_url="http://test",
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        with pytest.raises(APIError, match="outcomes_disabled") as get_exc:
+            client.get_outcome("receipt-success")
+        with pytest.raises(APIError, match="outcomes_disabled") as post_exc:
+            client.submit_evidence("receipt-success", evidence_body("op.sync-stable-1"))
+
+    assert get_exc.value.status_code == 404
+    assert post_exc.value.status_code == 404

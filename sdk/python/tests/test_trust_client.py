@@ -3,9 +3,11 @@ from __future__ import annotations
 import json
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
 
 import httpx
 import pytest
+from operation_restart import assert_operation_survives_restart, evidence_body
 
 import amw
 from b2a_sdk import (
@@ -435,3 +437,28 @@ async def test_b2a_client_remains_a_deprecated_compatibility_name() -> None:
             base_url="https://gateway.example",
         )
     await client.close()
+
+
+def test_stable_operation_across_restart_with_intent_outcome_and_evidence(tmp_path: Path) -> None:
+    """A second process recovers the same operation, then reads and evidences it."""
+    identity = {
+        "principal": "wallet:owner",
+        "provider_target": "stripe:test-refund",
+        "business_operation_id": "op.stable-1",
+    }
+    assert_operation_survives_restart("async", tmp_path / "operation.json", identity)
+
+
+@pytest.mark.asyncio
+async def test_outcome_apis_report_feature_disabled() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, json={"detail": "outcomes_disabled"})
+
+    async with _client(handler) as client:
+        with pytest.raises(APIError, match="outcomes_disabled") as get_exc:
+            await client.get_outcome("receipt-success")
+        with pytest.raises(APIError, match="outcomes_disabled") as post_exc:
+            await client.submit_evidence("receipt-success", evidence_body("op.stable-1"))
+
+    assert get_exc.value.status_code == 404
+    assert post_exc.value.status_code == 404

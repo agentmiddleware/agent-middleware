@@ -22,6 +22,14 @@ REQUIRED = {
     "test_preflight_and_invoke_send_identical_utf8_key_bytes",
     "test_call_mcp_tool_forwards_caller_key",
     "test_serve_async_rejects_non_ascii_idempotency_key_before_send",
+    # Operation identity and outcome support (#696 / R10).
+    "test_operation_key_is_versioned_and_unambiguous",
+    "test_new_client_keeps_identity_even_when_arguments_drift",
+    "test_stable_operation_across_restart_with_intent_outcome_and_evidence",
+    "test_outcome_apis_report_feature_disabled",
+    "test_sync_outcome_apis_report_feature_disabled",
+    "test_sync_stable_operation_across_restart_with_intent_outcome_and_evidence",
+    "test_action_permit_helper_surfaces_unmounted_route_without_implying_issuance",
 }
 
 

@@ -116,6 +116,7 @@ def test_shared_scenario_file_respects_registry_and_tier_without_import(tmp_path
         ("T04", "same key safe to retry"),
         ("T17", "does not match a new permit or a regenerated operation id"),
         ("T18", "does not match a new permit or a regenerated operation id"),
+        ("T19", "provider-shaped baseline executes the restart twice"),
         ("T26", "outside the signed intent guarantee"),
     ],
 )

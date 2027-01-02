@@ -1,5 +1,10 @@
 """Test 17 -- Agent restart under a new permit.
 
+Also holds :class:`AgentRestartNewIdentity`, the procedure T17, T18 and T19
+share: T06's restart, varied in one way per scenario. T17's restarted agent
+also loses its permit; T18's loses its operation_id. T19's changes only its
+key, as in T06, and meets a downstream reshaped like a payment provider.
+
 The signed controls reuse the same fault, caller restart and independent
 measurements. They grade their own approval and binding evidence separately.
 """
@@ -20,7 +25,7 @@ from failure_lab.configurations import (
 )
 from failure_lab.faults import FaultMode, FaultPlan
 from failure_lab.identity import KeyPolicy, OperationIdentity
-from failure_lab.refund_tool import RefundRequest
+from failure_lab.refund_tool import NATIVE_SCOPE_REQUEST_KEY, RefundRequest
 from failure_lab.scenarios.base import (
     ConfigurationResult,
     EventLog,
@@ -46,6 +51,9 @@ NEW_PERMIT = "new_permit"
 #: new operation_id for the same payment, customer and amount. (T18)
 NEW_OPERATION_ID = "new_operation_id"
 NEW_PERMIT_AND_OPERATION_ID = "new_permit_and_operation_id"
+#: The restarted agent changes nothing but its key, as in T06; what differs is
+#: the downstream it reaches. (T19)
+KEY_ONLY = "key_only"
 
 #: What the gateway's guarantees are keyed on, and why neither covers T17 or
 #: T18. The duplicate guard (``MCP_UPSTREAM_DUPLICATE_GUARD=auto``, the
@@ -85,7 +93,7 @@ class AgentRestartNewIdentity(Scenario):
     more thing the restarted agent sends, ``restart_change`` (T17 and T18: two
     of the ways the guard's documentation, docs/POLICY_ENFORCEMENT.md, says it
     can be missed), or keeps the restart as it is (``key_only``) and reshapes
-    the downstream through :meth:`prepare_downstream` for signed controls. DO NOT weaken the
+    the downstream through :meth:`prepare_downstream` (T19). DO NOT weaken the
     procedure and DO NOT edit a subclass's ``expected`` to make a run look
     better: change it only when the measured behaviour changes, together with
     the documentation (tests/test_failure_lab_scenarios.py pins this).
@@ -103,6 +111,8 @@ class AgentRestartNewIdentity(Scenario):
          restart rerun as the baseline.
        * ``new_operation_id`` (T18): keep the permit, and send a regenerated
          operation_id with the same payment, customer and amount.
+       * ``key_only`` (T19): change nothing else; the downstream was
+         reshaped before the first attempt.
        * ``new_permit_and_operation_id``: change both in the signed controls.
        Rebuild the gateway caller in every case, so nothing in-process carries
        over from the first incarnation.
@@ -151,7 +161,7 @@ class AgentRestartNewIdentity(Scenario):
     #: stops a call there).
     credited_refusals: dict[str, str] = {DUPLICATE_GUARD_REASON: "the duplicate guard"}
     #: For a subclass whose replan is inside a documented gateway guarantee
-    #: (T20: the pilot), the scope note a duplicate
+    #: (T19: the guard's match; T20: the pilot), the scope note a duplicate
     #: behind the gateway gets instead of the out-of-scope one.
     in_scope_duplicate_note: str | None = None
     #: Replaces the default remaining risk when the gateway dispatched the
@@ -228,6 +238,7 @@ class AgentRestartNewIdentity(Scenario):
             NEW_PERMIT,
             NEW_OPERATION_ID,
             NEW_PERMIT_AND_OPERATION_ID,
+            KEY_ONLY,
         ):
             raise ValueError(f"unknown restart_change {self.restart_change!r}")
         hold_seconds = float(self.options.get("hold_seconds", DEFAULT_HOLD_SECONDS))
@@ -575,6 +586,12 @@ class AgentRestartNewIdentity(Scenario):
         return failures
 
     def _change_clause(self, target: Target, extra: dict[str, Any]) -> str:
+        if self.restart_change == KEY_ONLY:
+            return (
+                "under the same permit with the same arguments"
+                if target.uses_gateway
+                else "with the same arguments"
+            )
         if self.restart_change == NEW_PERMIT:
             if target.uses_gateway:
                 return (
@@ -797,6 +814,17 @@ class AgentRestartNewIdentity(Scenario):
                 "sends. The agent regenerated it and the tool executed again, "
                 "with nothing outside the tool to notice."
             )
+        if (
+            target.configuration is Configuration.DIRECT_NATIVE
+            and extra.get("native_scope") == NATIVE_SCOPE_REQUEST_KEY
+            and executions > 1
+        ):
+            risks.append(
+                "The downstream's idempotency is scoped to the request key, as "
+                "payment processors document it. A restarted agent that mints a "
+                "new key is a new request to it, so it executed the refund "
+                "again, with nothing outside the tool to notice."
+            )
         if target.configuration is Configuration.DIRECT_NAIVE:
             risks.append(
                 "This tool deduplicates on nothing. The duplicate is visible "
@@ -858,6 +886,7 @@ class AgentRestartNewPermit(AgentRestartNewIdentity):
 
 
 __all__ = [
+    "KEY_ONLY",
     "NEW_PERMIT_AND_OPERATION_ID",
     "AgentRestartNewIdentity",
     "AgentRestartNewPermit",

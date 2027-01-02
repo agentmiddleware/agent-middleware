@@ -98,8 +98,8 @@ Run `python3 -B -m unittest discover -s scripts/e2b` for the offline launcher te
 ## Failure lab runner
 
 Runs each registered AMW Preview `failure_lab` scenario in its own
-[E2B](https://e2b.dev) cloud sandbox. The 22 scenarios are T01 through T18,
-T20 and T24 through T26. Use `--list` for the IDs and tiers in your checkout.
+[E2B](https://e2b.dev) cloud sandbox. The 23 scenarios are T01 through T20
+and T24 through T26. Use `--list` for the IDs and tiers in your checkout.
 
 The scenarios live in this repository under `gateway/failure_lab/scenarios/`.
 They cover concurrent retries with the same request key, lost responses and
@@ -166,6 +166,10 @@ became the default.
   request hash that covers every argument, so it misses both replans, and the
   gateway executes or charges the refund again. Both normally show `FAIL`,
   `yes`, `PASS`.
+- **T19, agent restart against a provider-shaped downstream.** The `FAIL` is
+  the direct baseline's: a downstream whose idempotency is scoped to the
+  request key, as payment processors document it, executes the restart twice.
+  The gateway refuses the replan. It normally shows `FAIL`, `yes`, `PASS`.
 - **T20 and T24 through T26, signed refund controls.** T20 preserves the
   approved operation across a new permit. T24 also changes the tool's
   `operation_id`. T25 checks that an independently approved equal installment

@@ -48,7 +48,9 @@ from failure_lab.scenarios.t17_agent_restart_new_permit import AgentRestartNewPe
 from failure_lab.scenarios.t18_agent_restart_new_operation_id import (
     AgentRestartNewOperationId,
 )
-
+from failure_lab.scenarios.t19_agent_restart_provider_shaped import (
+    AgentRestartProviderShaped,
+)
 from failure_lab.scenarios.t20_agent_restart_intent_pilot import AgentRestartIntentPilot
 
 SCENARIO_CLASSES: tuple[type[Scenario], ...] = (
@@ -70,6 +72,7 @@ SCENARIO_CLASSES: tuple[type[Scenario], ...] = (
     ReplayedSuccessWithoutEffect,
     AgentRestartNewPermit,
     AgentRestartNewOperationId,
+    AgentRestartProviderShaped,
     AgentRestartIntentPilot,
     SignedRefundReplan,
     SeparateRefundInstallments,

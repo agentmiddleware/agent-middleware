@@ -12,7 +12,7 @@ make failure-lab-all        # every scenario, including the crash and concurrenc
 > same thing.** [`failure-lab.md`](failure-lab.md) documents
 > `scripts/failure_lab.py`, which measures one workflow under one injected
 > fault and is what `make failure-lab` runs. This document describes the
-> `failure_lab/` package: 22 scenarios, an evidence bundle, a claims
+> `failure_lab/` package: 23 scenarios, an evidence bundle, a claims
 > manifest, an independent verifier, an independent read back and a
 > self-serve diagnostic. The two
 > overlap on the lost-response scenario and reach the same conclusion
@@ -87,13 +87,21 @@ mark the direct arms inapplicable and make no direct comparison.
 | | Configuration | What it is |
 |---|---|---|
 | A | `A_direct_naive` | The agent calls the tool directly. The tool executes every request. What an integration looks like before anyone thought about retries. |
-| B | `B_direct_native_idempotency` | The agent calls the tool directly, and the tool honours the business `operation_id` as a durable idempotency key. This is the best-case native baseline. |
-| C | `C_gateway_with_native_idempotency` | The native tool behind the gateway. T24 to T26 use the request-key scope described below. Measures what the gateway adds *on top of* native controls. |
+| B | `B_direct_native_idempotency` | The agent calls the tool directly, and the tool honours the business `operation_id` as a durable idempotency key. This is the best-case native baseline. T19 uses the request-key scope described below. |
+| C | `C_gateway_with_native_idempotency` | The native tool behind the gateway. T19 and T24 to T26 use the request-key scope described below. Measures what the gateway adds *on top of* native controls. |
 | D | `D_gateway_naive_downstream` | The naive tool behind the gateway. Isolates the gateway's own guarantee from the downstream's. |
 
 Building a deliberately weak baseline and beating it would prove nothing. B is
 built the way a competent engineer would build it, and when B handles a
 scenario the report says so.
+
+B is also stronger than what payment processors document. Stripe's API v1
+scopes idempotency to the request key the caller sends and removes keys after
+at least 24 hours ([idempotent requests](https://docs.stripe.com/api/idempotent_requests)).
+T19 reshapes the downstream to scope idempotency to the request key (it does
+not model key removal) and reruns T06's restart; see
+[T19 and a provider-shaped downstream](#t19-and-a-provider-shaped-downstream).
+Every other scenario that runs B keeps the best case.
 
 **A and B are fused to the lab's own tool.** With no gateway in the path, A
 executes what it is sent: `T02` expects it to pay a refund 100 times the
@@ -270,8 +278,9 @@ every report and every evidence bundle rather than living only here.
 ## 5. The scenario suite
 
 Fourteen P0 scenarios, two effect faults (T15, T16) that exist for the
-[independent read back](failure-lab-readback.md), and two restarts the
-duplicate guard does not match (T17, T18). Four signed controls (T20, T24, T25, T26) complete the suite. Both tiers run in the
+[independent read back](failure-lab-readback.md), two restarts the
+duplicate guard does not match (T17, T18), and T06's restart against a
+provider-shaped downstream (T19). Four signed controls (T20, T24, T25, T26) complete the suite. Both tiers run in the
 Python 3.12 gateway job of `.github/workflows/ci.yml`, and a tier fails that
 job when any observed verdict differs from its expectation. `fast` runs
 whenever the job does: on every push to main, and on pull requests that change
@@ -298,6 +307,7 @@ the gateway (other than documentation alone) or a project it depends on.
 | T16 | Replayed success without an effect | fast | OBSERVED: a replay repeats a stored success whose original never landed |
 | T17 | Agent restart under a new permit | fast | Expected FAIL in C and D: the duplicate guard misses a replan under a new permit, and the gateway charges it again. See below. |
 | T18 | Agent restart with a regenerated operation id | fast | Expected FAIL in B, C and D: neither the guard nor native idempotency matches a regenerated operation id. See below. |
+| T19 | Agent restart against a provider-shaped downstream | fast | Against idempotency scoped to the request key, as processors document it, the direct baseline executes twice and the gateway refuses the replan. See below. |
 | T20 | Signed restart with the same tool arguments | fast | The consumed approval stops the new permit in C and D. |
 | T24 | Signed restart with a changed tool operation ID | fast | The original business ID still protects the refund. |
 | T25 | Two approved partial refunds | fast | Both installments execute with separate receipts. |
@@ -486,6 +496,46 @@ window, a permit that allows identical repeats, a read-only tool, or the guard
 in `log` or `off`. `tests/test_duplicate_guard_restart.py` pins the gateway
 counts under `auto`.
 
+### T19 and a provider-shaped downstream
+
+T06's direct native baseline (B) handles a restart on its own, so T06 reports
+that native controls were sufficient. That baseline dedupes on the business
+`operation_id` in the request body and never forgets it, which is the best
+case. Payment processors document something weaker: Stripe's API v1 scopes
+idempotency to the request key the caller sends and removes keys after at
+least 24 hours ([idempotent requests](https://docs.stripe.com/api/idempotent_requests)),
+and a refund can return at most the unrefunded part of the charge
+([create a refund](https://docs.stripe.com/api/refunds/create)).
+
+T19 keeps T06's restart exactly (a new key, the same permit, the same
+arguments) and reshapes the downstream. Where the tool dedupes (B and C), the
+native key is the forwarded request key. In all four configurations the
+payment is captured for 10,000 minor units and the refund is a partial
+5,000, so the balance invariant allows the duplicate, as a processor would.
+The report labels B and C as provider-shaped, so they are not read as the
+best case.
+
+| | A (direct, naive) | B (direct, provider-shaped) | C (gateway, provider-shaped) | D (gateway, naive) |
+|---|---|---|---|---|
+| T19 | OBSERVED: 2 executions | FAIL: 2 executions | PASS: 1 execution, 1 debit | PASS: 1 execution, 1 debit |
+
+On the direct path the provider-shaped tool sees the restart's new key as a
+new request and executes it again (B). Behind the gateway the replan never
+reaches the tool: the duplicate guard refuses it before dispatch
+(`duplicate_request_new_key`), because the permit and the request hash match
+the first attempt. On the permit path this test uses, the gateway forwards the
+caller's key to the downstream unchanged, so without the guard's match the
+tool would see the new key just as B does. The report concludes
+`gateway_prevented_duplicates`: here the gateway stops a duplicate that the
+documented provider behaviour does not. T19's scenario-level verdict reads
+FAIL because of B; both gateway configurations pass.
+
+That result rests on the guard's match, so it holds only where T06's does: a
+restart under a new permit (T17) or with a regenerated argument (T18) is not
+matched. T19 does not exercise a retry after the provider has dropped the key,
+a duplicated full refund (which the balance invariant would refuse), Stripe's
+API v2 (which keeps keys for 30 days), or other providers.
+
 ### Signed refunds after a lost reply
 
 The question is whether a changed tool argument can bypass a consumed
@@ -547,8 +597,8 @@ boundary. A real issuer should refuse changes to an approved request.
 
 The registry keeps T20 from [#654](https://github.com/agentmiddleware/agent-middleware/pull/654)
 and uses the downstream controls from [#653](https://github.com/agentmiddleware/agent-middleware/pull/653).
-T19 and T21 to T23 remain reserved for the separate scenario stack in
-#653, #663, #665 and #669. The T06 comparison in #603 keeps its existing ID.
+T21 to T23 remain reserved for the separate scenario stack in
+#663, #665 and #669. The T06 comparison in #603 keeps its existing ID.
 From `gateway/`, reproduce the six rows with local transports only.
 
 ```bash

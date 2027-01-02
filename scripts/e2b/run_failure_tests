@@ -1249,6 +1249,10 @@ def print_summary(results: list[ScenarioResult], *, dry_run: bool) -> None:
                 print(
                     "      The duplicate guard does not match a new permit or a regenerated operation id."
                 )
+            elif row.test_id == "T19":
+                print(
+                    "      A provider-shaped baseline executes the restart twice; the gateway refuses it."
+                )
             elif row.test_id == "T26":
                 print(
                     "      A replacement business operation ID falls outside the signed intent guarantee."
